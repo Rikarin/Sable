@@ -127,6 +127,8 @@ public struct DefiniteAssignment {
             diagnostics.error(.ERR_UseBeforeAssignment, read.node.syntax.span, read.message)
         }
 
+        DefiniteAssignment.reportReassigned(graph, index, reachable, diagnostics)
+
         if let tracked = initialized {
             DefiniteAssignment.reportUnset(graph, assignedOut, index, tracked, reachable, diagnostics, initializer)
         }
@@ -144,6 +146,103 @@ public struct DefiniteAssignment {
 
             if unassigned, let at = parameter.location {
                 diagnostics.error(.ERR_OutNotAssigned, at, "'out' parameter '\(parameter.name)' is not assigned on every path that returns; the caller reads it afterwards")
+            }
+        }
+    }
+
+    /// Each assignment to a 'let' declared with no value that some path
+    /// reaches with the 'let' already assigned: a second assignment on that
+    /// path, or one a loop runs again. The forward "may" problem beside the
+    /// "must" one: the meet is union, and blocks start at "nothing assigned".
+    static fn reportReassigned(_ graph: ControlFlowGraph, _ index: Dictionary<Symbol, Int>, _ reachable: Bool[>..], _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        var later: Dictionary<Symbol, Int> = [:]
+        for (symbol, _) in index {
+            if let local = symbol as? LocalSymbol, local.isAssignedLater {
+                later[local] = later.count
+            }
+        }
+
+        if later.isEmpty {
+            return
+        }
+
+        let blocks = graph.blocks
+        let count = later.count
+        var assignedOut: Bool[>..][>..] = []
+        for _ in 0..<blocks.count {
+            assignedOut.append(Bool[>..](repeating: false, count: count))
+        }
+
+        var changed = true
+        while changed {
+            changed = false
+            for block in blocks {
+                if !reachable[block.ordinal] {
+                    continue
+                }
+
+                var state = DefiniteAssignment.mayEnter(block, graph, assignedOut, count, reachable)
+                var ignored: BoundNode[>..] = []
+                DefiniteAssignment.mayTransfer(block, &state, later, &ignored)
+                if state != assignedOut[block.ordinal] {
+                    assignedOut[block.ordinal] = state
+                    changed = true
+                }
+            }
+        }
+
+        var reassigned: BoundNode[>..] = []
+        for block in blocks {
+            if !reachable[block.ordinal] {
+                continue
+            }
+
+            var state = DefiniteAssignment.mayEnter(block, graph, assignedOut, count, reachable)
+            DefiniteAssignment.mayTransfer(block, &state, later, &reassigned)
+        }
+
+        reassigned.sort { $0.syntax.span.start < $1.syntax.span.start }
+        for node in reassigned {
+            if let access = node as? BoundLocalAccess {
+                diagnostics.error(.ERR_NotAssignable, node.syntax.span, "'\(access.local.name)' is a 'let' and may already have its value here: a 'let' is assigned once on each path, and not again by a loop")
+            }
+        }
+    }
+
+    /// What may hold on entry to a block: the union of what its reachable
+    /// predecessors leave.
+    static fn mayEnter(_ block: BasicBlock, _ graph: ControlFlowGraph, _ assignedOut: Bool[>..][>..], _ count: Int, _ reachable: Bool[>..]) -> Bool[>..] {
+        var state = Bool[>..](repeating: false, count: count)
+        if block === graph.entry {
+            return state
+        }
+
+        for predecessor in block.predecessors {
+            if reachable[predecessor.ordinal] {
+                let left = assignedOut[predecessor.ordinal]
+                for i in 0..<count {
+                    state[i] = state[i] || left[i]
+                }
+            }
+        }
+
+        return state
+    }
+
+    static fn mayTransfer(_ block: BasicBlock, _ state: inout Bool[>..], _ later: Dictionary<Symbol, Int>, _ reassigned: inout BoundNode[>..]) {
+        for op in block.ops {
+            guard let symbol = op.symbol, let bit = later[symbol] else {
+                continue
+            }
+
+            if op.kind == .Declare {
+                state[bit] = false
+            } else if op.kind == .Write {
+                if state[bit] {
+                    reassigned.append(op.node)
+                }
+
+                state[bit] = true
             }
         }
     }

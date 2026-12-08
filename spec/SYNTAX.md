@@ -93,6 +93,7 @@ let x = 42                 // immutable, type inferred as Int
 let y: F64 = 3.14          // explicit type
 var count = 0              // mutable
 var total: I64             // declared, must be assigned before use
+let limit: Int             // declared, assigned exactly once before use
 
 let (a, b) = pair          // tuple destructuring
 let { name, age } = person // record destructuring by field name
@@ -104,6 +105,25 @@ const Pi: F64 = 3.14159265358979  // compile-time constant, inlined
 
 Definite-assignment analysis is enforced: reading `total` before assignment is
 an error, not a zero.
+
+A `let` declared with a type and no value is given its value later, by a plain
+`=` in the body that declares it, exactly once on every path before it is
+read:
+
+```sable
+let limit: Int
+if strict {
+    limit = 10
+} else {
+    limit = 100
+}
+```
+
+Reading it on a path that has not assigned it is an error (S6008), and so is
+assigning it where some path may already have (S3010): twice on one path, or
+in a loop that may run the assignment again. A `let` declared inside a loop is
+a new one each turn. A closure or local function cannot assign it, and a
+compound assignment (`+=`) is refused, as for any `let`.
 
 Module-level `let`s and `var`s, and types' static stored properties, are given
 their initial values once, on one thread, before `main` begins (and before a

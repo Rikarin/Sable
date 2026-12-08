@@ -1351,22 +1351,27 @@ The last C# release is 0.9.3. Then:
      them), "Symbols against the library's interface" (becomes
      `tests/compiler/symbols` on the port with
      `SABLE_LIBRARY_SYMBOLS=interface`) and "Timing tests" go;
-     "Vectorised library code" and "formatted" run the port. New: the
-     library's own tests, `sable test tests/lib/<Module>` for each module
+     "Vectorised library code" and "formatted" run the port.
+   - [x] ci.yml `library-tests` (added): the library's own tests,
+     `sable test tests/lib/<Module>` for each module of `lib/package.sb`
      in the three modes (default, `SABLE_GENERICS=unspecialised`,
-     `SABLE_CHECK_SHARED=1`), on each OS. Today only the C#
+     `SABLE_CHECK_SHARED=1`), and its doc examples, on the port on Linux,
+     macOS and Windows, by `tools/library-tests.py` in shards weighed by
+     `tools/ci/library-test-weights.txt`. It holds the C#
      `TestRunnerTests.TheLibrarysOwnTestsPass` (the codegen shards, one
-     mode) and the nightly coverage run them; without this step nothing
-     would on a push.
-   - [ ] ci.yml `doc-examples`: the port.
+     mode), which goes with the codegen job; nothing else need replace it.
+   - [ ] ci.yml `doc-examples`: goes (`library-tests` runs every module's
+     doc examples on the port on each OS), or stays on Linux on the port
+     if its pull-request selection (`sable test --affected`) is wanted
+     before `library-tests` learns it.
    - [ ] ci.yml `selfhost`: "Bodies bound", "SIL after every pass" and
      "LLVM IR" (held to the C#) go, and `SABLE_REFERENCE`; it builds and
      uploads the port, and runs the syntax's `--check`.
    - [ ] ci.yml `selfhost-tests`, `selfhost-browser`, `bootstrap`:
      unchanged (the bootstrap job is required from step 2).
    - [ ] ci.yml `codegen` (the C# CodeGen project, 5 shards on 4 OSes,
-     with Vulkan): goes; `selfhost-tests` holds its cases, the library
-     tests job its `TheLibrarysOwnTestsPass`. VulkanTriangleTests is not
+     with Vulkan): goes; `selfhost-tests` holds its cases, `library-tests`
+     its `TheLibrarysOwnTestsPass`. VulkanTriangleTests is not
      moved, so the Vulkan installs go with the job unless it is.
    - [ ] ci.yml `tsan`, `linux-cross`, `windows-cross`: the port in place
      of `dotnet build src/Sable.Driver`.

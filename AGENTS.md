@@ -149,8 +149,10 @@ of CI each. Several issues go to master through one pull request:
 ## CI
 
 `ci.yml` (every platform, sharded CodeGen tests, the compiler in Sable and
-its sharded `tests/compiler`, WASI, the VS Code extension, the NumPy
-conformance job) runs on every push to master and every pull request.
+its sharded `tests/compiler`, the library's tests and doc examples on it in
+the three modes on Linux, macOS and Windows (`tools/library-tests.py`,
+sharded), WASI, the VS Code extension, the NumPy conformance job) runs on
+every push to master and every pull request.
 `coverage.yml` (the thresholds), `benchmarks.yml` (the comparison tables),
 `compiler-tests.yml` (the `tests/compiler` cases marked `nightly`) and
 `fuzz.yml` run nightly at 04:00 UTC on master. All can be

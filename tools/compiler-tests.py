@@ -1605,14 +1605,15 @@ def read_weights(paths):
     return weights
 
 
-def shard_plan(tests, count):
+def shard_plan(tests, count, weights=WEIGHTS):
     """Each test file's shard (1..count), and each shard's weight. A file
-    weighs its seconds in tools/ci/compiler-test-weights.txt, or the median of
-    those listed when it is not; the heaviest goes first, each to the
-    shard weighing least so far (the first of those that tie). So the
-    assignment depends on the files and the weights alone, the same on
-    every machine, and each file is in exactly one shard."""
-    listed = read_weights([WEIGHTS])
+    weighs its seconds in the weights (tools/ci/compiler-test-weights.txt),
+    or the median of those listed when it is not; the heaviest goes first,
+    each to the shard weighing least so far (the first of those that tie).
+    So the assignment depends on the files and the weights alone, the same
+    on every machine, and each file is in exactly one shard.
+    tools/library-tests.py splits the library's tests with it too."""
+    listed = read_weights([weights])
     known = sorted(listed.values())
     otherwise = known[(len(known) - 1) // 2] if known else 1.0
     weight = {test: listed.get(test, otherwise) for test in tests}
@@ -1624,20 +1625,25 @@ def shard_plan(tests, count):
     return plan, totals
 
 
-def weigh(records):
-    """tools/ci/compiler-test-weights.txt from the records of runs."""
+WEIGHTS_HEADER = (
+    "# Seconds each test file's cases took in CI (their runs added up), the\n"
+    "# most of any OS, by which tools/compiler-tests.py --shard balances the\n"
+    "# shards. Written by 'tools/compiler-tests.py --weigh' from the records\n"
+    "# CI's shards upload; a file not listed weighs the median.\n")
+
+
+def weigh(records, out=WEIGHTS, header=WEIGHTS_HEADER):
+    """The weights (tools/ci/compiler-test-weights.txt) from the records of
+    runs: each name's most seconds."""
     weights = read_weights(records)
     if not weights:
         print("compiler-tests: the records name no test file", file=sys.stderr)
         return 2
-    with open(WEIGHTS, "w", encoding="utf-8", newline="\n") as f:
-        f.write("# Seconds each test file's cases took in CI (their runs added up), the\n"
-                "# most of any OS, by which tools/compiler-tests.py --shard balances the\n"
-                "# shards. Written by 'tools/compiler-tests.py --weigh' from the records\n"
-                "# CI's shards upload; a file not listed weighs the median.\n")
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
+        f.write(header)
         for test, spent in sorted(weights.items(), key=lambda t: (-t[1], t[0])):
             f.write(f"{round(spent)} {test}\n")
-    print(f"{len(weights)} files weighed into {os.path.relpath(WEIGHTS, ROOT)}")
+    print(f"{len(weights)} weighed into {os.path.relpath(out, ROOT)}")
     return 0
 
 

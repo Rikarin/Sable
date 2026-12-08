@@ -899,9 +899,6 @@ def find_outside_quotes(text, needle, start):
     return -1
 
 
-RUNE_VALUE = re.compile(r"^((?: missing)?(?: terminates)?) value=Rune .", re.S)
-
-
 class Item:
     """A line of the tree's dump: a node, a token or an empty slot ('-')."""
 
@@ -922,8 +919,6 @@ class Item:
             self.token = True
             self.text, after = unquote(rest, 1)
             tail = rest[after:]
-            # A character's value is its one scalar as it is, a quote or a newline included.
-            tail = RUNE_VALUE.sub(r"\1", tail, count=1)
             self.missing = find_outside_quotes(tail, " missing", 0) == 0
             self.leading = trivia_list(tail, "leading")
             self.trailing = trivia_list(tail, "trailing")
@@ -931,24 +926,10 @@ class Item:
         self.full_end = self.trailing[-1][2] if self.trailing else self.end
 
 
-LINE = re.compile(r"^ *(-|\w+ \d+\.\.\d+)( |$)|^(error|warning|info|hidden) |^  related ")
-
-
-def dump_lines(out):
-    """The dump's lines; a character's value is written as it is, so a line may hold a newline."""
-    lines = []
-    for line in out.split("\n"):
-        if lines and line and not LINE.match(line):
-            lines[-1] += "\n" + line
-        else:
-            lines.append(line)
-    return lines
-
-
 def read_dump(out):
     """A tree's dump as its root, its items in order, and its diagnostic lines."""
     root, stack, items, diagnostics = None, [], [], []
-    for line in dump_lines(out):
+    for line in out.split("\n"):
         if not line:
             continue
         if diagnostics or re.match(r"^(error|warning|info|hidden) ", line):

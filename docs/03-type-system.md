@@ -413,8 +413,23 @@ The subtyping relation is deliberately small:
   Never        <: T                       (bottom)
   (A) -> B     <: (A') -> B'   when A' <: A and B <: B'   (function variance)
   (A, B)       <: (a: A, b: B) and back    (tuple labels added or taken away, never changed)
+  () -> T      <: () throws -> T          (effects: one that throws less,
+  () throws(E) -> T  <: () throws -> T     or does not suspend, is one
+  () -> T      <: async () -> T            that may)
   @noncopy T   </: anything               (no subtyping for move-only types)
 ```
+
+Function variance applies each rule above to the parts: a parameter the
+other way round from the result, and a function type inside another by the
+same rule, so `(() -> Animal) -> ()` is a `(() -> Dog) -> ()` but not the
+reverse. An `inout` parameter is invariant. It composes with the effects:
+a `(Animal) throws(E) -> Dog` is an `async (Dog) throws -> Animal?`. Where
+the parts differ only in classes, each object passed as the same pointer
+either way, the function is used as it is. Otherwise it is wrapped in a
+closure that holds it and converts each argument on the way in and the
+result on the way out (a reabstraction thunk), as a closure written
+`{ x in f(x) }` would, and which may escape only where the function it
+holds may.
 
 Notably absent: structural record subtyping, numeric subtyping (`I32 </: I64` —
 widening is an explicit `as`), and array covariance.

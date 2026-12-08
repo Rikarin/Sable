@@ -695,6 +695,8 @@ extension Binder {
         var chosen: FunctionSymbol? = none
 
         if let wanted = Binder.expand(expected) as? FunctionTypeSymbol {
+            // One of the type wanted before one that converts to it.
+            var cheapest = Int.max
             for candidate in group.candidates {
                 // A generic function's own type parameters are what the type
                 // wanted makes them: 'let f: (Int) -> Int = id' is id<Int>.
@@ -703,13 +705,13 @@ extension Binder {
                 }
 
                 let type = Binder.apply(candidate.functionType, inferred)
-                if !conversions.hasImplicitConversion(type, wanted) {
+                guard let kind = conversions.classify(type, wanted, false), Conversions.cost(kind) < cheapest else {
                     continue
                 }
 
                 chosen = candidate
                 substitution = inferred
-                break
+                cheapest = Conversions.cost(kind)
             }
         } else if group.candidates.count == 1 {
             let only = group.candidates[0]
@@ -761,6 +763,129 @@ extension Binder {
         let reference = BoundFunctionReference(group.syntax, Binder.apply(function.functionType, substitution), group.receiver, function)
         reference.substitution = substitution
         return reference
+    }
+
+    /// A function value where a function type it is a subtype of is wanted
+    /// (docs/03 §3.8), when a parameter or the result has to change to get
+    /// there: a closure of the wanted type that holds the function, as
+    /// '[f = value] in f(args) as wanted' would, converting each argument
+    /// to what the function takes and what it gives to what is wanted, as
+    /// the binder converts any value (Swift's reabstraction thunk). None
+    /// when only the effects differ, which the value's own conversion
+    /// makes.
+    fn convertFunction(_ value: BoundExpression, _ target: TypeSymbol, _ syntax: SyntaxNode) -> BoundExpression? {
+        guard let from = value.type as? FunctionTypeSymbol, let to = target as? FunctionTypeSymbol, from.parameterTypes.count == to.parameterTypes.count else {
+            return none
+        }
+
+        var same = from.returnType.equals(to.returnType)
+        for i in 0..<from.parameterTypes.count {
+            same = same && from.parameterTypes[i].equals(to.parameterTypes[i])
+        }
+
+        if same || Binder.convertsFreely(from, to) {
+            return none
+        }
+
+        // The pieces are converted as any value is, each recorded against
+        // this syntax as it is converted: what the model keeps for it is
+        // the closure, as for any conversion.
+        let recorded = bound[syntax]
+
+        let symbol = FunctionSymbol("", containingSymbol, syntax, .Private, .Ordinary)
+        symbol.isAsync = to.isAsync
+        let thrown = to.thrownType
+        symbol.thrownTypeResolver = { thrown }
+        let returned = to.returnType
+        symbol.returnTypeResolver = { returned }
+
+        let held = LocalSymbol("$converted", containingSymbol, none, false)
+        let heldType = value.type
+        held.typeResolver = { heldType }
+
+        // What converts inside is the closure's own: a thunk in it, for a
+        // function given or given back, captures from it.
+        let outer = containingSymbol
+        containingSymbol = symbol
+        defer {
+            containingSymbol = outer
+        }
+
+        var parameters: ParameterSymbol[>..] = []
+        var arguments: BoundExpression[>..] = []
+        for i in 0..<to.parameterTypes.count {
+            let parameter = ParameterSymbol("$\(i)", none, symbol, none, i)
+            parameter.modifier = to.isInOut(i) ? .InOut : .None
+            parameter.isEscaping = to.isEscaping(i)
+            let parameterType = to.parameterTypes[i]
+            parameter.typeResolver = { parameterType }
+            parameters.append(parameter)
+            arguments.append(convert(BoundParameterAccess(syntax, parameter), from.parameterTypes[i], syntax))
+        }
+
+        symbol.parameters = parameters
+        let call = BoundIndirectCall(syntax, from.returnType, BoundLocalAccess(syntax, held), arguments)
+        var statements: BoundStatement[>..] = []
+        if to.returnType.equals(core.void) && from.returnType.equals(core.void) {
+            statements.append(BoundExpressionStatement(syntax, call))
+        } else {
+            statements.append(BoundReturn(syntax, convert(call, to.returnType, syntax)))
+        }
+
+        let closure = BoundClosure(syntax, to, symbol, [BoundCapture(syntax, held, .ByValue, value)], BoundBlock(syntax, [], statements))
+        closure.wrapped = value
+        if syntax == value.syntax {
+            bound[syntax] = closure
+        } else if let previous = recorded {
+            bound[syntax] = previous
+        } else {
+            _ = bound.remove(syntax)
+        }
+
+        return closure
+    }
+
+    /// True when a function converts to another with no change to what it
+    /// takes or gives but the classes of objects, each passed as the same
+    /// pointer either way, and no change of effects: the same closure, with
+    /// the type wanted.
+    static fn convertsFreely(_ from: FunctionTypeSymbol, _ to: FunctionTypeSymbol) -> Bool {
+        if from.isAsync != to.isAsync || from.parameterTypes.count != to.parameterTypes.count {
+            return false
+        }
+
+        if let thrown = from.thrownType {
+            if !thrown.equals(to.thrownType) {
+                return false
+            }
+        } else if to.thrownType != none {
+            return false
+        }
+
+        fn same(_ source: TypeSymbol, _ target: TypeSymbol) -> Bool {
+            if source.equals(target) {
+                return true
+            }
+
+            if let inner = source as? FunctionTypeSymbol, let wanted = target as? FunctionTypeSymbol {
+                return Binder.convertsFreely(inner, wanted)
+            }
+
+            guard let derived = source as? NamedTypeSymbol, derived.typeKind == .Class || derived.typeKind == .Actor,
+                let base = target as? NamedTypeSymbol, base.typeKind == .Class || base.typeKind == .Actor else {
+                return false
+            }
+
+            return Conversions.isDerivedFrom(derived, base)
+        }
+
+        for i in 0..<from.parameterTypes.count {
+            if !same(to.parameterTypes[i], from.parameterTypes[i]) {
+                return false
+            }
+        }
+
+        return same(from.returnType, to.returnType)
     }
 
     /// What a function's own type parameters are when it is taken as a

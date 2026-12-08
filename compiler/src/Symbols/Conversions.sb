@@ -169,12 +169,16 @@ public struct Conversions {
         }
 
         // A function that throws less, or does not suspend, fits where one
-        // that may is wanted. Parameters and result stay invariant.
+        // that may is wanted; so does one that takes more and gives less
+        // (docs/03 §3.8): each parameter the wanted function is given must
+        // convert to the one this function takes, and what this one gives
+        // to what the wanted one gives. An inout parameter stays invariant.
         if let from = source as? FunctionTypeSymbol, let to = target as? FunctionTypeSymbol, from.parameterTypes.count == to.parameterTypes.count,
-            from.returnType.equals(to.returnType), !from.isAsync || to.isAsync, from.thrownType == none || to.thrownType != none {
+            !from.isAsync || to.isAsync, from.thrownType == none || to.thrownType != none, subsumes(from.returnType, to.returnType) {
             var parametersMatch = true
             for i in 0..<from.parameterTypes.count {
-                if from.parameterTypes[i].equals(to.parameterTypes[i]) && from.isInOut(i) == to.isInOut(i) && (!from.isEscaping(i) || to.isEscaping(i)) {
+                if from.isInOut(i) == to.isInOut(i) && (!from.isEscaping(i) || to.isEscaping(i))
+                    && (from.parameterTypes[i].equals(to.parameterTypes[i]) || !from.isInOut(i) && subsumes(to.parameterTypes[i], from.parameterTypes[i])) {
                     continue
                 }
 
@@ -243,6 +247,43 @@ public struct Conversions {
         }
 
         return true
+    }
+
+    /// True when a value of 'source' is one of 'target' by the subtyping
+    /// relation of docs/03 §3.8, as a function's parameter or result is
+    /// converted: the same type, a class's base, an optional of it, an
+    /// existential it conforms to, a union it is a case of, 'Never'
+    /// anywhere, or a function type that is one by the same rule. A
+    /// move-only type is only itself.
+    public fn subsumes(_ source: TypeSymbol, _ target: TypeSymbol) -> Bool {
+        if source.equals(target) {
+            return true
+        }
+
+        if Copyability.isNoncopyable(source) || Copyability.isNoncopyable(target) {
+            return false
+        }
+
+        guard let kind = classify(source, target, false) else {
+            // 'Dog' where a '(any Pet)?' is wanted: boxed, then wrapped, as
+            // the binder converts it.
+            if let optional = target as? OptionalTypeSymbol, !(source is OptionalTypeSymbol), let inner = classify(source, optional.underlyingType, false) {
+                return inner == .Existential && Conversions.isExistential(optional.underlyingType) || inner == .Upcast
+            }
+
+            return false
+        }
+
+        if kind == .Existential {
+            return Conversions.isExistential(target)
+        }
+
+        return kind == .Identity || kind == .Upcast || kind == .OptionalWrap || kind == .UnionInjection || kind == .Bottom || kind == .MetatypeErasure
+    }
+
+    /// An 'any P' or 'any A & B': what a value is boxed as, not a 'some P'.
+    static fn isExistential(_ type: TypeSymbol) -> Bool {
+        return type is ExistentialTypeSymbol || type is CompositionTypeSymbol
     }
 
     public fn hasImplicitConversion(_ source: TypeSymbol, _ target: TypeSymbol, sourceIsLiteral: Bool = false) -> Bool {

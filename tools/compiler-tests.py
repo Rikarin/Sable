@@ -1482,8 +1482,6 @@ def first_difference(a, b):
 def check_roundtrip(out, err, status, source, *_):
     _, items, _ = read_dump(out)
     text = tree_text(items)
-    # Reading a file takes one byte order mark off its start, before the lexer sees it.
-    source = source[1:] if source.startswith("﻿") else source
     if text != source:
         return "the tree's text differs from the file " + first_difference(text, source)
     return None

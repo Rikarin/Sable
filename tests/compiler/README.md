@@ -217,8 +217,7 @@ Checks:
 - `clean`: exit status 0 and no error, rendered (`error[S1234]`) or dumped
   (`error S1234 …`).
 - `roundtrip`: for `dump tree` (or `dump tokens`), the tokens and trivia,
-  in order, are the file's text exactly (but for one byte order mark at its
-  start, which reading a file takes off).
+  in order, are the file's text exactly.
 - `tiles`: for `dump tree`, each node's children, and each token's trivia
   and text, cover it from end to end with no gap or overlap.
 - `fixpoint`: the command given its own output gives it back (`fmt` of

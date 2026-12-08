@@ -704,19 +704,17 @@ public sealed class Simplify : ISilPass {
     ///     uses that one's result instead.
     /// </summary>
     static bool EliminateCommonSubexpressions(SilFunction function) {
-        var dominators = SilVerifier.Dominators(function);
+        // Each block under its immediate dominator, read off the dominator
+        // tree as it is computed rather than looked for among each block's
+        // dominators, the one dominated by all the others.
+        var (order, immediate) = SilVerifier.ImmediateDominators(function);
         var children = new Dictionary<SilBlock, List<SilBlock>>();
-        foreach (var (block, set) in dominators) {
-            var immediate = set.Where(d => d != block).OrderByDescending(d => dominators[d].Count).FirstOrDefault();
-            if (immediate is null) {
-                continue;
+        for (var i = 1; i < order.Count; i++) {
+            if (!children.TryGetValue(order[immediate[i]], out var list)) {
+                children[order[immediate[i]]] = list = [];
             }
 
-            if (!children.TryGetValue(immediate, out var list)) {
-                children[immediate] = list = [];
-            }
-
-            list.Add(block);
+            list.Add(order[i]);
         }
 
         var ids = new Dictionary<SilValue, int>(ReferenceEqualityComparer.Instance);

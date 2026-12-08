@@ -932,6 +932,21 @@ public static partial class SilVerifier {
     ///     the verifier runs after every pass, on every function — makes slow.
     /// </remarks>
     public static Dictionary<SilBlock, HashSet<SilBlock>> Dominators(SilFunction function) {
+        var (order, immediate) = ImmediateDominators(function);
+        var dominators = new Dictionary<SilBlock, HashSet<SilBlock>>(order.Count) { [order[0]] = [order[0]] };
+        for (var i = 1; i < order.Count; i++) {
+            dominators[order[i]] = [..dominators[order[immediate[i]]], order[i]];
+        }
+
+        return dominators;
+    }
+
+    /// <summary>
+    ///     The blocks reachable from the entry in reverse postorder, and each
+    ///     one's immediate dominator by its position in that order (the
+    ///     entry's is itself, 0).
+    /// </summary>
+    public static (List<SilBlock> Order, int[] Immediate) ImmediateDominators(SilFunction function) {
         var order = ReversePostorder(function);
         var index = new Dictionary<SilBlock, int>(order.Count);
         for (var i = 0; i < order.Count; i++) {
@@ -988,11 +1003,6 @@ public static partial class SilVerifier {
             return a;
         }
 
-        var dominators = new Dictionary<SilBlock, HashSet<SilBlock>>(order.Count) { [order[0]] = [order[0]] };
-        for (var i = 1; i < order.Count; i++) {
-            dominators[order[i]] = [..dominators[order[immediate[i]]], order[i]];
-        }
-
-        return dominators;
+        return (order, immediate);
     }
 }

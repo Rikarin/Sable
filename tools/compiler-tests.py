@@ -43,6 +43,7 @@ case passed, 1 when one failed, 2 on bad usage.
 
 import concurrent.futures
 import fnmatch
+import functools
 import glob
 import json
 import os
@@ -627,7 +628,9 @@ def shown(case, view, out, err, status):
 def missing(requirements):
     """The first of a case's `requires:` this machine lacks, or None: a
     program on PATH (`gdb`), `os:<linux|macos|windows>`, `arch:<x64|arm64>`,
-    or `env:<NAME>` (a variable set, as CI sets one for what it installs)."""
+    `env:<NAME>` (a variable set, as CI sets one for what it installs), or
+    `clang:<major>/<apple major>` (the C compiler the programs are built
+    with, CC or clang, of that version or later: LLVM's or Apple's)."""
     import platform
     systems = {"linux": "linux", "darwin": "macos", "win32": "windows"}
     machine = platform.machine().lower()
@@ -640,11 +643,28 @@ def missing(requirements):
             ok = arch in value.split("|")
         elif kind == "env" and value:
             ok = bool(os.environ.get(value))
+        elif kind == "clang" and value:
+            version = clang_version()
+            llvm, _, apple = value.partition("/")
+            ok = version is not None and version[0] >= int(apple if version[1] and apple else llvm)
         else:
             ok = shutil.which(need) is not None
         if not ok:
             return need
     return None
+
+
+@functools.cache
+def clang_version():
+    """The C compiler's major version and whether it is Apple's, from
+    `--version` ("Apple clang version 17.0.0 (…)"), as NativeBuild's
+    CompilerVersion reads it; None where it cannot be run."""
+    try:
+        done = subprocess.run([os.environ.get("CC") or "clang", "--version"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    found = re.search(r"(Apple )?clang version (\d+)\.", done.stdout) if done.returncode == 0 else None
+    return (int(found.group(2)), found.group(1) is not None) if found else None
 
 
 SEPARATED = re.compile(r"(\{case\}|\{root\})((?:[\\/][^\s\\/:'\"`]+)*\\[^\s\\:'\"`]+(?:[\\/][^\s\\/:'\"`]+)*)")

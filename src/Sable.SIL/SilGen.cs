@@ -7982,10 +7982,12 @@ public sealed partial class SilGen {
                     );
 
                 // 'x?.next()' of a method that gives an optional: that optional,
-                // when there is an x.
+                // when there is an x. So too 'x?.items.first(where:)', whose '.'
+                // goes on the chain.
                 case BoundCall { Receiver: { } chainedFrom, Type: OptionalTypeSymbol } flatCall
                     when IsChainedThrough(chainedFrom, flatCall.Function)
-                    && flatCall.Syntax is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax { OperatorToken.Kind: SyntaxKind.QuestionDotToken } }:
+                    && flatCall.Syntax is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax flatMember }
+                    && (flatMember.OperatorToken.Kind == SyntaxKind.QuestionDotToken || Binder.ContinuesChain(flatMember.Expression, chainedFrom, Core.Optional)):
                     return ChainedCall(expression, flatCall, chainedFrom, flatten: true);
 
                 // 'f?(x)': the function called when there is one, its result

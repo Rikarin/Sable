@@ -4041,7 +4041,7 @@ public sealed partial class Binder {
             // 'a?.items.first': a '.' after a link of the chain is still in
             // the chain, reaching what the link holds, as in Swift (#438).
             var throughChain = syntax.OperatorToken.Kind == SyntaxKind.QuestionDotToken
-                || ContinuesChain(syntax.Expression, receiver);
+                || ContinuesChain(syntax.Expression, receiver, Core.Optional);
 
             // The optional's own members, lib/Sable.Core/Optional.sb's, are
             // reached with '.': 'p.map(f)' maps the optional, where 'p?.map'
@@ -4222,14 +4222,16 @@ public sealed partial class Binder {
     ///     <c>?.</c> before it made it so: a link of a chain whose member is
     ///     not optional itself, written without parentheses. A <c>.</c> after
     ///     it continues the chain: <c>a?.items.first</c> is items' first, and
-    ///     <c>(a?.items).first</c> the optional's, as in Swift.
+    ///     <c>(a?.items).first</c> the optional's, as in Swift. Lowering
+    ///     asks it too, of a call that gives an optional already
+    ///     (<c>a?.items.first(where:)</c>), which nothing wraps to tell it.
     /// </summary>
-    bool ContinuesChain(ExpressionSyntax written, BoundExpression receiver) =>
+    public static bool ContinuesChain(ExpressionSyntax written, BoundExpression receiver, NamedTypeSymbol optional) =>
         written is not ParenthesizedExpressionSyntax
         && receiver switch {
             BoundFieldAccess { FlattensChain: false, Receiver.Type: OptionalTypeSymbol } => true,
             BoundConversion { ConversionKind: ConversionKind.OptionalWrap, Operand: BoundCall { Receiver.Type: OptionalTypeSymbol } call } =>
-                !(call.Function.ContainingSymbol is NamedTypeSymbol owner && ReferenceEquals(owner.OriginalDefinition, Core.Optional)),
+                !(call.Function.ContainingSymbol is NamedTypeSymbol owner && ReferenceEquals(owner.OriginalDefinition, optional)),
             BoundTupleElementAccess { Receiver.Type: OptionalTypeSymbol { UnderlyingType: TupleTypeSymbol tuple } } element =>
                 tuple.ElementTypes[element.Index] is not OptionalTypeSymbol,
             _ => false,

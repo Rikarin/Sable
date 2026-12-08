@@ -1554,7 +1554,8 @@ public sealed partial class SilGen {
                 case BoundConversion { ConversionKind: ConversionKind.OptionalWrap, Operand: BoundCall { Receiver: { } from } call } when Reached(from, call.Function):
                     return (from, new BoundCall(call.Syntax, Wrapped(from), call.Function, call.Arguments, call.Type) { Substitution = call.Substitution });
                 case BoundCall { Receiver: { } from, Type: OptionalTypeSymbol } call
-                    when Reached(from, call.Function) && call.Syntax is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax { OperatorToken.Kind: SyntaxKind.QuestionDotToken } }:
+                    when Reached(from, call.Function) && call.Syntax is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax member }
+                    && (member.OperatorToken.Kind == SyntaxKind.QuestionDotToken || Binder.ContinuesChain(member.Expression, from, generator.Core.Optional)):
                     return (from, new BoundCall(call.Syntax, Wrapped(from), call.Function, call.Arguments, call.Type) { Substitution = call.Substitution });
                 default:
                     return null;

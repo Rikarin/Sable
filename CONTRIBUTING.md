@@ -5,38 +5,53 @@ tools. For using Sable, start with the [README](README.md).
 
 ## Building and testing
 
-You need the .NET 11 SDK. Building native programs also needs `clang` (`$CC`
-if set); the native tests pass vacuously without it, and the debugger tests
-need `lldb`.
+The compiler is written in Sable, in [compiler/](compiler/) (#496), and is
+built by a released `sable`. You need Python 3 and `clang` (`$CC` if set);
+the debugger tests need `lldb`. No .NET.
 
 ```bash
-dotnet build Sable.slnx
+python -I tools/bootstrap/bootstrap.py fetch             # the release tools/bootstrap/release.txt pins, into target/bootstrap/
+python -I tools/bootstrap/bootstrap.py stages --stages 1 # compiler/ built by it: target/stages/stage1/sable
 ```
+
+Stage 1 is built against this checkout's `lib/` and `runtime/`, and embeds
+them, so it compiles what the checkout says. From then on the compiler
+builds itself:
 
 ```bash
-dotnet test Sable.slnx
+cd compiler
+../target/stages/stage1/sable build             # compiler/target/dev/sable
+../target/stages/stage1/sable build --release   # compiler/target/release/sable (-O3, ThinLTO)
 ```
 
-That runs the five test projects. The randomised fuzz tests (`Category=Fuzz`)
-are CPU-heavy, and the timing tests (`Category=Timing`) are sensitive to a
-loaded machine; CI and the nightly fuzz job run both, so locally you can leave
-them out:
+A change to `lib/` or `runtime/` needs the compiler built again before it
+is seen, as they are embedded. `bootstrap.py stages` with no `--stages`
+builds stages 2 and 3 too and fails unless they are the same program: what
+the release checks.
+
+The repository's scripts find the compiler through
+[tools/sable_executable.py](tools/sable_executable.py) (and
+`tools/sable-executable.sh`): `$SABLE` if set, else
+`compiler/target/release/sable` or `compiler/target/dev/sable`. While
+`src/` (the C# compiler, the last of which is 0.9.3) is still in the
+repository they take its driver first, so set `$SABLE`:
 
 ```bash
-dotnet test Sable.slnx --filter "Category!=Fuzz&Category!=Timing"
+export SABLE=$PWD/compiler/target/release/sable
+python -I tools/compiler-tests.py                       # tests/compiler: the compiler's tests
+python -I tools/compiler-tests.py --filter generics     # some of them
+python -I tools/compiler-tests.py --bless <path>        # write a case's expected output again
+python -I tools/library-tests.py Sable.Text             # a module's tests in the three modes, and its doc examples
+$SABLE run examples/01-hello.sb
 ```
 
-To run the `sable` you just built without
-publishing it:
+[tests/compiler/README.md](tests/compiler/README.md) says how a case is
+written. `--emit sil` and `--emit llvm-ir` print a stage's output instead of
+building, and `-g` builds with DWARF debug information for lldb.
 
-```bash
-dotnet run --project src/Sable.Driver -- run examples/01-hello.sb
-```
-
-`--emit sil` and `--emit llvm-ir` print a stage's output instead of building,
-and `-g` builds with DWARF debug information for lldb.
-
-On macOS, `tools/linux/test.sh` runs the test suite in a Linux container.
+The C# compiler's xUnit projects (`dotnet test Sable.slnx`) go with `src/`;
+until then they still run in CI, but failures only the C# shows are not fixed. Its tests not
+yet expressed as `tests/compiler` cases are tracked in #695.
 
 ## Repository layout
 
@@ -44,7 +59,8 @@ On macOS, `tools/linux/test.sh` runs the test suite in a Linux container.
 docs/        design documents; docs/diagnostics/ is what `sable explain` prints
 spec/        the language specification
 examples/    sample programs, and a static site generator (examples/ssg)
-src/         the compiler, written in C# (docs/04 says why)
+compiler/    the compiler, written in Sable (#496), built as above
+src/         the C# compiler it was ported from, until the switch deletes it
                Sable.Syntax          lexer, parser, trees, formatter
                Sable.Symbols         symbols, binding, type checking, lints
                Sable.SIL             the mid-level IR: lowering, memory-model checks, passes, interpreter
@@ -66,29 +82,40 @@ action.yml   the GitHub Action that installs a released toolchain
 
 ## Releasing
 
-A release is a version tag. Set `<Version>` in
-`src/Sable.Driver/Sable.Driver.csproj` (what `sable --version` prints), merge
-it, then tag that commit: either make a release on GitHub with a new tag
-`v0.9.3`, writing its title and notes there, or push the tag, and the release is
-made with notes generated from the commits:
+A release is a version tag. Set the version in
+[compiler/src/CodeGen/BuildCache.sb](compiler/src/CodeGen/BuildCache.sb)
+(`version`, what `sable --version` prints), merge it, then tag that commit:
+either make a release on GitHub with a new tag `v<version>`, writing its title
+and notes there, or push the tag, and the release is made with notes
+generated from the commits:
 
 ```bash
-git tag v0.9.3 && git push origin v0.9.3
+git tag v<version> && git push origin v<version>
 ```
 
-[release.yml](.github/workflows/release.yml) then packages the toolchain on
-Linux x64, Linux arm64, macOS arm64 and Windows x64 (`tools/release/package.sh`: a
-self-contained, ReadyToRun `sable` with the standard library's build cache
-prewarmed), installs each package with `tools/release/install.sh`
-(`install.ps1` on Windows) and builds a
-program with it, and puts the archives, `SHA256SUMS`, `install.sh` and `install.ps1` on the
-GitHub release and the Linux archives as `ghcr.io/rikarin/sable:<version>` and
-`:latest`. The tag must match the version, or nothing is published. Dispatched
-on a branch (`gh workflow run release.yml --ref <branch>`), it does everything
-but publish.
+[release.yml](.github/workflows/release.yml) then builds the compiler on
+Linux x64, Linux arm64, macOS arm64 and Windows x64: stage 1 by the pinned
+release, as above, and the shipped compiler by stage 1 with `--release`.
+It packages it (`tools/release/package.sh`, with the standard library's
+build cache prewarmed), installs each package with `tools/release/install.sh`
+(`install.ps1` on Windows) and builds a program with it, and puts the
+archives, `SHA256SUMS`, `install.sh` and `install.ps1` on the GitHub release
+and the Linux archives as `ghcr.io/rikarin/sable:<version>` and `:latest`.
+The tag must match the version, or nothing is published. Dispatched on a
+branch (`gh workflow run release.yml --ref <branch>`), it does everything but
+publish. Until the switch makes it the default, the compiler in Sable is
+released with `-f compiler=sable`.
+
+Once a release is out, the bootstrap can move to it, so that the next one is
+built by a compiler with the latest optimisations (#705):
+
+```bash
+python -I tools/bootstrap/bootstrap.py pin <version>   # writes tools/bootstrap/release.txt
+```
 
 ## The tests
 
+What follows is the C# compiler's test projects, which go with `src/`.
 Each test project tests a layer: `Sable.Syntax.Tests`, `Sable.Symbols.Tests`,
 `Sable.SIL.Tests`, `Sable.CodeGen.Tests` (native code, the runtime, packages and
 the CLI) and `Sable.LanguageServer.Tests`. Some properties are tested over
@@ -247,14 +274,16 @@ Node classes are generated from [compiler/src/Syntax/Syntax.xml](compiler/src/Sy
 After changing the schema:
 
 ```bash
-dotnet run --project tools/Sable.Syntax.Generator
+sable run tools/syntax/generate.sb
 ```
 
-That writes the C# compiler's node classes and the compiler in Sable's
-syntax (`compiler/src/Syntax/*.g.sb`), and `SyntaxKinds.txt` and
-`ErrorCodes.txt` beside them from `SyntaxKind.cs`, `SyntaxFacts.cs` and
-`Diagnostics.cs`. `sable run tools/syntax/generate.sb` writes the `.g.sb`
-files alone from those, the same bytes, with no .NET.
+That writes the compiler's syntax (`compiler/src/Syntax/*.g.sb`) from the
+schema and from `SyntaxKinds.txt` and `ErrorCodes.txt` beside it. While
+`src/` is there, those two lists are written from `SyntaxKind.cs`,
+`SyntaxFacts.cs` and `Diagnostics.cs` by
+`dotnet run --project tools/Sable.Syntax.Generator`, which also writes the
+C# compiler's node classes and the same `.g.sb` bytes: a new kind or
+diagnostic code goes there first.
 
 The generated files are committed, and a test fails if they drift from the
 schema.
@@ -386,4 +415,5 @@ list behind the design.
 
 Write commit subjects as short plain-English sentences saying what is now true
 (`git log --format=%s` shows the style), with a body that explains why. Reference
-issues with `Fixes #N` or `Part of #N`.
+issues with `Fixes #N` or `Part of #N`. History below a release tag is never
+rewritten: a fix to an older commit is a new commit on top.

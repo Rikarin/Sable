@@ -13,6 +13,7 @@ import Compiler.CodeGen
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.IO
 import Sable.Syntax
@@ -184,20 +185,24 @@ struct PackageGenerators {
         return options
     }
 
-    static var sets: Dictionary<String, GeneratorSet> = [:]
-    static var loaded: Set<String> = Set<String>()
+    /// Each package's generators by its directory, none for one without:
+    /// read by the language server's loop and the threads that build its
+    /// analyses.
+    static let sets: Mutex<Dictionary<String, GeneratorSet?>> = Mutex([:])
 
     /// The package's own generators, read once.
     static fn setOf(_ graph: PackageGraph, _ pkg: ResolvedPackage) -> GeneratorSet? {
         let directory = pkg.pkg.directory
-        if !PackageGenerators.loaded.contains(directory) {
-            PackageGenerators.loaded.insert(directory)
-            if let made = GeneratorSet.load(pkg.name, directory, { PackageGenerators.fileName(graph, pkg, $0) }) {
-                PackageGenerators.sets[directory] = made
+        return PackageGenerators.sets.withLock({ sets in
+            if let known = sets[directory] {
+                return known
             }
-        }
 
-        return PackageGenerators.sets[directory]
+            let made = GeneratorSet.load(pkg.name, directory, { PackageGenerators.fileName(graph, pkg, $0) })
+            // Kept when none too: a package without generators is not read again.
+            _ = sets.updateValue(made, forKey: directory)
+            return made
+        })
     }
 
     /// A file's name in diagnostics, as the package's other files are

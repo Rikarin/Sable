@@ -9,10 +9,13 @@ module Compiler.Symbols
 // embedded copies have, in their place (docs/selfhost.md, Bootstrapping).
 // A library read from disk is used as source, never as a built interface
 // (LibrarySymbols.mode is .Source), and its files are hashed into the
-// compiler's identity (CompilerIdentity.parts).
+// compiler's identity (CompilerIdentity.parts). Where it is, and each
+// directory's files, are made once, by whichever thread asks first (the
+// C#'s Lazy).
 
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
 import Sable.IO
 
 public struct LibrarySource {
@@ -29,60 +32,53 @@ public struct LibrarySource {
         (directory: "runtime/browser", matching: "*.mjs"),
     ]
 
-    static var located: Bool = false
-    static var foundRoot: String? = none
-    static var foundProblem: String? = none
-    static var read: Dictionary<String, (path: String, text: String)[>..]> = [:]
+    /// The checkout and why it cannot be used, worked out once (the C#'s
+    /// Lazy Located).
+    static let located: OnceCell<(root: String?, problem: String?)> = OnceCell()
+
+    /// Each of 'directories'' files, read once: by its index there.
+    static let read: OnceCell<(path: String, text: String)[>..]>[>..] = LibrarySource.directories.map({ _ in OnceCell() })
 
     /// The checkout whose library and runtime are used, a full path; none
     /// for the embedded ones. Stops the compiler when the variable names no
     /// checkout ('problem'): there is no falling back to the embedded library.
     public static fn root() -> String? {
-        LibrarySource.locate()
-        if let problem = LibrarySource.foundProblem {
+        let found = LibrarySource.located.getOrInit { LibrarySource.locate() }
+        if let problem = found.problem {
             fatalError(problem)
         }
 
-        return LibrarySource.foundRoot
+        return found.root
     }
 
     /// Why SABLE_LIBRARY_SOURCE names no checkout whose library can be read;
     /// none when it does, or is not set.
     public static fn problem() -> String? {
-        LibrarySource.locate()
-        return LibrarySource.foundProblem
+        return LibrarySource.located.getOrInit { LibrarySource.locate() }.problem
     }
 
-    static fn locate() {
-        if LibrarySource.located {
-            return
-        }
-
-        LibrarySource.located = true
+    static fn locate() -> (root: String?, problem: String?) {
         guard let given = Environment.variable(LibrarySource.variable), given.count > 0 else {
-            return
+            return (root: none, problem: none)
         }
 
         let root = Path.normalized("\(FilePath(given).absolute())")
         if !Directory.exists(root) {
-            LibrarySource.foundProblem = "\(LibrarySource.variable) is '\(given)', which is not a directory"
-            return
+            return (root: none, problem: "\(LibrarySource.variable) is '\(given)', which is not a directory")
         }
 
         for needed in ["lib/package.sb", "lib/Sable.Core", "runtime/sable_runtime.c"] {
             let path = Path.join(root, needed)
             if !File.exists(path) && !Directory.exists(path) {
-                LibrarySource.foundProblem = "\(LibrarySource.variable) is '\(given)', which has no \(needed): it names a checkout of Sable, whose library and runtime the compiler reads"
-                return
+                return (root: none, problem: "\(LibrarySource.variable) is '\(given)', which has no \(needed): it names a checkout of Sable, whose library and runtime the compiler reads")
             }
         }
 
         if (try? File.readBytes(Path.join(root, "lib/package.sb"))) == none {
-            LibrarySource.foundProblem = "\(LibrarySource.variable) is '\(given)', whose library cannot be read"
-            return
+            return (root: none, problem: "\(LibrarySource.variable) is '\(given)', whose library cannot be read")
         }
 
-        LibrarySource.foundRoot = root
+        return (root: root, problem: none)
     }
 
     /// The files of one of 'directories' — 'embedded', what the compiler
@@ -93,17 +89,19 @@ public struct LibrarySource {
             return embedded
         }
 
-        let key = directory + "|" + matching
-        if let known = LibrarySource.read[key] {
-            return known
+        guard let index = LibrarySource.directories.firstIndex(where: { $0.directory == directory && $0.matching == matching }) else {
+            return LibrarySource.readDirectory(root, directory, matching)
         }
 
+        return LibrarySource.read[index].getOrInit { LibrarySource.readDirectory(root, directory, matching) }
+    }
+
+    static fn readDirectory(_ root: String, _ directory: String, _ matching: String) -> (path: String, text: String)[>..] {
         let (files, error) = EmbeddedFiles.directory(root, directory, matching)
         guard let found = files else {
             fatalError("\(LibrarySource.variable): \(error ?? "'\(directory)' cannot be read")")
         }
 
-        LibrarySource.read[key] = found
         return found
     }
 

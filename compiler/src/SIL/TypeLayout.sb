@@ -6,12 +6,14 @@ module Compiler.SIL
 // type object; with no weak table (docs/selfhost.md, gap 4) nor hashing by
 // identity (gap 3), the layouts are kept by the type's serial, for as long
 // as the compiler runs. Worked out each time it is asked for, a nested
-// type's layout costs time exponential in its depth. The pointer width, a
-// [ThreadStatic] in the C#, is a static: the compiler lays a module out on
-// one thread.
+// type's layout costs time exponential in its depth. The pointer width is
+// a [ThreadStatic] in the C#, each thread's own: a ThreadLocal here, read
+// only once some thread has asked for one other than 8, so that a native
+// target's lowering, which asks for it everywhere, pays one relaxed load.
 //
 
 import Sable.Collections
+import Sable.Concurrency
 
 /// Where a value of each SIL type is in memory: its size, its alignment, its
 /// stride and where its parts are. The code generator lays values out by
@@ -84,15 +86,30 @@ public struct TypeLayout {
         }
     }
 
-    static var pointerBytesSet: Int = 0
+    /// Each thread's pointer width, 0 for the default (the C#'s
+    /// [ThreadStatic] _pointerBytes); and whether any thread has set one
+    /// other than 8, before which no thread's is read.
+    static let pointerBytesSet: ThreadLocal<Int> = ThreadLocal { 0 }
+    static let pointerBytesNarrowed: Atomic<Bool> = Atomic(false)
 
     /// The bytes of a pointer on the target being compiled for: 4 on WebAssembly, 8 elsewhere (and in the interpreter).
     public static var pointerBytes: Int {
         get {
-            return TypeLayout.pointerBytesSet == 0 ? 8 : TypeLayout.pointerBytesSet
+            if !TypeLayout.pointerBytesNarrowed.load(ordering: .Relaxed) {
+                return 8
+            }
+
+            let set = TypeLayout.pointerBytesSet.value
+            return set == 0 ? 8 : set
         }
         set {
-            TypeLayout.pointerBytesSet = newValue
+            if newValue != 8 && newValue != 0 {
+                TypeLayout.pointerBytesNarrowed.store(true)
+            }
+
+            if TypeLayout.pointerBytesNarrowed.load(ordering: .Relaxed) {
+                TypeLayout.pointerBytesSet.value = newValue
+            }
         }
     }
 

@@ -640,7 +640,9 @@ def missing(requirements):
     program on PATH (`gdb`), `os:<linux|macos|windows>`, `arch:<x64|arm64>`,
     `env:<NAME>` (a variable set, as CI sets one for what it installs), or
     `clang:<major>/<apple major>` (the C compiler the programs are built
-    with, CC or clang, of that version or later: LLVM's or Apple's). Two
+    with, CC or clang, of that version or later: LLVM's or Apple's), or
+    `target:<triple>` (that compiler writes objects for the triple: Apple's
+    has no WebAssembly, LLVM's own has every target). Two
     programs must also work, not only be there: `lldb` start (`lldb:python`
     run its Python too, which the plugin is written in), and `clang++` (CXX
     or clang++, as bindgen --cpp runs it) read the C++ library's <string>.
@@ -663,6 +665,11 @@ def missing(requirements):
             version = clang_version()
             llvm, _, apple = value.partition("/")
             ok = version is not None and version[0] >= int(apple if version[1] and apple else llvm)
+        elif kind == "target" and value:
+            problem = target_problem(value)
+            if problem:
+                return f"{need} ({problem})"
+            continue
         elif kind == "lldb":
             problem = lldb_problem(value == "python")
             if problem:
@@ -716,6 +723,26 @@ def cxx_problem():
         return None
     error = next((line.strip() for line in done.stderr.splitlines() if "error" in line), "it fails")
     return f"'{compiler}' cannot read the C++ library: {error}"
+
+
+@functools.cache
+def target_problem(triple):
+    """Why the C compiler (CC or clang) cannot write an object for a triple
+    here, or None: which targets it has is how it was built, and Apple's
+    has no WebAssembly ("No available targets are compatible")."""
+    compiler = os.environ.get("CC") or "clang"
+    with tempfile.TemporaryDirectory(prefix="sable-target-probe-") as directory:
+        source = os.path.join(directory, "probe.c")
+        with open(source, "w", encoding="utf-8", newline="\n") as f:
+            f.write("int probe(void) { return 0; }\n")
+        try:
+            done = subprocess.run([compiler, f"--target={triple}", "-c", source, "-o", os.path.join(directory, "probe.o")], capture_output=True, text=True, errors="replace", timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"'{compiler}' does not run: {e}"
+    if done.returncode == 0:
+        return None
+    error = next((line.strip() for line in done.stderr.splitlines() if "error" in line), "it fails")
+    return f"'{compiler}' cannot build for it: {error}"
 
 
 @functools.cache

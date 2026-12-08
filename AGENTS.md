@@ -32,10 +32,12 @@ is what to hold to while changing things.
 ## Building and testing
 
 ```bash
-python -I tools/bootstrap/bootstrap.py fetch               # the pinned release
-python -I tools/bootstrap/bootstrap.py stages --stages 1   # compiler/ built by it
-(cd compiler && nice ../target/stages/stage1/sable -j 2 build)   # then by itself
-export SABLE=$PWD/compiler/target/dev/sable
+# The released compiler: on PATH where it is installed (~/.sable/bin, sable.cmd
+# on Windows, whose exe is ~/.sable/toolchains/<version>/sable.exe), else the
+# pinned one, fetched: python -I tools/bootstrap/bootstrap.py fetch
+BOOT=$(python -I tools/bootstrap/bootstrap.py fetch)
+(cd compiler && SABLE_LIBRARY_SOURCE=$PWD/.. nice "$BOOT" -j 2 build --release)
+export SABLE=$PWD/compiler/target/release/sable
 python -I tools/compiler-tests.py tests/compiler/codegen/arc-tests.sb
 $SABLE test tests/lib/Sable.Core
 $SABLE test --doc lib/Sable.Core
@@ -52,8 +54,16 @@ tools/stdlib-coverage.sh Sable.Core
   tools/syntax/generate.sb`. A new kind or code is a line in
   `SyntaxKinds.txt` or `ErrorCodes.txt`, its number the next free one of its
   range, never reused.
-- A change to `lib/` or `runtime/` is seen by the compiler only once it is
-  built again: it embeds them.
+- Build compiler/ with a released compiler (the installed one, or the
+  pinned one `bootstrap.py fetch` gives, which is the same release), always
+  with `SABLE_LIBRARY_SOURCE` set to the checkout: without it the release
+  builds compiler/ against its own embedded lib/ and runtime/. Never with a
+  compiler/target/ binary of another worktree, which may be stale or a stub.
+  A change to compiler/ is tested with the compiler built from it.
+- A change to `lib/` or `runtime/` alone needs no compiler built: run the
+  released compiler with `SABLE_LIBRARY_SOURCE` set to the checkout, which
+  reads them from there instead of the copies it embeds. A compiler built
+  from compiler/ embeds them, and sees a change only once built again.
 - Before calling a change done, run unfiltered the `tests/compiler` files it
   can touch and every test whose expected text or messages it changed (grep
   `tests/` for the old text). Selected tests alone have let red changes in.

@@ -73,7 +73,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="sable-arc-") as scratch:
         scratch = pathlib.Path(scratch)
-        compiler = sable_executable.sable("Release", build=True, output=scratch / "compiler")
+        compiler = sable_executable.sable("Release")
         doubled = doubled_runtime(scratch / "doubled-runtime")
 
         total, manual_total = 0.0, 0.0

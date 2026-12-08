@@ -67,7 +67,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="sable-bench-") as scratch:
         scratch = pathlib.Path(scratch)
-        sable = pathlib.Path(sable_executable.sable("Release", build=True, output=scratch / "compiler"))
+        sable = pathlib.Path(sable_executable.sable("Release"))
 
         rows = []
         for source in benchmarks():

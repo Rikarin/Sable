@@ -1,10 +1,21 @@
 # Self-hosting: the compiler in Sable (#496)
 
-The compiler is being ported from C# (`src/`) to Sable, layer by layer, each
-layer held byte for byte to the C# one's output before the next is started.
-This file is where the port stands: the seams it is compared at, how to
-compare, what the C# leans on .NET for and what Sable has for each, and the
-baseline the Sable compiler may not be slower or bigger than.
+The compiler was ported from C# (`src/`) to Sable, layer by layer, each
+layer held byte for byte to the C# one's output before the next was started.
+The C# was released last as 0.9.3; 0.10.0 is the first release of the
+compiler in Sable, and `src/` was deleted after it (step 4 of "Switching to
+the compiler in Sable", below).
+
+This file is now mostly the port's history: the seams it was compared at,
+how it was compared, what the C# leant on .NET for and what Sable has for
+each. Its paths under `src/`, its C# test names and the comparison tools it
+names (`tools/selfhost/compare.py` and the rest) are the C#'s, at tag
+v0.9.3, where they can be read; so are the C# files the comments in
+`compiler/src/**` cite (the port is the C# "method for method"),
+`lib/Sable.Core/GenericType.sb`'s, `runtime/symbols.c`'s and the debugger
+scripts'. What stays current: the checklist of "Switching to the compiler
+in Sable", "The library inside the compiler", "Bootstrapping" and "The
+baseline" the compiler may not be slower or bigger than.
 
 ## The seams
 
@@ -1279,64 +1290,81 @@ The last C# release is 0.9.3. Then:
 
    The C# itself:
 
-   - [ ] `src/` (Sable.Syntax, Sable.Symbols, Sable.SIL, Sable.CodeGen,
+   - [x] `src/` (Sable.Syntax, Sable.Symbols, Sable.SIL, Sable.CodeGen,
      Sable.LanguageServer, Sable.Driver) and `Sable.slnx`.
-   - [ ] `Directory.Build.props`: `benchmarks/support/dotnet/Benchmarks.csproj`
+   - [x] `Directory.Build.props`: `benchmarks/support/dotnet/Benchmarks.csproj`
      takes its `TargetFramework`, `LangVersion`, `Nullable` and
      `ImplicitUsings` from it, so they move into that project (the
      concurrency and vixen-ecs projects set their own). `.editorconfig`'s
-     C# rules stay, for the .NET ports of the benchmarks.
-   - [ ] `tests/Sable.{Syntax,Symbols,SIL,CodeGen,LanguageServer}.Tests`,
+     C# rules stay, for the .NET ports of the benchmarks. (The rest of it,
+     `TreatWarningsAsErrors`, `InvariantGlobalization` and the analysers,
+     was the compiler's, and goes.)
+   - [x] `tests/Sable.{Syntax,Symbols,SIL,CodeGen,LanguageServer}.Tests`,
      once tag v0.9.3 exists and every test they hold that
      `tests/compiler` does not is in an issue of #695 (below): they are
      ported after the deletion, read from the tag.
-   - [ ] `tools/Sable.Syntax.Generator`: "When src/ is deleted: the
-     syntax" above.
-   - [ ] `tools/Sable.Visualiser` (the tree as HTML or text): dropped;
+   - [x] `tools/Sable.Syntax.Generator`: "When src/ is deleted: the
+     syntax" above, its four steps done (the `.txt` headers, `generate.sb`'s
+     comments and the doc comments it writes, `Sable.g.sb` and
+     `SyntaxKindNumbers.g.sb` written again; AGENTS.md and
+     CONTRIBUTING.md). `tools/affected-tests.py` runs the `--check` too for
+     a change to the syntax's sources.
+   - [x] `tools/Sable.Visualiser` (the tree as HTML or text): dropped;
      `sable dump tree` shows a tree.
-   - [ ] `tools/lowering-probe` (each type error and each construct
+   - [x] `tools/lowering-probe` (each type error and each construct
      lowering refuses, in tests/corpus and examples): dropped;
      `tests/compiler/sil/corpus-lowering.sb` lowers them.
-   - [ ] `tools/fuzz/Sable.Fuzz`, `tools/fuzz/coverage.sh` (SharpFuzz and
+   - [x] `tools/fuzz/Sable.Fuzz`, `tools/fuzz/coverage.sh` (SharpFuzz and
      libFuzzer on the C# assemblies) and `tools/fuzz/overnight.sh` (the
      C# fuzz tests): dropped until the compiler's fuzzers are `@fuzz`
      targets (below); `tools/fuzz/run.sh` (the runtime's `fromBytes` under
      sanitizers, built by `sable`) stays.
-   - [ ] `tools/ci/codegen-shard.sh`, `codegen-weights.txt` and
+   - [x] `tools/ci/codegen-shard.sh`, `codegen-weights.txt` and
      `codegen-weights.py` (the CodeGen project's shards): replaced by
      `tools/compiler-tests.py --shard` and `compiler-test-weights.txt`.
-   - [ ] `tools/linux/test.sh` (`dotnet test` in a container): rewritten to
+   - [x] `tools/linux/test.sh` (`dotnet test` in a container): rewritten to
      build the port in the container (`bootstrap.py fetch`, `stages
      --stages 1`) and run `tools/compiler-tests.py` and the library's
-     tests with it.
+     tests (`tools/library-tests.py`) with it, in `ubuntu:24.04`.
 
    Scripts and tools that run the C# driver:
 
-   - [ ] `tools/sable_executable.py`, `tools/sable-executable.sh`: drop the
+   - [x] `tools/sable_executable.py`, `tools/sable-executable.sh`: drop the
      C# branch and `build=`/`--build` (above).
-   - [ ] `tools/compiler-tests.py`: its default `sable` (the C# Debug
-     driver's path) becomes `sable_executable.sable("Debug")`, the port's.
-   - [ ] `tools/affected-tests.py`: its CodeGen classes and projects
+   - [x] `tools/compiler-tests.py`: its default `sable` (the C# Debug
+     driver's path) becomes `sable_executable.sable("Debug")`, the port's
+     (with `missing_ok`, so that `--list` and `--weigh` need none built).
+     `tools/library-tests.py` takes the same default.
+   - [x] `tools/affected-tests.py`: its CodeGen classes and projects
      (`PATH_CLASSES`, the class index, `--run`'s `dotnet build` and
      `dotnet test`) become `tests/compiler` files: a change under
      `compiler/src/<Layer>/` reaches `tests/compiler/<layer>/` (CodeGen and
      Driver: `codegen/`, `cli/`, `packages/`), `--run` runs them with
      `compiler-tests.py`; the library modules, doc examples and coverage
-     it prints stay.
-   - [ ] `tools/selfhost/`: the comparisons with the C# go (`compare.py`,
+     it prints stay. Beside the layer's directories, a change to the front
+     or back end reaches a fixed set of files that build the library and
+     the examples (as the C#'s smoke classes did), a runtime file the
+     codegen files that run native code, and the old `PATH_CLASSES` became
+     test files (`examples/` to `example-program-tests.sb`, `tests/corpus/`
+     to the corpus files, ...). `--native` goes: a case says itself
+     whether it runs natively.
+   - [x] `tools/selfhost/`: the comparisons with the C# go (`compare.py`,
      `lspcmp.py`, `cmdcmp.py`, `clicmp.py` with `clicases.toml` and
      `clifixtures/`, `gencmp.py`, `buildcmp.py`, `packagecmp.py`,
      `plugincmp.py`, `netpkgcmp.py`, `toolscmp.py`, `bindgencmp.py`):
      `tests/compiler` is the specification now. `baseline.py` stays, its
-     default compiler the port's release build; `history.tsv` keeps the
-     C# rows, the bar each platform's port is measured against.
-   - [ ] `tools/unicode-tables.py`: drop its second output,
+     default compiler the port's release build (`port-release` in the
+     record); `history.tsv` keeps the C# rows, the bar each platform's
+     port is measured against.
+   - [x] `tools/unicode-tables.py`: drop its second output,
      `src/Sable.Syntax/Generated/UnicodeTables.g.cs`.
-   - [ ] `tools/release/package.sh`: `dotnet publish` and the `cache warm`
-     branch (release.yml's item below).
-   - [ ] `examples/vulkan/generate.sh`: its default `sable` (the C# Debug
+   - [x] `tools/release/package.sh`: `dotnet publish` and the `cache warm`
+     branch (release.yml's item below). `--sable` is required; the port
+     warms the dev profile alone, as it refuses to warm the release one
+     (its programs are compiled whole: "nothing kept to warm").
+   - [x] `examples/vulkan/generate.sh`: its default `sable` (the C# Debug
      driver) through `tools/sable-executable.sh`.
-   - [ ] `tools/conformance/README.md` ("`dotnet build Sable.slnx`"): how
+   - [x] `tools/conformance/README.md` ("`dotnet build Sable.slnx`"): how
      to get the port. The conformance references in .NET
      (`geometry/`, `xmlserializer/`, `xpath/` `reference.cs`, telemetry's
      clef-tool) and `tools/time/dotnet-patterns.cs` stay: they are .NET as
@@ -1346,7 +1374,7 @@ The last C# release is 0.9.3. Then:
    competitor: benchmarks.yml's `compare` and `concurrency`, telemetry.yml's
    clef-tool):
 
-   - [ ] `.github/actions/build-port`: once 0.10.0, the first release of
+   - [x] `.github/actions/build-port`: once 0.10.0, the first release of
      the port, is pinned (`bootstrap.py pin 0.10.0`), builds compiler/ with
      it (`bootstrap.py fetch`, then `sable build --release`, or the dev
      profile, in compiler/) rather than with the C# driver, under the same
@@ -1362,13 +1390,21 @@ The last C# release is 0.9.3. Then:
      `tests/compiler/sil/passes-b-appends.sb` go with `src/`. Its swap step
      stays (as big a build). Every job below that built `src/Sable.Driver` takes
      the port from it (downloads the artifact, or uses the action in
-     workflows of their own).
-   - [ ] ci.yml `test`: "Build" and "Test" (the four C# projects),
+     workflows of their own). Done: the action fetches the pinned release
+     (cached as the bootstrap job caches it) and runs it in compiler/ with
+     `SABLE_LIBRARY_SOURCE` set to the checkout, as stage 1 is built; the
+     workaround is out. On Linux arm64 the artifact's name ends in
+     `-ARM64`, for the test job's arm64 leg (the selfhost job builds there
+     too now).
+   - [x] ci.yml `test`: "Build" and "Test" (the four C# projects),
      "Compiler tests" (the C# Debug driver: the selfhost-tests shards run
      them), "Symbols against the library's interface" (becomes
      `tests/compiler/symbols` on the port with
      `SABLE_LIBRARY_SYMBOLS=interface`) and "Timing tests" go;
-     "Vectorised library code" and "formatted" run the port.
+     "Vectorised library code" and "formatted" run the port. Done: the job
+     waits for the selfhost job and downloads its OS's port; "Symbols
+     against the library's interface" runs `tests/compiler/symbols` on
+     Linux x64.
    - [x] ci.yml `library-tests` (added): the library's own tests,
      `sable test tests/lib/<Module>` for each module of `lib/package.sb`
      in the three modes (default, `SABLE_GENERICS=unspecialised`,
@@ -1377,82 +1413,97 @@ The last C# release is 0.9.3. Then:
      `tools/ci/library-test-weights.txt`. It holds the C#
      `TestRunnerTests.TheLibrarysOwnTestsPass` (the codegen shards, one
      mode), which goes with the codegen job; nothing else need replace it.
-   - [ ] ci.yml `doc-examples`: goes (`library-tests` runs every module's
+   - [x] ci.yml `doc-examples`: goes (`library-tests` runs every module's
      doc examples on the port on each OS), or stays on Linux on the port
      if its pull-request selection (`sable test --affected`) is wanted
-     before `library-tests` learns it.
-   - [ ] ci.yml `selfhost`: "Bodies bound", "SIL after every pass" and
+     before `library-tests` learns it. Gone.
+   - [x] ci.yml `selfhost`: "Bodies bound", "SIL after every pass" and
      "LLVM IR" (held to the C#) go, and `SABLE_REFERENCE`; it builds and
-     uploads the port, and runs the syntax's `--check`.
-   - [ ] ci.yml `selfhost-tests`, `selfhost-browser`, `bootstrap`:
+     uploads the port, and runs the syntax's `--check`. `selfhost-dev` and
+     `selfhost-compare` go with them; the selfhost job gains Linux arm64.
+   - [x] ci.yml `selfhost-tests`, `selfhost-browser`, `bootstrap`:
      unchanged (the bootstrap job is required from step 2).
-   - [ ] ci.yml `codegen` (the C# CodeGen project, 5 shards on 4 OSes,
+   - [x] ci.yml `codegen` (the C# CodeGen project, 5 shards on 4 OSes,
      with Vulkan): goes; `selfhost-tests` holds its cases, `library-tests`
      its `TheLibrarysOwnTestsPass`. VulkanTriangleTests is not
-     moved, so the Vulkan installs go with the job unless it is.
-   - [ ] ci.yml `tsan`, `linux-cross`, `windows-cross`: the port in place
+     moved, so the Vulkan installs go with the job unless it is. Gone,
+     the Vulkan installs with it; the C# `compiler-tests` job too.
+   - [x] ci.yml `tsan`, `linux-cross`, `windows-cross`: the port in place
      of `dotnet build src/Sable.Driver`.
-   - [ ] ci.yml `wasi`, `ios`, `android`: their `dotnet test` of the
+   - [x] ci.yml `wasi`, `ios`, `android`: their `dotnet test` of the
      CodeGen project (WasiTests, MobileTests) becomes
      `compiler-tests.py --filter wasi`/`mobile` on the port
      (`codegen/wasi-tests.sb`, `mobile-tests.sb`, which `requires:` what
-     they need); their `sable test --target` steps run the port.
-   - [ ] ci.yml `vscode`: the extension's freshness tests (below).
-   - [ ] coverage.yml, sparse.yml, telemetry.yml, fuzz.yml `sable-fuzz`,
+     they need); their `sable test --target` steps run the port. Done,
+     with the files as paths rather than `--filter`. The WASI cases are
+     all `skip: not blessed yet` (moved on a machine without wasmtime), so
+     the step runs none until they are blessed where wasmtime is; the
+     browser case is selfhost-browser's. `SABLE_WASI_TESTS` and
+     `SABLE_MOBILE_TESTS`, which only the C# tests read, go.
+   - [x] ci.yml `vscode`: the extension's freshness tests (below).
+   - [x] coverage.yml, sparse.yml, telemetry.yml, fuzz.yml `sable-fuzz`,
      benchmarks.yml `compare`, `concurrency`: `SABLE` is the port (a
      release build for the benchmarks: `sable build --release` in
-     compiler/ with stage 1).
-   - [ ] benchmarks.yml `compiler`: `baseline.py --record` measures the
-     port's release build; the C# rows stop.
-   - [ ] fuzz.yml `parser`, `compiler`, `differential`, `resolver` (the
+     compiler/ with stage 1). Done with `build-port` (the pinned
+     release's release build, not stage 1's); benchmarks.yml and fuzz.yml,
+     whose jobs share a runner OS, have a `build` job of their own whose
+     artifact the others download.
+   - [x] benchmarks.yml `compiler`: `baseline.py --record` measures the
+     port's release build; the C# rows stop. It downloads the `build`
+     job's port.
+   - [x] fuzz.yml `parser`, `compiler`, `differential`, `resolver` (the
      C# projects' `Category=Fuzz` tests) and `coverage` (libfuzzer-dotnet
      on the C# assemblies): go, until the fuzzers are `@fuzz` targets of
-     the compiler run by `sable fuzz`.
-   - [ ] release.yml: the `csharp` choice goes: the input, the `COMPILER`
+     the compiler run by `sable fuzz`. With them go the inputs they took
+     (`only`, the seed and the scales).
+   - [x] release.yml: the `csharp` choice goes: the input, the `COMPILER`
      variable and the `if:`s on it, `setup-dotnet`, the csproj branch of
      the version job, and `package.sh`'s `dotnet publish` and `cache warm`
      branch (`--sable` becomes the only way; the port's `sable cache warm
      --into` writes the prebuilt entries, and it reads them from `cache/`
      beside the compiler).
-   - [ ] compiler-tests.yml: follows `build-port`.
+   - [x] compiler-tests.yml: follows `build-port`.
 
    Editors:
 
-   - [ ] `editors/vscode/src/sable.js`: in the repository, the server is
+   - [x] `editors/vscode/src/sable.js`: in the repository, the server is
      `compiler/target/<release|dev>/sable`, not
      `src/Sable.Driver/bin/<configuration>/net11.0/sable`.
-   - [ ] `editors/vscode/src/freshness.js`: the sources it watches are
+   - [x] `editors/vscode/src/freshness.js`: the sources it watches are
      `compiler/src/**/*.sb` (with `lib/` and `runtime/`, which the port
      embeds), and the rebuild is `sable build --release` in `compiler/`
      with the port itself (or `sable` on PATH when there is none yet),
-     not `dotnet build src/Sable.Driver`.
-   - [ ] `editors/vscode/test/extension.test.js` (603-690): the freshness
+     not `dotnet build src/Sable.Driver`. The port is run from a copy in a
+     temporary directory, as the build replaces it (Windows cannot write
+     over a running program).
+   - [x] `editors/vscode/test/extension.test.js` (603-690): the freshness
      test's repository is `compiler/package.sb` and `compiler/src/main.sb`,
      and its stand-in for `dotnet` a stand-in `sable` that records `build
      --release`.
-   - [ ] `editors/vscode/README.md` (38-42): the same.
+   - [x] `editors/vscode/README.md` (38-42): the same.
 
    Documents:
 
-   - [ ] README.md (150-157, "with the .NET 11 SDK", `dotnet publish`):
+   - [x] README.md (150-157, "with the .NET 11 SDK", `dotnet publish`):
      building from source is `bootstrap.py fetch` and `stages --stages 1`,
      or `sable build --release` in compiler/ with any released `sable`.
-   - [ ] CONTRIBUTING.md: the layout (`src/`, the C# test projects,
+   - [x] CONTRIBUTING.md: the layout (`src/`, the C# test projects,
      `tools/Sable.*`), building and testing (`dotnet build`, `dotnet
      test`, the CodeGen shards and weights), "Releasing" (`<Version>` in
      `Sable.Driver.csproj` becomes `CompilerIdentity.version`), "New
      diagnostics get a code in" (`compiler/src/Syntax/ErrorCodes.txt`),
      "The syntax tree" (Roslyn's red/green trees: the port's
      Sable.Syntax ones).
-   - [ ] AGENTS.md: the opening ("The compiler is C# (.NET 11)"),
+   - [x] AGENTS.md: the opening ("The compiler is C# (.NET 11)"),
      "Building and testing" (the port's commands; `nice` and `-m:2` for
      `sable -j 2`), the syntax line (above), "run unfiltered the CodeGen
      test classes" (the `tests/compiler` files), "Native tests
      (`SABLE_TEST_NATIVE=all`)" (the `agree: interpret` directive),
      "The library's interface" (`LibrarySymbolsTests`, `LibrarySourceTests`,
      `BuildCacheTests.AWarmBuildParsesNoFileOfTheStandardLibrary`: their
-     successors, below).
-   - [ ] docs/05-toolchain.md, docs/06-runtime-and-stdlib.md,
+     successors, below). Their successors are not written yet (#691):
+     AGENTS.md says so.
+   - [x] docs/05-toolchain.md, docs/06-runtime-and-stdlib.md,
      docs/02-memory-model.md, docs/03-type-system.md, docs/07-references.md,
      spec/SYNTAX.md, spec/lexical.md: a `src/.../X.cs` they cite becomes
      the port's `compiler/src/.../X.sb`; a statement about the C# (".NET
@@ -1461,8 +1512,9 @@ The last C# release is 0.9.3. Then:
      a note at its top that its paths are the C# compiler's, at tag
      v0.9.3. docs/selfhost.md becomes the port's history the same way; this
      checklist, "The library inside the compiler" and "Bootstrapping" stay
-     current.
-   - [ ] Comments that cite a C# file (`compiler/src/**` throughout, as
+     current. The C# test classes the documents name (`IncrementalTests`,
+     `TomlAgreementTests`, ...) are left as names, read against the tag.
+   - [x] Comments that cite a C# file (`compiler/src/**` throughout, as
      the port is the C# "method for method", `lib/Sable.Core/GenericType.sb`,
      `runtime/symbols.c`, `tools/gdb/sable_gdb.py`, `tools/lldb/sable_lldb.py`):
      left as they are, read against tag v0.9.3, which the note in
@@ -1565,10 +1617,10 @@ To be done after the deletion, each in its issue:
 
 ## The library inside the compiler
 
-The C# driver carries lib/, the runtime's C and the diagnostics' docs as .NET
-resources. The Sable compiler carries them with `#embed` (spec/SYNTAX.md
-§21.1), which the C# compiler implements so that the Sable one can be built
-by it:
+The compiler carries lib/, the runtime's C and the diagnostics' docs with
+`#embed` (spec/SYNTAX.md §21.1; the C# driver carried them as .NET
+resources, and implemented `#embed` so that the Sable compiler could be
+built by it):
 
 ```sable
 let library = #embed(directory: "../../lib", matching: "**/*.sb")     // [(path: String, text: String)]
@@ -1581,11 +1633,7 @@ in its SIL, and nothing is read at run time. A build is keyed by what each
 file embeds as well as by its text (`EmbeddedFiles.Fingerprint`). Not yet:
 bytes rather than text (no file the compiler carries needs them), and
 `#embed` in a file of the standard library itself, which is no file on disk
-inside the compiler (S3690). The C# `sable check` of a package reports
-S3690 for every `#embed` in it (its files are parsed with no directory,
-where `sable build` gives them theirs), so `sable check` in `compiler/`
-fails on `NativeBuild.sb`, `LibraryTiers.sb` and `Library.sb` while the build
-succeeds.
+inside the compiler (S3690).
 
 ## The baseline
 
@@ -1595,10 +1643,12 @@ succeeds.
 a body edit and an interface edit in a 30-package workspace
 (tools/incremental), and with `--lsp` the language server's latencies
 (tools/lsp-bench.py, `--server` for any compiler's). By default it measures
-the C# driver as it is released (Release, ReadyToRun, self-contained), and
-`--record` appends to `benchmarks/selfhost/history.tsv`, where the Sable
-compiler's rows are compared with the C# one's of the same platform. The
-*Benchmarks* workflow's `compiler` job records the C# compiler's on each run.
+the compiler's release build (`compiler/target/release/sable`, recorded as
+`port-release`), and `--record` appends to
+`benchmarks/selfhost/history.tsv`, where its rows are compared with the C#
+one's of the same platform (`csharp-r2r`, the C# as it was released, up to
+0.9.3, kept as the bar). The *Benchmarks* workflow's `compiler` job records
+the compiler's on each run.
 
 ### The port's release build (#666)
 

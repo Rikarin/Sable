@@ -2,18 +2,14 @@
 # is the same for Python), sourced with the repository's root in $root:
 #
 #     . "$root/tools/sable-executable.sh"
-#     sable=$(sable_executable Release --build)
+#     sable=$(sable_executable Release)
 #
-#     sable_executable [Debug|Release] [--build [<directory>]] [--missing-ok]
+#     sable_executable [Debug|Release] [--missing-ok]
 #
 # prints, in order of choice:
 #
 # 1. $SABLE, if it is set;
-# 2. else, while src/ is there, the C# driver: src/Sable.Driver's build of
-#    the configuration (Debug by default), built first with --build (into
-#    <directory> if given, rather than its bin/; what the build says is
-#    shown only if it fails);
-# 3. else the compiler in Sable, compiler/target/<profile>/sable: the
+# 2. else the compiler in Sable, compiler/target/<profile>/sable: the
 #    release profile's for Release, the dev profile's for Debug, else the
 #    other's.
 #
@@ -22,19 +18,10 @@
 
 sable_executable() {
     _sable_configuration=Debug
-    _sable_build=
-    _sable_output=
     _sable_missing_ok=
     while [ $# -gt 0 ]; do
         case $1 in
             Debug | Release) _sable_configuration=$1 ;;
-            --build)
-                _sable_build=1
-                case ${2:-} in
-                    '' | -*) ;;
-                    *) _sable_output=$2; shift ;;
-                esac
-                ;;
             --missing-ok) _sable_missing_ok=1 ;;
             *) echo "sable_executable: unknown argument '$1'" >&2; return 2 ;;
         esac
@@ -44,27 +31,6 @@ sable_executable() {
     if [ -n "${SABLE:-}" ]; then
         printf '%s\n' "$SABLE"
         return 0
-    fi
-
-    if [ -d "$root/src/Sable.Driver" ]; then
-        if [ -n "$_sable_build" ]; then
-            # Quiet unless it fails: then what it said, on standard error.
-            if ! _sable_log=$(dotnet build "$root/src/Sable.Driver" -m:2 -c "$_sable_configuration" ${_sable_output:+-o "$_sable_output"} -v quiet -nologo 2>&1); then
-                printf '%s\n' "$_sable_log" >&2
-                return 1
-            fi
-            if [ -n "$_sable_output" ]; then
-                printf '%s\n' "$_sable_output/sable"
-                return 0
-            fi
-        fi
-        _sable_found="$root/src/Sable.Driver/bin/$_sable_configuration/net11.0/sable"
-        if [ -e "$_sable_found" ] || [ -n "$_sable_missing_ok" ]; then
-            printf '%s\n' "$_sable_found"
-            return 0
-        fi
-        echo "no C# driver at $_sable_found: build Sable.slnx first, or set SABLE" >&2
-        return 1
     fi
 
     case $_sable_configuration in

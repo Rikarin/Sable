@@ -17,7 +17,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$root/tools/sable-executable.sh"
-sable="$(sable_executable Release --build)"
+sable="$(sable_executable Release)"
 
 cores="$(getconf _NPROCESSORS_ONLN)"
 "$sable" bench "$root/benchmarks/concurrency" --launches 1 \

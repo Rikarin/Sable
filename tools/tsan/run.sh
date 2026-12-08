@@ -11,7 +11,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$root/tools/sable-executable.sh"
-sable="$(sable_executable Debug --build)"
+sable="$(sable_executable Debug)"
 
 cc="${CC:-clang}"
 out="$(mktemp -d)"

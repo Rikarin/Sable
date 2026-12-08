@@ -19,8 +19,8 @@ one unit after another. A unit that cannot run is skipped and named with its
 reason (SKIPS below), never passed in silence.
 
 Options:
-    --sable <binary>  the `sable` that runs them (default: $SABLE, or the C#
-                      driver's Debug build)
+    --sable <binary>  the `sable` that runs them (default: $SABLE, else
+                      compiler/target/dev/sable, else the release one's)
     --modes <list>    the modes, comma-separated (default: all four)
     --shard <i>/<n>   only the units of the i-th of n shards (1 to n), split
                       as tools/compiler-tests.py --shard splits its files:

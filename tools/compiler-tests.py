@@ -8,12 +8,13 @@
 A test file is Sable source under tests/compiler/ with directives in `//@`
 comments that say which command runs it, and its expected output in a sibling
 `.out` file (or in `//!` claims beside the lines). tests/compiler/README.md
-says the format. Because a test runs a binary rather than a library, the same
-tests hold the C# driver and the compiler written in Sable.
+says the format. A test runs a binary rather than a library: the compiler
+written in Sable, as built or released.
 
 Options:
-    --sable <binary>  the `sable` that runs the tests (default: the C#
-                      driver's Debug build, or $SABLE)
+    --sable <binary>  the `sable` that runs the tests (default: $SABLE, else
+                      compiler/target/dev/sable, else the release one's:
+                      tools/sable_executable.py)
     --jobs <n>        cases run at once (default: the processor count)
     --filter <text>   only the cases whose name ('<file>::<case>') contains
                       the text; repeatable, any of them
@@ -56,6 +57,9 @@ import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(os.path.join(ROOT, "tools"))
+import sable_executable  # noqa: E402
+
 DEFAULT_PATHS = ["tests/compiler"]
 CASE_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 DIRECTIVE = re.compile(r"^\s*//@\s*([a-z-]+)\s*(?::\s*(.*?))?\s*$")
@@ -1763,10 +1767,7 @@ def weigh(records, out=WEIGHTS, header=WEIGHTS_HEADER):
 
 
 def default_sable():
-    if os.environ.get("SABLE"):
-        return os.environ["SABLE"]
-    exe = ".exe" if os.name == "nt" else ""
-    return os.path.join(ROOT, "src", "Sable.Driver", "bin", "Debug", "net11.0", "sable" + exe)
+    return sable_executable.sable("Debug", missing_ok=True)
 
 
 def main(argv):

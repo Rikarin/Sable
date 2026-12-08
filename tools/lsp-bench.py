@@ -307,7 +307,7 @@ def main():
     sites = int(argument("--sites", 24))
     seed = int(argument("--seed", 1))
     keep = "--keep" in sys.argv
-    server_path = argument("--server", None) or sable_executable.sable("Release", build=True)
+    server_path = argument("--server", None) or sable_executable.sable("Release")
 
     root = pathlib.Path(tempfile.gettempdir()) / "sable-lsp-bench" / uuid.uuid4().hex
     lines = generate(root, files)

@@ -25,7 +25,7 @@ cd "$root"
 thresholds="tools/stdlib-coverage.thresholds"
 
 . tools/sable-executable.sh
-executable=$(sable_executable Debug --build)
+executable=$(sable_executable Debug)
 sable=("$executable")
 
 if [[ $# -gt 0 ]]; then

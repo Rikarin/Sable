@@ -96,7 +96,7 @@ def rid():
         return "osx-arm64"
     if system == "Windows" and x64:
         return "win-x64"
-    fail(f"there is no release of sable for {system} on {machine}: build compiler/ with the C# compiler (CONTRIBUTING.md)")
+    fail(f"there is no release of sable for {system} on {machine}: build compiler/ with a sable of your own (stages --bootstrap <sable>)")
 
 
 def read_pin():

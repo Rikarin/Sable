@@ -1,12 +1,12 @@
 # The compiler's tests
 
 Each test here runs a `sable` binary and compares what it prints with what is
-expected. The tests are the compiler's specification, not one compiler's:
-they hold the C# driver (`src/`) and the compiler written in Sable
-(`compiler/`) to the same text (#496).
+expected. The tests are the compiler's specification: they held the C#
+compiler (up to 0.9.3) and the compiler written in Sable (`compiler/`) to
+the same text, and hold the latter now (#496).
 
 ```bash
-python -I tools/compiler-tests.py                         # all, with the C# Debug driver
+python -I tools/compiler-tests.py                         # all, with compiler/target/dev/sable (or $SABLE)
 python -I tools/compiler-tests.py --sable compiler/target/dev/sable.exe tests/compiler/syntax
 python -I tools/compiler-tests.py --filter expressions    # cases whose name holds the text
 python -I tools/compiler-tests.py --bless tests/compiler/syntax/lexer.sb   # write the .out
@@ -28,10 +28,10 @@ status 134 from both.
 
 ## In CI
 
-CI runs these tests on the compiler in Sable, as they will be its only
-tests once the C# is gone. `ci.yml`'s selfhost job builds it (`--release`)
-on Linux, macOS and Windows and uploads it; its selfhost-tests job runs the
-tests on it in shards, a job each, on each OS:
+CI runs these tests on the compiler. `ci.yml`'s selfhost job builds it
+with the pinned release (`--release`) on Linux, macOS and Windows and
+uploads it; its selfhost-tests job runs the tests on it in shards, a job
+each, on each OS:
 
 ```bash
 python -I tools/compiler-tests.py --sable compiler/target/release/sable --shard 2/3 --nightly skip

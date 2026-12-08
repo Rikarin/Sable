@@ -1,6 +1,7 @@
 # Working on Sable: notes for coding agents
 
-Sable is a Swift-like language. The compiler is C# (.NET 11) emitting LLVM IR;
+Sable is a Swift-like language. The compiler is Sable (`compiler/`, built by
+the released compiler `tools/bootstrap/release.txt` pins) emitting LLVM IR;
 the runtime is C (`runtime/`); the standard library is Sable (`lib/`).
 [CONTRIBUTING.md](CONTRIBUTING.md) has the layout and the commands; this file
 is what to hold to while changing things.
@@ -19,7 +20,8 @@ is what to hold to while changing things.
   (and in other modules); extend it rather than add a rival.
 - **Every library module is core or an extension,** listed in
   `lib/package.sb` (docs/06 §6.4). A core module never imports an extension,
-  even through another (S3239, `LibraryTierTests`); a new module gets a tier.
+  even through another (S3239, which `sable check lib` reports); a new
+  module gets a tier.
 - **Debug builds stay specialised by default;** unspecialised generics
   (`SABLE_GENERICS=unspecialised`) are tested, not the default.
 - Data from official sources (test vectors, RFCs, specs) may be downloaded
@@ -30,11 +32,14 @@ is what to hold to while changing things.
 ## Building and testing
 
 ```bash
-dotnet build Sable.slnx -m:2
-dotnet test Sable.slnx --filter "Category!=Fuzz&Category!=Timing"
-src/Sable.Driver/bin/Debug/net11.0/sable test tests/lib/Sable.Core
-src/Sable.Driver/bin/Debug/net11.0/sable test --doc lib/Sable.Core
-src/Sable.Driver/bin/Debug/net11.0/sable fmt --check lib tests/lib examples tools/fuzz compiler/src
+python -I tools/bootstrap/bootstrap.py fetch               # the pinned release
+python -I tools/bootstrap/bootstrap.py stages --stages 1   # compiler/ built by it
+(cd compiler && nice ../target/stages/stage1/sable -j 2 build)   # then by itself
+export SABLE=$PWD/compiler/target/dev/sable
+python -I tools/compiler-tests.py tests/compiler/codegen/arc-tests.sb
+$SABLE test tests/lib/Sable.Core
+$SABLE test --doc lib/Sable.Core
+$SABLE fmt --check lib tests/lib examples tools/fuzz compiler/src
 tools/stdlib-coverage.sh Sable.Core
 ```
 
@@ -42,22 +47,24 @@ tools/stdlib-coverage.sh Sable.Core
 - A library test module is run in three modes: default,
   `SABLE_GENERICS=unspecialised`, and `SABLE_CHECK_SHARED=1` for anything that
   stores references (docs/02 §2.7).
-- After changing `compiler/src/Syntax/Syntax.xml`, regenerate with
-  `dotnet run --project tools/Sable.Syntax.Generator` (the C# and the
-  compiler's files), or `sable run tools/syntax/generate.sb` (the compiler's
-  alone). A new kind or code goes in `SyntaxKind.cs` or `Diagnostics.cs`
-  and needs the former, which writes `SyntaxKinds.txt` and `ErrorCodes.txt`.
-- Before calling a change done, run unfiltered the CodeGen test classes it
+- After changing a file of `compiler/src/Syntax/` that is not Sable
+  (`Syntax.xml`, `SyntaxKinds.txt`, `ErrorCodes.txt`), run `sable run
+  tools/syntax/generate.sb`. A new kind or code is a line in
+  `SyntaxKinds.txt` or `ErrorCodes.txt`, its number the next free one of its
+  range, never reused.
+- A change to `lib/` or `runtime/` is seen by the compiler only once it is
+  built again: it embeds them.
+- Before calling a change done, run unfiltered the `tests/compiler` files it
   can touch and every test whose expected text or messages it changed (grep
   `tests/` for the old text). Selected tests alone have let red changes in.
-  `tools/affected-tests.py` prints which classes, library modules (in the
-  three modes), doc examples and coverage a branch's change reaches, and
-  `--run` runs them: start there rather than with a whole project, and add
-  what it cannot know (the old text's tests).
-- Native tests (`SABLE_TEST_NATIVE=all`) build the program and compare it with
-  the SIL interpreter; both must agree.
-- The machine may be shared: `nice`, `dotnet build -m:2`, one test run at a
-  time, never the fuzzers except short bounded smoke runs.
+  `tools/affected-tests.py` prints which `tests/compiler` files, library
+  modules (in the three modes), doc examples and coverage a branch's change
+  reaches, and `--run` runs them: start there rather than with a whole
+  directory, and add what it cannot know (the old text's tests).
+- A case with `agree: interpret` builds the program natively and runs it in
+  the SIL interpreter too; both must agree.
+- The machine may be shared: `nice`, `sable -j 2`, one test run at a time,
+  never the fuzzers except short bounded smoke runs.
 
 ## Tests
 
@@ -92,8 +99,10 @@ tools/stdlib-coverage.sh Sable.Core
 New library code must stay usable from the library's interface
 (docs/05 §5.4): a generator, `lazy`, `comptime`, inline layout, hidden `some`
 or an attribute of its own in `lib/` makes the whole library fall back to
-source. `LibrarySymbolsTests`, `LibrarySourceTests` and
-`BuildCacheTests.AWarmBuildParsesNoFileOfTheStandardLibrary` catch it.
+source. The C# compiler's `LibrarySymbolsTests`, `LibrarySourceTests` and
+`BuildCacheTests.AWarmBuildParsesNoFileOfTheStandardLibrary` caught it;
+their successors, `tests/compiler` cases, are #691: until they land, check
+a build with `-v` parses no file of the library.
 
 ## Platforms
 
@@ -148,11 +157,11 @@ of CI each. Several issues go to master through one pull request:
 
 ## CI
 
-`ci.yml` (every platform, sharded CodeGen tests, the compiler in Sable and
-its sharded `tests/compiler`, the library's tests and doc examples on it in
-the three modes on Linux, macOS and Windows (`tools/library-tests.py`,
-sharded), WASI, the VS Code extension, the NumPy conformance job) runs on
-every push to master and every pull request.
+`ci.yml` (the compiler built on every platform by the pinned release, its
+sharded `tests/compiler`, the library's tests and doc examples on it in the
+three modes on Linux, macOS and Windows (`tools/library-tests.py`,
+sharded), the bootstrap, WASI, iOS, Android, the VS Code extension, the
+NumPy conformance job) runs on every push to master and every pull request.
 `coverage.yml` (the thresholds), `benchmarks.yml` (the comparison tables),
 `compiler-tests.yml` (the `tests/compiler` cases marked `nightly`) and
 `fuzz.yml` run nightly at 04:00 UTC on master. All can be

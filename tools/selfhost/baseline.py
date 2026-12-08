@@ -22,15 +22,17 @@ resident set, or working set on Windows) on what a user waits for:
     lsp-*               with --lsp, tools/lsp-bench.py's latencies, from its
                         output (milliseconds only)
 
-The compiler is the one given, or the C# driver published as it is released
-(Release, ReadyToRun, self-contained) into a scratch directory. Each measure
-is run --runs times (default 3) and the fastest kept, with its memory.
+The compiler is the one given, or the release build of compiler/
+(compiler/target/release/sable, `sable build --release` in compiler/; $SABLE
+if it is set: tools/sable_executable.py). Each measure is run --runs times
+(default 3) and the fastest kept, with its memory.
 
 --record appends a row per measure to benchmarks/selfhost/history.tsv: the
 date, the commit (`+` for uncommitted changes), which compiler, the OS and
-architecture, the measure, milliseconds and peak megabytes. The Sable
-compiler's rows are compared with the C# one's of the same OS: no slower and
-no bigger (#496, "No slower, no bigger").
+architecture, the measure, milliseconds and peak megabytes. The compiler's
+rows are compared with the C# one's of the same OS (csharp-r2r, the C#
+compiler as it was released until 0.9.3, kept as the bar): no slower and no
+bigger (#496, "No slower, no bigger").
 """
 
 import argparse
@@ -47,6 +49,9 @@ import threading
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tools"))
+import sable_executable  # noqa: E402
+
 HISTORY = ROOT / "benchmarks" / "selfhost" / "history.tsv"
 HEADER = "date\tcommit\tcompiler\tplatform\tmeasure\tms\tpeak_mb\n"
 MODULES = ["Sable.Core", "Sable.Collections", "Sable.Text", "Sable.Serialize", "Sable.Net.Http"]
@@ -56,20 +61,6 @@ def commit():
     head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     return head + ("+" if dirty else "")
-
-
-def rid():
-    machine = platform.machine().lower()
-    arch = "arm64" if machine in ("arm64", "aarch64") else "x64"
-    system = {"Windows": "win", "Darwin": "osx", "Linux": "linux"}[platform.system()]
-    return f"{system}-{arch}"
-
-
-def publish(directory):
-    """The C# driver as release.yml packages it: Release, ReadyToRun, self-contained."""
-    subprocess.run(["dotnet", "publish", str(ROOT / "src" / "Sable.Driver"), "-c", "Release", "-r", rid(), "--self-contained",
-                    "-p:PublishReadyToRun=true", "-m:2", "-o", str(directory), "--nologo", "-v", "quiet"], check=True)
-    return str(directory / ("sable.exe" if os.name == "nt" else "sable"))
 
 
 def peak_of_windows(handle):
@@ -219,8 +210,8 @@ def measure_all(measures, scratch, lsp):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--compiler", help="the sable to measure (default: the C# driver published as released)")
-    parser.add_argument("--name", help="what the compiler is called in the record (default: csharp-r2r, or the file's name)")
+    parser.add_argument("--compiler", help="the sable to measure (default: compiler/target/release/sable)")
+    parser.add_argument("--name", help="what the compiler is called in the record (default: port-release, or the given file's name)")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--lsp", action="store_true", help="also measure the language server with tools/lsp-bench.py")
     parser.add_argument("--record", action="store_true", help="append the results to benchmarks/selfhost/history.tsv")
@@ -229,8 +220,8 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="sable-baseline-") as directory:
         scratch = pathlib.Path(directory)
-        sable = options.compiler or publish(scratch / "sable")
-        name = options.name or ("csharp-r2r" if options.compiler is None else pathlib.Path(options.compiler).stem)
+        sable = options.compiler or sable_executable.sable("Release")
+        name = options.name or ("port-release" if options.compiler is None else pathlib.Path(options.compiler).stem)
         measures = Measures(sable, options.runs, options.names)
         measure_all(measures, scratch, options.lsp)
 

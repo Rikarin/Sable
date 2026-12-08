@@ -40,7 +40,7 @@ run. Being slower never does. Rust and C trap on integer overflow and check
 bounds, as Sable does; Go checks bounds but wraps on overflow.
 
 A name is 'map-int', or 'library/sort' where two sets have one. SABLE names
-the `sable` to use (else tools/sable_executable.py's, built); RUSTC, CC and GO the other
+the `sable` to use (else tools/sable_executable.py's); RUSTC, CC and GO the other
 compilers. A compiler that is not there leaves its column empty, unless
 --require (a comma-separated list: dotnet,rust,c,go) has it. --markdown appends
 the tables to a file, as for $GITHUB_STEP_SUMMARY.
@@ -427,7 +427,7 @@ def main():
         scratch = pathlib.Path(scratch)
         tools = {language: path for language, path in found.items() if path}
         # As a path from here: the benchmarks are run from elsewhere.
-        tools["sable"] = pathlib.Path(sable_executable.sable("Release", build=True, output=scratch / "compiler"))
+        tools["sable"] = pathlib.Path(sable_executable.sable("Release"))
         if "dotnet" in tools:
             tools["dotnet"] = build_dotnet(DOTNET, scratch / "dotnet", "Benchmarks")
 

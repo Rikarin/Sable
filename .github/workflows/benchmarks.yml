@@ -37,22 +37,41 @@ defaults:
     shell: bash
 
 env:
+  # .NET is a competitor here, not the compiler: the benchmarks' .NET ports.
   DOTNET_NOLOGO: "1"
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
 
 jobs:
+  # The compiler's release build on each OS (.github/actions/build-port), as
+  # ci.yml tests it: what the jobs below measure, downloaded.
+  build:
+    name: The compiler (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/build-port
+
   # In four shards, each on its own runner (compare.py --shard): one runner no
   # longer measured every benchmark in the job's two hours. A row's times are
   # of one runner, so compare within a row, not between shards.
   compare:
     name: Sable against .NET, Rust, C and Go (${{ matrix.shard }} of 4)
-    if: ${{ inputs.only != 'compiler' }}
+    needs: build
+    if: ${{ !cancelled() && inputs.only != 'compiler' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
+    env:
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable
     steps:
       - uses: actions/checkout@v4
 
@@ -75,13 +94,17 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang libmsquic
 
-      - name: Build the compiler
-        run: dotnet build src/Sable.Driver -c Release
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-Linux
+          path: compiler/target/release
+
+      - name: The compiler
+        run: chmod +x "$SABLE"
 
       - name: Compare
         id: compare
         env:
-          SABLE: src/Sable.Driver/bin/Release/net11.0/sable
           SAMPLES: ${{ inputs.samples || '15' }}
         run: tools/bench/compare.py --samples "$SAMPLES" --shard "${{ matrix.shard }}/4" --require dotnet,rust,c,go --markdown benchmarks.md
 
@@ -129,9 +152,12 @@ jobs:
   # implemented") reads the numbers.
   concurrency:
     name: Tasks against .NET, Go and Swift
-    if: ${{ inputs.only != 'compiler' }}
+    needs: build
+    if: ${{ !cancelled() && inputs.only != 'compiler' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable
     steps:
       - uses: actions/checkout@v4
 
@@ -149,13 +175,17 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang
 
-      - name: Build the compiler
-        run: dotnet build src/Sable.Driver -c Release
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-Linux
+          path: compiler/target/release
+
+      - name: The compiler
+        run: chmod +x "$SABLE"
 
       - name: Compare
         id: compare
         env:
-          SABLE: src/Sable.Driver/bin/Release/net11.0/sable
           REQUIRE: dotnet,go
         run: tools/bench/concurrency.sh 2>&1 | tee concurrency.txt
 
@@ -178,13 +208,16 @@ jobs:
           path: concurrency.txt
 
   # The compiler's own time and memory on each OS (tools/selfhost/baseline.py):
-  # the C# as released (ReadyToRun), the baseline the compiler written in
-  # Sable may not be slower or bigger than (#703, docs/selfhost.md), and
-  # the compiler in Sable's release build beside it, as ci.yml tests it
-  # (.github/actions/build-port, #666). Its rows are the run's summary and
-  # its artifact, in benchmarks/selfhost/history.tsv's columns (#707).
+  # its release build, as ci.yml tests it (.github/actions/build-port, #666),
+  # measured against the C# compiler's rows in
+  # benchmarks/selfhost/history.tsv (csharp-r2r, the C# as released until
+  # 0.9.3), the baseline it may not be slower or bigger than (#703,
+  # docs/selfhost.md). Its rows are the run's summary and its artifact, in
+  # history.tsv's columns (#707).
   compiler:
     name: The compiler's time and memory (${{ matrix.os }})
+    needs: build
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -200,26 +233,27 @@ jobs:
         with:
           python-version: "3.13"
 
-      # Sets up .NET and clang, and builds the compiler in Sable's release
-      # build with the C# driver.
-      - uses: ./.github/actions/build-port
-
-      - name: Install lld
+      - name: Install clang and lld
         if: runner.os == 'Linux'
-        run: sudo apt-get install -y -qq lld
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld
 
-      - name: Measure the C#
-        run: python -I tools/selfhost/baseline.py --lsp --record 2>&1 | tee compiler.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-${{ runner.os }}
+          path: compiler/target/release
 
-      - name: Measure the compiler in Sable
-        if: ${{ !cancelled() }}
-        run: python -I tools/selfhost/baseline.py --compiler "$PORT" --name port-release --lsp --record 2>&1 | tee -a compiler.txt
+      - name: Measure the compiler
+        run: |
+          chmod +x "$PORT"
+          python -I tools/selfhost/baseline.py --compiler "$PORT" --name port-release --lsp --record 2>&1 | tee compiler.txt
 
       - name: Report
         if: ${{ !cancelled() }}
         run: |
           {
-            echo "### The compiler's time and memory on ${{ matrix.os }} (the C#, ReadyToRun, and the compiler in Sable's release build)"
+            echo "### The compiler's time and memory on ${{ matrix.os }} (its release build)"
             echo
             echo '```'
             cat compiler.txt

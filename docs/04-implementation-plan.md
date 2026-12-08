@@ -1,5 +1,9 @@
 # 4. Implementation Plan
 
+> The plan was carried out by the C# compiler, deleted after 0.10.0 (#496).
+> The paths and test classes below are the C# compiler's, at tag v0.9.3;
+> the compiler is now `compiler/`, in Sable (docs/selfhost.md).
+
 Seven phases. Roughly 30 months to a self-hosted 1.0 with 2–4 engineers, or
 proportionally longer solo. Each phase ends in a **shippable artifact** and a
 **go/no-go decision** — the plan is designed so that stopping after any phase

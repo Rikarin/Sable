@@ -2,8 +2,10 @@
 
 The official test data for what the library implements, run against it. The
 data is not in the repository: download it, unpack each suite in a directory of
-its own, and give that directory to the suite's script, from a built tree
-(`dotnet build Sable.slnx`; `SABLE` may name another compiler's command).
+its own, and give that directory to the suite's script, from a tree with the
+compiler built (`sable build --release` in `compiler/`, with a released `sable`
+or `python -I tools/bootstrap/bootstrap.py fetch`'s; `SABLE` may name another
+compiler's command).
 
 ```bash
 python3 -I tools/conformance/crypto/run.py data/

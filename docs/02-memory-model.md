@@ -642,8 +642,8 @@ thread that came by the object properly — a lock, a queue, an actor's hand-ove
 — sees it.
 
 Every way a reference is put where another thread may find it keeps it
-(`ShareStores`, src/Sable.SIL, over the code as it is built; after every pass,
-so nothing is stored later):
+(`ShareStores`, compiler/src/SIL/ShareStores.sb, over the code as it is
+built; after every pass, so nothing is stored later):
 
 - *A store* into an object's field, an array's element or an existential's box,
   by an address whose owner the code shows, shares the value first, if the

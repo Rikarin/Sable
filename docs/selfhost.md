@@ -1188,9 +1188,11 @@ Windows.
 
 The released compiler carries its own library and runtime (the C#'s as
 .NET resources, the port's as `#embed` constants). Up to 0.9.2 neither can
-be told to read the repository's instead, so stage 1 is compiler/ built
-against the pinned release's lib/: compiler/ can use only the library and
-the language of that release. After 0.9.2 both compilers take
+be told to read the repository's instead, and against its own lib/ 0.9.2
+cannot build compiler/: its `Sable.Syntax` generator refuses the slots of
+`SyntaxNode` that `Sable.g.sb` has (S3232), its library lacks what
+compiler/ uses of it (`GreenNode.value`, `Char.isXidStart`, ...), and its
+language lacks `#embed`. After 0.9.2 both compilers take
 `SABLE_LIBRARY_SOURCE=<root>` (docs/05 §5.4, "The library of a checkout"):
 they read `<root>/lib/**` and `<root>/runtime/*` from disk, under the names
 the embedded copies have, in place of those (one place decides it in each,
@@ -1198,10 +1200,16 @@ the embedded copies have, in place of those (one place decides it in each,
 `compiler/src/Symbols/LibrarySource.sb`), use the library's source rather
 than its built interface (as `SABLE_LIBRARY_SYMBOLS=source`), and hash those
 files into the compiler's identity, so nothing cached from the bundled
-library is used. `bootstrap.py stages` sets it to the checkout for stage 1
-when the bootstrap compiler reads it (it asks: `sable --version` under a
-root that is not there fails on one that does, 0.9.2 ignores it), which lifts the library limit
-(not the language's): compiler/ is then built against the checkout's lib/.
+library is used; the library's generators (`lib/*/generators/`) are among
+them. `bootstrap.py stages` sets it to the checkout for stage 1, and
+refuses a bootstrap compiler that does not read it (it asks: `sable
+--version` under a root that is not there fails on one that does, 0.9.2
+ignores it). That lifts the library limit, not the language's: compiler/
+is built against the checkout's lib/, but can use only the language of the
+pinned release. The first release that can be pinned is the last C# one,
+0.9.3, tagged from a master that has `SABLE_LIBRARY_SOURCE` and every
+change to the C# that compiler/ and lib/ need: it can when, with it,
+`SABLE_LIBRARY_SOURCE=<checkout> sable check` in compiler/ has no error.
 Stages 2 and 3 run without it: stage 1 embeds the checkout's lib/ and
 runtime/, and builds with them.
 

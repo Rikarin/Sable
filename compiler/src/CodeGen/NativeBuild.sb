@@ -189,59 +189,52 @@ let gdbPluginLines: String = gdbPlugin.replacing("\r\n", with: "\n").replacing("
 /// Optimisation is '-O2' unless a profile says otherwise: the IR is written
 /// for clarity, every slot an 'alloca', and LLVM's own passes make it fast.
 public struct NativeBuild {
-    static var runtimeFileList: (name: String, text: String)[>..]? = none
+    /// The runtime's files, and its whole source, made once by whichever
+    /// thread asks first (the C#'s Lazy).
+    static let runtimeFileList: OnceCell<(name: String, text: String)[>..]> = OnceCell()
 
     /// The runtime's C source, carried inside the compiler: each file of
     /// 'runtime/' by its name, in ordinal order. 'sable_runtime.c' is the
     /// one compiled; it includes the rest.
-    public static var runtimeFiles: (name: String, text: String)[>..] {
-        get {
-            if let known = NativeBuild.runtimeFileList {
-                return known
-            }
+    public static var runtimeFiles: (name: String, text: String)[>..] => NativeBuild.runtimeFileList.getOrInit({ NativeBuild.listRuntimeFiles() })
 
-            var files: (name: String, text: String)[>..] = []
-            for file in LibrarySource.files(runtimeC, "runtime", matching: "*.c") {
-                files.append((name: file.path, text: file.text))
-            }
-
-            for file in LibrarySource.files(runtimeHeaders, "runtime", matching: "*.h") {
-                files.append((name: file.path, text: file.text))
-            }
-
-            files.sort(by: { a, b in a.name < b.name })
-            if !files.contains(where: { $0.name == NativeBuild.runtimeMain }) {
-                fatalError("the runtime source is missing from the compiler")
-            }
-
-            NativeBuild.runtimeFileList = files
-            return files
+    static fn listRuntimeFiles() -> (name: String, text: String)[>..] {
+        var files: (name: String, text: String)[>..] = []
+        for file in LibrarySource.files(runtimeC, "runtime", matching: "*.c") {
+            files.append((name: file.path, text: file.text))
         }
+
+        for file in LibrarySource.files(runtimeHeaders, "runtime", matching: "*.h") {
+            files.append((name: file.path, text: file.text))
+        }
+
+        files.sort(by: { a, b in a.name < b.name })
+        if !files.contains(where: { $0.name == NativeBuild.runtimeMain }) {
+            fatalError("the runtime source is missing from the compiler")
+        }
+
+        return files
     }
 
     /// The runtime's file that is compiled, which includes the others.
     public static var runtimeMain: String => "sable_runtime.c"
 
-    static var runtimeSourceText: String? = none
+    static let runtimeSourceText: OnceCell<String> = OnceCell()
 
     /// The whole of the runtime's source, every file named and in order:
     /// what a compiled runtime is keyed by.
     public static var runtimeSource: String {
         get {
-            if let known = NativeBuild.runtimeSourceText {
-                return known
-            }
+            return NativeBuild.runtimeSourceText.getOrInit({
+                let text = TextBuilder()
+                for file in NativeBuild.runtimeFiles {
+                    text.append("--- \(file.name)\n")
+                    text.append(file.text)
+                    text.append("\n")
+                }
 
-            let text = TextBuilder()
-            for file in NativeBuild.runtimeFiles {
-                text.append("--- \(file.name)\n")
-                text.append(file.text)
-                text.append("\n")
-            }
-
-            let made = text.build()
-            NativeBuild.runtimeSourceText = made
-            return made
+                return text.build()
+            })
         }
     }
 
@@ -281,21 +274,20 @@ public struct NativeBuild {
         }
     }
 
-    static var versionAsked: Bool = false
-    static var versionFound: (major: Int, apple: Bool)? = none
+    static let versionFound: OnceCell<(major: Int, apple: Bool)?> = OnceCell()
 
     /// The C compiler's LLVM major version, and whether it is Apple's (whose
     /// numbers are its own); none when there is none, or it does not say.
+    /// Asked once, by whichever thread asks first (the C#'s Lazy).
     public static var compilerVersion: (major: Int, apple: Bool)? {
         get {
-            if !NativeBuild.versionAsked {
-                NativeBuild.versionAsked = true
+            return NativeBuild.versionFound.getOrInit({ () -> (major: Int, apple: Bool)? in
                 if let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, ["--version"]), exitCode == 0 {
-                    NativeBuild.versionFound = NativeBuild.parseVersion(output)
+                    return NativeBuild.parseVersion(output)
                 }
-            }
 
-            return NativeBuild.versionFound
+                return none
+            })
         }
     }
 
@@ -619,33 +611,31 @@ public struct NativeBuild {
         return (NativeBuild.llvmLib ?? "llvm-lib", arguments)
     }
 
-    static var programsOfCompiler: Dictionary<String, String?> = [:]
+    /// 'llvm-ar' and 'llvm-lib', each asked once by whichever thread asks
+    /// first (the C#'s Lazy).
+    static let llvmArchiverFound: OnceCell<String?> = OnceCell()
+    static let llvmLibFound: OnceCell<String?> = OnceCell()
 
     /// The 'llvm-ar' of the C compiler's own installation, when it has one
     /// ('clang -print-prog-name'): it reads the bitcode that compiler writes
     /// for link-time optimisation, where the system's 'ar' reads only its
     /// own LLVM's — on macOS, a Homebrew clang's bitcode is newer than
     /// Apple's ar can read. Asked once.
-    static var llvmArchiver: String? => NativeBuild.programOfCompiler("llvm-ar")
+    static var llvmArchiver: String? => NativeBuild.llvmArchiverFound.getOrInit({ NativeBuild.programOfCompiler("llvm-ar") })
 
     /// The 'llvm-lib' of the C compiler's own installation, which writes
     /// Windows's archives: from macOS or Linux, LLVM's 'bin/' is not always
     /// on the path (Homebrew's is not). Asked once.
-    static var llvmLib: String? => NativeBuild.programOfCompiler("llvm-lib")
+    static var llvmLib: String? => NativeBuild.llvmLibFound.getOrInit({ NativeBuild.programOfCompiler("llvm-lib") })
 
     /// A program of the C compiler's installation, as 'clang
     /// -print-prog-name' finds it; none when it has none there.
     static fn programOfCompiler(_ name: String) -> String? {
-        if let known = NativeBuild.programsOfCompiler[name] {
-            return known
-        }
-
         var found: String? = none
         if let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, ["-print-prog-name=" + name]), exitCode == 0 {
             found = NativeBuild.archiverIn(output)
         }
 
-        NativeBuild.programsOfCompiler[name] = found
         return found
     }
 
@@ -1315,7 +1305,8 @@ public struct NativeBuild {
         return flags
     }
 
-    static var lldLinks: Bool? = none
+    /// Asked once, by whichever thread asks first (the C#'s Lazy).
+    static let lldLinks: OnceCell<Bool> = OnceCell()
 
     /// Whether this machine's link takes LLVM bitcode: always on macOS, and
     /// on Windows, where the link is always lld's; on Linux when clang can
@@ -1331,22 +1322,19 @@ public struct NativeBuild {
                 return false
             }
 
-            if let known = NativeBuild.lldLinks {
-                return known
-            }
-
-            var links = false
-            if let made = try? Temp.directory(startingWith: "sable-probe-") {
-                let probe = Path.join("\(made.path)", "probe.c")
-                if (try? File.write(probe, "int main(void) { return 0; }\n")) != none {
-                    if let (exitCode, _) = NativeBuild.run(NativeBuild.compilerPath, ["-O2", "-flto", "-fuse-ld=lld", probe, "-o", Path.join("\(made.path)", "probe")]) {
-                        links = exitCode == 0
+            return NativeBuild.lldLinks.getOrInit({
+                var links = false
+                if let made = try? Temp.directory(startingWith: "sable-probe-") {
+                    let probe = Path.join("\(made.path)", "probe.c")
+                    if (try? File.write(probe, "int main(void) { return 0; }\n")) != none {
+                        if let (exitCode, _) = NativeBuild.run(NativeBuild.compilerPath, ["-O2", "-flto", "-fuse-ld=lld", probe, "-o", Path.join("\(made.path)", "probe")]) {
+                            links = exitCode == 0
+                        }
                     }
                 }
-            }
 
-            NativeBuild.lldLinks = links
-            return links
+                return links
+            })
         }
     }
 
@@ -1414,24 +1402,22 @@ public struct NativeBuild {
         }
     }
 
-    static var builtinsAsked: Bool = false
-    static var builtinsFound: String? = none
+    static let builtinsFound: OnceCell<String?> = OnceCell()
 
     /// compiler-rt's builtins library, as clang names it; none when it has
-    /// none.
+    /// none. Asked once, by whichever thread asks first (the C#'s Lazy).
     static var compilerRtBuiltins: String? {
         get {
-            if !NativeBuild.builtinsAsked {
-                NativeBuild.builtinsAsked = true
+            return NativeBuild.builtinsFound.getOrInit({ () -> String? in
                 if let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, ["--rtlib=compiler-rt", "-print-libgcc-file-name"]) {
                     let path = output.trimmed()
                     if exitCode == 0 && !path.isEmpty && File.exists(path) {
-                        NativeBuild.builtinsFound = path
+                        return path
                     }
                 }
-            }
 
-            return NativeBuild.builtinsFound
+                return none
+            })
         }
     }
 

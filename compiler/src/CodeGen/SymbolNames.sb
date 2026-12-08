@@ -10,6 +10,7 @@ module Compiler.CodeGen
 // is a scan of the IR's bytes that finds what it finds.
 
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Text
 
 /// A function's or a record's symbol, from its SIL name (#300): the name
@@ -61,47 +62,44 @@ public struct SymbolNames {
         (code: 'Y', text: "Self"), (code: 'Z', text: "accessors"),
     ]
 
-    static var fixedMade: Dictionary<String, String>? = none
-    static var fixedByCodeMade: Dictionary<Char, String>? = none
-    static var mangled: Dictionary<String, String> = [:]
+    /// The fixed words both ways, made once by whichever thread asks first;
+    /// and each name mangled, by any thread emitting (the C#'s
+    /// ConcurrentDictionary).
+    static let fixedMade: OnceCell<Dictionary<String, String>> = OnceCell()
+    static let fixedByCodeMade: OnceCell<Dictionary<Char, String>> = OnceCell()
+    static let mangled: Mutex<Dictionary<String, String>> = Mutex([:])
 
     static var fixed: Dictionary<String, String> {
         get {
-            if let made = SymbolNames.fixedMade {
+            return SymbolNames.fixedMade.getOrInit({
+                var made: Dictionary<String, String> = [:]
+                for entry in SymbolNames.modules {
+                    made[entry.text] = "~\(entry.code)"
+                }
+
+                for entry in SymbolNames.words {
+                    made[entry.text] = "~\(entry.code)"
+                }
+
                 return made
-            }
-
-            var made: Dictionary<String, String> = [:]
-            for entry in SymbolNames.modules {
-                made[entry.text] = "~\(entry.code)"
-            }
-
-            for entry in SymbolNames.words {
-                made[entry.text] = "~\(entry.code)"
-            }
-
-            SymbolNames.fixedMade = made
-            return made
+            })
         }
     }
 
     static var fixedByCode: Dictionary<Char, String> {
         get {
-            if let made = SymbolNames.fixedByCodeMade {
+            return SymbolNames.fixedByCodeMade.getOrInit({
+                var made: Dictionary<Char, String> = [:]
+                for entry in SymbolNames.modules {
+                    made[entry.code] = entry.text
+                }
+
+                for entry in SymbolNames.words {
+                    made[entry.code] = entry.text
+                }
+
                 return made
-            }
-
-            var made: Dictionary<Char, String> = [:]
-            for entry in SymbolNames.modules {
-                made[entry.code] = entry.text
-            }
-
-            for entry in SymbolNames.words {
-                made[entry.code] = entry.text
-            }
-
-            SymbolNames.fixedByCodeMade = made
-            return made
+            })
         }
     }
 
@@ -129,7 +127,7 @@ public struct SymbolNames {
 
     /// The symbol of the SIL name 'name', without 'sable.'.
     public static fn mangle(_ name: String) -> String {
-        if let known = SymbolNames.mangled[name] {
+        if let known = SymbolNames.mangled.withLock({ $0[name] }) {
             return known
         }
 
@@ -214,7 +212,7 @@ public struct SymbolNames {
         }
 
         let symbol = output.build()
-        SymbolNames.mangled[name] = symbol
+        _ = SymbolNames.mangled.withLock({ $0.insert(symbol, forKey: name) })
         return symbol
     }
 

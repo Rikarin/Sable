@@ -5,11 +5,12 @@ module Compiler.SIL
 // The C# keeps each aggregate's layout in a ConditionalWeakTable, by the
 // type object; with no weak table (docs/selfhost.md, gap 4) nor hashing by
 // identity (gap 3), the layouts are kept by the type's serial, for as long
-// as the compiler runs. Worked out each time it is asked for, a nested
-// type's layout costs time exponential in its depth. The pointer width is
-// a [ThreadStatic] in the C#, each thread's own: a ThreadLocal here, read
-// only once some thread has asked for one other than 8, so that a native
-// target's lowering, which asks for it everywhere, pays one relaxed load.
+// as the compiler runs, under a Mutex, as any thread may ask. Worked out
+// each time it is asked for, a nested type's layout costs time exponential
+// in its depth. The pointer width is a [ThreadStatic] in the C#, each
+// thread's own: a ThreadLocal here, read only once some thread has asked
+// for one other than 8, so that a native target's lowering, which asks for
+// it everywhere, pays one relaxed load.
 //
 
 import Sable.Collections
@@ -340,28 +341,43 @@ public struct TypeLayout {
 
     /// A struct's layout: its parts, a live byte first for one with a deinit.
     public static fn of(_ type: StructType) -> Aggregate {
-        if let known = TypeLayout.aggregates[type.serial] {
+        if let known = TypeLayout.aggregates.withLock({ $0[type.serial] }) {
             return known
         }
 
         let laidOut = TypeLayout.layOut(TypeLayout.structParts(type), type.isPacked, type.alignment)
-        TypeLayout.aggregates[type.serial] = laidOut
-        return laidOut
+        return TypeLayout.kept(TypeLayout.aggregates, type.serial, laidOut)
     }
 
     public static fn of(_ type: TupleType) -> Aggregate {
-        if let known = TypeLayout.aggregates[type.serial] {
+        if let known = TypeLayout.aggregates.withLock({ $0[type.serial] }) {
             return known
         }
 
         let laidOut = TypeLayout.layOut(type.elements, false, 0)
-        TypeLayout.aggregates[type.serial] = laidOut
-        return laidOut
+        return TypeLayout.kept(TypeLayout.aggregates, type.serial, laidOut)
     }
 
-    /// The layouts of structs and tuples, and of objects, by their types' serials.
-    static var aggregates: Dictionary<Int, Aggregate> = [:]
-    static var objects: Dictionary<Int, Aggregate> = [:]
+    /// The layouts of structs and tuples, and of objects, by their types'
+    /// serials: any thread lowering or emitting asks (the C#'s
+    /// ConditionalWeakTable). Laid out outside the lock, as a part's layout
+    /// is asked for on the way; of two threads that lay one out at once,
+    /// the first kept is what both give.
+    static let aggregates: Mutex<Dictionary<Int, Aggregate>> = Mutex([:])
+    static let objects: Mutex<Dictionary<Int, Aggregate>> = Mutex([:])
+
+    /// The layout kept for the serial: this one, unless another thread kept
+    /// one first.
+    static fn kept(_ table: Mutex<Dictionary<Int, Aggregate>>, _ serial: Int, _ laidOut: Aggregate) -> Aggregate {
+        return table.withLock({ layouts in
+            if let known = layouts[serial] {
+                return known
+            }
+
+            layouts[serial] = laidOut
+            return laidOut
+        })
+    }
 
     /// The parts of an object as laid out: the header — its type, its count, its flags — then its fields.
     public static fn objectParts(_ type: ClassType) -> SilType[>..] {
@@ -375,13 +391,12 @@ public struct TypeLayout {
 
     /// An object's layout: the header, then the fields (whose offsets are from index 3 on).
     public static fn object(_ type: ClassType) -> Aggregate {
-        if let known = TypeLayout.objects[type.serial] {
+        if let known = TypeLayout.objects.withLock({ $0[type.serial] }) {
             return known
         }
 
         let laidOut = TypeLayout.layOut(TypeLayout.objectParts(type), false, 0)
-        TypeLayout.objects[type.serial] = laidOut
-        return laidOut
+        return TypeLayout.kept(TypeLayout.objects, type.serial, laidOut)
     }
 
     /// Where a field of an object is, from its start, the header's bytes among them.

@@ -13,6 +13,7 @@ module Compiler.SIL
 // 'protocolName', as are the Protocol members of its lists.
 
 import Sable.Collections
+import Sable.Concurrency
 
 /// What a type's metadata says it is: the runtime's 'SABLE_KIND_*'.
 public enum MetadataKind {
@@ -251,30 +252,30 @@ public final class TypeMetadata {
     }
 
     // By the pointer width a layout depends on: a program for WebAssembly
-    // may be compiled beside a native one.
-    static var cache: Dictionary<SilType, TypeMetadata> = [:]
-    static var cache32: Dictionary<SilType, TypeMetadata> = [:]
+    // may be compiled beside a native one. Any thread may ask (the C#'s
+    // ConditionalWeakTables): a type is described outside the lock, as its
+    // parts are asked for on the way, and of two threads that describe one
+    // at once, the first kept is what both give.
+    static let cache: Mutex<Dictionary<SilType, TypeMetadata>> = Mutex([:])
+    static let cache32: Mutex<Dictionary<SilType, TypeMetadata>> = Mutex([:])
 
     /// The type's metadata, described for the target being compiled for
     /// (TypeLayout.pointerBytes).
     public static fn of(_ type: SilType) -> TypeMetadata {
-        if TypeLayout.pointerBytes == 4 {
-            if let found = TypeMetadata.cache32[type] {
-                return found
-            }
-
-            let made = TypeMetadata.describe(type)
-            TypeMetadata.cache32[type] = made
-            return made
-        }
-
-        if let found = TypeMetadata.cache[type] {
+        let table = TypeLayout.pointerBytes == 4 ? TypeMetadata.cache32 : TypeMetadata.cache
+        if let found = table.withLock({ $0[type] }) {
             return found
         }
 
         let made = TypeMetadata.describe(type)
-        TypeMetadata.cache[type] = made
-        return made
+        return table.withLock({ described in
+            if let found = described[type] {
+                return found
+            }
+
+            described[type] = made
+            return made
+        })
     }
 
     static fn describe(_ type: SilType) -> TypeMetadata {

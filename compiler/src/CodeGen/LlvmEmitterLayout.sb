@@ -6,7 +6,7 @@ module Compiler.CodeGen
 // The C# keeps each aggregate's layout in a ConditionalWeakTable, by the
 // type object; here they are kept by the type's serial, as
 // compiler/src/SIL/TypeLayout.sb keeps its own (docs/selfhost.md, gaps 3
-// and 4), in statics of LlvmEmitter.
+// and 4), in statics of LlvmEmitter, under a Mutex, as any thread may ask.
 //
 // Most aggregates are laid out as LLVM lays out a literal struct,
 // '{ i8, i64 }': each part at the next offset its alignment allows, the
@@ -30,6 +30,7 @@ module Compiler.CodeGen
 // object, a payload — is then aligned as it says.
 
 import Compiler.SIL
+import Sable.Concurrency
 import Sable.Text
 
 /// How an aggregate is laid out: its LLVM type ('llvm'); for each part, its
@@ -61,35 +62,45 @@ extension LlvmEmitter {
 
     /// A struct's layout: its parts, a live byte first for one with a deinit.
     static fn layoutOf(_ type: StructType) -> AggregateLayout {
-        if let known = LlvmEmitter.layouts[type.serial] {
+        if let known = LlvmEmitter.layouts.withLock({ $0[type.serial] }) {
             return known
         }
 
         let written = LlvmEmitter.written(LlvmEmitter.structParts(type), TypeLayout.of(type))
-        LlvmEmitter.layouts[type.serial] = written
-        return written
+        return LlvmEmitter.kept(LlvmEmitter.layouts, type.serial, written)
     }
 
     static fn layoutOf(_ type: TupleType) -> AggregateLayout {
-        if let known = LlvmEmitter.layouts[type.serial] {
+        if let known = LlvmEmitter.layouts.withLock({ $0[type.serial] }) {
             return known
         }
 
         let written = LlvmEmitter.written(type.elements, TypeLayout.of(type))
-        LlvmEmitter.layouts[type.serial] = written
-        return written
+        return LlvmEmitter.kept(LlvmEmitter.layouts, type.serial, written)
     }
 
     /// An object's layout: the header — its type, its count, its flags —
     /// then its fields.
     static fn objectLayout(_ type: ClassType) -> AggregateLayout {
-        if let known = LlvmEmitter.objectLayouts[type.serial] {
+        if let known = LlvmEmitter.objectLayouts.withLock({ $0[type.serial] }) {
             return known
         }
 
         let written = LlvmEmitter.written(TypeLayout.objectParts(type), TypeLayout.object(type))
-        LlvmEmitter.objectLayouts[type.serial] = written
-        return written
+        return LlvmEmitter.kept(LlvmEmitter.objectLayouts, type.serial, written)
+    }
+
+    /// The layout kept for the serial: this one, unless another thread kept
+    /// one first.
+    static fn kept(_ table: Mutex<Dictionary<Int, AggregateLayout>>, _ serial: Int, _ written: AggregateLayout) -> AggregateLayout {
+        return table.withLock({ layouts in
+            if let known = layouts[serial] {
+                return known
+            }
+
+            layouts[serial] = written
+            return written
+        })
     }
 
     /// The alignment LLVM gives the type it writes for this one: less than

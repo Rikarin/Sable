@@ -15,6 +15,7 @@ module Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Syntax
 
 /// A constant's value as compile-time evaluation computed it: what the
@@ -70,9 +71,10 @@ final class ConstantTable {
 
 /// Each compilation's constants, computed once (the C#'s
 /// ConditionalWeakTable s_constants): held while the compilation is, and
-/// let go of once it has gone.
+/// let go of once it has gone. Any thread lowering may ask: the tables are
+/// kept under a Mutex, and evaluated outside it, as the C#'s are.
 final class ConstantTables {
-    static var tables: ConstantTables[>..] = []
+    static let tables: Mutex<ConstantTables[>..]> = Mutex([])
 
     weak var compilation: Compilation? = none
     let table: ConstantTable
@@ -80,6 +82,24 @@ final class ConstantTables {
     init(_ compilation: Compilation, _ table: ConstantTable) {
         self.compilation = compilation
         self.table = table
+    }
+
+    /// The compilation's table, if it has one; the tables of compilations
+    /// that have gone let go of.
+    static fn find(_ tables: inout ConstantTables[>..], _ compilation: Compilation) -> ConstantTable? {
+        var live: ConstantTables[>..] = []
+        var found: ConstantTable? = none
+        for known in tables {
+            if let held = known.compilation {
+                live.append(known)
+                if held === compilation {
+                    found = known.table
+                }
+            }
+        }
+
+        tables = live
+        return found
     }
 }
 
@@ -152,19 +172,7 @@ extension SilGen {
     /// program's declarations where they are gathered: of the standard
     /// library's files it does not check, evaluation looks at those alone.
     static fn constantsOf(_ compilation: Compilation, _ uncheckedTrees: ((SourceFile) -> Bool)?, _ program: SilProgram? = none) -> ConstantTable {
-        var live: ConstantTables[>..] = []
-        var found: ConstantTable? = none
-        for known in ConstantTables.tables {
-            if let held = known.compilation {
-                live.append(known)
-                if held === compilation {
-                    found = known.table
-                }
-            }
-        }
-
-        ConstantTables.tables = live
-        if let table = found {
+        if let table = ConstantTables.tables.withLock({ tables in ConstantTables.find(&tables, compilation) }) {
             return table
         }
 
@@ -181,8 +189,16 @@ extension SilGen {
         generator.uncheckedFiles = uncheckedTrees
         generator.program = program
         let table = generator.evaluate()
-        ConstantTables.tables.append(ConstantTables(compilation, table))
-        return table
+        // Of two threads that evaluate one compilation at once, the first
+        // kept is what both give (ConditionalWeakTable.GetValue).
+        return ConstantTables.tables.withLock({ tables in
+            if let kept = ConstantTables.find(&tables, compilation) {
+                return kept
+            }
+
+            tables.append(ConstantTables(compilation, table))
+            return table
+        })
     }
 
     fn evaluate() -> ConstantTable {

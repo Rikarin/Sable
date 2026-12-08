@@ -14,6 +14,7 @@ module Compiler.CodeGen
 
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
 import Sable.IO
 import Sable.Process
 import Sable.Text
@@ -280,12 +281,14 @@ public struct NativeTarget {
         return candidates
     }
 
-    static var appleSdks: Dictionary<String, String?> = [:]
+    /// Each SDK asked for: any thread building may ask (the C#'s
+    /// ConcurrentDictionary).
+    static let appleSdks: Mutex<Dictionary<String, String?>> = Mutex([:])
 
     /// The path of an Apple SDK, as 'xcrun --sdk <name> --show-sdk-path'
     /// says it; none without Xcode's tools.
     static fn appleSdk(_ name: String) -> String? {
-        if let known = NativeTarget.appleSdks[name] {
+        if let known = NativeTarget.appleSdks.withLock({ $0[name] }) {
             return known
         }
 
@@ -298,7 +301,7 @@ public struct NativeTarget {
             }
         }
         #endif
-        NativeTarget.appleSdks[name] = found
+        _ = NativeTarget.appleSdks.withLock({ $0.updateValue(found, forKey: name) })
         return found
     }
 
@@ -536,51 +539,46 @@ public struct NativeTarget {
 
     public var description: String => triple
 
-    static var hostMade: NativeTarget? = none
+    /// Made once, by whichever thread asks first (the C#'s Lazy).
+    static let hostMade: OnceCell<NativeTarget> = OnceCell()
 
     /// The machine running the compiler.
-    public static var host: NativeTarget {
-        get {
-            if let made = NativeTarget.hostMade {
-                return made
-            }
+    public static var host: NativeTarget => NativeTarget.hostMade.getOrInit({ NativeTarget.makeHost() })
 
-            #if arch(arm64)
-            let arch = "arm64"
-            #elseif arch(x86_64)
-            let arch = "x86_64"
-            #elseif arch(wasm32)
-            let arch = "wasm32"
-            #else
-            let arch = "unknown"
-            #endif
-            #if os(macos)
-            let platform = NativePlatform.MacOS
-            #elseif os(linux)
-            let platform = NativePlatform.Linux
-            #elseif os(windows)
-            let platform = NativePlatform.Windows
-            #else
-            let platform = NativePlatform.Other
-            #endif
+    static fn makeHost() -> NativeTarget {
+        #if arch(arm64)
+        let arch = "arm64"
+        #elseif arch(x86_64)
+        let arch = "x86_64"
+        #elseif arch(wasm32)
+        let arch = "wasm32"
+        #else
+        let arch = "unknown"
+        #endif
+        #if os(macos)
+        let platform = NativePlatform.MacOS
+        #elseif os(linux)
+        let platform = NativePlatform.Linux
+        #elseif os(windows)
+        let platform = NativePlatform.Windows
+        #else
+        let platform = NativePlatform.Other
+        #endif
 
-            // The triple clang builds for by default, when it can be asked; a
-            // plausible one otherwise, since without a compiler nothing is built.
-            var triple = "\(arch)-unknown-unknown"
-            if let asked = NativeTarget.hostTriple() {
-                triple = asked
-            } else if platform == .MacOS {
-                triple = "\(arch)-apple-macosx"
-            } else if platform == .Linux {
-                triple = (arch == "arm64" ? "aarch64" : arch) + "-unknown-linux-gnu"
-            } else if platform == .Windows {
-                triple = (arch == "arm64" ? "aarch64" : arch) + "-pc-windows-msvc"
-            }
-
-            let made = NativeTarget(triple, arch, platform, isHost: true).withMinimumOs(none)
-            NativeTarget.hostMade = made
-            return made
+        // The triple clang builds for by default, when it can be asked; a
+        // plausible one otherwise, since without a compiler nothing is built.
+        var triple = "\(arch)-unknown-unknown"
+        if let asked = NativeTarget.hostTriple() {
+            triple = asked
+        } else if platform == .MacOS {
+            triple = "\(arch)-apple-macosx"
+        } else if platform == .Linux {
+            triple = (arch == "arm64" ? "aarch64" : arch) + "-unknown-linux-gnu"
+        } else if platform == .Windows {
+            triple = (arch == "arm64" ? "aarch64" : arch) + "-pc-windows-msvc"
         }
+
+        return NativeTarget(triple, arch, platform, isHost: true).withMinimumOs(none)
     }
 
     static fn hostTriple() -> String? {
@@ -697,20 +695,20 @@ public struct NativeTarget {
     // What clang says about the target
     // =======================================================================
 
-    static var descriptions: Dictionary<String, NativeTargetDescription?> = [:]
+    /// Each target's description, by its triple: any thread building may
+    /// ask, and each is probed once (the C#'s ConcurrentDictionary of Lazy).
+    static let descriptions: Mutex<Dictionary<String, OnceCell<NativeTargetDescription?>>> = Mutex([:])
 
     /// What clang says about this target, from the IR of a one-line C
     /// function it compiles for it — needing no headers or libraries, so it
     /// works for any target clang was built with. None when clang cannot be
     /// run or does not know the target. Asked once per process.
     public fn describe() -> NativeTargetDescription? {
-        if let known = NativeTarget.descriptions[triple] {
-            return known
-        }
+        let cell = NativeTarget.descriptions.withLock({ descriptions in
+            descriptions.orInsertWith(triple, { OnceCell() })
+        })
 
-        let described = NativeTarget.probe(self)
-        NativeTarget.descriptions[triple] = described
-        return described
+        return cell.getOrInit({ NativeTarget.probe(self) })
     }
 
     static fn probe(_ target: NativeTarget) -> NativeTargetDescription? {

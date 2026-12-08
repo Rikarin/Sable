@@ -19,6 +19,7 @@ import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.Syntax
 import Sable.Text
@@ -95,6 +96,9 @@ final class CompiledGenerators {
     let silModule: SilModule?
     let diagnostics: PlacedDiagnostic[>..]
     var files: SourceFile[>..] = []
+
+    /// Held while the program runs: one run at a time (the C#'s Gate).
+    let gate: Mutex<Int> = Mutex(0)
 
     init(_ silModule: SilModule?, _ diagnostics: PlacedDiagnostic[>..]) {
         self.silModule = silModule
@@ -200,11 +204,15 @@ struct SourceGenerators {
     static let recordStart: Char = '\u{1e}'
     static let hostModule: String = "SableGeneratorHost"
 
-    static var compiled: Dictionary<String, CompiledGenerators> = [:]
-    static var runs: Dictionary<String, RunOutput> = [:]
+    /// Each program compiled, by its text, and each run's output, by its
+    /// request: asked by the language server's analysis threads and its
+    /// loop (the C#'s ConcurrentDictionaries; a program's of Lazy, compiled
+    /// once by whichever thread asks first).
+    static let compiled: Mutex<Dictionary<String, OnceCell<CompiledGenerators>>> = Mutex([:])
+    static let runs: Mutex<Dictionary<String, RunOutput>> = Mutex([:])
 
     /// How many times a generator program has been run, for tests of the cache.
-    static var executions: Int = 0
+    static let executions: Atomic<Int> = Atomic(0)
 
     /// Runs a package's generators over its files, as 'input' describes them.
     static fn run(_ input: GenerationInput) -> GenerationResult {
@@ -244,7 +252,7 @@ struct SourceGenerators {
             if generatorSet.isLibrary && SourceGenerators.allKept(group) {
                 // A library generator's, of this compiler's: nothing to compile or run.
                 for request in group {
-                    outputs.append(SourceGenerators.runs[request.key])
+                    outputs.append(SourceGenerators.runs.withLock({ $0[request.key] }))
                 }
             } else {
                 let compiled = SourceGenerators.compile(generatorSet)
@@ -294,7 +302,7 @@ struct SourceGenerators {
     /// (GeneratorRuns): what is read from disk is known from then on.
     static fn allKept(_ group: GeneratorRun[>..]) -> Bool {
         for request in group {
-            if SourceGenerators.runs[request.key] != none {
+            if SourceGenerators.runs.withLock({ $0[request.key] }) != none {
                 continue
             }
 
@@ -312,7 +320,9 @@ struct SourceGenerators {
                 files.append((name: file.name, moduleName: file.moduleName, text: file.text))
             }
 
-            SourceGenerators.runs[request.key] = RunOutput(messages, files)
+            let output = RunOutput(messages, files)
+            // Kept if no other thread kept one first (TryAdd).
+            _ = SourceGenerators.runs.withLock({ $0.insert(output, forKey: request.key) })
         }
 
         return true
@@ -480,14 +490,15 @@ struct SourceGenerators {
 
     /// The generator program, compiled once per text for the run.
     static fn compile(_ generatorSet: GeneratorSet) -> CompiledGenerators {
-        if let known = SourceGenerators.compiled[generatorSet.key] {
-            return known
-        }
+        let cell = SourceGenerators.compiled.withLock({ compiled in
+            compiled.orInsertWith(generatorSet.key, { OnceCell() })
+        })
 
-        let made = SourceGenerators.compileUncached(generatorSet)
-        made.files = generatorSet.files
-        SourceGenerators.compiled[generatorSet.key] = made
-        return made
+        return cell.getOrInit({
+            let made = SourceGenerators.compileUncached(generatorSet)
+            made.files = generatorSet.files
+            return made
+        })
     }
 
     static fn compileUncached(_ generatorSet: GeneratorSet) -> CompiledGenerators {
@@ -789,11 +800,11 @@ struct SourceGenerators {
     /// Each request's output: from the cache, or from running the program
     /// over those it does not have, all in one run. A request whose run
     /// traps is reported, and the run goes on from the one after it.
-    static fn execute(_ _compiled: CompiledGenerators, _ silModule: SilModule, _ requests: GeneratorRun[>..], _ stepLimit: Int, _ diagnostics: inout PlacedDiagnostic[>..]) -> RunOutput?[>..] {
+    static fn execute(_ compiled: CompiledGenerators, _ silModule: SilModule, _ requests: GeneratorRun[>..], _ stepLimit: Int, _ diagnostics: inout PlacedDiagnostic[>..]) -> RunOutput?[>..] {
         var outputs: RunOutput?[>..] = []
         var pending: Int[>..] = []
         for i in 0..<requests.count {
-            if let known = SourceGenerators.runs[requests[i].key] {
+            if let known = SourceGenerators.runs.withLock({ $0[requests[i].key] }) {
                 outputs.append(known)
             } else {
                 outputs.append(none)
@@ -810,21 +821,26 @@ struct SourceGenerators {
                 steps += stepLimit * (request.items.count > 1 ? request.items.count : 1)
             }
 
-            var trap: String? = none
-            SourceGenerators.executions += 1
-            let interpreter = SilInterpreter(silModule, steps < 2_147_483_647 ? steps : 2_147_483_647)
-            interpreter.input = input.build()
-            do {
-                _ = try interpreter.run(silModule.entryPoint!)
-            } catch {
-                trap = error.message
-            }
+            let given = input.build()
+            let (trap, text) = compiled.gate.withLock({ (_: inout Int) -> (String?, String) in
+                _ = SourceGenerators.executions.add(1)
+                let interpreter = SilInterpreter(silModule, steps < 2_147_483_647 ? steps : 2_147_483_647)
+                interpreter.input = given
+                var trapped: String? = none
+                do {
+                    _ = try interpreter.run(silModule.entryPoint!)
+                } catch {
+                    trapped = error.message
+                }
 
-            let read = SourceGenerators.parse(interpreter.output.build())
+                return (trapped, interpreter.output.build())
+            })
+
+            let read = SourceGenerators.parse(text)
             for i in 0..<pending.count {
                 if let output = read[i] {
                     outputs[pending[i]] = output
-                    SourceGenerators.runs[requests[pending[i]].key] = output
+                    _ = SourceGenerators.runs.withLock({ $0.updateValue(output, forKey: requests[pending[i]].key) })
                 }
             }
 

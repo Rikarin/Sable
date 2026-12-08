@@ -22,6 +22,7 @@ import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
 import Sable.IO
 import Sable.Syntax
 import Sable.Text
@@ -31,7 +32,9 @@ struct ManifestEvaluator {
     /// stops here.
     static var stepLimit: Int => 20_000_000
 
-    static var memory: Dictionary<String, String> = [:]
+    /// Each manifest evaluated in this process, by its key: any thread
+    /// reading a package may ask (the C#'s ConcurrentDictionary).
+    static let memory: Mutex<Dictionary<String, String>> = Mutex([:])
 
     /// The value each kind of manifest declares, and its type.
     static fn declared(_ path: String) -> (value: String, type: String) {
@@ -43,14 +46,14 @@ struct ManifestEvaluator {
     static fn evaluate(_ path: String) throws(PackageError) -> String {
         let text = Library.source(path)
         let key = ManifestEvaluator.key(path, text)
-        if let known = ManifestEvaluator.memory[key] {
+        if let known = ManifestEvaluator.memory.withLock({ $0[key] }) {
             return known
         }
 
         let cached = Path.join(ManifestEvaluator.cacheDirectory, key + ".toml")
         if File.exists(cached) {
             let toml = Library.source(cached)
-            ManifestEvaluator.memory[key] = toml
+            _ = ManifestEvaluator.memory.withLock({ $0.updateValue(toml, forKey: key) })
             return toml
         }
 
@@ -64,7 +67,7 @@ struct ManifestEvaluator {
             _ = try? File.rename(from: temporary, to: cached, overwrite: true)
         }
 
-        ManifestEvaluator.memory[key] = toml
+        _ = ManifestEvaluator.memory.withLock({ $0.updateValue(toml, forKey: key) })
         return toml
     }
 

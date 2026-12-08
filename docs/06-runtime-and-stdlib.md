@@ -550,8 +550,15 @@ element's value witnesses. Such an array can be made, indexed, walked with
 the type, which sees it as the array it is. Its type's own metadata, `[T]`,
 is made the same way (`sable_array_type`), so that an array of one can be a
 type argument: **polymorphic recursion** — `nest<T>` calling `nest([x])` —
-is one function, where a specialised build makes it the one instance over
-existentials (its arrays then hold `any Any`).
+is one function. A specialised build makes the copies the program's calls
+ask for, until one would ask for a copy that is one of an endless series
+(`SilGen.growsWithoutEnd`): that call goes to the function compiled once,
+its `$generic` instance, given the metadata of the type it built, made at
+run time, as a call that opens a `Type` does (#650). So `type(of:)` there
+says `[[[Int]]]`, and a parameter that holds the type parameter (`T[]`), or
+a generic type's method that calls itself on `Nest<Nest<T>>`, is served
+too. S7003 is left for a function that cannot be compiled once at all (the
+list below).
 
 A slice of them (`T[:]`) is a view of such a buffer, laid out as any
 slice is — the buffer, the start, the count — its elements where the

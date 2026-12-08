@@ -324,23 +324,58 @@ final class ProgramSources {
     }
 
     fn parse(_ file: PlannedFile, _ text: String) -> SourceFile {
-        let tree = SourceFile(file.name, ParsedFile.parse(text, parseOptions(file)), packageName: file.packageName, workspace: file.workspace)
+        return ProgramSources.treeOf(file, ParsedFile.parse(text, parseOptions(file)))
+    }
+
+    static fn treeOf(_ file: PlannedFile, _ parsed: ParsedFile) -> SourceFile {
+        let tree = SourceFile(file.name, parsed, packageName: file.packageName, workspace: file.workspace)
         tree.directory = file.directory
         return tree
     }
 
+    /// Files parsed several at once, as the C#'s Parallel.ForEach parses
+    /// them: a ParsedFile is Sendable, and each SourceFile is made here.
+    fn parseAll(_ files: (file: PlannedFile, text: String)[>..]) -> SourceFile[>..] {
+        var wanted: (text: String, options: ParseOptions)[>..] = []
+        for each in files {
+            wanted.append((text: each.text, options: parseOptions(each.file)))
+        }
+
+        let made = wanted.parallel.withDegree(GlobalOptions.current.jobs ?? 0).map { (each: (text: String, options: ParseOptions)) -> ParsedFile in
+            return ParsedFile.parse(each.text, each.options)
+        }
+
+        var trees: SourceFile[>..] = []
+        for (i, each) in files.enumerated() {
+            trees.append(ProgramSources.treeOf(each.file, made[i]))
+        }
+
+        return trees
+    }
+
     fn parse(_ known: InterfaceFile?[>..]) {
+        var all: (file: PlannedFile, text: String)[>..] = []
         for i in 0..<plans.count {
             fromInterface[i] = known[i] != none
-            var unit: SourceFile[>..] = []
             for j in 0..<plans[i].files.count {
                 let text = known[i] != none ? known[i]!.files[j].face.source : texts[i][j]
-                unit.append(parse(plans[i].files[j], text))
-                parsed += 1
+                all.append((file: plans[i].files[j], text: text))
+            }
+        }
+
+        let made = parseAll(all)
+        var at = 0
+        for i in 0..<plans.count {
+            var unit: SourceFile[>..] = []
+            for _ in 0..<plans[i].files.count {
+                unit.append(made[at])
+                at += 1
             }
 
             trees[i] = unit
         }
+
+        parsed += all.count
     }
 
     /// A file parsed from its interface, its bodies blanked, parsed again
@@ -371,12 +406,12 @@ final class ProgramSources {
     /// A unit's trees parsed from its source, as they are or parsed now.
     fn full(_ unit: Int) -> SourceFile[>..] {
         if fromInterface[unit] {
-            var again: SourceFile[>..] = []
+            var again: (file: PlannedFile, text: String)[>..] = []
             for j in 0..<plans[unit].files.count {
-                again.append(parse(plans[unit].files[j], texts[unit][j]))
+                again.append((file: plans[unit].files[j], text: texts[unit][j]))
             }
 
-            trees[unit] = again
+            trees[unit] = parseAll(again)
             parsed += plans[unit].files.count
             fromInterface[unit] = false
         }

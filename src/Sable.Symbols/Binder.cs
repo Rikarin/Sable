@@ -5745,13 +5745,15 @@ public sealed partial class Binder {
     /// <summary>
     ///     An argument whose error type only stands in until a candidate
     ///     types it: a closure not bound yet, or a tuple whose only errors are
-    ///     <c>none</c>s, as in <c>("a", none)</c>. It is no error of its own.
+    ///     <c>none</c>s and <c>[]</c>s, as in <c>("a", none)</c>. It is no
+    ///     error of its own.
     /// </summary>
     static bool WaitsForItsType(BoundExpression argument) =>
         argument switch {
             BoundUnboundClosure => true,
             BoundLiteral { Syntax: ExpressionSyntax syntax } => IsNoneSyntax(syntax),
             BoundTuple tuple => tuple.Elements.All(static e => !TypeSubstitution.ContainsError(e.Type) || WaitsForItsType(e)),
+            BoundArray { Elements.Length: 0, Syntax: ArrayExpressionSyntax } => true,
             _ => false,
         };
 
@@ -7241,6 +7243,12 @@ public sealed partial class Binder {
                     ? null
                     : ConversionKind.LiteralTyping;
 
+            // '[]' is any array, and nothing else.
+            case ArrayExpressionSyntax { Elements.Count: 0 }:
+                return Expand(wanted) is ArrayTypeSymbol || wanted is OptionalTypeSymbol { UnderlyingType: var underlying } && Expand(underlying) is ArrayTypeSymbol
+                    ? ConversionKind.LiteralTyping
+                    : null;
+
             case ArrayExpressionSyntax { Elements.Count: > 0 } array when IsTypedByContext(array):
                 return target is ArrayTypeSymbol { ElementType: var element }
                     ? Combine(array.Elements.Select(e => ClassifyPart(e, element)))
@@ -8029,6 +8037,8 @@ public sealed partial class Binder {
             TupleExpressionSyntax tuple => tuple.Elements.Any(static e => IsTypedByContext(e.Expression)),
             // An array literal has no storage kind of its own: '[["a"]]' is a 'String[:][:]' where one is wanted.
             ArrayExpressionSyntax { Elements.Count: > 0 } => true,
+            // Nor has '[]' an element type: '(false, [])' for a '(Bool, String[>..])'.
+            ArrayExpressionSyntax { Elements.Count: 0 } => true,
             ConditionalExpressionSyntax conditional => IsTypedByContext(conditional.WhenTrue) || IsTypedByContext(conditional.WhenFalse),
             var other => IsLiteralOnly(other),
         };

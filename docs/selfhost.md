@@ -1407,9 +1407,9 @@ The last C# release is 0.9.3. Then:
      Linux x64.
    - [x] ci.yml `library-tests` (added): the library's own tests,
      `sable test tests/lib/<Module>` for each module of `lib/package.sb`
-     in the three modes (default, `SABLE_GENERICS=unspecialised`,
-     `SABLE_CHECK_SHARED=1`), and its doc examples, on the port on Linux,
-     macOS and Windows, by `tools/library-tests.py` in shards weighed by
+     in the modes (default, `SABLE_GENERICS=unspecialised`; the shared
+     check is on in every `sable test`, #652), and its doc examples, on
+     the port on Linux, macOS and Windows, by `tools/library-tests.py` in shards weighed by
      `tools/ci/library-test-weights.txt`. It holds the C#
      `TestRunnerTests.TheLibrarysOwnTestsPass` (the codegen shards, one
      mode), which goes with the codegen job; nothing else need replace it.

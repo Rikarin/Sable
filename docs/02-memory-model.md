@@ -690,7 +690,8 @@ when the object is shared, and by compiled code only when it is not — a shared
 array is the runtime's to look at.
 
 `SABLE_CHECK_SHARED=1` holds a program to the invariant: a shared object that
-goes while it holds one counted by one thread stops the program.
+goes while it holds one counted by one thread stops the program. `sable test`
+runs every test with it set, `--release` too.
 
 ---
 

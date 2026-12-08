@@ -7,7 +7,7 @@
                                              merge base with origin/master)
     tools/affected-tests.py --files A B ...  for these files instead
     tools/affected-tests.py --modes default  library modes to run (default:
-                                             default,unspecialised,shared)
+                                             default,unspecialised)
 
 A change is what differs from the base: commits, staged and unstaged edits,
 and new files. Each changed file is mapped to what tests it:
@@ -72,7 +72,6 @@ SABLE = Path(sable_executable.sable("Debug", missing_ok=True))
 MODES = {
     "default": {},
     "unspecialised": {"SABLE_GENERICS": "unspecialised"},
-    "shared": {"SABLE_CHECK_SHARED": "1"},
 }
 
 # What every change to the front end or the back end can break: the library
@@ -422,8 +421,8 @@ def main() -> int:
     parser.add_argument("--base", help="what the change is measured from (default: merge base with origin/master)")
     parser.add_argument("--files", nargs="+", help="these files instead of the branch's change")
     parser.add_argument("--run", action="store_true", help="run the plan")
-    parser.add_argument("--modes", default="default,unspecialised,shared",
-                        help="library test modes, comma-separated: default, unspecialised, shared")
+    parser.add_argument("--modes", default="default,unspecialised",
+                        help="library test modes, comma-separated: default, unspecialised")
     args = parser.parse_args()
 
     modes = [m for m in args.modes.split(",") if m]

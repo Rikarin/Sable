@@ -46,9 +46,10 @@ tools/stdlib-coverage.sh Sable.Core
 ```
 
 - Run from the repository root: tests find their data from there.
-- A library test module is run in three modes: default,
-  `SABLE_GENERICS=unspecialised`, and `SABLE_CHECK_SHARED=1` for anything that
-  stores references (docs/02 §2.7).
+- A library test module is run in two modes: default and
+  `SABLE_GENERICS=unspecialised`. `sable test` runs every test with the
+  shared check on (`SABLE_CHECK_SHARED=1`, docs/02 §2.7), so no mode of its
+  own is needed for it.
 - After changing a file of `compiler/src/Syntax/` that is not Sable
   (`Syntax.xml`, `SyntaxKinds.txt`, `ErrorCodes.txt`), run `sable run
   tools/syntax/generate.sb`. A new kind or code is a line in
@@ -68,7 +69,7 @@ tools/stdlib-coverage.sh Sable.Core
   can touch and every test whose expected text or messages it changed (grep
   `tests/` for the old text). Selected tests alone have let red changes in.
   `tools/affected-tests.py` prints which `tests/compiler` files, library
-  modules (in the three modes), doc examples and coverage a branch's change
+  modules (in the two modes), doc examples and coverage a branch's change
   reaches, and `--run` runs them: start there rather than with a whole
   directory, and add what it cannot know (the old text's tests).
 - A case with `agree: interpret` builds the program natively and runs it in
@@ -169,7 +170,7 @@ of CI each. Several issues go to master through one pull request:
 
 `ci.yml` (the compiler built on every platform by the pinned release, its
 sharded `tests/compiler`, the library's tests and doc examples on it in the
-three modes on Linux, macOS and Windows (`tools/library-tests.py`,
+two modes on Linux, macOS and Windows (`tools/library-tests.py`,
 sharded), the bootstrap, WASI, iOS, Android, the VS Code extension, the
 NumPy conformance job) runs on every push to master and every pull request.
 `coverage.yml` (the thresholds), `benchmarks.yml` (the comparison tables),

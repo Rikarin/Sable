@@ -40,7 +40,7 @@ export SABLE=$PWD/compiler/target/release/sable           # or leave it to the s
 python -I tools/compiler-tests.py                       # tests/compiler: the compiler's tests
 python -I tools/compiler-tests.py --filter generics     # some of them
 python -I tools/compiler-tests.py --bless <path>        # write a case's expected output again
-python -I tools/library-tests.py Sable.Text             # a module's tests in the three modes, and its doc examples
+python -I tools/library-tests.py Sable.Text             # a module's tests in the two modes, and its doc examples
 $SABLE run examples/01-hello.sb
 ```
 

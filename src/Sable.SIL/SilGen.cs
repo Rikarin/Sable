@@ -14158,13 +14158,16 @@ public sealed partial class SilGen {
         /// <summary>
         ///     <c>#file</c>, <c>#line</c>, <c>#column</c>, <c>#function</c> and
         ///     <c>#module</c> (spec/lexical.md §9): where they are written,
-        ///     known now, so each is a literal.
+        ///     known now, so each is a literal. The place is the builtin's own
+        ///     file's: a default argument's is its call's, and the globals'
+        ///     initialiser lowers every file's globals with the first file's text.
         /// </summary>
         SilValue? CompilerBuiltin(BoundBuiltin builtin) {
-            var position = source.GetLinePosition(builtin.Syntax.Span.Start);
+            var text = generator._compilation.TreeOf(builtin.Syntax)?.Text ?? source;
+            var position = text.GetLinePosition(builtin.Syntax.Span.Start);
             switch (builtin.Name) {
                 case "file":
-                    return Emit(new StringLiteralInst(source.FileName));
+                    return Emit(new StringLiteralInst(text.FileName));
 
                 case "line":
                     return Emit(new IntegerLiteralInst(SilType.Int, position.Line));

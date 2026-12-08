@@ -108,7 +108,7 @@ RUNTIME_MODULES = {
 PATH_CLASSES = [
     ("docs/diagnostics/", [("CodeGen", "ExplainTests")]),
     ("spec/SYNTAX.md", [("Syntax", "SyntaxSpecTests")]),
-    ("src/Sable.Syntax/Syntax.xml", [("Syntax", "GeneratedCodeTests"), ("Syntax", "SyntaxSpecTests")]),
+    ("compiler/src/Syntax/Syntax.xml", [("Syntax", "GeneratedCodeTests"), ("Syntax", "SyntaxSpecTests")]),
     ("examples/ssg", [("CodeGen", "StaticSiteTests")]),
     ("examples/browser-canvas", [("CodeGen", "BrowserTests")]),
     ("runtime/browser/", [("CodeGen", "BrowserTests")]),

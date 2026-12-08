@@ -56,6 +56,7 @@ runtime/     the C runtime native programs link
 editors/     the VS Code extension and setups for other editors
 benchmarks/  the benchmark suite and its history
 tools/       Sable.Syntax.Generator  generates the node classes
+               syntax/generate.sb      generates the compiler in Sable's syntax, without .NET
                Sable.Visualiser        the syntax-tree visualiser
                and the scripts for benchmarks, fuzzing, Linux tests, the debugger
                and releasing (release/: package.sh, install.sh, install.ps1, the Dockerfile)
@@ -242,12 +243,18 @@ sable bench benchmarks/library sha --job O2=-O2 --job O3=-O3
 
 ## The syntax tree
 
-Node classes are generated from [src/Sable.Syntax/Syntax.xml](src/Sable.Syntax/Syntax.xml).
+Node classes are generated from [compiler/src/Syntax/Syntax.xml](compiler/src/Syntax/Syntax.xml).
 After changing the schema:
 
 ```bash
 dotnet run --project tools/Sable.Syntax.Generator
 ```
+
+That writes the C# compiler's node classes and the compiler in Sable's
+syntax (`compiler/src/Syntax/*.g.sb`), and `SyntaxKinds.txt` and
+`ErrorCodes.txt` beside them from `SyntaxKind.cs`, `SyntaxFacts.cs` and
+`Diagnostics.cs`. `sable run tools/syntax/generate.sb` writes the `.g.sb`
+files alone from those, the same bytes, with no .NET.
 
 The generated files are committed, and a test fails if they drift from the
 schema.

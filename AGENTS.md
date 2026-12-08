@@ -42,8 +42,11 @@ tools/stdlib-coverage.sh Sable.Core
 - A library test module is run in three modes: default,
   `SABLE_GENERICS=unspecialised`, and `SABLE_CHECK_SHARED=1` for anything that
   stores references (docs/02 §2.7).
-- After changing `src/Sable.Syntax/Syntax.xml`, regenerate with
-  `dotnet run --project tools/Sable.Syntax.Generator`.
+- After changing `compiler/src/Syntax/Syntax.xml`, regenerate with
+  `dotnet run --project tools/Sable.Syntax.Generator` (the C# and the
+  compiler's files), or `sable run tools/syntax/generate.sb` (the compiler's
+  alone). A new kind or code goes in `SyntaxKind.cs` or `Diagnostics.cs`
+  and needs the former, which writes `SyntaxKinds.txt` and `ErrorCodes.txt`.
 - Before calling a change done, run unfiltered the CodeGen test classes it
   can touch and every test whose expected text or messages it changed (grep
   `tests/` for the old text). Selected tests alone have let red changes in.

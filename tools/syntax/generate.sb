@@ -1,0 +1,492 @@
+module SyntaxGenerator
+
+// Writes the compiler's generated syntax files (compiler/src/Syntax/*.g.sb)
+// from their sources beside them, the same bytes tools/Sable.Syntax.Generator
+// writes (docs/selfhost.md, "When src/ is deleted: the syntax"). From the
+// repository's root:
+//
+//     sable run tools/syntax/generate.sb [-- --check]
+//
+// --check writes nothing, and fails naming each file that is not what it
+// would write.
+//
+// - Syntax.xml, the grammar, and SyntaxKinds.txt, every kind in order with
+//   its number and a token's one spelling, make Sable.g.sb: a '@syntax'
+//   union, a case for each kind but None, from which Sable.Syntax's
+//   generator makes the kinds, the views, the visitor and the rewriter when
+//   the compiler is built. A node's kind is its case with its slots; a kind
+//   no node has is a token, '@trivia' when its name ends in Trivia, '@text'
+//   when it has a spelling. An abstract node is a '@base' case of the
+//   category its name gives (ExpressionSyntax, Expression), in its own
+//   base's; a node is in its base's. A slot is its field's name, its first
+//   letter lowered, 'Name' after it when that is a keyword (a spelling of a
+//   *Keyword kind), which no label may be.
+// - SyntaxKinds.txt makes SyntaxKindNumbers.g.sb: each kind's number, by its
+//   place in the union.
+// - ErrorCodes.txt makes ErrorCode.g.sb: the enum of diagnostics' codes and
+//   their numbers.
+//
+// While src/ is there, SyntaxKinds.txt and ErrorCodes.txt are written from
+// src/Sable.Syntax's SyntaxKind.cs, SyntaxFacts.cs and Diagnostics.cs by the
+// C# generator ('dotnet run --project tools/Sable.Syntax.Generator'); then
+// they are the source. A line of either is 'Name = number', a quoted
+// spelling after it in SyntaxKinds.txt ('PlusToken = 240 "+"', '\\' and
+// '\"' escaped), and a '//' comment after that; a line of a comment alone,
+// or blank, is skipped.
+
+import Sable.IO
+import Sable.Serialize.Xml
+import Sable.Text
+
+let directory = "compiler/src/Syntax/"
+
+/// A line of SyntaxKinds.txt or ErrorCodes.txt: a kind's or a code's name,
+/// its number as written, and a kind's spelling, none if it has none.
+struct Member {
+    let name: String
+    let number: String
+    let text: String?
+}
+
+/// What the file is wrong in, and where.
+struct Malformed: Error {
+    let message: String
+
+    public fn description() -> String {
+        return message
+    }
+}
+
+/// The members a list's text has, in order.
+fn members(_ list: String, _ file: String) throws(Malformed) -> Member[>..] {
+    var all: Member[>..] = []
+    var number = 0
+    for raw in list.split("\n") {
+        number += 1
+        let line = raw.trimmed()
+        if line.isEmpty || line.hasPrefix("//") {
+            continue
+        }
+
+        guard let (name, rest) = line.splitOnce(" = ") else {
+            throw Malformed(message: "\(file):\(number): not 'Name = number': \(line)")
+        }
+
+        var chars: Char[>..] = []
+        for c in rest {
+            chars.append(c)
+        }
+
+        var i = 0
+        let digits = TextBuilder()
+        while i < chars.count && chars[i] >= '0' && chars[i] <= '9' {
+            digits.append(chars[i])
+            i += 1
+        }
+
+        if digits.isEmpty || name.isEmpty || name.contains(where: { c in !(c.isLetter || c.isDigit || c == '_') }) {
+            throw Malformed(message: "\(file):\(number): not 'Name = number': \(line)")
+        }
+
+        var text: String? = none
+        if i + 1 < chars.count && chars[i] == ' ' && chars[i + 1] == '"' {
+            i += 2
+            let spelling = TextBuilder()
+            var closed = false
+            while i < chars.count {
+                let c = chars[i]
+                if c == '"' {
+                    closed = true
+                    break
+                }
+
+                if c == '\\' && i + 1 < chars.count {
+                    i += 1
+                }
+
+                spelling.append(chars[i])
+                i += 1
+            }
+
+            if !closed {
+                throw Malformed(message: "\(file):\(number): a spelling with no closing quote: \(line)")
+            }
+
+            text = spelling.build()
+        }
+
+        all.append(Member(name: name.toString(), number: digits.build(), text: text))
+    }
+
+    return all
+}
+
+/// A spelling as a string literal's contents: '\' and '"' escaped.
+fn quoted(_ text: String) -> String {
+    return text.replacing("\\", with: "\\\\").replacing("\"", with: "\\\"")
+}
+
+/// How many UTF-16 units the text is: what the C# generator wraps by.
+fn width(_ text: String) -> Int {
+    var units = 0
+    for _ in text.utf16 {
+        units += 1
+    }
+
+    return units
+}
+
+/// The words of a doc comment in lines of at most 'limit' units, but a
+/// word longer than that alone on its line.
+fn wrapped(_ text: String, _ limit: Int) -> String[>..] {
+    var lines: String[>..] = []
+    var line = ""
+    var length = 0
+    for word in text.split(" ", omittingEmpty: true) {
+        let size = width(word.toString())
+        if length > 0 && length + 1 + size > limit {
+            lines.append(line)
+            line = ""
+            length = 0
+        }
+
+        if length > 0 {
+            line += " "
+            length += 1
+        }
+
+        line += word.toString()
+        length += size
+    }
+
+    if length > 0 {
+        lines.append(line)
+    }
+
+    return lines
+}
+
+fn attribute(_ element: XmlElement, _ name: String) -> String {
+    return element.attribute(name) ?? ""
+}
+
+/// An abstract node's category: its name without 'Syntax'; none for
+/// SyntaxNode's.
+fn category(_ type: String) -> String? {
+    return type == "SyntaxNode" ? none : type.slice(from: 0, to: type.count - 6)
+}
+
+fn depth(_ name: String, _ abstracts: Dictionary<String, XmlElement>) -> Int {
+    guard let element = abstracts[name] else {
+        return 0
+    }
+
+    return 1 + depth(attribute(element, "Base"), abstracts)
+}
+
+fn doc(_ builder: TextBuilder, _ element: XmlElement) {
+    let text = attribute(element, "Doc")
+    for line in wrapped(text, 84) {
+        builder.append("    /// ")
+        builder.append(line)
+        builder.append("\n")
+    }
+}
+
+/// A field as a slot: its label and its type.
+fn slot(_ field: XmlElement, _ keywords: String[>..]) -> String {
+    let name = attribute(field, "Name")
+    var label = name.slice(from: 0, to: 1).asciiLowercased() + name.slice(from: 1, to: name.count)
+    if keywords.contains(label) {
+        label += "Name"
+    }
+
+    let type = attribute(field, "Type")
+    var sable = type
+    if type == "Token" {
+        sable = "SyntaxToken"
+    } else if type == "TokenList" {
+        sable = "SyntaxTokenList"
+    } else if type.hasPrefix("List:") {
+        sable = "SyntaxList<\(type.slice(from: 5, to: type.count))>"
+    } else if type.hasPrefix("SeparatedList:") {
+        sable = "SeparatedSyntaxList<\(type.slice(from: 14, to: type.count))>"
+    }
+
+    let optional = attribute(field, "Optional").equalsIgnoringAsciiCase("true") && !type.contains(":") && type != "TokenList"
+    return "\(label): \(sable)\(optional ? "?" : "")"
+}
+
+/// Sable.g.sb: the union of the kinds.
+fn syntax(_ schema: XmlDocument, _ kinds: Member[>..]) -> String {
+    var keywords: String[>..] = []
+    for kind in kinds {
+        if let text = kind.text {
+            if kind.name.hasSuffix("Keyword") {
+                keywords.append(text)
+            }
+        }
+    }
+
+    var abstracts: Dictionary<String, XmlElement> = [:]
+    var order: String[>..] = []
+    var nodes: Dictionary<String, XmlElement> = [:]
+    for element in schema.root.elements("Abstract") {
+        abstracts[attribute(element, "Name")] = element
+        order.append(attribute(element, "Name"))
+    }
+
+    for element in schema.root.elements("Node") {
+        nodes[attribute(element, "Kind")] = element
+    }
+
+    let builder = TextBuilder()
+    builder.append("""
+        // Generated from Syntax.xml and SyntaxKinds.txt by tools/syntax/generate.sb:
+        // do not edit. Run 'sable run tools/syntax/generate.sb'.
+        module Compiler.Syntax
+
+        import Sable.Syntax
+
+        /// Sable's kinds of tokens, trivia and nodes: the C# compiler's SyntaxKind,
+        /// each node's slots as Syntax.xml has them (#496).
+        @syntax
+        public union Sable {
+
+        """)
+
+    // The categories first, outermost first, so each is known where it is used.
+    order.sort(by: { a, b in
+        let (x, y) = (depth(a, abstracts), depth(b, abstracts))
+        return x != y ? x < y : a < b
+    })
+
+    for name in order {
+        let element = abstracts[name]!
+        doc(builder, element)
+        builder.append("    @base\n")
+        if let outer = category(attribute(element, "Base")) {
+            builder.append("    @category(\"\(outer)\")\n")
+        }
+
+        builder.append("    \(category(name) ?? "")\n\n")
+    }
+
+    for kind in kinds {
+        if kind.name == "None" {
+            continue
+        }
+
+        if let node = nodes[kind.name] {
+            doc(builder, node)
+            if let inner = category(attribute(node, "Base")) {
+                builder.append("    @category(\"\(inner)\")\n")
+            }
+
+            var slots: String[>..] = []
+            for field in node.elements("Field") {
+                slots.append(slot(field, keywords))
+            }
+
+            builder.append("    \(kind.name)(\(slots.joined(separator: ", ")))\n\n")
+        } else {
+            if kind.name.hasSuffix("Trivia") {
+                builder.append("    @trivia\n")
+            } else if let text = kind.text {
+                builder.append("    @text(\"\(quoted(text))\")\n")
+            }
+
+            builder.append("    \(kind.name)\n\n")
+        }
+    }
+
+    // One blank line between cases, none before the brace.
+    return builder.build().trimmingSuffix("\n\n") + "\n}\n"
+}
+
+/// ErrorCode.g.sb: the codes as an enum.
+fn errorCodes(_ codes: Member[>..]) -> String {
+    let builder = TextBuilder()
+    builder.append("""
+        // Generated from ErrorCodes.txt by tools/syntax/generate.sb: do not edit.
+        // Run 'sable run tools/syntax/generate.sb'.
+        module Compiler.Syntax
+
+        /// What a diagnostic is, by number: S0001-0999 lexical, S1000-1999
+        /// syntactic, S2000-2999 names, S3000-3999 types, S4000-4999 ownership,
+        /// S5000-5999 concurrency, S6000-6999 patterns, S7000-7999 code, S8000-8999
+        /// linking, S9000 and on internal.
+        @derive(Equatable, Hashable, Debug)
+        public enum ErrorCode: U16 {
+
+        """)
+    var numbers: String[>..] = []
+    for code in codes {
+        builder.append("    \(code.name) = \(code.number)\n")
+        if code.number != "0" {
+            numbers.append(code.number)
+        }
+    }
+
+    builder.append("""
+        }
+
+        extension ErrorCode {
+            /// Its number.
+            public var raw: U16 => self as U16
+
+            /// 'S' and its number in four digits or more: "S0001".
+            public var id: String {
+                get {
+                    let n = self as U16
+                    return n < 10 ? "S000\\(n)" : n < 100 ? "S00\\(n)" : n < 1000 ? "S0\\(n)" : "S\\(n)"
+                }
+            }
+
+            /// The code a number is, none for one no code is (0 among them):
+            /// 'sable explain' asks it of what a user typed.
+            public static fn of(_ number: U16) -> ErrorCode? {
+                return match number {
+
+        """)
+
+    // The arrows aligned, as 'sable fmt' aligns them: sixteen numbers a case.
+    var patterns: String[>..] = []
+    var start = 0
+    while start < numbers.count {
+        let end = start + 16 < numbers.count ? start + 16 : numbers.count
+        var chunk: String[>..] = []
+        for k in start..<end {
+            chunk.append(numbers[k])
+        }
+
+        patterns.append("case " + chunk.joined(separator: ", "))
+        start = end
+    }
+
+    var widest = "default".count
+    for pattern in patterns {
+        if pattern.count > widest {
+            widest = pattern.count
+        }
+    }
+
+    for pattern in patterns {
+        builder.append("            \(pattern.paddedEnd(toWidth: widest)) => number as ErrorCode\n")
+    }
+
+    builder.append("            \("default".paddedEnd(toWidth: widest)) => none\n")
+    builder.append("""
+                }
+            }
+        }
+
+        """)
+    return builder.build()
+}
+
+/// SyntaxKindNumbers.g.sb: each kind's number, by its place in the union.
+fn kindNumbers(_ kinds: Member[>..]) -> String {
+    let builder = TextBuilder()
+    builder.append("""
+        // Generated from SyntaxKinds.txt by tools/syntax/generate.sb: do not edit.
+        // Run 'sable run tools/syntax/generate.sb'.
+        module Compiler.Syntax
+
+        /// Each kind's number in the C# compiler's SyntaxKind, by its number here
+        /// less one: what the C# writes a kind as where its number is part of what
+        /// is written or hashed (an interface's fingerprint, InterfaceFingerprint).
+        public struct SyntaxKindNumbers {
+            static let numbers: Int[>..] = [
+
+        """)
+    for kind in kinds {
+        if kind.name != "None" {
+            builder.append("        \(kind.number), // \(kind.name)\n")
+        }
+    }
+
+    builder.append("""
+            ]
+
+            /// The C# compiler's number of the kind numbered 'raw' here; 0, the C#'s
+            /// 'None', for a list's.
+            public static fn of(_ raw: U16) -> Int {
+                let index = Int(raw) - 1
+                return index >= 0 && index < SyntaxKindNumbers.numbers.count ? SyntaxKindNumbers.numbers[index] : 0
+            }
+        }
+
+        """)
+    return builder.build()
+}
+
+fn fail(_ message: String) -> Int {
+    var errors = StandardError()
+    errors.write("generate.sb: \(message)\n")
+    return 1
+}
+
+fn main() -> Int {
+    let check = Environment.arguments().contains("--check")
+    if !File.exists(directory + "Syntax.xml") {
+        return fail("no \(directory)Syntax.xml here: run it from the repository's root")
+    }
+
+    var (kindList, codeList, schemaText) = ("", "", "")
+    do {
+        kindList = try File.read(directory + "SyntaxKinds.txt")
+        codeList = try File.read(directory + "ErrorCodes.txt")
+        schemaText = try File.read(directory + "Syntax.xml")
+    } catch {
+        return fail(error.description())
+    }
+
+    var (kinds, codes): (Member[>..], Member[>..]) = ([], [])
+    do {
+        kinds = try members(kindList, "SyntaxKinds.txt")
+        codes = try members(codeList, "ErrorCodes.txt")
+    } catch {
+        return fail(error.description())
+    }
+
+    var files: (name: String, content: String)[>..] = []
+    do {
+        let schema = try Xml.parse(schemaText)
+        files.append((name: "Sable.g.sb", content: syntax(schema, kinds)))
+    } catch {
+        return fail("Syntax.xml: \(error.description())")
+    }
+
+    files.append((name: "ErrorCode.g.sb", content: errorCodes(codes)))
+    files.append((name: "SyntaxKindNumbers.g.sb", content: kindNumbers(kinds)))
+
+    var stale: String[>..] = []
+    for (name, content) in files {
+        let path = directory + name
+        let existing: String? = File.exists(path) ? try? File.read(path) : none
+        if existing == content {
+            print("  unchanged  \(path)")
+            continue
+        }
+
+        if check {
+            stale.append(path)
+            continue
+        }
+
+        do {
+            try File.write(path, content)
+        } catch {
+            return fail("\(path): \(error.description())")
+        }
+
+        print("  written    \(path)")
+    }
+
+    if !stale.isEmpty {
+        return fail("out of date: \(stale.joined(separator: ", ")). Run: sable run tools/syntax/generate.sb")
+    }
+
+    return 0
+}

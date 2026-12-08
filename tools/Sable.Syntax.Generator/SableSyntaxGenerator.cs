@@ -51,12 +51,101 @@ public static partial class SableSyntaxGenerator {
 
         texts["BackslashToken"] = "\\";
         var names = keywords.Select(static m => m.Groups[1].Value).ToList();
+        var diagnostics = File.ReadAllText(RepositoryPaths.DiagnosticsFile);
         return [
             (OutputFile, Generate(schema, kinds, names, texts)),
-            (ErrorCodeFile, GenerateErrorCodes(File.ReadAllText(RepositoryPaths.DiagnosticsFile))),
+            (ErrorCodeFile, GenerateErrorCodes(diagnostics)),
             (KindNumbersFile, GenerateKindNumbers(kinds)),
+            (KindListFile, KindList(kinds, texts)),
+            (CodeListFile, CodeList(diagnostics)),
         ];
     }
+
+    /// <summary>
+    ///     Where <c>SyntaxKind</c> goes as data, relative to the repository's
+    ///     root: what <c>tools/syntax/generate.sb</c>, the generator in Sable,
+    ///     reads, and what outlives src/ as the kinds' source.
+    /// </summary>
+    public const string KindListFile = "compiler/src/Syntax/SyntaxKinds.txt";
+
+    /// <summary>Where <c>ErrorCode</c> goes as data, as <see cref="KindListFile" />.</summary>
+    public const string CodeListFile = "compiler/src/Syntax/ErrorCodes.txt";
+
+    /// <summary>
+    ///     <c>SyntaxKind</c>'s members, one a line as <c>Name = number</c>,
+    ///     with the text of a token of one spelling quoted after it
+    ///     (<c>PlusToken = 240 "+"</c>, escaped as <c>@text</c> escapes it);
+    ///     the enum's comments and blank lines kept, less a trailing comment
+    ///     that only repeats the text.
+    /// </summary>
+    public static string KindList(string syntaxKindSource, IReadOnlyDictionary<string, string> texts) => List(
+        syntaxKindSource,
+        "public enum SyntaxKind : ushort {",
+        """
+        // Sable's kinds of tokens, trivia and nodes, in order: each one's name, its
+        // number, and the text of a token of one spelling, quoted. The numbers are
+        // in ranges: 0-99 control and trivia, 100-199 literals and identifiers,
+        // 200-399 punctuation and operators, 400-599 reserved keywords, 600-699
+        // contextual keywords, 700-799 directives, 1000 and on nodes, each node's
+        // slots in Syntax.xml. tools/syntax/generate.sb makes Sable.g.sb and
+        // SyntaxKindNumbers.g.sb of it.
+        //
+        // While src/ is there this is written from src/Sable.Syntax/SyntaxKind.cs and
+        // SyntaxFacts.cs by 'dotnet run --project tools/Sable.Syntax.Generator':
+        // edit those, not this.
+
+        """,
+        texts);
+
+    /// <summary><c>ErrorCode</c>'s members as <see cref="KindList" /> writes <c>SyntaxKind</c>'s.</summary>
+    public static string CodeList(string diagnosticsSource) => List(
+        diagnosticsSource,
+        "public enum ErrorCode {",
+        """
+        // What a diagnostic is, by number: each code's name and number, in order.
+        // tools/syntax/generate.sb makes ErrorCode.g.sb of it.
+        //
+        // While src/ is there this is written from src/Sable.Syntax/Diagnostics.cs
+        // by 'dotnet run --project tools/Sable.Syntax.Generator': edit that, not this.
+
+        """,
+        new Dictionary<string, string>());
+
+    static string List(string source, string opening, string header, IReadOnlyDictionary<string, string> texts) {
+        var start = source.IndexOf(opening, StringComparison.Ordinal) + opening.Length;
+        var end = source.IndexOf("\n}", start, StringComparison.Ordinal);
+        var builder = new StringBuilder(header).Append('\n');
+        foreach (var raw in source[start..end].Split('\n').Skip(1)) {
+            var line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith("//", StringComparison.Ordinal)) {
+                builder.Append(line).Append('\n');
+                continue;
+            }
+
+            var member = ListMember().Match(line);
+            if (!member.Success) {
+                throw new InvalidOperationException($"not a member: {line}");
+            }
+
+            var name = member.Groups[1].Value;
+            builder.Append(name).Append(" = ").Append(member.Groups[2].Value);
+            texts.TryGetValue(name, out var text);
+            if (text is not null) {
+                builder.Append(" \"").Append(Quoted(text)).Append('"');
+            }
+
+            var comment = member.Groups[3].Value;
+            if (comment.Length > 0 && comment != text) {
+                builder.Append(" // ").Append(comment);
+            }
+
+            builder.Append('\n');
+        }
+
+        return builder.ToString();
+    }
+
+    static string Quoted(string text) => text.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal);
 
     /// <summary>Where the file goes, relative to the repository's root.</summary>
     public const string OutputFile = "compiler/src/Syntax/Sable.g.sb";
@@ -73,8 +162,8 @@ public static partial class SableSyntaxGenerator {
 
         var builder = new StringBuilder();
         builder.Append("""
-            // Generated by tools/Sable.Syntax.Generator from src/Sable.Syntax/Syntax.xml
-            // and SyntaxKind.cs: do not edit. Run 'dotnet run --project tools/Sable.Syntax.Generator'.
+            // Generated from Syntax.xml and SyntaxKinds.txt by tools/syntax/generate.sb:
+            // do not edit. Run 'sable run tools/syntax/generate.sb'.
             module Compiler.Syntax
 
             import Sable.Syntax
@@ -116,8 +205,7 @@ public static partial class SableSyntaxGenerator {
                 if (kind.EndsWith("Trivia", StringComparison.Ordinal)) {
                     builder.Append("    @trivia\n");
                 } else if (texts.TryGetValue(kind, out var text)) {
-                    var quoted = text.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal);
-                    builder.Append("    @text(\"").Append(quoted).Append("\")\n");
+                    builder.Append("    @text(\"").Append(Quoted(text)).Append("\")\n");
                 }
 
                 builder.Append("    ").Append(kind).Append("\n\n");
@@ -152,8 +240,8 @@ public static partial class SableSyntaxGenerator {
         var end = diagnosticsSource.IndexOf("\n}", start, StringComparison.Ordinal);
         var builder = new StringBuilder();
         builder.Append("""
-            // Generated by tools/Sable.Syntax.Generator from src/Sable.Syntax/Diagnostics.cs:
-            // do not edit. Run 'dotnet run --project tools/Sable.Syntax.Generator'.
+            // Generated from ErrorCodes.txt by tools/syntax/generate.sb: do not edit.
+            // Run 'sable run tools/syntax/generate.sb'.
             module Compiler.Syntax
 
             /// What a diagnostic is, by number: S0001-0999 lexical, S1000-1999
@@ -223,8 +311,8 @@ public static partial class SableSyntaxGenerator {
     public static string GenerateKindNumbers(string syntaxKindSource) {
         var builder = new StringBuilder();
         builder.Append("""
-            // Generated by tools/Sable.Syntax.Generator from src/Sable.Syntax/SyntaxKind.cs:
-            // do not edit. Run 'dotnet run --project tools/Sable.Syntax.Generator'.
+            // Generated from SyntaxKinds.txt by tools/syntax/generate.sb: do not edit.
+            // Run 'sable run tools/syntax/generate.sb'.
             module Compiler.Syntax
 
             /// Each kind's number in the C# compiler's SyntaxKind, by its number here
@@ -315,4 +403,7 @@ public static partial class SableSyntaxGenerator {
 
     [GeneratedRegex(@"^\s{4}(\w+) = (\d+),?", RegexOptions.Multiline)]
     private static partial Regex CodeMember();
+
+    [GeneratedRegex(@"^(\w+) = (\d+),?(?:\s*//\s*(.*?))?\s*$")]
+    private static partial Regex ListMember();
 }

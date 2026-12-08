@@ -442,7 +442,9 @@ to `../toolchains/<version>/sable`, written beside the old one and moved over
 it as `install.sh` writes it, so an interrupted switch leaves the old one. On
 Windows, where a link needs developer mode or an administrator, it is
 `bin\sable.cmd`, a script that never changes and runs the toolchain
-`$SABLE_HOME\default-toolchain` names, a file replaced the same way.
+`$SABLE_HOME\default-toolchain` names, a file replaced the same way;
+`bin/sable` beside it does the same in `sh`, for Git Bash, MSYS2 and
+Cygwin, which run no `.cmd` by its bare name.
 `uninstall` refuses the default, which would leave `bin/sable` running
 nothing. `pin` writes `sable-toolchain` at the workspace root, after which
 the `sable` on the path hands every command there to the pinned toolchain —

@@ -199,6 +199,12 @@ def report(name, samples):
               f"  p99 {percentile(samples, 99):6.1f} ms  max {max(samples):6.1f} ms")
 
 
+# How long the client waits for any one answer, diagnostics or exit: a server
+# that never answers fails the run, saying what it waited for, rather than
+# hanging it (a CI job then loses its log with the time limit).
+WAIT = 300
+
+
 class Client:
     """Just enough of an editor: framed JSON-RPC, requests by id, diagnostics noticed."""
 
@@ -258,7 +264,8 @@ class Client:
             id = self.next
             self.waiting[id] = slot
         self.write({"jsonrpc": "2.0", "id": id, "method": method, "params": parameters})
-        slot["done"].wait()
+        if not slot["done"].wait(WAIT):
+            raise RuntimeError(f"{method}: no answer in {WAIT} s")
         if slot["error"] is not None:
             raise RuntimeError(f"{method}: {slot['error']}")
         return slot["result"]
@@ -267,11 +274,15 @@ class Client:
         self.write({"jsonrpc": "2.0", "method": method, "params": parameters})
 
     def diagnostics_of(self, uri):
-        while True:
+        deadline = time.monotonic() + WAIT
+        while time.monotonic() < deadline:
             with self.lock:
                 if uri in self.diagnostics:
                     return self.diagnostics[uri]
             time.sleep(0.02)
+        with self.lock:
+            published = sorted(self.diagnostics)[:5]
+        raise RuntimeError(f"no diagnostics for {uri} in {WAIT} s; published for: {published}")
 
 
 def forward(stream):
@@ -410,7 +421,11 @@ def main():
 
     client.request("shutdown", None)
     client.notify("exit", None)
-    server.wait()
+    try:
+        server.wait(WAIT)
+    except subprocess.TimeoutExpired:
+        server.kill()
+        raise RuntimeError(f"the server did not exit in {WAIT} s after 'exit'")
     if not keep:
         shutil.rmtree(root)
 

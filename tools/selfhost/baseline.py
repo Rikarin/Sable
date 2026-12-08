@@ -43,6 +43,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -91,10 +92,29 @@ def peak_of_windows(handle):
     return counters.PeakWorkingSetSize / (1024 * 1024)
 
 
+# The longest one command may take: one that hangs fails the run, naming it,
+# rather than running into the CI job's time limit, which loses the log.
+LIMIT = 1200
+
+
 def run(arguments, cwd, environment):
     """Runs a command to its end: (milliseconds, peak megabytes, exit code, output)."""
+    print(f"  running {' '.join(str(a) for a in arguments)}", flush=True)
     start = time.perf_counter()
     process = subprocess.Popen(arguments, cwd=cwd, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    # The output is read on a thread, so that the limit holds while the
+    # command writes nothing.
+    timer = threading.Timer(LIMIT, process.kill)
+    timer.start()
+    try:
+        return finish(process, start)
+    finally:
+        if not timer.is_alive():
+            sys.exit(f"baseline: killed after {LIMIT} s: {' '.join(str(a) for a in arguments)}")
+        timer.cancel()
+
+
+def finish(process, start):
     if os.name == "nt":
         output, _ = process.communicate()
         elapsed = (time.perf_counter() - start) * 1000
@@ -181,9 +201,12 @@ def measure_all(measures, scratch, lsp):
         target.write_text(original, encoding="utf-8")
 
     if lsp and measures.wanted("lsp"):
+        print("  running tools/lsp-bench.py", flush=True)
         done = subprocess.run([sys.executable, str(ROOT / "tools" / "lsp-bench.py"), "--files", "60", "--server", measures.sable],
-                              cwd=ROOT, capture_output=True, text=True)
+                              cwd=ROOT, capture_output=True, text=True, timeout=LIMIT)
         print(done.stdout)
+        if done.returncode not in (0, 1):
+            print(done.stderr[-4000:], flush=True)
         # Its report's lines: '  <name> n=<count>  p50 <ms> ms  p95 <ms> ms  p99 ...'.
         for name, p50, p95 in re.findall(r"^\s+(\S+)\s+n=\s*\d+\s+p50\s+([0-9.]+) ms\s+p95\s+([0-9.]+) ms", done.stdout, re.MULTILINE):
             measures.results.append((f"lsp-{name}-p50", float(p50), 0.0))

@@ -322,12 +322,16 @@ The check of the library's bodies is ported (`Driver/LibraryCheck.sb`, the
 C#'s `Library.CheckFor`): the first compile with a program that cannot change
 the library binds and lowers it whole, and once that succeeds a record under
 `$SABLE_HOME/cache/library-checked/<identity>` lets later ones check only the
-program's bodies. `sable dump diagnostics` is ported (`Driver/PipelineCheck.sb`,
-the C#'s `Pipeline.Diagnose`). Not ported yet, each marked `TODO(#496)` where
-it goes: the library checked once for the generators' own compile
-(`SourceGenerators.cs`, which asks `Library.CheckFor`; the port takes the
-library to check cleanly there); the editor's and test cases' generator
-runs (`ForEditor`, `ForTestCase`).
+program's bodies; it is known for the process too, by the library's trees,
+and a dependency's files by their text, as the C#'s is. The library's files
+are loaded once a process for each target and profile (`Library.module`, the
+C#'s `ModuleFor` and `CoreLibrary.TreesFor`), only a file that tests the
+profile parsed again for it (`CoreLibrary.parseForProfile`), and a file of
+the library a program brings of its own stands in for the embedded one
+(`CoreLibrary.brought`). `sable dump diagnostics` is ported
+(`Driver/PipelineCheck.sb`, the C#'s `Pipeline.Diagnose`), and so are the
+library checked once for the generators' own compile and the editor's and
+test cases' generator runs (`ForEditor`, `ForTestCase`).
 Dependencies' generators run as the C#'s do: one `GeneratorEngine`, in
 `PackageGenerators.sb`, for a build's runs (kept) and the editor's.
 
@@ -945,14 +949,11 @@ after the edit the port answers from the speculative model: over ten files
 of `tests/corpus` and `examples`, 256 completions, 402 resolves and 76
 signature helps the same, none different.
 
-Not ported yet, each marked `TODO(#496)` or refused saying so (the
-capabilities announced are the C#'s, so an editor sees one server):
-
-- The warm-up compilation; the library's index built in the background:
-  it is built the first time a fix asks, or the first time completion
-  needs it once a round of diagnostics has ended, when the C# starts
-  building it on another thread (whose completion reads it only once it
-  is ready).
+The library's index is built on a thread of its own, begun the first time
+anything asks (a round of diagnostics ended, a completion, a fix), as the
+C#'s is: completion offers its names once it is ready, and a fix that needs
+it waits for it. Not ported, as not needed: the warm-up compilation (the
+C#'s first compilation is slower for the JIT; this one's is not).
 
 ### `sable check` and `sable test`
 

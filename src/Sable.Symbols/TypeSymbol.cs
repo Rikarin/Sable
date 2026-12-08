@@ -331,6 +331,40 @@ public sealed class NamedTypeSymbol : TypeSymbol {
 
     static long s_declarationVersion;
 
+    /// <summary>
+    ///     What this definition was found to bind each associated type to
+    ///     (<see cref="ConformanceChecker.ResolveAssociated(NamedTypeSymbol, TypeParameterSymbol)" />),
+    ///     and at which <see cref="DeclarationVersion" />; made when first asked.
+    /// </summary>
+    System.Collections.Concurrent.ConcurrentDictionary<TypeParameterSymbol, (TypeSymbol? Bound, long Version)>? _associatedKnown;
+
+    /// <summary>
+    ///     What this type's definition was found to bind <paramref name="associated" />
+    ///     to, while no declaration has changed since. The answer is the
+    ///     definition's whatever the construction: its members and base types
+    ///     are the definition's.
+    /// </summary>
+    internal bool KnowsAssociated(TypeParameterSymbol associated, out TypeSymbol? bound) {
+        if (OriginalDefinition._associatedKnown is { } known
+            && known.TryGetValue(associated, out var kept)
+            && kept.Version == DeclarationVersion) {
+            bound = kept.Bound;
+            return true;
+        }
+
+        bound = null;
+        return false;
+    }
+
+    internal void KnowAssociated(TypeParameterSymbol associated, TypeSymbol? bound, long version) {
+        var definition = OriginalDefinition;
+        if (definition._associatedKnown is null) {
+            Interlocked.CompareExchange(ref definition._associatedKnown, new(ReferenceEqualityComparer.Instance), null);
+        }
+
+        definition._associatedKnown![associated] = (bound, version);
+    }
+
     /// <summary>Binds the declaration's base types, its constraints and its 'where' clause; null once it has.</summary>
     internal Action? PendingBaseTypes { get; set; }
 

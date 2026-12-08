@@ -2183,9 +2183,6 @@ public sealed partial class Compilation {
 
     internal void RecordDeclaration(SyntaxNode declaration, Symbol symbol) => _symbolsBySyntax[declaration] = symbol;
 
-    /// <summary>What each conformer was found to bind each associated type to, and when.</summary>
-    readonly System.Collections.Concurrent.ConcurrentDictionary<(NamedTypeSymbol, TypeParameterSymbol), (TypeSymbol? Bound, long Version)> _associated = new();
-
     /// <summary>
     ///     <see cref="ConformanceChecker.ResolveAssociated(NamedTypeSymbol, TypeParameterSymbol)" />,
     ///     worked out once for as long as no type's members or base types
@@ -2193,16 +2190,19 @@ public sealed partial class Compilation {
     ///     associated type the protocol and those it refines have, for each
     ///     lookup, and one a conformer does not name is inferred from its
     ///     witnesses: binding Sable.Core's bodies asked it some sixteen
-    ///     thousand times of fewer than two hundred pairs.
+    ///     thousand times of fewer than two hundred pairs. The conformer's
+    ///     definition keeps the answers, which
+    ///     <see cref="ConformanceChecker.ResolveAssociated(NamedTypeSymbol, TypeParameterSymbol)" />
+    ///     reads as well.
     /// </summary>
     internal TypeSymbol? ResolveAssociated(NamedTypeSymbol conformer, TypeParameterSymbol associated) {
-        var version = NamedTypeSymbol.DeclarationVersion;
-        if (_associated.TryGetValue((conformer, associated), out var known) && known.Version == version) {
-            return known.Bound;
+        if (conformer.KnowsAssociated(associated, out var known)) {
+            return known;
         }
 
-        var bound = ConformanceChecker.ResolveAssociated(conformer, associated);
-        _associated[(conformer, associated)] = (bound, version);
+        var version = NamedTypeSymbol.DeclarationVersion;
+        var bound = ConformanceChecker.ResolveAssociated(conformer, associated, null);
+        conformer.KnowAssociated(associated, bound, version);
         return bound;
     }
 

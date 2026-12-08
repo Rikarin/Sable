@@ -601,13 +601,32 @@ internal static class ConformanceChecker {
     ///     others, is still asked: the binder resolves associated types in
     ///     programs with errors. Each type in the chain is asked once, so a
     ///     cycle ends where it comes back round instead of overflowing the stack.
+    ///     Asked from anywhere but inside an inference, which may stop short
+    ///     where a cycle comes round, the answer is kept on the conformer's
+    ///     definition until a declaration changes, as the binder's is
+    ///     (<see cref="Compilation.ResolveAssociated" />): an array's associated
+    ///     types are each read off every array extension, which was most of
+    ///     the time binding a program's bodies took.
     /// </remarks>
     public static TypeSymbol? ResolveAssociated(
         NamedTypeSymbol conformer,
         TypeParameterSymbol associated
-    ) => ResolveAssociated(conformer, associated, null);
+    ) {
+        if (s_inferring is { Count: > 0 }) {
+            return ResolveAssociated(conformer, associated, null);
+        }
 
-    static TypeSymbol? ResolveAssociated(
+        if (conformer.KnowsAssociated(associated, out var known)) {
+            return known;
+        }
+
+        var version = NamedTypeSymbol.DeclarationVersion;
+        var bound = ResolveAssociated(conformer, associated, null);
+        conformer.KnowAssociated(associated, bound, version);
+        return bound;
+    }
+
+    internal static TypeSymbol? ResolveAssociated(
         NamedTypeSymbol conformer,
         TypeParameterSymbol associated,
         HashSet<NamedTypeSymbol>? asked

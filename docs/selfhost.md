@@ -269,10 +269,10 @@ run once a body is bound (flow, definite assignment, escapes, scopes).
 `CompilationTesting.sb` checks `@test`, `@bench` and `@fuzz` functions, and
 `BinderLogMessage.sb` writes `@logMessage` bodies. Over the same 160 files,
 `bound` and `diagnostics` are identical to the C# compiler's at `-O0`
-(`diagnostics` is `sable check`'s output, byte for byte). What is left in the binder is marked
-`TODO(#496)` where it goes: what the interface carries of attributes and
-accessors, and the tooling's questions (`GetSymbolOf`, a closure's
-`CaptureScope`); an expression the binder does not know is refused
+(`diagnostics` is `sable check`'s output, byte for byte). Nothing is left
+of the binder: the tooling's questions (`SemanticModel.getSymbolOf`, a
+closure's `captureScope`) are answered as the C#'s are, and an expression
+of a kind no case binds is refused as the C#'s `Unsupported` refuses it
 (ERR_NotSupportedYet), never bound wrong.
 
 TypeEquivalence's union-find is a list searched with `equals`, because types
@@ -295,9 +295,8 @@ BorrowLets through a struct's `let` and a local of it, frame arrays
 appended to a counted number of times (`HeaderlessArrays.appended`, laid
 out by the emitter as a count and room), `strong_copy_unowned_value
 [borrowed]`, TakePayloads' trap-only cases, `object_address` and
-`panic_catch` (interpreted and emitted). Not
-yet: `unsafe { … }` as a value (SilGen's `UnsafeValue`, `TODO(#496)`),
-which waits for the binder's `BoundUnsafeExpression`.
+`panic_catch` (interpreted and emitted), and `unsafe { … }` as a value
+(the binder's `BoundUnsafeExpression`, SilGen's `unsafeValue`).
 
 Where it stands: all 37 programs in `tests/corpus` and `examples` give
 byte for byte what the C# driver gives, after lowering and after each
@@ -348,13 +347,12 @@ but `examples/08-traceroute.sb`, which neither compiled (S3004 at 42:12):
 the port reported it as the C#'s `sable build` does, byte for byte. (Its
 `?? none`, meant to flatten a `T??`, keeps the optional since `a ?? b`
 with an optional `b` is one, as in Swift; the example now unwraps it.)
-What differs from the C#, each marked `TODO(#496)`: the system is reached
-through Sable.Core's `Runtime` calls (`runtime/fs.c`, `process.c`,
-`net.c`, `watch.c`), where the C# calls libc or .NET; with no readiness
-call (gap 7) sockets, pipes, watches and signals are polled, every
-millisecond while nothing else can run; a child's inherited output is a
-pipe the interpreter copies to the program's; `net_send_file` and
-`net_adopt` say unsupported.
+What differs from the C#, by design, each partial saying so in its header:
+the system is reached through Sable.Core's `Runtime` calls
+(`runtime/fs.c`, `process.c`, `net.c`, `watch.c`), where the C# calls
+libc or .NET; and a child's inherited output is a pipe the interpreter
+copies to the program's, as the C#'s pumps copy it. `net_send_file` and
+`net_adopt` say unsupported, as the C#'s do.
 
 -O1 and above: the optimising passes are ported, each from its C# file
 (`Specialise.sb`, `Devirtualise.sb` with SpeculativeDevirtualise,
@@ -439,8 +437,8 @@ plugin host manifest) are ported, and give the C#'s text for the IR of
 `sable run --hot` build through separate units (`IncrementalBuild.sb`),
 with `PluginManifest.sb` (each shared module's interface fingerprint) and
 `BuildCommandPlugins.sb` (the manifests, and the hot run that rebuilds a
-patch when the file changes). Not ported yet, marked `TODO(#496)`: the
-rest of `Coverage.cs`. `-O1` and above
+patch when the file changes). `Coverage.cs` is `SIL/Coverage.sb`, for
+`sable test --coverage` (below). `-O1` and above
 are as Step 3 says. Building and linking are Step 5.
 The C# keeps each aggregate's layout in a weak table by the type object;
 the port keeps it by a serial each SilType has, for as long as the
@@ -682,20 +680,20 @@ unmapped, rename, deleted, no merge base, one system, listed modules,
 aliases, test programs) and on the repository's own tests from `lib/`
 with made-up changes, it prints what the C# prints, with the same exit
 status. Its runs say the same (which harness, how many selected); the
-harness they build was not compared, since the port's front end does not
-yet compile the standard library's `WeakKeyDictionary`.
+harness they build was not compared, since the port's front end did not
+then compile the standard library's `WeakKeyDictionary` (it does now; not
+compared again).
 
-Not ported yet, each marked `TODO(#496)` or refused saying so:
-
-- Of separate and incremental builds (`compiler/src/Driver/Build`):
-  `ResultCache` keeps `sable check`'s answers in `target/check/` and
-  `sable test`'s harness in `target/harness/`. The units' objects are
-  compiled by clang at once, as many as `-j` says (one a core by
-  default), after the units are lowered one after another; the C# lowers
-  them at once too.
-- Coloured diagnostics and `--message-format json` are refused. The
-  compiler's warnings are not written.
-- Packages: the language server's projects (`LanguageProjects`).
+What differs from the C#, by design: of separate and incremental builds
+(`compiler/src/Driver/Build`), the units are lowered one after another,
+and their objects then compiled by clang at once, as many as `-j` says
+(one a core by default), where the C# lowers them at once too. The files
+are parsed at once, as the C#'s are. `ResultCache` keeps `sable check`'s
+answers in `target/check/` and `sable test`'s harness in
+`target/harness/`; `--color` and `--message-format json` are
+`ConsoleOutput.sb`'s; the compiler's warnings are written and counted
+(`WarningCounter.sb`); the language server's projects are
+`Packages/LanguageProjects.sb`.
 
 Ported since: a package's `sable lint` and `sable fix` (no paths, `-p`,
 `--features`; `LintCommand.lintPackage`, `PackageBuilder.fix`), build
@@ -716,9 +714,10 @@ cases for each (`lint-*`, `fix-*`, `native-*`, `build-script*`,
 `build-dependencies`, `publish-tests`, `git-*`), and `gencmp.py` for
 dependencies' generators (`dependents`, `transitive`, `dependency-types`).
 On Windows x86_64, 73 of packagecmp's 74 cases agree; `publish-tests`
-differs only because the port's binder does not yet take master's
+differed only because the port's binder did not then take master's
 `WeakKeyDictionary` (a `weak var` of a class-bound generic), which the
-tests' check of the library reaches. gencmp's 13 agree.
+tests' check of the library reaches; it takes it now, and the case has not
+been run again. gencmp's 13 agree.
 
 ### `sable bindgen`
 
@@ -843,15 +842,14 @@ each module's interface with both. Where it stands, on Windows x86_64:
   blank line after each error, its errors in the order of
   `GetAllDiagnosticsByFile`, and the line pointing at `sable explain`.
 
-Not ported yet, each marked `TODO(#496)` and refused saying so: a
-package's lints (`sable lint` and `sable fix` in a package, `-p`).
-`sable diag trace` (`DiagTrace.sb`) reads the program's events and writes
+A package's lints (`sable lint` and `sable fix` in a package, `-p`) are
+ported (above). `sable diag trace` (`DiagTrace.sb`) reads the program's events and writes
 them again as `JsonDocument` and `Utf8JsonWriter` do. `sable doc` in a
 package (and `-p`) documents its library, or its binary's, compiled with
 its dependencies and no generator run, as the C#'s; `--open` is
-`Browser.sb`'s. `sable --version`
+`Browser.sb`'s. One difference is held back on purpose: `sable --version`
 gives the start of the compiler's identity where the C# gives the commit it
-was built from.
+was built from (`TODO(#496)` in `ToolCommands.sb`).
 
 ### The language server
 
@@ -978,13 +976,14 @@ Compared with `tools/selfhost/clicmp.py` (the `warned` fixture) and by hand
 on a package with `#warning`s and a lint: `check`, `build` (a file, a
 package, a build that reuses a unit and one that reuses everything) and
 `run` with and without `--deny-warnings` say the same and exit the same.
-`sable test` of the package could not be compared: the port's check of
-Sable.Testing fails on `WeakKeyDictionary` (S3009, `===` on `Key?`), as it
-does without the option; nor, for that reason, `--cases-scale` and the
-run's header. A file built optimised (`sable build <file>`, the default
--O2) now says the compiler's warnings, as the C#'s does; a package compiled
-whole says them after its errors, where the C# says them before
-(`IncrementalBuild.whole`, `TODO(#496)`).
+`sable test` of the package could not be compared then: the port's check
+of Sable.Testing failed on `WeakKeyDictionary` (S3009, `===` on `Key?`);
+nor, for that reason, `--cases-scale` and the run's header. It checks
+clean now; they have not been compared since. A file built optimised (`sable build <file>`, the default
+-O2) now says the compiler's warnings, as the C#'s does; a build that
+fails, a package compiled whole (`IncrementalBuild.whole`) included, says
+them before its errors, as the C#'s does
+(`tests/compiler/cli/warnings-before-errors.sb`).
 
 Where it stands, on Windows x86_64, against the C# driver:
 
@@ -1014,8 +1013,9 @@ harness kept in `target/harness/`, the checks' answers kept in
 generators' compile check the library's bodies until it is known to check
 cleanly (`Library.CheckFor`, `LibraryCheck.sb`). A TRX file's times are
 local, as the C#'s are (`TimeZone.system()`).
-Run with a harness the C# built (this branch's front end cannot build
-one: `panic_catch` and `AnyObject` are not ported yet), the JUnit, TRX and
+Run with a harness the C# built (when they were compared, the port's
+front end could not build one; with `panic_catch` and `AnyObject` ported
+it builds its own), the JUnit, TRX and
 JSON files and the `--json -` events are the C#'s but for times and GUIDs
 (the TRX test ids the same); a workspace's member headers and summary,
 and the several-members refusals, are the C#'s.
@@ -1082,27 +1082,22 @@ with `bin\sable.cmd` and `default-toolchain` compared byte for byte);
 packages fail their checksums) and `remove`; `tool` in a package and
 outside one; `debug` of a file up to lldb's command line (with `--batch`,
 `-o` and arguments, lldb missing, a file with errors,
-`--write-plugin`). 76 of the 90 give the same; 13 others are what is
-not ported (below): `sable debug` of a package (4), and the lock file and
-`target/resolution.txt` that `sable repl` (5) and `sable tool` (4) leave in
-a package. In the last, `sable debug` of a file with errors, the errors are
-the C#'s but in another order: the C# places a declaration's diagnostic by
-the node it was reported at, when it has one, and sorts it among the
-file's; the port's compile places none of them (`Pipeline.compile`, the
-`TODO(#496)` there), so it comes last. Placing all of them, as
-`getAllDiagnosticsByFile` does, puts this one right and the generator
-misuses of `gencmp.py` wrong, which the C# leaves unplaced. The comparison runs under `target/cmdcmp/` in the repository,
-where the port finds the library.
+`--write-plugin`). 76 of the 90 gave the same when they were run; the
+13 that were then not ported (`sable debug` of a package (4), and the
+lock file and `target/resolution.txt` that `sable repl` (5) and `sable
+tool` (4) leave in a package) are ported since, and the last, `sable
+debug` of a file with errors, whose errors came in another order, is put
+right: `Pipeline.compile` places each diagnostic in its file as
+`getAllDiagnosticsByFile` does. They have not been run again since. The
+comparison runs under `target/cmdcmp/` in the repository, where the port
+finds the library.
 
-Not ported yet, each marked `TODO(#496)` or refused saying so: `sable
-debug` of a package (the package build has no debug information yet), and
-the warnings of its compile; `sable repl --features` and a package's
-dependencies in the session; `sable tool run` (the manifest's `[tools]`
-is refused, so a package has none); the lock file and `resolution.txt`
-that resolving writes for `sable repl` and `sable tool` in a package (the
-C#'s resolve writes them; the port does not resolve). The browser target's
-run path (`DeviceRun.cs`) needs `--target`, which the port refuses, so
-`Browser.sb` is reached by nothing yet. Not tried: the line editor, Tab
+`sable debug` of a package, `sable repl -p` and `--features` (a
+package's dependencies in the session), `sable tool run`, and the lock
+file and `resolution.txt` that resolving writes for `sable repl` and
+`sable tool` in a package are ported; so is the run path of a device's
+and the browser's target (`CodeGen/DeviceRun.sb`, `Browser.sb`), reached by
+`--target`. Not tried: the line editor, Tab
 and the history on a terminal, and Ctrl-C stopping an entry (the
 comparison feeds standard input from a pipe); a download of a toolchain
 or a sysroot from the network (only directories and files on disk, and
@@ -1395,8 +1390,9 @@ The last C# release is 0.9.3. Then:
    - [ ] release.yml: the `csharp` choice goes: the input, the `COMPILER`
      variable and the `if:`s on it, `setup-dotnet`, the csproj branch of
      the version job, and `package.sh`'s `dotnet publish` and `cache warm`
-     branch (`--sable` becomes the only way; warming comes back when the
-     port reads prebuilt entries, TODO(#496) in `CacheCommand.sb`).
+     branch (`--sable` becomes the only way; the port's `sable cache warm
+     --into` writes the prebuilt entries, and it reads them from `cache/`
+     beside the compiler).
    - [ ] compiler-tests.yml: follows `build-port`.
 
    Editors:

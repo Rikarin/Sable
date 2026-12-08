@@ -61,6 +61,10 @@ struct BuildOptions {
     /// '--profile-use': the profile to guess calls' callees from.
     var profileUse: String? = none
 
+    /// '--timings': where the build's time goes, phase by phase, as a
+    /// package's build says it (BuildTimings); none when not asked for.
+    var timings: BuildTimings? = none
+
     var optimise: Bool => optLevel != "0"
 
     /// What clang is asked for.
@@ -107,6 +111,7 @@ struct BuildCommand {
         var shared: String[>..] = []
         var pluginHost = false
         var hot = false
+        var timings = false
         var arguments: String[>..] = []
         var i = 0
         while i < args.count {
@@ -167,6 +172,8 @@ struct BuildCommand {
                 hot = true
             } else if argument == "--vectorize-report" && !takesProgramArguments {
                 emit = "vectorize-report"
+            } else if argument == "--timings" && !takesProgramArguments {
+                timings = true
             } else {
                 if input != none || argument.hasPrefix("-") {
                     return none
@@ -234,6 +241,7 @@ struct BuildCommand {
         options.shared = shared
         options.pluginHost = pluginHost
         options.hot = hot
+        options.timings = timings ? BuildTimings() : none
         return options
     }
 
@@ -259,8 +267,13 @@ struct BuildCommand {
             output = given
         }
 
-        if let failure = BuildCommand.build(options, output) {
-            return failure > 0 ? failure : 0
+        let failure = BuildCommand.build(options, output)
+        if let measured = options.timings {
+            measured.write()
+        }
+
+        if let failed = failure {
+            return failed > 0 ? failed : 0
         }
 
         // An iOS program is an app: its executable, packaged and signed
@@ -319,8 +332,11 @@ struct BuildCommand {
             }
         }
 
+        let timings = options.timings
+        var started = BuildTimings.start(timings)
         let parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>([options.optimise ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
         let tree = SourceFile(Path.fileName(options.input), ParsedFile.parse(Library.source(options.input), parseOptions), directory: BuildCommand.directoryOf(options.input))
+        BuildTimings.end(timings, "parse", started)
 
         // A plugin, or a program that loads plugins (#243): what each says
         // of the modules they share, which the other is checked against.
@@ -392,6 +408,7 @@ struct BuildCommand {
         var trees: SourceFile[>..] = [tree]
         trees.append(contentsOf: shared)
         // Its warnings are said first (Report(result.Warnings)).
+        started = BuildTimings.start(timings)
         let (sil, compiled, failed, _) = Pipeline.compileWarned(
             trees,
             false,
@@ -405,6 +422,7 @@ struct BuildCommand {
             profile: profile,
             reportingWarnings: true
         )
+        BuildTimings.end(timings, "compile", started)
 
         // --emit shows a stage's output, even when a later stage could not run.
         if options.emit == "sil" {
@@ -420,9 +438,11 @@ struct BuildCommand {
             return 1
         }
 
+        started = BuildTimings.start(timings)
         let llvmIr = options.debug || report
             ? LlvmEmitter.emitWithDebugInfo(silModule, BuildCommand.directoryOf(options.input), target: target, optimised: options.optimise, sources: Pipeline.embedded)
             : LlvmEmitter.emit(silModule, target: target)
+        BuildTimings.end(timings, "emit", started)
         if options.emit == "llvm-ir" {
             // As clang is given it: with the target's data layout and triple;
             // written to '-o <file>' where given, for clang to be given it (#635).
@@ -479,6 +499,7 @@ struct BuildCommand {
             return 1
         }
 
+        started = BuildTimings.start(timings)
         var build: NativeBuildResult
         if let kind = library {
             build = NativeBuild.buildLibrary(llvmIr, executable, kind, options.native)
@@ -487,6 +508,8 @@ struct BuildCommand {
             native.pluginHostManifest = options.pluginHost ? manifest : none
             build = NativeBuild.build(llvmIr, executable, native)
         }
+
+        BuildTimings.end(timings, "clang", started)
 
         if !build.succeeded {
             BuildCommand.fail((build.setup ? "sable: " : "") + build.report.trimmedEnd())
@@ -530,6 +553,7 @@ struct BuildCommand {
         // What the library's generators write for it is compiled with it.
         let parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>([options.optimise ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
         let tree = SourceFile(Path.fileName(options.input), ParsedFile.parse(Library.source(input), parseOptions), directory: Path.directory(input))
+        let generating = BuildTimings.start(options.timings)
         let (_, errors, warnings) = LibraryGenerators.expand([tree])
         BuildCommand.report(warnings)
         if !errors.isEmpty {
@@ -544,6 +568,8 @@ struct BuildCommand {
             sources.append(PlannedFile(path, LibraryGenerators.nameOf(file), []))
         }
 
+        BuildTimings.end(options.timings, "generate", generating)
+
         // The shared modules' files, a unit of their own.
         var plans: UnitPlan[>..] = [UnitPlan("main", sources)]
         if !options.shared.isEmpty {
@@ -555,7 +581,7 @@ struct BuildCommand {
             plans.append(UnitPlan("shared", files))
         }
 
-        let outcome = IncrementalBuild.build(plans, settings, NativeBuild.fullPath(executable), cache)
+        let outcome = IncrementalBuild.build(plans, settings, NativeBuild.fullPath(executable), cache, timings: options.timings)
         BuildCommand.report(outcome.warnings)
         if !outcome.succeeded {
             BuildCommand.report(outcome.errors)

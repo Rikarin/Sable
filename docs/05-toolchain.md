@@ -1656,7 +1656,11 @@ at come out as they do when the file was declared. Lowering lists the library's
 functions, accessors, globals and `@builtin`s from the symbols
 (`Compilation.InterfaceDeclarations`) rather than from the outline of its
 files. `--timings` says how many of the library's files a build parsed
-(`library files parsed`): for the program below, none. Nor does an
+(`library files parsed`): for the program below, none. A build of one file
+takes `--timings` as a package's does (`sable build --timings main.sb`): an
+unoptimised one goes through the same incremental build and times the same
+phases; an optimised one, compiled whole, times its parse, compile, emit
+and clang. Nor does an
 extension the program writes of its own type cost one: the incremental
 build looks for an extended name in the library's text only when no unit
 declares a type of it, and only as a whole word, so `extension Point` of the

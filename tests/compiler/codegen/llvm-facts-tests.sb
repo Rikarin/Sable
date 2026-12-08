@@ -1,0 +1,155 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// What LLVM is told of values beyond their types (#635,
+// compiler/src/CodeGen/LlvmEmitterFacts.sb): a reference that is never null
+// is said so where it is loaded, passed and returned; a tag's and a
+// length's range; and a load from a vtable reads what never changes. Each
+// fact is checked in the IR, and each program is run natively and in the
+// interpreter, which must agree.
+//=== a-reference-is-told-not-null-where-it-is-read-passed-and-returned
+module Test
+class Leaf {
+    var value: Int
+    init(_ value: Int) {
+        self.value = value
+    }
+}
+
+class Holder {
+    var leaf: Leaf
+    var spare: Leaf?
+    init(_ leaf: Leaf, _ spare: Leaf?) {
+        self.leaf = leaf
+        self.spare = spare
+    }
+}
+
+@inline(never)
+fn kept(_ holder: Holder) -> Leaf {
+    return holder.leaf
+}
+
+@inline(never)
+fn spare(_ holder: Holder) -> Leaf? {
+    return holder.spare
+}
+
+@main
+fn main() {
+    let holder = Holder(Leaf(1), none)
+    print(kept(holder).value)
+    print(spare(holder) == none)
+}
+//=== a-reference-is-told-not-null-where-it-is-read-passed-and-returned-in-ir
+//@ source: a-reference-is-told-not-null-where-it-is-read-passed-and-returned
+//@ run: dump ir -O --function Test.kept --function Test.spare
+//@ view: grep ^define|= load ptr
+//=== a-vtables-slot-is-invariant
+module Test
+class Shape {
+    fn area() -> Int {
+        return 0
+    }
+}
+
+class Square: Shape {
+    let side: Int
+    init(_ side: Int) {
+        self.side = side
+    }
+    override fn area() -> Int {
+        return side * side
+    }
+}
+
+@inline(never)
+fn measure(_ shape: Shape) -> Int {
+    return shape.area()
+}
+
+@main
+fn main() {
+    print(measure(Square(3)))
+    print(measure(Shape()))
+}
+//=== a-vtables-slot-is-invariant-in-ir
+//@ source: a-vtables-slot-is-invariant
+//@ run: dump ir -O --function Test.measure
+//@ view: grep -o load ptr, ptr %t\d+, !invariant\.load !\{\}
+//=== a-strings-length-is-never-negative
+module Test
+@inline(never)
+fn size(_ text: String) -> Int {
+    return text.utf8.count
+}
+
+@main
+fn main() {
+    print(size("héllo"))
+}
+//=== a-strings-length-is-never-negative-in-ir
+//@ source: a-strings-length-is-never-negative
+//@ run: dump ir -O --function Test.size
+//@ view: grep -o load i64, ptr %t\d+, !tbaa !\d+, !range !\{i64 0, i64 9223372036854775807\}, !noundef !\{\}
+//=== a-tag-read-in-place-is-one-of-its-cases
+module Test
+union Slot {
+    Empty
+    Pair(names: String[2])
+}
+
+class Bag {
+    var slot: Slot
+    init(_ slot: Slot) {
+        self.slot = slot
+    }
+}
+
+@main
+fn main() {
+    let bag = Bag(.Pair(names: ["ab", "c"]))
+    if case .Pair(let names) = bag.slot {
+        print(names[0] + names[1])
+    }
+}
+//=== a-tag-read-in-place-is-one-of-its-cases-in-ir
+//@ source: a-tag-read-in-place-is-one-of-its-cases
+//@ run: dump ir -O
+//@ view: grep -o %tag = load i8, ptr %v, !range !\{i8 0, i8 2\}
+//=== a-retained-field-is-tested-for-null-no-more-after-o2
+//@ steps
+//@ requires: clang
+// The golden of #635: a non-optional field, read and retained, as clang
+// -O2 leaves it. Its load says the object is not null, so the inlined
+// retain's null test is gone. Each grep shows the function's name when its
+// body has the text: the first that it retains (it counts a retain), the
+// second, which shows nothing, that it tests a pointer for null.
+sable build p.sb --emit llvm-ir -O2 -o p.ll | -
+$ clang -O2 -S -emit-llvm p.ll -o - | grep -o (?s)(?<=@)sable\.Test\.kept(?=\([^\n]*\{\n(?:(?!\n}\n).)*?@sable_retains)
+$ clang -O2 -S -emit-llvm p.ll -o - | grep -o (?s)(?<=@)sable\.Test\.kept(?=\([^\n]*\{\n(?:(?!\n}\n).)*?icmp eq ptr)
+//--- p.sb
+module Test
+class Leaf {
+    var value: Int
+    init(_ value: Int) {
+        self.value = value
+    }
+}
+
+class Holder {
+    var leaf: Leaf
+    init(_ leaf: Leaf) {
+        self.leaf = leaf
+    }
+}
+
+@inline(never)
+fn kept(_ holder: Holder) -> Leaf {
+    return holder.leaf
+}
+
+@main
+fn main() {
+    print(kept(Holder(Leaf(1))).value)
+}

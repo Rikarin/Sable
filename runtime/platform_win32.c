@@ -317,10 +317,16 @@ static void platform_start(void) {
 // ---- Memory ----------------------------------------------------------------
 
 // What VirtualAlloc gives starts on its allocation granularity, 64 KiB: a
-// slab no larger is aligned to its size as it comes. A larger one is found
-// by reserving twice the size, giving it back, and taking the aligned part
-// of it — which another thread may take first, so it is tried again.
+// slab no larger is aligned to its size as it comes, and is taken so. A
+// larger one is found by reserving twice the size, giving it back, and
+// taking the aligned part of it — which another thread may take first, so
+// it is tried again. (Every slab once went that way: threads that all
+// wanted slabs at once took each other's holes until one gave up.)
 static void *map_slab(size_t size) {
+    if (size <= 64 * 1024) {
+        return VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    }
+
     for (int attempt = 0; attempt < 16; attempt++) {
         char *reserved = VirtualAlloc(NULL, size * 2, MEM_RESERVE, PAGE_NOACCESS);
         if (reserved == NULL) {

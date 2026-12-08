@@ -433,7 +433,10 @@ def cleaned(data, directory):
     """What a command printed, with '\n' for newlines and the case's
     directory and the repository named `{case}` and `{root}`."""
     text = data.replace("\r\n", "\n")
-    for path in (directory, os.path.realpath(directory)):
+    # The resolved path first: on macOS the directory given, /var/folders/…,
+    # is inside the one a command's working directory resolves to,
+    # /private/var/folders/…, and replacing it first would leave '/private'.
+    for path in dict.fromkeys([os.path.realpath(directory), directory]):
         text = text.replace(path, "{case}").replace(path.replace("\\", "/"), "{case}")
     text = text.replace(ROOT, "{root}").replace(ROOT.replace("\\", "/"), "{root}")
     # A path under them as Windows writes it, with '\': as the others do.
@@ -1040,7 +1043,8 @@ class Masks:
         import pathlib
         self.pairs = []
         for path, name in ((directory, "case"), (ROOT, "root"), (tempfile.gettempdir(), "temp")):
-            for each in dict.fromkeys([path, os.path.realpath(path)]):
+            # The resolved path first, as cleaned() does.
+            for each in dict.fromkeys([os.path.realpath(path), path]):
                 uri = pathlib.Path(each).as_uri()
                 self.pairs += [(uri, "{" + name + "-uri}"), (each, "{" + name + "}"), (each.replace("\\", "/"), "{" + name + "}")]
         self.uris = {"{case-uri}": pathlib.Path(directory).as_uri(), "{root-uri}": pathlib.Path(ROOT).as_uri()}

@@ -5,6 +5,7 @@ module Compiler.Symbols
 
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Syntax
 import Sable.Text
 
@@ -15,8 +16,14 @@ import Sable.Text
 /// or diagnostics (SyntaxTree.Deferred): a file of the standard library, of
 /// which a build against its interface reads few (docs/05 §5.4). What it is
 /// to its module is known without parsing it (header).
+///
+/// Immutable, its parse, tree and header each made once, by whichever
+/// thread first asks: Sendable, so that a compilation of the same files
+/// can be made on another thread, as the language server lowers one for
+/// its checks.
+@immutable
 public final class SourceFile: Hashable {
-    static var made: Int = 0
+    static let made: Atomic<Int> = Atomic(0)
 
     let serial: Int
 
@@ -26,9 +33,9 @@ public final class SourceFile: Hashable {
     /// Its text, whether or not it is parsed yet.
     public let text: String
     let parseOptions: ParseOptions
-    var parsedKnown: ParsedFile? = none
-    var treeKnown: SyntaxTree? = none
-    var headerKnown: SourceHeader? = none
+    let parsedKnown: OnceCell<ParsedFile> = OnceCell()
+    let treeKnown: OnceCell<SyntaxTree> = OnceCell()
+    let headerKnown: OnceCell<SourceHeader> = OnceCell()
 
     /// The package it belongs to, when it is a package's.
     public let packageName: String?
@@ -39,57 +46,60 @@ public final class SourceFile: Hashable {
 
     /// The directory its text was read from, where the paths it embeds are
     /// (SourceText.Directory); none for text that is not on disk.
-    public var directory: String? = none
+    public let directory: String?
 
-    public init(_ path: String, _ parsed: ParsedFile, packageName: String? = none, workspace: String? = none) {
-        SourceFile.made += 1
-        serial = SourceFile.made
+    public init(_ path: String, _ parsed: ParsedFile, packageName: String? = none, workspace: String? = none, directory: String? = none) {
+        serial = SourceFile.made.add(1) + 1
         self.path = path
         self.text = parsed.text
         self.parseOptions = parsed.options
         self.packageName = packageName
         self.workspace = workspace
-        parsedKnown = parsed
+        self.directory = directory
+        _ = parsedKnown.getOrInit { parsed }
     }
 
     /// A file parsed when first asked for (SyntaxTree.Deferred).
-    public init(deferred path: String, _ text: String, _ options: ParseOptions, packageName: String? = none, workspace: String? = none) {
-        SourceFile.made += 1
-        serial = SourceFile.made
+    public init(deferred path: String, _ text: String, _ options: ParseOptions, packageName: String? = none, workspace: String? = none, directory: String? = none) {
+        serial = SourceFile.made.add(1) + 1
         self.path = path
         self.text = text
         self.parseOptions = options
         self.packageName = packageName
         self.workspace = workspace
+        self.directory = directory
     }
 
     /// The parsed file, parsed now if it was not yet.
-    public var parsed: ParsedFile {
-        get {
-            if let known = parsedKnown {
-                return known
-            }
-
-            let made = ParsedFile.parse(text, parseOptions)
-            parsedKnown = made
-            return made
-        }
-    }
+    public var parsed: ParsedFile => parsedKnown.getOrInit { ParsedFile.parse(text, parseOptions) }
 
     /// Whether its text has been parsed: a deferred file's is when something
     /// first asks for its nodes.
-    public var isParsed: Bool => parsedKnown != none
+    public var isParsed: Bool => parsedKnown.get() != none
+
+    /// Parses the files not parsed yet, each once, several at a time
+    /// (SyntaxTree.ParseAll).
+    public static fn parseAll(_ trees: SourceFile[>..]) {
+        var pending: SourceFile[>..] = []
+        for tree in trees {
+            if !tree.isParsed {
+                pending.append(tree)
+            }
+        }
+
+        if !pending.isEmpty {
+            pending.parallel.forEach { (tree: SourceFile) -> Void in
+                _ = tree.parsed
+            }
+        }
+    }
 
     var tree: SyntaxTree {
         get {
-            if let known = treeKnown {
-                return known
+            return treeKnown.getOrInit {
+                let file = parsed
+                return SyntaxTree(file.text, file.root, path: path)
             }
-
-            let file = parsed
-            let made = SyntaxTree(file.text, file.root, path: path)
-            treeKnown = made
-            return made
         }
     }
 
@@ -97,13 +107,9 @@ public final class SourceFile: Hashable {
     /// parsing a file not parsed yet (SyntaxTree.Header).
     public var header: SourceHeader {
         get {
-            if let known = headerKnown {
-                return known
+            return headerKnown.getOrInit {
+                isParsed ? SourceHeader.of(root) : SourceHeader.scan(text) ?? SourceHeader.of(root)
             }
-
-            let made = isParsed ? SourceHeader.of(root) : SourceHeader.scan(text) ?? SourceHeader.of(root)
-            headerKnown = made
-            return made
         }
     }
 

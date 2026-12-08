@@ -631,7 +631,7 @@ Separate and incremental builds are ported (`compiler/src/Driver/Build`:
 `LibraryUnit`, `ResultCache`, `BuildTimings`; `EmbeddedFiles.Fingerprint`):
 a file built at `-O0` is compiled on its own and linked against the
 standard library's archive in the build cache (`BuildSeparately`), and a
-package is built a unit per package of its graph with its profile's
+package is built a unit per package of its graph (more for a large one) with its profile's
 settings (debug information, `--target`, `--sysroot`, the runtime
 profile, the checks), its objects and interfaces kept in
 `target/<profile>/cache`, a registry dependency's archive and interface
@@ -1277,8 +1277,9 @@ The last C# release is 0.9.3. Then:
      concurrency and vixen-ecs projects set their own). `.editorconfig`'s
      C# rules stay, for the .NET ports of the benchmarks.
    - [ ] `tests/Sable.{Syntax,Symbols,SIL,CodeGen,LanguageServer}.Tests`,
-     once what they hold that `tests/compiler` does not is ported or
-     dropped (below).
+     once tag v0.9.3 exists and every test they hold that
+     `tests/compiler` does not is in an issue of #695 (below): they are
+     ported after the deletion, read from the tag.
    - [ ] `tools/Sable.Syntax.Generator`: "When src/ is deleted: the
      syntax" above.
    - [ ] `tools/Sable.Visualiser` (the tree as HTML or text): dropped;
@@ -1450,6 +1451,13 @@ The last C# release is 0.9.3. Then:
 
 ### What the C# tests hold that tests/compiler does not
 
+Every xUnit test is accounted for in #695: of 4,086, 3,459 are moved, 554
+are to be ported after `src/` is deleted (#690 unit tests, #687 the runner,
+#691 the interface's guards, #692 fuzzers, #693 debuggers, #694 cases the
+moves missed), 40 are dropped with a reason each and 33 are to be decided.
+The issues read the C# tests as of tag v0.9.3, which must exist before the
+deletion. What follows is the first sorting, by kind.
+
 The moves (tests/compiler/README.md; the commits "Compiler tests ...")
 left out, with a reason each, what no `sable` command prints. By kind,
 counting the CodeGen classes M-Z's lists (281 entries) and the summaries of
@@ -1480,13 +1488,13 @@ are these):
   **interpreter counters** (allocations, frames), **IR after clang -O2**.
 - **Fuzzers**: the syntax mutator and random soups, the compiler on
   mutated programs, the differential fuzzer, the resolver's (5).
-- **Whole classes with no file in tests/compiler**: DebuggerTests and
-  GdbTests (3 each), HostingTests (7), HotReloadTests (2),
-  InterfaceCompileTests (5), LibrarySymbolsTests (11), LibrarySourceTests
+- **Whole classes with no file in tests/compiler** when first sorted
+  (DebuggerTests, HostingTests and HotReloadTests have one since):
+  GdbTests (7), InterfaceCompileTests (5), LibrarySymbolsTests (11), LibrarySourceTests
   (3), LibraryTierTests (7), LineEditorTests (6), NativeModeTests (4),
   ProfileGuidedTests (1), TestRunnerStopTests (3), and those above.
 
-Proposed, before the deletion:
+To be done after the deletion, each in its issue:
 
 1. **Port as Sable unit tests of the compiler** what tests a function of
    the compiler on values: the parsers and resolvers of the driver

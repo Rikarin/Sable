@@ -243,23 +243,65 @@ public static class PackageBuilder {
     public static IReadOnlyList<UnitPlan> Units(PackageGraph graph, string member, BinTarget bin, GeneratedSources? generated = null) {
         var own = graph.Packages[member];
         var units = new List<UnitPlan> { new($"bin {member}/{bin.Name}", [..WithGenerated(graph, own, bin.Path, generated)]) };
-        units.AddRange(graph.Closure(member).Select(package => UnitOf(graph, package, generated)));
+        units.AddRange(graph.Closure(member).SelectMany(package => UnitsOf(graph, package, generated)));
         return units;
     }
 
     /// <summary>
-    ///     A package's library as a unit: a registry or git dependency's —
-    ///     when all it depends on is too — kept in the shared build cache
-    ///     (<see cref="UnitPlan.Package" />), built once for every project
-    ///     that uses it; a workspace package's, in the workspace's <c>target/</c>.
+    ///     The most source, in bytes, a unit of a workspace package's library
+    ///     is cut to hold. Clang's memory and stack on a unit grow with it: the
+    ///     compiler in Sable (<c>compiler/</c>, 9.6 MB of source) as one unit
+    ///     was 450 MB of IR at <c>-O0 -g</c>, which took clang about 10 GB, more
+    ///     than CI's 16 GB Linux runner had beside the build and a second unit,
+    ///     and which Apple's clang crashed on.
     /// </summary>
-    static UnitPlan UnitOf(PackageGraph graph, ResolvedPackage package, GeneratedSources? generated) {
+    internal const long UnitSourceBytes = 2_000_000;
+
+    /// <summary>
+    ///     A package's library as units: a registry or git dependency's —
+    ///     when all it depends on is too — one, kept in the shared build cache
+    ///     (<see cref="UnitPlan.Package" />), built once for every project that
+    ///     uses it; a workspace package's, in the workspace's <c>target/</c>,
+    ///     cut into as few runs of its files as hold no more than
+    ///     <see cref="UnitSourceBytes" /> of source each (<see cref="Cut" />),
+    ///     the first named for the package and the rest <c>#2</c>, <c>#3</c>….
+    /// </summary>
+    static IEnumerable<UnitPlan> UnitsOf(PackageGraph graph, ResolvedPackage package, GeneratedSources? generated) {
         var closure = graph.Closure(package.Name);
-        return new UnitPlan(UnitName(package), [..graph.LibrarySources(package).SelectMany(file => WithGenerated(graph, package, file, generated))]) {
-            Package = closure.All(static p => !p.IsLocal)
-                ? new(package.Name, package.Version.ToString(), [..closure.Skip(1).Select(UnitName)])
-                : null,
-        };
+        List<List<SourceFile>> files = [..graph.LibrarySources(package).Select(file => WithGenerated(graph, package, file, generated).ToList())];
+        if (files.Count == 0 || closure.All(static p => !p.IsLocal)) {
+            return [
+                new UnitPlan(UnitName(package), [..files.SelectMany(static f => f)]) {
+                    Package = closure.All(static p => !p.IsLocal)
+                        ? new(package.Name, package.Version.ToString(), [..closure.Skip(1).Select(UnitName)])
+                        : null,
+                },
+            ];
+        }
+
+        var parts = Cut([..files.Select(static f => f.Sum(static s => new FileInfo(s.Path).Length))], UnitSourceBytes);
+        return files.Select((f, i) => (Files: f, Part: parts[i])).GroupBy(static f => f.Part)
+            .Select((g, k) => new UnitPlan(k == 0 ? UnitName(package) : $"{UnitName(package)} #{k + 1}", [..g.SelectMany(static f => f.Files)]));
+    }
+
+    /// <summary>
+    ///     Which unit each of a package's files (with what the generators
+    ///     wrote for it) goes in, by its size: as few units as hold at most
+    ///     <paramref name="most" /> bytes each on average, each a run of the
+    ///     files in order, as even as the files allow — a file goes in the
+    ///     unit its middle byte falls in.
+    /// </summary>
+    internal static int[] Cut(IReadOnlyList<long> sizes, long most) {
+        var total = sizes.Sum();
+        var count = Math.Max(1, (int)((total + most - 1) / most));
+        var parts = new int[sizes.Count];
+        var before = 0L;
+        for (var i = 0; i < sizes.Count; i++) {
+            parts[i] = (int)Math.Min(count - 1, (before + sizes[i] / 2) * count / Math.Max(1, total));
+            before += sizes[i];
+        }
+
+        return parts;
     }
 
     static string UnitName(ResolvedPackage package) => $"lib {package.Name}-{package.Version}";
@@ -669,7 +711,7 @@ public static class PackageBuilder {
 
     /// <summary>A library's units (<see cref="Units" />): the member's own library first, which leads it, then each dependency's.</summary>
     public static IReadOnlyList<UnitPlan> LibraryUnits(PackageGraph graph, string member, GeneratedSources? generated = null) => [
-        ..graph.Closure(member).Select(package => UnitOf(graph, package, generated)),
+        ..graph.Closure(member).SelectMany(package => UnitsOf(graph, package, generated)),
     ];
 
     /// <summary>What a member's targets are built with under <paramref name="profile" />: its settings, and what the build scripts found for the link.</summary>

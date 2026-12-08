@@ -23,23 +23,32 @@ struct PackageUnits {
     static fn libraryUnits(_ graph: PackageGraph, _ memberName: String, _ generated: GeneratedSources) throws(PackageError) -> UnitPlan[>..] {
         var units: UnitPlan[>..] = []
         for pkg in graph.closure(memberName) {
-            units.append(try PackageUnits.unitOf(graph, pkg, generated))
+            units.append(contentsOf: try PackageUnits.unitsOf(graph, pkg, generated))
         }
 
         return units
     }
 
-    /// A package's library as a unit (UnitOf): a registry or git
-    /// dependency's, when all it depends on is too, kept in the shared
+    /// The most source, in bytes, a unit of a workspace package's library
+    /// is cut to hold (UnitSourceBytes). Clang's memory and stack on a unit
+    /// grow with it: this compiler (9.6 MB of source) as one unit was 450 MB
+    /// of IR at -O0 -g, which took clang about 10 GB, more than CI's 16 GB
+    /// Linux runner had beside the build and a second unit, and which
+    /// Apple's clang crashed on.
+    static let unitSourceBytes = 2_000_000
+
+    /// A package's library as units (UnitsOf): a registry or git
+    /// dependency's, when all it depends on is too, one, kept in the shared
     /// build cache, built once for every project that uses it; a workspace
-    /// package's, in the workspace's 'target/'.
-    static fn unitOf(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ generated: GeneratedSources) throws(PackageError) -> UnitPlan {
-        var files: PlannedFile[>..] = []
+    /// package's, in the workspace's 'target/', cut into as few runs of its
+    /// files as hold no more than unitSourceBytes of source each (cut), the
+    /// first named for the package and the rest '#2', '#3'….
+    static fn unitsOf(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ generated: GeneratedSources) throws(PackageError) -> UnitPlan[>..] {
+        var files: PlannedFile[>..][>..] = []
         for file in graph.librarySources(pkg) {
-            files.append(contentsOf: try PackageUnits.withGenerated(graph, pkg, file, generated))
+            files.append(try PackageUnits.withGenerated(graph, pkg, file, generated))
         }
 
-        var unit = UnitPlan(PackageUnits.unitName(pkg), files)
         let closure = graph.closure(pkg.name)
         if !closure.contains(where: { $0.isLocal }) {
             var dependencies: String[>..] = []
@@ -47,10 +56,59 @@ struct PackageUnits {
                 dependencies.append(PackageUnits.unitName(closure[i]))
             }
 
+            var unit = UnitPlan(PackageUnits.unitName(pkg), files.flatMap { $0 })
             unit.packageUnit = PackageUnit(name: pkg.name, version: pkg.version.description, dependencies: dependencies)
+            return [unit]
         }
 
-        return unit
+        var sizes: Int[>..] = []
+        for group in files {
+            var size = 0
+            for source in group {
+                size += (try? File.metadata(source.path))?.size ?? 0
+            }
+
+            sizes.append(size)
+        }
+
+        let parts = PackageUnits.cut(sizes, PackageUnits.unitSourceBytes)
+        var runs: PlannedFile[>..][>..] = files.isEmpty ? [[]] : []
+        for (i, group) in files.enumerated() {
+            if i == 0 || parts[i] != parts[i - 1] {
+                runs.append([])
+            }
+
+            runs[runs.count - 1].append(contentsOf: group)
+        }
+
+        var units: UnitPlan[>..] = []
+        for (k, run) in runs.enumerated() {
+            units.append(UnitPlan(k == 0 ? PackageUnits.unitName(pkg) : "\(PackageUnits.unitName(pkg)) #\(k + 1)", run))
+        }
+
+        return units
+    }
+
+    /// Which unit each of a package's files (with what the generators
+    /// wrote for it) goes in, by its size (Cut): as few units as hold at
+    /// most 'most' bytes each on average, each a run of the files in order,
+    /// as even as the files allow; a file goes in the unit its middle byte
+    /// falls in.
+    static fn cut(_ sizes: Int[>..], _ most: Int) -> Int[>..] {
+        var total = 0
+        for size in sizes {
+            total += size
+        }
+
+        let count = ((total + most - 1) / most).max(other: 1)
+        var parts: Int[>..] = []
+        var before = 0
+        for size in sizes {
+            parts.append(((before + size / 2) * count / total.max(other: 1)).min(other: count - 1))
+            before += size
+        }
+
+        return parts
     }
 
     static fn unitName(_ pkg: ResolvedPackage) -> String => "lib \(pkg.name)-\(pkg.version.description)"

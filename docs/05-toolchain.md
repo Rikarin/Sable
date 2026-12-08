@@ -859,7 +859,7 @@ error.
 | `opt-level` | `0` / `3` | clang's `-O0`…`-O3`, `-Os`, `-Oz`, and the SIL passes below |
 | `debug` | `true` / `false` | DWARF (`-g`) at any level; optimised, the SIL passes still run |
 | `lto` | `"thin"` | `-flto=thin` or `-flto` in an optimised build: `"thin"` compiles each package apart, cached, and inlines across them as they link; `"fat"` compiles the program whole; the runtime compiled to bitcode with it so that its small functions inline; on Linux and Windows through lld, and without, where clang cannot link with lld (a warning when the profile wrote `lto`) |
-| `codegen-units` | — | `1` compiles the program whole even in a dev build; the units are otherwise the packages, so another count is warned about |
+| `codegen-units` | — | `1` compiles the program whole even in a dev build; the units are otherwise the packages (a workspace package's cut into units of about 2 MB of source, §5.4), so another count is warned about |
 | `incremental` | `true` | `false` compiles the program whole each time, keeping no unit's object; an unchanged build is still skipped |
 | `panic` | `"abort"` | a trap always aborts; `"unwind"` is warned about |
 | `strip` | `"none"` | `"debuginfo"` or `"symbols"`: the link's `--strip-debug`/`--strip-all` on Linux, `-S`/`-S -x` on macOS; `"local"`, the symbols nothing needs by name — every one of the program's own, which are hidden (§5.4, "Symbols") — and not the debug information, `--discard-all` (and `objcopy --discard-all` after it, as GNU ld keeps the symbols it made local itself) and `-x`, which a backtrace and the debugger name functions by; a warning on Windows |
@@ -1473,7 +1473,10 @@ therefore does not invalidate downstream modules.
 
 The first implementation (docs/04, "Incremental builds, as implemented")
 is a fingerprint-keyed cache rather than the query engine: the unit is the
-package's library (and a binary's entry file), each compiled to an object
+package's library (and a binary's entry file) — a workspace package's cut
+into runs of its files of about 2 MB of source each, as clang's memory and
+stack on a unit grow with it (the compiler in Sable's 9.6 MB as one unit
+was 450 MB of IR at `-O0 -g`, which took clang about 10 GB) — each compiled to an object
 from a compilation of the whole program and cached in
 `target/<profile>/cache` under `(toolchain, profile, target, fingerprint)`,
 where the fingerprint is the unit's content and the interfaces of the units

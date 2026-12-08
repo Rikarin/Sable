@@ -1254,7 +1254,7 @@ public sealed partial class Manifest {
                         // many there are (docs/05 §5.4): a count is not
                         // something it can follow, only 1, compile it whole.
                         if (value is TomlInteger { Value: > 1 and <= 256 }) {
-                            Warn(table, key, path, "a build compiles one unit per package, or the program whole with codegen-units = 1; any other count has no effect");
+                            Warn(table, key, path, "a build compiles one unit per package, more for a large one, or the program whole with codegen-units = 1; any other count has no effect");
                         }
 
                         break;

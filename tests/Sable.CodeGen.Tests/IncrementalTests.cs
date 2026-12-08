@@ -237,6 +237,25 @@ public sealed class IncrementalTests {
     // The program's units: app's entry file, geometry, shapes, and the standard library.
     const int Units = 4;
 
+    /// <summary>
+    ///     A workspace package's library is cut into as few units as hold
+    ///     the budget each on average, each a run of its files, as even as
+    ///     the files allow; one that fits is one unit, and so is one of no
+    ///     files.
+    /// </summary>
+    [Fact]
+    public void ALargePackageIsCutIntoRunsOfItsFiles() {
+        Assert.Equal([0, 0, 0], PackageBuilder.Cut([3, 4, 3], 10));
+        Assert.Equal([0, 0, 1, 1], PackageBuilder.Cut([3, 4, 3, 4], 10));
+        Assert.Equal([0, 0, 1, 2, 2], PackageBuilder.Cut([5, 5, 5, 5, 5], 10));
+        // A file bigger than the budget is a unit of its own, and the files
+        // around it go where their middles fall: the units are the runs of
+        // one number, whatever numbers are skipped.
+        Assert.Equal([0, 2, 3], PackageBuilder.Cut([1, 30, 1], 10));
+        Assert.Equal([0, 0], PackageBuilder.Cut([0, 0], 10));
+        Assert.Empty(PackageBuilder.Cut([], 10));
+    }
+
     [Fact]
     public void AnUnchangedBuildDoesNothing() {
         if (!CanBuild) {

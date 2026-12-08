@@ -82,18 +82,6 @@ jobs:
               --blame-hang-timeout 30m --blame-hang-dump-type none
           done
 
-      # The compiler's tests that run a 'sable' binary (tests/compiler/README.md),
-      # with the C# driver's Debug build, as they are run locally: the same tests
-      # hold the compiler written in Sable (#496).
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Compiler tests (tests/compiler)
-        run: |
-          dotnet build src/Sable.Driver -c Debug
-          python -I tools/compiler-tests.py --times
-
       # The front end again, with the standard library's declarations taken
       # from its interface rather than its source (docs/05 §5.4). Once, on
       # Linux x64: what it compares is the same everywhere.
@@ -242,7 +230,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
-      SABLE_REFERENCE: ${{ github.workspace }}/src/Sable.Driver/bin/Release/net11.0/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
       CANDIDATE: compiler/target/dev/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
     steps:
       - uses: actions/checkout@v4
@@ -251,26 +238,116 @@ jobs:
       # selfhost-tests job (.github/actions/build-port).
       - uses: ./.github/actions/build-port
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
       # compiler/src/Syntax/*.g.sb as the generator in Sable writes them, run
       # by the port: what regenerates them once the C# is gone (the C#
       # generator's are GeneratedCodeTests', in the test job).
       - name: The syntax's generated files, by tools/syntax/generate.sb
         run: '"$CANDIDATE" run tools/syntax/generate.sb -- --check'
 
-      # The programs of the comparisons so far (docs/selfhost.md, Steps 2-4):
-      # each file alone, not the packages under examples/.
+  # The port against the C# on the programs of the comparisons so far
+  # (docs/selfhost.md, Steps 2-4), each file alone, not the packages under
+  # examples/: a job for each layer, side by side, as the SIL's after every
+  # pass took 70 minutes and the IR's more than the rest of the selfhost
+  # job's two hours. Each builds the C# reference and takes the port the
+  # selfhost job uploaded.
+  selfhost-compare:
+    name: The compiler in Sable against the C# (${{ matrix.layer }}, ${{ matrix.os }})
+    needs: selfhost
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+        layer: [bound, sil, ir]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      SABLE_REFERENCE: ${{ github.workspace }}/src/Sable.Driver/bin/Release/net11.0/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
+      CANDIDATE: ${{ github.workspace }}/compiler/target/dev/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "11.0.x"
+
+      - name: Install clang
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build the C# compiler
+        run: dotnet build src/Sable.Driver -c Release
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-${{ runner.os }}
+          path: compiler/target/dev
+
       - name: Bodies bound
-        run: python -I tools/selfhost/compare.py bound --candidate "$CANDIDATE" --keep-going tests/corpus/*.sb examples/*.sb
+        if: matrix.layer == 'bound'
+        run: |
+          chmod +x "$CANDIDATE"
+          python -I tools/selfhost/compare.py bound --candidate "$CANDIDATE" --keep-going tests/corpus/*.sb examples/*.sb
 
       - name: SIL after every pass
-        run: python -I tools/selfhost/compare.py sil --candidate "$CANDIDATE" --keep-going -O 0 --generics specialised tests/corpus/*.sb tests/programs/*.sb examples/*.sb
+        if: matrix.layer == 'sil'
+        run: |
+          chmod +x "$CANDIDATE"
+          python -I tools/selfhost/compare.py sil --candidate "$CANDIDATE" --keep-going -O 0 --generics specialised tests/corpus/*.sb tests/programs/*.sb examples/*.sb
 
       - name: LLVM IR
-        run: python -I tools/selfhost/compare.py ir --candidate "$CANDIDATE" --keep-going -O 0 --generics specialised tests/corpus/*.sb tests/programs/*.sb examples/*.sb
+        if: matrix.layer == 'ir'
+        run: |
+          chmod +x "$CANDIDATE"
+          python -I tools/selfhost/compare.py ir --candidate "$CANDIDATE" --keep-going -O 0 --generics specialised tests/corpus/*.sb tests/programs/*.sb examples/*.sb
+
+  # tests/compiler (tools/compiler-tests.py, tests/compiler/README.md) with
+  # the C# driver's Debug build, as they are run locally: the same tests
+  # hold the compiler written in Sable (#496), in selfhost-tests. Since the
+  # CodeGen tests moved there, the whole of it no longer fits in the test
+  # job's two hours: in shards, as selfhost-tests, on Linux x64 alone, as
+  # the C# is the reference the port is held to on every OS, and is to be
+  # deleted (docs/selfhost.md). The '//@ nightly' cases are
+  # compiler-tests.yml's.
+  compiler-tests:
+    name: Compiler tests ${{ matrix.shard }} (C#, ubuntu-24.04)
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each about half an hour; SHARDS below says the same.
+        shard: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SHARDS: "6"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "11.0.x"
+
+      - name: Install clang and lldb
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lldb gdb
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build
+        run: dotnet build src/Sable.Driver -c Debug
+
+      - name: Compiler tests (tests/compiler)
+        run: >-
+          python -I tools/compiler-tests.py
+          --shard "${{ matrix.shard }}/$SHARDS" --nightly skip --times
 
   # tests/compiler (tools/compiler-tests.py, tests/compiler/README.md) run
   # on the compiler in Sable the selfhost job built and uploaded: the tests

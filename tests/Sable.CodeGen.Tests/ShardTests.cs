@@ -53,7 +53,10 @@ public sealed class ShardTests {
     public void TheWorkflowRunsEveryShard() {
         var count = int.Parse(Run("--count").Trim());
         var workflow = File.ReadAllText(Path.Combine(Harnesses.Root, ".github", "workflows", "ci.yml"));
-        var matrix = Regex.Match(workflow, @"^\s*shard: \[([0-9, ]*)\]", RegexOptions.Multiline);
+        // The codegen job's own: the other jobs in shards have lists of theirs.
+        var job = Regex.Match(workflow, @"^  codegen:\r?\n(?:(?:    .*|\s*)\r?\n)*", RegexOptions.Multiline);
+        Assert.True(job.Success, "ci.yml has no 'codegen:' job");
+        var matrix = Regex.Match(job.Value, @"^\s*shard: \[([0-9, ]*)\]", RegexOptions.Multiline);
         Assert.True(matrix.Success, "the codegen job's matrix has no 'shard: [...]'");
         Assert.Equal(Enumerable.Range(1, count), matrix.Groups[1].Value.Split(',').Select(static s => int.Parse(s.Trim())));
     }

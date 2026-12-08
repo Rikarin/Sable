@@ -412,6 +412,7 @@ The subtyping relation is deliberately small:
   T            <: A | B        when T ∈ {A, B}   (union injection)
   Never        <: T                       (bottom)
   (A) -> B     <: (A') -> B'   when A' <: A and B <: B'   (function variance)
+  (A, B)       <: (a: A, b: B) and back    (tuple labels added or taken away, never changed)
   @noncopy T   </: anything               (no subtyping for move-only types)
 ```
 

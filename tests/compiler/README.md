@@ -139,7 +139,7 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 | `//@ no-final-newline` | the case's main file without its last newline |
 | `//@ timeout: <seconds>` | default 300 |
 | `//@ source: <case>` | the case runs on that earlier case's files, its own text being empty but for comments: a second command on one program (`dump sil` and `interpret`); the main file is still `<name>.sb` |
-| `//@ requires: <need>...` | skipped, with the need named, on a machine that lacks one: a program on `PATH` (`gdb`, `wasmtime`), `os:linux\|macos\|windows`, `arch:x64\|arm64`, `env:NAME` (a variable set), or `clang:<major>/<apple major>` (the C compiler, `CC` or `clang`, of that version or later, LLVM's or Apple's) |
+| `//@ requires: <need>...` | skipped, with the need named, on a machine that lacks one: a program on `PATH` (`gdb`, `wasmtime`), `os:linux\|macos\|windows`, `arch:x64\|arm64`, `env:NAME` (a variable set), or `clang:<major>/<apple major>` (the C compiler, `CC` or `clang`, of that version or later, LLVM's or Apple's). `lldb` must start, and `lldb:python` run Python too (the plugin's); `clang++` (`CXX` or `clang++`) must read the C++ library's `<string>` |
 | `//@ skip: <reason>` | not run, and counted as skipped with the reason. What a runner may lack is a skip that says so, not a silent pass. |
 | `//@ nightly: <reason>` | too long for every push: left out with `--nightly skip` (CI's shards), run alone with `--nightly only` (the nightly workflow); run like any other case by default (below) |
 

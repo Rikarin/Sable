@@ -640,7 +640,13 @@ def missing(requirements):
     program on PATH (`gdb`), `os:<linux|macos|windows>`, `arch:<x64|arm64>`,
     `env:<NAME>` (a variable set, as CI sets one for what it installs), or
     `clang:<major>/<apple major>` (the C compiler the programs are built
-    with, CC or clang, of that version or later: LLVM's or Apple's)."""
+    with, CC or clang, of that version or later: LLVM's or Apple's). Two
+    programs must also work, not only be there: `lldb` start (`lldb:python`
+    run its Python too, which the plugin is written in), and `clang++` (CXX
+    or clang++, as bindgen --cpp runs it) read the C++ library's <string>.
+    A Windows runner has had both on PATH and neither working: an lldb
+    built for a Python it does not find, and an MSVC library newer than its
+    clang accepts (STL1000). The need is named with why it is lacking."""
     import platform
     systems = {"linux": "linux", "darwin": "macos", "win32": "windows"}
     machine = platform.machine().lower()
@@ -657,11 +663,59 @@ def missing(requirements):
             version = clang_version()
             llvm, _, apple = value.partition("/")
             ok = version is not None and version[0] >= int(apple if version[1] and apple else llvm)
+        elif kind == "lldb":
+            problem = lldb_problem(value == "python")
+            if problem:
+                return f"{need} ({problem})"
+            continue
+        elif need == "clang++":
+            problem = cxx_problem()
+            if problem:
+                return f"{need} ({problem})"
+            continue
         else:
             ok = shutil.which(need) is not None
         if not ok:
             return need
     return None
+
+
+@functools.cache
+def lldb_problem(python):
+    """Why lldb cannot be used here, or None: it is not on PATH, does not
+    start, or (with `python`) does not run a line of Python."""
+    lldb = shutil.which("lldb")
+    if lldb is None:
+        return "not on PATH"
+    arguments = ["--batch", "-o", "script print('python' + ' here')"] if python else ["--version"]
+    try:
+        done = subprocess.run([lldb, *arguments], capture_output=True, text=True, errors="replace", timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"it does not run: {e}"
+    if done.returncode != 0:
+        return f"it exits with {done.returncode}"
+    if python and "python here" not in done.stdout:
+        return "it runs no Python"
+    return None
+
+
+@functools.cache
+def cxx_problem():
+    """Why the C++ compiler bindgen --cpp runs (CXX or clang++) cannot read
+    the C++ library here, or None: its first error."""
+    compiler = os.environ.get("CXX") or "clang++"
+    with tempfile.TemporaryDirectory(prefix="sable-cpp-probe-") as directory:
+        source = os.path.join(directory, "probe.cpp")
+        with open(source, "w", encoding="utf-8", newline="\n") as f:
+            f.write("#include <string>\n#include <vector>\n")
+        try:
+            done = subprocess.run([compiler, "-std=c++17", "-fsyntax-only", source], capture_output=True, text=True, errors="replace", timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"'{compiler}' does not run: {e}"
+    if done.returncode == 0:
+        return None
+    error = next((line.strip() for line in done.stderr.splitlines() if "error" in line), "it fails")
+    return f"'{compiler}' cannot read the C++ library: {error}"
 
 
 @functools.cache

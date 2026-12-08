@@ -216,6 +216,8 @@ public sealed class TypeMetadata {
         type switch {
             _ when type == SilType.String => MetadataKind.String,
             _ when type == SilType.Metadata => MetadataKind.Metatype,
+            // '()', however it was made: the empty tuple is SilType.Unit, and both name one metadata, 'sable.type.()'.
+            _ when type == SilType.Unit => MetadataKind.Scalar,
             _ when type == SilType.Object || type == SilType.Region || type == SilType.WitnessTable => MetadataKind.Opaque,
             OpaqueType => MetadataKind.Opaque,
             ScalarType => MetadataKind.Scalar,

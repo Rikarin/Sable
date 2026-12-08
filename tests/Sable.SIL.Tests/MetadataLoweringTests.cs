@@ -91,6 +91,14 @@ public sealed class MetadataLoweringTests {
         Assert.Equal((kind, size, alignment, stride), (described.Kind, described.Size, described.Alignment, described.Stride));
     }
 
+    /// <summary>The empty tuple is '()', SilType.Unit: one type, so one metadata, 'sable.type.()', whichever of the two is described.</summary>
+    [Fact]
+    public void TheEmptyTupleIsUnit() {
+        var empty = TypeMetadata.Of(new TupleType([]));
+        var unit = TypeMetadata.Of(SilType.Unit);
+        Assert.Equal((MetadataKind.Scalar, unit.Name, unit.Size, unit.Alignment, unit.Stride), (empty.Kind, empty.Name, empty.Size, empty.Alignment, empty.Stride));
+    }
+
     const string Tabled = """
                           protocol Named {
                               fn name() -> String

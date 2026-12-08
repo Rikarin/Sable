@@ -51,9 +51,16 @@ extension Parser {
     /// Whether trivia separates the current token from the one before.
     var hasSpaceBeforeCurrent: Bool => current.leadingTriviaWidth > 0 || (index > 0 && lexedTokenAt(index - 1).trailingTriviaWidth > 0)
 
+    /// A '&' that touches the type before it and ends its line is that
+    /// type's reference suffix, not a composition with the next line:
+    /// 'var t: Int&' above 't = &a'.
+    var atReferenceEndingLine: Bool => at(.AmpersandToken) && !hasSpaceBeforeCurrent && hasNewLineAfterCurrent
+
+    var hasNewLineAfterCurrent: Bool => GreenNode.hasNewLine(current.trailingTrivia) || GreenNode.hasNewLine(peek(1).leadingTrivia)
+
     fn parseIntersectionType(_ inExpression: Bool = false) -> GreenNode {
         var left = parsePostfixType(inExpression)
-        while at(.AmpersandToken) && Parser.canFollowCompositionAmpersand(peekKind(1)) {
+        while at(.AmpersandToken) && Parser.canFollowCompositionAmpersand(peekKind(1)) && !atReferenceEndingLine {
             let ampersand = eatToken()
             left = CompositionTypeSyntax.make(left: left, ampersandToken: ampersand, right: parsePostfixType(inExpression))
         }
@@ -75,7 +82,14 @@ extension Parser {
                 type = OptionalTypeSyntax.make(elementType: type, questionToken: splitLeadingCharacter(.QuestionToken, .DotToken))
             } else if kind == .BangToken && !atStatementStart {
                 type = ImplicitlyUnwrappedTypeSyntax.make(elementType: type, bangToken: eatToken())
-            } else if kind == .AmpersandToken && !Parser.canFollowCompositionAmpersand(peekKind(1)) {
+            } else if kind == .AmpersandToken && (!Parser.canFollowCompositionAmpersand(peekKind(1)) || atReferenceEndingLine) {
+                // The lexer takes '&' for an operator, which cannot end a
+                // statement; a type's '&' at the end of its line can:
+                // 'let s: Int&' above the next statement.
+                if hasNewLineAfterCurrent && !SyntaxFacts.continuesStatement(peekKind(1)) {
+                    markEndsStatement()
+                }
+
                 let ampersand = eatToken()
                 let spec: GreenNode? = at(.LessToken) ? parseRelativeReferenceSpec() : none
                 let question = tryEatToken(.QuestionToken)

@@ -1634,9 +1634,19 @@ the second run).
 (`csharp-r2r`) on Windows, measured one after the other on 2026-12-08, are
 in `benchmarks/selfhost/history.tsv`: the release port took 0.6 to 0.9
 times the C#'s time on every measure, and at most its memory (0.5 to 1.0
-times). Linux's and macOS's are not measured yet: they are to come from
-CI (the *Benchmarks* workflow's `compiler` job, once it measures the port
-as well).
+times). CI's *Benchmarks* `compiler` job measured both on its Windows
+runner at ced8f965 (run 48133159014, the rows of that commit): the release
+port took 0.65 to 0.96 times the C#'s time on every compile measure
+(hello-cold 0.96, the rest at most 0.84) and less memory on all but
+`check-Sable.Net.Http` (1,027 MB against 826 MB, 1.24 times). The
+language server answers completion and hover as fast, and gives first
+diagnostics sooner (679 ms against 734 ms), but `references` just after an
+edit took 772 ms at p50 against 333 ms: two places where the port is not
+yet "no slower, no bigger". On Linux and macOS that run measured the C#'s
+compile rows (Linux: 1.2 to 1.4 times Windows') and then hung in
+`tools/lsp-bench.py`, which waited without end for diagnostics; it now
+gives up after five minutes, saying on what, so their rows are to come
+from the next run.
 
 ## What the C# compiler uses from .NET
 

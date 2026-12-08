@@ -74,7 +74,8 @@ public sealed class InterpretCommand : Command {
         var report = "";
         try {
             interpreter.Run(entry);
-            if (interpreter.LiveObjects != 0) {
+            // What a caught panic's calls held is leaked by design (Task.catchingPanic).
+            if (interpreter.LiveObjects != 0 && interpreter.PanicsCaught == 0) {
                 report = $"the interpreter found {interpreter.LiveObjects} object(s) leaked\n";
             }
         } catch (SilTrap trap) {

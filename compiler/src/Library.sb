@@ -6,10 +6,7 @@ module Main
 //
 // The C# carries lib/ as resources; the port carries it with '#embed'
 // (docs/selfhost.md), every file named 'lib/...' as the resources are, so
-// the compiler finds its library wherever it runs. Not ported: a file of
-// the library the program brings of its own standing in for the embedded
-// one (CoreLibrary.Brought), and parsing a file again only for a profile it
-// tests.
+// the compiler finds its library wherever it runs.
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -56,49 +53,45 @@ struct Library {
         return names
     }
 
-    /// A module's files in the order the C# resources are, each parsed only
-    /// when something asks for its nodes (SyntaxTree.Deferred): Sable.Core's
-    /// are 'lib/Sable.Core/*.sb', any other's every file under its directory
-    /// but its generators.
+    /// A module's files for the target the options name and their build
+    /// profile, in the order the C# resources are, each parsed only when
+    /// something asks for its nodes (SyntaxTree.Deferred): Sable.Core's are
+    /// 'lib/Sable.Core/*.sb', any other's every file under its directory but
+    /// its generators. Their '#if os(...)' follows the target and '#if DEBUG'
+    /// the profile; nothing else of the options reaches them. Only the files
+    /// that test the profile are parsed for each (CoreLibrary.parseForProfile).
     ///
-    /// Loaded once a process for each module and options, and shared by
-    /// every compilation that has them (the C#'s ModuleFor): a file parsed
-    /// for one is parsed for all.
+    /// Loaded once a process for each module, target and profile, and
+    /// shared by every compilation that has them (the C#'s ModuleFor and
+    /// CoreLibrary.TreesFor): a file parsed for one is parsed for all.
     /// Any thread may ask (the C#'s ConcurrentDictionary of Lazy): the
     /// files are made under the lock, their parse deferred.
     static fn module(_ name: String, _ options: ParseOptions) -> SourceFile[>..] {
-        let key = Library.keyOf(name, options)
+        let profile = CoreLibrary.profileOf(options)
+        let key = "\(name)|\(options.targetOs)|\(options.targetArch)|\(profile)"
+        if let known = Library.loaded.withLock({ $0[key] }) {
+            return known
+        }
+
+        // The files without a profile first, outside the lock: those of a
+        // profile share what does not test it.
+        let plain = ParseOptions(targetOs: options.targetOs, targetArch: options.targetArch)
+        let shared: SourceFile[>..]? = profile.isEmpty ? none : Library.module(name, plain)
         return Library.loaded.withLock({ loaded in
             if let known = loaded[key] {
                 return known
             }
 
-            let files = Library.load(name, options)
+            let files = Library.load(name, plain, profile, shared)
             loaded[key] = files
             return files
         })
     }
 
-    /// The modules loaded, by Library.keyOf.
+    /// The modules loaded, by module, target and profile.
     static let loaded: Mutex<Dictionary<String, SourceFile[>..]>> = Mutex([:])
 
-    /// A module and everything about the options its files are parsed with.
-    static fn keyOf(_ name: String, _ options: ParseOptions) -> String {
-        var parts: String[>..] = [name, options.targetOs, options.targetArch, options.minimumOs.map({ OsVersions.display($0) }) ?? ""]
-        for listed in [options.symbols, options.features, options.generatorAttributes, options.generatorMemberAttributes] {
-            var sorted: String[>..] = []
-            for item in listed {
-                sorted.append(item)
-            }
-
-            sorted.sort()
-            parts.append(sorted.joined(separator: ","))
-        }
-
-        return parts.joined(separator: "|")
-    }
-
-    static fn load(_ name: String, _ options: ParseOptions) -> SourceFile[>..] {
+    static fn load(_ name: String, _ plain: ParseOptions, _ profile: String, _ shared: SourceFile[>..]?) -> SourceFile[>..] {
         let directory = name + "/"
         var files: SourceFile[>..] = []
         for file in Library.files {
@@ -111,10 +104,28 @@ struct Library {
                 continue
             }
 
-            files.append(SourceFile(deferred: "lib/" + file.path, file.text, options, workspace: "sable"))
+            let index = files.count
+            var sharing: (() -> SourceFile)? = none
+            if let unprofiled = shared {
+                sharing = { () -> SourceFile in unprofiled[index] }
+            }
+
+            files.append(CoreLibrary.parseForProfile(file.text, "lib/" + file.path, plain, profile, sharing))
         }
 
         return files
+    }
+
+    /// Whether a file is one of the library the compiler carries, parsed
+    /// for the target and profile of 'options' — Sable.Core's for its own
+    /// (the C#'s IsEmbedded).
+    static fn isEmbedded(_ tree: SourceFile, _ options: ParseOptions) -> Bool {
+        guard tree.path.hasPrefix("lib/"), let name = CoreLibrary.moduleOf(tree), CoreLibrary.isStandardLibrary(name) else {
+            return false
+        }
+
+        let embedded = Library.module(name, name == CoreLibrary.moduleName ? tree.options : options)
+        return embedded.contains(where: { $0 === tree })
     }
 
     /// The library's files a program needs: every module it imports,
@@ -122,7 +133,8 @@ struct Library {
     ///
     /// A file of the library the program brings of its own ('lib/' read
     /// from disk, as 'sable check lib/Sable.Text' does) stands in for the
-    /// one of its module and name (Library.Brought, CoreLibrary.IsBrought).
+    /// one of its module and name (Library.brought, CoreLibrary.isBrought),
+    /// and the rest of its module comes with it.
     static fn forProgram(_ program: SourceFile[>..], _ options: ParseOptions) -> SourceFile[>..] {
         let brought = Library.brought(program, options)
         var needed: SourceFile[>..] = []
@@ -132,8 +144,8 @@ struct Library {
             pending.append(contentsOf: Library.importsOf(file))
         }
 
-        for (named, _) in brought {
-            pending.append(named)
+        for entry in brought.entries {
+            pending.append(entry.module)
         }
 
         var next = 0
@@ -146,7 +158,7 @@ struct Library {
 
             seen.insert(name)
             for file in Library.module(name, options) {
-                if Library.isBrought(file, brought) {
+                if CoreLibrary.isBrought(file, brought) {
                     continue
                 }
 
@@ -156,7 +168,7 @@ struct Library {
         }
 
         for file in Library.module(CoreLibrary.moduleName, options) {
-            if !Library.isBrought(file, brought) {
+            if !CoreLibrary.isBrought(file, brought) {
                 needed.append(file)
             }
         }
@@ -164,50 +176,11 @@ struct Library {
         return needed
     }
 
-    /// The files of the standard library the program brings of its own,
-    /// by module and file name; a module none of whose files the program
-    /// has under a name of the library's own is brought whole, as "*".
-    /// CoreLibrary.Brought.
-    static fn brought(_ program: SourceFile[>..], _ options: ParseOptions) -> (String, String)[>..] {
-        var brought: (String, String)[>..] = []
-        var modules: String[>..] = []
-        for tree in program {
-            if let named = CoreLibrary.moduleOf(tree), CoreLibrary.isStandardLibrary(named) {
-                brought.append((named, Library.fileName(tree.path)))
-                if !modules.contains(named) {
-                    modules.append(named)
-                }
-            }
-        }
-
-        for named in modules {
-            var names = Set<String>()
-            for file in Library.module(named, options) {
-                names.insert(Library.fileName(file.path))
-            }
-
-            if !brought.contains(where: { $0.0 == named && names.contains($0.1) }) {
-                brought.append((named, "*"))
-            }
-        }
-
-        return brought
-    }
-
-    /// Whether a file of the library is one the program brings its own of.
-    static fn isBrought(_ file: SourceFile, _ brought: (String, String)[>..]) -> Bool {
-        guard let named = CoreLibrary.moduleOf(file) else {
-            return false
-        }
-
-        let name = Library.fileName(file.path)
-        return brought.contains(where: { $0.0 == named && ($0.1 == name || $0.1 == "*") })
-    }
-
-    /// A path's last part: 'Int.sb' for 'lib/Sable.Core/Int.sb'.
-    static fn fileName(_ path: String) -> String {
-        let parts = path.replacing("\\", with: "/").split(separator: '/')
-        return parts.isEmpty ? path : String(parts[parts.count - 1])
+    /// The library files the program brings its own of
+    /// (CoreLibrary.brought), against the embedded modules: what of the
+    /// program is embedded already brings nothing.
+    static fn brought(_ program: SourceFile[>..], _ options: ParseOptions) -> BroughtFiles {
+        return CoreLibrary.brought(program.filter({ !Library.isEmbedded($0, options) }), { Library.module($0, options) })
     }
 
     /// The modules a file imports, in order, read off its header.

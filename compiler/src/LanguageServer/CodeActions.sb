@@ -15,6 +15,7 @@ module Main
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Serialize
 import Sable.Syntax
 import Sable.Text
@@ -105,7 +106,7 @@ extension LanguageServer {
                     }
                 }
 
-                for (fixTitle, fixEdits) in errorFixes(analysis, document, code, span, message) {
+                for (fixTitle, fixEdits) in try errorFixes(analysis, document, code, span, message) {
                     actions.append(LanguageServer.action(document, fixTitle, diagnostic, fixEdits, false))
                 }
 
@@ -144,7 +145,7 @@ extension LanguageServer {
     /// each module — the workspace's, or the library's, imported or not —
     /// with a public name a file could not find, and the label a call's
     /// parameter has where its argument says another.
-    fn errorFixes(_ analysis: Analysis, _ document: LspDocument, _ code: String, _ span: TextSpan, _ message: String) -> (title: String, edits: JsonValue[>..])[>..] {
+    fn errorFixes(_ analysis: Analysis, _ document: LspDocument, _ code: String, _ span: TextSpan, _ message: String) throws(LspError) -> (title: String, edits: JsonValue[>..])[>..] {
         var fixes: (title: String, edits: JsonValue[>..])[>..] = []
         if code == "S2002", let quoted = LanguageServer.quotedIdentifier.captures(in: message), let quotedName = quoted[1], let unit = CompilationUnitSyntax.cast(document.file.root) {
             let name = String(quotedName)
@@ -165,7 +166,7 @@ extension LanguageServer {
                 }
             }
 
-            for entry in libraryIndex() {
+            for entry in try libraryIndex() {
                 if entry.symbol.name == name {
                     modules.insert(entry.moduleName)
                 }
@@ -382,63 +383,130 @@ extension LanguageServer {
         return edits
     }
 
-    /// The public names of every library module, compiled once, the first
-    /// time a fix asks (LibraryIndex.cs, which the C# builds in the
-    /// background after the first diagnostics). A package's compilation
-    /// holds only the library modules its files import, so a name from one
-    /// no file imports yet is found here. Every signature is bound first,
-    /// with the extensions that add conformances to a type, which its
-    /// signature in a completion shows; the C# binds every body too
-    /// (GetDiagnostics), which gives the same names and signatures.
-    fn libraryIndex() -> LibraryEntry[>..] {
+    /// The public names of every library module, compiled once
+    /// (LibraryIndex.cs Ready): none until they are built, their building
+    /// begun on a thread of its own the first time anything asks.
+    fn libraryReady() -> LibraryEntry[>..]? {
         if let known = library {
             return known
         }
 
+        if libraryIndexing == none {
+            libraryIndexing = startLibraryIndex()
+        }
+
+        return none
+    }
+
+    /// The public names of every library module, waited for (LibraryIndex.cs
+    /// GetAsync): pending while they are built (LspError.pending), the
+    /// request answered again once they are.
+    fn libraryIndex() throws(LspError) -> LibraryEntry[>..] {
+        guard let ready = libraryReady() else {
+            throw LspError.waiting
+        }
+
+        return ready
+    }
+
+    /// Begins building the library's index on a thread of its own
+    /// (LibraryIndex.cs's Task.Run); as it ends, it wakes the loop
+    /// (Frame.Indexed).
+    fn startLibraryIndex() -> LibraryIndexing {
+        let indexing = LibraryIndexing()
+        let outcome = indexing.outcome
+        let frames = inbox
+        let signal = arrived
+        indexing.thread = Thread.spawn(name: "sable-lsp-library-index", stackSize: 64 * 1024 * 1024, { () -> Void in
+            var built: (entries: LibraryEntry[>..], compilation: Compilation?) = (entries: [], compilation: none)
+            do {
+                built = try Task.catchingPanic({ LibraryIndexing.build() })
+            } catch {
+                LanguageServer.logLine("indexing the library failed: \(error.message)")
+            }
+
+            let made = built
+            outcome.withLock({ $0 = (done: true, entries: made.entries, compilation: made.compilation) })
+            frames.withLock({ $0.append(.Indexed) })
+            signal.notifyAll()
+        })
+
+        return indexing
+    }
+
+    /// The library's index has been built: its names are the server's from
+    /// now on.
+    fn libraryIndexed() {
+        guard let indexing = libraryIndexing, library == none, indexing.outcome.withLock({ $0.done }) else {
+            return
+        }
+
+        _ = indexing.thread?.join()
+        let (_, entries, compilation) = indexing.outcome.withLock({ $0 })
+        library = entries
+        libraryCompilation = compilation
+    }
+}
+
+/// The library's index being built on a thread of its own, and what it
+/// ends with once it has: the names, and the compilation they are of.
+final class LibraryIndexing {
+    let outcome: Mutex<(done: Bool, entries: LibraryEntry[>..], compilation: Compilation?)> = Mutex((done: false, entries: LibraryEntry[>..](), compilation: none))
+    var thread: JoinHandle<Void, Never>? = none
+
+    /// The public names of every library module (LibraryIndex.cs Build). A
+    /// package's compilation holds only the library modules its files
+    /// import, so a name from one no file imports yet is found here. Every
+    /// signature is bound, with the extensions that add conformances to a
+    /// type, which its signature in a completion shows; the C# binds every
+    /// body too (GetDiagnostics), which gives the same names and
+    /// signatures.
+    static fn build() -> (entries: LibraryEntry[>..], compilation: Compilation?) {
         var modules = Library.moduleNames()
         modules.sort(by: { compareText($0, $1) < 0 })
+        if modules.isEmpty {
+            return (entries: [], compilation: none)
+        }
+
+        let source = TextBuilder()
+        source.append("module SableLibraryIndex\n\n")
+        for named in modules {
+            source.append("import \(named)\n")
+        }
+
+        let tree = LspWorkspace.parse("<library index>", source.build())
+        var files: SourceFile[>..] = [tree]
+        files.append(contentsOf: LspLibrary.forProgram([tree]))
+        files.append(contentsOf: LspLibrary.core)
+        let compilation = Compilation(files, LspWorkspace.options)
+        _ = compilation.getDeclarationDiagnosticsByFile()
+        var wanted = Set<String>()
+        for named in modules {
+            wanted.insert(named)
+        }
+
         var entries: LibraryEntry[>..] = []
-        if !modules.isEmpty {
-            let source = TextBuilder()
-            source.append("module SableLibraryIndex\n\n")
-            for named in modules {
-                source.append("import \(named)\n")
+        var ordered = compilation.modules
+        ordered.sort(by: { compareText($0.name, $1.name) < 0 })
+        for declared in ordered {
+            if !wanted.contains(declared.name) || declared.name == CoreLibrary.moduleName {
+                continue
             }
 
-            let tree = LspWorkspace.parse("<library index>", source.build())
-            var files: SourceFile[>..] = [tree]
-            files.append(contentsOf: LspLibrary.forProgram([tree]))
-            files.append(contentsOf: LspLibrary.core)
-            let compilation = Compilation(files, LspWorkspace.options)
-            _ = compilation.getDeclarationDiagnosticsByFile()
-            libraryCompilation = compilation
-            var wanted = Set<String>()
-            for named in modules {
-                wanted.insert(named)
-            }
-
-            var ordered = compilation.modules
-            ordered.sort(by: { compareText($0.name, $1.name) < 0 })
-            for declared in ordered {
-                if !wanted.contains(declared.name) || declared.name == CoreLibrary.moduleName {
-                    continue
+            for symbol in declared.members {
+                var listed = symbol as? NamedTypeSymbol != none || symbol as? AliasSymbol != none
+                if let function = symbol as? FunctionSymbol, function.functionKind == .Ordinary {
+                    listed = true
                 }
 
-                for symbol in declared.members {
-                    var listed = symbol as? NamedTypeSymbol != none || symbol as? AliasSymbol != none
-                    if let function = symbol as? FunctionSymbol, function.functionKind == .Ordinary {
-                        listed = true
-                    }
-
-                    if listed && symbol.declaredAccessibility == Accessibility.Public {
-                        _ = SymbolDisplay.signature(symbol)
-                        entries.append(LibraryEntry(moduleName: declared.name, symbol: symbol))
-                    }
+                if listed && symbol.declaredAccessibility == Accessibility.Public {
+                    // Bound now, while nothing else reads the compilation.
+                    _ = SymbolDisplay.signature(symbol)
+                    entries.append(LibraryEntry(moduleName: declared.name, symbol: symbol))
                 }
             }
         }
 
-        library = entries
-        return entries
+        return (entries: entries, compilation: compilation)
     }
 }

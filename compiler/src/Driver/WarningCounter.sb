@@ -6,23 +6,39 @@ module Main
 // '--message-format=json' change it: every line that starts 'warning:' or
 // 'warning[S1234]:', a lint's, the compiler's, a manifest's or a
 // generator's alike, so that a command which would have succeeded fails
-// when there were any.
+// when there were any. Any thread may write: the count is atomic, and the
+// line being written is seen under the lock that standard error is written
+// under (the C#'s _gate, and its Console.Error synchronised).
 
 import Sable.Collections
+import Sable.Concurrency
 
 struct WarningCounter {
     /// Whether '--deny-warnings' was given (WarningCounter.Current).
     static var active: Bool = false
 
     /// The warnings written so far.
-    static var count: Int = 0
+    static let written: Atomic<Int> = Atomic(0)
 
     /// How many pauses are in effect: what a test prints, run by 'sable
     /// test', is the test's, not a warning of the build.
-    static var paused: Int = 0
+    static let paused: Atomic<Int> = Atomic(0)
 
     /// The start of the line being written, as much of it as matters.
-    static var start: Char[>..] = []
+    static let start: Mutex<Char[>..]> = Mutex([])
+
+    /// The warnings written so far.
+    static var count: Int => WarningCounter.written.load()
+
+    /// Stops counting until 'resume': what a test prints, run by 'sable
+    /// test', is the test's, not a warning of the build.
+    static fn pause() {
+        _ = WarningCounter.paused.add(1)
+    }
+
+    static fn resume() {
+        _ = WarningCounter.paused.subtract(1)
+    }
 
     /// "warning[S1234]:" is the longest start of a line that matters.
     static let kept: Int = 15
@@ -47,9 +63,9 @@ struct WarningCounter {
 
         if found {
             WarningCounter.active = true
-            WarningCounter.count = 0
-            WarningCounter.paused = 0
-            WarningCounter.start = []
+            WarningCounter.written.store(0)
+            WarningCounter.paused.store(0)
+            WarningCounter.start.withLock({ $0 = [] })
         }
 
         return found ? kept : arguments
@@ -79,17 +95,19 @@ struct WarningCounter {
             return
         }
 
-        for c in text {
-            if c == '\n' {
-                if WarningCounter.paused == 0 && WarningCounter.isWarning(WarningCounter.start) {
-                    WarningCounter.count += 1
-                }
+        WarningCounter.start.withLock({ start in
+            for c in text {
+                if c == '\n' {
+                    if WarningCounter.paused.load() == 0 && WarningCounter.isWarning(start) {
+                        _ = WarningCounter.written.add(1)
+                    }
 
-                WarningCounter.start = []
-            } else if WarningCounter.start.count < WarningCounter.kept {
-                WarningCounter.start.append(c)
+                    start = []
+                } else if start.count < WarningCounter.kept {
+                    start.append(c)
+                }
             }
-        }
+        })
     }
 
     /// '^warning(\[S\d{4}\])?:'

@@ -898,7 +898,17 @@ difference is the port binding or parsing the file otherwise (`06-shop`,
 `10-orders-controllers`, `19-syntax-coverage`, `99-explicit-type-arguments`,
 `99-identity-of-type-parameters`) or the reference predating b647863a
 (`40-expressions`), none the lints'. One thread reads the frames, the loop handles
-them; the C#'s tasks and cancellation tokens are not needed for that.
+them; the C#'s tasks and cancellation tokens are not needed for that. A
+package is lowered for its checks on a thread of its own, one at a time,
+over a compilation of the same files made there, as the C# lowers it on
+the thread pool (`LoweredChecks.compute`): the loop answers meanwhile, the
+round waits for it, and a request that needs it (inlay hints of roots, a
+pull without refresh) waits on the loop. A `SourceFile` is `@immutable`,
+its parse, tree and header made once by whichever thread asks first, so
+both compilations read the same trees, and what the C# keeps
+`[ThreadStatic]` in binding and lowering is a `ThreadLocal`. A folder's
+files are read and parsed several at once (`ParsedFile` is Sendable), and
+so are a compilation's files not parsed yet (`SourceFile.parseAll`).
 
 Where it stands (`tools/selfhost/lspcmp.py`: both servers started from the
 repository root with no folder and the lints off, each file opened alone,

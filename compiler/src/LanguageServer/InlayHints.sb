@@ -9,6 +9,7 @@ import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.Serialize
 import Sable.Syntax
@@ -34,11 +35,6 @@ final class RootSummaries {
     /// lowered only when its roots are asked for (the inlay hints), as the
     /// C# lowers every package it is asked about.
     var lowered: Bool = false
-
-    init(_ generation: Int, _ key: String) {
-        self.generation = generation
-        self.key = key
-    }
 
     /// What the SIL checks reported in a file: none for a workspace with
     /// type errors, which is not lowered for them.
@@ -113,44 +109,87 @@ final class RootSummaries {
         return true
     }
 
-    /// Keeps what root inference recorded on the lowered functions.
-    fn record(_ lowered: SilModule) {
-        for function in lowered.functions {
-            guard let roots = function.resultRoots else {
-                continue
-            }
-
-            let entry = (name: function.name, roots: roots, parameters: function.parameterNames)
-            if let index = functionIndex[function.name] {
+    /// What a lowering found, kept: the functions in the order it made
+    /// them, a function lowered again keeping its place.
+    init(_ found: LoweredChecks) {
+        self.generation = found.generation
+        self.key = found.key
+        self.lowered = found.lowered
+        for entry in found.functions {
+            if let index = functionIndex[entry.name] {
                 functions[index] = entry
             } else {
-                functionIndex[function.name] = functions.count
+                functionIndex[entry.name] = functions.count
                 functions.append(entry)
+            }
+        }
+
+        for (tree, diagnostics) in found.checks {
+            checks[tree] = diagnostics
+        }
+    }
+}
+
+/// What lowering a package for its checks found (RootSummaries), as the
+/// thread that lowered it hands it back: Sendable.
+struct LoweredChecks {
+    let generation: Int
+    let key: String
+    var functions: (name: String, roots: Int[>..], parameters: String[>..])[>..] = []
+    var checks: (tree: SourceFile, diagnostics: SableDiagnostic[>..])[>..] = []
+    var lowered: Bool = false
+
+    init(_ generation: Int, _ key: String) {
+        self.generation = generation
+        self.key = key
+    }
+
+    /// Keeps what root inference recorded on the lowered functions.
+    mutating fn record(_ silModule: SilModule) {
+        for function in silModule.functions {
+            if let roots = function.resultRoots {
+                functions.append((name: function.name, roots: roots, parameters: function.parameterNames))
             }
         }
     }
 
-    /// Lowers a separate compilation of the same trees to SIL — the
-    /// library's lowered only where the program reaches, its bodies taken
-    /// to check cleanly, as the port's Pipeline takes them (Library.CheckFor
-    /// is not ported) — and keeps what the checks said, when the program
-    /// has no type errors, and the summaries root inference recorded on its
-    /// functions. A program with type errors is lowered only for 'roots'.
-    static fn compute(_ analysis: Analysis, _ log: (String) -> Void, roots: Bool) -> RootSummaries {
+    /// Lowers a separate compilation of the same trees to SIL — so that the
+    /// server's own is not held while it does, and on a thread of its own,
+    /// as the C# lowers on the thread pool — the library's lowered only
+    /// where the program reaches, its bodies taken to check cleanly, as the
+    /// port's Pipeline takes them (Library.CheckFor is not ported); and
+    /// keeps what the checks said, when the program has no type errors,
+    /// and the summaries root inference recorded on its functions. A
+    /// program with type errors is lowered only for 'roots'. 'own' are the
+    /// package's own trees among 'trees'. A lowering that panics has
+    /// nothing to show, and says so in the log.
+    static fn compute(_ trees: SourceFile[>..], _ own: SourceFile[>..], _ generation: Int, _ key: String, roots: Bool) -> LoweredChecks {
         let started = Runtime.monotonicNanoseconds()
-        let name = analysis.key.isEmpty ? "the loose files" : analysis.key
-        let summaries = RootSummaries(analysis.snapshot.generation, analysis.key)
-        let compilation = Compilation(analysis.compilation.syntaxTrees, LspWorkspace.options)
-        var own: SourceFile[>..] = []
-        for tree in compilation.syntaxTrees {
-            if analysis.isOwn(tree) {
-                own.append(tree)
-            }
+        let name = key.isEmpty ? "the loose files" : key
+        var found = LoweredChecks(generation, key)
+        var known = false
+        do {
+            try Task.catchingPanic({ () -> Void in
+                found = LoweredChecks.lower(trees, own, generation, key, roots: roots, &known)
+            })
+        } catch {
+            found = LoweredChecks(generation, key)
+            found.lowered = true
+            LanguageServer.logLine("lowering \(name) for its checks failed: \(error.message)")
         }
+
+        LanguageServer.logLine("lowered \(name) for its checks in \((Runtime.monotonicNanoseconds() - started) / 1000000) ms\(known ? ", the library known to check cleanly" : "")")
+        return found
+    }
+
+    static fn lower(_ trees: SourceFile[>..], _ own: SourceFile[>..], _ generation: Int, _ key: String, roots: Bool, _ knownClean: inout Bool) -> LoweredChecks {
+        var summaries = LoweredChecks(generation, key)
+        let compilation = Compilation(trees, LspWorkspace.options)
 
         // A program that can change how the library binds or lowers has
         // the library lowered and checked whole.
         let known = !compilation.reachesIntoLibrary(own)
+        knownClean = known
         let clean: ((SourceFile) -> Bool)? = known ? { tree in
             !own.contains(where: { $0 === tree })
         } : none
@@ -192,38 +231,52 @@ final class RootSummaries {
                     continue
                 }
 
-                summaries.checks[tree, default: []].append(placed.diagnostic)
+                if let at = summaries.checks.firstIndex(where: { $0.tree === tree }) {
+                    summaries.checks[at].diagnostics.append(placed.diagnostic)
+                } else {
+                    summaries.checks.append((tree: tree, diagnostics: [placed.diagnostic]))
+                }
             }
         } else if roots {
-            // A program the lowering cannot take yet has no summaries to show.
+            // A program the lowering cannot take yet has no summaries to
+            // show: its panic is caught by 'compute'.
             summaries.lowered = true
-            do {
-                try Task.catchingPanic({ () -> Void in
-                    let (silModule, _) = SilGen.lowerByFile(compilation, onDemand: clean)
-                    summaries.record(silModule)
-                })
-            } catch {
-                log("lowering \(name) for its checks failed: \(error.message)")
-            }
+            let (silModule, _) = SilGen.lowerByFile(compilation, onDemand: clean)
+            summaries.record(silModule)
         }
 
-        log("lowered \(name) for its checks in \((Runtime.monotonicNanoseconds() - started) / 1000000) ms\(known ? ", the library known to check cleanly" : "")")
         return summaries
     }
+}
+
+/// A lowering under way on its own thread: the analysis it is of, whether
+/// it lowers for the roots too, and the thread.
+struct Lowering {
+    let analysis: Analysis
+    let roots: Bool
+    let thread: JoinHandle<LoweredChecks, Never>
 }
 
 extension LanguageServer {
     /// The root summaries of an analysis, computed once per analysis asked
     /// about, and kept — the latest — for each package; lowered for its
-    /// roots too when 'roots' asks for them.
+    /// roots too when 'roots' asks for them. Waits for the lowering, and for
+    /// the one under way before it: what a request that needs them does,
+    /// as the C#'s awaits them.
     fn rootSummaries(_ analysis: Analysis, roots wanted: Bool = false) -> RootSummaries {
-        if let known = roots[analysis.key], known.analysis === analysis, known.summaries.lowered || !wanted {
-            return known.summaries
-        }
+        while true {
+            if let known = roots[analysis.key], known.analysis === analysis, known.summaries.lowered || !wanted {
+                return known.summaries
+            }
 
-        let summaries = RootSummaries.compute(analysis, { self.log($0) }, roots: wanted)
-        roots[analysis.key] = (analysis: analysis, summaries: summaries)
-        return summaries
+            if let running = lowering {
+                // Ours, or one before it: lowered one at a time.
+                finishLowering(running)
+                continue
+            }
+
+            startLowering(analysis, roots: wanted)
+        }
     }
 
     /// The root summaries of an analysis if they are computed, without
@@ -234,6 +287,72 @@ extension LanguageServer {
         }
 
         return none
+    }
+
+    /// Whether an analysis is being lowered, or will be by the round, now
+    /// that none is under way: a round waits for that rather than lowering
+    /// on the loop. False once it is lowered.
+    fn lowersOffTheLoop(_ analysis: Analysis) -> Bool {
+        if rootSummariesIfDone(analysis) != none {
+            return false
+        }
+
+        if lowering == none {
+            startLowering(analysis, roots: false)
+        }
+
+        return true
+    }
+
+    /// Starts lowering an analysis on a thread of its own (RootSummaries.Compute
+    /// on the thread pool): over a compilation of its trees made there, so
+    /// that the loop goes on answering meanwhile. As it ends, it wakes the
+    /// loop, which then takes what it found (Frame.Lowered).
+    fn startLowering(_ analysis: Analysis, roots wanted: Bool) {
+        precondition(lowering == none, "one lowering at a time")
+        let trees = analysis.compilation.syntaxTrees
+        var owned: SourceFile[>..] = []
+        for tree in trees {
+            if analysis.isOwn(tree) {
+                owned.append(tree)
+            }
+        }
+
+        let own = owned
+        let generation = analysis.snapshot.generation
+        let key = analysis.key
+        let frames = inbox
+        let signal = arrived
+        loweringsStarted += 1
+        let thread = Thread.spawn(name: "sable-lsp-lowering", stackSize: 64 * 1024 * 1024, { () -> LoweredChecks in
+            let found = LoweredChecks.compute(trees, own, generation, key, roots: wanted)
+            frames.withLock({ $0.append(.Lowered) })
+            signal.notifyAll()
+            return found
+        })
+
+        lowering = Lowering(analysis: analysis, roots: wanted, thread: thread)
+    }
+
+    /// Waits for the lowering under way, and keeps what it found as the
+    /// latest of its package.
+    fn finishLowering(_ running: Lowering) {
+        let found = running.thread.join()
+        lowering = none
+        let summaries = RootSummaries(found)
+        if let known = roots[running.analysis.key], known.analysis === running.analysis, known.summaries.lowered && !summaries.lowered {
+            return
+        }
+
+        roots[running.analysis.key] = (analysis: running.analysis, summaries: summaries)
+    }
+
+    /// The lowering under way has ended (Frame.Lowered): what it found is
+    /// kept, and the round waiting for it goes on.
+    fn loweringEnded() {
+        if let running = lowering {
+            finishLowering(running)
+        }
     }
 
     /// Inlay hints over a range: the inferred type of each 'let' and 'var'

@@ -15,6 +15,9 @@ module Main
 // workspace has been quiet for 250 ms, and gives way to any message that
 // arrives meanwhile, as the C#'s is cancelled by a change. A request
 // '$/cancelRequest' names before it is handled is answered "cancelled".
+// A package is lowered for its checks on a thread of its own, one at a
+// time, as the C# lowers it on the thread pool (InlayHints.sb): the loop
+// answers meanwhile, and the round waits for it.
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -125,6 +128,12 @@ final class LanguageServer {
     /// The latest root summaries of each package, with the analysis they are of.
     var roots: Dictionary<String, (analysis: Analysis, summaries: RootSummaries)> = [:]
 
+    /// The lowering under way on its own thread, if one is; how many have
+    /// been started; and whether the round is waiting for it to end.
+    var lowering: Lowering? = none
+    var loweringsStarted: Int = 0
+    var awaitingLowering: Bool = false
+
     /// What has been shown the user of each failure, by what failed.
     var failuresShown: Dictionary<String, String> = [:]
 
@@ -164,6 +173,11 @@ final class LanguageServer {
     init() { }
 
     fn log(_ message: String) {
+        LanguageServer.logLine(message)
+    }
+
+    /// A line of the log, from any thread.
+    static fn logLine(_ message: String) {
         var errors = StandardError()
         errors.write("sable-lsp: \(message)\n")
     }
@@ -249,6 +263,10 @@ final class LanguageServer {
             if !backlog.isEmpty {
                 taken = backlog
                 backlog = []
+            } else if due && awaitingLowering {
+                // The round waits for the package being lowered: for that
+                // to end, or for a message, whichever comes first.
+                taken = take(within: none)
             } else if due {
                 let wait = loaded ? 0 : lastChange + diagnosticsDelay - Runtime.monotonicNanoseconds()
                 taken = take(within: wait)
@@ -269,6 +287,8 @@ final class LanguageServer {
                 taken = take(within: none)
             }
 
+            awaitingLowering = false
+
             // A cancel for a request that came with it, not handled yet.
             for frame in taken {
                 if case .Body(let text) = frame, text.contains("$/cancelRequest") {
@@ -280,7 +300,8 @@ final class LanguageServer {
 
             for frame in taken {
                 match frame {
-                    case .End => return shutdown ? 0 : 1
+                    case .End     => return shutdown ? 0 : 1
+                    case .Lowered => loweringEnded()
                     case .Unreadable(let message) => {
                         log("unreadable message: \(message)")
                         sendError(none, LspError.parseError, message)

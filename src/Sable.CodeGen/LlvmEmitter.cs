@@ -3670,7 +3670,7 @@ public sealed partial class LlvmEmitter {
                     }
 
                     var slot = $"%p{i}.debug";
-                    var declarations = new List<(string Variable, string Expression)>();
+                    var declarations = new List<(string? Variable, string Expression)>();
                     if (argument.Type == SilType.Object && ContextType(argument) is { IsCoroutineFrame: true } frame) {
                         // An async function's resume function is given its
                         // frame, where its parameters and locals live across
@@ -3735,6 +3735,7 @@ public sealed partial class LlvmEmitter {
                         }
                     }
 
+                    declarations.RemoveAll(static d => d.Variable is null);
                     if (declarations.Count == 0) {
                         continue;
                     }
@@ -4343,10 +4344,10 @@ public sealed partial class LlvmEmitter {
                         }
 
                         if (BoxedType(alloc.ElementType) is { } boxed && !SilType.IsIndirect(boxed)) {
-                            var node = Debug!.Variable(variable, scope, Debug.FileOf(function), line, boxed);
-                            Line($"call void @llvm.dbg.declare(metadata ptr {name}, metadata {node}, metadata !DIExpression(DW_OP_deref, DW_OP_plus_uconst, {ObjectHeaderSize}))");
-                        } else {
-                            var node = Debug!.Variable(variable, scope, Debug.FileOf(function), line, alloc.ElementType);
+                            if (Debug!.Variable(variable, scope, Debug.FileOf(function), line, boxed) is { } node) {
+                                Line($"call void @llvm.dbg.declare(metadata ptr {name}, metadata {node}, metadata !DIExpression(DW_OP_deref, DW_OP_plus_uconst, {ObjectHeaderSize}))");
+                            }
+                        } else if (Debug!.Variable(variable, scope, Debug.FileOf(function), line, alloc.ElementType) is { } node) {
                             Line($"call void @llvm.dbg.declare(metadata ptr {name}, metadata {node}, metadata !DIExpression())");
                         }
                     }

@@ -344,13 +344,19 @@ public sealed partial class LlvmEmitter {
         ///     A local or a parameter. One the compiler added, whose name
         ///     starts with a '$' (<c>$metadata.T</c>, where a result goes), is
         ///     artificial, and no parameter to a debugger: it is found by name,
-        ///     and left out of the variables and a frame's arguments.
+        ///     and left out of the variables and a frame's arguments. Null for
+        ///     one of a type nothing describes (<c>Never</c>, which has no
+        ///     values), which is not declared: LLVM's DWARF writer crashes on
+        ///     a variable without a type.
         /// </summary>
-        public string Variable(string name, string scope, string file, int line, SilType type, int argument = 0) {
-            var typePart = Type(type) is { } typeNode ? $", type: {typeNode}" : "";
+        public string? Variable(string name, string scope, string file, int line, SilType type, int argument = 0) {
+            if (Type(type) is not { } typeNode) {
+                return null;
+            }
+
             var hidden = name.StartsWith('$');
             var argumentPart = argument > 0 && !hidden ? $", arg: {argument}" : "";
-            return Node($"!DILocalVariable(name: {Quote(name)}{argumentPart}, scope: {scope}, file: {file}, line: {line}{typePart}{(hidden ? ", flags: DIFlagArtificial" : "")})");
+            return Node($"!DILocalVariable(name: {Quote(name)}{argumentPart}, scope: {scope}, file: {file}, line: {line}, type: {typeNode}{(hidden ? ", flags: DIFlagArtificial" : "")})");
         }
 
         /// <summary>

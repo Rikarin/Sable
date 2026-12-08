@@ -170,18 +170,51 @@ public sealed partial class Compilation {
         return found;
     }
 
+    /// <summary>
+    ///     Each file's declarations <see cref="CheckTestFunctions" /> looks at,
+    ///     found once: its <c>@suite</c> types and its <c>@test</c>,
+    ///     <c>@bench</c> and <c>@fuzz</c> functions. Each member's model
+    ///     checks its file's, and walking the whole file for them each time
+    ///     made binding a large file member by member quadratic.
+    /// </summary>
+    readonly Dictionary<SyntaxTree, (List<SyntaxNode> Suites, List<FunctionDeclarationSyntax> Functions)> _testDeclarations = [];
+
+    /// <summary>The file's <c>@suite</c> structs and classes and its <c>@test</c>, <c>@bench</c> and <c>@fuzz</c> functions, in document order.</summary>
+    (List<SyntaxNode> Suites, List<FunctionDeclarationSyntax> Functions) TestDeclarationsOf(SyntaxTree tree) {
+        if (_testDeclarations.TryGetValue(tree, out var known)) {
+            return known;
+        }
+
+        var suites = new List<SyntaxNode>();
+        var functions = new List<FunctionDeclarationSyntax>();
+        foreach (var node in tree.Root.DescendantNodes()) {
+            if (node is StructDeclarationSyntax or ClassDeclarationSyntax) {
+                if (AttributesOf(node).Any(static a => AttributeName(a) == SuiteAttribute)) {
+                    suites.Add(node);
+                }
+            } else if (node is FunctionDeclarationSyntax function && KindOf(function) is not null) {
+                functions.Add(function);
+            }
+        }
+
+        known = (suites, functions);
+        _testDeclarations[tree] = known;
+        return known;
+    }
+
     /// <summary>What is wrong with the file's <c>@test</c>, <c>@bench</c> and <c>@fuzz</c> functions; its semantic model reports these.</summary>
     /// <param name="arguments">Filled with the arrays of the tests' <c>arguments:</c>, and the conditions they are skipped on, each with its type and where it is bound, for the model to bind.</param>
     internal IReadOnlyList<Diagnostic> CheckTestFunctions(SyntaxTree tree, List<(ExpressionSyntax Array, TypeSymbol Type, Symbol Owner)> arguments) {
         var diagnostics = new List<Diagnostic>();
-        foreach (var declaration in tree.Root.DescendantNodes().Where(static n => n is StructDeclarationSyntax or ClassDeclarationSyntax)) {
+        var (suites, functions) = TestDeclarationsOf(tree);
+        foreach (var declaration in suites) {
             if (SuiteOptions(declaration, diagnostics) is { Skip.Condition: { } condition } && GetDeclaredSymbol(declaration) is { } suite) {
                 arguments.Add((condition, Core.Bool, suite));
             }
         }
 
-        foreach (var declaration in tree.Root.DescendantNodes().OfType<FunctionDeclarationSyntax>()) {
-            if (KindOf(declaration) is null || Examine(declaration, tree, diagnostics) is not { } test) {
+        foreach (var declaration in functions) {
+            if (Examine(declaration, tree, diagnostics) is not { } test) {
                 continue;
             }
 

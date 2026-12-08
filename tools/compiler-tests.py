@@ -259,19 +259,29 @@ def markdown_blocks(markdown):
 # ---------------------------------------------------------------------------
 # Running a case
 
+# How many characters of paths one run of a batch is given: Windows refuses a
+# command line of more than 32767, and a repository file is written at its
+# path, which may be long.
+BATCH_LINE = 24000
+
+
 def units(cases):
     """The runs to make: a case each, or for `batch: N`, up to N cases of a file
-    that are run alike (one file each, not on standard input) to a run."""
-    found, batches = [], {}
+    that are run alike (one file each, not on standard input) to a run, and
+    no more than fit on a command line."""
+    found, batches, lengths = [], {}, {}  # lengths: of the paths of each file's last run
     for case in cases:
         d = case.directives
         size = int(d.get("batch") or 0)
         if size and (case.text is not None or len(case.files) == 1) and "stdin" not in d:
             alike = tuple(sorted((k, tuple(v) if isinstance(v, list) else v) for k, v in d.items()))
             group = batches.setdefault((case.test, alike), [[]])
-            if len(group[-1]) == size:
+            length = len(case_path(case)) + 3  # with its quotes and a space
+            if group[-1] and (len(group[-1]) == size or lengths[id(group)] + length > BATCH_LINE):
                 group.append([])
+                lengths[id(group)] = 0
             group[-1].append(case)
+            lengths[id(group)] = lengths.get(id(group), 0) + length
         else:
             found.append([case])
     for group in batches.values():

@@ -43,7 +43,10 @@ extension LanguageServer {
     /// One round, over every document of the workspace — open ones first,
     /// then those only on disk — the type errors first, then, per
     /// document, what the checks on SIL say. A message that arrives
-    /// meanwhile ends it; the loop handles the message and starts it again.
+    /// meanwhile ends it, between members of a file; the loop handles the
+    /// message and starts it again, where it was. An analysis not built
+    /// yet ends it too, until it has been: the packages the round reaches
+    /// are begun at once, each on a thread of its own.
     fn diagnose() {
         let snapshot = workspace.current
         var documents: LspDocument[>..] = []
@@ -66,6 +69,18 @@ extension LanguageServer {
             return compareText(a.uri, b.uri) < 0
         })
 
+        // Every package the round reaches is built meanwhile, as many at
+        // once as the cache builds (the C# awaits them in turn, each built
+        // on the thread pool as fast as the C# builds).
+        var keys: String[>..] = []
+        for document in documents {
+            let key = snapshot.keyOf(document)
+            if !keys.contains(key) {
+                keys.append(key)
+                _ = readyAnalysis(snapshot, key)
+            }
+        }
+
         var diagnosed: (document: LspDocument, analysis: Analysis)[>..] = []
         var changedAny = false
         for document in documents {
@@ -73,7 +88,11 @@ extension LanguageServer {
                 return
             }
 
-            let analysis = analysisOf(snapshot, document)
+            guard let analysis = readyAnalysis(snapshot, snapshot.keyOf(document)) else {
+                awaitingBuild = true
+                return
+            }
+
             diagnosed.append((document: document, analysis: analysis))
 
             // A file whose text is as it was keeps its whole report until the
@@ -82,7 +101,11 @@ extension LanguageServer {
                 continue
             }
 
-            if report(document, analysis, analysis.diagnosticsOf(document.file), false) {
+            guard let found = analysis.diagnosticsOf(document.file, givingWayTo: { self.interrupted }) else {
+                return
+            }
+
+            if report(document, analysis, found, false) {
                 changedAny = true
             }
 
@@ -146,7 +169,10 @@ extension LanguageServer {
             found.append(contentsOf: analysis.lintsOf(document.file))
         }
 
-        let checks = waitForChecks ? rootSummaries(analysis) : rootSummariesIfDone(analysis)
+        // Waited for is lowered by now: the round reports a document once
+        // its package is, and a pull waits for it (loweredChecks).
+        let checks = rootSummariesIfDone(analysis)
+        precondition(!waitForChecks || checks != none, "the checks waited for are lowered")
         if let done = checks {
             found.append(contentsOf: done.checksOf(document.file))
         }
@@ -283,7 +309,12 @@ extension LanguageServer {
             throw LspError(LspError.invalidParams, "'\(uri)' is not open")
         }
 
-        let analysis = analysisOf(snapshot, document)
+        let analysis = try analysisOf(snapshot, document)
+        if !refresh {
+            // Waited for (RootSummariesAsync): handled again once lowered.
+            _ = try loweredChecks(analysis, roots: false)
+        }
+
         let made = reportOf(document, analysis, allDiagnostics(analysis, document, waitForChecks: !refresh), true)
         if Lsp.string(parameters, "previousResultId") == made.resultId {
             return object([member("kind", text("unchanged")), member("resultId", text(made.resultId))])

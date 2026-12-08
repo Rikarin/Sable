@@ -15,9 +15,12 @@ module Main
 // workspace has been quiet for 250 ms, and gives way to any message that
 // arrives meanwhile, as the C#'s is cancelled by a change. A request
 // '$/cancelRequest' names before it is handled is answered "cancelled".
-// A package is lowered for its checks on a thread of its own, one at a
-// time, as the C# lowers it on the thread pool (InlayHints.sb): the loop
-// answers meanwhile, and the round waits for it.
+// A package's analysis is built on a thread of its own, as the C# builds it
+// on the thread pool (Analysis.cs GetAsync), and so is its lowering for its
+// checks, one at a time (InlayHints.sb): the loop answers meanwhile. The
+// round waits for what it needs; a request that needs what is being made
+// is put aside (LspError.pending) and handled again once it is there,
+// against its own snapshot, as the C#'s awaits it.
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -133,6 +136,13 @@ final class LanguageServer {
     var lowering: Lowering? = none
     var loweringsStarted: Int = 0
     var awaitingLowering: Bool = false
+
+    /// The round is waiting for an analysis being built.
+    var awaitingBuild: Bool = false
+
+    /// The requests waiting for an analysis or a lowering under way, in
+    /// the order they came, each with the snapshot it is of.
+    var parked: (id: JsonValue, method: String, parameters: JsonValue?, snapshot: LspSnapshot)[>..] = []
 
     /// What has been shown the user of each failure, by what failed.
     var failuresShown: Dictionary<String, String> = [:]
@@ -263,9 +273,9 @@ final class LanguageServer {
             if !backlog.isEmpty {
                 taken = backlog
                 backlog = []
-            } else if due && awaitingLowering {
-                // The round waits for the package being lowered: for that
-                // to end, or for a message, whichever comes first.
+            } else if due && (awaitingLowering || awaitingBuild) {
+                // The round waits for the package being built or lowered:
+                // for that to end, or for a message, whichever comes first.
                 taken = take(within: none)
             } else if due {
                 let wait = loaded ? 0 : lastChange + diagnosticsDelay - Runtime.monotonicNanoseconds()
@@ -288,6 +298,7 @@ final class LanguageServer {
             }
 
             awaitingLowering = false
+            awaitingBuild = false
 
             // A cancel for a request that came with it, not handled yet.
             for frame in taken {
@@ -300,8 +311,16 @@ final class LanguageServer {
 
             for frame in taken {
                 match frame {
-                    case .End     => return shutdown ? 0 : 1
-                    case .Lowered => loweringEnded()
+                    case .End => return shutdown ? 0 : 1
+                    case .Lowered => {
+                        loweringEnded()
+                        resumeParked()
+                    }
+                    case .Built => {
+                        if analyses.ended({ self.log($0) }) {
+                            resumeParked()
+                        }
+                    }
                     case .Unreadable(let message) => {
                         log("unreadable message: \(message)")
                         sendError(none, LspError.parseError, message)
@@ -403,15 +422,42 @@ final class LanguageServer {
 
         // The snapshot is the one current now: every change sent before
         // the request, and none sent after.
-        let snapshot = workspace.current
+        answer(id, method, parameters, workspace.current)
+        return true
+    }
+
+    /// Answers a request against its snapshot, or puts it aside while what
+    /// it needs is made on another thread.
+    fn answer(_ id: JsonValue, _ method: String, _ parameters: JsonValue?, _ snapshot: LspSnapshot) {
         do {
             let result = try guarded(method, { () throws(LspError) -> JsonValue in try dispatch(method, snapshot, parameters) })
             respond(id, result)
         } catch {
+            if error.code == LspError.pending {
+                parked.append((id: id, method: method, parameters: parameters, snapshot: snapshot))
+                return
+            }
+
             sendError(id, error.code, error.message)
         }
+    }
 
-        return true
+    /// An analysis or a lowering has ended: the requests put aside are
+    /// handled again, in the order they came; one cancelled meanwhile is
+    /// answered so.
+    fn resumeParked() {
+        let waiting = parked
+        parked = []
+        for request in waiting {
+            let key = Lsp.keyOf(request.id)
+            if cancelled.contains(key) {
+                cancelled.remove(key)
+                sendError(request.id, LspError.requestCancelled, "cancelled")
+                continue
+            }
+
+            answer(request.id, request.method, request.parameters, request.snapshot)
+        }
     }
 
     /// The methods the C# server answers.
@@ -550,11 +596,11 @@ final class LanguageServer {
         }
 
         if method == "callHierarchy/incomingCalls" {
-            return incomingCalls(snapshot, parameters)
+            return try incomingCalls(snapshot, parameters)
         }
 
         if method == "callHierarchy/outgoingCalls" {
-            return outgoingCalls(snapshot, parameters)
+            return try outgoingCalls(snapshot, parameters)
         }
 
         if method == "textDocument/prepareTypeHierarchy" {
@@ -562,11 +608,11 @@ final class LanguageServer {
         }
 
         if method == "typeHierarchy/supertypes" {
-            return supertypesOf(snapshot, parameters)
+            return try supertypesOf(snapshot, parameters)
         }
 
         if method == "typeHierarchy/subtypes" {
-            return subtypesOf(snapshot, parameters)
+            return try subtypesOf(snapshot, parameters)
         }
 
         throw LspError(LspError.requestFailed, "'\(method)' is not ported to the compiler in Sable yet (#496)")
@@ -785,17 +831,72 @@ final class LanguageServer {
     // Analyses
     // -----------------------------------------------------------------------
 
-    /// The analysis of a document's package in exactly a snapshot.
-    fn analysisOf(_ snapshot: LspSnapshot, _ document: LspDocument) -> Analysis {
-        let analysis = analyses.get(snapshot, snapshot.keyOf(document), { self.log($0) }, { known, key in self.buildAnalysis(known, key) })
+    /// The analysis of a document's package in exactly a snapshot; pending
+    /// while it is built (LspError.pending), the request answered again
+    /// once it is.
+    fn analysisOf(_ snapshot: LspSnapshot, _ document: LspDocument) throws(LspError) -> Analysis {
+        return try analysisOf(snapshot, snapshot.keyOf(document))
+    }
+
+    fn analysisOf(_ snapshot: LspSnapshot, _ key: String) throws(LspError) -> Analysis {
+        guard let analysis = readyAnalysis(snapshot, key) else {
+            throw LspError.waiting
+        }
+
+        return analysis
+    }
+
+    /// The analysis of a package in exactly a snapshot, if it is built; its
+    /// build begun if it is not under way.
+    fn readyAnalysis(_ snapshot: LspSnapshot, _ key: String) -> Analysis? {
+        guard let analysis = analyses.ready(snapshot, key, { known, key in self.startBuild(known, key) }) else {
+            return none
+        }
+
         showFailures(analysis)
         return analysis
     }
 
-    /// Builds the analysis of a package: its documents, its dependencies'
-    /// files and the workspace's own library, with its generators and at
-    /// its lint levels; the loose files with the library's generators.
-    fn buildAnalysis(_ snapshot: LspSnapshot, _ key: String) -> Analysis {
+    /// Begins building the analysis of a package on a thread of its own
+    /// (Analysis.cs GetAsync's Task.Run): what it needs of the loop's —
+    /// its dependencies' trees, its generators — worked out here and handed
+    /// over; as it ends, it wakes the loop (Frame.Built).
+    fn startBuild(_ snapshot: LspSnapshot, _ key: String) -> AnalysisBuild {
+        let input = Mutex<AnalysisInput?>(analysisInput(snapshot, key))
+        let build = AnalysisBuild(snapshot, key)
+        let outcome = build.outcome
+        let frames = inbox
+        let signal = arrived
+        build.thread = Thread.spawn(name: "sable-lsp-analysis", stackSize: 64 * 1024 * 1024, { () -> Void in
+            let given = input.withLock({ held in
+                let taken = held!
+                held = none
+                return taken
+            })
+
+            var made: Analysis? = none
+            var panic: PanicInfo? = none
+            do {
+                made = try Task.catchingPanic({ Analysis.build(given.snapshot, given.key, given.dependencies, given.generate, given.lints) })
+            } catch {
+                panic = error
+            }
+
+            let analysis = made
+            let raised = panic
+            outcome.withLock({ $0 = (done: true, analysis: analysis, panic: raised) })
+            frames.withLock({ $0.append(.Built) })
+            signal.notifyAll()
+        })
+
+        return build
+    }
+
+    /// What building the analysis of a package takes: its documents, its
+    /// dependencies' files and the workspace's own library, with its
+    /// generators and at its lint levels; the loose files with the
+    /// library's generators.
+    fn analysisInput(_ snapshot: LspSnapshot, _ key: String) -> AnalysisInput {
         let project = snapshot.layout.projects.first(where: { $0.directory == key })
         var dependencies: SourceFile[>..] = []
         if let known = project {
@@ -811,17 +912,35 @@ final class LanguageServer {
         var generate: ((SourceFile[>..], SourceFile[>..]) -> GeneratedTrees)? = none
         if let known = project {
             if let run = known.generate {
-                generate = { trees, others in self.generated(run, trees, others) }
+                generate = { trees, others in LanguageServer.generated(run, trees, others) }
             }
         } else {
             generate = { trees, _ in
-                let (files, diagnostics) = LibraryGenerators.forEditor(trees)
-                return GeneratedTrees(files, diagnostics)
+                // A panic is caught under the lock, which it would
+                // otherwise keep, and raised again past it.
+                let (made, panic) = LanguageServer.generating.withLock({ _ -> (GeneratedTrees?, PanicInfo?) in
+                    do {
+                        let found = try Task.catchingPanic({ LibraryGenerators.forEditor(trees) })
+                        return (GeneratedTrees(found.0, found.1), none)
+                    } catch {
+                        return (none, error)
+                    }
+                })
+
+                if let raised = panic {
+                    fatalError(raised.message)
+                }
+
+                return made!
             }
         }
 
-        return Analysis.build(snapshot, key, dependencies, generate, project?.lints ?? LintConfiguration.`default`)
+        return AnalysisInput(snapshot: snapshot, key: key, dependencies: dependencies, generate: generate, lints: project?.lints ?? LintConfiguration.`default`)
     }
+
+    /// Held while generators run: one program at a time, as the caches of
+    /// what they compile and write are the process's.
+    static let generating: Mutex<Int> = Mutex(0)
 
     /// The standard library's files, when the workspace holds its package
     /// (the compiler's repository, whose lib/ has a manifest): the other
@@ -848,17 +967,20 @@ final class LanguageServer {
 
     /// The generators' output; a generator program that fails outright is
     /// logged, and leaves the package without it.
-    fn generated(_ run: (SourceFile[>..], SourceFile[>..]) -> GeneratedTrees, _ trees: SourceFile[>..], _ others: SourceFile[>..]) -> GeneratedTrees {
-        var result = GeneratedTrees.nothing
-        do {
-            try Task.catchingPanic({ () -> Void in
-                result = run(trees, others)
-            })
-        } catch {
-            log("the source generators failed: \(error.message)")
-        }
+    static fn generated(_ run: (SourceFile[>..], SourceFile[>..]) -> GeneratedTrees, _ trees: SourceFile[>..], _ others: SourceFile[>..]) -> GeneratedTrees {
+        // A panic is caught under the lock, which it would otherwise keep.
+        return LanguageServer.generating.withLock({ _ in
+            var result = GeneratedTrees.nothing
+            do {
+                try Task.catchingPanic({ () -> Void in
+                    result = run(trees, others)
+                })
+            } catch {
+                LanguageServer.logLine("the source generators failed: \(error.message)")
+            }
 
-        return result
+            return result
+        })
     }
 
     /// Says, once, that a library or dependency file the package is

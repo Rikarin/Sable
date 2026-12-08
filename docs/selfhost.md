@@ -899,11 +899,19 @@ difference is the port binding or parsing the file otherwise (`06-shop`,
 `99-identity-of-type-parameters`) or the reference predating b647863a
 (`40-expressions`), none the lints'. One thread reads the frames, the loop handles
 them; the C#'s tasks and cancellation tokens are not needed for that. A
-package is lowered for its checks on a thread of its own, one at a time,
-over a compilation of the same files made there, as the C# lowers it on
-the thread pool (`LoweredChecks.compute`): the loop answers meanwhile, the
-round waits for it, and a request that needs it (inlay hints of roots, a
-pull without refresh) waits on the loop. A `SourceFile` is `@immutable`,
+package's analysis is built on a thread of its own, as the C# builds it on
+the thread pool (`AnalysisCache.ready`, `startBuild`; up to four at once,
+its inputs and the analysis handed over through a `Mutex`), and a package
+is lowered for its checks on another, one at a time, over a compilation
+of the same files made there (`LoweredChecks.compute`): the loop answers
+meanwhile. The round begins building every package it reaches and waits
+for each; it gives way to a message between the members of a file, as
+the C# takes its gate member by member, so a completion waits for one
+member at most. A request that needs an analysis or a lowering not done
+yet (inlay hints of roots, a pull without refresh) is put aside
+(`LspError.pending`) and handled again, against its own snapshot, once
+that has ended, as the C#'s awaits it. Generator programs run one at a
+time. A `SourceFile` is `@immutable`,
 its parse, tree and header made once by whichever thread asks first, so
 both compilations read the same trees, and what the C# keeps
 `[ThreadStatic]` in binding and lowering is a `ThreadLocal`. A folder's

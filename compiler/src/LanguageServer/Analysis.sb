@@ -9,12 +9,14 @@ module Main
 // (CoreLibrary.Brought), the library's trees parsed once. A file's
 // diagnostics are bound member by member, as the C#'s are; the C# takes its
 // gate for each so that a completion waits for one member at most, where
-// this has one thread, and nothing waits on it.
+// the round, on the loop, gives way between members. An analysis is built
+// on a thread of its own and handed to the loop, which alone uses it after.
 
 import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.IO
 import Sable.Serialize
@@ -22,21 +24,26 @@ import Sable.Syntax
 import Sable.Text
 
 /// The library's trees, parsed once for the life of the server, by module:
-/// what the C# embeds and parses once.
+/// what the C# embeds and parses once. The loop and the threads that build
+/// analyses ask for them.
 struct LspLibrary {
-    static var modules: Dictionary<String, SourceFile[>..]> = [:]
+    static let modules: Mutex<Dictionary<String, SourceFile[>..]>> = Mutex([:])
 
     static fn module(_ name: String) -> SourceFile[>..] {
-        if let known = LspLibrary.modules[name] {
-            return known
-        }
+        return LspLibrary.modules.withLock({ modules in
+            if let known = modules[name] {
+                return known
+            }
 
-        let files = Library.module(name, LspWorkspace.options)
-        LspLibrary.modules[name] = files
-        return files
+            let files = Library.module(name, LspWorkspace.options)
+            modules[name] = files
+            return files
+        })
     }
 
-    static var core: SourceFile[>..] => LspLibrary.module(CoreLibrary.moduleName)
+    static let coreKnown: OnceCell<SourceFile[>..]> = OnceCell()
+
+    static var core: SourceFile[>..] => LspLibrary.coreKnown.getOrInit { LspLibrary.module(CoreLibrary.moduleName) }
 
     /// Whether a tree is one of the embedded Sable.Core's (CoreLibrary.Contains).
     static fn isCore(_ tree: SourceFile) -> Bool => LspLibrary.core.contains(where: { $0 === tree })
@@ -195,6 +202,10 @@ final class Analysis {
     var lints: Dictionary<SourceFile, SableDiagnostic[>..]> = [:]
     var unplaced: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] = []
     var boundTrees = Set<SourceFile>()
+
+    /// A file's diagnostics a round gave way in the middle of: those found,
+    /// its members, and the next to bind.
+    var partial: Dictionary<SourceFile, (found: SableDiagnostic[>..], members: SyntaxNode[>..], next: Int)> = [:]
 
     /// Whether its package's generators wrote some of its trees: an edit
     /// anywhere may change what they write.
@@ -524,19 +535,46 @@ final class Analysis {
     /// member's binding, and those of declarations and signatures that fall
     /// in this file.
     fn diagnosticsOf(_ tree: SourceFile) -> SableDiagnostic[>..] {
+        return diagnosticsOf(tree, givingWayTo: none)!
+    }
+
+    /// As 'diagnosticsOf', giving way between members when 'stop' says so:
+    /// none then, the members bound so far kept for the next ask. The C#
+    /// takes its gate member by member, so that a completion waits for one
+    /// member at most; the round, on the loop here, gives way instead.
+    fn diagnosticsOf(_ tree: SourceFile, givingWayTo stop: (() -> Bool)?) -> SableDiagnostic[>..]? {
         if let known = diagnostics[tree] {
             return known
         }
 
-        var all = tree.diagnostics
-        if let generated = generatorDiagnostics[tree] {
-            all.append(contentsOf: generated)
+        var all: SableDiagnostic[>..] = []
+        var members: SyntaxNode[>..] = []
+        var next = 0
+        if let resumed = partial[tree] {
+            all = resumed.found
+            members = resumed.members
+            next = resumed.next
+        } else {
+            all = tree.diagnostics
+            if let generated = generatorDiagnostics[tree] {
+                all.append(contentsOf: generated)
+            }
+
+            members = Analysis.membersOf(tree.root)
         }
 
         let fileModel = model(tree)
-        for member in Analysis.membersOf(tree.root) {
-            all.append(contentsOf: fileModel.getMemberModel(member).getDiagnostics())
+        while next < members.count {
+            if let wanted = stop, wanted() {
+                partial[tree] = (found: all, members: members, next: next)
+                return none
+            }
+
+            all.append(contentsOf: fileModel.getMemberModel(members[next]).getDiagnostics())
+            next += 1
         }
+
+        partial[tree] = none
 
         // A signature bound lazily while binding a body reports into the
         // compilation's bag too: read it again.
@@ -652,12 +690,51 @@ final class Analysis {
     }
 }
 
-/// The analyses the server has built, for each package: the latest, and
-/// the warm one, with the most of its files bound.
+/// What a thread building an analysis is given: what the loop worked out
+/// for it, handed over through a Mutex, which makes it shareable.
+struct AnalysisInput {
+    let snapshot: LspSnapshot
+    let key: String
+    let dependencies: SourceFile[>..]
+    let generate: ((SourceFile[>..], SourceFile[>..]) -> GeneratedTrees)?
+    let lints: LintConfiguration
+}
+
+/// An analysis being built on a thread of its own (the C#'s Task.Run in
+/// GetAsync): what it is of, and what it ends with — the analysis, or the
+/// panic it raised — once it has.
+final class AnalysisBuild {
+    let snapshot: LspSnapshot
+    let key: String
+    let started: Int
+    let outcome: Mutex<(done: Bool, analysis: Analysis?, panic: PanicInfo?)> = Mutex((done: false, analysis: none, panic: none))
+    var thread: JoinHandle<Void, Never>? = none
+
+    init(_ snapshot: LspSnapshot, _ key: String) {
+        self.snapshot = snapshot
+        self.key = key
+        self.started = Runtime.monotonicNanoseconds()
+    }
+
+    var generation: Int => snapshot.generation
+    var isDone: Bool => outcome.withLock({ $0.done })
+}
+
+/// The analyses the server has built, for each package: the latest, the
+/// warm one, with the most of its files bound, and those being built.
 final class AnalysisCache {
     var latest: Dictionary<String, Analysis> = [:]
     var warm: Dictionary<String, Analysis> = [:]
     var built: Int = 0
+
+    /// The builds under way, oldest first; and the last each package's
+    /// ended with, by the generation it is of (the C#'s _building, whose
+    /// task stays there once done).
+    var building: AnalysisBuild[>..] = []
+    var finished: Dictionary<String, (generation: Int, analysis: Analysis)> = [:]
+
+    /// At most this many built at once: each holds a compilation of its own.
+    static let concurrentBuilds: Int = 4
 
     /// A build that panicked, by package: it panics again until a file it
     /// compiles changes, as each request, each round, would otherwise try
@@ -690,37 +767,71 @@ final class AnalysisCache {
         }
     }
 
-    /// The analysis of a package in exactly this snapshot, building it if
-    /// no one has. A build that panics is kept as failed and its panic
-    /// raised again, for the request or the round to catch (Analysis.cs
-    /// 509 rethrows the exception).
-    fn get(_ snapshot: LspSnapshot, _ key: String, _ log: (String) -> Void, _ build: (LspSnapshot, String) -> Analysis) -> Analysis {
+    /// The analysis of a package in exactly this snapshot if it is built;
+    /// none while it is being built, which 'start' begins if no one has
+    /// (GetAsync). A build that panicked has its panic raised again, for
+    /// the request or the round to catch (Analysis.cs 509 rethrows the
+    /// exception).
+    fn ready(_ snapshot: LspSnapshot, _ key: String, _ start: (LspSnapshot, String) -> AnalysisBuild) -> Analysis? {
         if let known = latest[key], known.snapshot.generation == snapshot.generation || known.isCurrentIn(snapshot) {
             return known
+        }
+
+        if let done = finished[key], done.generation == snapshot.generation {
+            return done.analysis
+        }
+
+        if building.contains(where: { $0.key == key && $0.generation == snapshot.generation }) {
+            return none
         }
 
         if let failure = failed[key], Analysis.sameSources(failure.snapshot, snapshot, key) {
             fatalError(failure.panic.message)
         }
 
-        built += 1
-        let started = Runtime.monotonicNanoseconds()
-        var made: Analysis? = none
-        do {
-            made = try Task.catchingPanic({ build(snapshot, key) })
-        } catch {
-            failed[key] = (snapshot: snapshot, panic: error)
-            fatalError(error.message)
+        if building.count < AnalysisCache.concurrentBuilds {
+            built += 1
+            building.append(start(snapshot, key))
         }
 
-        let analysis = made!
-        failed[key] = none
-        log("compiled \(key.isEmpty ? "the loose files" : key) in \((Runtime.monotonicNanoseconds() - started) / 1000000) ms")
-        if let known = latest[key], known.snapshot.generation > snapshot.generation {
-            return analysis
+        return none
+    }
+
+    /// The builds that have ended, taken from those under way, their
+    /// threads joined; and each kept: the analysis as its package's latest
+    /// unless a newer one is, a panic as its package's failure.
+    fn ended(_ log: (String) -> Void) -> Bool {
+        var endedAny = false
+        var going: AnalysisBuild[>..] = []
+        for build in building {
+            if !build.isDone {
+                going.append(build)
+                continue
+            }
+
+            endedAny = true
+            _ = build.thread?.join()
+            let (_, made, panic) = build.outcome.withLock({ $0 })
+            let name = build.key.isEmpty ? "the loose files" : build.key
+            guard let analysis = made else {
+                if let raised = panic {
+                    failed[build.key] = (snapshot: build.snapshot, panic: raised)
+                }
+
+                continue
+            }
+
+            failed[build.key] = none
+            log("compiled \(name) in \((Runtime.monotonicNanoseconds() - build.started) / 1000000) ms")
+            finished[build.key] = (generation: build.generation, analysis: analysis)
+            if let known = latest[build.key], known.snapshot.generation > build.generation {
+                continue
+            }
+
+            latest[build.key] = analysis
         }
 
-        latest[key] = analysis
-        return analysis
+        building = going
+        return endedAny
     }
 }

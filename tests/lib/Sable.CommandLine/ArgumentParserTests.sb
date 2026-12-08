@@ -359,3 +359,124 @@ fn parseOrExitEndsTheProgramWithTheStatus() {
     }
     expect(shown?.output == "ssg 2\n" && shown?.errors == "")
 }
+
+// A parser with an option whose value is optional and joined to it, one
+// that passes what follows `--` through, and a subcommand that keeps what
+// it does not know.
+fn driver() -> ArgumentParser {
+    return ArgumentParser("cc")
+        .version("cc 3", short: 'V')
+        .flag("verbose", short: 'v')
+        .option("jobs", short: 'j')
+        .subcommand(ArgumentParser("run").option("opt-level", short: 'O', implicitValue: "2").argument("file").passThrough("arguments"))
+        .subcommand(ArgumentParser("tool").keepingUnknown("arguments"))
+        .subcommand(ArgumentParser("fmt", about: "Formats").helpText("usage: cc fmt [paths...]").flag("check"))
+}
+
+// The arguments parsed by driver(), as tool()'s are by shown().
+fn driven(_ arguments: String[>..]) -> String {
+    do {
+        let parsed = try driver().parse(arguments)
+        var parts: String[>..] = [parsed.subcommand ?? ""]
+        for name in ["jobs", "opt-level", "file", "arguments"] {
+            if parsed.contains(name) {
+                parts.append("\(name)=\(parsed.values(name).joined(separator: ","))")
+            }
+        }
+
+        for name in ["verbose", "check"] {
+            if parsed.flag(name) {
+                parts.append(name)
+            }
+        }
+
+        return parts.joined(separator: " ")
+    } catch {
+        return "error: " + error.description()
+    }
+}
+
+@test(arguments: [
+    (["run", "a.c"], "run file=a.c"),
+    (["run", "-O", "a.c"], "run opt-level=2 file=a.c"),
+    (["run", "a.c", "-O"], "run opt-level=2 file=a.c"),
+    (["run", "-O0", "a.c"], "run opt-level=0 file=a.c"),
+    (["run", "-Os", "a.c"], "run opt-level=s file=a.c"),
+    (["run", "-O=3", "a.c"], "run opt-level=3 file=a.c"),
+    (["run", "--opt-level", "a.c"], "run opt-level=2 file=a.c"),
+    (["run", "--opt-level=z", "a.c"], "run opt-level=z file=a.c"),
+    (["run", "-vO", "a.c"], "run opt-level=2 file=a.c verbose"),
+])
+fn anOptionalValueIsJoinedToItsOption(_ arguments: String[>..], _ expected: String) {
+    expect(driven(arguments) == expected)
+}
+
+@test(arguments: [
+    (["run", "a.c", "--", "-v", "--", "x"], "run file=a.c arguments=-v,--,x"),
+    (["run", "a.c", "--"], "run file=a.c arguments="),
+    (["-v", "run", "--", "-O"], "error: '<file>' is required"),
+    (["run", "a.c", "b.c"], "error: unexpected argument 'b.c'"),
+])
+fn whatFollowsTheSeparatorIsPassedThrough(_ arguments: String[>..], _ expected: String) {
+    expect(driven(arguments) == expected)
+}
+
+@test(arguments: [
+    (["tool"], "tool"),
+    (["tool", "-v", "run", "-x", "--long=1", "--flag", "value", "-j4"], "tool jobs=4 arguments=run,-x,--long=1,--flag,value verbose"),
+    (["-j", "2", "tool", "-Os", "-5", "-", "--", "-v", "-j3"], "tool jobs=2 arguments=-Os,-5,-,--,-v,-j3"),
+    (["tool", "-vx"], "error: unknown option '-x'"),
+    (["tool", "--verbose=1"], "error: '1' is not a value of '--verbose': a flag takes no value"),
+])
+fn aCommandThatKeepsWhatItDoesNotKnowKeepsItInOrder(_ arguments: String[>..], _ expected: String) {
+    expect(driven(arguments) == expected)
+}
+
+@test
+fn aCommandsHelpMayBeWrittenOut() {
+    expectThrows(ArgumentParseError.HelpRequested(text: "usage: cc fmt [paths...]")) {
+        _ = try driver().parse(["fmt", "-h"])
+    }
+    expectThrows(ArgumentParseError.HelpRequested(text: "Usage: cc tool [options]\n\nOptions:\n  -h, --help  Show this help\n")) {
+        _ = try driver().parse(["tool", "x", "--help"])
+    }
+    expect(driven(["fmt", "--check"]) == "fmt check")
+    expect(driver().subcommands.map { $0.name } == ["run", "tool", "fmt"])
+    expect(driver().subcommands[2].about == "Formats" && driver().subcommands[2].help() == "usage: cc fmt [paths...]")
+}
+
+@test
+fn theVersionMayHaveAShortName() {
+    expectThrows(ArgumentParseError.VersionRequested(text: "cc 3\n")) {
+        _ = try driver().parse(["-V"])
+    }
+    expectThrows(ArgumentParseError.VersionRequested(text: "cc 3\n")) {
+        _ = try driver().parse(["tool", "-vV"])
+    }
+    expect(driver().help() == """
+        Usage: cc [options] <command>
+
+        Commands:
+          run
+          tool
+          fmt                Formats
+
+        Options:
+          -v, --verbose
+          -j, --jobs <jobs>
+          -h, --help         Show this help
+          -V, --version      Show the version
+
+        """)
+    expect(driver().subcommands[0].help() == """
+        Usage: run [options] <file> [-- <arguments>...]
+
+        Arguments:
+          <file>
+
+        Options:
+          -O, --opt-level[=<opt-level>]
+          -h, --help                     Show this help
+
+        """)
+}

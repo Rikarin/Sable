@@ -73,9 +73,10 @@ module Main
 // the source tools, the lints and their fixes (LintCommand.sb), a running
 // program's diagnostics (DiagCommand.sb) and the package graph
 // (ToolCommands.sb), and 'sable --help', 'sable help <command>' and 'sable
-// --version' as the C#'s Program.cs answers them. The options every
-// command takes (-q, -v, --color, --message-format, -j, --offline) are
-// taken first, from anywhere (GlobalOptions.sb, ConsoleOutput.sb).
+// --version' as the C#'s Program.cs answers them. The command line is read
+// once, by the parser of every command (Commands.sb), which takes the
+// options every command takes (-q, -v, --color, --message-format, -j,
+// --offline) from anywhere (GlobalOptions.sb, ConsoleOutput.sb).
 //
 //     sable lsp [--stdio]
 //
@@ -103,6 +104,7 @@ import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.CommandLine
 import Sable.IO
 import Sable.Syntax
 import Sable.Text
@@ -116,26 +118,37 @@ fn runtimeIsTool()
 
 fn main() -> Int {
     runtimeIsTool()
-    // The options every command takes, from anywhere before '--'
-    // (GlobalOptions.sb).
-    let (global, arguments, badOption) = GlobalOptions.parse(Environment.arguments())
-    guard let globalOptions = global else {
-        printFailure("sable: \(badOption ?? "")")
-        return 2
-    }
-
-    GlobalOptions.apply(globalOptions)
+    let given = Environment.arguments()
 
     // 'SABLE_LIBRARY_SOURCE=<root>': the library and runtime of a checkout,
-    // read from disk; one that cannot be is an error, never the embedded ones.
+    // read from disk; one that cannot be is an error, never the embedded
+    // ones, whatever the command line asks.
     if let problem = LibrarySource.problem() {
         printFailure("sable: \(problem)")
         return 2
     }
 
+    // The command line, read once: the options every command takes, from
+    // anywhere before '--' (GlobalOptions.sb), and the command's
+    // (Commands.sb). '--help', '--version' and a mistake are answered here.
+    var parsed: ParsedArguments
+    do {
+        parsed = try Commands.sable.parse(given)
+    } catch {
+        return Commands.answer(error, given)
+    }
+
+    let (global, badOption) = GlobalOptions.read(parsed)
+    guard let globalOptions = global else {
+        printFailure(badOption ?? "")
+        return 2
+    }
+
+    GlobalOptions.apply(globalOptions)
+
     // What the options' writers hold back is written when the command is
     // done.
-    let code = runCommand(arguments)
+    let code = runCommand(parsed)
     GlobalOptions.finish()
     // Ended as an exit, not a return: what the compiler still holds is no
     // leak, and SABLE_CHECK_LEAKS, which a test sets for the program 'sable
@@ -143,125 +156,53 @@ fn main() -> Int {
     Runtime.exit(code)
 }
 
-fn runCommand(_ arguments: String[:]) -> Int {
-    if let code = ToolCommands.dispatch(arguments) {
+fn runCommand(_ parsed: ParsedArguments) -> Int {
+    let name = parsed.subcommand ?? ""
+    if let code = ToolCommands.dispatch(name, parsed) {
         return code
     }
 
-    if arguments.count >= 1 && arguments[0] == "run" {
-        var rest: String[>..] = []
-        for i in 1..<arguments.count {
-            rest.append(arguments[i])
-        }
-
-        return RunCommand.run(rest)
+    // What the commands that read their own arguments take, in order.
+    let rest = parsed.values("arguments")
+    return match name {
+        case "run" => RunCommand.run(rest)
+        // '--deny-warnings' (#580), in the commands that take it (WarningCounter).
+        case "build"     => WarningCounter.finish(BuildCommand.run(WarningCounter.take(rest)))
+        case "check"     => WarningCounter.finish(CheckCommand.run(WarningCounter.take(rest)))
+        case "test"      => WarningCounter.finish(TestCommand.run(WarningCounter.take(rest)))
+        case "bench"     => BenchCommand.run(rest)
+        case "fuzz"      => FuzzCommand.run(rest)
+        case "cache"     => CacheCommand.run(rest)
+        case "clean"     => CleanCommand.run()
+        case "interpret" => InterpretCommand.run(parsed)
+        case "bindgen"   => BindgenCommand.run(rest)
+        case "lsp"       => LspCommand.run()
+        case "repl"      => ReplCommand.run(rest)
+        case "debug"     => DebugCommand.run(rest)
+        case "toolchain" => ToolchainCommand.run(rest)
+        case "target"    => TargetCommand.run(rest)
+        case "tool"      => ToolCommand.run(rest)
+        case "dump"      => dump(parsed)
+        case _           => ToolCommands.badUsage(name)
     }
+}
 
-    // '--deny-warnings' (#580), in the commands that take it (WarningCounter).
-    if arguments.count >= 1 && (arguments[0] == "build" || arguments[0] == "check" || arguments[0] == "test") {
-        var given: String[>..] = []
-        for i in 1..<arguments.count {
-            given.append(arguments[i])
-        }
-
-        let rest = WarningCounter.take(given)
-        let code = arguments[0] == "build" ? BuildCommand.run(rest) : arguments[0] == "check" ? CheckCommand.run(rest) : TestCommand.run(rest)
-        return WarningCounter.finish(code)
-    }
-
-    if arguments.count >= 1 && (arguments[0] == "bench" || arguments[0] == "fuzz") {
-        var rest: String[>..] = []
-        for i in 1..<arguments.count {
-            rest.append(arguments[i])
-        }
-
-        return arguments[0] == "bench" ? BenchCommand.run(rest) : FuzzCommand.run(rest)
-    }
-
-    if arguments.count >= 1 && (arguments[0] == "cache" || arguments[0] == "clean") {
-        var rest: String[>..] = []
-        for i in 1..<arguments.count {
-            rest.append(arguments[i])
-        }
-
-        return arguments[0] == "cache" ? CacheCommand.run(rest) : CleanCommand.run(rest)
-    }
-
-    if arguments.count >= 1 && arguments[0] == "interpret" {
-        var rest: String[>..] = []
-        for i in 1..<arguments.count {
-            rest.append(arguments[i])
-        }
-
-        return InterpretCommand.run(rest)
-    }
-
-    if arguments.count >= 1 && arguments[0] == "bindgen" {
-        var rest: String[>..] = []
-        for i in 1..<arguments.count {
-            rest.append(arguments[i])
-        }
-
-        return BindgenCommand.run(rest)
-    }
-
-    if arguments.count >= 1 && arguments[0] == "lsp" {
-        var rest: String[>..] = []
-        for i in 1..<arguments.count {
-            rest.append(arguments[i])
-        }
-
-        return LspCommand.run(rest)
-    }
-
-    if arguments.count >= 1 && (arguments[0] == "repl" || arguments[0] == "debug" || arguments[0] == "toolchain" || arguments[0] == "target" || arguments[0] == "tool") {
-        var rest: String[>..] = []
-        for i in 1..<arguments.count {
-            rest.append(arguments[i])
-        }
-
-        return match arguments[0] {
-            case "repl"      => ReplCommand.run(rest)
-            case "debug"     => DebugCommand.run(rest)
-            case "toolchain" => ToolchainCommand.run(rest)
-            case "target"    => TargetCommand.run(rest)
-            case _           => ToolCommand.run(rest)
-        }
-    }
-
-    if arguments.isEmpty || arguments[0] != "dump" {
-        return usage()
-    }
-
-    // DumpCommand.Run: what it does not take is answered with its usage.
-    if arguments.count < 3 {
+/// 'sable dump <layer> <inputs>...' (DumpCommand.Run): what it does not
+/// take is answered with its usage.
+fn dump(_ parsed: ParsedArguments) -> Int {
+    let layer = parsed.value("layer") ?? ""
+    let layers = ["tokens", "tree", "symbols", "bound", "diagnostics", "roundtrip", "reparse", "interface", "sil", "ir"]
+    if !layers.contains(layer) || (parsed.flag("each-pass") && layer != "sil") || (parsed.contains("function") && layer != "sil" && layer != "ir") {
         return ToolCommands.badUsage("dump")
     }
 
-    let layer = arguments[1]
+    let level = parsed.value("opt-level")
+    let eachPass = parsed.flag("each-pass")
+    let functions = parsed.values("function")
+    let triple = parsed.value("target")
     var inputs: String[>..] = []
-    var level: String? = none
-    var eachPass = false
-    var functions: String[>..] = []
-    var triple: String? = none
-    var i = 2
-    while i < arguments.count {
-        let argument = arguments[i]
-        if argument == "-O" {
-            level = "2"
-        } else if argument == "-O0" || argument == "-O1" || argument == "-O2" || argument == "-O3" || argument == "-Os" || argument == "-Oz" {
-            level = String(argument.dropFirst(2))
-        } else if argument == "--each-pass" && layer == "sil" {
-            eachPass = true
-        } else if argument == "--function" && (layer == "sil" || layer == "ir") && i + 1 < arguments.count {
-            i += 1
-            functions.append(arguments[i])
-        } else if argument == "--target" && i + 1 < arguments.count {
-            i += 1
-            triple = arguments[i]
-        } else if argument.hasPrefix("-") {
-            return ToolCommands.badUsage("dump")
-        } else if layer != "interface" && Directory.exists(argument) {
+    for argument in parsed.values("inputs") {
+        if layer != "interface" && Directory.exists(argument) {
             // A directory: every file under it, in ordinal order.
             var found: String[>..] = []
             do {
@@ -278,14 +219,12 @@ fn runCommand(_ arguments: String[:]) -> Int {
         } else {
             inputs.append(argument)
         }
-
-        i += 1
     }
 
     var target = NativeTarget.host
     if let given = triple {
-        let (parsed, error) = NativeTarget.parse(given)
-        guard let found = parsed else {
+        let (named, error) = NativeTarget.parse(given)
+        guard let found = named else {
             printFailure("sable: \(error ?? "")")
             return 2
         }
@@ -731,11 +670,6 @@ fn writeDiagnostics(_ output: TextBuilder, _ found: SableDiagnostic[>..], _ text
 
         output.append("\n")
     }
-}
-
-fn usage() -> Int {
-    printFailure("usage: sable dump tokens|tree|symbols|bound|diagnostics|roundtrip|reparse <file.sb|directory>... [-O] | sable dump interface <module>... | sable dump sil <file.sb> [--each-pass] [-O<level>] | sable dump ir <file.sb> [-O<level>] | sable build|run [<file.sb>] ... | sable lsp [--stdio]")
-    return 2
 }
 
 fn printFailure(_ message: String) {

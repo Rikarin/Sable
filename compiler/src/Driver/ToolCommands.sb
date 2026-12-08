@@ -1,18 +1,19 @@
 module Main
 
 // src/Sable.Driver/Program.cs: what it does before a command runs ('sable
-// --version', 'sable --help', 'sable help <command>', 'sable <command>
-// --help', an unknown command), and the commands of the source tools that
-// are ported: 'sable fmt' (FmtCommand.sb), 'sable explain'
+// help <command>', a pinned toolchain; '--version', '--help' and an unknown
+// command are the parser's, Commands.answer), and the commands of the source
+// tools that are ported: 'sable fmt' (FmtCommand.sb), 'sable explain'
 // (ExplainCommand.sb), 'sable completions' (CompletionsCommand.sb),
 // 'sable doc' (Docs/DocCommand.sb), 'sable lint' and 'sable fix'
 // (LintCommand.sb) and 'sable diag' (DiagCommand.sb).
 //
-// The global options are taken first (GlobalOptions.sb, in main.sb), and
+// The global options are read first (GlobalOptions.sb, in main.sb), and
 // what they change about the output is put in place once the command is
 // known (GlobalOptions.install, ConsoleOutput.sb).
 
 import Compiler.CodeGen
+import Sable.CommandLine
 import Sable.Concurrency
 import Sable.IO
 
@@ -71,104 +72,82 @@ struct Lines {
 }
 
 struct ToolCommands {
-    /// What Program.cs answers before a command runs, and the commands of
-    /// the source tools; none for the rest, which main.sb runs.
-    static fn dispatch(_ arguments: String[:]) -> Int? {
-        if arguments.count >= 1 && (arguments[0] == "-V" || arguments[0] == "--version") {
-            // TODO(#496): the C# says the commit it was built from
-            // (Toolchains.RunningBuild); the port knows no commit, and says
-            // its identity instead (gap 2 of docs/selfhost.md).
+    /// The version line, 'sable --version' and 'sable -V'.
+    ///
+    /// TODO(#496): the C# says the commit it was built from
+    /// (Toolchains.RunningBuild); the port knows no commit, and says its
+    /// identity instead (gap 2 of docs/selfhost.md).
+    static var version: String {
+        get {
             let identity = CompilerIdentity.current.utf8Bytes()
             let build = String.fromUtf8Lossy(identity[0..<(identity.count < 12 ? identity.count : 12)])
-            Lines.out("sable \(CompilerIdentity.version) (\(build))")
-            return 0
+            return "sable \(CompilerIdentity.version) (\(build))"
         }
+    }
 
-        if arguments.isEmpty || arguments[0] == "-h" || arguments[0] == "--help" || (arguments.count == 1 && arguments[0] == "help") {
-            let help = ToolCommands.help()
-            if arguments.isEmpty {
-                Lines.error(help)
-                return 2
+    /// What Program.cs does before a command runs ('sable help
+    /// <command>', a workspace that pins another toolchain), and the
+    /// commands of the source tools; none for the rest, which main.sb runs.
+    static fn dispatch(_ name: String, _ parsed: ParsedArguments) -> Int? {
+        if name == "help" {
+            guard let named = parsed.value("command") else {
+                Lines.out(ToolCommands.help())
+                return 0
             }
 
-            Lines.out(help)
-            return 0
-        }
-
-        // 'sable help build' is 'sable build --help'.
-        if arguments.count == 2 && arguments[0] == "help" {
-            guard let helped = Commands.find(arguments[1]) else {
-                Lines.error("sable: no command '\(arguments[1])'; 'sable --help' lists them")
-                return 2
+            // 'sable help build' is 'sable build --help'.
+            do {
+                _ = try Commands.sable.parse([named, "--help"])
+            } catch {
+                return Commands.answer(error, [])
             }
 
-            Lines.out(helped.usage)
-            return 0
-        }
-
-        // 'interpret' is the port's own: the C# has no such command.
-        guard let command = Commands.find(arguments[0]) else {
-            if arguments[0] == "interpret" {
-                return none
-            }
-
-            Lines.error("sable: no command '\(arguments[0])'; 'sable --help' lists them")
-            return 2
-        }
-
-        if arguments.count > 1 && (arguments[1] == "-h" || arguments[1] == "--help") {
-            Lines.out(command.usage)
             return 0
         }
 
         // A workspace that pins another toolchain is built by that one
         // (docs/05 §5.1): every command but 'toolchain' is handed to it,
         // with the global options as they were given.
-        if command.name != "toolchain", let code = Toolchains.redirect(Environment.arguments()) {
+        if name != "toolchain", let code = Toolchains.redirect(Environment.arguments()) {
             return code
         }
 
         // What the options change about the output, from here on.
         GlobalOptions.install()
-
-        var rest: String[>..] = []
-        for i in 1..<arguments.count {
-            rest.append(arguments[i])
-        }
-
-        if command.name == "fmt" {
+        let rest = parsed.values("arguments")
+        if name == "fmt" {
             return FmtCommand.run(rest)
         }
 
-        if command.name == "explain" {
-            return ExplainCommand.run(rest)
+        if name == "explain" {
+            return ExplainCommand.run(parsed)
         }
 
-        if command.name == "completions" {
-            return CompletionsCommand.run(rest)
+        if name == "completions" {
+            return CompletionsCommand.run(parsed)
         }
 
-        if command.name == "doc" {
+        if name == "doc" {
             return DocCommand.run(rest)
         }
 
-        if command.name == "tree" {
+        if name == "tree" {
             return PackageTree.run(rest)
         }
 
-        if let code = NetworkCommands.dispatch(command.name, rest) {
+        if let code = NetworkCommands.dispatch(name, rest) {
             return code
         }
 
-        if command.name == "lint" {
+        if name == "lint" {
             return LintCommand.run(rest)
         }
 
-        if command.name == "fix" {
+        if name == "fix" {
             return FixCommand.run(rest)
         }
 
-        if command.name == "diag" {
+        if name == "diag" {
             return DiagCommand.run(rest)
         }
 
@@ -185,7 +164,7 @@ struct ToolCommands {
                 name += " "
             }
 
-            text += "  \(name) \(command.summary)" + Platform.newline
+            text += "  \(name) \(command.about)" + Platform.newline
         }
 
         text += Platform.newline
@@ -211,9 +190,16 @@ struct ToolCommands {
     /// Command.BadUsage: the usage to standard error, and 2.
     static fn badUsage(_ name: String) -> Int {
         if let command = Commands.find(name) {
-            Lines.error(command.usage)
+            Lines.error(command.help())
         }
 
         return 2
+    }
+
+    /// A command line the command's parser did not take: what is wrong,
+    /// then the usage, to standard error, and 2.
+    static fn badUsage(_ name: String, _ problem: String) -> Int {
+        Lines.error("sable: " + problem)
+        return ToolCommands.badUsage(name)
     }
 }

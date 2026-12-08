@@ -2337,6 +2337,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                     3 => Path.GetTempPath().TrimEnd(Path.DirectorySeparatorChar) is { Length: > 0 } temporary ? temporary : Path.GetTempPath(),
                     4 => Environment.OSVersion.Version.ToString(),
                     5 => UserLocale.Find(),
+                    6 => SystemTimeZone.Find(),
                     _ => "",
                 }));
 

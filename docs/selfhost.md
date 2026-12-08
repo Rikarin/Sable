@@ -994,8 +994,7 @@ harness kept in `target/harness/`, the checks' answers kept in
 (`TestCommandMembers.sb`, `PackageCheck.sb`); a test harness and the
 generators' compile check the library's bodies until it is known to check
 cleanly (`Library.CheckFor`, `LibraryCheck.sb`). A TRX file's times are
-in the zone `TimeZone.system()` gives, UTC on Windows without `TZ`, where
-the C#'s are local.
+local, as the C#'s are (`TimeZone.system()`).
 Run with a harness the C# built (this branch's front end cannot build
 one: `panic_catch` and `AnyObject` are not ported yet), the JUnit, TRX and
 JSON files and the `--json -` events are the C#'s but for times and GUIDs

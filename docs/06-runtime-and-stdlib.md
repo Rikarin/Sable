@@ -2944,8 +2944,10 @@ in every program that uses a zone, and go stale with the compiler. So on
 Windows `find` reads `TZDIR`, then a `zoneinfo` directory beside the
 executable (a program that wants IANA zones ships one, as Python's
 `tzdata` and Go's `time/tzdata` do), and without either has UTC and fixed
-offsets only; `system()` is `TZ`'s zone, else UTC. ICU is where to go
-when that is not enough.
+offsets only. `system()` is `TZ`'s zone, else the rule Windows' clocks
+keep this year (`GetDynamicTimeZoneInformation`), as a POSIX rule that is
+also its id, `<+01>-1<+02>-2,M3.5.0/2,M10.5.0/3`: the right offsets now,
+not the zone's history. ICU is where to go when that is not enough.
 
 **Patterns.** `format(pattern:)` is .NET's custom and standard date and
 time format strings, in the invariant culture, and

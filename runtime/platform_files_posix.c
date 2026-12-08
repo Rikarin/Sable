@@ -411,6 +411,10 @@ static char *user_locale(void) {
     return found;
 }
 
+static char *system_time_zone(void) {
+    return NULL;
+}
+
 static int64_t page_size(void) {
 #if defined(__wasi__)
     return 65536;

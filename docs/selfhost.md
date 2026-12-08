@@ -1345,11 +1345,21 @@ The last C# release is 0.9.3. Then:
    competitor: benchmarks.yml's `compare` and `concurrency`, telemetry.yml's
    clef-tool):
 
-   - [ ] `.github/actions/build-port`: builds compiler/ with the pinned
-     release (`bootstrap.py fetch`, then `stages --stages 1`, whose
-     `target/stages/stage1/sable` it uploads) rather than with the C#
-     driver, under the same artifact name. Its swap step stays (stage 1 is
-     as big a build). Every job below that built `src/Sable.Driver` takes
+   - [ ] `.github/actions/build-port`: once 0.10.0, the first release of
+     the port, is pinned (`bootstrap.py pin 0.10.0`), builds compiler/ with
+     it (`bootstrap.py fetch`, then `sable build --release`, or the dev
+     profile, in compiler/) rather than with the C# driver, under the same
+     artifact names. Not through stage 1 before then: stage 1 by 0.9.3 is a
+     dev build, and its release build of the port took about an hour on
+     Linux where the C#'s takes ten minutes; nor by 0.9.3 directly at -O3,
+     as the C#'s optimiser has bugs fixed only in the port
+     (CanonicalLoops, 28a7c42c). Until then the C# builds it, and
+     `FormatWriter.alignArrows` in
+     `compiler/src/Syntax/SyntaxFormatter.sb` (the `shifts` array, about
+     line 439) works around that bug: take it out in the same change, and
+     let ci.yml's compiler-tests (C#) job's failure of
+     `tests/compiler/sil/passes-b-appends.sb` go with `src/`. Its swap step
+     stays (as big a build). Every job below that built `src/Sable.Driver` takes
      the port from it (downloads the artifact, or uses the action in
      workflows of their own).
    - [ ] ci.yml `test`: "Build" and "Test" (the four C# projects),

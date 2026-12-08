@@ -29,12 +29,12 @@ status 134 from both.
 ## In CI
 
 CI runs these tests on the compiler in Sable, as they will be its only
-tests once the C# is gone. `ci.yml`'s selfhost job builds it on Linux, macOS
-and Windows and uploads it; its selfhost-tests job runs the tests on it in
-shards, a job each, on each OS:
+tests once the C# is gone. `ci.yml`'s selfhost job builds it (`--release`)
+on Linux, macOS and Windows and uploads it; its selfhost-tests job runs the
+tests on it in shards, a job each, on each OS:
 
 ```bash
-python -I tools/compiler-tests.py --sable compiler/target/dev/sable --shard 2/8 --nightly skip
+python -I tools/compiler-tests.py --sable compiler/target/release/sable --shard 2/3 --nightly skip
 ```
 
 `--shard i/n` runs the test files of the i-th of n shards. Each file is in

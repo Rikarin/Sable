@@ -216,11 +216,10 @@ jobs:
           fi
 
   # The compiler written in Sable (compiler/, #496), built by the C# one at
-  # this commit, and held byte for byte to it (tools/selfhost/compare.py,
-  # docs/selfhost.md): bodies bound, SIL after every pass and LLVM IR, at
-  # -O0 and specialised, where the port has got to. On each platform, as
-  # what the port reads of the system (paths, the target, clang) is each
-  # platform's own.
+  # this commit with the release profile, on each platform, as what the port
+  # reads of the system (paths, the target, clang) is each platform's own:
+  # what selfhost-tests, library-tests and selfhost-browser test. Optimised,
+  # as the dev build took 3-8 times the C# driver's time on them (#666).
   selfhost:
     name: The compiler in Sable (${{ matrix.os }})
     strategy:
@@ -230,12 +229,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
-      CANDIDATE: compiler/target/dev/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
+      CANDIDATE: compiler/target/release/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
     steps:
       - uses: actions/checkout@v4
 
-      # The C# compiler, then the port with it, uploaded for the
-      # selfhost-tests job (.github/actions/build-port).
+      # The C# compiler, then the port with it, uploaded for the jobs that
+      # test it (.github/actions/build-port).
       - uses: ./.github/actions/build-port
 
       # compiler/src/Syntax/*.g.sb as the generator in Sable writes them, run
@@ -244,15 +243,36 @@ jobs:
       - name: The syntax's generated files, by tools/syntax/generate.sb
         run: '"$CANDIDATE" run tools/syntax/generate.sb -- --check'
 
+  # The compiler in Sable built with the dev profile, for selfhost-compare:
+  # unoptimised, but with the checks the release build leaves out
+  # (exclusivity, ARC, the SIL verifier after every pass, DEBUG's asserts),
+  # which catch a port bug where it happens rather than as different output. Beside the selfhost
+  # job rather than after it, so that neither waits for the other.
+  selfhost-dev:
+    name: The compiler in Sable, dev build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/build-port
+        with:
+          profile: dev
+
   # The port against the C# on the programs of the comparisons so far
   # (docs/selfhost.md, Steps 2-4), each file alone, not the packages under
-  # examples/: a job for each layer, side by side, as the SIL's after every
-  # pass took 70 minutes and the IR's more than the rest of the selfhost
-  # job's two hours. Each builds the C# reference and takes the port the
-  # selfhost job uploaded.
+  # examples/, held byte for byte (tools/selfhost/compare.py): bodies bound,
+  # SIL after every pass and LLVM IR, at -O0 and specialised. A job for each
+  # layer, side by side, as the SIL's after every pass took 70 minutes and
+  # the IR's more than the rest of the selfhost job's two hours. Each builds
+  # the C# reference and takes the port's dev build selfhost-dev uploaded.
   selfhost-compare:
     name: The compiler in Sable against the C# (${{ matrix.layer }}, ${{ matrix.os }})
-    needs: selfhost
+    needs: selfhost-dev
     strategy:
       fail-fast: false
       matrix:
@@ -285,7 +305,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: compiler-in-sable-${{ runner.os }}
+          name: compiler-in-sable-dev-${{ runner.os }}
           path: compiler/target/dev
 
       - name: Bodies bound
@@ -357,7 +377,7 @@ jobs:
   # running its cases side by side. The cases marked '//@ nightly' are
   # left to compiler-tests.yml. Each shard uploads its files' times, from
   # which 'tools/compiler-tests.py --weigh' rewrites the weights. The
-  # shards wait for every OS's selfhost job; one whose comparisons failed
+  # shards wait for every OS's selfhost job; one whose syntax check failed
   # still uploaded the port, and its tests still run.
   #
   # What the cases need: clang (Linux's from the archive, with clang++ and
@@ -373,22 +393,21 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15, windows-2025]
-        # Eight shards on Linux and Windows, ten on macOS, whose runner has
+        # Three shards on Linux and Windows, four on macOS, whose runner has
         # three cores to their four: SHARDS below says the same. Each is
-        # sized to take about half an hour, at most 40 minutes, with the
-        # CodeGen tests' M-Z cases in tests/compiler; add shards when one
-        # takes longer.
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        # sized to take about half an hour, at most 40 minutes; add shards
+        # when one takes longer. They were eight and ten with the port's dev
+        # build; its release build ran a slice of these cases 3.4 times as
+        # fast on Windows (#666), and the counts were cut by that.
+        shard: [1, 2, 3, 4]
         exclude:
-          - { os: ubuntu-24.04, shard: 9 }
-          - { os: ubuntu-24.04, shard: 10 }
-          - { os: windows-2025, shard: 9 }
-          - { os: windows-2025, shard: 10 }
+          - { os: ubuntu-24.04, shard: 4 }
+          - { os: windows-2025, shard: 4 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
-      SHARDS: ${{ startsWith(matrix.os, 'macos') && '10' || '8' }}
-      SABLE: ${{ github.workspace }}/compiler/target/dev/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
+      SHARDS: ${{ startsWith(matrix.os, 'macos') && '4' || '3' }}
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -404,8 +423,8 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: compiler-in-sable-${{ runner.os }}
-          path: compiler/target/dev
+          name: compiler-in-sable-release-${{ runner.os }}
+          path: compiler/target/release
 
       - name: The compiler in Sable and the C tools
         run: |
@@ -462,31 +481,21 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15, windows-2025]
-        # 28 shards on Linux and Windows, 35 on macOS, whose runner has
-        # three cores to their four: SHARDS below says the same. The port
-        # (its dev build) took about 4.4 times the C# driver's time on
-        # them, some 16 hours of a runner's time in all.
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
+        # Four shards on Linux and Windows, five on macOS, whose runner has
+        # three cores to their four: SHARDS below says the same. They were
+        # 28 and 35 with the port's dev build (about 4.4 times the C#
+        # driver's time, some 8 hours of a runner's time per OS); its
+        # release build ran Sable.Text, Collections and Serialize 4.7 times
+        # as fast on Windows (#666), and the counts were cut by that.
+        shard: [1, 2, 3, 4, 5]
         exclude:
-          - { os: ubuntu-24.04, shard: 29 }
-          - { os: ubuntu-24.04, shard: 30 }
-          - { os: ubuntu-24.04, shard: 31 }
-          - { os: ubuntu-24.04, shard: 32 }
-          - { os: ubuntu-24.04, shard: 33 }
-          - { os: ubuntu-24.04, shard: 34 }
-          - { os: ubuntu-24.04, shard: 35 }
-          - { os: windows-2025, shard: 29 }
-          - { os: windows-2025, shard: 30 }
-          - { os: windows-2025, shard: 31 }
-          - { os: windows-2025, shard: 32 }
-          - { os: windows-2025, shard: 33 }
-          - { os: windows-2025, shard: 34 }
-          - { os: windows-2025, shard: 35 }
+          - { os: ubuntu-24.04, shard: 5 }
+          - { os: windows-2025, shard: 5 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
-      SHARDS: ${{ startsWith(matrix.os, 'macos') && '35' || '28' }}
-      SABLE: ${{ github.workspace }}/compiler/target/dev/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
+      SHARDS: ${{ startsWith(matrix.os, 'macos') && '5' || '4' }}
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -502,8 +511,8 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: compiler-in-sable-${{ runner.os }}
-          path: compiler/target/dev
+          name: compiler-in-sable-release-${{ runner.os }}
+          path: compiler/target/release
 
       - name: The compiler in Sable and the C compiler
         run: |
@@ -538,7 +547,7 @@ jobs:
       WASI_SDK_VERSION: "25"
       CC: /opt/wasi-sdk/bin/clang
       SABLE_WASI_TESTS: required
-      SABLE: ${{ github.workspace }}/compiler/target/dev/sable
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable
     steps:
       - uses: actions/checkout@v4
 
@@ -559,8 +568,8 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: compiler-in-sable-Linux
-          path: compiler/target/dev
+          name: compiler-in-sable-release-Linux
+          path: compiler/target/release
 
       # -v: a skip names its reason, so that one that went missing shows.
       - name: The browser case

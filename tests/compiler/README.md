@@ -146,6 +146,12 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 The command runs with `NO_COLOR=1` and the environment the runner was
 given (`sable run` and `build` find clang on `PATH`, as they do for a user).
 
+`sable test` runs tests at once and says each as it ends, so a case whose
+output keeps more than one `test ... ok` line sets `env: SABLE_TEST_STABLE=1`
+(each test said in the order listed, with no times) or runs them one after
+another (`-- --in-process`); otherwise the lines come in whichever order
+the tests end (#682).
+
 ### The output compared
 
 The output is standard output through the view; then, if the command wrote

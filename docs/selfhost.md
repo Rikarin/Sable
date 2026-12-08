@@ -33,10 +33,9 @@ whatever the machine, the time, the cache or the order anything ran in:
 | `sil <file> [--each-pass]` | the program's SIL after the passes, or after lowering and each pass | `SilPrinter` |
 | `ir <file>` | the program's LLVM IR, as `sable build --emit llvm-ir` prints it | `LlvmEmitter` |
 
-All take `-O` (or `-O0` … `-Oz` for `sil` and `ir`) and `--target <triple>`;
-`SABLE_GENERICS` picks the generics mode as for a build. A directory stands
-for every `.sb` file under it, in ordinal order, and several files' dumps are
-each headed `=== <file>`. Output is UTF-8 with `\n`.
+All take `-O` (or `-O0` … `-Oz` for `sil` and `ir`) and `--target <triple>`.
+A directory stands for every `.sb` file under it, in ordinal order, and
+several files' dumps are each headed `=== <file>`. Output is UTF-8 with `\n`.
 
 ### The tree
 

@@ -223,8 +223,8 @@ accessors.
   field types: the leak report names fields by them. Everything else's, and
   the field types, are emitted only in a program that reads them
   (`Type.fieldCount` and the like; `SilModule.FieldDescriptors`),
-  the switch unspecialised generic code will also turn on where it reads a
-  generic type's field offsets. A program that never asks pays for none.
+  the switch code compiled once for every type will also turn on where it
+  reads a generic type's field offsets. A program that never asks pays for none.
 - **Type arguments**: a generic type's instance lists its arguments'
   metadata — what metadata made at run time is cached by (#297 stage 6):
   an instance code compiled once makes for a type known only at run time
@@ -427,10 +427,15 @@ type of the program in turn, with its own table. `any Error` put in `any
 Debug` holds the tables of `any Error`'s own conformances, whose entries
 call the slots of the error object's vtable.
 
-**Unspecialised generic code** (#297 stage 4). With `-generics=unspecialised`
-(or `SABLE_GENERICS=unspecialised`), a generic function whose body uses its
-type parameters only in the ways below is compiled once for every type, as
-Swift compiles generic code. A value of a type parameter's type is
+**Generic code compiled once** (#297 stage 4). Every build specialises a
+generic function for each set of type arguments it is used with. Where a
+call opens a `Type` (stage 6, below) or a function recurses polymorphically
+(#650, below), a generic function whose body uses its type parameters only
+in the ways below is compiled once for every type instead, as Swift
+compiles generic code, and so is what it calls with its type parameters.
+(Until #651 a switch, `-generics=unspecialised`, compiled every such
+function of a program once; it lost as the debug default, docs/05, and
+went.) A value of a type parameter's type is
 **opaque** (SIL's `@opaque(T)`): its size is known only from the metadata,
 so it is held indirectly, and nothing is allocated on the heap for it.
 
@@ -499,32 +504,20 @@ The interpreter runs the same SIL: an opaque value is held as a value of the
 type it is, and copied and destroyed as the metadata the running function
 was given says.
 
-**A library's generic code, compiled once into its archive** (#297 stage
-7). Built unspecialised, the standard library's unit — and a registry or git
-dependency's — compiles every generic function of its files that can be
-compiled once, whether or not its own code calls it, defines each for every
-unit linked with it, and records them in its interface (`.sbi`): each
-function's name, and whether it writes out a value of a type it is given
-(which tells a caller to register the type's describer). A unit compiled
-against the library — the program's, a dependency's after the library — takes
-that record as the library's decision: it calls those functions in the
-archive, binding and lowering none of their bodies, and lowers again only
-the generic functions the library left to be specialised
-(`SilUnit.Libraries`, `CompiledGenerics`). The interface's SIL is the
-library's code other units may copy: its **inlinable** generic functions —
-marked `@inlinable` or `@inline(always)`, or of at most
-`SilGen.InlinableSize` (120) SIL instructions and not `@inline(never)` —
-with the closures, thunks and instances they refer to, and the code of the
-classes they name. An optimised build copies the ones it calls into its
-unit (`LibraryInterface.LinkInlinable`) before the specialisation pass,
-which makes its copies of them for the unit's types, as it does of the
-unit's own generic code; a larger one is called in the archive, generic,
-as Swift calls a library's code that is not `@inlinable`. An optimised
-single-file build is compiled whole, the library with it, and specialises
-everything. The build cache keys a library's entry, a project's objects and
-the record that the library checks cleanly by the generics mode, and an
-interface records it, so a specialised build never links an unspecialised
-archive.
+**A library's generic code in its interface** (#297 stage 7). A library's
+unit records in its interface (`.sbi`) the generic functions of its files
+it compiled once — for its own opened calls — each with whether it writes
+out a value of a type it is given. The interface's SIL is the library's
+code other units may copy: its **inlinable** generic functions — marked
+`@inlinable` or `@inline(always)`, or of at most `SilGen.InlinableSize`
+(120) SIL instructions and not `@inline(never)` — with the closures, thunks
+and instances they refer to, and the code of the classes they name. An
+optimised build copies the ones it calls into its unit
+(`LibraryInterface.LinkInlinable`) before the specialisation pass. Until
+#651 an unspecialised build compiled every generic function of the
+library's files into its archive for other units to call; with the switch
+gone, a unit lowers what it uses of a library's generic code, as it does
+any other unit's.
 
 A protocol extension's member is generic over `Self`: it takes `Self`'s
 metadata and the protocol's table, and `self` where its caller holds it.
@@ -623,7 +616,7 @@ that go through each field's value witnesses — and its **initialisers** are
 compiled once with it: the allocating half makes the object from that
 metadata, and is called, never made where it is called. So that an object
 unspecialised code makes is of the same class as one made where its types
-are known, a program built unspecialised registers each generic class's
+are known, a program with code compiled once registers each generic class's
 metadata it writes as it starts (`sable_register_generic_class`), and the
 runtime gives that record for those arguments: a class's metadata is its
 identity to `is` and `as?`. A **deinit** is compiled once too: a program
@@ -631,15 +624,9 @@ registers, by the class's name, a function that reads the type arguments
 from an object's class and calls it (`$template$deinit$…`,
 `sable_register_generic_deinit`), which a class made at run time runs before
 its fields go. A class
-in a **hierarchy** — with a superclass, or one a program inherits from
-(compiler/src/SIL/SilGenHierarchies.sb) — is too: its superclass is made from
-its own type arguments (`sil_superclass`, an accessor the class's shape
-names), and its vtable's slots are in the convention of the class that
-declares the method, so that a call through the base, whatever it knows of
-the types, passes what any override takes; an override whose types are
-fixed (`class Names: Box<String>`) has a thunk in its slot that converts, as
-a reabstraction thunk does. A method generic over its own parameters that a
-subclass may override is not (below). An
+in a **hierarchy** — with a superclass, or one a program inherits a generic
+method of — is not compiled once (below): its vtable holds its methods'
+instances for each class's arguments. An
 **operator** a generic type declares is a static member of it. A
 **subscript**'s getter and setter, of a generic struct,
 union or class, are compiled once as methods are (a dictionary's `d[key]` and
@@ -715,19 +702,12 @@ gives back a closure over its type parameters gives it in the convention of
 its own, which a caller that knows the types converts. An async closure's
 parameter and result go as an async function's do.
 
-A function **stored** in a field of a generic struct or class is kept, in an
-unspecialised build, in the generic convention of the type's own parameters
-(`@thick (@opaque(__Element)) -> …`), whatever the instance's arguments, so
-that code that knows them and code that does not agree on the field: what
-reads it makes of it the function the code has there — a cast, where only
-the parameters' names differ, or a reabstraction thunk — and what writes it
-converts likewise (`SilGen.StoredFunctionType`). So the Lazy adapters and
-`PriorityQueue` are compiled once. A specialised build keeps such a function
-in the convention of the instance's types, and calls it directly; so does an
-optimised unspecialised one (`SilGen.UseOptimised`), where those types' code
-is copied for each instance, as the specialisation pass would leave a
-conversion at every use. A payload that is a function, and an optional
-function, are kept and converted likewise.
+A function **stored** in a field of a generic struct or class, or a
+payload of a union's, is kept in the convention of the instance's types and
+called directly; such a type's code is copied for each instance (the list
+below). Until #651 an unspecialised build kept one in the generic
+convention of the type's own parameters, converting it at each read and
+write, so that the Lazy adapters and `PriorityQueue` were compiled once.
 
 A **requirement generic over its own parameters** (`relative<C:
 Collection>(to: C)`) has an entry that takes, before `Self`'s metadata, the
@@ -868,13 +848,12 @@ the member's metadata (`union_inject`, `union_case_metadata`,
 given where a conformance is required (`xs.map` of a `T[>..]`) has the
 template table of the extension that conforms it ("Arrays, slices and
 optionals", above); so has a structural union of errors, known by `|`, whose
-entries ask which case a value holds and call the case's own. **`Task<T>`** is one class whatever its
-result (compiler/src/SIL/SilGenTasks.sb): its body writes the result where the
-task object keeps it, as its metadata lays it out.
+entries ask which case a value holds and call the case's own.
 
-**What is compiled for each type in both modes, and why.** These are
-decisions, not gaps: a generic function that meets one is specialised for
-its type arguments in the same program, so a program builds either way, and
+**What is compiled for each type, and why.** These are decisions, not
+gaps: a generic function that meets one is specialised for its type
+arguments, and a call that opens a `Type` for it is S3164 (polymorphic
+recursion through it, S7003); and
 `SABLE_GENERICS_TRACE=1` says, for each, which way it went and which of
 these it met (`2` also says each instance a unit makes).
 
@@ -913,9 +892,11 @@ these it met (`2` also says each instance a unit makes).
   requirement that takes an array or a generic type of `Self` `inout`: each
   would need a part of the runtime of its own, for what is seldom written
   and compiled once per type at no loss but that.
-- *In an optimised build*, stored functions, tasks and class hierarchies: its
-  types' code is copied for each instance and specialised, and one kept in
-  the generic convention would be converted at every use.
+- *Stored functions, tasks and class hierarchies* (a generic class with a
+  superclass, or one a subclass overrides a generic method of): their
+  types' code is copied for each instance and specialised. Until #651 an
+  unoptimised unspecialised build compiled them once too, with slot thunks
+  in the vtables and one task class for every result.
 
 Measured on the standard library as a debug build's archive: 1324 generic
 functions compiled once and 119 for each type (346 and 418, with some that
@@ -2706,8 +2687,8 @@ default: it is uploaded as it is. .NET's Matrix4x4 is the same bytes.
   (`reinterpreted(as:)`, docs/02 §2.5); `simd` and `init(_: SIMD)` go to and
   from a register.
 - **Scalars, and F64.** The types are of `F32`, not generic: generics cost
-  nothing specialised, but a build compiled once for every type
-  (`SABLE_GENERICS=unspecialised`) would call an addition through a witness,
+  nothing specialised, but code compiled once for every type (an opened
+  call's) would call an addition through a witness,
   and every signature and message would say `Vector3<F32>`. What an engine
   wants in `F64` is positions in a large world, which is `Vector3D`, and
   `relative(to:)` makes them `F32`s from a camera; rotations, scales and the
@@ -2743,7 +2724,7 @@ order; threads split only work whose writes are apart: the rows of a product,
 and the rows of one colour of a multicolour Gauss–Seidel sweep. Sable does not
 contract `a * b + c` to a fused multiply-add on its own, which this relies on.
 `degree` and `grain` therefore change how long a solve takes and never its
-answer, on every target and with unspecialised generics;
+answer, on every target;
 `SolverDeterminismTests` and each solver's tests hold every solver to it.
 
 A solve starts from what the solution vector holds (a warm start), runs at most

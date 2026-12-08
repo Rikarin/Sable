@@ -211,7 +211,7 @@ thread and of the processes waited for, in place of the clock's.
 them. `--compare <git ref>` builds the benchmarks as they were at a commit
 (`git archive`, so nothing of the working tree is touched) with this compiler,
 and `--job <name>=<words>` builds or runs them another way: a level,
-`-generics=unspecialised`, `--exclusivity=...`, `SABLE_WORKERS=1`, `ref=...`,
+`--exclusivity=...`, `SABLE_WORKERS=1`, `ref=...`,
 or `sable=<path>` for another compiler. Jobs are run in turn, launch by launch
 (three of each), so that what the machine does is done to all of them, and
 each is compared with the first. The test is **Mann-Whitney's**, on all the
@@ -1548,8 +1548,7 @@ global's initialiser, and a type's reflected attribute values. They are bound
 from their file in its file scope, so a unit's symbols can stand in for its
 trees only where each such file can still be had when one of them is asked
 for — which the standard library's always can, since it comes with the
-compiler. Built unspecialised, its generics are compiled once (#297) and few
-of them are.
+compiler.
 
 **Library interfaces (`.sbi`), as built** (#182, stage 4). A library unit's
 interface — `LibraryInterface` in Sable.SIL, written for Sable.Core by
@@ -1571,7 +1570,7 @@ After it comes the table of the unit's generic functions compiled once
 into its archive, each with whether it writes out a value of a type it is
 given and whether it is inlinable. The file is binary: `SBIL`, the
 format's version (2), then the compiler's identity, the settings (target os
-and arch, profile, `--deny-reflection`, unspecialised generics), the unit's
+and arch, profile, `--deny-reflection`), the unit's
 name, each of its files' name and SHA-256, its modules, what other units'
 extensions add to its types in the compilation it was lowered in, the
 sections, and the payload's SHA-256. One of another version, another compiler, cut short or corrupt is
@@ -1998,6 +1997,16 @@ opaque values in a debugger then; since stage 9 they show their values and
 types, docs/04 "Debugging, as implemented".) So debug builds stay specialised for now: the
 edit gain is small next to the size and `-O0` run time, and the choice is to
 be made again once the binary-size follow-ups (#299, #300) land.
+
+*The switch removed (#651).* It was not made again: the switch
+(`-generics=unspecialised`, `SABLE_GENERICS`) went, with the whole-program
+compile-once paths only it reached — generic class hierarchies' slot
+thunks, one task class for every result, stored functions in the generic
+convention, and a library's generics compiled into its archive for other
+units to call. Every build specialises, and compiles a generic function
+once only where a call opens a `Type` or recurses polymorphically (#650,
+docs/06 §6.2). The measurements of unspecialised builds in this section are
+history.
 
 *One witness-table convention (#299).* Existentials became Swift's
 layout, always boxed — the box, the value's metadata and a table pointer

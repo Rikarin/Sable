@@ -40,7 +40,7 @@ export SABLE=$PWD/compiler/target/release/sable           # or leave it to the s
 python -I tools/compiler-tests.py                       # tests/compiler: the compiler's tests
 python -I tools/compiler-tests.py --filter generics     # some of them
 python -I tools/compiler-tests.py --bless <path>        # write a case's expected output again
-python -I tools/library-tests.py Sable.Text             # a module's tests in the two modes, and its doc examples
+python -I tools/library-tests.py Sable.Text             # a module's tests and its doc examples
 $SABLE run examples/01-hello.sb
 ```
 
@@ -171,12 +171,12 @@ and with `agree: interpret` in the interpreter too. What keeps it quicker:
 - **Native builds where they matter.** A case that holds native code and the
   interpreter to the same answer runs the program natively (`run: run`) and
   in the interpreter (`agree: interpret`); the rest run in one of them.
-- **Both ways of compiling generics.** `SABLE_GENERICS=unspecialised` (or
-  `specialised`) builds every program of the run with its generic functions
-  compiled once for every type, or specialised for each, whatever the build
-  would otherwise do (docs/06 §6.2); a case that is about one of the two
-  says so in its `env:`. `SABLE_GENERICS_TRACE=1` prints, for each generic
-  function, whether it was compiled once and, if not, the expression that
+- **Generic code compiled once.** Every build specialises generic
+  functions for their type arguments; one is compiled once only where a
+  call opens a `Type` or recurses polymorphically (docs/06 §6.2). A test of
+  compiled-once code reaches it one of those two ways.
+  `SABLE_GENERICS_TRACE=1` prints, for each generic function such a call
+  reaches, whether it was compiled once and, if not, the expression that
   kept it specialised.
 - **Shards in CI.** CI runs `tests/compiler` in shards on each OS
   (`tools/compiler-tests.py --shard <i>/<n>`), each test file in one of

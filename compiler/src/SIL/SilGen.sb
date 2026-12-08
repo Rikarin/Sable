@@ -37,18 +37,6 @@ import Sable.Concurrency
 import Sable.IO
 import Sable.Syntax
 
-/// How generic functions are compiled (#297).
-public enum GenericsMode {
-    /// A copy of each generic function for each set of type arguments it
-    /// is used with.
-    Specialised
-
-    /// One copy of each generic function that can be compiled once, taking
-    /// its type arguments' metadata and witness tables as hidden
-    /// parameters; the rest are still specialised.
-    Unspecialised
-}
-
 /// A function lowering may lower, where it is declared: its syntax, read
 /// from a library's file when that is first asked for when the library's
 /// declarations came from its interface.
@@ -116,9 +104,6 @@ public final class SilGen {
     let silModule: SilModule = SilModule()
     var names: Dictionary<FunctionSymbol, String> = [:]
     var types: LoweredTypes = LoweredTypes()
-
-    // SilGen.Unspecialised.cs:101: how this lowering compiles generics.
-    let generics: GenericsMode = SilGen.genericsMode
 
     // SilGen.Decisions.cs:19: whether the source's decisions are marked,
     // for branch coverage.
@@ -466,17 +451,6 @@ public final class SilGen {
 
     // ---- SilGen.Unspecialised.cs ----------------------------------------
 
-    /// The mode a code path has set ('useGenerics'), over the
-    /// environment's (the C#'s AsyncLocal AmbientGenerics): each thread's,
-    /// as the language server lowers on threads of its own. Unlike an
-    /// AsyncLocal it does not flow into a thread spawned meanwhile; none
-    /// is, between a 'use' and the one that sets it back.
-    static let ambientGenerics: ThreadLocal<GenericsMode?> = ThreadLocal { none }
-
-    /// Whether lowering is for an optimised build ('useOptimised'): each
-    /// thread's (the C#'s AsyncLocal AmbientOptimised).
-    static let ambientOptimised: ThreadLocal<Bool> = ThreadLocal { false }
-
     /// Whether a call has opened a 'Type' (SYNTAX.md "Opening a type"):
     /// from then on, in a specialised build too, generic functions are
     /// compiled once where code that knows a type only by its metadata
@@ -520,12 +494,8 @@ public final class SilGen {
     /// one its fields refer to (the C#'s [ThreadStatic] field).
     static let plainClassesAsked: ThreadLocal<Set<NamedTypeSymbol>?> = ThreadLocal { none }
 
-    var storedFunctions: Dictionary<FieldSymbol, SilType?> = [:]
-
     init(_ compilation: Compilation) {
         self.compilation = compilation
-        silModule.unspecialisedGenerics = generics == .Unspecialised
-
         // What the built-in types declare they conform to: their metadata's
         // conformance records, the same in every unit of a program.
         var primitives: NamedTypeSymbol[>..] = compilation.core.numerics
@@ -682,29 +652,6 @@ public final class SilGen {
         let previous = diagnosticBag.anchoredAt(at)
         diagnosticBag.add(diagnostic)
         diagnosticBag.restore(previous)
-    }
-
-    /// How lowering compiles generics: what this code path has set
-    /// ('useGenerics', SilGenUnspecialised.sb), else 'SABLE_GENERICS'
-    /// ('unspecialised' or 'specialised'), else specialised.
-    public static var genericsMode: GenericsMode => SilGen.ambientGenerics.value ?? SilGen.parseGenerics(Environment.variable("SABLE_GENERICS")) ?? .Specialised
-
-    /// The mode a '-generics=' flag or 'SABLE_GENERICS' names, or none for
-    /// neither.
-    public static fn parseGenerics(_ text: String?) -> GenericsMode? {
-        guard let written = text else {
-            return none
-        }
-
-        if written == "unspecialised" || written == "unspecialized" {
-            return .Unspecialised
-        }
-
-        if written == "specialised" || written == "specialized" {
-            return .Specialised
-        }
-
-        return none
     }
 
     /// Lowers every function the compilation declares, or reports why it
@@ -1493,26 +1440,6 @@ public final class SilGen {
             }
         }
 
-        // A library kept as an archive compiles each of its generic
-        // functions that can be compiled once, for the units linked with
-        // it to call rather than lower again (#297 stage 7).
-        if let owner = unit, owner.compilesGenerics, generics == .Unspecialised {
-            for source in functions {
-                let symbol = source.symbol
-                if !SilGen.isGeneric(symbol) || SilGen.isCompilerWritten(symbol) || symbol.foreignName != none || !owner.owns(source.model.tree)
-                    || declarationsBySymbol[symbol] == none || SilGen.insideBody(source.syntax) {
-                    continue
-                }
-
-                let syntax = source.syntax
-                if let shape = unspecialisedShape(symbol) {
-                    _ = unspecialisedInstance(symbol, shape, syntax)
-                } else if SilGen.hierarchiesOnce {
-                    prepare(symbol, syntax)
-                }
-            }
-        }
-
         lowerReached()
 
         // Separately, the globals are set up by the unit the program starts
@@ -1563,48 +1490,6 @@ public final class SilGen {
     /// For a library's unit, the generic functions of its files it compiled
     /// once: each defined here for every unit linked with it, and recorded
     /// for its interface (SilUnitInfo.generics).
-    /// A function a library keeps copied for each type because it works on
-    /// vectors of them, whose layout is the point: made here for every
-    /// type there is one of, each SIMD scalar, as no other type can be
-    /// given to it (SilUnitInfo.prepared).
-    fn prepare(_ symbol: FunctionSymbol, _ at: SyntaxNode) {
-        let parameters = SilGen.typeParametersOf(symbol)
-        guard symbol.hasBody, let info = silModule.unit, parameters.count == 1, !parameters[0].isValue else {
-            return
-        }
-
-        let parameter = parameters[0]
-        var found: NamedTypeSymbol? = none
-        for constraint in parameter.constraints {
-            for part in CompositionTypeSymbol.partsOf(constraint) {
-                if found == none, let named = part as? NamedTypeSymbol, named.name == "SIMDScalar", let owner = named.containingSymbol as? ModuleSymbol,
-                    owner.name == "Sable.Core" {
-                    found = named
-                }
-            }
-        }
-
-        guard let scalar = found else {
-            return
-        }
-
-        for conformer in conformingTypes(scalar) {
-            var meets = true
-            for constraint in parameter.constraints {
-                for part in CompositionTypeSymbol.partsOf(constraint) {
-                    if !Conversions.satisfies(conformer, part) {
-                        meets = false
-                    }
-                }
-            }
-
-            if meets, let made = instance(symbol, TypeSubstitution([parameter: conformer as TypeSymbol]), at) {
-                _ = info.prepared.insert(made.name)
-                _ = info.owned.insert(made.name)
-            }
-        }
-    }
-
     fn recordGenerics(_ info: SilUnitInfo) {
         guard let owner = unit, owner.compilesGenerics else {
             return

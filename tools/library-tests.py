@@ -10,7 +10,6 @@ tests (tests/lib/<Module>) in AGENTS.md's modes, and its doc examples.
 A unit is a module in a mode, '<Module>:<mode>':
 
     default        sable test tests/lib/<Module>
-    unspecialised  the same with SABLE_GENERICS=unspecialised
     doc            sable test --doc lib/<Module>
 
 Each unit is one `sable test` run (its tests side by side on the processors),
@@ -21,7 +20,7 @@ reason (SKIPS below), never passed in silence.
 Options:
     --sable <binary>  the `sable` that runs them (default: $SABLE, else
                       compiler/target/dev/sable, else the release one's)
-    --modes <list>    the modes, comma-separated (default: all three)
+    --modes <list>    the modes, comma-separated (default: both)
     --shard <i>/<n>   only the units of the i-th of n shards (1 to n), split
                       as tools/compiler-tests.py --shard splits its files:
                       by the units' weights (tools/ci/library-test-weights.txt),
@@ -58,7 +57,6 @@ WEIGHTS_HEADER = (
 
 MODES = {
     "default": {},
-    "unspecialised": {"SABLE_GENERICS": "unspecialised"},
     "doc": {},
 }
 
@@ -77,7 +75,6 @@ SKIPS = [
     # The C# TestRunnerTests.TheLibrarysOwnTestsPass took only the
     # directories of tests/lib with Sable files in them; this one has none.
     ("Sable.Generators:default", None, "no tests in tests/lib/Sable.Generators yet (its coverage thresholds say the same)", None),
-    ("Sable.Generators:unspecialised", None, "no tests in tests/lib/Sable.Generators yet", None),
     # Examples of TimeZone.find, which 'try!' it: Windows has no IANA time
     # zone database where the library looks (tests/lib's skip(if:
     # !hasDatabase)). Until the examples can say so themselves.

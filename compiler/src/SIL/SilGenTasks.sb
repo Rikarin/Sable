@@ -15,7 +15,7 @@ module Compiler.SIL
 // SilValue here, and the statement it lowers in SuperImplicitInit gives
 // none. The C#'s static readonly values (TaskSuccess, TaskRunType...) are
 // made each time they are asked for: the SIL types compare as they are
-// written. AmbientOptimised is 'SilGen.ambientOptimised'.
+// written.
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -58,32 +58,12 @@ extension SilGen {
             return existing
         }
 
-        // Compiled once for every result (#297): an instance of a generic
-        // class, laid out and destroyed as one is, its body kept in the
-        // generic convention, run by one thunk for all of them.
-        let once = SilGen.tasksCompiledOnce
         let task = silModule.addType(ClassType(name))
         task.fields.append((name: "handle", type: SilType.int))
         task.fields.append((name: "result", type: optional as SilType))
-        let bodyType: SilType = once ? SilGen.taskBodyOnce(thrown != none) : ThickFunctionType(FunctionType([], result, thrown: thrown, isAsync: true))
-        task.fields.append((name: "body", type: bodyType))
+        task.fields.append((name: "body", type: ThickFunctionType(FunctionType([], result, thrown: thrown, isAsync: true)) as SilType))
         if let error = optionalError {
             task.fields.append((name: "error", type: error as SilType))
-        }
-
-        if once {
-            if let error = thrown {
-                task.typeArguments = [result, error]
-            } else {
-                task.typeArguments = [result]
-            }
-
-            task.displayName = "\(taskGenericName(thrown != none))<\(task.typeArguments.map({ TypeMetadata.displayName($0) }).joined(separator: ", "))>"
-            if SilType.mentionsOpaque(task) {
-                task.hasGenericDeinit = true
-                taskOnce(thrown != none)
-                return task
-            }
         }
 
         // Its deinit gives the runtime's task back.
@@ -95,11 +75,6 @@ extension SilGen {
         _ = entry.append(ReturnInst(none))
         _ = silModule.add(deinitFunction)
         task.deinitFunction = deinitFunction.name
-
-        if once {
-            taskOnce(thrown != none)
-            return task
-        }
 
         // Run on the task: the body called, its result kept, the task's
         // reference given back.
@@ -144,193 +119,11 @@ extension SilGen {
         return task
     }
 
-    /// Whether a task is an instance of one generic class, its code
-    /// compiled once: in an unoptimised build that compiles generics once,
-    /// as the functions a generic type stores are (StoredFunctionType).
-    static var tasksCompiledOnce: Bool => SilGen.genericsMode == .Unspecialised && !SilGen.ambientOptimised.value
-
-    /// The generic name of the class of tasks, or of those that keep an
-    /// error too.
-    fn taskGenericName(_ throwing: Bool) -> String => SilGen.qualifiedName(core.task!) + (throwing ? "$throws" : "")
-
-    static var taskSuccess: OpaqueType => OpaqueType("__Success")
-    static var taskFailure: OpaqueType => OpaqueType("__Failure")
-
-    /// A task's body as the class of tasks keeps it, whatever its result:
-    /// told where it, and an error, go.
-    static fn taskBodyOnce(_ throwing: Bool) -> ThickFunctionType {
-        if throwing {
-            let failure = SilType.address(SilGen.taskFailure)
-            return ThickFunctionType(FunctionType([SilType.address(SilGen.taskSuccess), failure], SilType.unit, thrown: failure, isAsync: true))
-        }
-
-        return ThickFunctionType(FunctionType([SilType.address(SilGen.taskSuccess)], SilType.unit, isAsync: true))
-    }
-
-    /// What runs a task of any result, and its deinit, each made once:
-    /// given the task, whose class says what its result is.
-    fn taskOnce(_ throwing: Bool) {
-        let run = SilGen.taskRunOnce(throwing)
-        if silModule.find(run) != none {
-            return
-        }
-
-        // Held back until the class itself is, which making it asks for.
-        let shape: SilType[>..] = throwing ? [SilType.metadata, SilType.metadata] : [SilType.metadata]
-        let names: String[>..] = throwing ? ["$metadata.__Success", "$metadata.__Failure"] : ["$metadata.__Success"]
-        let thunk = silModule.add(SilFunction(run, SilGen.taskRunType))
-        let optional = optionalOf(SilGen.taskSuccess)
-        let optionalError = optionalOf(SilGen.taskFailure)
-        var className = "Task$of$\(SilGen.sanitise(SilGen.taskSuccess.description))"
-        if throwing {
-            className += "$throws$\(SilGen.sanitise(SilGen.taskFailure.description))"
-        }
-
-        var task: ClassType
-        if let existing = silModule.findType(className) as? ClassType {
-            task = existing
-        } else {
-            task = silModule.addType(ClassType(className))
-            task.fields.append((name: "handle", type: SilType.int))
-            task.fields.append((name: "result", type: optional as SilType))
-            task.fields.append((name: "body", type: SilGen.taskBodyOnce(throwing) as SilType))
-            if throwing {
-                task.fields.append((name: "error", type: optionalError as SilType))
-            }
-
-            if throwing {
-                task.typeArguments = [SilGen.taskSuccess, SilGen.taskFailure]
-            } else {
-                task.typeArguments = [SilGen.taskSuccess]
-            }
-
-            task.displayName = "\(taskGenericName(throwing))<\(task.typeArguments.map({ TypeMetadata.displayName($0) }).joined(separator: ", "))>"
-            task.hasGenericDeinit = true
-        }
-
-        // The run, reading what its result is from the task's class, and
-        // the one compiled once it calls.
-        var bodyParameters: SilType[>..] = [task]
-        bodyParameters.append(contentsOf: shape)
-        var bodyOwned: Bool[>..] = [true]
-        for _ in shape {
-            bodyOwned.append(false)
-        }
-
-        let body = SilFunction(run + "$generic", FunctionType(bodyParameters, SilType.unit, thrown: none, owned: bodyOwned, isAsync: true))
-        let thunkEntry = thunk.addBlock()
-        let given = thunkEntry.addArgument(SilType.object)
-        let held = thunkEntry.append(CopyValueInst(thunkEntry.append(UncheckedRefCastInst(given, task))))
-        _ = thunkEntry.append(DestroyValueInst(given))
-        let metadata = thunkEntry.append(BuiltinInst("object_metadata", SilType.metadata, [held]))
-        var arguments: SilValue[>..] = [held]
-        for i in 0..<shape.count {
-            arguments.append(thunkEntry.append(BuiltinInst("metadata_argument", SilType.metadata, [metadata, thunkEntry.append(IntegerLiteralInst(SilType.int, i))])))
-        }
-
-        _ = thunkEntry.append(ApplyInst(thunkEntry.append(FunctionRefInst(body.name, body.type)), SilType.unit, arguments))
-        _ = thunkEntry.append(ReturnInst(none))
-
-        body.parameterNames.append("task")
-        body.parameterNames.append(contentsOf: names)
-        let entry = body.addBlock()
-        let owned = entry.addArgument(task)
-        for hidden in shape {
-            _ = entry.addArgument(hidden)
-        }
-
-        let slot = entry.append(AllocStackInst(SilGen.taskSuccess))
-        let failure: AllocStackInst? = throwing ? entry.append(AllocStackInst(SilGen.taskFailure)) : none
-        let code = entry.append(LoadInst(entry.append(RefElementAddrInst(owned, SilGen.taskBody))))
-        var block = entry
-        if let failureSlot = failure {
-            let normal = body.addBlock()
-            let failed = body.addBlock()
-            _ = failed.addArgument(SilType.address(SilGen.taskFailure))
-            _ = entry.append(TryApplyInst(code, SilType.unit, [slot, failureSlot], normal, failed))
-            _ = failed.append(DestroyValueInst(code))
-            let error = failed.append(LoadInst(failureSlot, .Take))
-            _ = failed.append(BuiltinInst("share", SilType.unit, [error]))
-            let someError = failed.append(EnumInst(optionalError, optionalError.caseIndex("Some"), error))
-            _ = failed.append(StoreInst(someError, failed.append(RefElementAddrInst(owned, SilGen.taskError)), .Assign))
-            _ = failed.append(DestroyValueInst(owned))
-            _ = failed.append(DeallocStackInst(failureSlot))
-            _ = failed.append(DeallocStackInst(slot))
-            _ = failed.append(ReturnInst(none))
-            block = normal
-        } else {
-            _ = entry.append(ApplyInst(code, SilType.unit, [slot]))
-        }
-
-        _ = block.append(DestroyValueInst(code))
-        let value = block.append(LoadInst(slot, .Take))
-        _ = block.append(BuiltinInst("share", SilType.unit, [value]))
-        let someValue = block.append(EnumInst(optional, optional.caseIndex("Some"), value))
-        _ = block.append(StoreInst(someValue, block.append(RefElementAddrInst(owned, SilGen.taskResult)), .Assign))
-        _ = block.append(DestroyValueInst(owned))
-        if let failureSlot = failure {
-            _ = block.append(DeallocStackInst(failureSlot))
-        }
-
-        _ = block.append(DeallocStackInst(slot))
-        _ = block.append(ReturnInst(none))
-        _ = silModule.add(body)
-
-        // The deinit: the runtime's task given back, through the handle.
-        let stem = "$template$deinit$task\(throwing ? "$throws" : "")"
-        silModule.genericDeinits[taskGenericName(throwing)] = stem
-        var releaseParameters: SilType[>..] = [task]
-        releaseParameters.append(contentsOf: shape)
-        let release = SilFunction(stem + "$generic", FunctionType(releaseParameters, SilType.unit))
-        release.parameterNames.append("task")
-        release.parameterNames.append(contentsOf: names)
-        let start = release.addBlock()
-        let released = start.addArgument(task)
-        for hidden in shape {
-            _ = start.addArgument(hidden)
-        }
-
-        _ = start.append(BuiltinInst("task_release", SilType.unit, [start.append(LoadInst(start.append(RefElementAddrInst(released, SilGen.taskHandle))))]))
-        _ = start.append(ReturnInst(none))
-        _ = silModule.add(release)
-        let deinitFunction = SilFunction(stem, FunctionType([task], SilType.unit))
-        let at = deinitFunction.addBlock()
-        let selfValue = at.addArgument(task)
-        let of = at.append(BuiltinInst("object_metadata", SilType.metadata, [selfValue]))
-        // The callee first, then the arguments, as the C# evaluates them.
-        let releaseRef = at.append(FunctionRefInst(release.name, release.type))
-        var passed: SilValue[>..] = [selfValue]
-        for i in 0..<shape.count {
-            passed.append(at.append(BuiltinInst("metadata_argument", SilType.metadata, [of, at.append(IntegerLiteralInst(SilType.int, i))])))
-        }
-
-        _ = at.append(ApplyInst(releaseRef, SilType.unit, passed))
-        _ = at.append(ReturnInst(none))
-        _ = silModule.add(deinitFunction)
-    }
-
-    /// An optional of an opaque type, as unspecialised code holds it.
-    fn optionalOf(_ wrapped: OpaqueType) -> EnumType {
-        let name = "Optional$\(SilGen.sanitise(wrapped.description))"
-        if let existing = silModule.findType(name) as? EnumType {
-            return existing
-        }
-
-        let made = EnumType(name)
-        made.cases.append((name: "Some", payload: wrapped as SilType?))
-        made.cases.append((name: "None", payload: none))
-        return silModule.addType(made)
-    }
-
-    static fn taskRunOnce(_ throwing: Bool) -> String => throwing ? "$task.run$once$throws" : "$task.run$once"
-
-    static var taskRunType: FunctionType => FunctionType([SilType.object], SilType.unit, thrown: none, owned: [true], isAsync: true)
-
-    static fn taskRunName(_ task: ClassType) -> String => SilGen.tasksCompiledOnce ? SilGen.taskRunOnce(task.fields.count > SilGen.taskError) : "$task.run$\(task.name)"
+    static fn taskRunName(_ task: ClassType) -> String => "$task.run$\(task.name)"
 
     /// What runs a task: async, the root of its task's frames, given the
     /// task to keep its result in.
-    static fn runType(_ task: ClassType) -> FunctionType => SilGen.tasksCompiledOnce ? SilGen.taskRunType : FunctionType([task], SilType.unit, thrown: none, owned: [true], isAsync: true)
+    static fn runType(_ task: ClassType) -> FunctionType => FunctionType([task], SilType.unit, thrown: none, owned: [true], isAsync: true)
 
     /// What a cancellation handler is: a closure taking nothing and giving
     /// nothing.

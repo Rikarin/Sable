@@ -15,9 +15,8 @@ module Main
 // their interfaces ('.sbi', LibraryInterface) beside their archives. A build
 // that reuses the standard library's unit, and the dependencies' after it,
 // declares them from their symbols, parsing only the files whose bodies it
-// binds (librariesOf); an unspecialised one calls the generic code their
-// archives compiled once (compiledInterfaceOf); an optimised one copies in
-// their inlinable generic code to specialise (linkInlinable).
+// binds (librariesOf); an optimised one copies in their inlinable generic
+// code to specialise (linkInlinable).
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -198,7 +197,6 @@ struct BuildSettings {
                 "arc=\(IncrementalBuild.capital(arcChecks))",
                 "deny-reflection=\(IncrementalBuild.capital(denyReflection))",
                 "debug-assertions=\(IncrementalBuild.capital(debugAssertions))",
-                "generics=\(IncrementalBuild.genericsName)",
                 "optimised-program=\(IncrementalBuild.capital(optimisedProgram))",
                 "clang=\(clang.joined(separator: " "))",
                 "cc=\(CacheKey.checksum(NativeObjects.compilerIdentity))",
@@ -553,9 +551,6 @@ struct IncrementalBuild {
     /// A Bool as .NET writes it.
     static fn capital(_ value: Bool) -> String => value ? "True" : "False"
 
-    /// SilGen.Generics as .NET writes it.
-    static var genericsName: String => SilGen.genericsMode == .Unspecialised ? "Unspecialised" : "Specialised"
-
     static fn libraryName(_ kind: LibraryKind?) -> String {
         guard let given = kind else {
             return ""
@@ -581,7 +576,7 @@ struct IncrementalBuild {
         _ = IncrementalBuild.toolchain
         BuildTimings.end(timings, "toolchain", started)
 
-        let settingsKey = "\(IncrementalBuild.cacheVersion)|\(IncrementalBuild.toolchain)|\(settings.profile)|opt=\(IncrementalBuild.capital(settings.optimise))|debug=\(settings.debugDirectory ?? "")|exclusivity=\(IncrementalBuild.capital(settings.exclusivity))|overflow=\(IncrementalBuild.capital(settings.overflowChecks))|whole=\(IncrementalBuild.capital(settings.whole))|deny-reflection=\(IncrementalBuild.capital(settings.denyReflection))|arc=\(IncrementalBuild.capital(settings.arcChecks))|sil=\(settings.silLevel)|debug-assertions=\(IncrementalBuild.capital(settings.debugAssertions))|native=\(settings.native.key)|library=\(IncrementalBuild.libraryName(settings.library))|generics=\(IncrementalBuild.genericsName)|plugin=\(IncrementalBuild.capital(settings.plugin))|hot=\(IncrementalBuild.capital(settings.hotManifest != none))|patch=\(IncrementalBuild.capital(settings.hotPatch))"
+        let settingsKey = "\(IncrementalBuild.cacheVersion)|\(IncrementalBuild.toolchain)|\(settings.profile)|opt=\(IncrementalBuild.capital(settings.optimise))|debug=\(settings.debugDirectory ?? "")|exclusivity=\(IncrementalBuild.capital(settings.exclusivity))|overflow=\(IncrementalBuild.capital(settings.overflowChecks))|whole=\(IncrementalBuild.capital(settings.whole))|deny-reflection=\(IncrementalBuild.capital(settings.denyReflection))|arc=\(IncrementalBuild.capital(settings.arcChecks))|sil=\(settings.silLevel)|debug-assertions=\(IncrementalBuild.capital(settings.debugAssertions))|native=\(settings.native.key)|library=\(IncrementalBuild.libraryName(settings.library))|plugin=\(IncrementalBuild.capital(settings.plugin))|hot=\(IncrementalBuild.capital(settings.hotManifest != none))|patch=\(IncrementalBuild.capital(settings.hotPatch))"
 
         // ---- Read and hash every file ---------------------------------------
         started = BuildTimings.start(timings)
@@ -1231,20 +1226,9 @@ struct IncrementalBuild {
 
             // The libraries first — the standard library, then each
             // dependency after those it depends on, which come after it — so
-            // that each unit after calls their generic code compiled once in
-            // their archives rather than lowering it again (#297 stage 7). A
-            // kept library's is read from its interface.
+            // that an optimised unit after can copy in their inlinable
+            // generic code.
             var compiled: (unit: BuildUnit, face: LibraryInterface)[>..] = []
-            if SilGen.genericsMode == .Unspecialised {
-                let generics = BuildTimings.start(timings)
-                for unit in units {
-                    if unit.isLibrary && unit.cached, let found = IncrementalBuild.compiledInterfaceOf(unit) {
-                        compiled.append((unit: unit, face: found))
-                    }
-                }
-
-                BuildTimings.end(timings, "library generics", generics)
-            }
 
             var ordered: BuildUnit[>..] = []
             var k = stale.count - 1
@@ -1656,8 +1640,8 @@ struct IncrementalBuild {
     /// no program's directory. 'written': for the unit that sets up the
     /// globals, the program's sources, which give the files parsed from
     /// their interfaces as written. 'libraries': the library units lowered
-    /// or kept before this one, whose generic code compiled once it calls in
-    /// their archives.
+    /// before this one, whose inlinable generic code an optimised build
+    /// copies in.
     static fn lower(
         _ compilation: Compilation, _ index: SilProgram, _ trees: SourceFile[>..], _ library: Bool, _ settings: BuildSettings,
         _ embedded: Dictionary<String, String>, _ timings: BuildTimings?, written: ProgramSources? = none,
@@ -1671,17 +1655,12 @@ struct IncrementalBuild {
         var started = BuildTimings.start(timings)
         let unit = SilUnit({ tree in owned.contains(tree) })
         unit.compilesGenerics = library
-        for face in libraries {
-            unit.libraries.append(face.compiledGenerics())
-        }
 
         if let sources = written {
             unit.source = { tree in sources.writtenOf(tree) }
         }
 
-        let optimisedBefore = SilGen.useOptimised(settings.optimisedProgram)
         let (silModule, lowering) = SilGen.lowerUnit(compilation, unit, program: index, denyReflection: settings.denyReflection, library: leads, patch: patch)
-        _ = SilGen.useOptimised(optimisedBefore)
         silModule.pluginUnit = pluginUnit
         silModule.hotManifest = hot
         silModule.hotPatch = patch
@@ -1960,33 +1939,6 @@ struct IncrementalBuild {
         }
 
         return none
-    }
-
-    /// What a kept library unit's archive holds of its generic code
-    /// compiled once, as its interface records it; none when it has no
-    /// interface this compiler reads, or none of its generics are compiled
-    /// once — a unit lowered against it then lowers what it uses of them, as
-    /// it would of any other unit's.
-    static fn compiledInterfaceOf(_ unit: BuildUnit) -> LibraryInterface? {
-        guard let kept = unit.library, File.exists(kept.interfacePath), let bytes = try? File.readBytes(kept.interfacePath) else {
-            return none
-        }
-
-        guard let face = LibraryInterface.read(bytes, CompilerIdentity.current), !face.generics.isEmpty else {
-            return none
-        }
-
-        var names = Set<String>()
-        for tree in unit.trees {
-            names.insert(tree.path)
-        }
-
-        var listed = Set<String>()
-        for source in face.sources {
-            listed.insert(source.file)
-        }
-
-        return names == listed ? face : none
     }
 
     /// What a program's declarations of the standard library are taken from

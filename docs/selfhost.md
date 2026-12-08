@@ -1588,6 +1588,44 @@ the C# driver as it is released (Release, ReadyToRun, self-contained), and
 compiler's rows are compared with the C# one's of the same platform. The
 *Benchmarks* workflow's `compiler` job records the C# compiler's on each run.
 
+### The port's release build (#666)
+
+CI tests the port as `sable build --release` builds it in `compiler/` (-O3,
+ThinLTO): its dev build, unoptimised and checked, took 3 to 8 times the C#
+driver's time on the tests. The dev build is still built, beside it, for the
+comparisons with the C# (ci.yml's `selfhost-dev` and `selfhost-compare`),
+where its checks (exclusivity, ARC, the SIL verifier after every pass,
+`#if DEBUG`) run on the corpus.
+
+Measured on Windows (24 cores, 32 GB, shared with other agents), each run
+twice, the faster kept; the C# is its Release build (JIT, not ReadyToRun),
+and each compiler had a cache of its own, empty at the start:
+
+| Workload | C# Release | port, dev | port, release |
+|---|---:|---:|---:|
+| Building `compiler/` cold, `-j 2` (C# Release driver) | | 151 s, 10.0 GB | 227 s, 8.3 GB |
+| `tools/library-tests.py` Sable.Text, Collections, Serialize (12 units) | 242 s | 842 s | 181 s |
+| `tools/compiler-tests.py --jobs 6 --shard 1/8 tests/compiler/codegen` (203 cases) | 131 s | 259 s | 77 s |
+| `sable check` in `compiler/` | 56 s | 318 s | 82 s |
+
+The build's memory is the peak of the private bytes of its whole process
+tree (the C# driver and the clangs on two units at once). The release
+binary is 64 MB, the dev one 181 MB. So the release port is 3.4 to 4.7
+times as fast as the dev one, and faster than the C# on the tests; only
+`sable check` of `compiler/` (9.6 MB of source) is still slower, by half.
+The release port gave the dev port's results on every workload (one lldb
+case of the codegen slice failed once on the release port with lldb's own
+`lldb-server exiting...` missing from its standard error, and passed on
+the second run).
+
+`baseline.py`'s rows for the release port (`port-release`) and the C#
+(`csharp-r2r`) on Windows, measured one after the other on 2026-12-08, are
+in `benchmarks/selfhost/history.tsv`: the release port took 0.6 to 0.9
+times the C#'s time on every measure, and at most its memory (0.5 to 1.0
+times). Linux's and macOS's are not measured yet: they are to come from
+CI (the *Benchmarks* workflow's `compiler` job, once it measures the port
+as well).
+
 ## What the C# compiler uses from .NET
 
 From reading `src/` (bin/ and obj/ left out), not from running it; counts

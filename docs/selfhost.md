@@ -1246,9 +1246,10 @@ GUID), and so are stages 1 and 2. Linux and macOS have not been run.
 The last C# release is 0.9.3. Then:
 
 1. `python -I tools/bootstrap/bootstrap.py pin 0.9.3`, and commit
-   `tools/bootstrap/release.txt`.
+   `tools/bootstrap/release.txt`. Done (0.9.3, tagged at 6f059dfb, checks
+   compiler/ with no error under `SABLE_LIBRARY_SOURCE`).
 2. In ci.yml's `bootstrap` job, delete `continue-on-error: true` and the
-   comment above it: the job is required from then on.
+   comment above it: the job is required from then on. Done.
 3. In release.yml, release the compiler in Sable by default:
 
    ```diff

@@ -431,9 +431,10 @@ public static partial class NativeBuild {
         // The archive is made beside the library and moved over it: an
         // archiver adds to an archive that is there.
         var directory = Directory.CreateTempSubdirectory("sable-archive-");
+        var archiver = "";
         try {
             var temporary = Path.Combine(directory.FullName, Path.GetFileName(outputPath));
-            var (archiver, arguments) = Archiver(target, temporary, objects);
+            (archiver, var arguments) = Archiver(target, temporary, objects);
             var (exitCode, output) = Run(archiver, arguments);
             if (exitCode != 0) {
                 return new(false, output);
@@ -450,8 +451,9 @@ public static partial class NativeBuild {
 
             File.Move(temporary, outputPath, overwrite: true);
             return new(true, output);
-        } catch (System.ComponentModel.Win32Exception failure) {
-            return new(false, $"could not run the archiver: {failure.Message}; set AR to one that can write archives for {target.Triple}");
+        } catch (System.ComponentModel.Win32Exception) {
+            // What .NET says of it is its own; the program's name says enough.
+            return new(false, $"could not run the archiver: '{archiver}' cannot be started; set AR to one that can write archives for {target.Triple}");
         } finally {
             directory.Delete(true);
         }

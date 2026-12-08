@@ -44,8 +44,8 @@ stages   builds compiler/ with the bootstrap compiler (stage 1; by default
          paths written with forward slashes).
 
 compare  whether two builds of a program are the same program: the same
-         bytes, or else the same sections where the loader maps them, the
-         linker's stamps of the link left out (same_program says which).
+         bytes, or on macOS the same sections where the loader maps them
+         (same_program says why).
 
 The releases are Rikarin/Sable's, or SABLE_REPOSITORY's when it is set
 (as tools/release/install.sh finds them); the pinned checksums hold either way.
@@ -220,8 +220,7 @@ def pin(version):
     say(f"pinned {version} ({len(archives)} archives) in {PIN}")
 
 
-def u16(data, at):
-    return int.from_bytes(data[at:at + 2], "little")
+MACH_O = bytes([0xCF, 0xFA, 0xED, 0xFE])
 
 
 def u32(data, at):
@@ -230,57 +229,6 @@ def u32(data, at):
 
 def u64(data, at):
     return int.from_bytes(data[at:at + 8], "little")
-
-
-def elf_contents(data):
-    """An ELF executable's allocated sections, but its build ID."""
-    if data[4] != 2 or data[5] != 1:
-        raise ValueError("not a 64-bit little-endian ELF file")
-    shoff, shentsize, shnum, shstrndx = u64(data, 0x28), u16(data, 0x3A), u16(data, 0x3C), u16(data, 0x3E)
-    headers = [data[shoff + i * shentsize:shoff + (i + 1) * shentsize] for i in range(shnum)]
-    names = headers[shstrndx]
-    names_at = u64(names, 0x18)
-    sections = []
-    for header in headers:
-        name_at = names_at + u32(header, 0)
-        name = data[name_at:data.index(b"\0", name_at)].decode()
-        kind, flags, address, offset, size = u32(header, 4), u64(header, 8), u64(header, 0x10), u64(header, 0x18), u64(header, 0x20)
-        SHF_ALLOC, SHT_NOTE, SHT_NOBITS = 0x2, 7, 8
-        if not flags & SHF_ALLOC or kind == SHT_NOTE:
-            continue
-        sections.append((name, address, size, b"" if kind == SHT_NOBITS else data[offset:offset + size]))
-    return sections
-
-
-def pe_contents(data):
-    """A PE executable's sections, with its debug directory (the link's
-    time, the PDB's GUID, age and path, and the size of that record) zeroed."""
-    pe = u32(data, 0x3C)
-    if data[pe:pe + 4] != b"PE\0\0":
-        raise ValueError("not a PE file")
-    count, optional_size = u16(data, pe + 6), u16(data, pe + 20)
-    optional = pe + 24
-    if u16(data, optional) != 0x20B:
-        raise ValueError("not a PE32+ file")
-    debug_rva, debug_size = u32(data, optional + 112 + 6 * 8), u32(data, optional + 112 + 6 * 8 + 4)
-    table = optional + optional_size
-    headers = [(data[table + i * 40:table + i * 40 + 8].rstrip(b"\0").decode(), u32(data, table + i * 40 + 12), u32(data, table + i * 40 + 16), u32(data, table + i * 40 + 20)) for i in range(count)]
-    image = bytearray(data)
-
-    def offset_of(rva):
-        for _, address, size, raw in headers:
-            if address <= rva < address + size:
-                return raw + rva - address
-        raise ValueError(f"no section holds {rva:#x}")
-
-    if debug_size:
-        directory = offset_of(debug_rva)
-        for entry in range(directory, directory + debug_size, 28):
-            image[entry + 4:entry + 8] = bytes(4)  # TimeDateStamp
-            size, raw = u32(data, entry + 16), u32(data, entry + 24)
-            image[raw:raw + size] = bytes(size)  # the CodeView record: GUID, age, PDB path
-            image[entry + 16:entry + 20] = bytes(4)  # SizeOfData: the PDB path's length varies with the linking process's id
-    return [(name, address, size, bytes(image[raw:raw + size])) for name, address, size, raw in headers]
 
 
 def macho_contents(data):
@@ -308,18 +256,15 @@ def macho_contents(data):
 def same_program(first, second):
     """None when two builds of compiler/ are the same program, else why not.
 
-    Byte for byte the two never are, though the code is the same: the
-    linker stamps each link with what differs between two builds of one
-    program (docs/selfhost.md, "Bootstrapping"). On Windows the link's time
-    and the PDB's GUID and path (the PDB is named after the process that
-    linked it); on Linux the ELF symbol table names each unit by the
-    temporary .ll file it was compiled from (the IR has no source_filename),
-    and the build ID hashes it; on macOS the debug map names each object by
-    its path in the build cache, which is keyed by the compiler that built
-    it, with its time, and the UUID and code signature hash those. What is
-    compared is what the loader maps: every section that is loaded, at its
-    address, with those stamps zeroed (PE) or outside it (ELF, Mach-O).
-    Debug information is not compared."""
+    On Linux and Windows two builds of one program by one compiler are the
+    same bytes (#686): nothing the build writes depends on where it ran, on
+    the names of its temporary files or cache entries (which hash the
+    compiler that made them), or on when it ran. So there they must be
+    byte for byte the same. On macOS the debug map names each object by its
+    path in the build cache, with its time, and the UUID and code signature
+    hash those: what is compared there is what the loader maps, every
+    section that is loaded, at its address, outside the load commands and
+    __LINKEDIT (docs/selfhost.md, "Bootstrapping")."""
     with open(first, "rb") as file:
         a = file.read()
     with open(second, "rb") as file:
@@ -327,15 +272,12 @@ def same_program(first, second):
     if a == b:
         return None
 
-    if a[:4] == b"\x7fELF":
-        contents = elf_contents
-    elif a[:2] == b"MZ":
-        contents = pe_contents
-    elif a[:4] == b"\xcf\xfa\xed\xfe":
-        contents = macho_contents
-    else:
-        return "they differ, and are of no executable format known here"
-    ours, theirs = contents(a), contents(b)
+    if a[:4] != MACH_O:
+        if len(a) != len(b):
+            return f"they differ: {len(a)} bytes and {len(b)}"
+        at = next(i for i in range(len(a)) if a[i] != b[i])
+        return f"they differ, first at byte {at:#x}"
+    ours, theirs = macho_contents(a), macho_contents(b)
     if [s[:3] for s in ours] != [s[:3] for s in theirs]:
         return f"their sections differ: {[s[:3] for s in ours]} and {[s[:3] for s in theirs]}"
     for (name, address, _, x), (_, _, _, y) in zip(ours, theirs):
@@ -366,12 +308,6 @@ def stages(bootstrap, count, into, lock, clean):
     os.makedirs(into, exist_ok=True)
     previous = os.path.abspath(bootstrap)
     environment = dict(os.environ)
-    if os.name == "nt":
-        # lld-link reads options from LINK. The PDB's path is written into
-        # the program, and the PDB is named after the process that linked
-        # it: of another length, it moves what follows it in .rdata, and
-        # the code that refers to that. A fixed name keeps the layout.
-        environment["LINK"] = (environment.get("LINK", "") + " /PDBALTPATH:sable.pdb").strip()
     # Only stage 1's compiler may read the checkout's library: the later
     # ones embed it.
     environment.pop("SABLE_LIBRARY_SOURCE", None)

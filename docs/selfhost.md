@@ -1224,23 +1224,31 @@ change to the C# that compiler/ and lib/ need: it can when, with it,
 Stages 2 and 3 run without it: stage 1 embeds the checkout's lib/ and
 runtime/, and builds with them.
 
-Stages 2 and 3 are not compared byte for byte, because two builds of one
-program never are, nor as LLVM IR, which a package's build does not keep
-(each unit's `.ll` is a temporary file, compiled and deleted;
-`--emit llvm-ir` is for a file). What differs is the linker's record of
-the link, measured on Windows by building one package twice with one
-compiler: the link's time, the PDB's GUID and its path, which holds the
-linking process's id (`hello.exe.<pid>.pdb`); a path of another length
-moves what follows it in `.rdata`, and the code referring to it, so
-`stages` links with `LINK=/PDBALTPATH:sable.pdb` (lld-link reads `LINK`).
-On Linux the ELF symbol table names each unit by its temporary `.ll` file
-(the IR has no `source_filename`) and the build ID hashes that; on macOS
-the debug map names each object by its path in the build cache, which is
-keyed by the compiler that built it, and its time, and the UUID and code
-signature hash those. `bootstrap.py compare` therefore compares what the
-loader maps: every loaded section, at its address, with the debug
-directory zeroed (PE) or outside it (ELF's notes, Mach-O's load commands
-and `__LINKEDIT`). Debug information is not compared.
+Stages 2 and 3 are compared byte for byte on Linux and Windows: two
+builds of one program by one compiler are the same bytes there (#686).
+What used to differ was the link's record of where and when it ran and of
+the names its inputs had: the link's time, the PDB's GUID and its path,
+which held the linking process's id (`hello.exe.<pid>.pdb`); the name of
+each unit's temporary `.ll` file, which the IR, having no
+`source_filename`, was named by (an ELF or COFF file symbol, a bitcode
+module's name, the GUIDs ThinLTO gives local functions); the temporary
+paths CodeView names the object and clang's directory by, and the time in
+a COFF object's header; an archive's members, named by their temporary
+paths; and the objects' paths in the build cache, which hash the compiler
+that made them and which ThinLTO orders what it imports by, so that a
+release build's code moved. Now the IR names itself by its unit, the
+runtime is compiled where its source is by its path from there, objects
+are archived by their own names, and a link runs in a directory of its
+own with each input there under a name that is its place among the
+inputs (`NativeBuild.linkIn`), lld-link with `/Brepro`, `/PDBALTPATH`
+and `/PDBSOURCEPATH`. On macOS the debug map still names each object by
+its path in the build cache, which is keyed by the compiler that built
+it, with its time, and the UUID and code signature hash those, so
+`bootstrap.py compare` compares what the loader maps there: every loaded
+section, at its address, outside the load commands and `__LINKEDIT`.
+A build with debug information names its source files where they are, for
+a debugger to find: it is the same bytes when built again in the same
+place, and a build without (`--release`) wherever it is built.
 
 Where it stands, on Windows x86_64: 0.9.2 stops in 30 s at stage 1, on
 `@syntax`'s S3232 for every slot of `SyntaxNode` (nodes made by `@syntax`'s

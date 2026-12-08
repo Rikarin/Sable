@@ -17,6 +17,7 @@ module Compiler.CodeGen
 
 import Compiler.Symbols
 import Sable.Collections
+import Sable.Concurrency
 import Sable.IO
 import Sable.Process
 import Sable.Text
@@ -377,59 +378,100 @@ public struct NativeBuild {
             _ = try? made.remove()
         }
 
+        // Compiled, then linked: in one step, clang would compile the IR to
+        // a temporary file of a name of its own, which the program names —
+        // ThinLTO's module, a PDB's object — so that no two builds were the
+        // same bytes (#686). Both in the directory, by the files' names.
         let directory = "\(made.path)"
-        let irPath = Path.join(directory, "program.ll")
-        do {
-            try File.write(irPath, NativeBuild.forTarget(llvmIr, target, inlinesRuntime: lto.count > 0, namesFrames: !options.optimise))
-        } catch {
-            return NativeBuildResult(false, "could not write '\(irPath)': \(error)")
+        let objectName = "program" + (target.platform == .Windows ? ".obj" : ".o")
+        var ir = NativeBuild.forTarget(llvmIr, target, inlinesRuntime: lto.count > 0, namesFrames: !options.optimise)
+        if NativeBuild.positionIndependentFlags(options).count > 0 {
+            ir = NativeBuild.withPicLevel(ir)
         }
 
-        var arguments: String[>..] = []
-        arguments.append(contentsOf: target.clangFlags)
-        arguments.append(contentsOf: NativeBuild.sysrootFlags(options))
-        arguments.append(contentsOf: NativeBuild.compileFlags(options))
-        arguments.append(contentsOf: NativeBuild.positionIndependentFlags(options))
-        arguments.append(contentsOf: lto)
-        arguments.append(contentsOf: linkKind)
+        do {
+            try File.write(Path.join(directory, "program.ll"), NativeBuild.withSourceFileName(ir, "program"))
+        } catch {
+            return NativeBuildResult(false, "could not write '\(Path.join(directory, "program.ll"))': \(error)")
+        }
+
+        var compiling: String[>..] = []
+        compiling.append(contentsOf: target.clangFlags)
+        compiling.append(contentsOf: NativeBuild.sysrootFlags(options))
+        compiling.append(contentsOf: NativeBuild.compileFlags(options))
+        compiling.append(contentsOf: NativeBuild.positionIndependentFlags(options))
+        compiling.append(contentsOf: NativeObjects.bitcode(options))
+        compiling.append(contentsOf: NativeBuild.reproducibleFlags(target, debugInfo: options.debugInfo, objectName: objectName))
+        compiling.append(contentsOf: target.irFlags)
+        compiling.append(contentsOf: ["-c", "-x", "ir", "program.ll", "-o", objectName])
+        guard let (compiled, said) = NativeBuild.run(NativeBuild.compilerPath, compiling, in: directory) else {
+            return NativeBuildResult(false, NativeBuild.missingCompilerMessage)
+        }
+
+        if compiled != 0 {
+            return NativeBuild.explained(NativeBuildResult(false, said), options)
+        }
+
+        // Clang strips what its verifier rejects with only a warning
+        // (NativeObjects.compileIr).
+        if NativeObjects.droppedDebugInfo(said) {
+            return NativeBuildResult(false, NativeObjects.droppedDebugInfoMessage(said))
+        }
+
+        var leading: String[>..] = []
+        leading.append(contentsOf: target.clangFlags)
+        leading.append(contentsOf: NativeBuild.sysrootFlags(options))
+        leading.append(contentsOf: NativeBuild.compileFlags(options))
+        leading.append(contentsOf: NativeBuild.positionIndependentFlags(options))
+        leading.append(contentsOf: lto)
+        leading.append(contentsOf: linkKind)
 
         // Apple's linker deletes the object link-time optimisation makes,
-        // and dsymutil, which clang runs next, reads the debug information
-        // from it: keep it until the build is done.
+        // and dsymutil, run next, reads the debug information from it: keep
+        // it until the build is done.
         if options.debugInfo && lto.count > 0 && target.family == .MacOS {
             let kept = Path.join(directory, "lto")
             if options.lto == .Thin {
                 _ = try? Directory.create(kept, recursive: true)
             }
 
-            arguments.append("-Wl,-object_path_lto," + kept)
+            leading.append("-Wl,-object_path_lto," + kept)
         }
 
-        var host: String[>..] = []
+        var inputs: String[>..] = [Path.join(directory, objectName)]
         if let manifest = options.pluginHostManifest {
             let made = NativeBuild.pluginHostObject(options, manifest, cache ?? BuildCache.standard, directory)
             if !made.result.succeeded {
                 return NativeBuild.explained(made.result, options)
             }
 
-            host.append(made.objectPath)
+            inputs.append(made.objectPath)
         }
 
-        arguments.append(contentsOf: target.irFlags)
-        arguments.append(irPath)
-        arguments.append(contentsOf: host)
-        arguments.append(runtime.archive)
-        arguments.append(contentsOf: ["-o", outputPath])
-        arguments.append(contentsOf: NativeBuild.linkFlags(options, target.family))
-        arguments.append(contentsOf: NativeBuild.crossLinkFlags(target, options))
+        inputs.append(runtime.archive)
+        let fixed = leading
+        let linked = NativeBuild.linkIn(inputs, outputPath, renames: NativeBuild.renamesInputs(options), { names, output, _ in
+            var arguments = fixed
+            arguments.append(contentsOf: names)
+            arguments.append(contentsOf: ["-o", output])
+            arguments.append(contentsOf: NativeBuild.linkFlags(options, target.family))
+            arguments.append(contentsOf: NativeBuild.crossLinkFlags(target, options))
+            return arguments
+        }, linked: { program in
+            // What clang does after a link it compiled for: a macOS
+            // program's debug information gathered from its objects into
+            // its '.dSYM', which is moved with it.
+            if options.debugInfo && target.family == .MacOS {
+                _ = NativeBuild.run("dsymutil", [program])
+            }
+        })
 
-        guard let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) else {
+        guard let (exitCode, output) = linked else {
             return NativeBuildResult(false, NativeBuild.missingCompilerMessage)
         }
 
-        // Compiled and linked in one step, by clang or, with link-time
-        // optimisation, by the linker's LLVM: either strips what its
-        // verifier rejects with only a warning (NativeObjects.compileIr).
+        // With link-time optimisation the program is compiled by the
+        // linker's LLVM, which strips what its verifier rejects too.
         if exitCode == 0 && NativeObjects.droppedDebugInfo(output) {
             _ = try? File.remove(outputPath)
             return NativeBuildResult(false, NativeObjects.droppedDebugInfoMessage(output))
@@ -443,7 +485,7 @@ public struct NativeBuild {
             NativeBuild.shipBrowserLoader(outputPath, target)
         }
 
-        return NativeBuild.explained(NativeBuildResult(exitCode == 0, output), options)
+        return NativeBuild.explained(NativeBuildResult(exitCode == 0, said + output), options)
     }
 
     /// The file a library called 'name' is, as the target's linkers look for
@@ -502,7 +544,7 @@ public struct NativeBuild {
         }
 
         let program = Path.join("\(made.path)", "program" + (target.platform == .Windows ? ".obj" : ".o"))
-        let built = NativeObjects.compileIr(llvmIr, program, options)
+        let built = NativeObjects.compileIr(llvmIr, program, options, unit: "program")
         if !built.succeeded {
             return built
         }
@@ -541,9 +583,30 @@ public struct NativeBuild {
             _ = try? made.remove()
         }
 
+        // The archiver names each member as it was given: the objects are
+        // given by their own names, from a directory that holds them, so
+        // that an archive made anywhere is the same bytes — a member's name
+        // is part of what ThinLTO names its module by (#686).
         let temporary = Path.join("\(made.path)", Path.fileName(outputPath))
-        let (archiver, arguments) = NativeBuild.archiver(target, temporary, objects)
-        guard let (exitCode, output) = NativeBuild.run(archiver, arguments) else {
+        let members = Path.join("\(made.path)", "members")
+        var names: String[>..] = []
+        do {
+            try Directory.create(members)
+            for (i, object) in objects.enumerated() {
+                var name = Path.fileName(object)
+                if names.contains(name) {
+                    name = "\(i)-\(name)"
+                }
+
+                try NativeBuild.place(object, Path.join(members, name))
+                names.append(name)
+            }
+        } catch {
+            return NativeBuildResult(false, "could not gather the objects to archive: \(error)")
+        }
+
+        let (archiver, arguments) = NativeBuild.archiver(target, temporary, names)
+        guard let (exitCode, output) = NativeBuild.run(archiver, arguments, in: members) else {
             return NativeBuildResult(false, "could not run the archiver: '\(archiver)' cannot be started; set AR to one that can write archives for \(target.triple)")
         }
 
@@ -1099,15 +1162,18 @@ public struct NativeBuild {
         let (directory, built) = cache.getOrCreate(key, profile, { temporary in
             let sources = Path.join(temporary, "src")
             let objectPath = Path.join(temporary, objectName)
-            guard let main = try? NativeBuild.writeRuntime(sources) else {
+            guard (try? NativeBuild.writeRuntime(sources)) != none else {
                 return NativeBuildResult(false, "could not write the runtime's source")
             }
 
+            // Compiled where it is, by its path from there: the object names
+            // its source by that path, the same in every entry (#686).
+            let main = "src/" + NativeBuild.runtimeMain
             var arguments = flags
-            arguments.append(contentsOf: [main, "-o", objectPath])
-            var compiled = NativeBuild.run(NativeBuild.compilerPath, arguments) ?? (-1, NativeBuild.missingCompilerMessage)
+            arguments.append(contentsOf: [main, "-o", objectName])
+            var compiled = NativeBuild.run(NativeBuild.compilerPath, arguments, in: temporary) ?? (-1, NativeBuild.missingCompilerMessage)
             if compiled.0 == 0, let absent = absentName {
-                compiled = NativeBuild.compileAbsent(options, lto, main, Path.join(temporary, absent))
+                compiled = NativeBuild.compileAbsent(options, lto, temporary, main, absent)
             }
 
             let (exitCode, output) = compiled
@@ -1139,9 +1205,10 @@ public struct NativeBuild {
     /// runtime is. What is left out is what the full runtime compiled for
     /// the target defines and the profile's does not: both are compiled to
     /// IR, unoptimised, to list them.
-    static fn compileAbsent(_ options: NativeOptions, _ lto: String[>..], _ main: String, _ objectPath: String) -> (Int, String) {
+    /// 'directory': where clang runs, which holds the runtime's source, at
+    /// 'main' from there, and gets the object, 'objectName'.
+    static fn compileAbsent(_ options: NativeOptions, _ lto: String[>..], _ directory: String, _ main: String, _ objectName: String) -> (Int, String) {
         let target = options.targetOrHost
-        let directory = Path.directory(objectPath)
         var listing = target.clangFlags
         listing.append(contentsOf: NativeBuild.sysrootFlags(options))
         listing.append(contentsOf: NativeBuild.positionIndependentFlags(options))
@@ -1153,7 +1220,7 @@ public struct NativeBuild {
             var arguments = listing
             arguments.append(contentsOf: each.defines)
             arguments.append(contentsOf: [main, "-o", each.path])
-            let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) ?? (-1, NativeBuild.missingCompilerMessage)
+            let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments, in: directory) ?? (-1, NativeBuild.missingCompilerMessage)
             if exitCode != 0 {
                 return (exitCode, output)
             }
@@ -1172,8 +1239,8 @@ public struct NativeBuild {
         full.runtime = .Full
         var arguments = NativeBuild.runtimeFlags(full, lto)
         arguments.append(contentsOf: target.irFlags)
-        arguments.append(contentsOf: [stubsPath, "-o", objectPath])
-        let done = NativeBuild.run(NativeBuild.compilerPath, arguments) ?? (-1, NativeBuild.missingCompilerMessage)
+        arguments.append(contentsOf: ["absent.ll", "-o", objectName])
+        let done = NativeBuild.run(NativeBuild.compilerPath, arguments, in: directory) ?? (-1, NativeBuild.missingCompilerMessage)
         _ = try? File.remove(stubsPath)
         return done
     }
@@ -1198,7 +1265,51 @@ public struct NativeBuild {
         }
 
         flags.append(contentsOf: RuntimeProfiles.flags(options.runtime))
+        // The directory clang ran in is the compilation unit's in the
+        // object, which link-time optimisation's bitcode keeps even without
+        // debug information: '.', not the cache's temporary one (#686).
+        flags.append("-fdebug-compilation-dir=.")
+        flags.append(contentsOf: NativeBuild.reproducibleFlags(options.targetOrHost, debugInfo: false, objectName: ""))
         return flags
+    }
+
+    /// What makes an object the same bytes wherever it is compiled, beside
+    /// the names it is given (the IR's 'source_filename', or a C file's
+    /// path from the directory clang runs in): for COFF, no time in its
+    /// header, and, with CodeView, neither clang's command line, which
+    /// names the directory it ran in, nor the path it wrote the object to
+    /// (a temporary one) as the object's name, but 'objectName' (#686).
+    public static fn reproducibleFlags(_ target: NativeTarget, debugInfo: Bool, objectName: String) -> String[>..] {
+        if target.platform != .Windows {
+            return []
+        }
+
+        var flags: String[>..] = ["-mno-incremental-linker-compatible"]
+        if debugInfo {
+            flags.append(contentsOf: ["-gno-codeview-command-line", "-Xclang", "-object-file-name=" + objectName])
+        }
+
+        return flags
+    }
+
+    /// The IR with a 'source_filename' of its own, 'name', unless it names
+    /// one: what LLVM names the module by otherwise is the path of the file
+    /// clang read it from, a temporary one, which the object then carries
+    /// (an ELF or COFF file symbol, a bitcode module's name and the GUIDs
+    /// ThinLTO gives its local functions), so that no two builds were the
+    /// same bytes (#686). The name is the unit's, which no other unit of a
+    /// program has, so ThinLTO still tells their local functions apart.
+    public static fn withSourceFileName(_ llvmIr: String, _ name: String) -> String {
+        if llvmIr.hasPrefix("source_filename = ") || llvmIr.contains("\nsource_filename = ") {
+            return llvmIr
+        }
+
+        var quoted = ""
+        for c in name {
+            quoted += c == '"' ? "\\22" : c == '\\' ? "\\5C" : String.fromChar(character: c)
+        }
+
+        return "source_filename = \"\(quoted)\"\n" + llvmIr
     }
 
     /// '-fPIC', for a library on a target whose code is not
@@ -1391,9 +1502,16 @@ public struct NativeBuild {
         }
     }
 
+    /// Besides: the link's stamps made of what it wrote rather than of when
+    /// (/Brepro: the time and the PDB's GUID are a hash of it), the program
+    /// naming its PDB by the file's name alone, which a debugger finds
+    /// beside it, not by its path (/PDBALTPATH), and the PDB naming the
+    /// directory the link ran in, and the objects in it, from '.' rather
+    /// than from the temporary directory 'linkIn' made (/PDBSOURCEPATH):
+    /// two builds of one program are the same bytes (#686).
     static var windowsLinkFlags: String[>..] {
         get {
-            var flags: String[>..] = ["-fuse-ld=lld", "-Wl,/STACK:8388608", "-Wl,/DEBUG", "-Wl,/OPT:REF"]
+            var flags: String[>..] = ["-fuse-ld=lld", "-Wl,/STACK:8388608", "-Wl,/DEBUG", "-Wl,/OPT:REF", "-Wl,/Brepro", "-Wl,/PDBALTPATH:%_PDB%", "-Wl,/PDBSOURCEPATH:."]
             if NativeBuild.host == .Windows, let builtins = NativeBuild.compilerRtBuiltins {
                 flags.append(builtins)
             }
@@ -1613,13 +1731,19 @@ public struct NativeBuild {
     /// 'sable -v'; none to write nothing.
     public static var commandLog: ((String) -> Void)? = none
 
-    /// Writes a command to 'commandLog', quoted as a shell would need it.
-    public static fn logCommand(_ program: String, _ arguments: String[>..]) {
+    /// Writes a command to 'commandLog', quoted as a shell would need it,
+    /// with the directory it runs in when that is not this process's.
+    public static fn logCommand(_ program: String, _ arguments: String[>..], in directory: String? = none) {
         guard let log = NativeBuild.commandLog else {
             return
         }
 
-        var words: String[>..] = [NativeBuild.quote(program)]
+        var words: String[>..] = []
+        if let given = directory {
+            words.append(contentsOf: ["cd", NativeBuild.quote(given), "&&"])
+        }
+
+        words.append(NativeBuild.quote(program))
         for argument in arguments {
             words.append(NativeBuild.quote(argument))
         }
@@ -1648,5 +1772,146 @@ public struct NativeBuild {
         } catch {
             return none
         }
+    }
+
+    /// As 'run', started in 'directory', from which the paths its
+    /// arguments give are read. What a tool writes of where it ran and of
+    /// the paths it was given (a compilation's directory and file, a
+    /// member's name, a module's) is then the same wherever the build is
+    /// (#686).
+    static fn run(_ program: String, _ arguments: String[>..], in directory: String) -> (Int, String)? {
+        NativeBuild.logCommand(program, arguments, in: directory)
+        do {
+            let done = try Thread.blockOn {
+                try await Command(program).arguments(arguments).workingDirectory(directory).output()
+            }
+
+            return (done.status.code ?? -1, done.output + done.errors)
+        } catch {
+            return none
+        }
+    }
+
+    /// 'path' at 'name' too: a hard link to it, or, where there can be none
+    /// (another volume, a file system without them), a copy.
+    static fn place(_ path: String, _ name: String) throws(IoError) {
+        do {
+            try File.createHardLink(at: name, to: path)
+        } catch {
+            try File.copy(from: path, to: name)
+        }
+    }
+
+    /// The inputs of a link it reads by their paths, which 'linkIn' names
+    /// by their place: objects, archives and IR. (A shared library is
+    /// named by its file where it has no name of its own, so it keeps it.)
+    static var renamedInputs: String[>..] => ["o", "obj", "a", "lib", "ll", "bc"]
+
+    /// Whether a link for 'options' may take its objects under other names
+    /// ('linkIn'): not a macOS one with debug information, which Apple's
+    /// linker leaves in the objects, named by their paths in the program's
+    /// debug map for dsymutil and lldb to read from them.
+    static fn renamesInputs(_ options: NativeOptions) -> Bool {
+        return !(options.debugInfo && options.targetOrHost.family == .MacOS)
+    }
+
+    /// 'path' as a link in 'directory' ('linkIn') is given it: from there
+    /// where it can be, so that the link writes no path of the build's
+    /// (lld-link writes its command line into the PDB); as it is where not.
+    static fn relativeTo(_ directory: String, _ path: String) -> String {
+        return Path.relative(NativeBuild.fullPath(path), to: directory) ?? path
+    }
+
+    /// Runs a link in a directory of its own, so that what it writes is the
+    /// same bytes wherever the build is and whatever its objects are named
+    /// in the cache, which is keyed by the compiler that made them (#686).
+    /// A link writes its inputs' paths: ThinLTO names each module by its
+    /// path (an archive's member by the archive's and the member's), and
+    /// orders what it imports by those names, which moves code and data; a
+    /// PDB names each object, and the directory the link ran in. So each
+    /// object, archive and IR file ('renamedInputs') is there as
+    /// 'in/<its place among the inputs>.<extension>', a hard link to it,
+    /// and the link runs there, writing there under the output's own name.
+    /// What it wrote — the program, and a PDB, a DLL's import library or a
+    /// '.dSYM' beside it — is moved beside 'outputPath' once it succeeded:
+    /// the program is written whole or not at all.
+    ///
+    /// 'renames': false gives the link each input's own path
+    /// ('renamesInputs'). 'arguments' makes clang's arguments of the
+    /// inputs' names, the output's and the directory's ('relativeTo'). 'linked' is given the program where
+    /// it was linked, before it is moved. None when clang cannot be started.
+    static fn linkIn(_ inputs: String[>..], _ outputPath: String, renames: Bool, _ arguments: (String[>..], String, String) -> String[>..], linked: ((String) -> Void)? = none) -> (Int, String)? {
+        let output = NativeBuild.fullPath(outputPath)
+        let beside = Path.directory(output)
+        // Beside the output, which it is moved to: a rename, not a copy.
+        var made = try? Temp.directory(startingWith: ".sable-link-", in: FilePath(beside))
+        if made == none {
+            made = try? Temp.directory(startingWith: "sable-link-")
+        }
+
+        guard let directory = made else {
+            return (-1, "could not make a temporary directory to link '\(outputPath)' in")
+        }
+
+        defer {
+            _ = try? directory.remove()
+        }
+
+        let root = "\(directory.path)"
+        var names: String[>..] = []
+        for (i, input) in inputs.enumerated() {
+            let ext = Path.extension(input) ?? ""
+            if !renames || !NativeBuild.renamedInputs.contains(ext.lowercased()) {
+                names.append(NativeBuild.fullPath(input))
+                continue
+            }
+
+            let name = "in/\(i).\(ext)"
+            do {
+                try Directory.create(Path.join(root, "in"), recursive: true)
+                try NativeBuild.place(input, Path.join(root, name))
+            } catch {
+                return (-1, "could not gather '\(input)' to link it: \(error)")
+            }
+
+            names.append(name)
+        }
+
+        let name = Path.fileName(output)
+        guard let (exitCode, said) = NativeBuild.run(NativeBuild.compilerPath, arguments(names, name, root), in: root) else {
+            return none
+        }
+
+        if exitCode != 0 {
+            return (exitCode, said)
+        }
+
+        if let after = linked {
+            after(Path.join(root, name))
+        }
+
+        guard let products = try? Directory.list(root) else {
+            return (-1, "could not read '\(root)', where '\(outputPath)' was linked")
+        }
+
+        for entry in products {
+            if entry == "in" {
+                continue
+            }
+
+            let from = Path.join(root, entry)
+            let to = Path.join(beside, entry)
+            do {
+                if Directory.exists(from) && Directory.exists(to) {
+                    try Directory.remove(to, recursive: true)
+                }
+
+                try File.move(from: from, to: to, overwrite: true)
+            } catch {
+                return (-1, "could not move '\(entry)' beside '\(outputPath)': \(error)")
+            }
+        }
+
+        return (exitCode, said)
     }
 }

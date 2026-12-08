@@ -125,7 +125,31 @@ static void name_frame(void *frame, char *text, size_t size) {
     if (!started) {
         started = true;
         SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
-        symbols = SymInitialize(process, NULL, TRUE) != FALSE;
+        // The program names its PDB by its file name alone (/PDBALTPATH,
+        // so that a build is the same bytes wherever it is made, #686),
+        // and DbgHelp's own path is the working directory and
+        // _NT_SYMBOL_PATH: the program's directory goes first, so that a
+        // program run from elsewhere still finds the PDB beside it.
+        char search[MAX_PATH * 2 + 4];
+        DWORD length = GetModuleFileNameA(NULL, search, MAX_PATH);
+        while (length > 0 && search[length - 1] != '\\' && search[length - 1] != '/') {
+            length--;
+        }
+
+        const char *path = NULL;
+        if (length > 0 && length < MAX_PATH) {
+            search[length - 1] = '\0';
+            const char *more = getenv("_NT_SYMBOL_PATH");
+            if (more != NULL && strlen(more) < MAX_PATH) {
+                snprintf(search + length - 1, sizeof search - (length - 1), ";.;%s", more);
+            } else {
+                snprintf(search + length - 1, sizeof search - (length - 1), ";.");
+            }
+
+            path = search;
+        }
+
+        symbols = SymInitialize(process, path, TRUE) != FALSE;
     }
 
     union {

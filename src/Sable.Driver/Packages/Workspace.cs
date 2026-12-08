@@ -243,7 +243,10 @@ public sealed class Workspace {
                 }
 
                 if (locals.TryGetValue(dependency.Name, out var known)) {
-                    if (known.Directory != directory) {
+                    // Compared as a full path, as a package's directory is
+                    // kept: a checkout under a SABLE_HOME written with '/' is,
+                    // on Windows, the directory a path dependency names with '\'.
+                    if (known.Directory != Path.GetFullPath(directory)) {
                         throw new PackageException($"{package.ManifestPath}:{dependency.Line}: dependency '{dependency.Name}': two packages called '{dependency.Name}', at {known.Directory} and {directory}");
                     }
 

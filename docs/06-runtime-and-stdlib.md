@@ -3830,10 +3830,10 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   the host is built, with .NET's sources: `appsettings.toml` and
   `appsettings.<environment>.toml` if they are there, the environment's
   variables, and the arguments the builder is given. `logging` is the
-  settings (`HostLogging`) each task makes its own `Logger` from, as a
-  Logger is mutable and not Sendable: its filters and sinks, its filters set
-  from configuration's `Logging` section as the host is built, and the
-  `LoggerFactory` it registers. All the host
+  settings (`HostLogging`) each part makes its own `Logger` from (a Logger
+  is Sendable, so one may also be shared): its filters and sinks, its
+  filters set from configuration's `Logging` section as the host is built,
+  and the `LoggerFactory` it registers. All the host
   knows of time is a `HostClock`, which holds any `Clock` of `UtcDateTime`
   (#61) — a test's `TestClock` — and is the system's otherwise, with a
   sleep that a clock set back does not lengthen.

@@ -8,6 +8,7 @@ module LoggerTests
 import Sable.Diagnostics
 import Sable.IO
 import Sable.Testing
+import Sable.Time
 
 struct Checkout { }
 
@@ -117,4 +118,72 @@ fn theLevelComesFromTheEnvironmentWhereItNamesOne() {
     }
 
     expect(rank(log.threshold) == rank(Level.Error))
+}
+
+// A Sendable struct may hold a logger (#631): a backend's options, say.
+struct Options: Sendable {
+    var logger: Logger? = none
+}
+
+@test
+fn aSendableStructMayCarryALogger() async {
+    let kept = InMemoryLogSink()
+    let options = Options(logger: Logger("backend", sinks: [kept]))
+    let seen = await Task.spawn { () -> Bool in
+        options.logger?.info("from a task")
+        return options.logger?.isEnabled(.Info) ?? false
+    }.value
+
+    expect(seen && kept.records.map { $0.message } == ["from a task"])
+}
+
+@test
+fn tasksLogThroughOneLoggerWhileItsSettingsChange() async {
+    let kept = InMemoryLogSink()
+    let log = Logger("shared", sinks: [kept])
+    log.keepLines()
+    await withTaskGroup(of: Void.self) { group in
+        for t in 0..<4 {
+            group.spawn {
+                for i in 0..<50 {
+                    log.warning("w", [field("task", t), field("i", i)])
+                    log.context = [field("turn", i)]
+                }
+            }
+        }
+
+        for await _ in group { }
+    }
+
+    expect(kept.records.count == 200 && log.lines().count == 200)
+}
+
+@test
+fn aLevelIsEnabledFromTheThresholdUnlessItsCategoryIsSilenced() {
+    let log = Logger("orders")
+    log.threshold = .Warning
+    expect(!log.isEnabled(.Info) && log.isEnabled(.Warning) && log.isEnabled(.Critical))
+    var silent = LogFilters(minimumLevel: .Info)
+    silent.set("orders", none)
+    log.filter(by: silent)
+    expect(!log.isEnabled(.Critical))
+    log.filter(by: LogFilters(minimumLevel: .Debug))
+    expect(log.isEnabled(.Debug) && rank(log.threshold) == rank(Level.Debug) && log.filters != none)
+}
+
+@test
+fn aChildSharesTheSettingsButNotTheKeptLines() {
+    let log = Logger("app", sinks: [])
+    log.keepLines()
+    log.redactor = ReplacingRedactor("#")
+    log.sampler = ProbabilisticSampler(probability: 1.0, upTo: .Critical, seed: 1)
+    log.stampTime(by: { UtcDateTime.of(year: 2026, month: 3, day: 4, hour: 5, minute: 6, second: 7)! })
+    log.timestamps = true
+    log.info("parent")
+    let child = log.with([sensitive("token", "abc")])
+    child.keepLines()
+    child.info("child")
+    expect(log.lines() == ["2026-03-04T05:06:07Z INFO app: parent"])
+    expect(child.lines() == ["2026-03-04T05:06:07Z INFO app: child token=#"])
+    expect(child.sinks.isEmpty)
 }

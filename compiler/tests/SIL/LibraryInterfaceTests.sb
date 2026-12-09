@@ -1,0 +1,347 @@
+module Main
+
+// A library unit's interface ('.sbi', #182, Driver/Build/LibraryInterface.sb):
+// its bound symbols and its SIL, written and read back the same, and
+// refused when another compiler wrote it or it is not whole. The items of
+// v0.9.3's tests/Sable.SIL.Tests/LibraryInterfaceTests.cs (#690). The
+// port's interface has no ReadSymbols, ReadSil, Mismatch or IdentityOf
+// (LibraryInterface.sb says so: no build uses them): its symbols are read
+// with SymbolReader, its SIL with SilParser, and the compiler's identity is
+// CompilerIdentity's. Struck, for what they test is not in the port:
+// - AProgramWithOtherLibraryFilesIsRefused and
+//   AProgramExtendingTheLibraryOtherwiseIsRefused (LibraryInterface.Mismatch:
+//   a program is not compiled against a unit's interface, so nothing refuses
+//   one).
+// In module Main, where the interface is. Run from the repository's root
+// with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Syntax
+import Sable.Testing
+
+let interfaceCompiler = "test-compiler"
+
+fn interfaceOptions() -> ParseOptions {
+    let host = NativeTarget.host
+    return ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set<String>(["DEBUG"]))
+}
+
+/// The core's files compiled, its unit lowered, and its interface, as a
+/// library unit's is made: once for every test.
+let coreBuilt: (compilation: Compilation, face: LibraryInterface) = {
+    let options = interfaceOptions()
+    let compilation = Compilation(Library.module(CoreLibrary.moduleName, options), options)
+    let owns: (SourceFile) -> Bool = { tree in CoreLibrary.moduleOf(tree) == CoreLibrary.moduleName }
+    let unit = SilUnit(owns)
+    unit.compilesGenerics = true
+    let (silModule, diagnostics) = SilGen.lowerUnit(compilation, unit, program: SilProgram.index(compilation))
+    for diagnostic in diagnostics {
+        fail("error[\(diagnostic.id)]: \(diagnostic.message)")
+    }
+
+    let info = silModule.unit ?? SilUnitInfo()
+    let face = LibraryInterface.of(compilation, CoreLibrary.moduleName, owns, interfaceCompiler, LibraryInterface.settingsOf(options, false), LibraryInterface.inlinableSil(silModule, info), info)
+    return (compilation: compilation, face: face)
+}()
+
+/// Each table of symbols read, kept for the rest of the run: a symbol
+/// holds its container 'unowned', and an extension, which no module's
+/// members hold, is held by the table alone.
+let keptTables: Mutex<Symbol[>..][>..]> = Mutex([])
+
+/// The modules the bytes declare, read against 'dependencies'; the table
+/// they were read into kept.
+fn readSymbols(_ bytes: U8[>..], _ dependencies: ModuleSymbol[>..]) throws(SymbolsUnreadable) -> ModuleSymbol[>..] {
+    let read = try SymbolReader.read(bytes, dependencies)
+    keptTables.withLock({ $0.append(read.table) })
+    return read.modules
+}
+
+/// The core's symbols, read fresh from its interface.
+fn coreRead() throws(SymbolsUnreadable) -> ModuleSymbol[>..] => try readSymbols(coreBuilt.face.symbolBytes, [])
+
+/// Every declaration of the modules, one line each, with what binding
+/// reads of it: how two symbol graphs are compared.
+fn described(_ modules: ModuleSymbol[>..]) -> String[>..] {
+    var lines: String[>..] = []
+    var sorted = modules
+    sorted.sort(by: { a, b in InterfaceDump.ordinalLess(a.name, b.name) })
+    for module_ in sorted {
+        for member in module_.members {
+            describe(member, "", &lines)
+        }
+    }
+
+    return lines
+}
+
+fn describe(_ symbol: Symbol, _ indent: String, _ lines: inout String[>..]) {
+    var line = "\(symbol.kind) \(symbol.name)"
+    if let type = symbol as? NamedTypeSymbol {
+        let parameters = type.typeParameters.map({ (p: TypeParameterSymbol) -> String in
+            "\(p.name): \(p.constraints.map({ (c: TypeSymbol) -> String in c.toDisplayString() }).joined(separator: " & "))"
+        })
+
+        line += " \(type.typeKind)<\(parameters.joined(separator: ", "))> : \(type.baseTypes.map({ (b: TypeSymbol) -> String in b.toDisplayString() }).joined(separator: ", "))"
+    } else if let function = symbol as? FunctionSymbol {
+        let labels = function.parameters.map({ (p: ParameterSymbol) -> String in p.label ?? "_" })
+        line += " \(function.functionKind) (\(labels.joined(separator: ", "))) -> \(function.returnType.toDisplayString())"
+        line += "\(function.isStatic ? " static" : "")\(function.isMutating ? " mutating" : "")\(function.hasBody ? " body" : "")"
+    } else if let field = symbol as? FieldSymbol {
+        line += ": \(field.type.toDisplayString())\(field.isMutable ? " var" : "")"
+    }
+
+    lines.append("\(indent)\(line) \(symbol.declaredAccessibility)\(symbol.isSynthesized ? " synthesised" : "") \(symbol.attributes.count)")
+    if let type = symbol as? NamedTypeSymbol {
+        for member in type.members {
+            describe(member, indent + "  ", &lines)
+        }
+    }
+}
+
+@test
+fn theCoresSymbolsReadBackAsTheyWereWritten() throws {
+    let modules = try coreRead()
+    require(modules.count == 1)
+    expect(modules[0].name == CoreLibrary.moduleName, modules[0].name)
+    expect(SymbolWriter.writeBytes(modules) == coreBuilt.face.symbolBytes)
+}
+
+@test
+fn theCoresSymbolsReadBackSayWhatTheBoundOnesSay() throws {
+    let expected = described([require(coreBuilt.compilation.getModule(CoreLibrary.moduleName))])
+    let actual = described(try coreRead())
+    expect(expected.count == actual.count, "\(expected.count) bound, \(actual.count) read")
+    var shown = 0
+    for i in 0..<(expected.count < actual.count ? expected.count : actual.count) where expected[i] != actual[i] && shown < 5 {
+        fail("line \(i): bound \(expected[i]), read \(actual[i])")
+        shown += 1
+    }
+
+    expect(!expected.isEmpty)
+}
+
+/// Read symbols stand for nothing in a file: where each was declared is
+/// not known.
+@test
+fn symbolsReadBackHaveNoSyntax() throws {
+    let modules = try coreRead()
+    require(modules.count == 1)
+    var all: Symbol[>..] = []
+    for member in modules[0].members {
+        all.append(member)
+        if let type = member as? NamedTypeSymbol {
+            all.append(contentsOf: type.members)
+        }
+    }
+
+    for symbol in all where symbol.source != none {
+        fail("\(symbol.name) has a source")
+    }
+
+    expect(all.contains(where: { !$0.isSynthesized }))
+    expect(all.contains(where: { ($0 as? FunctionSymbol)?.hasBody ?? false }))
+}
+
+/// The members of a module or type named 'name'.
+fn named(_ members: Symbol[>..], _ name: String) -> Symbol[>..] => members.filter({ (s: Symbol) -> Bool in s.name == name })
+
+@test
+fn aProgramsSymbolsNamingTheCoresReadBackAgainstIt() throws {
+    let options = interfaceOptions()
+    let tree = SourceFile("app.sb", ParsedFile.parse("module App\n\npublic struct Box<T: Equatable> {\n    public var items: T[]\n    public fn first() -> T? => none\n}\n\nextension Int {\n    fn twice() -> Int => self * 2\n}\n", options))
+    var files: SourceFile[>..] = [tree]
+    files.append(contentsOf: Library.forProgram([tree], options))
+    let compilation = Compilation(files, options)
+    for (diagnostic, _) in compilation.getAllDiagnosticsByFile() where diagnostic.severity == .Error {
+        fail("error[\(diagnostic.id)]: \(diagnostic.message)")
+    }
+
+    let app = require(compilation.getModule("App"))
+    let bytes = SymbolWriter.writeBytes([app], context: compilation.modules)
+
+    // The core it names is the one read back from the core's interface.
+    let core = try coreRead()
+    let read = try readSymbols(bytes, core)
+    expect(SymbolWriter.writeBytes(read, context: core) == bytes)
+    require(read.count == 1)
+    let boxes = named(read[0].members, "Box")
+    require(boxes.count == 1)
+    let box = require(boxes[0] as? NamedTypeSymbol)
+    let first = require(named(box.members, "first").first as? FunctionSymbol)
+    expect(first.returnType.toDisplayString() == "T?", first.returnType.toDisplayString())
+    require(box.typeParameters.count == 1 && box.typeParameters[0].constraints.count == 1)
+    let equatable = require(box.typeParameters[0].constraints[0] as? NamedTypeSymbol)
+    let coreEquatable = require(named(core[0].members, "Equatable").first)
+    expect(equatable.originalDefinition === coreEquatable)
+
+    // The extension of the core's Int is the program's, and is added to it.
+    let integer = require(named(core[0].members, "Int").first as? NamedTypeSymbol)
+    expect(integer.members.contains(where: { $0 is FunctionSymbol && $0.name == "twice" }))
+}
+
+@test
+fn readingWithoutTheModulesItNamesSaysSo() throws {
+    let options = interfaceOptions()
+    let tree = SourceFile("app.sb", ParsedFile.parse("module App\npublic fn name() -> String { \"a\" }\n", options))
+    var files: SourceFile[>..] = [tree]
+    files.append(contentsOf: Library.forProgram([tree], options))
+    let compilation = Compilation(files, options)
+    let bytes = SymbolWriter.writeBytes([require(compilation.getModule("App"))])
+    do {
+        _ = try SymbolReader.read(bytes, [])
+        fail("read without the core")
+    } catch {
+        expect(error.message.contains("Sable.Core"), error.message)
+    }
+}
+
+@test
+fn theFileReadsBackWhole() {
+    let core = coreBuilt.face
+    let read = require(LibraryInterface.read(core.write(), interfaceCompiler))
+    expect(read.unit == core.unit)
+    expect(read.settings == core.settings)
+    expect(read.sources.count == core.sources.count)
+    for i in 0..<(read.sources.count < core.sources.count ? read.sources.count : core.sources.count) {
+        expect(read.sources[i].file == core.sources[i].file && read.sources[i].hash == core.sources[i].hash, core.sources[i].file)
+    }
+
+    expect(read.modules == core.modules)
+    expect(read.extensions == core.extensions)
+    expect(read.symbolBytes == core.symbolBytes)
+    expect(read.silText == core.silText)
+    expect(read.write() == core.write())
+}
+
+@test
+fn theSilReadsBackAsItWasLowered() throws {
+    let core = coreBuilt.face
+    let silModule = try SilParser.parse(core.silText)
+    expect(SilPrinter.print(silModule, keepBlockOrder: true) == core.silText)
+    let problems = SilVerifier.verify(silModule)
+    expect(problems.isEmpty, problems.joined(separator: "\n"))
+}
+
+@test
+fn anotherCompilersInterfaceIsNotRead() {
+    expect(LibraryInterface.read(coreBuilt.face.write(), "another-compiler") == none)
+}
+
+@test
+fn anotherVersionIsNotRead() {
+    var bytes = coreBuilt.face.write()
+    let version = LibraryInterface.version + 1
+    for i in 0..<4 {
+        bytes[4 + i] = U8((version >> (8 * i)) & 0xFF)
+    }
+
+    expect(LibraryInterface.read(bytes, interfaceCompiler) == none)
+}
+
+@test
+fn aFileCutShortOrChangedIsNotRead() {
+    let bytes = coreBuilt.face.write()
+    expect(LibraryInterface.read(U8[>..](bytes[0..<(bytes.count / 2)]), interfaceCompiler) == none)
+    expect(LibraryInterface.read([], interfaceCompiler) == none)
+    var changed = bytes
+    changed[bytes.count / 2] = changed[bytes.count / 2] ^ 0xFF
+    expect(LibraryInterface.read(changed, interfaceCompiler) == none)
+}
+
+/// A bounded run of what the fuzz target does: any bytes are refused or
+/// read, never trapped on. SplitMix64, seeded, stands in for the C#'s
+/// Random(182).
+@test
+fn damagedSymbolsAreRefusedNotThrownOn() {
+    let bytes = coreBuilt.face.symbolBytes
+    var random = SplitMix64(seed: 182)
+    for i in 0..<200 {
+        var damaged = bytes
+        for _ in 0..<(1 + i % 4) {
+            damaged[Int(random.next() % U64(damaged.count))] = U8(random.next() % 256)
+        }
+
+        let cut = i % 3 == 0 ? U8[>..](damaged[0..<Int(random.next() % U64(damaged.count))]) : damaged
+        _ = try? SymbolReader.read(cut, [])
+    }
+}
+
+/// Where a declaration's header starts: its entry, its name's length, then
+/// its name.
+fn headerAt(_ bytes: U8[>..], _ entry: U8, _ name: String) -> Int {
+    var start: U8[>..] = [entry, U8(name.utf8Count)]
+    start.append(contentsOf: name.utf8Bytes())
+    if bytes.count >= start.count {
+        for at in 0...(bytes.count - start.count) {
+            var matches = true
+            for j in 0..<start.count where bytes[at + j] != start[j] {
+                matches = false
+                break
+            }
+
+            if matches {
+                return at
+            }
+        }
+    }
+
+    fail("no header of '\(name)'")
+    return -1
+}
+
+/// A type no member list holds, named only by a type parameter of it (a
+/// module's function returning Box's T), is written with the symbols, not
+/// as another unit's: what the interface fuzz target found.
+@test
+fn aTypeNamedOnlyByItsParameterIsWrittenAsTheModulesOwn() throws {
+    let options = interfaceOptions()
+    let tree = SourceFile("app.sb", ParsedFile.parse("module App\n\npublic struct Box<T> {\n    public fn first() -> T? => none\n}\n", options))
+    var files: SourceFile[>..] = [tree]
+    files.append(contentsOf: Library.forProgram([tree], options))
+    let compilation = Compilation(files, options)
+    var bytes = SymbolWriter.writeBytes([require(compilation.getModule("App"))], context: compilation.modules)
+
+    // Box unlisted (its header's flag), and 'first' moved out of it into
+    // the module (its header's container, the module's id, 0): each header
+    // is its entry, its name, its container, its accessibility, two flags
+    // and its attributes' count, and a type's then says whether a member
+    // list holds it.
+    let box = headerAt(bytes, 2, "Box")
+    let first = headerAt(bytes, 4, "first")
+    require(box >= 0 && first >= 0)
+    bytes[box + 5 + 4 + 1 + 1 + 1 + 4] = 0
+    for i in 0..<4 {
+        bytes[first + 7 + i] = 0
+    }
+
+    var core = try coreRead()
+    let read = try readSymbols(bytes, core)
+    require(read.count == 1)
+    expect(named(read[0].members, "Box").isEmpty)
+    expect(named(read[0].members, "first").count == 1)
+    let written = SymbolWriter.writeBytes(read, context: core)
+    core = try coreRead()
+    let again = try readSymbols(written, core)
+    expect(SymbolWriter.writeBytes(again, context: core) == written)
+}
+
+/// The C#'s IdentityOf hashed the front end's assemblies; the port's
+/// identity is CompilerIdentity's: SHA-256 of its parts, in hex.
+@test
+fn theIdentityIsTheBuildsOwn() {
+    let identity = CompilerIdentity.current
+    expect(identity.utf8Count == 64, identity)
+    expect(identity.allSatisfy({ (c: Char) -> Bool in c.codePoint >= 0x30 && c.codePoint <= 0x39 || c.codePoint >= 0x61 && c.codePoint <= 0x66 }), identity)
+    let parts: (name: String, content: String)[>..] = [(name: "a", content: "one"), (name: "b", content: "two")]
+    expect(CompilerIdentity.of(parts) == CompilerIdentity.of(parts))
+    expect(CompilerIdentity.of(parts) != CompilerIdentity.of([(name: "b", content: "two"), (name: "a", content: "one")]))
+    expect(CompilerIdentity.of(parts) != identity)
+}

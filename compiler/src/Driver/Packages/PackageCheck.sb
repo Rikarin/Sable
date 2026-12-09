@@ -68,13 +68,16 @@ extension PackageBuilder {
     /// code. PackageBuilder.Check.
     static fn check(_ workspace: Workspace, _ request: BuildRequest) throws(PackageError) -> Int {
         let clock = Stopwatch(clock: MonotonicClock())
+        let timings: BuildTimings? = request.timings ? BuildTimings() : none
+        var started = BuildTimings.start(timings)
         let graph = try PackageBuilder.resolve(workspace, request)
+        BuildTimings.end(timings, "resolve", started)
         var failed = false
         var reported: String[>..] = []
         for member in try PackageBuilder.selected(workspace, request.packageName) {
             let resolved = graph.packages[member.name]!
             GlobalOptions.status("    Checking \(PackageBuilder.describe(resolved, workspace))")
-            let generated = PackageGenerators.run(graph, member.name, optimise: false)
+            let generated = PackageGenerators.run(graph, member.name, optimise: false, timings: timings)
             if !generated.errors.isEmpty || !generated.warnings.isEmpty {
                 CheckCommand.write(generated.errors)
                 CheckCommand.write(generated.warnings)
@@ -103,7 +106,9 @@ extension PackageBuilder {
             }
 
             for target in targets {
+                started = BuildTimings.start(timings)
                 let trees = try PackageBuilder.program(graph, member.name, target, generated)
+                BuildTimings.end(timings, "read", started)
                 var linted: SourceFile[>..] = []
                 if target == none {
                     linted = trees.filter { ownLibrary.contains($0.path) }
@@ -114,28 +119,35 @@ extension PackageBuilder {
                 // Unchanged sources, the same lints: the same answer, read
                 // rather than worked out again.
                 let lints = member.manifest.lints.configuration
+                started = BuildTimings.start(timings)
                 let key = ResultCache.key(trees, "check|\(lints.fingerprint)|\(linted.map { $0.path }.joined(separator: ","))")
                 let cached = Path.join(Path.join(workspace.targetDirectory, "check"), ResultCache.fileName("\(member.name)-\(target?.name ?? "lib")") + ".json")
                 var found: String[>..] = []
                 var warnings: String[>..] = []
-                if let hit = ResultCache.read(cached, key) {
-                    found = hit.errors
-                    warnings = hit.warnings
+                let hit = ResultCache.read(cached, key)
+                BuildTimings.end(timings, "result cache", started)
+                if let known = hit {
+                    found = known.errors
+                    warnings = known.warnings
                 } else {
-                    let checked = Pipeline.checkAndLint(trees, lints, linted)
+                    let checked = Pipeline.checkAndLint(trees, lints, linted, timings: timings)
                     found = checked.errors
                     warnings = checked.warnings
+                    started = BuildTimings.start(timings)
                     ResultCache.write(cached, key, found, warnings)
+                    BuildTimings.end(timings, "result cache", started)
                 }
 
+                started = BuildTimings.start(timings)
                 CheckCommand.write(found)
                 CheckCommand.write(warnings)
+                BuildTimings.end(timings, "output", started)
                 reported.append(contentsOf: found)
                 reported.append(contentsOf: warnings)
                 failed = failed || !found.isEmpty
             }
 
-            if !(try PackageBuilder.checkTests(workspace, graph, member, &reported)) {
+            if !(try PackageBuilder.checkTests(workspace, graph, member, &reported, timings)) {
                 failed = true
             }
         }
@@ -147,6 +159,7 @@ extension PackageBuilder {
         }
 
         GlobalOptions.status("    Finished checking in \(PackageBuilder.twoPlaces(clock.elapsed.totalMilliseconds))s")
+        timings?.write()
         return 0
     }
 
@@ -155,12 +168,12 @@ extension PackageBuilder {
     /// whether or not a file imports it; what the library's files say was
     /// reported with the library. False when there are errors.
     /// PackageBuilder.CheckTests.
-    static fn checkTests(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ reported: inout String[>..]) throws(PackageError) -> Bool {
+    static fn checkTests(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ reported: inout String[>..], _ timings: BuildTimings? = none) throws(PackageError) -> Bool {
         if PackageBuilder.testFiles(member).isEmpty {
             return true
         }
 
-        let generated = PackageGenerators.run(graph, member.name, dev: true, optimise: false)
+        let generated = PackageGenerators.run(graph, member.name, dev: true, optimise: false, timings: timings)
         CheckCommand.write(generated.errors)
         reported.append(contentsOf: generated.errors)
         if !generated.errors.isEmpty {
@@ -177,7 +190,7 @@ extension PackageBuilder {
             found = hit.errors
             warnings = hit.warnings
         } else {
-            let checked = Pipeline.checkAndLint(trees, member.manifest.lints.configuration, [])
+            let checked = Pipeline.checkAndLint(trees, member.manifest.lints.configuration, [], timings: timings)
             found = checked.errors
             warnings = checked.warnings
             ResultCache.write(cached, key, found, warnings)

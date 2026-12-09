@@ -25,8 +25,10 @@ public struct ByteSequenceReader {
     var offset: Int
     var consumed: Int
 
-    // The segment read from, held here so that a read in it retains nothing.
+    // The segment read from, held here so that a read in it retains nothing,
+    // and where the sequence's bytes in it end.
     var current: U8[>..]
+    var limit: Int
 
     /// The order multi-byte values are read in.
     public var endian: Endian
@@ -39,6 +41,7 @@ public struct ByteSequenceReader {
         offset = sequence.start
         consumed = 0
         current = sequence.segments.isEmpty ? [] : sequence.segments[0]
+        limit = sequence.start + sequence.count < current.count ? sequence.start + sequence.count : current.count
         self.endian = endian
     }
 
@@ -46,7 +49,7 @@ public struct ByteSequenceReader {
     public var position: Int => consumed
 
     /// How many bytes are left to read.
-    public var remaining: Int => sequence.count - consumed
+    public var remaining: Int => sequence.count &- consumed
 
     /// Whether every byte has been read.
     public var isAtEnd: Bool => consumed == sequence.count
@@ -206,6 +209,7 @@ public struct ByteSequenceReader {
 
     // Past 'count' bytes, which are there: into the segments after, as far
     // as they go.
+    @inline(always)
     mutating fn move(_ count: Int) {
         consumed += count
         offset += count
@@ -219,26 +223,46 @@ public struct ByteSequenceReader {
         }
 
         current = sequence.segments[index]
+        let left = offset + remaining
+        limit = left < current.count ? left : current.count
     }
 
-    // The next 'width' bytes, there, as an integer in the reader's order:
-    // one load where they lie in one segment, else byte by byte.
+    // The next 'width' bytes as an integer in the reader's order: where
+    // they lie in the segment read from, one load and the place moved on,
+    // with nothing else to check.
+    @inline(always)
     mutating fn readWord(_ width: Int) throws(ByteReadError) -> U64 {
-        try self.need(width)
-        var value: U64 = 0
-        if width <= current.count - offset {
-            value = width == 2 ? U64(current.readU16(at: offset, endian: endian))
+        if width <= limit &- offset {
+            let value = width == 2 ? U64(current.readU16(at: offset, endian: endian))
                 : width == 4 ? U64(current.readU32(at: offset, endian: endian))
                 : current.readU64(at: offset, endian: endian)
-        } else {
-            for i in 0..<width {
-                let byte = U64(sequence[consumed + i])
-                let shift = endian == .Little ? i * 8 : (width - 1 - i) * 8
-                value |= byte << U64(shift)
+            offset = offset &+ width
+            consumed = consumed &+ width
+            if offset == current.count {
+                self.move(0)
             }
+
+            return value
         }
 
+        try self.need(width)
+        let value = ByteSequenceReader.wordAcross(sequence, consumed, width, endian)
         self.move(width)
+        return value
+    }
+
+    // The same where the bytes are split between two segments, read byte
+    // by byte. Given the sequence, not the reader, so that the reader's
+    // place, which no call is given, stays in registers for the loop.
+    @inline(never)
+    static fn wordAcross(_ sequence: ByteSequence, _ at: Int, _ width: Int, _ endian: Endian) -> U64 {
+        var value: U64 = 0
+        for i in 0..<width {
+            let byte = U64(sequence[at + i])
+            let shift = endian == .Little ? i * 8 : (width - 1 - i) * 8
+            value |= byte << U64(shift)
+        }
+
         return value
     }
 }

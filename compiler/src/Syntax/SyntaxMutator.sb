@@ -1,0 +1,455 @@
+module Compiler.Syntax
+
+// src/Sable.Syntax/SyntaxMutator.cs of v0.9.3: the grammar-aware mutator the
+// compiler's fuzz targets give 'sable fuzz' as their '@fuzz(mutator:)'
+// (compiler/fuzz, #692). Spans are UTF-8 offsets here, as the tree's are;
+// the text is edited as bytes.
+
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+/// A grammar-aware mutator for fuzzing what reads Sable source: it parses
+/// the input and edits whole nodes of its tree — one replaced by another
+/// that can stand where it does, deleted, copied, traded with another, put
+/// inside another, or given up for one inside it — so that most mutants
+/// still parse, and get to the binder and past it, where an edit of bytes
+/// or tokens rarely leaves anything but a syntax error.
+///
+/// It is a function of bytes and a seed, and no more: the shape of
+/// libFuzzer's custom mutator and of '@fuzz(mutator:)'. Its fragments come
+/// from programs given once, the fuzzer's seeds: a mutator is shown one
+/// input and not the corpus.
+///
+/// ```sable
+/// let mutator = SyntaxMutator(["fn f() { a(1); b(2) }"])
+/// let source = "fn g() { c(3) }"
+/// assert(mutator.mutate(source, 1) == mutator.mutate(source, 1))
+/// ```
+public final class SyntaxMutator {
+    /// What can stand where a node of each category and kind does: its
+    /// fragments' texts, by SyntaxMutator.place.
+    var fragments: Dictionary<Int, String[>..]> = [:]
+
+    /// The longest fragment kept: longer ones are programs.
+    static let longestFragment: Int = 600
+
+    /// A mutator whose fragments are the programs' nodes; none given, the
+    /// input's own are what there is.
+    public init(_ programs: String[>..]) {
+        var seen = Set<String>()
+        for program in programs {
+            let bytes = program.utf8Bytes()
+            for piece in SyntaxMutator.pieces(bytes) {
+                if piece.length > SyntaxMutator.longestFragment {
+                    continue
+                }
+
+                let text = SyntaxMutator.text(bytes, piece.start, piece.end)
+                if seen.insert("\(piece.place) \(text)") {
+                    var list = fragments[piece.place] ?? []
+                    list.append(text)
+                    fragments[piece.place] = list
+                }
+            }
+        }
+    }
+
+    /// Another input made of this one, by one edit or a few: always the
+    /// same of the same seed. At most 'longest' bytes; the input itself
+    /// when nothing could be done to it, or what was made is longer.
+    public fn mutate(_ input: U8[:], _ seed: U64, _ longest: Int) -> U8[>..] {
+        let made = mutate(String.fromUtf8Lossy(input), seed).utf8Bytes()
+        return made.count <= longest ? made : input.toArray()
+    }
+
+    /// Another input made of two: a node of the first replaced by, or
+    /// followed by, one of the second that can stand there.
+    public fn crossOver(_ first: U8[:], _ second: U8[:], _ seed: U64, _ longest: Int) -> U8[>..] {
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let text = String.fromUtf8Lossy(first).utf8Bytes()
+        let other = String.fromUtf8Lossy(second).utf8Bytes()
+        var donors: Dictionary<Int, MutatorPiece[>..]> = [:]
+        for piece in SyntaxMutator.pieces(other) {
+            var list = donors[piece.place] ?? []
+            list.append(piece)
+            donors[piece.place] = list
+        }
+
+        var places: MutatorPiece[>..] = []
+        for piece in SyntaxMutator.pieces(text) {
+            if donors[piece.place] != none {
+                places.append(piece)
+            }
+        }
+
+        if places.isEmpty {
+            return first.toArray()
+        }
+
+        let place = places[SyntaxMutator.below(places.count, &random)]
+        let given = donors[place.place]!
+        let donor = given[SyntaxMutator.below(given.count, &random)]
+        let fragment = SyntaxMutator.text(other, donor.start, donor.end)
+        let made = place.repeats && SyntaxMutator.below(2, &random) == 0 ? SyntaxMutator.insert(text, place, fragment) : SyntaxMutator.replace(text, place, fragment)
+        return made.count <= longest ? made : first.toArray()
+    }
+
+    /// The same of text.
+    public fn mutate(_ source: String, _ seed: U64) -> String {
+        var random = SeededRandomNumberGenerator(seed: seed)
+        var text = source.utf8Bytes()
+        var edits = SyntaxMutator.below(4, &random) == 0 ? 2 + SyntaxMutator.below(3, &random) : 1
+        while edits > 0 {
+            text = edit(text, &random)
+            edits -= 1
+        }
+
+        return String.fromUtf8Lossy(text)
+    }
+
+    /// A number in 0..<count, of the generator.
+    static fn below(_ count: Int, _ random: inout SeededRandomNumberGenerator) -> Int => Int.random(in: 0..<count, using: &random)
+
+    fn edit(_ text: U8[>..], _ random: inout SeededRandomNumberGenerator) -> U8[>..] {
+        let pieces = SyntaxMutator.pieces(text)
+        if pieces.isEmpty {
+            // Nothing here: a declaration to begin with.
+            if let first = fragment(SyntaxMutator.place(.Declaration, 0), &random) {
+                var made = text
+                made.append(contentsOf: "\n\(first)\n".utf8Bytes())
+                return made
+            }
+
+            return text
+        }
+
+        // A few tries at an edit that can be made here; then nothing is done.
+        for _ in 0..<8 {
+            let piece = pieces[SyntaxMutator.below(pieces.count, &random)]
+            var made: U8[>..]? = none
+            let choice = SyntaxMutator.below(12, &random)
+            if choice <= 2 {
+                if let with = fragment(piece.place, &random) {
+                    made = SyntaxMutator.replace(text, piece, with)
+                }
+            } else if choice <= 4 {
+                if let own = SyntaxMutator.another(pieces, piece, &random) {
+                    made = SyntaxMutator.replace(text, piece, SyntaxMutator.text(text, own.start, own.end))
+                }
+            } else if choice == 5 {
+                made = SyntaxMutator.delete(text, piece)
+            } else if choice == 6 {
+                if piece.repeats {
+                    made = SyntaxMutator.insert(text, piece, SyntaxMutator.text(text, piece.start, piece.end))
+                }
+            } else if choice == 7 {
+                if piece.repeats, let spliced = fragment(piece.place, &random) {
+                    made = SyntaxMutator.insert(text, piece, spliced)
+                }
+            } else if choice == 8 {
+                if let other = SyntaxMutator.another(pieces, piece, &random) {
+                    made = SyntaxMutator.swap(text, piece, other)
+                }
+            } else if choice == 9 {
+                if let inner = SyntaxMutator.inner(pieces, piece, &random) {
+                    made = SyntaxMutator.replace(text, piece, SyntaxMutator.text(text, inner.start, inner.end))
+                }
+            } else if choice == 10 {
+                if let around = fragment(piece.place, &random) {
+                    made = SyntaxMutator.wrap(text, piece, around, &random)
+                }
+            } else {
+                made = SyntaxMutator.tradeToken(text, piece, &random)
+            }
+
+            if let changed = made, changed != text {
+                return changed
+            }
+        }
+
+        return text
+    }
+
+    fn fragment(_ place: Int, _ random: inout SeededRandomNumberGenerator) -> String? {
+        guard let list = fragments[place], !list.isEmpty else {
+            return none
+        }
+
+        return list[SyntaxMutator.below(list.count, &random)]
+    }
+
+    /// Another piece that can stand where this one does, neither in the other.
+    static fn another(_ pieces: MutatorPiece[>..], _ piece: MutatorPiece, _ random: inout SeededRandomNumberGenerator) -> MutatorPiece? {
+        var others: MutatorPiece[>..] = []
+        for p in pieces {
+            if p.place == piece.place && (p.start >= piece.end || p.end <= piece.start) {
+                others.append(p)
+            }
+        }
+
+        return others.isEmpty ? none : others[SyntaxMutator.below(others.count, &random)]
+    }
+
+    /// One inside this that can stand where it does.
+    static fn inner(_ pieces: MutatorPiece[>..], _ piece: MutatorPiece, _ random: inout SeededRandomNumberGenerator) -> MutatorPiece? {
+        var inside: MutatorPiece[>..] = []
+        for p in pieces {
+            if p.place == piece.place && p.start >= piece.start && p.end <= piece.end && p.length < piece.length {
+                inside.append(p)
+            }
+        }
+
+        return inside.isEmpty ? none : inside[SyntaxMutator.below(inside.count, &random)]
+    }
+
+    /// The bytes from 'start' up to 'end', as text.
+    static fn text(_ bytes: U8[>..], _ start: Int, _ end: Int) -> String => String.fromUtf8Lossy(bytes[start..<end])
+
+    /// The text with 'piece' replaced.
+    static fn replace(_ text: U8[>..], _ piece: MutatorPiece, _ with: String) -> U8[>..] {
+        var made: U8[>..] = []
+        made.append(contentsOf: text[0..<piece.start])
+        made.append(contentsOf: with.utf8Bytes())
+        made.append(contentsOf: text[piece.end..<text.count])
+        return made
+    }
+
+    /// The fragment with one of its own nodes made this one, in its place:
+    /// 'f(x)' around 'a + b', 'f(a + b)'.
+    static fn wrap(_ text: U8[>..], _ piece: MutatorPiece, _ around: String, _ random: inout SeededRandomNumberGenerator) -> U8[>..]? {
+        let aroundBytes = around.utf8Bytes()
+        var inside: MutatorPiece[>..] = []
+        for p in SyntaxMutator.pieces(aroundBytes, parsedAs: piece.category) {
+            if p.place == piece.place && p.length < aroundBytes.count {
+                inside.append(p)
+            }
+        }
+
+        if inside.isEmpty {
+            return none
+        }
+
+        let wrapped = SyntaxMutator.replace(aroundBytes, inside[SyntaxMutator.below(inside.count, &random)], SyntaxMutator.text(text, piece.start, piece.end))
+        return SyntaxMutator.replace(text, piece, String.fromUtf8Lossy(wrapped))
+    }
+
+    static fn swap(_ text: U8[>..], _ one: MutatorPiece, _ other: MutatorPiece) -> U8[>..] {
+        let first = one.start < other.start ? one : other
+        let second = one.start < other.start ? other : one
+        var made: U8[>..] = []
+        made.append(contentsOf: text[0..<first.start])
+        made.append(contentsOf: text[second.start..<second.end])
+        made.append(contentsOf: text[first.end..<second.start])
+        made.append(contentsOf: text[first.start..<first.end])
+        made.append(contentsOf: text[second.end..<text.count])
+        return made
+    }
+
+    static fn insert(_ text: U8[>..], _ after: MutatorPiece, _ inserted: String) -> U8[>..] {
+        var between = "\n"
+        if after.kind == SableKind.Argument.raw || after.kind == SableKind.Parameter.raw || after.kind == SableKind.GenericParameter.raw {
+            between = ", "
+        } else if after.kind == SableKind.Attribute.raw {
+            between = " "
+        }
+
+        var made: U8[>..] = []
+        made.append(contentsOf: text[0..<after.end])
+        made.append(contentsOf: between.utf8Bytes())
+        made.append(contentsOf: inserted.utf8Bytes())
+        made.append(contentsOf: text[after.end..<text.count])
+        return made
+    }
+
+    /// The text without the node, and without the comma after it or, after
+    /// the last, before it.
+    static fn delete(_ text: U8[>..], _ piece: MutatorPiece) -> U8[>..] {
+        let space: U8 = 0x20
+        let tab: U8 = 0x09
+        let comma: U8 = 0x2C
+        var after = piece.end
+        while after < text.count && (text[after] == space || text[after] == tab) {
+            after += 1
+        }
+
+        var made: U8[>..] = []
+        if after < text.count && text[after] == comma {
+            made.append(contentsOf: text[0..<piece.start])
+            var rest = after + 1
+            while rest < text.count && text[rest] == space {
+                rest += 1
+            }
+
+            made.append(contentsOf: text[rest..<text.count])
+            return made
+        }
+
+        var before = piece.start
+        while before > 0 && (text[before - 1] == space || text[before - 1] == tab) {
+            before -= 1
+        }
+
+        made.append(contentsOf: text[0..<(before > 0 && text[before - 1] == comma ? before - 1 : piece.start)])
+        made.append(contentsOf: text[piece.end..<text.count])
+        return made
+    }
+
+    /// One of the node's tokens traded for another of its kind: a name for
+    /// a name, a literal for a literal, an operator for any.
+    static fn tradeToken(_ text: U8[>..], _ piece: MutatorPiece, _ random: inout SeededRandomNumberGenerator) -> U8[>..]? {
+        let root = SyntaxNode(ParsedFile.parse(String.fromUtf8Lossy(text), ParseOptions.host).root)
+        var tokens: (kind: U16, start: Int, end: Int, text: String)[>..] = []
+        for token in root.descendantTokens() {
+            let span = token.span
+            if span.length > 0 {
+                tokens.append((kind: token.kind, start: span.start, end: span.start + span.length, text: token.text))
+            }
+        }
+
+        var inside: (kind: U16, start: Int, end: Int, text: String)[>..] = []
+        for token in tokens {
+            if token.start >= piece.start && token.end <= piece.end {
+                inside.append(token)
+            }
+        }
+
+        if inside.isEmpty {
+            return none
+        }
+
+        let token = inside[SyntaxMutator.below(inside.count, &random)]
+        var kin: String[>..] = []
+        for t in tokens {
+            if t.kind == token.kind && t.text != token.text {
+                kin.append(t.text)
+            }
+        }
+
+        var with: String? = none
+        if !kin.isEmpty {
+            with = kin[SyntaxMutator.below(kin.count, &random)]
+        } else if let kind = SableKind.of(token.kind), kind.text != none {
+            let fixed = TokenDictionary.fixed
+            with = fixed[SyntaxMutator.below(fixed.count, &random)]
+        }
+
+        guard let replacement = with else {
+            return none
+        }
+
+        var made: U8[>..] = []
+        made.append(contentsOf: text[0..<token.start])
+        made.append(contentsOf: replacement.utf8Bytes())
+        made.append(contentsOf: text[token.end..<text.count])
+        return made
+    }
+
+    /// Where a node of the category and kind can stand: two of one place can
+    /// be traded. Every node of a category but Other stands where any of
+    /// its category does; one of Other where one of its kind does.
+    static fn place(_ category: MutatorCategory, _ kind: U16) -> Int {
+        let number = match category {
+            case .Expression  => 1
+            case .Statement   => 2
+            case .Type        => 3
+            case .Pattern     => 4
+            case .Declaration => 5
+            case .Other       => 6
+        }
+
+        return category == .Other ? number * 65536 + Int(kind) : number * 65536
+    }
+
+    /// The nodes of a source that were written: those with text, but the
+    /// file itself, a list's elements in the list's place.
+    static fn pieces(_ source: U8[>..], parsedAs: MutatorCategory = .Declaration) -> MutatorPiece[>..] {
+        let text = String.fromUtf8Lossy(source)
+        let root = match parsedAs {
+            case .Expression => SyntaxNode(Parser.parsePiece(text, as: .Expression, ParseOptions.host).root)
+            case .Statement  => SyntaxNode(Parser.parsePiece(text, as: .Statement, ParseOptions.host).root)
+            case .Type       => SyntaxNode(Parser.parsePiece(text, as: .Type, ParseOptions.host).root)
+            default          => SyntaxNode(ParsedFile.parse(text, ParseOptions.host).root)
+        }
+
+        var pieces: MutatorPiece[>..] = []
+        SyntaxMutator.add(root, 0, source.count, &pieces)
+        return pieces
+    }
+
+    /// The node's children, and theirs: a list's elements as its node's.
+    static fn add(_ node: SyntaxNode, _ depth: Int, _ length: Int, _ pieces: inout MutatorPiece[>..]) {
+        // As deep as any program is: past that, what matters has been seen.
+        if depth > 200 {
+            return
+        }
+
+        for child in node.childNodes {
+            if child.isList {
+                SyntaxMutator.add(child, depth, length, &pieces)
+                continue
+            }
+
+            let span = child.span
+            if span.length > 0 && span.start + span.length <= length {
+                pieces.append(MutatorPiece(category: SyntaxMutator.categoryOf(child), kind: child.kind, start: span.start, length: span.length))
+                SyntaxMutator.add(child, depth + 1, length, &pieces)
+            }
+        }
+    }
+
+    static fn categoryOf(_ node: SyntaxNode) -> MutatorCategory {
+        if ExpressionSyntax.cast(node) != none {
+            return .Expression
+        }
+
+        if StatementSyntax.cast(node) != none {
+            return .Statement
+        }
+
+        if TypeSyntax.cast(node) != none {
+            return .Type
+        }
+
+        if PatternSyntax.cast(node) != none {
+            return .Pattern
+        }
+
+        if DeclarationSyntax.cast(node) != none {
+            return .Declaration
+        }
+
+        return .Other
+    }
+}
+
+/// Where a node can stand: two of one category can be traded.
+enum MutatorCategory {
+    Expression
+    Statement
+    Type
+    Pattern
+    Declaration
+    Other
+}
+
+/// A node: what it is, and where it is, its trivia left out.
+struct MutatorPiece {
+    let category: MutatorCategory
+    let kind: U16
+    let start: Int
+    let length: Int
+
+    var end: Int => start + length
+
+    var place: Int => SyntaxMutator.place(category, kind)
+
+    /// Whether another of its kind can come after it: a statement, a
+    /// declaration, or an element of a list.
+    var repeats: Bool {
+        get {
+            return category == .Statement || category == .Declaration || kind == SableKind.Argument.raw || kind == SableKind.Parameter.raw
+                || kind == SableKind.GenericParameter.raw || kind == SableKind.MatchArm.raw || kind == SableKind.Attribute.raw
+        }
+    }
+}

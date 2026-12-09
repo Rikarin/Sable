@@ -41,7 +41,7 @@ python -I tools/compiler-tests.py                       # tests/compiler: the co
 python -I tools/compiler-tests.py --filter generics     # some of them
 python -I tools/compiler-tests.py --bless <path>        # write a case's expected output again
 python -I tools/library-tests.py Sable.Text             # a module's tests and its doc examples
-$SABLE test compiler/src compiler/tests                 # the compiler's unit tests
+$SABLE test compiler/fuzz compiler/src compiler/tests   # the compiler's unit tests
 $SABLE run examples/01-hello.sb
 ```
 
@@ -50,10 +50,12 @@ The compiler's unit tests, under `compiler/tests/<Layer>/` (`Syntax`,
 `sable` command prints: a function of the compiler called on values, such
 as the SIL verifier on SIL written as text. Each is a `@test` function in a
 file of the module it tests (`module Compiler.SIL`), which sees that
-module's internals: `sable test compiler/src compiler/tests`, run from the
-repository's root, builds the compiler and the tests as one program,
-unoptimised (a few minutes). Not in package mode, whose tests see a
-library's public API alone, and compiler/ is an executable.
+module's internals: `sable test compiler/fuzz compiler/src compiler/tests`,
+run from the repository's root, builds the compiler and the tests as one
+program, unoptimised (a few minutes), and runs the compiler's `@fuzz`
+targets on their seeds as well (compiler/fuzz comes first: its directory
+has them). Not in package mode, whose tests see a library's public API
+alone, and compiler/ is an executable.
 
 [tests/compiler/README.md](tests/compiler/README.md) says how a case is
 written. `--emit sil` and `--emit llvm-ir` print a stage's output instead of
@@ -328,16 +330,21 @@ print what a file lowers to (`sable build <file.sb> --emit sil`).
 ## Fuzzing
 
 `sable fuzz` is the toolchain's own fuzzer, for any package's `@fuzz`
-functions (docs/05 §5.1). The C# compiler's fuzzers (token soup through the
-parser, programs mutated through the front end and the passes, differential
-runs, the package resolver, and their coverage-guided runs) went with it;
-the compiler's own come back as `@fuzz` targets (#692). The repository's
-targets are the library's readers, in
-[tools/fuzz/targets](tools/fuzz/targets) with their seeds and dictionaries
-(`fuzz/<Module.target>/`, `.dict`), and `fromBytes` in
-[tools/fuzz/inline_layout.sb](tools/fuzz/inline_layout.sb), each fuzzed nightly;
-a new reader in the library wants a target and a seed or two there. Locally, as
-with the other fuzzers, keep runs short:
+functions (docs/05 §5.1). The repository's targets are the library's
+readers, in [tools/fuzz/targets](tools/fuzz/targets) with their seeds and
+dictionaries (`fuzz/<Module.target>/`, `.dict`), `fromBytes` in
+[tools/fuzz/inline_layout.sb](tools/fuzz/inline_layout.sb), and the
+compiler's own in [compiler/fuzz](compiler/fuzz) (#692): token soups and any
+source through the parser (`Compiler.Syntax.`), any source through the whole
+front end and the passes (`Main.frontEnd`), both mutated by the
+grammar-aware `SyntaxMutator`, generated programs run several ways that must
+agree (`Main.differential`), and the package resolver (`Main.resolver`).
+The compiler's targets call checks its unit tests share
+(`compiler/tests/<Layer>/`, which run each a fixed few times), so they are
+built with them: `sable fuzz compiler/fuzz compiler/src compiler/tests
+Main.frontEnd`. Each is fuzzed nightly; a new reader in the library wants a
+target and a seed or two. Locally, as with the other fuzzers, keep runs
+short:
 
 ```bash
 export CC=$(brew --prefix llvm)/bin/clang                     # macOS: a clang with libFuzzer

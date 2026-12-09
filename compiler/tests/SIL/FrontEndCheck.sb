@@ -1,0 +1,219 @@
+module Main
+
+// What the front end owes any input (#692): v0.9.3's
+// tests/Sable.SIL.Tests/FrontEndCheck.cs, which the mutation fuzzer
+// (CompilerFuzzTests.sb here) and the coverage-guided one
+// (compiler/fuzz/Compiler.sb) share, so that both hold the compiler to the
+// same thing. In module Main, where the library is (Library.forProgram).
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+/// One source through the parser, the binder and type checker, constant
+/// evaluation and, for what type-checks, lowering to SIL, the verifier and
+/// the passes, the printed SIL read back, async lowering and the
+/// optimising passes. Every stage returns, with diagnostics or with none;
+/// a program that type-checks and lowers with nothing to say lowers to SIL
+/// the verifier accepts, before and after the passes, that prints as text
+/// that reads back as itself, and that async lowering and the optimising
+/// passes keep verified.
+public struct FrontEndCheck {
+    /// The source checked: what it reached, as features — the kinds of
+    /// node in its tree, the diagnostics reported, and how far down the
+    /// pipeline it got ('stage:type-checked', 'stage:lowered',
+    /// 'stage:verified', 'stage:round-tripped', 'stage:async-lowered',
+    /// 'stage:optimised') — and the promise it broke, if one.
+    public static fn compile(_ source: String) -> (features: Set<String>, broken: String?) {
+        var features = Set<String>()
+        let host = NativeTarget.host
+        let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set<String>(["DEBUG"]))
+        let tree = SourceFile("fuzz.sb", ParsedFile.parse(source, options))
+        if tree.root.fullText != source {
+            return (features: features, broken: "the tree does not give back its text")
+        }
+
+        for node in tree.root.descendantNodes() {
+            features.insert(SyntaxDump.kindName(node.kind))
+        }
+
+        // The source's own diagnostics first: its bodies, and the program's
+        // declarations and signatures. The library's bodies are most of the
+        // program, and are checked only for a source with no error of its
+        // own, which goes on.
+        var files: SourceFile[>..] = [tree]
+        files.append(contentsOf: Library.forProgram([tree], options))
+        let compilation = Compilation(files, options)
+        let model = compilation.getSemanticModel(tree)
+        var own = model.getDiagnostics()
+        own.append(contentsOf: compilation.getDiagnostics())
+        var failed = false
+        for diagnostic in own {
+            features.insert(diagnostic.id)
+            failed = failed || diagnostic.severity == .Error
+        }
+
+        // The semantic model is what the editor asks, of broken code above all.
+        for node in tree.root.descendantNodes() {
+            _ = model.getSymbolOf(node)
+        }
+
+        if failed {
+            return (features: features, broken: none)
+        }
+
+        // Everything, as a build checks it before lowering: the library's
+        // bodies too, until they are known to check cleanly with a program
+        // that cannot change that (LibraryCheck), and what the source
+        // declares can reach into them.
+        let check = LibraryCheck.checkFor(compilation, [tree])
+        let standard = check?.skipped
+        let checkedWhole = check != none && standard == none
+        let all = standard.map({ skipped in
+            compilation.getAllDiagnosticsByFile(bodiesOf: { !skipped($0) })
+        }) ?? compilation.getAllDiagnosticsByFile()
+
+        for (diagnostic, _) in all {
+            features.insert(diagnostic.id)
+            failed = failed || diagnostic.severity == .Error
+        }
+
+        if failed {
+            return (features: features, broken: none)
+        }
+
+        if checkedWhole {
+            check?.passed()
+        }
+
+        features.insert("stage:type-checked")
+        for (diagnostic, _) in SilGen.evaluateConstants(compilation) {
+            features.insert("const:\(diagnostic.id)")
+        }
+
+        // Lowered as a build lowers it: the library on demand, what the
+        // program reaches of it.
+        let (silModule, lowering) = SilGen.lowerByFile(compilation, onDemand: standard)
+        for (diagnostic, _) in lowering {
+            features.insert("sil:\(diagnostic.id)")
+        }
+
+        if !lowering.isEmpty {
+            return (features: features, broken: none)
+        }
+
+        features.insert("stage:lowered")
+        if let problems = FrontEndCheck.unverified(silModule, "lowering") {
+            return (features: features, broken: problems)
+        }
+
+        SilPassManager.removeUnreachable(silModule)
+
+        // As lowered, for the optimising passes below: read back from its
+        // text, a copy of the module the printer and the parser must agree on.
+        let lowered = SilPrinter.print(silModule)
+        do {
+            try SilPassManager.run(silModule, SilPassManager.defaultPasses)
+        } catch {
+            return (features: features, broken: "the passes failed: \(error.message)")
+        }
+
+        if let problems = FrontEndCheck.unverified(silModule, "the passes") {
+            return (features: features, broken: problems)
+        }
+
+        features.insert("stage:verified")
+
+        // The printed SIL reads back as itself: what a .sil test is written
+        // in, and what '--emit sil' shows.
+        if let problem = FrontEndCheck.roundTrip(silModule, "after the passes") {
+            return (features: features, broken: problem)
+        }
+
+        features.insert("stage:round-tripped")
+
+        // Async functions become coroutines and generators' frames are
+        // spilled before code is generated or interpreted: the module must
+        // still verify, and still print and read back.
+        AsyncLowering.run(silModule)
+        if let problems = FrontEndCheck.unverified(silModule, "async lowering") {
+            return (features: features, broken: problems)
+        }
+
+        if let problem = FrontEndCheck.roundTrip(silModule, "after async lowering") {
+            return (features: features, broken: problem)
+        }
+
+        features.insert("stage:async-lowered")
+
+        // What an optimised build runs on the module as lowered.
+        var optimised: SilModule
+        do {
+            optimised = try SilParser.parse(lowered)
+        } catch {
+            return (features: features, broken: "the SIL as lowered does not read back: \(error.message)\n\(FrontEndCheck.around(lowered, error.line))")
+        }
+
+        do {
+            try SilPassManager.run(optimised, SilPassManager.optimisingPasses)
+        } catch {
+            return (features: features, broken: "the optimising passes failed: \(error.message)")
+        }
+
+        if let problems = FrontEndCheck.unverified(optimised, "the optimising passes") {
+            return (features: features, broken: problems)
+        }
+
+        features.insert("stage:optimised")
+        return (features: features, broken: none)
+    }
+
+    /// What the verifier says of the module after 'what', or none.
+    static fn unverified(_ silModule: SilModule, _ what: String) -> String? {
+        let problems = SilVerifier.verify(silModule)
+        return problems.isEmpty ? none : "\(what) made SIL the verifier rejects:\n\(problems.joined(separator: "\n"))"
+    }
+
+    /// Whether the module's text reads back as a module that prints as the
+    /// same text: what is wrong if not.
+    static fn roundTrip(_ silModule: SilModule, _ when: String) -> String? {
+        let printed = SilPrinter.print(silModule)
+        var reparsed: SilModule
+        do {
+            reparsed = try SilParser.parse(printed)
+        } catch {
+            return "the SIL printed \(when) does not read back: \(error.message)\n\(FrontEndCheck.around(printed, error.line))"
+        }
+
+        let again = SilPrinter.print(reparsed)
+        if again == printed {
+            return none
+        }
+
+        let lines = printed.split("\n")
+        let other = again.split("\n")
+        var at = 0
+        while at < lines.count && at < other.count && lines[at] == other[at] {
+            at += 1
+        }
+
+        let wrote = at < lines.count ? lines[at] : "(the end)"
+        let read = at < other.count ? other[at] : "(the end)"
+        return "the SIL printed \(when) reads back as different SIL, from line \(at + 1):\nprinted:   \(wrote)\nread back: \(read)"
+    }
+
+    /// A few lines of the text around a line, numbered.
+    static fn around(_ text: String, _ line: Int) -> String {
+        let lines = text.split("\n")
+        var shown: String[>..] = []
+        for i in 0..<lines.count where i + 1 >= line - 3 && i + 1 <= line + 3 {
+            shown.append("\(i + 1): \(lines[i])")
+        }
+
+        return shown.joined(separator: "\n")
+    }
+}

@@ -1,0 +1,78 @@
+module Main
+
+// Differential fuzzing, a fixed few cases (#692): DifferentialFuzzTests of
+// v0.9.3's tests/Sable.CodeGen.Tests. Generated programs
+// (ProgramGenerator.sb) run in the interpreter as lowered, through the
+// optimising passes, and natively, must agree; what is found is not a crash
+// but a wrong answer. The long runs are 'sable fuzz''s, of the targets
+// Main.differentialRun and Main.differentialTypeCheck
+// (compiler/fuzz/Driver.sb). Run from the repository's root with
+//
+//     sable test compiler/fuzz compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Testing
+
+/// What is wrong with the generated program as type-checked: its errors.
+public fn generatedProgramErrors(_ source: String) -> String[>..] {
+    let host = NativeTarget.host
+    let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set<String>(["DEBUG"]))
+    let tree = SourceFile("generated.sb", ParsedFile.parse(source, options))
+    var files: SourceFile[>..] = [tree]
+    files.append(contentsOf: Library.forProgram([tree], options))
+    let compilation = Compilation(files, options)
+    var errors: String[>..] = []
+    for diagnostic in compilation.getSemanticModel(tree).getDiagnostics() where diagnostic.severity == .Error {
+        errors.append("error[\(diagnostic.id)]: \(diagnostic.message)")
+    }
+
+    return errors
+}
+
+/// Generated programs type-check, whatever the bytes: one that did not
+/// would compare nothing.
+@test
+fn everyGeneratedProgramTypeChecks() {
+    for i in 0..<40 {
+        let source = ProgramGenerator.generate(ProgramGenerator.choices(U64(1 + i), 20 + i * 37 % 800))
+        let errors = generatedProgramErrors(source)
+        if !errors.isEmpty {
+            fail("case \(i):\n\(errors.prefix(12).joined(separator: "\n"))\nthe program:\n\(source)")
+            return
+        }
+    }
+}
+
+/// In the interpreter alone: as lowered and through the optimising passes.
+@test
+fn theInterpretersAgree() {
+    var ran = 0
+    for i in 0..<4 {
+        let choices = ProgramGenerator.choices(U64(2 + i))
+        let (outcome, problem) = DifferentialCheck.check(ProgramGenerator.generate(choices))
+        if let wrong = problem {
+            fail("case \(i): \(wrong)")
+            return
+        }
+
+        ran += outcome == none ? 0 : 1
+    }
+
+    expect(ran > 0, "every program ran too long to compare")
+}
+
+/// Natively, at -O0 and -O3, against the interpreter.
+@test
+fn nativeCodeAgrees() throws {
+    try skip(if: !NativeBuild.isAvailable(), "no C compiler to build with")
+    for i in 0..<2 {
+        let choices = ProgramGenerator.choices(U64(3 + i))
+        if let wrong = DifferentialCheck.checkNative(ProgramGenerator.generate(choices)).problem {
+            fail("case \(i): \(wrong)")
+            return
+        }
+    }
+}

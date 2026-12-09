@@ -1,0 +1,197 @@
+module Compiler.Syntax
+
+// What the compiler's fuzzers start from and how they build their inputs
+// (#692): the single-file programs of the repository, which the mutator
+// takes its fragments from and the fuzz targets their seeds, and the
+// random soups of tokens the parser is given. The tests here and the
+// '@fuzz' targets of compiler/fuzz share them: the C#'s
+// tests/Sable.Syntax.Tests/Fuzzing.cs and the soups of ParserRecoveryTests.cs
+// of v0.9.3.
+
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+let corpusPrograms: (path: String, text: String)[>..] = #embed(directory: "../../../tests/corpus", matching: "*.sb")
+let wholePrograms: (path: String, text: String)[>..] = #embed(directory: "../../../tests/programs", matching: "*.sb")
+let negativePrograms: (path: String, text: String)[>..] = #embed(directory: "../../../tests/negative", matching: "*.sb")
+let examplePrograms: (path: String, text: String)[>..] = #embed(directory: "../../../examples", matching: "*.sb")
+var madeMutator: SyntaxMutator? = none
+
+/// The programs the fuzzers start from.
+public struct FuzzSeeds {
+    /// tests/corpus, in the order of their names: what the mutator's tests
+    /// mutate.
+    public static var corpus: String[>..] => FuzzSeeds.texts(corpusPrograms)
+
+    /// Every single-file program in the repository (tests/corpus,
+    /// tests/programs, tests/negative and examples): what a mutant is cut
+    /// from, so that syntax none of them uses is syntax the fuzzers never
+    /// write (FuzzSeedTests).
+    public static var all: String[>..] {
+        get {
+            var all = FuzzSeeds.texts(corpusPrograms)
+            all.append(contentsOf: FuzzSeeds.texts(wholePrograms))
+            all.append(contentsOf: FuzzSeeds.texts(negativePrograms))
+            all.append(contentsOf: FuzzSeeds.texts(examplePrograms))
+            return all
+        }
+    }
+
+    /// The mutator whose fragments are every seed's, made the first time
+    /// it is asked for: a fuzz target's mutator is called for each input.
+    public static var mutator: SyntaxMutator {
+        get {
+            if let made = madeMutator {
+                return made
+            }
+
+            let made = SyntaxMutator(FuzzSeeds.all)
+            madeMutator = made
+            return made
+        }
+    }
+
+    /// The same, each with its path from the repository's root.
+    public static var files: (path: String, text: String)[>..] {
+        get {
+            var all: (path: String, text: String)[>..] = []
+            for (directory, files) in [("tests/corpus", corpusPrograms), ("tests/programs", wholePrograms), ("tests/negative", negativePrograms), ("examples", examplePrograms)] {
+                var sorted = files
+                sorted.sort(by: { $0.path < $1.path })
+                for file in sorted {
+                    all.append((path: "\(directory)/\(file.path)", text: file.text))
+                }
+            }
+
+            return all
+        }
+    }
+
+    static fn texts(_ files: (path: String, text: String)[>..]) -> String[>..] {
+        var sorted = files
+        sorted.sort(by: { $0.path < $1.path })
+        return sorted.map({ $0.text })
+    }
+}
+
+/// Random sources of tokens for the parser: each a few pieces in a row,
+/// with spaces between or not, which it must parse back into their text,
+/// and end.
+public struct ParserSoup {
+    /// What a statement is made of.
+    public static let statementPieces: String[>..] = [
+        "{", "}", "(", ")", "[", "]", "let", "var", "if", "else", "guard", "while",
+        "for", "in", "match", "case", "default", "=>", "return", "break", "defer",
+        "do", "catch", "region", "a", "1", "\"s\"", "+", ".", ",", ":", ";", "_",
+        "where", "is", "as", "...", "|", "self", "try", "using", "switch",
+    ]
+
+    /// What a file is made of.
+    public static let filePieces: String[>..] = [
+        "module", "import", "fn", "struct", "class", "protocol", "union", "enum",
+        "extension", "alias", "const", "public", "private", "static", "open", "@",
+        "attr", "{", "}", "(", ")", "<", ">", "[", "]", ":", ",", ".", "=", "=>",
+        "->", "where", "let", "var", "get", "set", "init", "deinit", "subscript",
+        "operator", "+", "A", "B", "1", "\"s\"", "inout", "throws", "async", "...",
+    ]
+
+    /// What an expression and a type are made of.
+    public static let tokenPieces: String[>..] = [
+        "a", "1", "\"s\"", "+", "-", "*", "(", ")", "[", "]", "{", "}", ",", ":",
+        ".", "?", "??", "<", ">", "as", "is", "try", "await", "&", "|", "=>",
+        "..<", "...", "!", "#", "@", "some", "any", "ref", "self",
+    ]
+
+    /// Every token kind the parser treats specially, mixed with newlines:
+    /// those the lexer's tables cannot give (literals, comments,
+    /// directives, interpolation), and every keyword and fixed-text token
+    /// from those tables.
+    public static var widePieces: String[>..] {
+        get {
+            var pieces: String[>..] = [
+                "fn", "struct", "let", "var", "if", "match", "case", "{", "}", "(", ")", "[", "]",
+                "<", ">", ">>", ">=", "?", "??", "!", "&", "&<u32>", "\\", "\\(", ".self", "self",
+                "Self", ".", "..", "...", "..<", "->", "=>", "=", "==", ",", ":", ";", "@", "#if",
+                "#endif", "a", "List", "Int", "1", "0x1F", "\"s\"", "\"\\(x)\"", "/*", "*/", "//c",
+                "\n", "\n", " ", "try", "await", "some", "any", "is", "as", "$0", "in",
+            ]
+            pieces.append(contentsOf: TokenDictionary.fixed)
+            return pieces
+        }
+    }
+
+    /// The source the choices make: fewer than 'longest' pieces, each
+    /// chosen by a byte and followed by a space, or, not 'spaced', by one
+    /// when the byte after it says so two times in three.
+    public static fn soup(_ choices: U8[:], _ pieces: String[:], _ longest: Int, spaced: Bool = true) -> String {
+        let text = TextBuilder()
+        var at = 0
+        var count = 0
+        while at < choices.count && count < longest - 1 {
+            text.append(pieces[Int(choices[at]) % pieces.count])
+            at += 1
+            count += 1
+            if spaced {
+                text.append(" ")
+            } else if at < choices.count {
+                if Int(choices[at]) % 3 > 0 {
+                    text.append(" ")
+                }
+
+                at += 1
+            }
+        }
+
+        return text.build()
+    }
+
+    /// Choices for a soup at random: a length below 'longest', and a byte
+    /// for each piece and each space.
+    public static fn choices(_ random: inout SeededRandomNumberGenerator, _ longest: Int) -> U8[>..] {
+        var choices: U8[>..] = []
+        for _ in 0..<(2 * Int.random(in: 1..<longest, using: &random)) {
+            choices.append(U8.random(in: 0...255, using: &random))
+        }
+
+        return choices
+    }
+
+    /// What is wrong with how the source parses as a file, a statement, an
+    /// expression and a type, as 'ways' says: none when each gives back
+    /// its text.
+    public static fn roundTripFailure(_ source: String, file: Bool = true, statement: Bool = true, expression: Bool = true, type: Bool = true) -> String? {
+        if file {
+            let parsed = ParsedFile.parse(source, ParseOptions.host).root.fullText
+            if parsed != source {
+                return ParserSoup.failure("a file", source, parsed)
+            }
+        }
+
+        var pieces: (piece: SourcePiece, name: String)[>..] = []
+        if statement {
+            pieces.append((piece: .Statement, name: "a statement"))
+        }
+
+        if expression {
+            pieces.append((piece: .Expression, name: "an expression"))
+        }
+
+        if type {
+            pieces.append((piece: .Type, name: "a type"))
+        }
+
+        for (piece, name) in pieces {
+            let parsed = Parser.parsePiece(source, as: piece, ParseOptions.host).fullText
+            if parsed != source {
+                return ParserSoup.failure(name, source, parsed)
+            }
+        }
+
+        return none
+    }
+
+    static fn failure(_ what: String, _ source: String, _ parsed: String) -> String {
+        return "parsed as \(what), the source does not round-trip\n  source: \(source:?)\n  tree:   \(parsed:?)"
+    }
+}

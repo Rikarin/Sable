@@ -265,8 +265,9 @@ neither yet. (`compiler/src/SIL/CallProfile.sb`, and the runtime's
 `sable fuzz` fuzzes a `@fuzz` function — one that takes the fuzzer's bytes,
 `U8[:]`, or up to four values made of them, and fails by trapping or throwing
 (S3104 says what else it may not be) — of the package (its library, `tests/`
-and `benches/`) or of the files named (a directory is those in it). The program
-is built as a library: the compiler writes a harness whose `@export` functions
+and `benches/`) or of the files named (a directory is every file under it, as
+for `sable test`; the first file's directory has the seeds and `target/`). The
+program is built as a library: the compiler writes a harness whose `@export` functions
 take an input a byte at a time and run the target on it, and a C shim is
 libFuzzer's entry point. clang compiles the IR, the runtime and the shim with
 `-fsanitize=fuzzer,address,undefined`: SanitizerCoverage counts every edge of
@@ -302,10 +303,10 @@ reads its source. `@fuzz(mutator: f)` names a function of the module,
 `f(_ input: U8[:], _ seed: U64) -> U8[>..]`, that makes another input of one:
 three inputs in four are its, the others libFuzzer's own. The mutator for Sable
 source edits whole nodes of the syntax tree — replaces one by another that can
-stand there, deletes, copies, trades, wraps or unwraps it — and was written in
-the C# compiler (`SyntaxMutator`): a function of an input and a seed and
-nothing else, so that the compiler written in Sable has it as a
-`@fuzz(mutator:)` function, with the compiler's other fuzzers (#692).
+stand there, deletes, copies, trades, wraps or unwraps it — is the
+compiler's `SyntaxMutator` (`compiler/src/Syntax/SyntaxMutator.sb`): a
+function of an input and a seed and nothing else, which the compiler's own
+targets (`compiler/fuzz`, #692) have as their `@fuzz(mutator:)`.
 
 *Sanitizers.* AddressSanitizer instruments the Sable code as well as the C:
 each function of the program's IR is marked `sanitize_address`, and the

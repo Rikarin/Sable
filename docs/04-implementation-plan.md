@@ -3735,6 +3735,12 @@ unspecialised, and the library's interface against its source. The self-hosted
 compiler against this one is the pair to add when there are both. The C# fuzz
 jobs (parser, compiler, differential, resolver, coverage-guided) go when the
 compiler they fuzz does.
+They went with it, and came back as the compiler's `@fuzz` targets
+(`compiler/fuzz`, #692): the mutator is `compiler/src/Syntax/SyntaxMutator.sb`,
+and the differential checks compare the interpreter as lowered, through the
+optimising passes, and native code at `-O0` and `-O3`; generics
+unspecialised went with `GenericsMode` (#651), and the port has no compile
+of one file against the library's interface to compare with.
 
 ### Exit criteria
 - [ ] Stage 6 fixed point reached

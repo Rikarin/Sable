@@ -1,0 +1,163 @@
+module Compiler.Syntax
+
+// The grammar-aware mutator and the token dictionary (Syntax/SyntaxMutator.sb,
+// Syntax/TokenDictionary.sb): SyntaxMutatorTests of v0.9.3's
+// tests/Sable.Syntax.Tests, test for test (#692). Run from the repository's
+// root with
+//
+//     sable test compiler/fuzz compiler/src compiler/tests
+
+import Sable.Collections
+import Sable.Syntax
+import Sable.Testing
+import Sable.Text
+
+/// The mutator of the corpus's programs, as the C#'s tests had it.
+fn corpusMutator() -> SyntaxMutator => SyntaxMutator(FuzzSeeds.corpus)
+
+/// How many errors the source has, parsed as a file.
+fn syntaxErrors(_ source: String) -> Int {
+    var count = 0
+    for diagnostic in ParsedFile.parse(source, ParseOptions.host).diagnostics where diagnostic.severity == .Error {
+        count += 1
+    }
+
+    return count
+}
+
+/// The point of it: edits of whole nodes leave most mutants without a
+/// syntax error, all of them different.
+@test
+fn mostMutantsParse() {
+    let mutator = corpusMutator()
+    var mutants = 0
+    var clean = 0
+    var changed = 0
+    for program in FuzzSeeds.corpus where program.utf8Count < 8000 {
+        for seed in 0..<12 {
+            let mutant = mutator.mutate(program, U64(seed))
+            expect(ParsedFile.parse(mutant, ParseOptions.host).root.fullText == mutant, "a mutant does not round-trip: \(mutant:?)")
+            mutants += 1
+            changed += mutant != program ? 1 : 0
+            clean += syntaxErrors(mutant) == 0 ? 1 : 0
+        }
+    }
+
+    expect(changed > mutants * 95 / 100, "\(changed) of \(mutants) mutants are changed")
+    expect(clean > mutants * 55 / 100, "\(clean) of \(mutants) mutants parse without an error")
+}
+
+@test
+fn aMutantIsItsSeeds() {
+    let mutator = corpusMutator()
+    let programs = FuzzSeeds.corpus
+    let input = programs[0].utf8Bytes()
+    expect(mutator.mutate(input, 7, 100_000) == mutator.mutate(input, 7, 100_000))
+    var distinct = Set<String>()
+    for seed in 0..<20 {
+        distinct.insert(String.fromUtf8Lossy(mutator.mutate(input, U64(seed), 100_000)))
+    }
+
+    expect(distinct.count > 15, "\(distinct.count) different mutants of 20 seeds")
+    let other = programs[1].utf8Bytes()
+    expect(mutator.crossOver(input, other, 3, 100_000) == mutator.crossOver(input, other, 3, 100_000))
+    expect(mutator.crossOver(input, other, 3, 100_000) != input)
+}
+
+/// It is given whatever a fuzzer has: no text at all, half a program, bytes
+/// that are not UTF-8.
+@test
+fn anyInputIsMutatedWithinItsLength() {
+    let mutator = corpusMutator()
+    var inputs: U8[>..][>..] = [[], "\n".utf8Bytes(), [0xFF, 0xFE, 0], "fn f( {".utf8Bytes(), "let x = \"\\(a".utf8Bytes(), "\u{1F600}é".utf8Bytes(), "#if os(linux)\nfn f() {}\n".utf8Bytes()]
+    var random = SeededRandomNumberGenerator(seed: 20261125)
+    for _ in 0..<40 {
+        var bytes: U8[>..] = []
+        for _ in 0..<Int.random(in: 0..<64, using: &random) {
+            bytes.append(U8.random(in: 0...255, using: &random))
+        }
+
+        inputs.append(bytes)
+    }
+
+    let partner = "fn f( {".utf8Bytes()
+    for input in inputs {
+        let most = input.count > 200 ? input.count : 200
+        for seed in 0..<10 {
+            expect(mutator.mutate(input, U64(seed), 200).count <= most)
+            expect(mutator.crossOver(input, partner, U64(seed), 200).count <= most)
+        }
+    }
+
+    // With no programs, the input's own nodes are what there is.
+    let source = "fn f() { a(1); b(2) }"
+    expect(SyntaxMutator([]).mutate(source, 5) != source)
+}
+
+/// Every keyword and operator of the lexer's is in the dictionary, and it
+/// reads as libFuzzer's does.
+@test
+fn theDictionaryIsTheLexers() {
+    var every = Set<String>()
+    for text in SyntaxFacts.keywordTexts where !text.isEmpty {
+        every.insert(text)
+    }
+
+    var raw: U16 = 0
+    while raw < 4096 {
+        if let kind = SableKind.of(raw), let text = kind.text, !text.isEmpty {
+            every.insert(text)
+        }
+
+        raw += 1
+    }
+
+    var sorted: String[>..] = []
+    for text in every {
+        sorted.append(text)
+    }
+
+    sorted.sort()
+    expect(TokenDictionary.fixed == sorted)
+    let tokens = TokenDictionary.tokens
+    for token in ["fn", "match", "\\", "_", "..<", "=>", "where"] {
+        expect(tokens.contains(token), "the dictionary has no '\(token)'")
+    }
+
+    let lines = TokenDictionary.libFuzzer(["a\"b\\\né", "fn"]).split("\n")
+    expect(lines[0] == "\"a\\x22b\\x5C\\x0A\\xC3\\xA9\"", lines[0])
+    expect(lines[1] == "\"fn\"", lines[1])
+    for line in TokenDictionary.libFuzzer(tokens).split("\n") where !line.isEmpty {
+        expect(dictionaryLine(line), "not a dictionary line: \(line)")
+    }
+}
+
+/// Whether the line is one entry of a libFuzzer dictionary as written: in
+/// quotes, every byte printable ASCII but the quote and the backslash, or
+/// '\xNN' in capitals.
+fn dictionaryLine(_ line: String) -> Bool {
+    let bytes = line.utf8Bytes()
+    if bytes.count < 3 || bytes[0] != 0x22 || bytes[bytes.count - 1] != 0x22 {
+        return false
+    }
+
+    var at = 1
+    while at < bytes.count - 1 {
+        let byte = bytes[at]
+        if byte == 0x5C {
+            if at + 3 >= bytes.count || bytes[at + 1] != 0x78 || !upperHex(bytes[at + 2]) || !upperHex(bytes[at + 3]) {
+                return false
+            }
+
+            at += 4
+        } else if byte < 0x20 || byte > 0x7E || byte == 0x22 {
+            return false
+        } else {
+            at += 1
+        }
+    }
+
+    return true
+}
+
+fn upperHex(_ byte: U8) -> Bool => (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x46)

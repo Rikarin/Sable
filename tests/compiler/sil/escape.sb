@@ -185,3 +185,131 @@ fn main() {
 //@ run: dump sil
 //@ view: sil sil:M.local sil:M.returned sil:M.passedOn sil:M.keptFromTurnToTurn sil:M.inALoop sil:M.sumClosures sil:M.kept sil:M.localArrays sil:M.returnedArray sil:M.build sil:M.escaping sil:M.buildTree M.Node
 //@ check: clean
+//=== held-and-filled
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//@ check: clean
+// #710: what PromoteToStack follows beyond the frame's own values.
+// - An object stored in a field of an object made here, of a class with no
+//   deinit, goes where that object goes (optimised, the initialisers
+//   inlined, so that the store is seen): M.pair's two alloc_refs are both
+//   '[stack]'; M.innerKept's inner one is not, its field read out and
+//   stored in a global; nor is M.handedOn's, its holder handed to a call,
+//   which could take it out; nor M.withDeinit's, whose holder's deinit
+//   could. pair = 3, innerKept = 2, handedOn = 6, withDeinit = 8.
+// - An empty array filled where it is kept is made in the frame, as a
+//   literal of no elements is, its header there: M.filled's and M.counted's
+//   'array_empty' are 'array_literal_stack'; M.returnedFilled's is not.
+//   filled(4) = 6, counted = 5, returnedFilled(3) = 3.
+// - One of objects, appended to a counted number of times, is its elements
+//   alone in the frame, released in a loop as it goes (whose blocks the
+//   releases add to): countedNodes = 7.
+module M
+final class Node {
+    var value: Int
+    var next: Node?
+    init(_ value: Int, _ next: Node?) {
+        self.value = value
+        self.next = next
+    }
+}
+
+final class Noisy {
+    var inner: Node?
+    init(_ inner: Node?) { self.inner = inner }
+    deinit { print("noisy goes") }
+}
+
+var kept: Node? = none
+
+fn pair() -> Int {
+    let a = Node(1, none)
+    let b = Node(2, a)
+    return b.value + (b.next?.value ?? 0)
+}
+
+fn innerKept() -> Int {
+    let a = Node(1, none)
+    let b = Node(2, a)
+    kept = b.next
+    return b.value
+}
+
+@inline(never)
+fn handed(_ n: Node) -> Int {
+    return n.next?.value ?? 0
+}
+
+fn handedOn() -> Int {
+    let a = Node(6, none)
+    let b = Node(7, a)
+    return handed(b)
+}
+
+fn withDeinit() -> Int {
+    let a = Node(8, none)
+    let n = Noisy(a)
+    return n.inner?.value ?? 0
+}
+
+fn filled(_ n: Int) -> Int {
+    var xs: Int[>..] = []
+    for i in 0..<n {
+        xs.append(i)
+    }
+
+    var total = 0
+    for x in xs {
+        total += x
+    }
+
+    return total
+}
+
+fn counted() -> Int {
+    var xs: Int[>..] = []
+    xs.append(1)
+    xs.append(2)
+    return xs[0] + xs[1] + xs.count
+}
+
+fn countedNodes() -> Int {
+    var nodes: Node[>..] = []
+    nodes.append(Node(3, none))
+    nodes.append(Node(4, none))
+    return nodes[0].value + nodes[1].value
+}
+
+fn returnedFilled(_ n: Int) -> Int[>..] {
+    var xs: Int[>..] = []
+    for i in 0..<n {
+        xs.append(i)
+    }
+
+    return xs
+}
+
+fn main() {
+    print("pair = \(pair())")
+    print("innerKept = \(innerKept())")
+    kept = none
+    print("handedOn = \(handedOn())")
+    print("withDeinit = \(withDeinit())")
+    print("filled(4) = \(filled(4))")
+    print("counted = \(counted())")
+    print("countedNodes = \(countedNodes())")
+    print("returnedFilled(3) = \(returnedFilled(3).count)")
+}
+
+//=== held-and-filled-sil
+//@ source: held-and-filled
+//@ run: dump sil -O
+//@ view: grep ^sil @M\.|alloc_ref|"array_empty"|"array_literal_stack"
+//@ check: clean
+//=== held-and-filled-trace
+//@ source: held-and-filled
+//@ run: dump sil -O
+//@ env: SABLE_PROMOTE_TRACE=1
+//@ view: grep not.promoted
+// SABLE_PROMOTE_TRACE names each allocation left on the heap and why.

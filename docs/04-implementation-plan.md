@@ -807,10 +807,18 @@ A value escapes if it, or a copy, may be returned, thrown, stored anywhere
 but a local slot, put inside another value, captured, held weakly, or
 passed to a parameter that escapes or to a callee not known here; which
 parameters escape is a per-function summary computed for the module to a
-fixed point. A class's allocating initialiser is made where it is called,
+fixed point. An optional holding it is followed as it is, and so is an
+object made here that it is stored in, of a class with no deinit (#710):
+the object, and what is loaded from its fields, go where the value goes,
+and the object may not be handed to a call or a builtin, which could take
+the value out, nor be stored in another such object, so that none can come
+round to hold itself. `SABLE_PROMOTE_TRACE=1` writes each allocation left
+on the heap and the first reason it escapes. A class's allocating initialiser is made where it is called,
 so the caller owns the allocation; then `alloc_ref [stack]`,
 `inline_new_stack` and `array_literal_stack` put what does not escape in
-the frame. Made in a loop, it is promoted when it is gone before the loop
+the frame. An empty array appended to or given room where it is kept is
+made there as a literal of no elements: its header in the frame, its
+elements on the heap once it grows past the room it was given. Made in a loop, it is promoted when it is gone before the loop
 comes round, however many blocks the body has: every value holding it is
 made where the allocation's block dominates (or made and gone in one
 block), and each local slot holding it is emptied of it on every path back

@@ -9,6 +9,8 @@ module Compiler.SIL
 // HashSet<SilValue> holders' is returned beside the answer.
 
 import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
 
 /// docs/04 §3.7: a class instance or an inline block that does not escape
 /// the frame that made it is made on the stack — no allocation, no free.
@@ -19,7 +21,9 @@ import Sable.Collections
 /// passed to a parameter that escapes, or to a callee not known here. Which
 /// parameters escape is a summary per function, computed for the whole
 /// module to a fixed point — the same shape of summary root inference
-/// keeps (docs/04 §3.3), so recursion converges.
+/// keeps (docs/04 §3.3), so recursion converges. An optional holding it, and
+/// an object made here that it is stored in (escapesThrough), are followed
+/// as it is (#710).
 ///
 /// One nothing copies is not counted (uncount), and one of those nothing
 /// reads the header of is made without it (StackHeaders); one copied keeps
@@ -60,7 +64,17 @@ public final class PromoteToStack: SilPass {
         for block in function.blocks {
             let inLoop = PromoteToStack.inLoop(block)
             for instruction in block.instructions {
-                if let alloc = instruction as? AllocRefInst, !alloc.onStack, !alloc.classType.isCoroutineFrame, !alloc.classType.isLaidOutAtRunTime {
+                if let alloc = instruction as? AllocRefInst, !alloc.onStack {
+                    if alloc.classType.isCoroutineFrame {
+                        PromoteToStack.trace(alloc, "an async function's frame")
+                        continue
+                    }
+
+                    if alloc.classType.isLaidOutAtRunTime {
+                        PromoteToStack.trace(alloc, "laid out at run time")
+                        continue
+                    }
+
                     let found = PromoteToStack.promotable(alloc, inLoop, uses, summaries, function, &dominators)
                     if found.promotable {
                         alloc.onStack = true
@@ -71,6 +85,21 @@ public final class PromoteToStack: SilPass {
                     if found.promotable {
                         made.rename("inline_new_stack")
                         promoted.append((made: made as SilInstruction, holders: found.holders))
+                    }
+                } else if let empty = instruction as? BuiltinInst, empty.name == "array_empty", let arrayType = empty.type as? ArrayType, PromoteToStack.filled(empty, uses) {
+                    // An empty array filled where it is kept: made in the
+                    // frame as a literal of no elements, its header there,
+                    // so that its first append moves only its elements to
+                    // the heap. Not one whose elements are held in memory,
+                    // which a literal makes on the heap all the same.
+                    if SilType.isIndirect(arrayType.element) || SilType.isInMemory(arrayType.element) {
+                        continue
+                    }
+
+                    let found = PromoteToStack.promotable(empty, inLoop, uses, summaries, function, &dominators, followViews: true)
+                    if found.promotable {
+                        empty.rename("array_literal_stack")
+                        promoted.append((made: empty as SilInstruction, holders: found.holders))
                     }
                 } else if let literal = instruction as? BuiltinInst, literal.name == "array_literal", literal.type is ArrayType, !SilBuiltins.isConstantArray(literal) || PromoteToStack.changedInPlace(literal, uses) {
                     // An array literal: its header and its elements together. A
@@ -120,7 +149,9 @@ public final class PromoteToStack: SilPass {
         var only = Set<SilValue>()
         for entry in promoted {
             let copied = entry.holders.contains(where: { h in
-                if h is CopyValueInst || PromoteToStack.isView(h) {
+                // One stored in another object is released as that object
+                // dies, counted; one an optional holds is destroyed as it.
+                if h is CopyValueInst || PromoteToStack.isView(h) || h is EnumInst || h is AllocRefInst && !(h === entry.made) {
                     return true
                 }
 
@@ -216,7 +247,11 @@ public final class PromoteToStack: SilPass {
     static fn promotable(_ made: SilInstruction, _ inLoop: Bool, _ uses: Uses, _ summaries: Dictionary<String, Bool[>..]>, _ function: SilFunction,
         _ dominators: inout Dictionary<SilBlock, Set<SilBlock>>?, followViews: Bool = false) -> (promotable: Bool, holders: Set<SilValue>) {
         var holders = Set<SilValue>()
-        if PromoteToStack.escapes(made, uses, summaries, &holders, true, followViews: followViews) {
+        if let escape = PromoteToStack.firstEscape(made, uses, summaries, &holders, true, followViews: followViews) {
+            if PromoteToStack.tracing {
+                PromoteToStack.trace(made, PromoteToStack.reason(escape.user, escape.value))
+            }
+
             return (promotable: false, holders: holders)
         }
 
@@ -228,7 +263,171 @@ public final class PromoteToStack: SilPass {
             dominators = SilVerifier.dominators(function)
         }
 
-        return (promotable: PromoteToStack.goneBeforeItComesRound(made, holders, uses, dominators!), holders: holders)
+        let gone = PromoteToStack.goneBeforeItComesRound(made, holders, uses, dominators!)
+        if !gone && PromoteToStack.tracing {
+            PromoteToStack.trace(made, "made in a loop, and may still be held when the loop comes round")
+        }
+
+        return (promotable: gone, holders: holders)
+    }
+
+    /// SABLE_PROMOTE_TRACE: a line on standard error for each allocation
+    /// left on the heap, with the first reason found.
+    static let tracing: Bool = (Environment.variable("SABLE_PROMOTE_TRACE") ?? "").count > 0
+
+    /// The lines written so far.
+    static let traced: Mutex<Set<String>> = Mutex(Set<String>())
+
+    /// Writes, when tracing, where 'made' is, what it makes, and why it is not made in the frame.
+    static fn trace(_ made: SilInstruction, _ why: String) {
+        if !PromoteToStack.tracing {
+            return
+        }
+
+        guard let function = made.block?.function else {
+            return
+        }
+
+        var place = function.sourceFile ?? "?"
+        if let at = made.location {
+            place += ":\(at.line):\(at.column)"
+        }
+
+        var what = ""
+        if let alloc = made as? AllocRefInst {
+            what = alloc.classType.description
+        } else if let builtin = made as? BuiltinInst {
+            what = builtin.name + " " + builtin.type.description
+        }
+
+        var inlined = ""
+        if let from = made.location?.inlined {
+            inlined = " (inlined from \(from.callee.displayName ?? from.callee.name))"
+        }
+
+        // Once a line: a build may run the passes over a module more than once.
+        let written = "\(place): \(function.displayName ?? function.name)\(inlined): \(what) not promoted: \(why)\n"
+        if PromoteToStack.traced.withLock({ lines in lines.insert(written) }) {
+            var standardError = StandardError()
+            standardError.write(written)
+        }
+    }
+
+    /// Why 'user' lets 'value' escape, in a few words: what SABLE_PROMOTE_TRACE says.
+    static fn reason(_ user: SilInstruction, _ value: SilValue) -> String {
+        if user is ReturnInst {
+            return "returned"
+        }
+
+        if user is ThrowInst {
+            return "thrown"
+        }
+
+        if let store = user as? StoreInst {
+            if let field = store.address as? RefElementAddrInst {
+                if let owner = field.reference.type as? ClassType {
+                    return owner.boxed != none ? "captured by reference (stored in a box)" : "stored in a field of \(owner.description)"
+                }
+
+                return "stored in a field of an object"
+            }
+
+            if store.address is GlobalAddrInst {
+                return "stored in a global"
+            }
+
+            if store.address is SilArgument {
+                return "stored through a parameter"
+            }
+
+            return "stored through an address (\(PromoteToStack.root(store.address)))"
+        }
+
+        if user is StructInst {
+            return "put inside a struct value"
+        }
+
+        if user is TupleInst {
+            return "put inside a tuple"
+        }
+
+        if user is EnumInst {
+            return "put inside an enum value"
+        }
+
+        if let closure = user as? PartialApplyInst {
+            if let context = closure.context, context === value {
+                return "the context of a closure whose code keeps it"
+            }
+
+            return "captured by a closure"
+        }
+
+        if let apply = user as? ApplyInst {
+            return PromoteToStack.callReason(apply.callee, value)
+        }
+
+        if let tryApply = user as? TryApplyInst {
+            return PromoteToStack.callReason(tryApply.callee, value)
+        }
+
+        if let builtin = user as? BuiltinInst {
+            if builtin.name.hasPrefix("array_") && builtin.operands.count > 1 && !(builtin.operands[0] === value) {
+                return "stored in an array (\(builtin.name))"
+            }
+
+            return "given to builtin \(builtin.name)"
+        }
+
+        return "used by \(user.opcode)"
+    }
+
+    /// What an address a value is stored through is made by.
+    static fn root(_ address: SilValue) -> String {
+        if let instruction = address as? SilInstruction {
+            if let builtin = instruction as? BuiltinInst {
+                return builtin.name
+            }
+
+            return instruction.opcode
+        }
+
+        return "a block argument"
+    }
+
+    /// Why passing a value to a call lets it escape.
+    static fn callReason(_ callee: SilValue, _ value: SilValue) -> String {
+        if callee === value {
+            return "called, as a closure given itself"
+        }
+
+        if let reference = callee as? FunctionRefInst {
+            return "passed to \(reference.function), which keeps it or is not seen here"
+        }
+
+        if callee is ClassMethodInst {
+            return "passed to a method called through the vtable"
+        }
+
+        return "passed to a closure or a requirement's witness"
+    }
+
+    /// Whether an empty array stored in a slot is then filled there: appended to or given room.
+    static fn filled(_ empty: BuiltinInst, _ uses: Uses) -> Bool {
+        for user in uses.of(empty) {
+            guard let store = user as? StoreInst, let slot = store.address as? AllocStackInst, store.value === empty else {
+                continue
+            }
+
+            for use in uses.of(slot) {
+                if let change = use as? BuiltinInst, change.operands.count > 0, change.operands[0] === slot,
+                    change.name == "array_append" || change.name == "array_reserve" || change.name == "array_append_all" || change.name == "array_append_repeating" {
+                    return true
+                }
+            }
+        }
+
+        return false
     }
 
     /// True when nothing holds what 'made' made by the time the loop comes
@@ -537,13 +736,34 @@ public final class PromoteToStack: SilPass {
     /// apart from it. With 'collect', each value followed is added to
     /// 'holders'.
     static fn escapes(_ value: SilValue, _ uses: Uses, _ summaries: Dictionary<String, Bool[>..]>, _ holders: inout Set<SilValue>, _ collect: Bool, followViews: Bool = false) -> Bool {
+        return PromoteToStack.firstEscape(value, uses, summaries, &holders, collect, followViews: followViews) != none
+    }
+
+    /// The first use found that lets the value escape, and the value it
+    /// uses — the value or one holding it — or none when it does not.
+    static fn firstEscape(_ value: SilValue, _ uses: Uses, _ summaries: Dictionary<String, Bool[>..]>, _ holders: inout Set<SilValue>, _ collect: Bool, followViews: Bool = false)
+        -> (user: SilInstruction, value: SilValue)? {
         var seen = Set<SilValue>()
+        var containers = Set<SilValue>()
+        var seenAsContainer = Set<SilValue>()
+        var storedBy: Dictionary<SilValue, SilInstruction> = [:]
         var pending: SilValue[>..] = [value]
         while !pending.isEmpty {
             let current = pending.removeLast()
-            // An address is followed for what it holds: a slot's, an inout parameter's.
+            // An address is followed for what it holds: a slot's, an inout
+            // parameter's. A value that holds what it is stored in — the
+            // object stored in itself, or in what it holds — is a cycle, which
+            // would keep the frame's memory past the frame: it escapes.
             if !seen.insert(current) {
+                if containers.contains(current) && !seenAsContainer.contains(current) {
+                    return (user: storedBy[current]!, value: current)
+                }
+
                 continue
+            }
+
+            if containers.contains(current) {
+                _ = seenAsContainer.insert(current)
             }
 
             if current.type.isTrivial {
@@ -561,20 +781,96 @@ public final class PromoteToStack: SilPass {
                 _ = holders.insert(current)
             }
 
+            let contains = containers.contains(current)
             for user in uses.of(current) {
-                if PromoteToStack.escapesThrough(user, current, &pending, uses, summaries, followViews) {
-                    return true
+                let before = pending.count
+                let containing = containers.count
+                if PromoteToStack.escapesThrough(user, current, &pending, uses, summaries, followViews, &containers) {
+                    return (user: user, value: current)
+                }
+
+                if containers.count > containing {
+                    storedBy[pending[pending.count - 1]] = user
+                }
+
+                // What holds an object the value was stored in holds that
+                // object too: a copy, a slot it is kept in, a branch's
+                // argument. Not the address of one of its fields, what is
+                // loaded from which is the value again.
+                if contains {
+                    var k = before
+                    while k < pending.count {
+                        if !(pending[k] is RefElementAddrInst) && containers.insert(pending[k]) {
+                            storedBy[pending[k]] = user
+                        }
+
+                        k += 1
+                    }
                 }
             }
         }
 
-        return false
+        return none
+    }
+
+    /// The object made here whose field the address is, when it is one a
+    /// value stored in it may be followed through: an object of a class
+    /// with no deinit, which could hand the value on as the object dies,
+    /// and the field one the object owns. Reached through copies and casts.
+    static fn container(_ field: RefElementAddrInst) -> AllocRefInst? {
+        var at = field.reference
+        var depth = 0
+        while depth < 16 {
+            depth += 1
+            if let made = at as? AllocRefInst {
+                var level: ClassType? = made.classType
+                while let classType = level {
+                    if classType.deinitFunction != none || classType.hasGenericDeinit {
+                        return none
+                    }
+
+                    level = classType.superclass
+                }
+
+                if made.classType.isCoroutineFrame || field.fieldIndex >= made.classType.fields.count || !made.classType.ownsField(field.fieldIndex) {
+                    return none
+                }
+
+                return made
+            }
+
+            if at is CopyValueInst || at is UpcastInst || at is OwnedUpcastInst || at is UncheckedRefCastInst {
+                at = (at as! SilInstruction).operands[0]
+                continue
+            }
+
+            return none
+        }
+
+        return none
     }
 
     /// True when this use lets the value escape; values it flows on into are pushed to be followed.
-    static fn escapesThrough(_ user: SilInstruction, _ value: SilValue, _ pending: inout SilValue[>..], _ uses: Uses, _ summaries: Dictionary<String, Bool[>..]>, _ followViews: Bool) -> Bool {
+    ///
+    /// A value stored in a field of an object made here (container) goes
+    /// where the object does: the object is followed as the value is, and
+    /// what is loaded from its fields is. Such an object may not be handed
+    /// to a call or a builtin, which could take the value out of it.
+    static fn escapesThrough(_ user: SilInstruction, _ value: SilValue, _ pending: inout SilValue[>..], _ uses: Uses, _ summaries: Dictionary<String, Bool[>..]>, _ followViews: Bool,
+        _ containers: inout Set<SilValue>) -> Bool {
         if user is DestroyValueInst || user is DestroyAddrInst || user is DeallocStackInst || user is EndBorrowInst {
             return false
+        }
+
+        if containers.contains(value) {
+            if user is RefElementAddrInst {
+                pending.append(user)
+                return false
+            }
+
+            if user is ApplyInst || user is TryApplyInst || user is BuiltinInst || user is PartialApplyInst {
+                return true
+            }
         }
 
         // Its fields and methods are reached through it; it does not go anywhere.
@@ -656,12 +952,38 @@ public final class PromoteToStack: SilPass {
                     return false
                 }
 
+                // Not an object others are stored in: a chain of them is
+                // followed one link deep, so that none can come round to
+                // hold itself.
+                if let field = store.address as? RefElementAddrInst, !containers.contains(value), let made = PromoteToStack.container(field) {
+                    _ = containers.insert(made)
+                    pending.append(made)
+                    return false
+                }
+
                 return true
             }
 
             if value.type is AddressType {
                 return false
             }
+        }
+
+        // An optional holding it holds it, and so does the payload a switch
+        // over one gives each case.
+        if user is EnumInst {
+            pending.append(user)
+            return false
+        }
+
+        if let switched = user as? SwitchEnumInst, switched.value === value {
+            for (_, target) in switched.cases {
+                for argument in target.arguments {
+                    pending.append(argument)
+                }
+            }
+
+            return false
         }
 
         if let branch = user as? BranchInst {

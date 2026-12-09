@@ -287,20 +287,34 @@ fn theClientResumesASessionOfOpensslsServer() async throws {
     }
 
     var lines = start
+    let cache = TlsSessionCache()
     var options = pki.clientOptions()
-    options.sessionCache = TlsSessionCache()
+    options.sessionCache = cache
     var resumed: Bool[>..] = []
+    var held: Int[>..] = []
     for _ in 0..<2 {
         let tcp = try await TcpStream.connect(host: "127.0.0.1", port: port)
         let tls = try await TlsStream.connect(tcp, host: "localhost", options: options)
-        // The tickets come before the echo.
         expect((try await reversed(tls)).contains("olleh"))
+        // s_server writes its tickets as its handshake ends, before it reads
+        // a line, so they come before the echo; should one come later, each
+        // echo more reads on, a few times at most, rather than the
+        // connection closing with a ticket unread.
+        var echoes = 1
+        while cache.count(host: "localhost") == 0 && echoes < 4 {
+            expect((try await reversed(tls)).contains("olleh"))
+            echoes += 1
+        }
+
         resumed.append(tls.isResumed)
+        held.append(cache.count(host: "localhost"))
         try await tls.close()
         tcp.close()
     }
 
-    expect(resumed == [false, true])
+    // A ticket held after the first connection, then taken by the second.
+    expect(held[0] > 0, "no ticket of s_server's was held after the first connection")
+    expect(resumed == [false, true], "resumed \(resumed), tickets held \(held)")
     await drain(&lines)
     expect(await ended(child) != none)
     try? directory.remove()

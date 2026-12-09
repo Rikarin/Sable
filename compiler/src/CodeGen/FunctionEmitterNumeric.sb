@@ -343,6 +343,36 @@ extension FunctionEmitter {
         fatalError("no LLVM lowering for builtin \"\(name)\"")
     }
 
+    /// 'result = fcmp predicate t a, b'. On wasm32 a 'half' is compared as
+    /// the floats it widens to, exactly, through 'llvm.convert.from.fp16'
+    /// (#625): LLVM 19's and 20's WebAssembly backend promotes a half to a
+    /// float, and cannot promote a FREEZE of one, which it makes of an
+    /// fcmp's operands when the comparison is the second of an '&&' or '||'
+    /// ('select i1 c, i1 (fcmp half), i1 false' becomes 'and c, (freeze
+    /// (fcmp))', and the freeze is pushed to the halves). An 'fpext' would
+    /// do, but InstCombine folds 'fcmp (fpext a), (fpext b)' back into the
+    /// halves' fcmp; it leaves the intrinsic, and the backend makes it the
+    /// same widening. Every other target, and every other type, is compared
+    /// as it is.
+    fn floatCompare(_ result: String, _ predicate: String, _ t: String, _ a: String, _ b: String) {
+        if t != "half" || emitter.arch != "wasm32" {
+            line("\(result) = fcmp \(predicate) \(t) \(a), \(b)")
+            return
+        }
+
+        let widen = intrinsic("llvm.convert.from.fp16.f32", "float", ["i16"])
+        var wide: String[>..] = []
+        for operand in [a, b] {
+            let bits = fresh()
+            let widened = fresh()
+            line("\(bits) = bitcast half \(operand) to i16")
+            line("\(widened) = call float \(widen)(i16 \(bits))")
+            wide.append(widened)
+        }
+
+        line("\(result) = fcmp \(predicate) float \(wide[0]), \(wide[1])")
+    }
+
     /// A float's or a double's IEEE 754-2019 minimum or maximum on x86-64,
     /// which has no instruction for it below AVX-512: LLVM 18 tests the
     /// signs in general registers and branches on them, many times x86's
@@ -374,9 +404,9 @@ extension FunctionEmitter {
         let firstBits = fresh()
         let secondBits = fresh()
         let either = fresh()
-        line("\(ab) = fcmp \(compare) \(t) \(a), \(b)")
+        floatCompare(ab, compare, t, a, b)
         line("\(first) = select i1 \(ab), \(t) \(a), \(t) \(b)")
-        line("\(ba) = fcmp \(compare) \(t) \(b), \(a)")
+        floatCompare(ba, compare, t, b, a)
         line("\(second) = select i1 \(ba), \(t) \(b), \(t) \(a)")
         line("\(firstBits) = bitcast \(t) \(first) to \(bitsType)")
         line("\(secondBits) = bitcast \(t) \(second) to \(bitsType)")
@@ -544,8 +574,8 @@ extension FunctionEmitter {
                     line("\(less) = sub i32 \(exponent), 1")
                     line("\(wide) = sext i32 \(less) to i64")
                     line("\(magnitude) = call \(t) @llvm.fabs.\(suffix)(\(t) \(operands[0]))")
-                    line("\(finite) = fcmp olt \(t) \(magnitude), \(FunctionEmitter.floatInfinity)")
-                    line("\(isZero) = fcmp oeq \(t) \(magnitude), \(FunctionEmitter.floatZero)")
+                    floatCompare(finite, "olt", t, magnitude, FunctionEmitter.floatInfinity)
+                    floatCompare(isZero, "oeq", t, magnitude, FunctionEmitter.floatZero)
                     line("\(unlessZero) = select i1 \(finite), i64 \(wide), i64 \(Int.max)")
                     line("\(result()) = select i1 \(isZero), i64 \(Int.min), i64 \(unlessZero)")
                     return true
@@ -568,12 +598,12 @@ extension FunctionEmitter {
                     line("\(bits) = bitcast \(t) \(operands[0]) to \(bitsType)")
                     line("\(up) = add \(bitsType) \(bits), 1")
                     line("\(down) = sub \(bitsType) \(bits), 1")
-                    line("\(positive) = fcmp ogt \(t) \(operands[0]), \(FunctionEmitter.floatZero)")
+                    floatCompare(positive, "ogt", t, operands[0], FunctionEmitter.floatZero)
                     line("\(stepped) = select i1 \(positive), \(bitsType) \(up), \(bitsType) \(down)")
-                    line("\(isZero) = fcmp oeq \(t) \(operands[0]), \(FunctionEmitter.floatZero)")
+                    floatCompare(isZero, "oeq", t, operands[0], FunctionEmitter.floatZero)
                     line("\(fromZero) = select i1 \(isZero), \(bitsType) 1, \(bitsType) \(stepped)")
                     line("\(value) = bitcast \(bitsType) \(fromZero) to \(t)")
-                    line("\(isStuck) = fcmp ueq \(t) \(operands[0]), \(FunctionEmitter.floatInfinity)")
+                    floatCompare(isStuck, "ueq", t, operands[0], FunctionEmitter.floatInfinity)
                     line("\(result()) = select i1 \(isStuck), \(t) \(operands[0]), \(t) \(value)")
                     return true
                 }
@@ -818,7 +848,7 @@ extension FunctionEmitter {
 
             if op.hasPrefix("cmp_") {
                 let predicate = FunctionEmitter.floatPredicate(op.slice(from: 4, to: op.count))
-                line("\(result) = fcmp \(predicate) \(t) \(operands[0]), \(operands[1])")
+                floatCompare(result, predicate, t, operands[0], operands[1])
                 return true
             }
 

@@ -24,6 +24,11 @@ on:
         default: all
         type: choice
         options: [all, compiler]
+      csharp:
+        description: "Measure the C# baseline (0.9.3 on its tag) too, even where history.tsv has its rows"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: benchmarks-${{ github.ref }}
@@ -249,6 +254,34 @@ jobs:
           chmod +x "$PORT"
           python -I tools/selfhost/baseline.py --compiler "$PORT" --name port-release --lsp --record 2>&1 | tee compiler.txt
 
+      # The C# baseline, where history.tsv has no rows of it for this
+      # runner's OS (only Windows' were recorded before the C# was deleted)
+      # or on request (-f csharp=true): the last C# release
+      # (tools/selfhost/csharp-release.txt) on a checkout of its own tag,
+      # whose library it can check, recorded as csharp-r2r with the tag's
+      # commit (#666). Its rows go into the artifact's history.tsv beside
+      # the compiler's, to be committed by hand.
+      - name: Whether the C# baseline is wanted
+        id: csharp
+        if: ${{ !cancelled() }}
+        run: |
+          python -I - "${{ inputs.csharp || 'false' }}" >> "$GITHUB_OUTPUT" <<'EOF'
+          import pathlib, platform, sys
+          where = f"{platform.system().lower()}-{platform.machine().lower()}"
+          rows = pathlib.Path("benchmarks/selfhost/history.tsv").read_text(encoding="utf-8").splitlines()
+          known = any(r.split("\t")[2:4] == ["csharp-r2r", where] for r in rows[1:])
+          print(f"wanted={'true' if sys.argv[1] == 'true' or not known else 'false'}")
+          EOF
+
+      - name: Measure the C# baseline
+        if: ${{ !cancelled() && steps.csharp.outputs.wanted == 'true' }}
+        run: |
+          git fetch --depth 1 origin tag v0.9.3
+          git worktree add ../v0.9.3 v0.9.3
+          csharp=$(python -I tools/bootstrap/bootstrap.py fetch --pin tools/selfhost/csharp-release.txt --into ../csharp)
+          "$csharp" --version
+          python -I tools/selfhost/baseline.py --compiler "$csharp" --name csharp-r2r --tree ../v0.9.3 --lsp --record 2>&1 | tee csharp.txt
+
       - name: Report
         if: ${{ !cancelled() }}
         run: |
@@ -258,6 +291,14 @@ jobs:
             echo '```'
             cat compiler.txt
             echo '```'
+            if [ -f csharp.txt ]; then
+              echo
+              echo "### The C# baseline on ${{ matrix.os }} (0.9.3 on v0.9.3, csharp-r2r)"
+              echo
+              echo '```'
+              cat csharp.txt
+              echo '```'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Keep the report
@@ -267,4 +308,5 @@ jobs:
           name: compiler-${{ matrix.os }}
           path: |
             compiler.txt
+            csharp.txt
             benchmarks/selfhost/history.tsv

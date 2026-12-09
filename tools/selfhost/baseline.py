@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The compile time and memory the compiler written in Sable is held to (#496).
 
-    tools/selfhost/baseline.py [--compiler <sable>] [--runs N] [--lsp] [--record] [name ...]
+    tools/selfhost/baseline.py [--compiler <sable>] [--name <name>] [--tree <checkout>]
+                               [--runs N] [--lsp] [--record] [name ...]
 
 Measures a compiler's wall time and peak memory (the process's largest
 resident set, or working set on Windows) on what a user waits for:
@@ -27,12 +28,21 @@ The compiler is the one given, or the release build of compiler/
 if it is set: tools/sable_executable.py). Each measure is run --runs times
 (default 3) and the fastest kept, with its memory.
 
+--tree measures on another checkout's lib/ and examples/ (the tools are
+this one's): the C# compiler, which cannot check today's library, on its own
+tag's. CI's Benchmarks workflow so measures the last C# release
+(tools/selfhost/csharp-release.txt, 0.9.3) on a checkout of v0.9.3:
+
+    git worktree add ../v0.9.3 v0.9.3
+    csharp=$(python -I tools/bootstrap/bootstrap.py fetch --pin tools/selfhost/csharp-release.txt)
+    python -I tools/selfhost/baseline.py --compiler "$csharp" --name csharp-r2r --tree ../v0.9.3 --record
+
 --record appends a row per measure to benchmarks/selfhost/history.tsv: the
-date, the commit (`+` for uncommitted changes), which compiler, the OS and
-architecture, the measure, milliseconds and peak megabytes. The compiler's
-rows are compared with the C# one's of the same OS (csharp-r2r, the C#
-compiler as it was released until 0.9.3, kept as the bar): no slower and no
-bigger (#496, "No slower, no bigger").
+date, the commit measured (the tree's; `+` for uncommitted changes), which
+compiler, the OS and architecture, the measure, milliseconds and peak
+megabytes. The compiler's rows are compared with the C# one's of the same OS
+(csharp-r2r, the C# compiler as it was released until 0.9.3, kept as the
+bar): no slower and no bigger (#496, "No slower, no bigger").
 """
 
 import argparse
@@ -57,9 +67,9 @@ HEADER = "date\tcommit\tcompiler\tplatform\tmeasure\tms\tpeak_mb\n"
 MODULES = ["Sable.Core", "Sable.Collections", "Sable.Text", "Sable.Serialize", "Sable.Net.Http"]
 
 
-def commit():
-    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+def commit(tree):
+    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=tree, capture_output=True, text=True).stdout.strip()
+    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=tree, capture_output=True, text=True).stdout.strip()
     return head + ("+" if dirty else "")
 
 
@@ -120,8 +130,9 @@ def finish(process, start):
 
 
 class Measures:
-    def __init__(self, sable, runs, selected):
+    def __init__(self, sable, runs, selected, tree=ROOT):
         self.sable = sable
+        self.tree = tree
         self.runs = runs
         self.selected = selected
         self.results = []
@@ -153,21 +164,22 @@ class Measures:
 
 
 def measure_all(measures, scratch, lsp):
+    tree = measures.tree
     warm = scratch / "home-warm"
     # The library known to check, and the runtime built, before what is warm.
-    run([measures.sable, "build", str(ROOT / "examples" / "01-hello.sb"), "-o", str(scratch / "hello-prime")], ROOT, measures.environment(warm))
-    run([measures.sable, "dump", "ir", "examples/06-shop.sb", "-O2"], ROOT, measures.environment(warm))
+    run([measures.sable, "build", str(tree / "examples" / "01-hello.sb"), "-o", str(scratch / "hello-prime")], tree, measures.environment(warm))
+    run([measures.sable, "dump", "ir", "examples/06-shop.sb", "-O2"], tree, measures.environment(warm))
 
     for module in MODULES:
-        measures.measure(f"check-{module}", ["check", f"lib/{module}"], ROOT, warm)
+        measures.measure(f"check-{module}", ["check", f"lib/{module}"], tree, warm)
     for level in ("0", "2"):
-        measures.measure(f"sil-O{level}", ["dump", "sil", "examples/06-shop.sb", f"-O{level}"], ROOT, warm)
-        measures.measure(f"ir-O{level}", ["dump", "ir", "examples/06-shop.sb", f"-O{level}"], ROOT, warm)
+        measures.measure(f"sil-O{level}", ["dump", "sil", "examples/06-shop.sb", f"-O{level}"], tree, warm)
+        measures.measure(f"ir-O{level}", ["dump", "ir", "examples/06-shop.sb", f"-O{level}"], tree, warm)
 
     cold = scratch / "home-cold"
-    measures.measure("hello-cold", ["build", str(ROOT / "examples" / "01-hello.sb"), "-o", str(scratch / "hello-cold")], ROOT, cold,
+    measures.measure("hello-cold", ["build", str(tree / "examples" / "01-hello.sb"), "-o", str(scratch / "hello-cold")], tree, cold,
                      prepare=lambda: shutil.rmtree(cold, ignore_errors=True), runs=1)
-    measures.measure("hello-warm", ["build", str(ROOT / "examples" / "01-hello.sb"), "-o", str(scratch / "hello-warm")], ROOT, cold)
+    measures.measure("hello-warm", ["build", str(tree / "examples" / "01-hello.sb"), "-o", str(scratch / "hello-warm")], tree, cold)
 
     if measures.wanted("incremental"):
         workspace = scratch / "workspace"
@@ -212,6 +224,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--compiler", help="the sable to measure (default: compiler/target/release/sable)")
     parser.add_argument("--name", help="what the compiler is called in the record (default: port-release, or the given file's name)")
+    parser.add_argument("--tree", help="the checkout whose lib/ and examples/ are measured (default: this one)")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--lsp", action="store_true", help="also measure the language server with tools/lsp-bench.py")
     parser.add_argument("--record", action="store_true", help="append the results to benchmarks/selfhost/history.tsv")
@@ -222,7 +235,11 @@ def main():
         scratch = pathlib.Path(directory)
         sable = options.compiler or sable_executable.sable("Release")
         name = options.name or ("port-release" if options.compiler is None else pathlib.Path(options.compiler).stem)
-        measures = Measures(sable, options.runs, options.names)
+        tree = pathlib.Path(options.tree).resolve() if options.tree else ROOT
+        for needed in ("examples/01-hello.sb", "examples/06-shop.sb", *(f"lib/{m}" for m in MODULES)):
+            if not (tree / needed).exists():
+                sys.exit(f"baseline: {tree} has no {needed}")
+        measures = Measures(sable, options.runs, options.names, tree)
         measure_all(measures, scratch, options.lsp)
 
     if options.record:
@@ -234,7 +251,7 @@ def main():
             if new:
                 history.write(HEADER)
             for measure, ms, peak in measures.results:
-                history.write(f"{date}\t{commit()}\t{name}\t{where}\t{measure}\t{ms:.0f}\t{peak:.0f}\n")
+                history.write(f"{date}\t{commit(measures.tree)}\t{name}\t{where}\t{measure}\t{ms:.0f}\t{peak:.0f}\n")
 
 
 if __name__ == "__main__":

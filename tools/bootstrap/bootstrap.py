@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The released compiler that builds compiler/ (#496), and the stages after it.
 
-    python -I tools/bootstrap/bootstrap.py fetch [--into <directory>]
-    python -I tools/bootstrap/bootstrap.py pin <version>
+    python -I tools/bootstrap/bootstrap.py fetch [--into <directory>] [--pin <file>]
+    python -I tools/bootstrap/bootstrap.py pin <version> [--pin <file>]
     python -I tools/bootstrap/bootstrap.py stages [--bootstrap <sable>] [--stages <n>]
                                                   [--into <directory>] [--lock <command>] [--clean]
     python -I tools/bootstrap/bootstrap.py compare <sable> <sable>
@@ -15,13 +15,17 @@ fetch    downloads the release tools/bootstrap/release.txt pins, for this
          (default target/bootstrap/ at the repository's root) and prints the
          path of its sable. A release already unpacked there and checked is
          not downloaded again, so a CI cache of <directory> saves the
-         download.
+         download. --pin fetches the release another file of release.txt's
+         form pins instead: tools/selfhost/csharp-release.txt, the last
+         release of the C# compiler, which the compiler's benchmarks
+         measure as the baseline (tools/selfhost/baseline.py, #666).
 
 pin      writes release.txt for another release: its version and the
          checksums of its archives, from its SHA256SUMS. The checksums are
          then this repository's, not only the release's: an archive
          re-uploaded to the release (release.yml uploads with --clobber) is
-         refused until it is pinned again.
+         refused until it is pinned again. --pin writes that file instead,
+         keeping its comments.
 
 stages   builds compiler/ with the bootstrap compiler (stage 1; by default
          the one fetch gives), then with stage 1 (stage 2), then with stage 2
@@ -99,10 +103,10 @@ def rid():
     fail(f"there is no release of sable for {system} on {machine}: build compiler/ with a sable of your own (stages --bootstrap <sable>)")
 
 
-def read_pin():
+def read_pin(pinned_in=PIN):
     """The pinned version and its checksums, {archive name: sha256}."""
     version, sums = None, {}
-    with open(PIN, encoding="utf-8") as file:
+    with open(pinned_in, encoding="utf-8") as file:
         for line in file:
             line = line.strip()
             if not line or line.startswith("#"):
@@ -113,9 +117,9 @@ def read_pin():
             elif fields[0] == "sha256" and len(fields) == 3:
                 sums[fields[2]] = fields[1].lower()
             else:
-                fail(f"{PIN}: cannot read '{line}'")
+                fail(f"{pinned_in}: cannot read '{line}'")
     if version is None:
-        fail(f"{PIN} names no version")
+        fail(f"{pinned_in} names no version")
     return version, sums
 
 
@@ -150,13 +154,13 @@ def parse_sums(path):
     return sums
 
 
-def fetch(into):
-    version, pinned = read_pin()
+def fetch(into, pinned_in=PIN):
+    version, pinned = read_pin(pinned_in)
     name = f"sable-{version}-{rid()}"
     archive = name + ".tar.gz"
     expected = pinned.get(archive)
     if expected is None:
-        fail(f"{PIN} has no checksum for {archive}: run 'bootstrap.py pin {version}'")
+        fail(f"{pinned_in} has no checksum for {archive}: run 'bootstrap.py pin {version}'")
 
     directory = os.path.join(into, name)
     sable = os.path.join(directory, "sable" + EXE)
@@ -176,7 +180,7 @@ def fetch(into):
         published = parse_sums(os.path.join(temporary, "SHA256SUMS")).get(archive)
         actual = sha256(os.path.join(temporary, archive))
         if published != expected:
-            fail(f"the release's SHA256SUMS gives {archive} {published}, but {PIN} pins {expected}: the release changed; pin it again if that is meant")
+            fail(f"the release's SHA256SUMS gives {archive} {published}, but {pinned_in} pins {expected}: the release changed; pin it again if that is meant")
         if actual != expected:
             fail(f"{archive} is {actual}, not the pinned {expected}: not used")
 
@@ -200,7 +204,7 @@ def fetch(into):
     return sable
 
 
-def pin(version):
+def pin(version, pinned_in=PIN):
     version = version.removeprefix("v")
     base = f"https://github.com/{repository()}/releases/download/v{version}"
     with tempfile.TemporaryDirectory(prefix="sable-bootstrap-") as temporary:
@@ -210,14 +214,14 @@ def pin(version):
     if not archives:
         fail(f"the SHA256SUMS of v{version} lists no archive")
 
-    with open(PIN, encoding="utf-8") as file:
+    with open(pinned_in, encoding="utf-8") as file:
         header = [line for line in file if line.startswith("#")]
-    with open(PIN, "w", encoding="utf-8", newline="\n") as file:
+    with open(pinned_in, "w", encoding="utf-8", newline="\n") as file:
         file.writelines(header)
         file.write(f"version {version}\n")
         for archive in archives:
             file.write(f"sha256 {sums[archive]} {archive}\n")
-    say(f"pinned {version} ({len(archives)} archives) in {PIN}")
+    say(f"pinned {version} ({len(archives)} archives) in {pinned_in}")
 
 
 MACH_O = bytes([0xCF, 0xFA, 0xED, 0xFE])
@@ -348,8 +352,10 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     fetching = commands.add_parser("fetch")
     fetching.add_argument("--into", default=DEFAULT_INTO)
+    fetching.add_argument("--pin", default=PIN)
     pinning = commands.add_parser("pin")
     pinning.add_argument("version")
+    pinning.add_argument("--pin", default=PIN)
     staging = commands.add_parser("stages")
     staging.add_argument("--bootstrap")
     staging.add_argument("--stages", type=int, default=3, choices=[1, 2, 3])
@@ -362,9 +368,9 @@ def main():
     arguments = parser.parse_args()
 
     if arguments.command == "fetch":
-        print(fetch(os.path.abspath(arguments.into)))
+        print(fetch(os.path.abspath(arguments.into), os.path.abspath(arguments.pin)))
     elif arguments.command == "pin":
-        pin(arguments.version)
+        pin(arguments.version, os.path.abspath(arguments.pin))
     elif arguments.command == "compare":
         difference = same_program(arguments.first, arguments.second)
         if difference is not None:

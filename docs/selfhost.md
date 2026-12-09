@@ -1655,16 +1655,30 @@ the compiler's release build (`compiler/target/release/sable`, recorded as
 `benchmarks/selfhost/history.tsv`, where its rows are compared with the C#
 one's of the same platform (`csharp-r2r`, the C# as it was released, up to
 0.9.3, kept as the bar). The *Benchmarks* workflow's `compiler` job records
-the compiler's on each run.
+the compiler's on each run, and the C#'s where `history.tsv` has none for
+the runner's platform (or on request, `-f csharp=true`): the last C#
+release, which `tools/selfhost/csharp-release.txt` pins (`bootstrap.py
+fetch --pin`), on a checkout of its own tag `v0.9.3` (`baseline.py
+--tree`), since it cannot check today's library. Its rows, with that
+tag's commit, are in the job's artifact, and are committed by hand.
 
 ### The port's release build (#666)
 
 CI tests the port as `sable build --release` builds it in `compiler/` (-O3,
-ThinLTO): its dev build, unoptimised and checked, took 3 to 8 times the C#
-driver's time on the tests. The dev build is still built, beside it, for the
-comparisons with the C# (ci.yml's `selfhost-dev` and `selfhost-compare`),
-where its checks (exclusivity, ARC, the SIL verifier after every pass,
-`#if DEBUG`) run on the corpus.
+ThinLTO; `.github/actions/build-port`'s default profile): its dev build,
+unoptimised and checked, took 3 to 8 times the C# driver's time on the
+tests. Every job that runs the compiler (ci.yml's tests, the nightly
+`compiler-tests.yml`, coverage, fuzz, the benchmarks) takes that build. The
+dev build, which adds the checks (exclusivity, ARC, the SIL verifier after
+every pass, `#if DEBUG`), was built beside it for the comparisons with the
+C# (ci.yml's `selfhost-dev` and `selfhost-compare`) until the C# was
+deleted; no job builds it now, and `build-port` builds it only when asked
+(`profile: dev`). The shards were cut to match: `selfhost-tests` three on
+Linux and Windows and six on macOS (from 8 to 10), `library-tests` four and
+five (from 28 and 35), balanced by `tools/ci/compiler-test-weights.txt` and
+`tools/ci/library-test-weights.txt`, which `tools/compiler-tests.py
+--weigh` and `tools/library-tests.py --weigh` rewrite from the times a
+run's shards upload.
 
 Measured on Windows (24 cores, 32 GB, shared with other agents), each run
 twice, the faster kept; the C# is its Release build (JIT, not ReadyToRun),
@@ -1702,8 +1716,13 @@ edit took 772 ms at p50 against 333 ms: two places where the port is not
 yet "no slower, no bigger". On Linux and macOS that run measured the C#'s
 compile rows (Linux: 1.2 to 1.4 times Windows') and then hung in
 `tools/lsp-bench.py`, which waited without end for diagnostics; it now
-gives up after five minutes, saying on what, so their rows are to come
-from the next run.
+gives up after five minutes, saying on what. No C# rows of theirs were
+kept before the C# was deleted, and that job no longer builds the C#: it
+now measures the C# release 0.9.3 on its tag where `history.tsv` has no
+`csharp-r2r` rows for the runner's platform (above), so Linux's and
+macOS's come from its next run, to be committed from its artifact. They
+are of the library at v0.9.3, not of today's, which the C# cannot check:
+of the same workloads, but not the same files as the port's rows.
 
 ### Where a release build of `compiler/` spends its time (#703)
 

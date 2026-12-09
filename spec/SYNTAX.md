@@ -1721,6 +1721,13 @@ closure?()
 value!                    // force-unwrap; traps on None
 ```
 
+A `.` or a `[...]` after a link of a chain goes on the chain: `c?.items[0]`
+indexes the array `c` holds, when it holds one, as `c?.items.count` counts
+it, and `xs?[0].count` and `grid?[0][1]` go on from the element. A link
+that is optional of its own, a field of type `T?` or a dictionary's
+element, is reached through with `?` again: `c?.next?.items[0]`,
+`c?.table["k"]?.count`.
+
 A chain is a place too. `c?.count = 1`, `c?.count += 1`, `box?.point.x -= 2`
 and `xs?[i] *= 3` (any assignment operator) store when the chain has a value
 and do nothing when it has none: the right side, the indices on the way and,

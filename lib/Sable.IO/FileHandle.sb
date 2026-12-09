@@ -273,6 +273,74 @@ public final class FileHandle: Reader, Writer, Seekable {
         return FileHandle(handle: handle, path: path, owned: true)
     }
 
+    /// The file locked, or the bytes of the range, waiting while another
+    /// handle holds a lock in the way: .NET's `FileStream.Lock`, Rust's
+    /// `File::lock`. Held until `unlock()` or until the handle closes. The
+    /// wait blocks the thread, as a read does: a task that may wait for
+    /// another task of its own process polls `tryLock` instead.
+    ///
+    /// A lock is advisory on POSIX (it keeps out only those who lock too)
+    /// and mandatory on Windows, where another handle's read or write of an
+    /// exclusively locked range fails (`.PermissionDenied`). It is the
+    /// handle's on Linux, macOS and iOS (OFD locks) and Windows
+    /// (`LockFileEx`), so two handles of one process are kept apart as two
+    /// processes are. Where the system has no OFD locks, the whole file is
+    /// locked with `flock`, the handle's, but a range with `fcntl`, which
+    /// is the process's: its handles share their range locks, and closing
+    /// any of them lets them all go. POSIX's `fcntl` locks need a handle opened to
+    /// read for a shared lock and to write for an exclusive one. A range
+    /// is locked once by a handle at a time, as Windows has it: `unlock`
+    /// it before locking it again. `.Unsupported` on WASI.
+    ///
+    /// ```sable !os(wasi)
+    /// let path = "sable-file-lock-example.txt"
+    /// let file = try! File.open(path, options: .writing)
+    /// try! file.lock()
+    /// let other = try! File.open(path, options: .writing)
+    /// assert(!(try! other.tryLock()))
+    /// try! file.unlock()
+    /// assert(try! other.tryLock(range: 0..<16))
+    /// other.close()
+    /// file.close()
+    /// try! File.remove(path)
+    /// ```
+    public fn lock(_ kind: FileLockKind = .Exclusive, range: Range<Int>? = none) throws(IoError) {
+        _ = try locking(kind == .Shared ? 1 : 2, range, wait: true)
+    }
+
+    /// The file locked, or the bytes of the range, as `lock` does, if no
+    /// other handle holds a lock in the way: whether it is now held.
+    public fn tryLock(_ kind: FileLockKind = .Exclusive, range: Range<Int>? = none) throws(IoError) -> Bool {
+        return try locking(kind == .Shared ? 1 : 2, range, wait: false)
+    }
+
+    /// The lock on the file, or on the range, let go: the range as it was
+    /// locked. Letting go of what is not locked does nothing.
+    public fn unlock(range: Range<Int>? = none) throws(IoError) {
+        _ = try locking(0, range, wait: false)
+    }
+
+    // platform.h's file_lock: the whole file is a length of 0 from 0.
+    fn locking(_ how: Int, _ range: Range<Int>?, wait: Bool) throws(IoError) -> Bool {
+        var start = 0
+        var length = 0
+        if let bytes = range {
+            if bytes.lowerBound < 0 || bytes.isEmpty {
+                throw IoError.InvalidInput(path: path)
+            }
+
+            start = bytes.lowerBound
+            length = bytes.upperBound - bytes.lowerBound
+        }
+
+        let done = fileLock(try live(), start, length, wait ? how + 4 : how)
+        if done < 0 {
+            throw IoError.lastFileError(path)
+        }
+
+        return done == 1
+    }
+
     /// Closed now: reading or writing it after throws `.InvalidInput`.
     /// Closing it again does nothing.
     public fn close() {
@@ -285,3 +353,9 @@ public final class FileHandle: Reader, Writer, Seekable {
         }
     }
 }
+
+// The runtime's sable_file_lock, as '@builtin("file_lock")' will call it
+// once the release tools/bootstrap/release.txt pins has that builtin: until
+// then '@extern', which the interpreter cannot call (#751).
+@extern("c", "sable_file_lock")
+fn fileLock(_ file: Int, _ start: Int, _ length: Int, _ how: Int) -> Int

@@ -664,6 +664,16 @@ static int64_t file_seek(PlatformFile file, int64_t offset, int whence, FileErro
 static bool file_sync(PlatformFile file, FileError *error);
 static bool file_set_length(PlatformFile file, int64_t length, FileError *error);
 static bool file_metadata(PlatformFile file, FileMetadata *metadata, FileError *error);
+// A lock on the file's bytes from 'start', 'length' of them or (0) every one
+// from there on, however long the file grows: let go (FILE_LOCK_NONE),
+// shared or exclusive, and with FILE_LOCK_WAIT waiting while another holds
+// one in the way. 1 done; 0 another's lock in the way, without waiting;
+// -1 failing. A lock is the handle's (an open file description's) where
+// the system has OFD locks (Linux) and on Windows (LockFileEx); elsewhere
+// on POSIX a lock on the whole file is flock's, the handle's, and one on a
+// range fcntl's, the process's. Unsupported on WASI.
+enum { FILE_LOCK_NONE = 0, FILE_LOCK_SHARED = 1, FILE_LOCK_EXCLUSIVE = 2, FILE_LOCK_WAIT = 4 };
+static int file_lock(PlatformFile file, int64_t start, int64_t length, int how, FileError *error);
 static bool file_close(PlatformFile file, FileError *error);
 // The file's bytes from the offset, up to 'count', sent on the connection
 // without passing through the program (sendfile): how many; or

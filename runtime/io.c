@@ -497,6 +497,19 @@ bool sable_file_set_length(int64_t file, int64_t length) {
     return file_set_length(file, length, file_error_cleared());
 }
 
+// A lock on the file's bytes from 'start', 'length' of them or (0) to any
+// end, as platform.h's file_lock: 'how' none (0), shared (1) or exclusive
+// (2), and 4 to wait. 1 done, 0 another's in the way, -1 failing.
+int64_t sable_file_lock(int64_t file, int64_t start, int64_t length, int64_t how) {
+    FileError *error = file_error_cleared();
+    if (start < 0 || length < 0) {
+        error->kind = FILE_ERROR_INVALID;
+        return -1;
+    }
+
+    return file_lock(file, start, length, (int)how, error);
+}
+
 // What the file is, as the ten integers of platform.h's FileMetadata: none
 // on failure.
 static SableArray *metadata_array(const FileMetadata *metadata, const SableMetadata *type) {

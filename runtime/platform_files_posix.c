@@ -11,6 +11,7 @@
 #endif
 #if !defined(__wasi__)
 #include <pwd.h>
+#include <sys/file.h>
 #include <sys/utsname.h>
 #endif
 
@@ -140,6 +141,71 @@ static bool file_set_length(PlatformFile file, int64_t length, FileError *error)
     }
 
     return true;
+}
+
+// Apple's kernels have had OFD locks since xnu 8020 (macOS 12, iOS 15),
+// which its SDKs declare from macOS 14's and iOS 17's on: older SDKs are
+// given the numbers, so that the locks are the handle's whatever the SDK,
+// on every system Sable builds for (macOS 13 and iOS 17 at the least).
+#if defined(__APPLE__) && !defined(F_OFD_SETLK)
+#define F_OFD_SETLK 90
+#define F_OFD_SETLKW 91
+#endif
+
+// OFD locks where the system has them (Linux, macOS, iOS): the open file
+// description's, as LockFileEx's are the handle's. Elsewhere flock's for
+// the whole file and fcntl's, the process's, for a range.
+static int file_lock(PlatformFile file, int64_t start, int64_t length, int how, FileError *error) {
+#if defined(__wasi__)
+    (void)file;
+    (void)start;
+    (void)length;
+    (void)how;
+    error->kind = FILE_ERROR_UNSUPPORTED;
+    error->code = ENOTSUP;
+    return -1;
+#else
+    bool wait = (how & FILE_LOCK_WAIT) != 0;
+    int kind = how & ~FILE_LOCK_WAIT;
+    int result;
+#if defined(F_OFD_SETLK)
+    bool whole = false;
+#else
+    bool whole = start == 0 && length == 0;
+#endif
+    if (whole) {
+        int operation = kind == FILE_LOCK_NONE ? LOCK_UN : kind == FILE_LOCK_SHARED ? LOCK_SH : LOCK_EX;
+        do {
+            result = flock((int)file, operation | (wait ? 0 : LOCK_NB));
+        } while (result != 0 && errno == EINTR);
+    } else {
+        struct flock range;
+        memset(&range, 0, sizeof range);
+        range.l_type = kind == FILE_LOCK_NONE ? F_UNLCK : kind == FILE_LOCK_SHARED ? F_RDLCK : F_WRLCK;
+        range.l_whence = SEEK_SET;
+        range.l_start = (off_t)start;
+        range.l_len = (off_t)length;
+#if defined(F_OFD_SETLK)
+        int command = wait ? F_OFD_SETLKW : F_OFD_SETLK;
+#else
+        int command = wait ? F_SETLKW : F_SETLK;
+#endif
+        do {
+            result = fcntl((int)file, command, &range);
+        } while (result != 0 && errno == EINTR);
+    }
+
+    if (result == 0) {
+        return 1;
+    }
+
+    if (errno == EWOULDBLOCK || errno == EAGAIN || errno == EACCES) {
+        return 0;
+    }
+
+    file_failed(error);
+    return -1;
+#endif
 }
 
 static bool file_close(PlatformFile file, FileError *error) {

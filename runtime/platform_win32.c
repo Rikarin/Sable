@@ -2147,6 +2147,40 @@ static bool file_set_length(PlatformFile file, int64_t length, FileError *error)
     return true;
 }
 
+// LockFileEx's, the handle's. A length of 0 is every byte from the start
+// on, as fcntl's is. A range not locked is let go of without complaint, as
+// POSIX's is.
+static int file_lock(PlatformFile file, int64_t start, int64_t length, int how, FileError *error) {
+    bool wait = (how & FILE_LOCK_WAIT) != 0;
+    int kind = how & ~FILE_LOCK_WAIT;
+    uint64_t count = length == 0 ? UINT64_MAX - (uint64_t)start : (uint64_t)length;
+    OVERLAPPED at = { 0 };
+    at.Offset = (DWORD)((uint64_t)start & 0xFFFFFFFF);
+    at.OffsetHigh = (DWORD)((uint64_t)start >> 32);
+    DWORD low = (DWORD)(count & 0xFFFFFFFF);
+    DWORD high = (DWORD)(count >> 32);
+    if (kind == FILE_LOCK_NONE) {
+        if (UnlockFileEx(handle_of(file), 0, low, high, &at) || GetLastError() == ERROR_NOT_LOCKED) {
+            return 1;
+        }
+
+        file_failed(error);
+        return -1;
+    }
+
+    DWORD flags = (kind == FILE_LOCK_EXCLUSIVE ? LOCKFILE_EXCLUSIVE_LOCK : 0) | (wait ? 0 : LOCKFILE_FAIL_IMMEDIATELY);
+    if (LockFileEx(handle_of(file), flags, 0, low, high, &at)) {
+        return 1;
+    }
+
+    if (!wait && GetLastError() == ERROR_LOCK_VIOLATION) {
+        return 0;
+    }
+
+    file_failed(error);
+    return -1;
+}
+
 static bool file_close(PlatformFile file, FileError *error) {
     if (!CloseHandle(handle_of(file))) {
         file_failed(error);

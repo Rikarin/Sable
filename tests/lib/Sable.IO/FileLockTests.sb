@@ -1,0 +1,214 @@
+module FileLockTests
+
+// FileHandle's locks (Sable.IO): two handles of this process, and this
+// process and another, the test run again. Run with
+//     tools/stdlib-coverage.sh Sable.IO
+
+import Sable.IO
+import Sable.Process
+import Sable.Testing
+
+fn unique(_ name: String) -> String {
+    return "sable-test-lock-\(name)-\(Process.id()).bin"
+}
+
+// A file of 64 bytes, and a handle on it to read and write.
+fn made(_ path: String) throws -> FileHandle {
+    try File.writeBytes(path, U8[>..](repeating: 0, count: 64))
+    return try File.open(path, options: {
+        var options = OpenOptions.writing
+        options.read = true
+        options.truncate = false
+        return options
+    }())
+}
+
+// The interpreter has no program to run again, nor the runtime's call.
+fn interpreted() -> Bool {
+    return Runtime.executablePath().isEmpty
+}
+
+#if os(wasi)
+@test
+fn wasiHasNoLocks() throws {
+    let path = unique("wasi")
+    let file = try made(path)
+    expectThrows(saying: IoError.Unsupported(what: path).description()) {
+        try file.lock()
+    }
+    file.close()
+    try File.remove(path)
+}
+
+#else
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's lock"))
+fn twoHandlesConflictOverTheWholeFile() throws {
+    let path = unique("whole")
+    let first = try made(path)
+    let second = try made(path)
+    try first.lock()
+    expect(!(try second.tryLock()))
+    expect(!(try second.tryLock(.Shared)))
+    try first.unlock()
+    try first.unlock()
+    expect(try second.tryLock(.Shared))
+    expect(try first.tryLock(.Shared))
+    try first.unlock()
+    try second.unlock()
+
+    // Closing a handle lets go of its lock.
+    try first.lock(.Exclusive)
+    first.close()
+    expect(try second.tryLock())
+    second.close()
+    try File.remove(path)
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's lock"))
+fn twoHandlesConflictOverARangeWhereLocksAreTheHandles() throws {
+    let path = unique("ranges")
+    let first = try made(path)
+    let second = try made(path)
+    try first.lock(range: 8..<16)
+    expect(!(try second.tryLock(range: 0..<10)))
+    expect(!(try second.tryLock(.Shared, range: 15..<20)))
+    expect(try second.tryLock(range: 16..<32))
+    expect(try second.tryLock(range: 0..<8))
+    try first.unlock(range: 8..<16)
+    expect(try second.tryLock(range: 8..<16))
+    first.close()
+    second.close()
+    try File.remove(path)
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's lock"))
+fn anEmptyOrNegativeRangeIsRefused() throws {
+    let path = unique("refused")
+    let file = try made(path)
+    expectThrows(saying: IoError.InvalidInput(path: path).description()) {
+        try file.lock(range: 4..<4)
+    }
+    expectThrows(saying: IoError.InvalidInput(path: path).description()) {
+        _ = try file.tryLock(range: -1..<4)
+    }
+    file.close()
+    expectThrows(saying: IoError.InvalidInput(path: path).description()) {
+        try file.unlock()
+    }
+    try File.remove(path)
+}
+
+// ---- Two processes ------------------------------------------------------------------
+
+// The test run again holds the lock its environment says, says so, and
+// waits for a line before it ends, which lets the lock go.
+fn holdInChild() throws -> Bool {
+    guard let path = Runtime.environment("SABLE_TEST_LOCK_PATH") else {
+        return false
+    }
+
+    let file = try File.open(path, options: {
+        var options = OpenOptions.writing
+        options.read = true
+        options.truncate = false
+        return options
+    }())
+
+    let kind: FileLockKind = Runtime.environment("SABLE_TEST_LOCK_KIND") == "shared" ? .Shared : .Exclusive
+    if Runtime.environment("SABLE_TEST_LOCK_RANGE") == "1" {
+        try file.lock(kind, range: 8..<16)
+    } else {
+        try file.lock(kind)
+    }
+
+    print("held")
+    Console.flush()
+    _ = try Console.standardInput.read(upTo: 1)
+    return true
+}
+
+// The test run again, holding the lock, once it has said so.
+fn holder(_ test: String, _ path: String, kind: String, range: Bool) async throws -> Child {
+    let child = try Command(Runtime.executablePath())
+        .arguments(["--run-test", "FileLockTests.\(test)"])
+        .environment("SABLE_TEST_LOCK_PATH", path)
+        .environment("SABLE_TEST_LOCK_KIND", kind)
+        .environment("SABLE_TEST_LOCK_RANGE", range ? "1" : "0")
+        .stdin(.Piped)
+        .stdout(.Piped)
+        .spawn()
+    var held = false
+    for try await line in child.stdout!.lines() {
+        if line == "held" {
+            held = true
+            break
+        }
+    }
+
+    require(held, "the program run again did not say it held the lock")
+    return child
+}
+
+@test(skip(if: interpreted(), "no program to run again: the interpreter"))
+fn anotherProcesssLockIsWaitedFor() async throws {
+    if try holdInChild() {
+        return
+    }
+
+    let path = unique("process")
+    let file = try made(path)
+    let child = try await holder("anotherProcesssLockIsWaitedFor", path, kind: "exclusive", range: false)
+    expect(!(try file.tryLock()))
+    expect(!(try file.tryLock(.Shared)))
+    expect(!(try file.tryLock(range: 60..<64)))
+
+    // Told to end, it lets go; the lock waits for that.
+    try await child.stdin!.write("\n")
+    try file.lock()
+    expect((try await child.wait()).success)
+    file.close()
+    try File.remove(path)
+}
+
+@test(skip(if: interpreted(), "no program to run again: the interpreter"))
+fn sharedLocksOfTwoProcessesAgree() async throws {
+    if try holdInChild() {
+        return
+    }
+
+    let path = unique("shared")
+    let file = try made(path)
+    let child = try await holder("sharedLocksOfTwoProcessesAgree", path, kind: "shared", range: false)
+    expect(try file.tryLock(.Shared))
+    try file.unlock()
+    expect(!(try file.tryLock()))
+    try await child.stdin!.write("\n")
+    expect((try await child.wait()).success)
+    expect(try file.tryLock())
+    file.close()
+    try File.remove(path)
+}
+
+@test(skip(if: interpreted(), "no program to run again: the interpreter"))
+fn anotherProcesssRangeKeepsOutOnlyWhatOverlaps() async throws {
+    if try holdInChild() {
+        return
+    }
+
+    let path = unique("process-range")
+    let file = try made(path)
+    let child = try await holder("anotherProcesssRangeKeepsOutOnlyWhatOverlaps", path, kind: "exclusive", range: true)
+    expect(!(try file.tryLock(range: 0..<9)))
+    expect(!(try file.tryLock(.Shared, range: 15..<16)))
+    expect(!(try file.tryLock()))
+    expect(try file.tryLock(range: 0..<8))
+    expect(try file.tryLock(range: 16..<64))
+    try file.unlock(range: 0..<8)
+    try file.unlock(range: 16..<64)
+    try await child.stdin!.write("\n")
+    try file.lock(range: 8..<16)
+    expect((try await child.wait()).success)
+    file.close()
+    try File.remove(path)
+}
+#endif

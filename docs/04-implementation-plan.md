@@ -974,11 +974,20 @@ store that follows overwrites it — rather than copying it (#753;
 move cannot be seen: no deinit runs as the value or anything it holds
 goes, and no weak or unowned reference may be to them. `BorrowParameters`
 leaves such a parameter owned when its function makes an object of its
-size class, whose memory its release may give. A tree rewrite then
-rebuilds each root in the old root's memory; the nodes below are still
-copied out of a parent that holds them until its rebuilt node is made, so
-they are not reused: that needs Perceus's taking of a unique node's fields
-and its reuse token kept across the recursive calls, neither done.
+size class, whose memory its release may give. Below the root, a paired
+release is moved up past the calls before its allocation, to just after
+the object's last read, its reads of `let` fields moved up with it:
+`Node(n.value + 1, bump(n.left), bump(n.right))` copies both children out
+of `n` and releases `n` before either call, so that where `n` was unique
+each child is held by its copy alone and is rebuilt in its own memory in
+turn, `n`'s memory kept across the calls for the node made after them
+(Perceus's reuse token). The same conditions hold as for the move: no
+deinit, no weak or unowned reference. Where Perceus takes a unique node's
+fields, a retain and a release of each child are left here, as the copy
+out and the release of `n`; they allocate nothing. The tree of
+`reuse-tests`, bumped 10 times and inserted into 100 times, allocates
+1,123 objects rather than 12,715: the 1,023 it is
+built of and the 100 leaves inserted.
 
 ### 3.8 Exit criteria
 

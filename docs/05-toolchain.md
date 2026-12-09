@@ -1554,8 +1554,12 @@ and binds a unit whose object it keeps from that source rather than from
 the unit's own: the compiled units are type-checked and lowered against the
 others' interfaces. A unit found to need compiling is parsed from its
 source; so is the whole program, when a build falls back to compiling it
-whole. The unit holding the entry point, which sets up every global, orders
-them by what their initial values read through the functions they call
+whole. A global of the standard library, or of a package other than the
+one holding the entry point, is set up the first time code reaches it, by
+the initialiser its own unit lowers (#755, #769): a dependency's unit taken
+from the cache shows no body to order it by. The unit holding the entry
+point, which sets up the program's own globals as it starts, orders them
+by what their initial values read through the functions they call
 (S3411): it reads those functions' bodies in other units from their files as
 written, bound as the declarations the interfaces gave, and notes the files
 it read beside its object (`<key>.reads`, each with its hash); it is compiled

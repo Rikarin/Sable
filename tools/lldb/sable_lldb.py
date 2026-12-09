@@ -1313,7 +1313,8 @@ def object_summary(valobj, internal_dict):
     raw = _raw(valobj)
     address = _object_address(raw)
     if address == 0:
-        return "none" if (raw.GetType().GetName() or "").endswith("?") else "<null>"
+        # An optional class: the class's typedef 'C?' in DWARF, 'C?$ref' from a PDB.
+        return "none" if _sable_name(raw.GetType().GetName() or "").endswith("?") else "<null>"
     process = valobj.GetProcess()
     name = _metadata_name(process, address)
     if name is None or _object_info(process, address) is None:

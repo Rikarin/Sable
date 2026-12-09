@@ -1,0 +1,191 @@
+module Main
+
+// The driver's TOML reader (Driver/Packages/Toml.sb), which manifests and
+// lock files are read with, and where it says a file is wrong:
+// tests/Sable.CodeGen.Tests/TomlTests.cs of v0.9.3, test for test (#690).
+// Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.Testing
+
+/// The table 'text' reads as, which must be one.
+fn tomlTable(_ text: String) -> TomlValue {
+    do {
+        return try Toml.parse(text, "test.toml")
+    } catch {
+        fail("does not read: \(error.message)")
+        return TomlValue.table(TomlPosition(line: 0, column: 0))
+    }
+}
+
+/// The value at 'key' of 'table', which must be there and of 'kind'.
+fn tomlValue(_ table: TomlValue, _ key: String, _ kind: TomlKind) -> TomlValue {
+    let value = require(table.get(key), "no key '\(key)'")
+    require(value.kind == kind, "'\(key)' is \(value.kindName)")
+    return value
+}
+
+@test
+fn keysAndScalarValues() {
+    let table = tomlTable("""
+        # a comment
+        name = "render-engine"   # trailing comment
+        count = 1_000
+        hex = 0xff
+        octal = 0o17
+        binary = 0b101
+        negative = -42
+        ratio = 3.5e2
+        on = true
+        off = false
+        literal = 'C:\\path\\no\\escapes'
+        escaped = "tab\\there \\u00e9 \\"quoted\\""
+        when = 1979-05-27T07:32:00Z
+        """)
+
+    expect(tomlValue(table, "name", .String).text == "render-engine")
+    expect(tomlValue(table, "count", .Integer).integer == 1000)
+    expect(tomlValue(table, "hex", .Integer).integer == 255)
+    expect(tomlValue(table, "octal", .Integer).integer == 15)
+    expect(tomlValue(table, "binary", .Integer).integer == 5)
+    expect(tomlValue(table, "negative", .Integer).integer == -42)
+    expect(tomlValue(table, "ratio", .Float).float == 350.0)
+    expect(tomlValue(table, "on", .Boolean).boolean)
+    expect(!tomlValue(table, "off", .Boolean).boolean)
+    expect(tomlValue(table, "literal", .String).text == "C:\\path\\no\\escapes")
+    expect(tomlValue(table, "escaped", .String).text == "tab\there é \"quoted\"")
+    expect(tomlValue(table, "when", .DateTime).text == "1979-05-27T07:32:00Z")
+    expect(table.keys == ["name", "count", "hex", "octal", "binary", "negative", "ratio", "on", "off", "literal", "escaped", "when"])
+}
+
+@test
+fn multiLineStrings() {
+    let table = tomlTable("basic = \"\"\"\none\ntwo \\\n    three\"\"\"\nliteral = '''\nraw \\n stays'''\n")
+    expect(tomlValue(table, "basic", .String).text == "one\ntwo three")
+    expect(tomlValue(table, "literal", .String).text == "raw \\n stays")
+}
+
+@test
+fn tablesDottedKeysAndArraysOfTables() {
+    let table = tomlTable("""
+        [package]
+        name = "a"
+
+        [profile.release]
+        opt-level = 3
+
+        [dependencies]
+        image = { version = "0.6", features = ["png", "jpeg"], default-features = false }
+        site.path = "../site"
+        "quoted key" = "1.0"
+
+        [[bin]]
+        name = "one"
+
+        [[bin]]
+        name = "two"
+        """)
+
+    let profile = tomlValue(tomlValue(table, "profile", .Table), "release", .Table)
+    expect(tomlValue(profile, "opt-level", .Integer).integer == 3)
+
+    let dependencies = tomlValue(table, "dependencies", .Table)
+    let image = tomlValue(dependencies, "image", .Table)
+    expect(image.isInline)
+    expect(tomlValue(image, "features", .Array).items.map({ $0.text }) == ["png", "jpeg"])
+    expect(tomlValue(tomlValue(dependencies, "site", .Table), "path", .String).text == "../site")
+    expect(dependencies.get("quoted key") != none)
+
+    let bins = tomlValue(table, "bin", .Array)
+    expect(bins.isArrayOfTables)
+    expect(bins.items.map({ $0.string("name") ?? "" }) == ["one", "two"])
+}
+
+@test
+fn arraysSpanLinesWithCommentsAndATrailingComma() {
+    let table = tomlTable("""
+        members = [
+            "crates/*",   # every crate
+            "tools/x",
+        ]
+        nested = [[1, 2], ["a"]]
+        """)
+
+    expect(tomlValue(table, "members", .Array).items.count == 2)
+    expect(tomlValue(table, "nested", .Array).items.count == 2)
+}
+
+@test
+fn keysRememberWhereTheyWereWritten() {
+    let table = tomlTable("a = 1\n\n  b = 2\n")
+    let key = table.keyPosition("b")
+    expect(key.line == 3 && key.column == 3, "the key at \(key.line):\(key.column)")
+    let value = tomlValue(table, "b", .Integer).position
+    expect(value.line == 3 && value.column == 7, "the value at \(value.line):\(value.column)")
+}
+
+@test(arguments: [
+    ("a = 1\na = 2", 2, 1, "the key 'a' is defined twice"),
+    ("[t]\n[t]", 2, 2, "the table 't' is defined twice"),
+    ("a = \"open", 1, 5, "the string is not closed on its line"),
+    ("a = ", 1, 5, "expected a value after '='"),
+    ("a = hello", 1, 5, "'hello' is not a value: a string needs quotes"),
+    ("a = [1, 2", 1, 5, "the array is not closed with ']'"),
+    ("a = { b = 1,\n c = 2 }", 1, 13, "an inline table must be written on one line"),
+    ("a = { b = 1, }", 1, 14, "a trailing comma is not allowed in an inline table"),
+    ("a = 1 b = 2", 1, 7, "expected the end of the line, found 'b'"),
+    ("a = 01", 1, 5, "'01' is not a value: a string needs quotes"),
+    ("a = \"\\q\"", 1, 6, "'\\q' is not an escape TOML knows"),
+    // Found by the packages fuzz target: eight hex digits with the top bit
+    // set read as a negative int and reached ConvertFromUtf32 unchecked.
+    ("a = \"\\U87777777\"", 1, 6, "'\\U87777777' is not a Unicode scalar value"),
+    ("\"\\UFFFFFFFF\" = 1", 1, 2, "'\\UFFFFFFFF' is not a Unicode scalar value"),
+    ("a = \"\\U00110000\"", 1, 6, "'\\U00110000' is not a Unicode scalar value"),
+    ("a = \"\\uD800\"", 1, 6, "'\\uD800' is not a Unicode scalar value"),
+    ("a = \"\\u12\"", 1, 6, "'\\u' needs 4 hexadecimal digits"),
+    ("a = \"\\U1234", 1, 6, "'\\U' needs 8 hexadecimal digits"),
+    ("a = \"\"\"\\U80000000\"\"\"", 1, 8, "'\\U80000000' is not a Unicode scalar value"),
+    ("a = \"\\", 1, 6, "'\\' must be followed by an escape on the same line"),
+    ("a = \"\\\nb", 1, 6, "'\\' must be followed by an escape on the same line"),
+    // Past the largest Int in hex, octal and binary used to wrap to a negative.
+    ("a = 0xFFFFFFFFFFFFFFFF", 1, 5, "'0xFFFFFFFFFFFFFFFF' is not a value: a string needs quotes"),
+    ("a = 0o1777777777777777777777", 1, 5, "'0o1777777777777777777777' is not a value: a string needs quotes"),
+    ("a = 0b1111111111111111111111111111111111111111111111111111111111111111", 1, 5, "'0b1111111111111111111111111111111111111111111111111111111111111111' is not a value: a string needs quotes"),
+    ("a = 9223372036854775808", 1, 5, "'9223372036854775808' is not a value: a string needs quotes"),
+    ("[a\nb = 1", 1, 3, "expected ']' to close the table header"),
+    ("a = 1\n[a]", 2, 2, "'a' is already an integer, not a table"),
+    ("x = { y = 1 }\n[x.z]", 2, 2, "'x' is an inline table, closed once written"),
+    ("= 1", 1, 1, "'=' cannot start a key"),
+])
+fn errorsSayWhereAndWhy(_ text: String, _ line: Int, _ column: Int, _ reason: String) {
+    do {
+        _ = try Toml.parse(text, "test.toml")
+        fail("expected '\(reason)'")
+    } catch {
+        expect(error.reason == reason, "the reason: \(error.reason)")
+        expect(error.position.line == line && error.position.column == column, "at \(error.position.line):\(error.position.column)")
+        expect(error.message.hasPrefix("test.toml:\(line):\(column): "), "the message: \(error.message)")
+    }
+}
+
+@test
+fn escapesAndIntegersAtTheirLimits() {
+    let table = tomlTable("""
+        top = "\\U0010FFFF"
+        below = "\\uD7FF"
+        hex = 0x7FFFFFFFFFFFFFFF
+        least = -9223372036854775808
+        """)
+    expect(tomlValue(table, "top", .String).text == "\u{10FFFF}")
+    expect(tomlValue(table, "below", .String).text == "\u{D7FF}")
+    expect(tomlValue(table, "hex", .Integer).integer == Int.max)
+    expect(tomlValue(table, "least", .Integer).integer == Int.min)
+}
+
+@test
+fn quotingRoundTrips() {
+    let awkward = "a \"b\" \\c\nd\te"
+    let table = tomlTable("\(TomlText.key("needs quoting")) = \(TomlText.quote(awkward))")
+    expect(tomlValue(table, "needs quoting", .String).text == awkward)
+}

@@ -1,0 +1,181 @@
+module Main
+
+// The driver's TOML reader and the library's (lib/Sable.Serialize) held to
+// each other: the same texts are TOML to both, and with the same values.
+// tests/Sable.CodeGen.Tests/TomlAgreementTests.cs of v0.9.3 (#690), which
+// built a program of the library's reader and ran it; here both readers
+// are in the one program. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.IO
+import Sable.Testing
+import TomlLibrary
+
+/// What 'text' holds, as the driver reads it, or "invalid".
+fn driverReading(_ text: String) -> String {
+    guard let table = try? Toml.parse(text) else {
+        return "invalid"
+    }
+
+    return showDriverToml(table)
+}
+
+fn showDriverToml(_ value: TomlValue) -> String {
+    return match value.kind {
+        case .String   => "s" + utf8Hex(value.text)
+        case .Integer  => "i\(value.integer)"
+        case .Float    => value.float == value.float ? "f\(value.float.bits)" : "fnan"
+        case .Boolean  => value.boolean ? "true" : "false"
+        case .DateTime => "date"
+        case .Array    => "[" + value.items.map({ showDriverToml($0) }).joined(separator: ",") + "]"
+        case .Table    => "{" + value.keys.map({ utf8Hex($0) + ":" + showDriverToml(value.get($0)!) }).joined(separator: ",") + "}"
+    }
+}
+
+/// Each text reads the same to both, or neither reads it; the first 20
+/// that do not, each with what each reader made of it.
+fn expectAgreement(_ texts: String[>..], file: String = #file, line: Int = #line) {
+    var apart: String[>..] = []
+    for text in texts {
+        let library = libraryReading(text)
+        let driver = driverReading(text)
+        if library != driver && apart.count < 20 {
+            apart.append("\(text.replacing("\n", with: "\\n"))\n    library \(library)\n    driver  \(driver)")
+        }
+    }
+
+    expect(apart.isEmpty, apart.joined(separator: "\n"), file: file, line: line)
+}
+
+/// Every TOML file of the repository, its packages' manifests as canonical
+/// TOML among them, and the manifests and locks the compiler's tests write.
+@test
+fn overTheRepositorysTomlFiles() throws {
+    var texts: String[>..] = []
+    var options = WalkOptions()
+    options.sorted = true
+    for directory in ["examples", "lib", "tests", "tools", "editors", "benchmarks"] {
+        for try entry in try Directory.walk(directory, options: options) {
+            let path = entry.path.string ?? ""
+            if !entry.isFile || path.contains("/target/") || path.contains("\\target\\") {
+                continue
+            }
+
+            if entry.name.hasSuffix(".toml") || entry.name == Workspace.lockName {
+                texts.append(try File.read(entry.path))
+            } else if entry.name == "package.sb", let toml = try? ManifestEvaluator.evaluate(path) {
+                texts.append(toml)
+            } else if entry.name.hasSuffix(".sb") && path.contains("compiler") {
+                // The manifests and locks in tests/compiler's cases.
+                for part in (try File.read(entry.path)).split("\"\"\"") {
+                    let piece = part
+                    if piece.contains("\nversion") || piece.contains(" version") || piece.contains("[package]") {
+                        texts.append(piece)
+                    }
+                }
+            }
+        }
+    }
+
+    require(texts.count > 20, "only \(texts.count) were found")
+    expect(texts.contains(where: { driverReading($0) != "invalid" }))
+    expectAgreement(texts)
+}
+
+/// 'text' 'count' times over.
+fn repeated(_ text: String, _ count: Int) -> String {
+    var all = ""
+    for _ in 0..<count {
+        all += text
+    }
+
+    return all
+}
+
+/// Every pair, and many longer runs, of the pieces TOML is made of. The
+/// runs are drawn from a fixed seed by a generator of the test's own.
+@test
+fn overGeneratedTexts() {
+    let values = [
+        "1", "+1", "-0", "01", "1_0", "1__0", "_1", "1_", "0x1F", "0X1", "0x_1", "0o17", "0o8", "0b10", "0b2", "+0x1", "9223372036854775807", "9223372036854775808", "-9223372036854775808",
+        "0xffffffffffffffff", "0x8000000000000000", "0x00000000000000000001", "1.5", "1.", ".5", "1e5", "1e+5", "1E-5", "1e", "1e_5", "1e1_0", "1_0.5", "1_.5", "1._5", "01.5", "-01.5", "0.1", "1e400", "00e1", "1.5.5", "1e5.5", "inf", "+inf", "-inf", "Inf",
+        "nan", "-nan", "true", "false", "True", "truex", "null", "x", "1979-05-27", "1979-05-27T07:32:00Z", "1979-05-27 07:32:00", "1979-05-27t07:32:00.5-07:00", "1979-05-27T07:32", "1979-13-01", "1979-02-29", "2000-02-29", "0000-02-29", "07:32:00",
+        "07:32:00.999", "07:32", "24:00:00", "23:59:60", "07:32:00Z", "1979-05-27T07:32:00+24:00", "1979-05-27T", "1979-05-27 ", "1979-5-27", "\"\"", "\"a\"", "\"a", "'a'", "'a", "\"\\n\\t\\\\\\\"\\b\\f\\r\"", "\"\\e\"", "\"\\x41\"", "\"\\u00e9\"",
+        "\"\\uD800\"", "\"\\U0001F600\"", "\"\\U00110000\"", "\"\\u12\"", "\"\t\"", "\"\u{1}\"", "'\u{1}'", "\"\u{7F}\"", "'\u{7F}'", "\"\"\"a\nb\"\"\"", "\"\"\"\na\\\n  b\"\"\"", "\"\"\"a\\  \n b\"\"\"", "\"\"\"a\\ b\"\"\"", "\"\"\"\"\"\"", "\"\"\"\"a\"\"\"\"",
+        "\"\"\"\"\"a\"\"\"\"\"", "\"\"\"a\"\"\"\"\"\"", "\"\"\"\u{1}\"\"\"", "'''a\nb'''", "'''''a'''''", "'''a''''''", "'''\u{1}'''", "'''\u{7F}'''", "\"\"\"\r\na\r\nb\"\"\"", "\"a\rb\"", "'''a\rb'''", "\"\"\"a\rb\"\"\"", "[]", "[1]", "[1,]", "[,]", "[1,,2]", "[1 2]",
+        "[1,\n 2 # c\n]", "[[1], ['a']]", "[", "{}", "{a=1}", "{a=1,}", "{a=1,b=2}", "{a=1 b=2}", "{a=1,a=2}", "{a.b=1,a.c=2}", "{a={b=1},a.c=2}", "{a=1,\nb=2}", "{\n}", "{", "{,}", "{a}", "[{a=1},{a=2}]", "é", "", "1 2", "1 # c", "1 # \u{1}",
+    ]
+    let keys = ["a", "a-b_1", "1", "\"a b\"", "'a.b'", "\"\"", "a.b", "a . b", "a.\"b c\".d", "a.", ".a", "a b", "é", "\"a", "\"\\u0061\"", "\"\\q\"", "\"\"\"a\"\"\"", "", "a.a", "true", "-", "'a\tb'"]
+    let lines = [
+        "a = 1\n", "a.b = 1\n", "a.b.c = 1\n", "b = {}\n", "a = {b = {}}\n", "a = []\n", "a = [{}]\n", "[a]\n", "[a.b]\n", "[a.b.c]\n", "[b]\n", "[[a]]\n", "[[a.b]]\n", "[[b]]\n", "[ a . b ]\n", "['a']\n", "b = 1\n", "b.c = 1\n", "c = 1\n", "\n", "# c\n", "x = 1 ",
+        "[a] # c\n", "[a] x\n", "[a\n", "[a]]\n", "[[a]\n", "[]\n", "[a.]\n", "\t\n", "\r\n", "\r", "\u{FEFF}", "[a.b]\r\n",
+    ]
+
+    var texts: String[>..] = []
+    for v in values {
+        texts.append("a = \(v)")
+        texts.append("a = \(v)\nb = 1\n")
+        texts.append("a = [\(v), \(v)]")
+        texts.append("a = {b = \(v)}")
+    }
+
+    for k in keys {
+        texts.append("\(k) = 1")
+        texts.append("[\(k)]\nx = 1")
+        texts.append("[[\(k)]]")
+        texts.append("a = {\(k) = 1}")
+        for l in keys {
+            texts.append("\(k) = 1\n\(l) = 2")
+        }
+    }
+
+    var index = 0
+    for a in lines {
+        for b in lines {
+            texts.append(a + b)
+            for c in lines {
+                if index % 5 == 0 {
+                    texts.append(a + b + c)
+                }
+
+                index += 1
+            }
+        }
+    }
+
+    texts.append("a = " + repeated("[", 128) + repeated("]", 128))
+    texts.append("a = " + repeated("[", 129) + repeated("]", 129))
+    texts.append("a = " + repeated("[", 100_000))
+
+    var state: U64 = 53
+    fn next(_ bound: Int) -> Int {
+        // SplitMix64.
+        state &+= 0x9E3779B97F4A7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        z = z ^ (z >> 31)
+        return Int(z % U64(bound))
+    }
+
+    var pieces = values.filter({ $0.count < 12 })
+    pieces.append(contentsOf: keys)
+    pieces.append(contentsOf: ["=", " = ", "\n", "[", "]", "[[", "]]", "{", "}", ",", ".", " ", "\"", "'", "#"])
+    for _ in 0..<3000 {
+        var text = ""
+        for _ in 0..<(2 + next(8)) {
+            text += pieces[next(pieces.count)]
+        }
+
+        texts.append(text)
+        var run = ""
+        for _ in 0..<(3 + next(5)) {
+            run += lines[next(lines.count)]
+        }
+
+        texts.append(run)
+    }
+
+    expectAgreement(texts)
+}

@@ -133,6 +133,61 @@ extension String {
         return Ordering.of(sign: self.compareSign(other, options))
     }
 
+    /// Mixes the string into the hasher as comparing while ignoring case
+    /// sees it: each scalar case-folded (`Char.caseFolded`), so that two
+    /// strings `compare(_:options: .IgnoringCase)` finds equal hash the
+    /// same. The folded UTF-8 is fed eight bytes to a word, then its length;
+    /// a run of ASCII goes a word at a time, and nothing is allocated.
+    package fn hashIgnoringCase(into hasher: inout Hasher) {
+        let end = self.utf8Count
+        let past = U64(0x80 - 0x41) &* 0x0101_0101_0101_0101
+        var folded = FoldedBytes()
+        var i = 0
+        while i < end {
+            if folded.shift == 0 && end - i >= 8 {
+                let word = self.utf8Word(i)
+                if (word & 0x8080_8080_8080_8080) == 0 {
+                    hasher.write(word ^ asciiLetters(word, past) >> 2)
+                    folded.count += 8
+                    i += 8
+                    continue
+                }
+            }
+
+            let lead = self.utf8Byte(i)
+            if lead < 0x80 {
+                folded.append(lead &- 0x41 < 26 ? lead + 32 : lead, &hasher)
+                i += 1
+                continue
+            }
+
+            let code = self.scalar(at: i).caseFolded.codePoint
+            if code < 0x80 {
+                folded.append(code unchecked as U8, &hasher)
+            } else if code < 0x800 {
+                folded.append((0xC0 | code >> 6) unchecked as U8, &hasher)
+                folded.append((0x80 | code & 0x3F) unchecked as U8, &hasher)
+            } else if code < 0x10000 {
+                folded.append((0xE0 | code >> 12) unchecked as U8, &hasher)
+                folded.append((0x80 | code >> 6 & 0x3F) unchecked as U8, &hasher)
+                folded.append((0x80 | code & 0x3F) unchecked as U8, &hasher)
+            } else {
+                folded.append((0xF0 | code >> 18) unchecked as U8, &hasher)
+                folded.append((0x80 | code >> 12 & 0x3F) unchecked as U8, &hasher)
+                folded.append((0x80 | code >> 6 & 0x3F) unchecked as U8, &hasher)
+                folded.append((0x80 | code & 0x3F) unchecked as U8, &hasher)
+            }
+
+            i = self.offsetAfter(i)
+        }
+
+        if folded.shift > 0 {
+            hasher.write(folded.word)
+        }
+
+        hasher.write(U64(folded.count))
+    }
+
     // Negative, zero or positive as the string orders before, with or after the other.
     fn compareSign(_ other: String, _ options: String.CompareOptions) -> Int {
         let ignoringCase = options.contains(.IgnoringCase)
@@ -482,4 +537,23 @@ fn asciiLetters(_ word: U64, _ past: U64) -> U64 {
     let tops: U64 = 0x8080_8080_8080_8080
     let sums = (word & ~tops) &+ past
     return sums & ~(sums &- 0x1A1A_1A1A_1A1A_1A1A) & ~word & tops
+}
+
+/// Bytes on their way into a hasher, eight to a word, the first the lowest:
+/// what `hashIgnoringCase` feeds the folded string through.
+struct FoldedBytes {
+    var word: U64 = 0
+    var shift: U64 = 0
+    var count = 0
+
+    mutating fn append(_ byte: U8, _ hasher: inout Hasher) {
+        word |= U64(byte) << shift
+        shift += 8
+        count += 1
+        if shift == 64 {
+            hasher.write(word)
+            word = 0
+            shift = 0
+        }
+    }
 }

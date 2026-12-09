@@ -11,6 +11,10 @@ through `sable` too.
 - **Completion, hover, signature help, go to definition, find references, rename** and the
   **outline**, across the workspace.
 - **Inlay hints** for inferred types, and for the roots the compiler infers.
+- **Doc comments**: typing `///` above a function, an initializer, a subscript or a type that has no
+  doc comment yet inserts a skeleton, with the cursor on the summary: a `- parameter` line for each
+  parameter, `- returns:` and `- throws:` where they apply, and an empty `sable` example (Tab moves
+  on). Enter inside a `///` block continues it.
 - **`#if` branches**: the ones not taken are dimmed. The `{}` item in the status bar shows the
   system, architecture and conditions the file's package is analysed for; click it (or run
   **Sable: Choose What the Package Is Analysed For…**) to pick others, such as Windows from a Mac,

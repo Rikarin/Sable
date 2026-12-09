@@ -162,7 +162,7 @@ test("changing the binary offers a restart; changing a server setting does not",
   assert.match(recorded.messages[0].text, /restart the language server/);
 });
 
-/** An editor of a document. */
+/** An editor of a document, which records the snippets inserted into it. */
 function editor(file, text, version = 1) {
   return {
     document: { ...document(file, text), version },
@@ -173,6 +173,51 @@ function editor(file, text, version = 1) {
     },
   };
 }
+
+test("a third '/' typed asks the server, and its skeleton is inserted as a snippet", async () => {
+  const skeleton = "/// ${1}\n///\n/// ```sable\n/// $0\n/// ```";
+  const active = editor(path.join(os.tmpdir(), "docs.sb"), "module App\n\n///\nfn f() { }\n", 4);
+  const { modules, recorded, vscode } = load({
+    folders: [tree({})],
+    editor: active,
+    answers: {
+      "sable/onAutoInsert": () => ({ textEdit: { range: { start: { line: 2, character: 0 }, end: { line: 2, character: 3 } }, newText: skeleton }, textEditFormat: 2 }),
+    },
+  });
+  await modules.extension.activate(context(os.tmpdir()));
+
+  const typed = (text, at = 2) => ({ document: active.document, contentChanges: [{ range: new vscode.Range(2, at, 2, at), rangeLength: 0, text }] });
+  await recorded.changeListeners.fire(typed("/"));
+  const asked = recorded.sent.filter((s) => s.method === "sable/onAutoInsert");
+  assert.equal(asked.length, 1);
+  assert.deepEqual(asked[0].params.position, { line: 2, character: 3 });
+  assert.equal(asked[0].params.character, "/");
+  assert.equal(active.inserted.length, 1);
+  assert.equal(active.inserted[0].snippet, skeleton);
+  assert.deepEqual([active.inserted[0].range.start.line, active.inserted[0].range.start.character, active.inserted[0].range.end.character], [2, 0, 3]);
+
+  // Another character, or one typed into a file of another language: the server is not asked.
+  await recorded.changeListeners.fire(typed("a"));
+  await recorded.changeListeners.fire({ ...typed("/"), document: { ...active.document, languageId: "plaintext" } });
+  assert.equal(recorded.sent.filter((s) => s.method === "sable/onAutoInsert").length, 1);
+});
+
+test("an answer for text typed on since is not inserted", async () => {
+  const active = editor(path.join(os.tmpdir(), "docs.sb"), "///\nfn f() { }\n", 1);
+  const { modules, recorded, vscode } = load({
+    folders: [tree({})],
+    editor: active,
+    answers: {
+      "sable/onAutoInsert": () => {
+        active.document.version += 1;
+        return { textEdit: { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: "/// $0" }, textEditFormat: 2 };
+      },
+    },
+  });
+  await modules.extension.activate(context(os.tmpdir()));
+  await recorded.changeListeners.fire({ document: active.document, contentChanges: [{ range: new vscode.Range(0, 2, 0, 2), rangeLength: 0, text: "/" }] });
+  assert.equal(active.inserted.length, 0);
+});
 
 test("the target a package is analysed for is chosen, kept in the workspace's state, and given to the next server", async () => {
   const analysed = {

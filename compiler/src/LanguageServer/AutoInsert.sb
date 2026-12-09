@@ -1,0 +1,169 @@
+module Main
+
+// 'sable/onAutoInsert' (#699): what the editor inserts after a character
+// typed, as a snippet with the cursor placed, which
+// 'textDocument/onTypeFormatting' cannot do. vscode-csharp's
+// 'textDocument/_vs_onAutoInsert' is the model. The third '/' of a '///'
+// on a line of its own, above a declaration with no doc comment yet, is
+// answered with a doc comment's skeleton, in the form of spec/SYNTAX.md's
+// example: the summary, a '- parameter' line for each parameter, '- returns:'
+// for a result that is not Void, '- throws:' for a function that throws,
+// and an empty example.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Serialize
+import Sable.Syntax
+
+extension LanguageServer {
+    /// '{ textDocument, position, character }', the position just after
+    /// the character typed: '{ textEdit, textEditFormat: 2 }', the edit a
+    /// snippet; null where nothing is inserted.
+    fn onAutoInsert(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let document = try documentOf(snapshot, parameters)
+        guard Lsp.string(parameters, "character") == "/" else {
+            return null()
+        }
+
+        let position = Lsp.readPosition(Lsp.get(parameters, "position"))
+        guard let skeleton = LanguageServer.docSkeleton(document, position) else {
+            return null()
+        }
+
+        let range = LspRange(LspPosition(position.line, 0), position)
+        return object([
+            member("textEdit", object([member("range", Lsp.range(range)), member("newText", text(skeleton))])),
+            member("textEditFormat", integer(2)),
+        ])
+    }
+
+    /// The doc comment a '///' just typed at the position stands for, as a
+    /// snippet in place of its line: none unless the '///' is all its line
+    /// has, and the line is above a declaration with no doc comment.
+    static fn docSkeleton(_ document: LspDocument, _ position: LspPosition) -> String? {
+        let offset = document.lines.offsetOf(position)
+        let root = document.file.root
+        guard offset >= 3, let typed = root.trivia(at: offset - 1), typed.kind == SableKind.DocCommentTrivia.raw, typed.text == "///", typed.span.end == offset else {
+            return none
+        }
+
+        // Only white space before it on its line: its indentation.
+        let bytes = document.lines.bytes
+        let lineStart = document.lines.offsetOf(LspPosition(position.line, 0))
+        var indentation: U8[>..] = []
+        var at = lineStart
+        while at < typed.span.start {
+            if bytes[at] != 0x20 && bytes[at] != 0x09 {
+                return none
+            }
+
+            indentation.append(bytes[at])
+            at += 1
+        }
+
+        // The token it is the leading trivia of starts the declaration, and
+        // that has no other doc comment.
+        guard let token = root.token(at: typed.span.start), typed.span.start < token.span.start else {
+            return none
+        }
+
+        for trivia in token.leadingTrivia {
+            if trivia.kind == SableKind.DocCommentTrivia.raw && trivia.span.start != typed.span.start {
+                return none
+            }
+        }
+
+        guard let declaration = LanguageServer.declarationStartingAt(token) else {
+            return none
+        }
+
+        var parameters: String[>..] = []
+        var returns = false
+        var throwing = false
+        if let function = FunctionDeclarationSyntax.cast(declaration) {
+            parameters = LanguageServer.parameterNames(function.parameters)
+            returns = LanguageServer.returnsSomething(function.returnClause)
+            throwing = function.throwsSpec != none
+        } else if let initializer = InitDeclarationSyntax.cast(declaration) {
+            parameters = LanguageServer.parameterNames(initializer.parameters)
+            throwing = initializer.throwsSpec != none
+        } else if let indexer = SubscriptDeclarationSyntax.cast(declaration) {
+            parameters = LanguageServer.parameterNames(indexer.parameters)
+            returns = LanguageServer.returnsSomething(indexer.returnClause)
+        }
+
+        let indent = String.fromUtf8Lossy(indentation)
+        var stop = 1
+        var lines: String[>..] = ["/// ${1}", "///"]
+        stop += 1
+        for name in parameters {
+            lines.append("/// - parameter \(name): ${\(stop)}")
+            stop += 1
+        }
+
+        if returns {
+            lines.append("/// - returns: ${\(stop)}")
+            stop += 1
+        }
+
+        if throwing {
+            lines.append("/// - throws: ${\(stop)}")
+            stop += 1
+        }
+
+        if !parameters.isEmpty || returns || throwing {
+            lines.append("///")
+        }
+
+        lines.append("/// ```sable")
+        lines.append("/// $0")
+        lines.append("/// ```")
+        return lines.map({ indent + $0 }).joined(separator: "\n")
+    }
+
+    /// The declaration the token is the first of: a type, a member, a
+    /// function; none for anything else, and for a module's or an import's
+    /// line, which a '///' does not document.
+    static fn declarationStartingAt(_ token: SyntaxToken) -> SyntaxNode? {
+        var node = token.parent
+        while let each = node {
+            guard let first = each.firstToken, first.span.start == token.span.start else {
+                return none
+            }
+
+            if DeclarationSyntax.cast(each) != none {
+                if ModuleDeclarationSyntax.cast(each) != none || ImportDeclarationSyntax.cast(each) != none || IncompleteDeclarationSyntax.cast(each) != none {
+                    return none
+                }
+
+                return each
+            }
+
+            node = each.parent
+        }
+
+        return none
+    }
+
+    /// The names of the parameters, as the body knows them.
+    static fn parameterNames(_ list: ParameterListSyntax) -> String[>..] {
+        var names: String[>..] = []
+        for parameter in list.parameters {
+            if !parameter.identifier.isMissing {
+                names.append(parameter.identifier.text)
+            }
+        }
+
+        return names
+    }
+
+    /// Whether a result is something other than Void.
+    static fn returnsSomething(_ clause: ReturnClauseSyntax?) -> Bool {
+        guard let result = clause else {
+            return false
+        }
+
+        let written = result.type.node.text.trimmed()
+        return written != "Void" && written != "()"
+    }
+}

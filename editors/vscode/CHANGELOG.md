@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Typing `///` above a declaration inserts a doc comment's skeleton (the server's
+  `sable/onAutoInsert`), with the cursor on the summary.
 - Branches of `#if` that are not taken are dimmed (the `excludedCode` semantic token), and a
   language status item chooses the system, architecture and conditions each package is analysed
   for (`sable.chooseTarget`), kept in the workspace's state.

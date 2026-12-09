@@ -81,8 +81,63 @@ public struct StackHeaders {
         return summaries
     }
 
+    /// For every function, which of its parameters, of those whose header
+    /// it does not read ('summarise'), it may look at the flags word of: to
+    /// see whether one stored into is shared (share_into), itself or in a
+    /// callee. An object lent with no header has the word written for it.
+    public static fn flagLookers(_ silModule: SilModule, _ summaries: Dictionary<String, Bool[>..]>) -> Dictionary<String, Bool[>..]> {
+        var lookers: Dictionary<String, Bool[>..]> = [:]
+        for function in silModule.functions {
+            var looks: Bool[>..] = []
+            for _ in function.type.parameters {
+                looks.append(false)
+            }
+
+            lookers[function.name] = looks
+        }
+
+        var uses: Dictionary<SilFunction, Uses> = [:]
+        var changed = true
+        while changed {
+            changed = false
+            for function in silModule.functions {
+                guard !function.blocks.isEmpty, let summary = summaries[function.name] else {
+                    continue
+                }
+
+                var looks = lookers[function.name]!
+                var i = 0
+                while i < looks.count && i < summary.count && i < function.entry.arguments.count {
+                    let argument = function.entry.arguments[i]
+                    if looks[i] || summary[i] || !StackHeaders.isReference(argument.type) {
+                        i += 1
+                        continue
+                    }
+
+                    var functionUses: Uses
+                    if let known = uses[function] {
+                        functionUses = known
+                    } else {
+                        functionUses = Uses(function)
+                        uses[function] = functionUses
+                    }
+
+                    if StackHeaders.follow(argument, functionUses, summaries, lookers: lookers).looks {
+                        looks[i] = true
+                        lookers[function.name] = looks
+                        changed = true
+                    }
+
+                    i += 1
+                }
+            }
+        }
+
+        return lookers
+    }
+
     /// The objects a function makes in its frame with no header, by what it knows of its callees.
-    public static fn find(_ function: SilFunction, _ summarise: () -> Dictionary<String, Bool[>..]>) -> HeaderlessObjects {
+    public static fn find(_ function: SilFunction, _ summarise: () -> Dictionary<String, Bool[>..]>, _ lookers: () -> Dictionary<String, Bool[>..]>) -> HeaderlessObjects {
         if function.owningModule == none {
             return HeaderlessObjects.empty
         }
@@ -101,10 +156,11 @@ public struct StackHeaders {
         }
 
         let summaries = summarise()
+        let looking = lookers()
         let uses = Uses(function)
         var flows: (alloc: AllocRefInst, flow: StackHeadersFlow)[>..] = []
         for alloc in allocs {
-            flows.append((alloc: alloc, flow: StackHeaders.follow(alloc, uses, summaries)))
+            flows.append((alloc: alloc, flow: StackHeaders.follow(alloc, uses, summaries, lookers: looking)))
         }
 
         // A value or slot two objects may reach is left to the header.
@@ -130,6 +186,10 @@ public struct StackHeaders {
             }
 
             result.objects[alloc] = flow.lent
+            if flow.lent && flow.looks {
+                _ = result.flagsLooked.insert(alloc)
+            }
+
             for value in flow.values {
                 result.holders[value] = alloc
             }
@@ -526,7 +586,7 @@ public struct StackHeaders {
     static fn isReference(_ type: SilType) -> Bool => type is ClassType || type === SilType.object
 
     /// Where an object — made here, or a parameter — goes in the function, and whether anything there may read its header.
-    static fn follow(_ root: SilValue, _ uses: Uses, _ summaries: Dictionary<String, Bool[>..]>) -> StackHeadersFlow {
+    static fn follow(_ root: SilValue, _ uses: Uses, _ summaries: Dictionary<String, Bool[>..]>, lookers: Dictionary<String, Bool[>..]> = [:]) -> StackHeadersFlow {
         let flow = StackHeadersFlow()
         var pending: SilValue[>..] = []
         var arguments: SilArgument[>..] = []
@@ -538,6 +598,13 @@ public struct StackHeaders {
             }
 
             return parameter < summary.count && !summary[parameter]
+        }
+
+        // A callee handed it that may look at its flags word ('flagLookers').
+        fn looked(_ calleeValue: SilValue, _ parameter: Int) {
+            if let reference = calleeValue as? FunctionRefInst, let looks = lookers[reference.function], parameter < looks.count && looks[parameter] {
+                flow.looks = true
+            }
         }
 
         fn push(_ value: SilValue) {
@@ -604,6 +671,7 @@ public struct StackHeaders {
                         return false
                     }
 
+                    looked(calleeValue, i)
                     flow.lent = true
                 }
             }
@@ -673,6 +741,7 @@ public struct StackHeaders {
                     return false
                 }
 
+                looked(code, (code.type as! FunctionType).parameters.count - 1)
                 flow.lent = true
                 push(closure)
                 return true
@@ -684,6 +753,21 @@ public struct StackHeaders {
 
             if let apply = user as? TryApplyInst {
                 return call(apply.callee, apply.arguments, value)
+            }
+
+            // Stored into (ShareStores): only the flags word is read, which
+            // says it is not shared, as such an object never is. One made
+            // here is not looked at (emitted as nothing); one lent to a
+            // callee that looks has the word written as it is made.
+            if let shared = user as? BuiltinInst, shared.name == "share_into" || shared.name == "share_into_at", !(value.type is AddressType) {
+                for i in 0..<shared.operands.count {
+                    if (shared.operands[i] === value) != (i == 0) {
+                        return false
+                    }
+                }
+
+                flow.looks = true
+                return true
             }
 
             return false
@@ -805,6 +889,9 @@ final class StackHeadersFlow {
     /// A callee is handed the object: it needs its usual layout, though not its header.
     var lent: Bool = false
 
+    /// Its flags word may be looked at, to see whether it is shared (share_into).
+    var looks: Bool = false
+
     /// The appends to a slot holding the array, none in a loop: how many
     /// elements past its own it may come to hold.
     var appends: Int = 0
@@ -854,6 +941,10 @@ public final class HeaderlessObjects {
 
     /// Each such object, and true when a callee is handed it, so that it keeps its usual layout.
     public var objects: Dictionary<AllocRefInst, Bool> = [:]
+
+    /// Those lent to a callee that may look at the flags word (share_into):
+    /// of the header, that word alone is written, 0.
+    public var flagsLooked: Set<AllocRefInst> = Set<AllocRefInst>()
 
     /// The values that are such an object, or a closure made with one as its context.
     public var holders: Dictionary<SilValue, AllocRefInst> = [:]

@@ -56,10 +56,93 @@ fn main() {
 // AnObjectHandedToCalleesThatOnlyReachItsFieldsKeepsItsLayoutWithNoHeader,
 // in the IR the decision is written in: at -O0, 'lent' hands its Point to
 // its initialiser and to 'read', which only reach its fields. It is made in
-// the frame and destroyed uncounted, not allocated; but with its header
-// (sable_stack_object), where the C# test, after its Default passes, found
-// it headerless ('sable.headerless.M.Point.whole' and no header written).
-// What the port's -O0 keeps that reads the header is not known yet (#687).
+// the frame whole, with no header but its flags word, which the
+// initialiser's store of 'name' looks at (share_into: not shared), and is
+// destroyed field by field (#727).
+//=== an-object-stored-into-another-keeps-its-header-and-the-other-has-none
+//@ run: dump ir --function M.held
+//@ view: grep -o sable_stack_object|sable_alloc\w*|alloca \{[^}]*\}|sable\.headerless\.\S+|sable_destroy_uncounted|store i32 0(?=, ptr %\S+, align 4)
+// The counter-case of the one before: 'hold' stores the Point into the
+// Holder (share_into, the Point its value, which is shared if the Holder
+// is), so the Point is allocated, with its header. The Holder is only
+// stored into, its flags word looked at: in the frame, with no header but
+// that word, written 0.
+module M
+class Point {
+    var x: Int
+    var name: String
+    init(_ x: Int, _ name: String) {
+        self.x = x
+        self.name = name
+    }
+}
+
+class Holder {
+    var point: Point?
+    init() {
+        self.point = none
+    }
+}
+
+fn hold(_ h: Holder, _ p: Point) {
+    h.point = p
+}
+
+fn read(_ h: Holder) -> Int {
+    if let p = h.point {
+        return p.x + p.name.count
+    }
+    return 0
+}
+
+fn held(_ i: Int) -> Int {
+    let h = Holder()
+    let p = Point(i, "p")
+    hold(h, p)
+    return read(h)
+}
+
+fn lent(_ i: Int) -> Int {
+    let p = Point(i, "p")
+    return p.x + p.name.count
+}
+
+fn main() {
+    print("held(2) = \(held(2)), lent(4) = \(lent(4))")
+}
+//=== an-object-lent-to-callees-that-share-nothing-has-no-word-of-a-header
+//@ run: dump ir --function M.lent
+//@ view: grep -o sable_stack_object|sable_alloc\w*|alloca \{[^}]*\}|sable\.headerless\.\S+|sable_destroy_uncounted|store i32 0(?=, ptr %\S+, align 4)
+// Lent to callees that store only numbers into it, so look at no flags
+// word (StackHeaders.flagLookers): not even that word is written.
+module M
+class Pair {
+    var x: Int
+    var y: Int
+    init(_ x: Int, _ y: Int) {
+        self.x = x
+        self.y = y
+    }
+}
+
+fn sum(_ p: Pair) -> Int {
+    return p.x + p.y
+}
+
+fn lent(_ i: Int) -> Int {
+    let p = Pair(i, 1)
+    return sum(p)
+}
+
+fn main() {
+    print(lent(2))
+}
+//=== objects-with-no-header-run-and-leak-nothing
+//@ source: an-object-stored-into-another-keeps-its-header-and-the-other-has-none
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=1
+// The program of the case before, built and run: what it computes, and no
+// object left behind.
 //=== an-object-no-callee-is-handed-is-its-fields-alone
 //@ source: values
 //@ run: dump ir -O2 --function M.loop
@@ -119,9 +202,26 @@ fn local() -> Int {
     return p.describe().count
 }
 
+fn tell(_ p: Point) -> Int {
+    return p.describe().count
+}
+
+fn told() -> Int {
+    let p = Point(1, "p")
+    return tell(p)
+}
+
 fn main() {
     print(local())
+    print(told())
 }
+//=== a-callee-that-calls-through-the-vtable-keeps-the-header
+//@ source: a-call-through-the-vtable-keeps-the-header
+//@ run: dump ir --function M.told
+//@ view: grep -o sable_stack_object|sable_alloc\w*|alloca \{[^}]*\}|sable\.headerless\.\S+|sable_destroy_uncounted
+// The same, in a callee: 'tell' finds 'describe' in the header's metadata,
+// so the Point 'told' hands it keeps its header: it is not even made in the
+// frame (PromoteToStack), but allocated.
 //=== a-store-over-a-held-object-keeps-the-header
 //@ run: dump ir --function M.local
 //@ view: grep -o sable_stack_object|sable_alloc\w*|alloca \{[^}]*\}|sable\.headerless\.\S+|sable_destroy_uncounted

@@ -28,10 +28,17 @@ public final class ZipEntryReader: Reader {
         self.entry = entry
         // No more than there should be is decompressed.
         let limits = DecompressionLimits(maximumLength: entry.size)
+        // The compressed bytes read 8 KiB at a time, as a stream reads them,
+        // or all at once.
+        let room = data.left.max(other: 1).min(other: 8192)
         if entry.method == .Deflate {
-            bytes = DeflateReader(data, decoder: DeflateDecoder(limits: limits))
+            var reader = DeflateReader(data, decoder: DeflateDecoder(limits: limits))
+            reader.input = U8[>..](repeating: 0, count: room)
+            bytes = reader
         } else if entry.method == .Zstd {
-            bytes = ZstdReader(data, decoder: ZstdDecoder(limits: limits))
+            var reader = ZstdReader(data, decoder: ZstdDecoder(limits: limits))
+            reader.input = U8[>..](repeating: 0, count: room)
+            bytes = reader
         } else {
             bytes = data
         }
@@ -41,19 +48,19 @@ public final class ZipEntryReader: Reader {
         ended = false
     }
 
-    public fn read(upTo count: Int) throws(IoError) -> U8[>..] {
-        if ended || count <= 0 {
-            return []
+    public fn read(into into: inout U8[:]) throws(IoError) -> Int {
+        if ended || into.isEmpty {
+            return 0
         }
 
-        let bytes = try self.bytes.read(upTo: count)
-        crc.update(bytes)
-        self.count += bytes.count
-        if self.count > entry.size {
+        let got = try bytes.read(into: &into)
+        crc.update(into[0..<got])
+        count += got
+        if count > entry.size {
             throw .InvalidData(what: "'\(entry.name)' is longer than the archive says")
         }
 
-        if bytes.isEmpty {
+        if got == 0 {
             ended = true
             if self.count != entry.size {
                 throw .InvalidData(what: "'\(entry.name)' is shorter than the archive says")
@@ -64,6 +71,14 @@ public final class ZipEntryReader: Reader {
             }
         }
 
-        return bytes
+        return got
+    }
+
+    /// The rest of the entry's bytes, in room made at once for as many as
+    /// the archive says it has.
+    public fn readToEnd() throws(IoError) -> U8[>..] {
+        var reader = self
+        // One more than is left, for the read that finds the end and checks it.
+        return try reader.readAll(expecting: entry.size - count + 1)
     }
 }

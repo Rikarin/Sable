@@ -16,16 +16,17 @@ struct Trickle: Reader {
     var sizes: Int[>..]
     var reads: Int
 
-    mutating fn read(upTo count: Int) throws(IoError) -> U8[>..] {
-        if position >= bytes.count {
-            return []
+    mutating fn read(into buffer: inout U8[:]) throws(IoError) -> Int {
+        if position >= bytes.count || buffer.isEmpty {
+            return 0
         }
 
         let most = sizes[reads % sizes.count]
         reads += 1
-        let take = most < count ? most : count
+        let take = most < buffer.count ? most : buffer.count
         let end = position + take < bytes.count ? position + take : bytes.count
-        let got = bytes[position..<end].toArray()
+        buffer[0..<end - position] = bytes[position..<end]
+        let got = end - position
         position = end
         return got
     }
@@ -278,4 +279,94 @@ fn anEmptySliceIsFilledWithoutAReadOfTheStream() async throws {
     expect(reader.reads == 0)
     expect(try await reader.read(into: &buffer[0..<2]) == 2)
     expect(buffer == [9, 8])
+}
+
+// MARK: Reads into the caller's buffer
+
+@test(arguments: [1, 2, 7, 64, 5000])
+fn readsIntoABufferGiveEveryByteInOrder(_ size: Int) throws {
+    var source = trickle(pattern(3000))
+    var buffer = U8[>..](repeating: 0, count: size)
+    var all: U8[>..] = []
+    while true {
+        let got = try source.read(into: &buffer[0...])
+        if got == 0 {
+            break
+        }
+
+        expect(got <= size)
+        all.append(contentsOf: buffer[0..<got])
+    }
+
+    assertEqual(all, pattern(3000))
+}
+
+@test
+fn anEmptySliceReadsNothingAndTheStreamIsLeftAlone() throws {
+    var stream = MemoryStream([1, 2, 3])
+    var buffer = U8[>..](repeating: 9, count: 4)
+    expect(try stream.read(into: &buffer[0..<0]) == 0)
+    expect(try stream.read(into: &buffer[1...]) == 3)
+    assertEqual(buffer, [9, 1, 2, 3])
+    expect(try stream.read(into: &buffer[0...]) == 0)
+}
+
+@test
+fn readingUpToACountIsMadeOfReadsIntoABuffer() throws {
+    var stream = trickle(pattern(10), [4])
+    assertEqual(try stream.read(upTo: 3), pattern(3))
+    assertEqual(try stream.read(upTo: 100), pattern(10)[3..<7].toArray())
+    expect(try stream.read(upTo: 0).isEmpty)
+    assertEqual(try stream.readToEnd(), pattern(10)[7...].toArray())
+    expect(try stream.read(upTo: 5).isEmpty)
+}
+
+@test
+fn readingAtLeastReadsUntilThereAreSoManyOrTheEnd() throws {
+    var stream = trickle(pattern(10), [3])
+    var buffer = U8[>..](repeating: 0, count: 8)
+    // Three reads of three: past the five asked for, up to the eight there is room for.
+    assertEqual(try stream.readAtLeast(5, into: &buffer[0...]), 6)
+    assertEqual(buffer[0..<6].toArray(), pattern(6))
+    assertEqual(try stream.readAtLeast(0, into: &buffer[0...]), 0)
+    assertEqual(try stream.readAtLeast(8, into: &buffer[0...], throwOnEnd: false), 4)
+    expectIoError("UnexpectedEof") { _ = try stream.readAtLeast(1, into: &buffer[0...]) }
+}
+
+@test
+fn aWholeStreamIsReadToItsEndPastAnyRoomFirstMade() throws {
+    var big = trickle(pattern(100_000), [4096, 1, 30000])
+    assertEqual(try big.readToEnd(), pattern(100_000))
+    var empty = MemoryStream()
+    expect(try empty.readToEnd().isEmpty)
+}
+
+@test
+fn copyingGoesThroughOneBufferToTheEnd() throws {
+    var from = trickle(pattern(200_000), [70000, 3])
+    var to = MemoryStream()
+    assertEqual(try copy(from: &from, to: &to), 200_000)
+    assertEqual(to.bytes, pattern(200_000))
+}
+
+@test
+fn aBufferedReaderFillsASliceFromItsBufferOrStraightFromTheStream() throws {
+    var reader = BufferedReader(trickle(pattern(100)), capacity: 8)
+    var small = U8[>..](repeating: 0, count: 5)
+    expect(try reader.read(into: &small[0...]) == 3)
+    assertEqual(small[0..<3].toArray(), pattern(3))
+    expect(try reader.read(into: &small[0...]) == 1)
+    // A slice of a buffer's worth, with nothing buffered, is read into straight.
+    var large = U8[>..](repeating: 0, count: 8)
+    expect(try reader.read(into: &large[0...]) == 5)
+    assertEqual(large[0..<5].toArray(), pattern(9)[4...].toArray())
+    var empty = U8[>..](repeating: 0, count: 0)
+    expect(try reader.read(into: &empty[0...]) == 0)
+    assertEqual(try reader.readToEnd(), pattern(100)[9...].toArray())
+}
+
+@test
+fn aTextReaderReadsChunksOfItsOwnBuffer() throws {
+    var text = TextReader(trickle("héllo wörld".utf8Bytes(), [2, 1]))
+    expect(try text.readToEnd() == "héllo wörld")
 }

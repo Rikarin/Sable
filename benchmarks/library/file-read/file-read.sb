@@ -1,0 +1,66 @@
+module FileReadBench
+
+import Sable.IO
+import Sable.IO.Compression
+import Sable.Testing
+
+// A file read through one buffer of 64 KiB, kept from read to read: "plain"
+// reads sixteen megabytes of text as they are, "gzip" a gzip file of them
+// decompressed as it is read (a GzipReader over the file). What it comes to
+// is the bytes read and a sum of every 4096th. The paths are absolute, as
+// resolving a relative one is costly in .NET.
+
+fn text() -> U8[>..] {
+    var bytes: U8[>..] = []
+    var i = 0
+    while bytes.count < 16_000_000 {
+        bytes.append(contentsOf: "line \(i) of the file, with some more text after it\n".utf8Bytes())
+        i += 1
+    }
+
+    return bytes
+}
+
+fn drain<R: Reader>(_ reader: inout R, _ buffer: inout U8[>..]) throws(IoError) -> String {
+    var total = 0
+    var sum = 0
+    while true {
+        let got = try reader.read(into: &buffer[0...])
+        if got == 0 {
+            return "\(total) \(sum)"
+        }
+
+        var i = (4096 - total % 4096) % 4096
+        while i < got {
+            sum += Int(buffer[i])
+            i += 4096
+        }
+
+        total += got
+    }
+}
+
+fn run(_ path: FilePath, _ packed: Bool) throws(IoError) -> String {
+    var buffer = U8[>..](repeating: 0, count: 65536)
+    let file = try File.open(path)
+    defer {
+        file.close()
+    }
+
+    if packed {
+        var reader = GzipReader(file)
+        return try drain(&reader, &buffer)
+    }
+
+    var reader = file
+    return try drain(&reader, &buffer)
+}
+
+@bench(arguments: ["plain", "gzip"])
+fn measure(_ b: Bencher, _ mode: String) {
+    let path = FilePath("file-read-sable-\(mode).bin").absolute()
+    let bytes = text()
+    try! File.writeBytes(path, mode == "gzip" ? Gzip.compress(bytes, level: 6) : bytes)
+    b.check(b.iterate { try! run(path, mode == "gzip") })
+    try! File.remove(path)
+}

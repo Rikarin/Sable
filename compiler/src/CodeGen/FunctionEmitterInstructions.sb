@@ -239,7 +239,12 @@ extension FunctionEmitter {
             // A copy, a borrow or a take reads a value that is there: a reference's is told so (LlvmEmitterFacts.sb).
             line("\(name) = load \(LlvmEmitter.type(load.type)), ptr \(self.name(load.address))\(LlvmEmitter.accessAlign(load.address, load.type))\(LlvmEmitter.tbaaAt(load.address, load.type))\(LlvmEmitter.loadFacts(load.address, load.type))")
             match load.kind {
-                case .Copy    => own(true, load.type, name)
+                case .Copy => {
+                    // One a release takes (ReuseMemory.markTaken) is retained there, where the object is not unique.
+                    if !isTaken(load) {
+                        own(true, load.type, name)
+                    }
+                }
                 case .Take    => line("store \(LlvmEmitter.type(load.type)) zeroinitializer, ptr \(self.name(load.address))\(LlvmEmitter.accessAlign(load.address, load.type))\(LlvmEmitter.tbaaAt(load.address, load.type))")
                 case .Trivial => { }
             }
@@ -471,6 +476,7 @@ extension FunctionEmitter {
         // A release whose object's memory, if this is its last, the
         // allocation after it in the block makes its object in (ReuseMemory).
         if let destroy = instruction as? DestroyValueInst, destroy.reuse && LlvmEmitter.type(destroy.value.type) == "ptr", let alloc = reusingAlloc(destroy) {
+            takeFields(destroy, name(destroy.value), alloc)
             let token = fresh()
             line("\(token) = call ptr @sable_release_reuse(ptr \(name(destroy.value)), i64 \(FunctionEmitter.objectSize(alloc.classType)))")
             reuseTokens[alloc] = token
@@ -494,6 +500,7 @@ extension FunctionEmitter {
             let old = fresh()
             line("\(old) = load ptr, ptr \(name(destroy.address))\(LlvmEmitter.accessAlign(destroy.address, type))\(LlvmEmitter.tbaaAt(destroy.address, type))")
             line("store ptr null, ptr \(name(destroy.address))\(LlvmEmitter.accessAlign(destroy.address, type))\(LlvmEmitter.tbaaAt(destroy.address, type))")
+            takeFields(destroy, old, alloc)
             let token = fresh()
             line("\(token) = call ptr @sable_release_reuse(ptr \(old), i64 \(FunctionEmitter.objectSize(alloc.classType)))")
             reuseTokens[alloc] = token
@@ -881,6 +888,115 @@ extension FunctionEmitter {
 
     /// The bytes of an object of the class, as an LLVM constant.
     static fn objectSize(_ type: ClassType) -> String => "ptrtoint (ptr getelementptr (\(LlvmEmitter.objectType(type)), ptr null, i32 1) to i64)"
+
+    /// Before a release that keeps its object's memory, the fields it
+    /// takes ('taking'): where the object is unique, so that the release
+    /// will be its last, each is emptied, its copy keeping what it held
+    /// unretained; otherwise each copy is retained, as its load was not.
+    /// The release then destroys what is left (Perceus's drop
+    /// specialisation). Whatever the answer, the release is right: a field
+    /// emptied is one less to release, and one retained is released with
+    /// the object if it turns out the last after all.
+    fn takeFields(_ destroy: SilInstruction, _ object: String, _ alloc: AllocRefInst) {
+        let taken = takenLoads(destroy)
+        if taken.isEmpty {
+            return
+        }
+
+        let unique = fresh()
+        line("\(unique) = call zeroext i1 @sable_reuse_unique(ptr \(object), i64 \(FunctionEmitter.objectSize(alloc.classType)))")
+        let take = newLabel("take")
+        let share = newLabel("share")
+        let done = newLabel("taken")
+        line("br i1 \(unique), label %\(take), label %\(share)")
+        continueAt(take)
+        for load in taken {
+            line("store ptr null, ptr \(name(load.address))\(LlvmEmitter.accessAlign(load.address, load.type))\(LlvmEmitter.tbaaAt(load.address, load.type))")
+        }
+
+        line("br label %\(done)")
+        continueAt(share)
+        for load in taken {
+            own(true, load.type, name(load))
+        }
+
+        line("br label %\(done)")
+        continueAt(done)
+    }
+
+    /// The loads a paired release takes, where all of its 'taking' list
+    /// still holds as ReuseMemory made it: copies of class references the
+    /// released object owns, each of its own field, loaded in the run of
+    /// reads that ends at the release; otherwise none.
+    fn takenLoads(_ destroy: SilInstruction) -> LoadInst[>..] {
+        guard let (root, taking) = FunctionEmitter.taking(destroy), !taking.isEmpty, reusingAlloc(destroy) != none,
+            let block = destroy.block, let at = block.instructions.firstIndex(of: destroy) else {
+            return []
+        }
+
+        var first = at
+        while first > 0 && ReuseMemory.mayRead(block.instructions[first - 1]) {
+            first -= 1
+        }
+
+        var taken: LoadInst[>..] = []
+        var fields = Set<Int>()
+        for value in taking {
+            guard let load = value as? LoadInst, load.kind == .Copy, LlvmEmitter.type(load.type) == "ptr", let index = block.instructions.firstIndex(of: load), index >= first && index < at else {
+                return []
+            }
+
+            guard let field = load.address as? RefElementAddrInst, let classType = field.reference.type as? ClassType, classType.ownsField(field.fieldIndex), fields.insert(field.fieldIndex) else {
+                return []
+            }
+
+            var ofRoot = field.reference == root
+            if let borrow = field.reference as? LoadBorrowInst, root is AllocStackInst {
+                ofRoot = borrow.address == root
+            }
+
+            if !ofRoot {
+                return []
+            }
+
+            taken.append(load)
+        }
+
+        return taken
+    }
+
+    /// What a paired release of a reference releases — the value, or the
+    /// slot holding it — and the loads it names to take.
+    static fn taking(_ destroy: SilInstruction) -> (SilValue, SilValue[>..])? {
+        if let release = destroy as? DestroyValueInst, release.reuse, LlvmEmitter.type(release.value.type) == "ptr" {
+            return (release.value, release.taking)
+        }
+
+        if let release = destroy as? DestroyAddrInst, release.reuse, LlvmEmitter.type((release.address.type as! AddressType).pointee) == "ptr" {
+            return (release.address, release.taking)
+        }
+
+        return none
+    }
+
+    /// Whether a release after the load takes it ('takenLoads'): one just
+    /// after the run of reads the load is in.
+    fn isTaken(_ load: LoadInst) -> Bool {
+        guard let block = load.block, let at = block.instructions.firstIndex(of: load) else {
+            return false
+        }
+
+        var k = at + 1
+        while k < block.instructions.count && ReuseMemory.mayRead(block.instructions[k]) {
+            k += 1
+        }
+
+        if k >= block.instructions.count {
+            return false
+        }
+
+        return takenLoads(block.instructions[k]).contains(where: { $0 === load })
+    }
 
     /// The 'alloc_ref [reuse]' a 'destroy_value [reuse]' keeps its memory
     /// for: the first after it in its block, before another such destroy,

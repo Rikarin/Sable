@@ -982,12 +982,18 @@ of `n` and releases `n` before either call, so that where `n` was unique
 each child is held by its copy alone and is rebuilt in its own memory in
 turn, `n`'s memory kept across the calls for the node made after them
 (Perceus's reuse token). The same conditions hold as for the move: no
-deinit, no weak or unowned reference. Where Perceus takes a unique node's
-fields, a retain and a release of each child are left here, as the copy
-out and the release of `n`; they allocate nothing. The tree of
-`reuse-tests`, bumped 10 times and inserted into 100 times, allocates
-1,123 objects rather than 12,715: the 1,023 it is
-built of and the 100 leaves inserted.
+deinit, no weak or unowned reference. The release names the copies of
+`n`'s fields read just before it, `destroy_addr [reuse] [taking %8, %11]`,
+and they are taken where `n` is unique (Perceus's drop specialisation):
+the SIL still says copies, then a release, and the interpreter runs it so,
+but the loads are emitted without their retains, and the release first asks
+the runtime whether it will be the last (`sable_reuse_unique`, the checks
+`sable_release_reuse` makes, changing nothing). Where it will, the fields
+taken are emptied, so that the release frees none of them; where not, each
+copy is retained then. The tree of `reuse-tests`, bumped 10 times and
+inserted into 100 times, allocates 1,123 objects rather than 12,715 — the
+1,023 it is built of and the 100 leaves inserted — and retains none rather
+than 12,820, releasing 12,825 times rather than 25,645.
 
 ### 3.8 Exit criteria
 

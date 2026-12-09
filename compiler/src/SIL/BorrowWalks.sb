@@ -24,7 +24,8 @@ import Sable.Collections
 /// A local qualifies when every value stored to it is "rooted": a copy of a
 /// borrowed parameter, a copy of a field of a rooted object, a payload or
 /// projection of a rooted value, a borrow of another qualifying local, or
-/// an empty case such as 'none'. The set is worked out optimistically —
+/// an empty case such as 'none'; or one of those, but for a borrow, made
+/// an optional's payload: 'var at: Node? = head' (#634). The set is worked out optimistically —
 /// every candidate assumed rooted, those with a store that is not dropped,
 /// until none change — since a walk reads its own local to find the next
 /// object. Each one then becomes 'alloc_stack [unmanaged]': stored without
@@ -105,21 +106,36 @@ public final class BorrowWalks: SilPass {
 
             slot.unmanaged = true
             for user in uses.of(slot) {
-                if let store = user as? StoreInst, let copy = store.value as? CopyValueInst {
+                guard let store = user as? StoreInst else {
+                    if let destroy = user as? DestroyAddrInst {
+                        SilEdit.remove(destroy.block!, destroy)
+                    }
+
+                    continue
+                }
+
+                // An optional made of the value: made of it borrowed instead.
+                var holder: SilInstruction = store
+                var stored = store.value
+                if let wrapped = stored as? EnumInst, let payload = wrapped.payload {
+                    wrapped.borrowed = true
+                    holder = wrapped
+                    stored = payload
+                }
+
+                if let copy = stored as? CopyValueInst {
                     // The value itself stored, within the borrows it comes from.
                     BorrowFields.endAfter(BorrowFields.endsBeforeStore(copy.value, store, uses)!, store)
-                    store.setOperand(0, copy.value)
+                    holder.setOperand(0, copy.value)
                     SilEdit.remove(copy.block!, copy)
-                } else if let store = user as? StoreInst, let load = store.value as? LoadInst, load.kind == .Copy {
+                } else if let load = stored as? LoadInst, load.kind == .Copy {
                     // A field's copy becomes a borrow, ended once it is stored.
                     let loadBlock = load.block!
                     let borrow = SilEdit.placed(LoadBorrowInst(load.address), loadBlock, load.location)
                     loadBlock.instructions[SilEdit.indexOf(loadBlock.instructions, load)] = borrow
-                    store.setOperand(0, borrow)
+                    holder.setOperand(0, borrow)
                     let storeBlock = store.block!
                     storeBlock.instructions.insert(SilEdit.placed(EndBorrowInst(borrow), storeBlock, store.location), at: SilEdit.indexOf(storeBlock.instructions, store) + 1)
-                } else if let destroy = user as? DestroyAddrInst {
-                    SilEdit.remove(destroy.block!, destroy)
                 }
             }
         }
@@ -173,12 +189,22 @@ public final class BorrowWalks: SilPass {
             return BorrowWalks.rooted(store.value, slots, function)
         }
 
-        if let copy = store.value as? CopyValueInst {
+        // An optional of a copy, or of a field's copy, made only to be stored.
+        var stored = store.value
+        if let wrapped = stored as? EnumInst, let payload = wrapped.payload {
+            if uses.of(wrapped).count != 1 || !(wrapped.block! === store.block!) {
+                return false
+            }
+
+            stored = payload
+        }
+
+        if let copy = stored as? CopyValueInst {
             return uses.of(copy).count == 1 && copy.block! === store.block! && BorrowWalks.rooted(copy.value, slots, function)
                 && BorrowFields.endsBeforeStore(copy.value, store, uses) != none
         }
 
-        if let load = store.value as? LoadInst, load.kind == .Copy, let field = load.address as? RefElementAddrInst {
+        if let load = stored as? LoadInst, load.kind == .Copy, let field = load.address as? RefElementAddrInst {
             return uses.of(load).count == 1 && load.block! === store.block! && BorrowWalks.rooted(field.reference, slots, function)
         }
 
@@ -225,6 +251,10 @@ public final class BorrowWalks: SilPass {
 
         if let extract = value as? TupleExtractInst {
             return BorrowWalks.rooted(extract.operands[0], slots, function)
+        }
+
+        if let wrapped = value as? EnumInst, wrapped.borrowed, let payload = wrapped.payload {
+            return BorrowWalks.rooted(payload, slots, function)
         }
 
         if value is UpcastInst || value is UncheckedRefCastInst {

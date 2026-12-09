@@ -1736,9 +1736,14 @@ inline blocks in the frame, now destroyed uncounted; its time is the
 blocks' building and reading, not their counts, and is unchanged, as are
 shapes', json's and the rest's within run-to-run noise. Allocations are
 unchanged everywhere: these benchmarks' promotable objects were already
-in the frame. Not yet: hoisting a release out of a loop when the value it
-releases is not a `let` the loop borrows (the general case of docs/02
-§2.2's release hoisting and sinking); updating an entry in place rather
+in the frame. A `var` walked through a loop over what a parameter lends
+(`var at: Node? = head; while let n = at { at = n.next }`) holds each value
+unretained when nothing in the function writes a field or runs a deinit
+(BorrowWalks, an optional of a borrow being `enum [borrowed]`, #634). Not
+yet: hoisting a release out of a loop when the value it releases is
+neither a `let` the loop borrows nor such a walk (the general case of
+docs/02 §2.2's release hoisting and sinking, as a pass shortening each
+owned value's life to its last use would make it); updating an entry in place rather
 than copying it out and back (words' remaining 400,000); the header of an
 array in the frame that is grown, sliced or lent to the runtime, which the
 runtime's operations on it read (one lent to a callee that only reads it,

@@ -1,0 +1,229 @@
+module Main
+
+// 'sable target add <triple>' (docs/05 §5.2.14, Driver/Sysroots.sb): a
+// Linux sysroot made from pinned packages, each checked against its
+// SHA-256. Never the network: the packages are made here, as a
+// distribution's are, and read from a directory. The items of v0.9.3's
+// tests/Sable.CodeGen.Tests/SysrootTests.cs that #690 lists, test for test.
+// Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.IO
+import Sable.IO.Archives
+import Sable.IO.Compression
+import Sable.Testing
+
+let sysrootTriple = "x86_64-unknown-linux-gnu"
+
+/// A file in a package's data: its contents, or the path a link names.
+struct DebEntry {
+    let name: String
+    let kind: TarEntryKind
+    var text: String = ""
+    var link: String = ""
+}
+
+fn debEntry(_ name: String, _ kind: TarEntryKind, _ text: String = "", link: String = "") -> DebEntry {
+    return DebEntry { name: name, kind: kind, text: text, link: link }
+}
+
+/// A Debian package as dpkg-deb makes it: an ar archive of debian-binary,
+/// control.tar and data.tar (zstd, or gzip).
+fn deb(_ entries: DebEntry[>..], zstd: Bool = true) throws -> U8[>..] {
+    let writer = TarWriter(MemoryStream(), format: .Ustar)
+    for entry in entries {
+        var written = TarEntry(entry.name, kind: entry.kind)
+        written.mode = entry.kind == .Directory ? 0o755 : 0o644
+        if entry.kind == .Symlink || entry.kind == .HardLink {
+            written.linkTarget = entry.link
+            try writer.add(written)
+        } else if entry.kind == .File {
+            let bytes = entry.text.utf8Bytes()
+            written.size = bytes.count
+            try writer.add(written, bytes)
+        } else {
+            try writer.add(written)
+        }
+    }
+
+    try writer.finish()
+    let tar = writer.inner.bytes
+    var ar: U8[>..] = []
+    ar.append(utf8: "!<arch>\n")
+    arMember(&ar, "debian-binary", "2.0\n".utf8Bytes())
+    arMember(&ar, "control.tar.gz", U8[>..](repeating: 0, count: 11))
+    arMember(&ar, zstd ? "data.tar.zst" : "data.tar.gz", zstd ? Zstd.compress(tar) : Gzip.compress(tar))
+    return ar
+}
+
+/// 'text' padded with spaces to 'width'.
+fn padded(_ text: String, _ width: Int) -> String {
+    var all = text
+    while all.count < width {
+        all += " "
+    }
+
+    return all
+}
+
+fn arMember(_ ar: inout U8[>..], _ name: String, _ data: U8[>..]) {
+    ar.append(utf8: padded(name, 16) + padded("0", 12) + padded("0", 6) + padded("0", 6) + padded("100644", 8) + padded("\(data.count)", 10) + "`\n")
+    ar.append(contentsOf: data)
+    if data.count % 2 == 1 {
+        ar.append(0x0A)
+    }
+}
+
+/// An archive laid out as a distribution's ('pool/main/…') holding the
+/// packages, and the pin of them.
+fn sysrootArchive(_ archive: String, _ debs: (name: String, bytes: U8[>..])[>..]) throws -> SysrootPin {
+    var packages: SysrootPackage[>..] = []
+    for (name, bytes) in debs {
+        let path = "pool/main/\(name.prefix(1))/\(name)/\(name)_1.0_amd64.deb"
+        let file = Path.join(archive, path)
+        try Directory.create(Path.directory(file), recursive: true)
+        try File.writeBytes(file, bytes)
+        packages.append(SysrootPackage(path: path, sha256: Toolchains.sha256(file)))
+    }
+
+    return SysrootPin(triple: sysrootTriple, release: "a test release", archive: "http://archive.invalid/never", packages: packages)
+}
+
+let libC: DebEntry[>..] = [
+    debEntry("./", .Directory),
+    debEntry("./lib/x86_64-linux-gnu/", .Directory),
+    debEntry("./lib/x86_64-linux-gnu/libc.so.6", .File, "the C library"),
+    debEntry("./lib64/ld-linux-x86-64.so.2", .Symlink, link: "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
+    debEntry("./lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", .File, "the loader"),
+    debEntry("./usr/share/doc/libc6/copyright", .File, "not for a build"),
+    debEntry("./usr/bin/ldd", .File, "not for a build"),
+]
+
+let libCDev: DebEntry[>..] = [
+    debEntry("./usr/include/stdio.h", .File, "int puts(const char *);"),
+    debEntry("./usr/lib/x86_64-linux-gnu/libc.so", .File, "GROUP ( /lib/x86_64-linux-gnu/libc.so.6 )"),
+    // A link to another package's file, one to another link, a hard link
+    // and a linked directory.
+    debEntry("./usr/lib/x86_64-linux-gnu/libm.so", .Symlink, link: "../../../lib/x86_64-linux-gnu/libc.so.6"),
+    debEntry("./usr/lib/x86_64-linux-gnu/libmvec.so", .Symlink, link: "libm.so"),
+    debEntry("./usr/include/cdefs.h", .HardLink, link: "./usr/include/stdio.h"),
+    debEntry("./usr/include/x86_64-linux-gnu/asm", .Symlink, link: "../asm-generic"),
+    debEntry("./usr/include/asm-generic/types.h", .File, "typedef int s32;"),
+    debEntry("./usr/lib/x86_64-linux-gnu/outside.so", .Symlink, link: "../../../../../../etc/passwd"),
+    debEntry("./usr/lib/x86_64-linux-gnu/dangling.so", .Symlink, link: "nothing.so"),
+]
+
+/// The message of what 'body' throws, or "" when it throws nothing.
+fn packageErrorOf(_ body: () throws(PackageError) -> Bool) -> String {
+    do {
+        _ = try body()
+        return ""
+    } catch {
+        return error.message
+    }
+}
+
+@test
+fn aSysrootIsMadeFromItsPinnedPackages() throws {
+    let root = try Temp.directory(startingWith: "sable-sysroot-test-")
+    defer {
+        _ = try? root.remove()
+    }
+
+    let archive = Path.join("\(root.path)", "archive")
+    let pin = try sysrootArchive(archive, [(name: "libc6", bytes: try deb(libC)), (name: "libc6-dev", bytes: try deb(libCDev, zstd: false))])
+    let sysroots = joinedPath(["\(root.path)", "home", "sysroots"])
+    let sysroot = Path.join(sysroots, sysrootTriple)
+
+    expect(try Sysroots.add(pin, sysroot, archive))
+    fn read(_ path: String) -> String => (try? File.read(Path.join(sysroot, path))) ?? "(none)"
+    expect(read("lib/x86_64-linux-gnu/libc.so.6") == "the C library")
+    expect(read("usr/include/stdio.h") == "int puts(const char *);")
+    // Links are copies of what they name, so the sysroot is the same where
+    // no link can be made.
+    expect(read("lib64/ld-linux-x86-64.so.2") == "the loader")
+    expect(read("usr/lib/x86_64-linux-gnu/libm.so") == "the C library")
+    expect(read("usr/lib/x86_64-linux-gnu/libmvec.so") == "the C library")
+    expect(read("usr/include/cdefs.h") == "int puts(const char *);")
+    expect(read("usr/include/x86_64-linux-gnu/asm/types.h") == "typedef int s32;")
+    expect(!File.exists(Path.join(sysroot, "usr/lib/x86_64-linux-gnu/outside.so")))
+    expect(!File.exists(Path.join(sysroot, "usr/lib/x86_64-linux-gnu/dangling.so")))
+    // What a build does not need is left out.
+    expect(!Directory.exists(joinedPath([sysroot, "usr", "share"])))
+    expect(!Directory.exists(joinedPath([sysroot, "usr", "bin"])))
+    expect(Sysroots.stampOf(sysroot) == pin.stamp)
+    expect(try Directory.list(sysroots).count == 1)
+
+    // Made once: again, it is there; a sysroot made otherwise is not replaced.
+    expect(!(try Sysroots.add(pin, sysroot, archive)))
+    let other = SysrootPin(triple: pin.triple, release: "another release", archive: pin.archive, packages: pin.packages)
+    let there = packageErrorOf({ try Sysroots.add(other, sysroot, archive) })
+    expect(there.contains("'sable target remove \(sysrootTriple)'"), there)
+    try Sysroots.remove(sysrootTriple, sysroot)
+    expect(!Directory.exists(sysroot))
+}
+
+@test
+fn aPackageThatDoesNotMatchItsChecksumInstallsNothing() throws {
+    let root = try Temp.directory(startingWith: "sable-sysroot-test-")
+    defer {
+        _ = try? root.remove()
+    }
+
+    let archive = Path.join("\(root.path)", "archive")
+    let pin = try sysrootArchive(archive, [(name: "libc6", bytes: try deb(libC)), (name: "libc6-dev", bytes: try deb(libCDev))])
+    let sysroots = joinedPath(["\(root.path)", "home", "sysroots"])
+    let sysroot = Path.join(sysroots, sysrootTriple)
+
+    // The second package changed after it was pinned.
+    try File.writeBytes(Path.join(archive, pin.packages[1].path), try deb([libCDev[0]]))
+    let tampered = packageErrorOf({ try Sysroots.add(pin, sysroot, archive) })
+    expect(tampered.contains("libc6-dev_1.0_amd64.deb"), tampered)
+    expect(tampered.contains("does not match its pinned checksum"), tampered)
+    expect(!Directory.exists(sysroots) || (try Directory.list(sysroots)).isEmpty)
+
+    try File.remove(Path.join(archive, pin.packages[1].path))
+    let missing = packageErrorOf({ try Sysroots.add(pin, sysroot, archive) })
+    expect(missing.contains("there is no \(pin.packages[1].path)"), missing)
+}
+
+@test
+fn aPackageWithAFileOutsideItsRootIsRefused() throws {
+    let root = try Temp.directory(startingWith: "sable-sysroot-test-")
+    defer {
+        _ = try? root.remove()
+    }
+
+    let archive = Path.join("\(root.path)", "archive")
+    let pin = try sysrootArchive(archive, [(name: "evil", bytes: try deb([debEntry("./usr/lib/../../../escaped", .File, "out")]))])
+    let home = Path.join("\(root.path)", "home")
+    let sysroot = joinedPath([home, "sysroots", sysrootTriple])
+
+    let refused = packageErrorOf({ try Sysroots.add(pin, sysroot, archive) })
+    expect(refused.contains("has a file outside its root"), refused)
+    expect(!File.exists(Path.join(home, "escaped")))
+    expect(!Directory.exists(sysroot))
+}
+
+/// The pins: Ubuntu's packages for each architecture, each with a SHA-256.
+@test
+fn eachLinuxTargetIsPinned() {
+    expect(Sysroots.pinned.map({ $0.triple }) == ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"])
+    for pin in Sysroots.pinned {
+        let arch = pin.triple.hasPrefix("x86_64") ? "amd64" : "arm64"
+        expect(pin.archive.hasPrefix("http://"), pin.archive)
+        let names = pin.packages.map({ (pinned: SysrootPackage) -> String in
+            let file = pinned.path.split("/").last ?? ""
+            return file.split("_").first ?? ""
+        })
+
+        expect(names == ["libc6", "libc6-dev", "linux-libc-dev", "libgcc-11-dev", "libgcc-s1"], "\(names)")
+        for pinned in pin.packages {
+            expect(pinned.path.hasPrefix("pool/main/"), pinned.path)
+            expect(pinned.path.hasSuffix("_\(arch).deb"), pinned.path)
+            let hex = pinned.sha256.allSatisfy({ (c: Char) -> Bool in c.codePoint >= 0x30 && c.codePoint <= 0x39 || c.codePoint >= 0x61 && c.codePoint <= 0x66 })
+            expect(pinned.sha256.count == 64 && hex, pinned.sha256)
+        }
+    }
+}

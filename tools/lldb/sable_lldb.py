@@ -525,6 +525,16 @@ def frame_name(frame, internal_dict):
     return "%s(%s)" % (shown, ", ".join(given)) if given else shown
 
 
+def return_value(thread, internal_dict):
+    """The line 'finish' shows a function's result on, as a variable is shown; none when it has none."""
+    value = thread.GetStopReturnValue()
+    if not value or not value.IsValid():
+        return ""
+    stream = lldb.SBStream()
+    value.GetDescription(stream)
+    return "\nReturn value: " + (stream.GetData() or "").rstrip("\n")
+
+
 def _unprefixed(name):
     """A function's name without the 'sable.' its symbol has, which lldb names it by from a PDB."""
     return name[len("sable."):] if name.startswith("sable.") else name
@@ -1063,6 +1073,8 @@ class ObjectProvider(object):
             return False
         reference = self.valobj
         made = False
+        # Its class's reference is named by the class's symbol in DWARF
+        # ('Box$of$Int$ref'), as Sable writes it from a PDB ('Box<Int>$ref').
         # An optional of its class is its reference too: from a PDB a type
         # of its own, 'C?$ref', whose $object is the class's. Typed again,
         # it would lose the expression path its depth is counted in.
@@ -1075,8 +1087,6 @@ class ObjectProvider(object):
             reference = known or reference
         body = _object_body(reference)
         if made:
-        # Its class's reference is named by the class's symbol in DWARF
-        # ('Box$of$Int$ref'), as Sable writes it from a PDB ('Box<Int>$ref').
             self.children = _field_values(self.valobj, address, info)
         else:
             for i in range(body.GetNumChildren()):
@@ -1734,16 +1744,6 @@ def tuple_summary(valobj, internal_dict):
     return _describe(raw)
 
 
-def weak_summary(valobj, internal_dict):
-    raw = _raw(valobj)
-    if raw.GetValueAsUnsigned(0) == 0:
-        return "none"
-    target = raw.Dereference().GetChildMemberWithName("object")
-    if _object_address(target) == 0:
-        return "none"
-    return "weak " + (object_summary(target, internal_dict) or "")
-
-
 def some_summary(valobj, internal_dict):
     """An optional String from a PDB, 'String?$some': none, or the string."""
     held = _raw(valobj).GetChildMemberWithName("$some")
@@ -1775,6 +1775,16 @@ class SomeProvider(object):
         return None
 
 
+def weak_summary(valobj, internal_dict):
+    raw = _raw(valobj)
+    if raw.GetValueAsUnsigned(0) == 0:
+        return "none"
+    target = raw.Dereference().GetChildMemberWithName("object")
+    if _object_address(target) == 0:
+        return "none"
+    return "weak " + (object_summary(target, internal_dict) or "")
+
+
 # ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
@@ -1802,6 +1812,7 @@ def _register(debugger, module):
         ("\\$inline_(bounded[0-9]+|grow)$", "inline_array_summary", "-e"),
         ("\\$union$", "union_summary", ""),
         ("\\$optional$", "optional_summary", ""),
+        ("\\$some$", "some_summary", ""),
         ("\\$ref$", "object_summary", "-e"),
         ("\\$closure$", "closure_summary", ""),
         ("\\$existential$", "existential_summary", "-e"),
@@ -1812,11 +1823,11 @@ def _register(debugger, module):
     synthetics = [
         ("\\$list$", "ListProvider"),
         (DICTIONARY, "DictionaryProvider"),
-        ("\\$some$", "some_summary", ""),
         ("\\$slice$", "SliceProvider"),
         ("\\$bounded$", "BoundedProvider"),
         ("\\$union$", "UnionProvider"),
         ("\\$optional$", "OptionalProvider"),
+        ("\\$some$", "SomeProvider"),
         ("\\$ref$", "ObjectProvider"),
         ("\\$closure$", "ClosureProvider"),
         ("\\$existential$", "ExistentialProvider"),
@@ -1827,7 +1838,6 @@ def _register(debugger, module):
         ("\\$dynamic$", "DynamicProvider"),
     ]
     if sys.platform == "win32":
-        ("\\$some$", "SomeProvider"),
         # Only for a PDB, which names a String 'SableString *': lldb shows no
         # struct on one line that has a child with a provider.
         synthetics.append(("^SableString \\*$", "StringProvider"))
@@ -1854,6 +1864,20 @@ def _register(debugger, module):
         if "${function.name-with-args}" in text:
             text = text.replace("${function.name-with-args}", "${script.frame:%s.frame_name}" % module)
             debugger.SetInternalVariable("frame-format", text, debugger.GetInstanceName())
+
+    # From a PDB, 'finish' shows a function's result by C's type, '(long
+    # long) $0 = 3': the format's ${thread.return-value} is printed without
+    # the category's names. There it is shown as a variable is, '(Int) $0 = 3'.
+    if sys.platform == "win32":
+        shown = debugger.GetInternalVariableValue("thread-stop-format", debugger.GetInstanceName())
+        text = shown.GetStringAtIndex(0) if shown is not None and shown.GetSize() > 0 else ""
+        text = text[1:-1] if len(text) > 1 and text.startswith('"') and text.endswith('"') else text
+        # Its newline as the setting shows it, escaped, or not.
+        for returned in ("{\\nReturn value: ${thread.return-value}}", "{\nReturn value: ${thread.return-value}}"):
+            if returned in text:
+                text = text.replace(returned, "${script.thread:%s.return_value}" % module)
+                debugger.SetInternalVariable("thread-stop-format", text, debugger.GetInstanceName())
+                break
 
     # 'b Demo.describe' stops in every instance of a generic function. Its
     # DWARF name is the generic's, its linkage name the instance's, which a

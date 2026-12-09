@@ -907,6 +907,19 @@ alone. A dev build with debug information, compiled so, runs
 none. A single file's `sable build` takes the same levels as `-O0` to
 `-O3`, `-Os` and `-Oz` (`-O2` by default), and `-g` alone builds at `-O0`.
 
+A single file's optimised build whose link optimises the whole program
+(lld, Apple's linker) splits its module into parts compiled side by side
+(#742): one a megabyte of IR, from two to sixteen, so that the parts are
+the same on every machine, as many compiled at once as `-j` says (one a
+processor by default), and the link, which merges them before it
+optimises, generates its code in as many partitions. An internal symbol
+another part uses is hidden in the parts and internal again after the
+link; a function always inlined, or a constant of literal data, is copied
+into each part that uses it. With debug information, for a library or a
+plugin host, the module stays whole, as `--emit llvm-ir` prints it.
+`SABLE_LLVM_PARTS=<n>` sets the number of parts (a test's, to split a
+small program).
+
 The opt-level is the program's own units'. The libraries it links — the
 standard library's unit and each registry or git dependency's — are
 compiled optimised whatever it says: an unoptimised build compiles them at

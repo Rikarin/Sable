@@ -389,10 +389,20 @@ public struct NativeBuild {
             ir = NativeBuild.withPicLevel(ir)
         }
 
-        do {
-            try File.write(Path.join(directory, "program.ll"), NativeBuild.withSourceFileName(ir, "program"))
-        } catch {
-            return NativeBuildResult(false, "could not write '\(Path.join(directory, "program.ll"))': \(error)")
+        // A big program's module in parts compiled side by side (#742).
+        let splits = NativeBuild.splits(options, lto, linkKind) && !ir.contains("@\"sable.hot.register\"")
+        let wanted = NativeBuild.partsWanted(ir)
+        let parts = splits ? NativeSplit.split(ir, wanted) : [ir]
+        var names: (ir: String, object: String)[>..] = []
+        for p in 0..<parts.count {
+            let name = parts.count == 1 ? "program" : "program.\(p)"
+            let object = parts.count == 1 ? objectName : name + (target.platform == .Windows ? ".obj" : ".o")
+            names.append((ir: name + ".ll", object: object))
+            do {
+                try File.write(Path.join(directory, name + ".ll"), NativeBuild.withSourceFileName(parts[p], name))
+            } catch {
+                return NativeBuildResult(false, "could not write '\(Path.join(directory, name + ".ll"))': \(error)")
+            }
         }
 
         var compiling: String[>..] = []
@@ -401,21 +411,33 @@ public struct NativeBuild {
         compiling.append(contentsOf: NativeBuild.compileFlags(options))
         compiling.append(contentsOf: NativeBuild.positionIndependentFlags(options))
         compiling.append(contentsOf: NativeObjects.bitcode(options))
-        compiling.append(contentsOf: NativeBuild.reproducibleFlags(target, debugInfo: options.debugInfo, objectName: objectName))
         compiling.append(contentsOf: target.irFlags)
-        compiling.append(contentsOf: ["-c", "-x", "ir", "program.ll", "-o", objectName])
-        guard let (compiled, said) = NativeBuild.run(NativeBuild.compilerPath, compiling, in: directory) else {
-            return NativeBuildResult(false, NativeBuild.missingCompilerMessage)
+        let flags = compiling
+        let files = names
+        let compiled = NativeBuild.eachAtOnce(files.count) { p in
+            var arguments = flags
+            arguments.append(contentsOf: NativeBuild.reproducibleFlags(target, debugInfo: options.debugInfo, objectName: files[p].object))
+            arguments.append(contentsOf: ["-c", "-x", "ir", files[p].ir, "-o", files[p].object])
+            return NativeBuild.run(NativeBuild.compilerPath, arguments, in: directory)
         }
 
-        if compiled != 0 {
-            return NativeBuild.explained(NativeBuildResult(false, said), options)
-        }
+        var said = ""
+        for done in compiled {
+            guard let (exitCode, partSaid) = done else {
+                return NativeBuildResult(false, NativeBuild.missingCompilerMessage)
+            }
 
-        // Clang strips what its verifier rejects with only a warning
-        // (NativeObjects.compileIr).
-        if NativeObjects.droppedDebugInfo(said) {
-            return NativeBuildResult(false, NativeObjects.droppedDebugInfoMessage(said))
+            if exitCode != 0 {
+                return NativeBuild.explained(NativeBuildResult(false, partSaid), options)
+            }
+
+            // Clang strips what its verifier rejects with only a warning
+            // (NativeObjects.compileIr).
+            if NativeObjects.droppedDebugInfo(partSaid) {
+                return NativeBuildResult(false, NativeObjects.droppedDebugInfoMessage(partSaid))
+            }
+
+            said += partSaid
         }
 
         var leading: String[>..] = []
@@ -424,6 +446,10 @@ public struct NativeBuild {
         leading.append(contentsOf: NativeBuild.compileFlags(options))
         leading.append(contentsOf: NativeBuild.positionIndependentFlags(options))
         leading.append(contentsOf: lto)
+        if splits {
+            leading.append(contentsOf: NativeBuild.ltoPartitionFlags(options, target, wanted))
+        }
+
         leading.append(contentsOf: linkKind)
 
         // Apple's linker deletes the object link-time optimisation makes,
@@ -438,7 +464,11 @@ public struct NativeBuild {
             leading.append("-Wl,-object_path_lto," + kept)
         }
 
-        var inputs: String[>..] = [Path.join(directory, objectName)]
+        var inputs: String[>..] = []
+        for name in names {
+            inputs.append(Path.join(directory, name.object))
+        }
+
         if let manifest = options.pluginHostManifest {
             let made = NativeBuild.pluginHostObject(options, manifest, cache ?? BuildCache.standard, directory)
             if !made.result.succeeded {
@@ -1365,6 +1395,91 @@ public struct NativeBuild {
         var flags: String[>..] = options.debugInfo ? ["-g", "-O\(options.optLevel)"] : ["-O\(options.optLevel)"]
         flags.append(contentsOf: NativeBuild.sectionFlags(options.targetOrHost))
         return flags
+    }
+
+    /// How many of a build's compilations run at once: '-j', or one a
+    /// processor when it is not given.
+    public static var jobs: Int? = none
+
+    /// Whether the program's module is split into parts compiled side by
+    /// side (NativeSplit, #742): an optimised build whose link optimises the
+    /// whole program again, where the parts' code is merged before it is
+    /// generated, so that the program is the one it was. Not with debug
+    /// information, which is one compilation unit's, nor for a library or a
+    /// plugin host, whose symbols other code looks up by name.
+    static fn splits(_ options: NativeOptions, _ lto: String[>..], _ linkKind: String[>..]) -> Bool {
+        return options.optimise && !lto.isEmpty && !options.debugInfo && linkKind.isEmpty && options.pluginHostManifest == none
+    }
+
+    /// How many parts the module is split into: 'SABLE_LLVM_PARTS' where
+    /// it is set (a test's, to split a small program), else as many as its
+    /// size calls for.
+    static fn partsWanted(_ ir: String) -> Int {
+        if let given = Environment.variable("SABLE_LLVM_PARTS"), let parts = given.toInt(), parts >= 1 {
+            return parts.min(other: 64)
+        }
+
+        return NativeSplit.partsFor(ir.utf8Count)
+    }
+
+    /// The link's code generated in so many partitions side by side, where
+    /// it is lld's and optimises the whole program as one module: what it
+    /// generates is the same code, each partition on a thread of its own.
+    static fn ltoPartitionFlags(_ options: NativeOptions, _ target: NativeTarget, _ partitions: Int) -> String[>..] {
+        if partitions < 2 || options.lto != .Fat {
+            return []
+        }
+
+        return match target.family {
+            case .Windows => ["-Wl,/opt:lldltopartitions=\(partitions)"]
+            case .Linux   => ["-Wl,--lto-partitions=\(partitions)"]
+            default       => []
+        }
+    }
+
+    /// 'work' for each of so many parts, as many at once as 'jobs', its
+    /// results in the parts' order. One after another on this thread where
+    /// there is no pool of workers: 'run' waits for a task, which the main
+    /// thread would run while it waited for the thread (ClangPool).
+    static fn eachAtOnce<T: Sendable>(_ count: Int, _ work: @escaping @Sendable (Int) -> T) -> T[>..] {
+        let threads = (NativeBuild.jobs ?? Thread.availableParallelism).min(other: count)
+        if count < 2 || threads < 2 || WorkerPool.count == 0 {
+            var done: T[>..] = []
+            for p in 0..<count {
+                done.append(work(p))
+            }
+
+            return done
+        }
+
+        // Thread 't' does parts t, t + threads, ...
+        var handles: JoinHandle<(Int, T)[>..], Never>[>..] = []
+        for t in 0..<threads {
+            handles.append(Thread.spawn(name: "clang") { () -> (Int, T)[>..] in
+                var mine: (Int, T)[>..] = []
+                var p = t
+                while p < count {
+                    mine.append((p, work(p)))
+                    p += threads
+                }
+
+                return mine
+            })
+        }
+
+        var slots = T?[>..](repeating: none, count: count)
+        for handle in handles {
+            for (p, value) in handle.join() {
+                slots[p] = value
+            }
+        }
+
+        var done: T[>..] = []
+        for slot in slots {
+            done.append(slot!)
+        }
+
+        return done
     }
 
     /// A section per function and per datum, on ELF and COFF: their linkers

@@ -381,3 +381,85 @@ else:
     with open("stamps.json", encoding="utf-8") as f:
         kept = json.load(f)
     print("the same archive, not written again" if kept == archives else f"changed: {kept} then {archives}")
+//=== a-program-split-into-parts-runs-as-it-did-whole
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//@ env: SABLE_LLVM_PARTS=4
+// The module split into four parts compiled side by side (#742), as a big
+// program's is: functions call one another across parts, a part reads a
+// global and a type's metadata the first part defines, and each inlines its
+// own copy of the retain and release.
+module Parts
+
+protocol Shape {
+    fn area() -> Int
+}
+
+final class Square: Shape {
+    let side: Int
+    init(_ side: Int) {
+        self.side = side
+    }
+
+    fn area() -> Int => side * side
+
+    deinit {
+        print("square \(side) gone")
+    }
+}
+
+struct Strip: Shape {
+    let width: Int
+    let height: Int
+    fn area() -> Int => width * height
+}
+
+let names: String[>..] = ["one", "two", "three"]
+var calls = 0
+
+@inline(never)
+fn total(_ shapes: (any Shape)[>..]) -> Int {
+    calls += 1
+    var sum = 0
+    for shape in shapes {
+        sum += shape.area()
+    }
+
+    return sum
+}
+
+@inline(never)
+fn apply(_ values: Int[>..], _ body: (Int) -> Int) -> Int[>..] {
+    calls += 1
+    var made: Int[>..] = []
+    for value in values {
+        made.append(body(value))
+    }
+
+    return made
+}
+
+@inline(never)
+fn describe<T>(_ value: T) -> String {
+    calls += 1
+    return "\(value)"
+}
+
+fn main() {
+    let shapes: (any Shape)[>..] = [Square(3), Strip(width: 2, height: 5), Square(4)]
+    print(total(shapes))
+    let offset = names.count
+    print(apply([1, 2, 3]) { $0 * 10 + offset })
+    print(describe(names[1]) + " " + describe(4.5))
+    print(calls)
+}
+//=== a-big-programs-module-is-compiled-in-parts
+//@ requires: os:windows|macos
+//@ source: a-program-split-into-parts-runs-as-it-did-whole
+//@ env: SABLE_LLVM_PARTS=4
+//@ run: -v build -O2
+//@ stderr: grep -o -x ir program\.3\.ll
+// Each part is a clang of its own (#742), run side by side, and the link
+// takes them all: the fourth part's compile shows that there are four, in
+// whatever order they start. Where the link optimises the whole program (lld on
+// Windows, Apple's linker): Linux's may have no lld.

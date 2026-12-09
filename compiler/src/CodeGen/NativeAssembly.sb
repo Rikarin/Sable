@@ -47,6 +47,51 @@ extension NativeBuild {
         return NativeBuildResult(true, text)
     }
 
+    /// The program's IR after LLVM's passes, as a build with these options
+    /// compiles it: the target's flags, the optimisation level and the rest
+    /// of 'compileFlags', the IR given the same header and attributes
+    /// ('forTarget'); in what is given back where it succeeded. What LLVM
+    /// made of the program, before any link-time optimisation: 'sable dump
+    /// ir --after-llvm' (#687).
+    public static fn optimiseIr(_ llvmIr: String, _ options: NativeOptions) -> NativeBuildResult {
+        let target = options.targetOrHost
+        guard let made = try? Temp.directory(startingWith: "sable-ir-") else {
+            return NativeBuildResult(false, "could not make a temporary directory")
+        }
+
+        defer {
+            _ = try? made.remove()
+        }
+
+        let directory = "\(made.path)"
+        do {
+            try File.write(Path.join(directory, "program.ll"), NativeBuild.withSourceFileName(NativeBuild.forTarget(llvmIr, target, namesFrames: !options.optimise), "program"))
+        } catch {
+            return NativeBuildResult(false, "could not write '\(Path.join(directory, "program.ll"))': \(error)")
+        }
+
+        var arguments: String[>..] = []
+        arguments.append(contentsOf: target.clangFlags)
+        arguments.append(contentsOf: NativeBuild.sysrootFlags(options))
+        arguments.append(contentsOf: NativeBuild.compileFlags(options))
+        arguments.append(contentsOf: NativeBuild.positionIndependentFlags(options))
+        arguments.append(contentsOf: target.irFlags)
+        arguments.append(contentsOf: ["-S", "-emit-llvm", "-x", "ir", "program.ll", "-o", "program.optimised.ll"])
+        guard let (exitCode, said) = NativeBuild.run(NativeBuild.compilerPath, arguments, in: directory) else {
+            return NativeBuildResult(false, NativeBuild.missingCompilerMessage, setup: true)
+        }
+
+        if exitCode != 0 {
+            return NativeBuild.explained(NativeBuildResult(false, said), options)
+        }
+
+        guard let text = try? File.read(Path.join(directory, "program.optimised.ll")) else {
+            return NativeBuildResult(false, "could not read '\(Path.join(directory, "program.optimised.ll"))'")
+        }
+
+        return NativeBuildResult(true, text.replacing("\r\n", with: "\n"))
+    }
+
     /// The functions of an assembly file, as clang writes one: each symbol,
     /// without the platform's underscore and read back as its SIL name
     /// (SymbolNames), and its lines. NativeBuild.FunctionsOf.

@@ -1705,6 +1705,138 @@ compile rows (Linux: 1.2 to 1.4 times Windows') and then hung in
 gives up after five minutes, saying on what, so their rows are to come
 from the next run.
 
+### Where a release build of `compiler/` spends its time (#703)
+
+`sable build --timings` breaks a build into phases, each in wall and
+processor time (this process's; on Windows not its clangs', which the
+system does not report to it), every SIL pass a phase of its own
+(`pass: <name>`, summed over the units; `pass: verify` is the verifier the
+passes end with), then the most memory the build held. `passes` is the sum
+of the `pass:` rows; `bind` holds `bind: declare` and `bind: signatures`.
+
+Measured on Windows (24 cores, shared with seven other agents' builds and
+tests, so the wall times move by 10–30% between runs) on 9 Dec 2026:
+`sable -j 2 build --release --timings` in a copy of `compiler/` at 0391f861
+with this change, each cold build with an empty `SABLE_HOME` and no
+`target/`, the warm one the same command just after it. "Tree" is the
+processor time of the build and every process it started, clang and lld
+among them, and "peak commit" the most memory the whole tree had committed
+(both from a Windows job object); "own" is the compiler's process alone.
+
+| Builder | cold: wall | own CPU | tree CPU | own peak | peak commit | warm: wall | own CPU | peak |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0.10.0 (released) | 911 s | 403 s | 1,249 s | 3,515 MB | 7,305 MB | 47 s | 4.3 s | 752 MB |
+| 0391f861 (baseline) | 685 s | 369 s | 1,130 s | 3,734 MB | 7,280 MB | 28 s | 4.0 s | 762 MB |
+| 0391f861 + `--timings` phases, run 1 | 885 s | 425 s | 1,292 s | 2,885 MB | 7,257 MB | 38 s | 4.4 s | 733 MB |
+| the same, run 2 | 772 s | 411 s | 1,215 s | 3,201 MB | 7,337 MB | 28 s | 3.3 s | 733 MB |
+
+The builders do the same work (8 units compiled, 567 MB of IR); the
+spread between them is the machine's load, not the compiler: the own CPU
+of every cold build is 370–425 s, and the rest of the tree's 760–870 s is
+clang's and lld's. A build of `compiler/` is a third the compiler's work
+and two thirds LLVM's.
+
+The cold build by phase (the instrumented build; seconds of wall time, run
+1 / run 2, and the share of run 2's 771 s):
+
+| Phase | Time | Share | What it is |
+|---|---:|---:|---|
+| generate | 16.6 / 21.6 s | 2.8% | the package's generators, run on its 386 files (PackageGenerators) |
+| fingerprint, parse, interface, unit graph | 3.5 / 3.1 s | 0.4% | reading and hashing the files, parsing them, writing each unit's `.sbi` |
+| bind | 15.1 / 18.6 s | 2.4% | declaring (0.9–1.1 s), signatures (0.5 s), checking every unit's bodies |
+| sil | 38.5 / 36.5 s | 4.7% | lowering each unit to SIL (SilGen.lowerUnit) |
+| verify | 12.1 / 12.3 s | 1.6% | the verifier on each unit as lowered, before the passes |
+| passes | 295.3 / 289.4 s | 37.6% | the `-O3` SIL passes on the 8 units, on one thread (below) |
+| emit | 66.8 / 65.3 s | 8.5% | LLVM IR as text, 567 MB of it (LlvmEmitter) |
+| clang (units, summed) | 238.0 / 202.6 s | 26.3% | clang on each unit's IR to ThinLTO bitcode, two at a time (`-j 2`) |
+| clang (wait) | 4.8 / 2.9 s | 0.4% | the runtime's archive |
+| link | 160.8 / 109.9 s | 14.3% | lld-link: the ThinLTO backend over every unit, and the link |
+
+The phases add up to 99% of the build; in-process phases took as much
+processor time as wall time (one thread), but for `sil`, `bind` and the
+generators, which waited a little on the machine.
+
+The SIL passes, the heaviest 15 (both runs; a pass the list runs twice is
+summed):
+
+| Pass | Time | Pass | Time |
+|---|---:|---|---:|
+| simplify (twice) | 53.8 / 50.7 s | promote-to-stack | 17.8 / 16.5 s |
+| forward-copies (twice) | 25.5 / 29.4 s | verify (after the passes) | 16.8 / 16.7 s |
+| version-loops | 26.5 / 29.1 s | inline | 10.3 / 9.9 s |
+| promote-slots | 27.6 / 27.3 s | take-payloads | 8.3 / 9.3 s |
+| specialise-closures | 27.6 / 24.9 s | borrow-lets | 8.2 / 7.7 s |
+| borrow-loads (twice) | 21.3 / 21.1 s | borrow-held | 6.5 / 7.6 s |
+| | | borrow-walks, canonical-loops, borrow-fields | 5–8 s each |
+
+The other seventeen took under 5 s each, 22 s together. The verifier, before
+and after the passes, is 29 s (3.8%) of a release build.
+
+A warm build with nothing changed (`fresh, 0 unit(s) compiled, 8 reused`)
+took 3.3–4.4 s of processor time: the generators 1.2–1.9 s of it (run again
+though their files are kept), hashing the files 0.3–0.6 s. Its wall time
+was 28–47 s with the machine loaded and 3.7–7.2 s when it was not, and it
+peaked at 733–762 MB, which a build that compiles nothing should not need.
+
+One file (`examples/09-todo-api.sb`, the same binary): at `-O2`, compiled
+whole, 145 s: compile 48 s (`bind: check` 6.6, `sil` 12.7, passes 25.5 of
+which simplify 6.5), emit 11 s, clang 85 s (one clang, the whole program
+and the library). At `-O0` the standard library's unit (`-Os`, 200 MB of
+IR) is built once into the cache: its passes took 73 s, simplify 33 s of
+them (45%), emit 29 s and clang 139 s.
+
+#### The three hot spots
+
+1. **The SIL passes, 34–38% of the build, on one thread.** Every unit is
+   lowered, verified, optimised and emitted in turn in one loop
+   (compiler/src/Driver/Build/IncrementalBuild.sb:1272, `lower` at :1284):
+   sil + verify + passes + emit are 404–413 s on one core while 23 more wait.
+   Within them Simplify is the heaviest pass, and in an `-Os` library unit
+   nearly half: its loop (compiler/src/SIL/Simplify.sb:55–68) runs all
+   thirteen of its rewrites over a function again after any one of them
+   changed it, and `directCalls` and `directWitnesses` build the
+   function's uses and dominators again on each run (Simplify.sb:84, 95,
+   147, 157). *Ideas:* lower and optimise the units on `-j` threads, as
+   their bodies are independent once bound (the library units first, whose
+   interfaces the rest read); and make Simplify a worklist that runs again
+   only the rewrites the last change can enable, and skips a function no
+   pass has changed since its last run.
+2. **clang on the units, 26–27%, never overlapping the compiler.** The
+   standard library's unit is compiled to its archive inside the lowering
+   loop, before the next unit starts (IncrementalBuild.sb:1342), and the
+   workspace's units only after all of them are lowered
+   (IncrementalBuild.sb:1355), in lock-step batches of `-j` that wait for
+   the slowest of each (`compileAll`, IncrementalBuild.sb:786–812). *Idea:*
+   hand each unit's IR to a pool of `-j` clang workers as soon as it is
+   emitted, so that clang's 200 s run under the lowering of the next units
+   (over 400 s): the build would wait only for the last unit's clang, and each
+   unit's IR text would be freed as soon as its clang is done rather than
+   held until the end.
+3. **The ThinLTO link, 14–19%.** lld-link runs the LTO backend over every
+   unit's bitcode, `-O3` again, in one process
+   (compiler/src/CodeGen/NativeObjects.sb:178, its cache at :192 helps only
+   a later build). Its input is 567 MB of IR, which each of the units
+   inflates by specialising again the generics it uses that another unit
+   has specialised too (about 14% more IR than one unit, #703's lead; the
+   units are cut at 2 MB of source, compiler/src/Driver/Build/PackageUnits.sb:38).
+   *Idea:* emit each specialisation in one unit, `linkonce_odr`, and
+   declare it in the others, so that neither clang nor the link compiles it
+   twice; and check how many threads the backend takes (lld-link's
+   `/opt:lldltojobs`; the tree's processor time suggests about four on
+   average, from what clang's two at a time leave).
+
+Smaller: the pre-pass verifier (IncrementalBuild.sb:1716) is 12 s of a
+release build, which the verifier after the passes would also catch,
+naming no pass; and the generators take 17–22 s of a cold build and 1–2 s
+of a warm one that keeps their files.
+
+Not measured: Linux and macOS; peak memory phase by phase (only the
+build's peak); clang's and lld's processor time phase by phase (Windows
+does not report a child's time to its parent; the tree's total is from the
+job object); the time before the build's clock starts (loading the
+workspace) and after it stops, which the warm builds' wall time, 2–3 times
+their `Finished` time, suggests is not nothing on a loaded machine.
+
 ## What the C# compiler uses from .NET
 
 From reading `src/` (bin/ and obj/ left out), not from running it; counts

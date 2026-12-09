@@ -141,10 +141,11 @@ struct Pipeline {
         library: Bool = false,
         paragraphs: Bool = false,
         profile: (any SilPass)? = none,
-        reportingWarnings: Bool = false
+        reportingWarnings: Bool = false,
+        timings: BuildTimings? = none
     ) -> (String, SilModule?, Bool, String[>..]) {
         // Once, as 'compile' without 'again': a build compiles once.
-        let result = Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, reportingWarnings)
+        let result = Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, reportingWarnings, timings: timings)
         return (result.0, result.1, result.2, result.4)
     }
 
@@ -160,10 +161,11 @@ struct Pipeline {
         checkOverflow: Bool = true,
         checkArc: Bool = false,
         denyReflection: Bool = false,
-        library: Bool = false
+        library: Bool = false,
+        timings: BuildTimings? = none
     ) -> (SilModule?, String[>..], String[>..]) {
         let errors = PipelineErrors(true, collecting: true)
-        let result = Pipeline.compileOnce(given, false, optLevel, false, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, true, none, false, errors)
+        let result = Pipeline.compileOnce(given, false, optLevel, false, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, true, none, false, errors, timings: timings)
         return (result.2 ? none : result.1, result.4, errors.lines)
     }
 
@@ -184,7 +186,8 @@ struct Pipeline {
         _ paragraphs: Bool,
         _ profile: (any SilPass)?,
         _ warning: Bool?,
-        _ collected: PipelineErrors? = none
+        _ collected: PipelineErrors? = none,
+        timings: BuildTimings? = none
     ) -> (String, SilModule?, Bool, Bool, String[>..]) {
         // 'warning': none, the warnings are not wanted; true, they are
         // written first; false, only returned. 'collected': the errors are
@@ -197,8 +200,11 @@ struct Pipeline {
         let options = given[0].options
         let output = TextBuilder()
         // What the library's generators write for it is compiled with it
-        // (Pipeline.Compile).
+        // (Pipeline.Compile). With 'timings', each phase is timed
+        // (sable build --timings).
+        var started = BuildTimings.start(timings)
         let (program, reported, generatorWarnings) = LibraryGenerators.expand(given)
+        BuildTimings.end(timings, "generate", started)
         if !reported.isEmpty {
             if reportingWarnings {
                 Pipeline.report(generatorWarnings, paragraphs)
@@ -208,9 +214,13 @@ struct Pipeline {
             return ("", none, true, false, generatorWarnings)
         }
 
+        started = BuildTimings.start(timings)
         var files = program
         files.append(contentsOf: Library.forProgram(program, options))
+        BuildTimings.end(timings, "library source", started)
+        started = BuildTimings.start(timings)
         let compilation = Compilation.create(files, options)
+        BuildTimings.end(timings, "bind: declare", started)
         if debug {
             Pipeline.embedded = Pipeline.embeddedSources(files, program)
         }
@@ -222,6 +232,7 @@ struct Pipeline {
         // and lowered whole with the program's, as asking for every
         // diagnostic binds them (GetAllDiagnosticsByFile). A library C links
         // starts from its exports, and is lowered whole.
+        started = BuildTimings.start(timings)
         let check = library ? none : LibraryCheck.checkFor(compilation, program)
         let standard = check?.skipped
         let checkedWhole = check != none && standard == none
@@ -229,9 +240,13 @@ struct Pipeline {
             compilation.getAllDiagnosticsByFile(bodiesOf: { !skipped($0) })
         }) ?? compilation.getAllDiagnosticsByFile()
 
+        BuildTimings.end(timings, "bind: check", started)
+
         var warnings = generatorWarnings
         if warning != none {
+            started = BuildTimings.start(timings)
             warnings.append(contentsOf: Pipeline.warningsOf(compilation, program))
+            BuildTimings.end(timings, "warnings", started)
         }
 
         if reportingWarnings {
@@ -244,7 +259,9 @@ struct Pipeline {
             return ("", none, true, checkedWhole, warnings)
         }
 
+        started = BuildTimings.start(timings)
         let (silModule, diagnostics) = library ? SilGen.lowerLibraryByFile(compilation, denyReflection: denyReflection) : SilGen.lowerByFile(compilation, denyReflection: denyReflection, onDemand: standard)
+        BuildTimings.end(timings, "sil", started)
         silModule.checkExclusivity = checkExclusivity
         silModule.checkArc = checkArc
         if !checkOverflow {
@@ -260,7 +277,9 @@ struct Pipeline {
             return (unfinished(), none, true, checkedWhole, warnings)
         }
 
+        started = BuildTimings.start(timings)
         let problems = SilVerifier.verify(silModule)
+        BuildTimings.end(timings, "verify", started)
         if !problems.isEmpty {
             for problem in problems {
                 errors.internalError("internal error: SIL verification failed: \(problem)")
@@ -290,21 +309,26 @@ struct Pipeline {
             return (output.build(), silModule, false, checkedWhole, warnings)
         }
 
+        started = BuildTimings.start(timings)
         SilPassManager.removeUnreachable(silModule)
+        BuildTimings.end(timings, "remove unreachable", started)
         if eachPass {
             output.append("// after lowering\n")
             output.append(SilPrinter.print(silModule))
         }
 
+        started = BuildTimings.start(timings)
         do {
             try SilPassManager.run(silModule, SilPassManager.forLevel(optLevel, profile), eachPass ? { passName, passed in
                 output.append("// after \(passName)\n")
                 output.append(SilPrinter.print(passed))
-            } : none)
+            } : none, finished: BuildTimings.lap(timings, "pass: "))
         } catch {
             errors.internalError("internal error: \(error)")
             return (output.build(), none, true, checkedWhole, warnings)
         }
+
+        BuildTimings.end(timings, "passes", started)
 
         if !eachPass && printing {
             output.append(Pipeline.printed(silModule))

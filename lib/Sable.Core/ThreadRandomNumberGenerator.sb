@@ -1,0 +1,93 @@
+module Sable.Core
+
+/// The running thread's own random numbers: xoshiro256**, its state seeded
+/// from the system's random source the first time the thread draws, and
+/// kept for the thread's life. What every 'random' function uses when not
+/// given a generator. .NET's `Random.Shared`; Rust's `rand::rng()`, but not
+/// cryptographic.
+///
+/// A draw is a few instructions, with no system call and no lock: each
+/// thread has a state of its own. The sequence differs from run to run and
+/// thread to thread, and nothing repeats it; it is statistically strong,
+/// but one who sees enough of it can predict the rest, so keys, tokens and
+/// anything else that must stay secret come from SystemRandomNumberGenerator.
+/// A sequence that must repeat comes from a SeededRandomNumberGenerator.
+///
+/// It is a handle and holds nothing: one can be made wherever it is needed,
+/// and every one on a thread draws from the same state.
+///
+/// ```sable
+/// var random = ThreadRandomNumberGenerator()
+/// let roll = Int.random(in: 1...6, using: &random)
+/// assert(roll >= 1 && roll <= 6)
+/// var other = ThreadRandomNumberGenerator()
+/// assert(random.next() != other.next())
+/// ```
+public struct ThreadRandomNumberGenerator: RandomNumberGenerator {
+    /// A handle on the thread's generator: there is nothing to set up.
+    public init() { }
+
+    /// The next 64 bits of the thread's sequence.
+    public mutating fn next() -> U64 {
+        // Loaded and stored where they are, a word each: no bounds, no
+        // overflow checks, nothing to destroy.
+        let state = threadRandomState()
+        unsafe {
+            let s0: U64 = RawMemory.load(state)
+            var s1: U64 = RawMemory.load(state &+ 8)
+            var s2: U64 = RawMemory.load(state &+ 16)
+            var s3: U64 = RawMemory.load(state &+ 24)
+            let result = s1.wrappingMul(5).rotatedLeft(by: 7).wrappingMul(9)
+            let shifted = s1 << 17
+            s2 = s2 ^ s0
+            s3 = s3 ^ s1
+            s1 = s1 ^ s2
+            RawMemory.initialize(state, s0 ^ s3)
+            RawMemory.initialize(state &+ 8, s1)
+            RawMemory.initialize(state &+ 16, s2 ^ shifted)
+            RawMemory.initialize(state &+ 24, s3.rotatedLeft(by: 45))
+            return result
+        }
+    }
+}
+
+/// The key of each thread's generator state: place 0, which the runtime
+/// keeps for it (runtime/parallel.c), at generation 1. Not a global's, which
+/// every program would take as it starts, and the minimal runtime profile
+/// has no thread-locals to take one from.
+@inline(always)
+fn threadRandomKey() -> Int => 1 << 32
+
+/// Where the running thread's four words of xoshiro256** state are.
+@inline(always)
+fn threadRandomState() -> Int {
+    let found = Runtime.threadLocalFind(threadRandomKey())
+    return found != 0 ? found : seededThreadRandomState()
+}
+
+/// The running thread's state, made: 256 bits from the system, drawn again
+/// in the one case of all zeros, which xoshiro256** never leaves.
+@inline(never)
+fn seededThreadRandomState() -> Int {
+    var system = SystemRandomNumberGenerator()
+    unsafe {
+        let room = NativeMemory.allocate(byteCount: 32, alignment: 16)
+        let state = RawPtr<U64>(address: room.address)
+        var bits: U64 = 0
+        while bits == 0 {
+            for i in 0..<4 {
+                let word = system.next()
+                state.store(word, at: i)
+                bits |= word
+            }
+        }
+
+        Runtime.setThreadLocal(threadRandomKey(), room.address) {
+            unsafe {
+                NativeMemory.deallocate(room)
+            }
+        }
+
+        return room.address
+    }
+}

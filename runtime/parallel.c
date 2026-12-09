@@ -18,6 +18,13 @@ typedef struct ThreadLocalValue {
     int32_t previous, next;        // made before it and after it, each a place and one
 } ThreadLocalValue;
 
+// The places the core library keeps for itself, which no key made here is
+// given: Sable.Core names each by a key of generation 1, written as a
+// constant, so that no global of its holds a key (a global's initial value
+// is set as every program starts, and read from the library's source).
+// Place 0: the thread's random state (ThreadRandomNumberGenerator.sb).
+#define LOCALS_KEPT 1
+
 static SpinLock local_lock;
 static int32_t *local_free, *local_generations; // places free; how many had each
 static int32_t local_free_count, local_places;
@@ -32,7 +39,7 @@ int64_t sable_thread_local_key(void) {
             sable_trap("out of memory");
         }
 
-        for (int32_t place = places - 1; place >= local_places; place--) {
+        for (int32_t place = places - 1; place >= (local_places == 0 ? LOCALS_KEPT : local_places); place--) {
             local_generations[place] = 0;
             local_free[local_free_count++] = place;
         }

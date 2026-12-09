@@ -3339,7 +3339,7 @@ a reference-counted runtime (#244):
   (`sable-diagnostics-<pid>.sock`, mode 0700, removed at exit) or a named pipe
   (`\\.\pipe\sable-diagnostics-<pid>`, local clients only), answered by a
   thread of its own, one command a connection: `counters`, `trace-start`,
-  `trace-stop`, `heap`. It is the standard runtime's (not the minimal one's),
+  `trace-take`, `trace-stop`, `heap`. It is the standard runtime's (not the minimal one's),
   and WASI has none: the program says so. `sable diag counters <pid>`
   prints the counters (and `--refresh`), `sable diag trace <pid>` records the
   events with samples of the counters into a file Perfetto and speedscope
@@ -3347,7 +3347,11 @@ a reference-counted runtime (#244):
   file: a thread of the program's own takes them while the trace runs
   (`each_thread_frames`, the watchdog's: a signal to each thread on macOS
   and Linux, a suspension on Windows), keeps their addresses, and names each
-  once as the trace stops; the samples of threads blocked in a wait are
+  once as the trace takes them. The trace takes the events and the stacks
+  as it samples the counters (`trace-take`), so a program that exits during
+  it leaves what it gave until then written, and the trace says it exited;
+  an endpoint busy answering another tool costs a sample, and is said to be
+  busy, not missing. The samples of threads blocked in a wait are
   left out of the flame graph unless `--all-threads`, `sable diag heap <pid>` the objects alive by type and their bytes —
   kept only under `SABLE_CHECK_LEAKS`, the leak check's set — and with
   `--retained` the objects that keep the most alive (`Heap.snapshot`), and

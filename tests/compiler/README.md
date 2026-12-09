@@ -121,7 +121,7 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 
 | Directive | Meaning |
 | --- | --- |
-| `//@ run: <arguments>` | the `sable` command line (required, but for `steps`). `{file}` is the case's main file, appended when not written, the case has no `sable.toml`, `package.sb` or `workspace.sb` (a package's command runs on the package in its directory), no argument names a directory (`run: check .` checks a case's files as one program, `run: check {root}/tests/corpus` a directory of the repository) and there is no `no-file`; `{case}` the case's directory, `{root}` the repository's. Split as a POSIX shell splits it. |
+| `//@ run: <arguments>` | the `sable` command line (required, but for `steps`). `{file}` is the case's main file, appended when not written, the case has no `sable.toml`, `package.sb` or `workspace.sb` (a package's command runs on the package in its directory), no argument names a directory (`run: check .` checks a case's files as one program, `run: check {root}/tests/corpus` a directory of the repository) and there is no `no-file`; `{case}` the case's directory, `{root}` the repository's, `{sable}` the `sable` under test (also in `env:`: a program that runs a command of it). Split as a POSIX shell splits it. |
 | `//@ no-file` | nothing is appended to the command line: `run: --version`, `run: completions bash`, a package's `run: build` in the case's directory. The main file is still written |
 | `//@ agree: <arguments>` | a second command line, run on its own copy of the case, that must give the same output, standard error and exit status as `run:` (the interpreter beside the native program: `run: run`, `agree: interpret`) |
 | `//@ steps [<path>]` | the case is a script of commands run in turn on one directory (below), rather than one `run:`; the script is that file of the case, or the main text, which is then no file of the case's |
@@ -299,7 +299,7 @@ a comment):
 | `copy <from> <to>` | a file (or a directory, with what is in it) copied in the case's directory: a second version of a file, kept as a file of the case (`//--- edits/main.sb`), or one of the repository's (`{root}/...`) |
 | `delete <path>` | a file or a directory of the case's deleted |
 
-`{case}`, `{root}` and (when the script is a file of the case) `{file}` are
+`{case}`, `{root}`, `{sable}` and (when the script is a file of the case) `{file}` are
 substituted in each line. A command's standard input is empty. The output compared is each command's: a line
 `//--- <the step's line>`, then its output through its view, then its
 standard error and exit status as a case's are written. The commands share

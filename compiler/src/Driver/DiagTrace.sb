@@ -155,29 +155,59 @@ extension DiagCommand {
     /// 'sable diag trace': the program traced for 'duration' seconds, its
     /// counters sampled every 'interval', its threads' stacks every
     /// 'sampleEvery' milliseconds (none for 0). DiagCommand.Trace.
+    ///
+    /// The events and stacks are taken as the counters are ("trace-take"),
+    /// so that a program that exits during the trace leaves what it gave
+    /// until then written, and the trace ends there (#680). An endpoint
+    /// busy with another tool costs a sample, not the trace.
     static fn trace(_ pid: Int, _ duration: F64, _ interval: F64, _ output: String, _ sampleEvery: F64, _ samplesOutput: String, _ allThreads: Bool) throws(DiagUnavailable) -> Int {
         let microseconds = Int.clamping((sampleEvery * 1000.0).rounded(RoundingRule.ToNearestOrEven))
         _ = try DiagCommand.ask(pid, microseconds > 0 ? "trace-start \(microseconds)" : "trace-start")
         var samples: (time: Int, counters: DiagCounter[>..])[>..] = []
+        let taken = TextBuilder()
+        // A program built before "trace-take" answers it "unknown command":
+        // its events come with "trace-stop" alone.
+        var takes = true
+        var exited = false
         let clock = TestRunner.now()
         Lines.error("sable diag: tracing \(pid) for \(SilPrinter.roundTrip(duration))s")
         while true {
-            let counters = DiagCommand.parseCounters(try DiagCommand.ask(pid, "counters"))
-            var time = 0
-            var kept: DiagCounter[>..] = []
-            var timed = false
-            for counter in counters {
-                if counter.name == "clock.microseconds" && !timed {
-                    time = counter.value
-                    timed = true
+            do {
+                let counters = DiagCommand.parseCounters(try DiagCommand.ask(pid, "counters"))
+                var time = 0
+                var kept: DiagCounter[>..] = []
+                var timed = false
+                for counter in counters {
+                    if counter.name == "clock.microseconds" && !timed {
+                        time = counter.value
+                        timed = true
+                    }
+
+                    if !counter.name.hasPrefix("clock.") {
+                        kept.append(counter)
+                    }
                 }
 
-                if !counter.name.hasPrefix("clock.") {
-                    kept.append(counter)
+                // None: the program ended as it answered.
+                if timed {
+                    samples.append((time: time, counters: kept))
+                }
+
+                if takes {
+                    let part = try DiagCommand.ask(pid, "trace-take")
+                    if part.hasPrefix("unknown command") {
+                        takes = false
+                    } else {
+                        taken.append(part)
+                    }
+                }
+            } catch {
+                if !error.busy {
+                    exited = true
+                    break
                 }
             }
 
-            samples.append((time: time, counters: kept))
             let left = duration - F64.converting(TestRunner.now() - clock) / 1e9
             if left <= 0 {
                 break
@@ -186,7 +216,35 @@ extension DiagCommand {
             Thread.sleep(Duration.seconds(interval < left ? interval : left))
         }
 
-        let answer = try DiagCommand.ask(pid, "trace-stop")
+        // Asked again while busy, a few times: a trace not stopped goes on
+        // keeping the program's events.
+        var stopped: DiagUnavailable? = none
+        var tries = 0
+        while !exited {
+            do {
+                taken.append(try DiagCommand.ask(pid, "trace-stop"))
+                break
+            } catch {
+                tries += 1
+                if !error.busy {
+                    exited = true
+                } else if tries == 3 {
+                    stopped = error
+                }
+
+                if exited || stopped != none {
+                    break
+                }
+            }
+        }
+
+        if exited {
+            Lines.error("sable diag: the program with pid \(pid) exited during the trace; what it gave until then is kept")
+        } else if let failure = stopped {
+            Lines.error("sable diag: \(failure.message)")
+        }
+
+        let answer = taken.build()
         if (try? File.write(output, DiagCommand.traceFile(pid, answer, samples))) == none {
             Lines.error("sable: cannot write '\(output)'")
             return 1
@@ -218,7 +276,7 @@ extension DiagCommand {
             Lines.error("sable diag: \(working) sample(s) of the threads' stacks written to \(samplesOutput)\(left)")
         }
 
-        return 0
+        return stopped == none ? 0 : 1
     }
 
     /// A trace in the Chrome trace format (what Perfetto,

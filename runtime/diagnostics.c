@@ -270,14 +270,18 @@ static void threads_write(Buffer *out) {
     threads_out = NULL;
 }
 
-// The events kept, taken: tracing stops.
-static Buffer events_take(void) {
-    __atomic_store_n(&events_on, false, __ATOMIC_RELEASE);
+// The events and the samples kept, taken: the events, then the samples'
+// frames and the samples (samples_write).
+static Buffer trace_take(void) {
     spin_lock(&events_lock);
-    Buffer taken = events;
+    Buffer out = events;
+    Buffer taken = samples;
     events = (Buffer){ 0 };
+    samples = (Buffer){ 0 };
     spin_unlock(&events_lock);
-    return taken;
+    samples_write(&out, taken);
+    free(taken.bytes);
+    return out;
 }
 
 // ---- Counters --------------------------------------------------------------
@@ -338,6 +342,9 @@ static void counters_write(Buffer *out) {
 //     trace-start   events kept from now on: "ok"; with a number after it,
 //                   every thread's frames sampled every that many
 //                   microseconds too (100 at least)
+//     trace-take    the events and samples kept since the start or the
+//                   last take, as trace-stop gives them; tracing goes on,
+//                   so that a tool keeps what it took if the program ends
 //     trace-stop    the events kept since, a line of JSON each, then the
 //                   samples' frames and the samples (samples_write);
 //                   tracing stops
@@ -405,14 +412,11 @@ static void diagnostics_answer(intptr_t connection) {
         }
 
         buffer_text(&out, "ok\n");
+    } else if (strcmp(command, "trace-take") == 0) {
+        out = trace_take();
     } else if (strcmp(command, "trace-stop") == 0) {
-        out = events_take();
-        spin_lock(&events_lock);
-        Buffer taken = samples;
-        samples = (Buffer){ 0 };
-        spin_unlock(&events_lock);
-        samples_write(&out, taken);
-        free(taken.bytes);
+        __atomic_store_n(&events_on, false, __ATOMIC_RELEASE);
+        out = trace_take();
     } else if (strcmp(command, "threads") == 0) {
         threads_write(&out);
     } else if (strcmp(command, "tasks") == 0) {

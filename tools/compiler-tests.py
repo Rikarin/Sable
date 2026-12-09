@@ -354,7 +354,7 @@ def run_unit(unit, sable, keep):
         main, main_text = inputs[0][1], inputs[0][2]
 
         def substitute(text):
-            return text.replace("{file}", main).replace("{case}", slash).replace("{root}", ROOT.replace("\\", "/"))
+            return text.replace("{file}", main).replace("{case}", slash).replace("{root}", ROOT.replace("\\", "/")).replace("{sable}", sable[0].replace("\\", "/"))
 
         written = shlex.split(d["run"])
         arguments = [substitute(a) for a in written]
@@ -508,7 +508,7 @@ def run_steps(case, sable, directory):
     def substitute(text):
         if main is not None:
             text = text.replace("{file}", main)
-        return text.replace("{case}", slash).replace("{root}", ROOT.replace("\\", "/"))
+        return text.replace("{case}", slash).replace("{root}", ROOT.replace("\\", "/")).replace("{sable}", sable[0].replace("\\", "/"))
 
     def path(relative):
         given = substitute(relative)

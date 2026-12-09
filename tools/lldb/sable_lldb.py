@@ -14,7 +14,9 @@ tools/gdb/sable_gdb.py, which a Linux program carries.
 From a PDB (Windows), where CodeView keeps no typedef of a variable's type,
 it names a value's type as Sable writes it by the type less its suffix
 below ('[Int]$list' is '[Int]'), and a function without the 'sable.' of the
-public symbol lldb names it by; a scalar stays as lldb names it, by C.
+public symbol lldb names it by; a scalar, which a PDB names by C's type,
+by Sable's (SCALAR_NAMES: Int and I64 are one type there, as are UInt and
+U64).
 
 What the compiler's DWARF says, and what this file builds on (see
 src/Sable.CodeGen/LlvmEmitter.Debug.cs): every Sable type that needs help to
@@ -614,6 +616,57 @@ def string_summary(valobj, internal_dict):
         address = _raw(valobj).GetValueAsUnsigned(0)
         return "<null>" if address == 0 else "<invalid string at 0x%x>" % address
     return _quote(text)
+
+
+# From a PDB a scalar's type is C's: CodeView keeps no typedef of a
+# variable's type, so an Int is a 'long long' there (DWARF has the typedef
+# 'Int' over it). The C names are named back. Two Sable types are one C
+# type, and so one to lldb on Windows: Int and I64 are both 'long long',
+# shown as Int; UInt and U64 'unsigned long long', shown as UInt. lldb's own
+# expressions still see C's types, and compute with them as C does.
+SCALAR_NAMES = {
+    "long long": "Int",
+    "unsigned long long": "UInt",
+    "signed char": "I8",
+    "unsigned char": "U8",
+    "short": "I16",
+    "unsigned short": "U16",
+    "int": "I32",
+    "unsigned int": "U32",
+    "__int128": "I128",
+    "unsigned __int128": "U128",
+    "bool": "Bool",
+    "double": "F64",
+    "float": "F32",
+}
+
+SCALARS = "^(%s)$" % "|".join(SCALAR_NAMES)
+
+
+class ScalarProvider(object):
+    """A scalar from a PDB: its value as lldb has it, its type named as Sable names it ('Int', not 'long long')."""
+
+    def __init__(self, valobj, internal_dict):
+        self.valobj = valobj
+
+    def update(self):
+        return False
+
+    def num_children(self, max_children=None):
+        return 0
+
+    def has_children(self):
+        return False
+
+    def get_child_index(self, name):
+        return -1
+
+    def get_child_at_index(self, index):
+        return None
+
+    def get_type_name(self):
+        name = self.valobj.GetTypeName() or ""
+        return SCALAR_NAMES.get(name, name)
 
 
 class StringProvider(object):
@@ -1712,6 +1765,11 @@ def _register(debugger, module):
         # Only for a PDB, which names a String 'SableString *': lldb shows no
         # struct on one line that has a child with a provider.
         synthetics.append(("^SableString \\*$", "StringProvider"))
+        # A scalar is C's there: named back (SCALAR_NAMES), and a byte shown
+        # as its number rather than as a character.
+        synthetics.append((SCALARS, "ScalarProvider"))
+        run('type format add -w %s -f decimal "signed char"' % CATEGORY)
+        run('type format add -w %s -f unsigned "unsigned char"' % CATEGORY)
     for regex, function, flags in summaries:
         run('type summary add -w %s -p -r %s -x "%s" -F %s.%s' % (CATEGORY, flags, regex, module, function))
     for regex, provider in synthetics:

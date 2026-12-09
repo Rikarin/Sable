@@ -32,26 +32,8 @@ extension FunctionEmitter {
             dbg = ", !dbg \(debug!.location(function, location, suffix))"
         }
 
-        if let literal = instruction as? IntegerLiteralInst {
-            names[literal] = literal.type == SilType.bool
-                ? literal.value != 0 ? "true" : "false"
-                : "\(literal.wideValue)"
-            return
-        }
-
-        // A BF16's is its own bits, the i16 it is lowered to.
-        if let literal = instruction as? FloatLiteralInst, literal.type == SilType.bf16 {
-            names[literal] = "\(I16.truncating(BF16(literal.value).bits))"
-            return
-        }
-
-        if let literal = instruction as? FloatLiteralInst {
-            // The bit pattern: exact, whatever the value.
-            // An F32 or F16 one is written as the double of the value it rounds to, as LLVM wants.
-            let exact = literal.type == SilType.f32 ? F64(F32(literal.value))
-                : literal.type == SilType.f16 ? F64(F16(literal.value))
-                : literal.value
-            names[literal] = "0x\(exact.bits:016X)"
+        if let number = FunctionEmitter.numberLiteral(instruction) {
+            names[instruction] = number
             return
         }
 
@@ -222,6 +204,12 @@ extension FunctionEmitter {
             return
         }
 
+        // A global whose value is a constant from the start (StaticObjects):
+        // an object's address, or a table held in memory.
+        if let store = instruction as? StoreInst, emitter.staticObjects.stores.contains(store) {
+            return
+        }
+
         if let store = instruction as? StoreInst, LlvmEmitter.held(store.value.type) {
             let opaqueStore = store.value.type
             if store.kind == .Assign && !FunctionEmitter.isUnmanagedSlot(store.address) {
@@ -270,11 +258,6 @@ extension FunctionEmitter {
         }
 
         if let store = instruction as? StoreInst {
-            // A global whose value is a constant from the start (StaticObjects).
-            if emitter.staticObjects.stores.contains(store) {
-                return
-            }
-
             // Assigning destroys what was there, after the new value is in.
             var old: String? = none
             if store.kind == .Assign && !store.value.type.isTrivial && !FunctionEmitter.isUnmanagedSlot(store.address) {
@@ -869,6 +852,31 @@ extension FunctionEmitter {
 
     /// The C#'s 'AllocStackInst { Unmanaged: true }' pattern: a slot that
     /// holds without owning.
+    /// A number's literal as LLVM writes it; none for any other value.
+    static fn numberLiteral(_ value: SilValue) -> String? {
+        if let literal = value as? IntegerLiteralInst {
+            return literal.type == SilType.bool
+                ? literal.value != 0 ? "true" : "false"
+                : "\(literal.wideValue)"
+        }
+
+        // A BF16's is its own bits, the i16 it is lowered to.
+        if let literal = value as? FloatLiteralInst, literal.type == SilType.bf16 {
+            return "\(I16.truncating(BF16(literal.value).bits))"
+        }
+
+        if let literal = value as? FloatLiteralInst {
+            // The bit pattern: exact, whatever the value.
+            // An F32 or F16 one is written as the double of the value it rounds to, as LLVM wants.
+            let exact = literal.type == SilType.f32 ? F64(F32(literal.value))
+                : literal.type == SilType.f16 ? F64(F16(literal.value))
+                : literal.value
+            return "0x\(exact.bits:016X)"
+        }
+
+        return none
+    }
+
     static fn isUnmanagedSlot(_ address: SilValue) -> Bool {
         if let slot = address as? AllocStackInst {
             return slot.unmanaged

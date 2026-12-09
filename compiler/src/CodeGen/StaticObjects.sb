@@ -30,6 +30,13 @@ final class StaticObjects {
     /// The stores to those globals, which are not emitted.
     var stores: Set<StoreInst> = Set<StoreInst>()
 
+    /// Each inline array of constants that is a constant global's value
+    /// from the start (#768): it is not built (FunctionEmitter.fixedBuiltin).
+    var tables: Set<BuiltinInst> = Set<BuiltinInst>()
+
+    /// The globals those tables are the constants of.
+    var tableGlobals: Set<String> = Set<String>()
+
     static var empty: StaticObjects => StaticObjects()
 
     static fn of(_ silModule: SilModule) -> StaticObjects {
@@ -43,7 +50,96 @@ final class StaticObjects {
         }
 
         found.find(initializer, silModule)
+        found.findTables(initializer, silModule)
         return found
+    }
+
+    /// The constant globals whose one store is an inline array of
+    /// constants, made once and read by nothing else (sharing it or the
+    /// global, which shares nothing, is not emitted either): a table such as
+    /// Sable.Math's ziggurat layers, which is then the global's constant
+    /// rather than built in the frame and copied in as the program starts.
+    /// Only of what nothing need be run for as it goes (a trivial element),
+    /// so that the global is left as it was set.
+    fn findTables(_ initializer: SilFunction, _ silModule: SilModule) {
+        var candidates: String[>..] = []
+        for block in initializer.blocks {
+            for instruction in block.instructions {
+                if let store = instruction as? StoreInst, let global = store.address as? GlobalAddrInst, let table = store.value as? BuiltinInst, StaticObjects.isTable(table) {
+                    candidates.append(global.global)
+                }
+            }
+        }
+
+        if candidates.isEmpty {
+            return
+        }
+
+        let shapes = Shapes(initializer)
+        for global in candidates {
+            if constants[global] != none || !silModule.constantGlobals.contains(global) || silModule.exports[global] != none {
+                continue
+            }
+
+            guard let store = shapes.onlyStore(global, sharing: true), let table = store.value as? BuiltinInst, StaticObjects.isTable(table),
+                shapes.usersOf(table).allSatisfy({ $0 === store || ($0 as? BuiltinInst)?.name == "share_global" }), let constant = StaticObjects.constantText(table) else {
+                continue
+            }
+
+            constants[global] = constant
+            _ = tables.insert(table)
+            _ = tableGlobals.insert(global)
+            _ = stores.insert(store)
+        }
+    }
+
+    /// Whether the builtin makes an inline array (not a bounded one) of
+    /// constants of a trivial type.
+    static fn isTable(_ builtin: BuiltinInst) -> Bool {
+        guard builtin.name == "array_literal", let fixed = builtin.type as? FixedArrayType, !fixed.isBounded, fixed.element.isTrivial, SilBuiltins.isConstantElement(fixed.element) else {
+            return false
+        }
+
+        return builtin.operands.count == fixed.count
+    }
+
+    /// The value as an LLVM constant: a number's literal, or an inline
+    /// array, a struct or a tuple of such, with a layout of LLVM's; none for
+    /// any other.
+    static fn constantText(_ value: SilValue) -> String? {
+        if let number = FunctionEmitter.numberLiteral(value) {
+            return number
+        }
+
+        let table = value as? BuiltinInst
+        if let made = table, !StaticObjects.isTable(made) {
+            return none
+        }
+
+        var parts: String[>..] = []
+        if value is StructInst || value is TupleInst || table != none {
+            if let structType = value.type as? StructType, LlvmEmitter.layoutOf(structType).explicit {
+                return none
+            }
+
+            if let tuple = value.type as? TupleType, LlvmEmitter.layoutOf(tuple).explicit {
+                return none
+            }
+
+            for operand in (value as! SilInstruction).operands {
+                guard let part = StaticObjects.constantText(operand) else {
+                    return none
+                }
+
+                parts.append("\(LlvmEmitter.partType(operand.type)) \(part)")
+            }
+        }
+
+        if parts.isEmpty {
+            return none
+        }
+
+        return table != none ? "[\(parts.joined(separator: ", "))]" : "{ \(parts.joined(separator: ", ")) }"
     }
 
     fn find(_ initializer: SilFunction, _ silModule: SilModule) {
@@ -206,8 +302,9 @@ final class Shapes {
     }
 
     /// The one store of the global's value, made once, where every other use
-    /// of the global only reads it or checks access to it.
-    fn onlyStore(_ global: String) -> StoreInst? {
+    /// of the global only reads it or checks access to it, or, 'sharing',
+    /// shares what it holds.
+    fn onlyStore(_ global: String, sharing: Bool = false) -> StoreInst? {
         var found: StoreInst? = none
         for block in function.blocks {
             for instruction in block.instructions {
@@ -229,7 +326,7 @@ final class Shapes {
                         continue
                     }
 
-                    if let builtin = user as? BuiltinInst, builtin.name == "access_check_modify" || builtin.name == "access_check_read" {
+                    if let builtin = user as? BuiltinInst, builtin.name == "access_check_modify" || builtin.name == "access_check_read" || (sharing && builtin.name == "share_global_at") {
                         continue
                     }
 

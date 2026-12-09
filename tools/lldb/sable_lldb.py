@@ -1040,7 +1040,10 @@ class ObjectProvider(object):
             return False
         reference = self.valobj
         made = False
-        if _canonical_name(self.valobj) != dynamic + "$ref":
+        # An optional of its class is its reference too: from a PDB a type
+        # of its own, 'C?$ref', whose $object is the class's. Typed again,
+        # it would lose the expression path its depth is counted in.
+        if _canonical_name(self.valobj) not in (dynamic + "$ref", dynamic + "?$ref"):
             # Its own class's; one made at run time, as its metadata has it.
             known = _reference_of_type(self.valobj, self.valobj.GetName(), address)
             made = known is None
@@ -1324,7 +1327,7 @@ def object_summary(valobj, internal_dict):
     # The metadata names a generic class's instance as its symbols do,
     # Box$of$String; its type is named as Sable writes it.
     sbtype = _find_type(valobj.GetTarget(), name)
-    return sbtype.GetName() if sbtype is not None and sbtype.GetName() else name
+    return _sable_name(sbtype.GetName()) if sbtype is not None and sbtype.GetName() else name
 
 
 # ---------------------------------------------------------------------------

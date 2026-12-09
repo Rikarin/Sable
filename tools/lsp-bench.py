@@ -235,7 +235,15 @@ class Client:
                     break
                 if line.lower().startswith("content-length:"):
                     length = int(line[len("Content-Length:"):].strip())
-            message = json.loads(self.input.read(length))
+            # The pipe is unbuffered: a read gives what has arrived, which
+            # for a long message (a completion's list) is less than all of it.
+            body = b""
+            while len(body) < length:
+                part = self.input.read(length - len(body))
+                if not part:
+                    break
+                body += part
+            message = json.loads(body)
             if "id" in message and "method" not in message:
                 with self.lock:
                     slot = self.waiting.pop(message["id"], None)

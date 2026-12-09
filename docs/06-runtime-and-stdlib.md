@@ -133,7 +133,11 @@ reference the value holds — through structs, tuples, unions and closure
 contexts, as the visitor finds them — and sets the flag, and the global is
 not destroyed as the program ends. Only those objects become immortal; what
 they hold is counted as before, so an object an immortal one lets go of is
-released as any other is. The leak check's rule: an immortal object is not
+released as any other is. Every thread can reach them, as it reaches a
+global, but the walk that shares (tasks.c) stops at an immortal object:
+what each holds is shared on its own, by the walk from `immortals` as the
+first thread but the main one starts, or as the object is made immortal
+after that. The leak check's rule: an immortal object is not
 a live object, and neither is any object reachable from an immortal one
 through strong references when the program ends — the check walks from the
 immortal objects with the same visitors before it counts what is left, so

@@ -139,6 +139,10 @@ void sable_share(void *pointer) {
     (void)pointer;
 }
 
+static void share_held(SableObject *object) {
+    (void)object;
+}
+
 static void share_run(const SableMetadata *type, char *elements, int64_t count) {
     (void)type, (void)elements, (void)count;
 }

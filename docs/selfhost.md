@@ -1580,7 +1580,7 @@ are these):
 - **Fuzzers**: the syntax mutator and random soups, the compiler on
   mutated programs, the differential fuzzer, the resolver's (5).
 - **Whole classes with no file in tests/compiler** when first sorted
-  (DebuggerTests, HostingTests and HotReloadTests have one since):
+  (DebuggerTests, GdbTests, HostingTests and HotReloadTests have one since):
   GdbTests (7), InterfaceCompileTests (5), LibrarySymbolsTests (11), LibrarySourceTests
   (3), LibraryTierTests (7), LineEditorTests (6), NativeModeTests (4),
   ProfileGuidedTests (1), TestRunnerStopTests (3), and those above.

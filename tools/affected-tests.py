@@ -120,7 +120,7 @@ PATH_TESTS = [
     ("examples/", ["codegen/example-program-tests.sb", "symbols/example-check.sb"]),
     ("benchmarks/", ["cli/bench-runner-tests.sb"]),
     ("tools/lldb/", ["codegen/debugger-formatter-tests.sb", "codegen/debugger-tests.sb"]),
-    ("tools/gdb/", ["codegen/debugger-tests.sb", "cli/gdb-scripts-tests.sb"]),
+    ("tools/gdb/", ["codegen/debugger-tests.sb", "codegen/gdb-tests.sb", "cli/gdb-scripts-tests.sb"]),
     ("tests/programs/", ["codegen/json-program-tests.sb", "sil/corpus-lowering.sb"]),
     ("tests/negative/", ["symbols/negative.sb", "syntax/formatter-negative.sb"]),
     ("tests/corpus/", ["syntax/corpus.sb", "syntax/roundtrip-corpus.sb", "symbols/corpus.sb",

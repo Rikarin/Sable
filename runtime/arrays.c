@@ -668,6 +668,18 @@ static SableArray *unique(SableArray **slot, const SableMetadata *type, int64_t 
     return copy;
 }
 
+// No longer marked shared, if this is the only reference to the buffer:
+// what a pool other threads reach calls on a buffer it has just taken out
+// into a local (BufferPool's rentKept, #749), which no other thread can
+// reach. A count of one, read with an acquire, is every other thread's
+// releases seen. What the buffer holds stays shared, as a buffer that is
+// not may hold; stored anywhere another thread reaches, it is shared again.
+void sable_array_unshare(SableArray *array) {
+    if (array != NULL && strong_count(&array->header) == 1 && (object_flags(&array->header) & SABLE_IMMORTAL) == 0) {
+        flags_clear(&array->header, SABLE_SHARED);
+    }
+}
+
 // Made the only reference to its buffer, before a loop that writes it in
 // place: the empty array stays empty, and the loop's index checks trap.
 SABLE_SLOW void sable_array_make_unique(SableArray **slot, const SableMetadata *type) {

@@ -643,7 +643,6 @@ extension LlvmEmitter {
         @sable_releases = external global i64
         @sable_counting = external global i8
         @sable_threaded = external global i8
-        declare void @sable_release_last(ptr) cold
         \(declareDead)
 
         define internal void @sable.retain(ptr %object) alwaysinline nounwind {
@@ -867,10 +866,6 @@ extension LlvmEmitter {
         declare void @sable_watchdog(i64, i64, ptr)
         declare void @llvm.debugtrap()
         @sable_trap_site = external thread_local global ptr
-        declare ptr @sable_alloc(ptr, i64)
-        declare ptr @sable_alloc_uninitialised(ptr, i64)
-        declare void @sable_retain(ptr)
-        declare void @sable_release(ptr)
         declare void @sable_destroy_uncounted(ptr)
         declare void @sable_heap_visit(ptr)
         declare void @sable_heap_visit_unowned(ptr)
@@ -883,10 +878,8 @@ extension LlvmEmitter {
         declare void @sable_weak_retain(ptr)
         declare void @sable_weak_release(ptr)
         declare ptr @sable_weak_load(ptr)
-        declare zeroext i1 @sable_string_equal(ptr, ptr)
         declare ptr @sable_string_concat(ptr, ptr)
         declare ptr @sable_string_concat_many(i64, ptr)
-        declare i64 @sable_string_count(ptr)
         declare i32 @sable_string_at(ptr, i64)
         declare ptr @sable_string_slice(ptr, i64, i64)
         declare zeroext i1 @sable_string_contains(ptr, i32)
@@ -1242,12 +1235,9 @@ extension LlvmEmitter {
         @sable_empty_array_count = internal constant %SableArrayHeader zeroinitializer
         declare void @sable_access_begin(ptr, ptr, i64, i32, ptr)
         declare void @sable_access_check(ptr, ptr, i64, i32, ptr)
-        declare ptr @sable_access_state_here() nounwind
         declare void @sable_access_end(ptr, ptr)
         declare ptr @sable_inline_new_stack(ptr, ptr, i64)
         @sable_frame_block_metadata = external constant [80 x i8]
-        declare ptr @sable_stack_object(ptr, ptr, i64)
-        declare ptr @sable_stack_array(ptr, ptr, i64)
         declare ptr @sable_inline_unique(ptr)
         declare ptr @sable_inline_copy(ptr, ptr)
         declare ptr @sable_inline_field(ptr, ptr, i32)
@@ -1338,7 +1328,55 @@ extension LlvmEmitter {
         declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
         declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
 
-        """
+        """ + LlvmEmitter.runtimeEffects
+
+    /// The runtime's entry points declared with what they do (#710). Their
+    /// code is C in runtime/, which LLVM never sees, so a call to one it
+    /// knows nothing of is a barrier to moving any load or store across it.
+    /// Each fact holds of the C as it is, and no more narrowly: a wrong one
+    /// miscompiles without a word.
+    static var runtimeEffects: String {
+        get {
+            let text = TextBuilder()
+            // memory.c's alloc_object: a block of the size asked for, never
+            // null (it traps when memory runs out), from a size class (a
+            // multiple of sixteen) or malloc, eight-aligned at least on every
+            // target, wasm32's included; nothing else points to it as it is
+            // returned. Not 'allockind': the runtime writes the header (the
+            // metadata, a count of one, the flags) before it returns, which
+            // neither "zeroed" nor "uninitialized" says, and LLVM would fold
+            // the inline retain's read of the flags to one of them. Without
+            // an allockind, no "alloc-family" or free marked to match.
+            text.append("declare noalias nonnull align 8 ptr @sable_alloc(ptr, i64) allocsize(1)\n")
+            text.append("declare noalias nonnull align 8 ptr @sable_alloc_uninitialised(ptr, i64) allocsize(1)\n")
+            // Out of line, the runtime's own: the count added to (atomically,
+            // relaxed, for a shared object) and the retains counted (relaxed);
+            // the object kept nowhere, nothing freed, no trap, no wait.
+            text.append("declare void @sable_retain(ptr nocapture) nounwind willreturn nofree nosync\n")
+            // A last release runs a deinit, any Sable code, which is never
+            // unwound through (every Sable function is 'nounwind'), and
+            // frees; a release deep in a chain of them is queued, the
+            // object kept (memory.c's release nesting). So nothing but
+            // 'nounwind'.
+            text.append("declare void @sable_release(ptr) nounwind\n")
+            text.append("declare void @sable_release_last(ptr) cold nounwind\n")
+            // strings.c: a string's bytes are in its object, after its length
+            // and count, and never change; these read them and nothing else.
+            text.append("declare zeroext i1 @sable_string_equal(ptr nocapture readonly, ptr nocapture readonly) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            text.append("declare i64 @sable_string_count(ptr nocapture readonly) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            // exclusivity.c: the address of a thread-local, read once a call
+            // (as llvm.threadlocal.address is, 'memory(none)'): a function
+            // runs on one thread from its entry to its return, as its code
+            // already assumes (AsyncLowering splits an async one at each
+            // suspension).
+            text.append("declare ptr @sable_access_state_here() nounwind willreturn nofree nosync memory(none)\n")
+            // The object or array made in the caller's memory, at its start:
+            // the memory it is given is what it returns.
+            text.append("declare ptr @sable_stack_object(ptr returned, ptr, i64)\n")
+            text.append("declare ptr @sable_stack_array(ptr returned, ptr, i64)\n")
+            return text.build()
+        }
+    }
 
     /// The C 'main': calls the program's entry point and returns its result,
     /// if it has one.

@@ -183,11 +183,50 @@ public struct NativeSplit {
             }
         }
 
-        // The functions placed, the biggest first, each in the part with
-        // the fewest bytes so far; the first part has the globals.
+        // A function that one other function alone refers to goes in that
+        // function's part: whole, the module inlined it into its one caller
+        // before the link (an internal function called once), which a part
+        // that only declares it cannot, and the link did not make up for it
+        // (matrix-invert's 'total' and the 'inverted' and 'decomposed' it
+        // calls, 30 % slower apart). One never inlined gains nothing there.
+        var referrers = Int[>..](repeating: 0, count: pieces.count)
+        var referrer = Int[>..](repeating: -1, count: pieces.count)
+        for k in 0..<pieces.count {
+            for r in refers[k] {
+                if r != k {
+                    referrers[r] += 1
+                    referrer[r] = k
+                }
+            }
+        }
+
+        // A group stops growing at half a part, so that the parts stay even
+        // (10-chat's clang took longer with groups unbounded).
+        var group = Int[>..](repeating: -1, count: pieces.count)
+        var grown = Int[>..](repeating: 0, count: pieces.count)
+        for k in 0..<pieces.count {
+            group[k] = k
+            grown[k] = pieces[k].end - pieces[k].start
+        }
+
+        for k in 0..<pieces.count {
+            if pieces[k].entity == .Function && referrers[k] == 1 && pieces[referrer[k]].entity == .Function
+                && !NativeSplit.contains(bytes, pieces[k].start, NativeSplit.lineEnd(bytes, pieces[k].start), " noinline") {
+                let a = NativeSplit.groupOf(&group, k)
+                let b = NativeSplit.groupOf(&group, referrer[k])
+                if a != b && grown[a] + grown[b] <= NativeSplit.partBytes / 2 {
+                    group[a] = b
+                    grown[b] += grown[a]
+                }
+            }
+        }
+
+        // The groups placed, the biggest first, each in the part with the
+        // fewest bytes so far; the first part has the globals.
         var owner = Int[>..](repeating: -1, count: pieces.count)
         var load = Int[>..](repeating: 0, count: parts)
-        var functions: Int[>..] = []
+        var size = Int[>..](repeating: 0, count: pieces.count)
+        var leaders: Int[>..] = []
         var total = 0
         for k in 0..<pieces.count {
             total += pieces[k].end - pieces[k].start + 1
@@ -195,17 +234,21 @@ public struct NativeSplit {
                 owner[k] = 0
                 load[0] += pieces[k].end - pieces[k].start
             } else if pieces[k].entity == .Function {
-                functions.append(k)
+                let leader = NativeSplit.groupOf(&group, k)
+                if size[leader] == 0 {
+                    leaders.append(leader)
+                }
+
+                size[leader] += pieces[k].end - pieces[k].start
             }
         }
 
-        functions.sort { a, b in
-            let left = pieces[a].end - pieces[a].start
-            let right = pieces[b].end - pieces[b].start
-            return left != right ? left > right : a < b
+        leaders.sort { a, b in
+            return size[a] != size[b] ? size[a] > size[b] : a < b
         }
 
-        for k in functions {
+        var part = Int[>..](repeating: -1, count: pieces.count)
+        for leader in leaders {
             var least = 0
             for p in 1..<parts {
                 if load[p] < load[least] {
@@ -213,8 +256,14 @@ public struct NativeSplit {
                 }
             }
 
-            owner[k] = least
-            load[least] += pieces[k].end - pieces[k].start
+            part[leader] = least
+            load[least] += size[leader]
+        }
+
+        for k in 0..<pieces.count {
+            if pieces[k].entity == .Function {
+                owner[k] = part[NativeSplit.groupOf(&group, k)]
+            }
         }
 
         var made: String[>..] = []
@@ -224,6 +273,18 @@ public struct NativeSplit {
         }
 
         return made
+    }
+
+    /// The group piece 'k' is in: the piece that leads it, the path to it
+    /// halved on the way.
+    static fn groupOf(_ group: inout Int[>..], _ k: Int) -> Int {
+        var at = k
+        while group[at] != at {
+            group[at] = group[group[at]]
+            at = group[at]
+        }
+
+        return at
     }
 
     /// Part 'p': every entity it has, in the order of the module, and a

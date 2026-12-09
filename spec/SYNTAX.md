@@ -1785,6 +1785,16 @@ name, a built-in one's too: `grid[.All]` is the subscript of a union with an
 alike, the one whose extension says what a type parameter is (`where T == F32`)
 is chosen over one that says what it conforms to (`where T: Numeric`).
 
+Where an optional is wanted, a leading dot names a member of the type it
+wraps, as where that type is wanted: `let m: Mode? = .All`. Optional's own
+cases, `.Some(x)` and `.None`, are meant only when the wrapped type has no
+member of that name. Cases are capitalised, so a union of one's own with a
+`None` is common, and `let m: Mode? = .None` is its `None`, not an absent
+value; `none` is always the absent one, and a value is wrapped where an
+optional is wanted without `.Some`. (Swift, whose cases are lowercase, picks
+Optional's `.none` there and warns.) `.some` and `.none` are no members of an
+optional: S2002 says to write `.Some` and `.None`.
+
 Of an optional, `is`, `as?`, `as!` and the patterns `is T` and `let x as T` ask
 of the value it holds: `none` is no `T`, and `as!` of it traps.
 

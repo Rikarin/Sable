@@ -1402,7 +1402,15 @@ The library's calls into its own runtime are builtins too, not `@extern`:
 interpreter runs it (`SilInterpreter.Runtime.cs`: descriptors and handles
 closed and duplicated, libraries opened, closures given to C counted; a
 trap saying so for what only the runtime has) and its declaration is checked
-as any builtin's. `@extern` is the FFI for C that is not the runtime's
+as any builtin's. A name none of `SilBuiltins`' tables has is still the
+runtime's `sable_<name>` when the runtime defines that function and the
+declaration takes and gives only Int, I32 and Bool (#751): a `sable_<name>`
+builtin in SIL, which the emitter calls and declares, of the kinds the
+declaration's own types say, and the interpreter refuses as the runtime's.
+So a runtime call needs no entry in `runtimeCallKinds` unless it passes a
+pointer, and the release that builds compiler/ takes a library that calls a
+function added to the runtime after it; a name the runtime does not define
+is S7001 still. `@extern` is the FFI for C that is not the runtime's
 (`strlen`, `getuid`).
 
 Misuse is caught where it is written: S3081 for `@builtin` outside

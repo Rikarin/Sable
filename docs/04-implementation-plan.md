@@ -3219,7 +3219,10 @@ loaded in any test.
   its own declaration, every file of the module searched), and
   `constant_arithmetic` (S3394: arithmetic on numbers written out that
   overflows, or division by a zero written out, in a body — a `const`'s is
-  already the compiler's S3201). Deprecated use, unknown and misplaced
+  already the compiler's S3201). Then `copy_and_write_back` (S3310,
+  #746: a dictionary's value copied into a `var`, changed and set back
+  under the same key, which copies its buffer; the subscript's `modify`
+  changes it in place). Deprecated use, unknown and misplaced
   attributes are the compiler's (S3095, S3092, S3093), and a `catch` whose
   `do` throws nothing has its body reported unreachable (S6005). A lint's
   report can carry a fix (`Diagnostic.Fixes`, text edits): prefixing `_`,

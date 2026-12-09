@@ -150,14 +150,17 @@ fn mulAddSmall(_ a: U64[:], _ factor: U64, _ addend: U64) -> U64[>..] {
 }
 
 /// Divides the limbs by one, in place, and gives the remainder.
-fn divideSmallInPlace(_ a: inout U64[>..], _ divisor: U64) -> U64 {
+fn divideSmallInPlace(_ a: inout U64[>..], _ divisor: U64) -> U64 => divideSmallAt(&a, 0, a.count, divisor)
+
+/// work[x..<x + count] divided in place by a one-limb divisor: the remainder.
+fn divideSmallAt(_ work: inout U64[>..], _ x: Int, _ count: Int, _ divisor: U64) -> U64 {
     let d = U128(divisor)
     var remainder: U128 = 0
-    var i = a.count - 1
+    var i = count - 1
     while i >= 0 {
-        let current = (remainder << 64) | U128(a[i])
+        let current = (remainder << 64) | U128(work[x + i])
         let q = current / d
-        a[i] = q unchecked as U64
+        work[x + i] = q unchecked as U64
         remainder = current &- q &* d
         i = i - 1
     }
@@ -668,103 +671,78 @@ fn divideByThreeAt(_ work: inout U64[>..], _ x: Int, _ count: Int) {
 
 // ---- Division ----------------------------------------------------------------
 
-/// The quotient and remainder of a by b, b not zero, each without zero
-/// limbs at its top.
 fn divRemLimbs(_ a: U64[:], _ b: U64[:]) -> (U64[>..], U64[>..]) {
+    var work: U64[>..] = []
+    let found = divRemInto(a, b, &work)
+    let quotient = work.slice(from: found.quotient, to: found.quotient + found.quotientCount).toArray()
+    return (quotient, work.slice(from: found.remainder, to: found.remainder + found.remainderCount).toArray())
+}
+
+/// The quotient and remainder of a by b, b not zero, worked in the work's
+/// limbs, whatever they held, its room kept from one division to the next:
+/// where in it they are, and how many limbs each takes, with no zeros at
+/// the top.
+fn divRemInto(_ a: U64[:], _ b: U64[:], _ work: inout U64[>..]) -> (quotient: Int, quotientCount: Int, remainder: Int, remainderCount: Int) {
     let divisor = trimmed(b)
     let dividend = trimmed(a)
+    work.removeAll(keepingCapacity: true)
     if compareLimbs(dividend, divisor) < 0 {
-        return ([], dividend.toArray())
+        work.append(contentsOf: dividend)
+        return (quotient: 0, quotientCount: 0, remainder: 0, remainderCount: dividend.count)
     }
 
     if divisor.count == 1 {
-        var quotient = dividend.toArray()
-        let remainder = divideSmallInPlace(&quotient, divisor[0])
-        let rest: U64[>..] = remainder == 0 ? [] : [remainder]
-        return (trimmed(quotient).toArray(), rest)
+        work.append(contentsOf: dividend)
+        let remainder = divideSmallAt(&work, 0, dividend.count, divisor[0])
+        work.append(remainder)
+        return (quotient: 0, quotientCount: significantAt(work, 0, dividend.count), remainder: dividend.count, remainderCount: remainder == 0 ? 0 : 1)
     }
 
     if divisor.count >= BURNIKEL_ZIEGLER_THRESHOLD && dividend.count - divisor.count >= BURNIKEL_ZIEGLER_THRESHOLD {
-        return burnikelZiegler(dividend, divisor)
+        return burnikelZiegler(dividend, divisor, &work)
     }
 
-    return knuthDivRem(dividend, divisor)
+    // Knuth's algorithm D (The Art of Computer Programming, 4.3.1): both
+    // shifted until the divisor's top bit is set, the dividend a limb
+    // longer, then the quotient a limb at a time (knuthAt).
+    let n = divisor.count
+    let m = dividend.count
+    let shift = divisor[n - 1].leadingZeroCount
+    work.reserveCapacity(2 * m + 2)
+    appendShifted(&work, dividend, shift, m + 1)
+    appendShifted(&work, divisor, shift, n)
+    work.append(repeating: 0, count: m - n + 1)
+    let quotient = m + 1 + n
+    knuthAt(&work, quotient, 0, m + 1, n, m - n + 1)
+    shiftRightAt(&work, 0, n, shift)
+    return (quotient: quotient, quotientCount: significantAt(work, quotient, m - n + 1), remainder: 0, remainderCount: significantAt(work, 0, n))
 }
 
-/// The quotient and remainder of a by b, b of two limbs or more, by Knuth's
-/// algorithm D (The Art of Computer Programming, 4.3.1): b shifted until its
-/// top bit is set, then a limb of the quotient at a time, each estimated
-/// from the top two limbs of what is left and the top two of b, which is
-/// at most one too large, and put right when it is.
-fn knuthDivRem(_ a: U64[:], _ b: U64[:]) -> (U64[>..], U64[>..]) {
-    let n = b.count
-    if a.count < n {
-        // Burnikel–Ziegler's steps can ask this of a shorter number.
-        return ([], trimmed(a).toArray())
+/// How many of work[x..<x + count] are left with the zeros at the top taken off.
+fn significantAt(_ work: U64[>..], _ x: Int, _ count: Int) -> Int {
+    var n = count
+    while n > 0 && work[x + n - 1] == 0 {
+        n = n - 1
     }
 
-    let shift = b[n - 1].leadingZeroCount
-    let v = shiftLimbsLeft(b, shift)
-    var u = shiftLimbsLeft(a, shift)
-    let top = U128(v[n - 1])
-    let next = U128(v[n - 2])
-    let base: U128 = 18446744073709551616
-    var quotient = zeroLimbs(a.count - n + 1)
-    var j = a.count - n
-    while j >= 0 {
-        let numerator = (U128(u[j + n]) << 64) | U128(u[j + n - 1])
-        var estimate = numerator / top
-        if estimate >= base {
-            estimate = base - 1
+    return n
+}
+
+/// work[x..<x + count] moved down by 'shift' bits in place, zeros coming in at the top.
+fn shiftRightAt(_ work: inout U64[>..], _ x: Int, _ count: Int, _ shift: Int) {
+    let limbs = shift / 64
+    let bits = shift % 64
+    var i = 0
+    while i < count {
+        let from = i + limbs
+        var limb: U64 = from < count ? work[x + from] >> U64(bits) : 0
+        if bits > 0 && from + 1 < count {
+            limb = limb | (work[x + from + 1] << U64(64 - bits))
         }
 
-        var rest = numerator &- estimate &* top
-        while rest < base && estimate &* next > ((rest << 64) | U128(u[j + n - 2])) {
-            estimate = estimate - 1
-            rest = rest + top
-        }
-
-        // u[j...j + n] -= estimate * v.
-        var carry: U64 = 0
-        var borrow: U64 = 0
-        var i = 0
-        var k = j
-        while i < n {
-            let p = estimate &* U128(v[i]) &+ U128(carry)
-            carry = (p >> 64) unchecked as U64
-            let t = U128(u[k]) &- (p & 18446744073709551615) &- U128(borrow)
-            u[k] = t unchecked as U64
-            borrow = (t >> 127) unchecked as U64
-            i = i + 1
-            k = k + 1
-        }
-
-        let t = U128(u[j + n]) &- U128(carry) &- U128(borrow)
-        u[j + n] = t unchecked as U64
-        var digit = estimate unchecked as U64
-        if (t >> 127) != 0 {
-            // One too many: v added back, the carry out of the top dropped.
-            digit = digit - 1
-            var c: U64 = 0
-            i = 0
-            k = j
-            while i < n {
-                let s = U128(u[k]) &+ U128(v[i]) &+ U128(c)
-                u[k] = s unchecked as U64
-                c = (s >> 64) unchecked as U64
-                i = i + 1
-                k = k + 1
-            }
-
-            u[j + n] = u[j + n] &+ c
-        }
-
-        quotient[j] = digit
-        j = j - 1
+        work[x + i] = limb
+        i = i + 1
     }
-
-    let remainder = shiftLimbsRight(u.slice(from: 0, to: n), shift)
-    return (trimmed(quotient).toArray(), trimmed(remainder).toArray())
 }
 
 /// The quotient and remainder of a by b by Burnikel and Ziegler's recursive
@@ -777,7 +755,7 @@ fn knuthDivRem(_ a: U64[:], _ b: U64[:]) -> (U64[>..], U64[>..]) {
 /// dividend, the divisor, the quotient and the scratch, each step's
 /// remainder left in the dividend's place, where the next step finds it
 /// above the next block.
-fn burnikelZiegler(_ a: U64[:], _ b: U64[:]) -> (U64[>..], U64[>..]) {
+fn burnikelZiegler(_ a: U64[:], _ b: U64[:], _ work: inout U64[>..]) -> (quotient: Int, quotientCount: Int, remainder: Int, remainderCount: Int) {
     let s = b.count
     // n = j·m, m a power of two with n/m under the threshold, so each
     // recursion halves evenly down to the schoolbook division.
@@ -800,7 +778,6 @@ fn burnikelZiegler(_ a: U64[:], _ b: U64[:]) -> (U64[>..], U64[>..]) {
     let quotient = divisor + n
     let scratch = quotient + (blocks - 1) * n
     let needs = divScratch(n)
-    var work: U64[>..] = []
     work.reserveCapacity(scratch + needs)
     appendShifted(&work, a, sigma, size)
     appendShifted(&work, b, sigma, n)
@@ -811,30 +788,33 @@ fn burnikelZiegler(_ a: U64[:], _ b: U64[:]) -> (U64[>..], U64[>..]) {
         i = i - 1
     }
 
-    let remainder = shiftLimbsRight(work.slice(from: sigma / 64, to: n), sigma % 64)
-    return (trimmed(work.slice(from: quotient, to: scratch)).toArray(), trimmed(remainder).toArray())
+    shiftRightAt(&work, 0, n, sigma)
+    return (quotient: quotient, quotientCount: significantAt(work, quotient, scratch - quotient), remainder: 0, remainderCount: significantAt(work, 0, n))
 }
 
-/// x · 2^shift appended to the work, in exactly 'count' limbs.
+/// x · 2^shift appended to the work, in exactly 'count' limbs: zeros
+/// appended at once, then x's limbs written over them.
 fn appendShifted(_ work: inout U64[>..], _ x: U64[:], _ shift: Int, _ count: Int) {
-    let start = work.count
-    let bits = shift % 64
-    work.append(repeating: 0, count: shift / 64)
-    var carry: U64 = 0
-    for limb in x {
-        if bits == 0 {
-            work.append(limb)
-        } else {
-            work.append((limb << U64(bits)) | carry)
-            carry = limb >> U64(64 - bits)
+    let start = work.count + shift / 64
+    let bits = U64(shift % 64)
+    work.append(repeating: 0, count: count)
+    if bits == 0 {
+        for i in 0..<x.count {
+            work[start + i] = x[i]
         }
+
+        return
+    }
+
+    var carry: U64 = 0
+    for i in 0..<x.count {
+        work[start + i] = (x[i] << bits) | carry
+        carry = x[i] >> (64 - bits)
     }
 
     if carry != 0 {
-        work.append(carry)
+        work[start + x.count] = carry
     }
-
-    work.append(repeating: 0, count: count - (work.count - start))
 }
 
 /// How many limbs of scratch `divide2n1nAt` needs for a divisor of n: each
@@ -870,7 +850,7 @@ fn divide2n1nAt(_ work: inout U64[>..], _ q: Int, _ a: Int, _ d: Int, _ n: Int, 
     }
 
     if n % 2 != 0 || n < BURNIKEL_ZIEGLER_THRESHOLD {
-        knuthAt(&work, q, a, d, n)
+        knuthAt(&work, q, a, d, n, n)
         return
     }
 
@@ -937,14 +917,17 @@ fn divide3n2nAt(_ work: inout U64[>..], _ q: Int, _ a: Int, _ d: Int, _ h: Int, 
     }
 }
 
-/// divide2n1nAt's division a limb of the quotient at a time, Knuth's
-/// algorithm D on the work's limbs: the divisor's top bit is set, so there
-/// is nothing to shift.
-fn knuthAt(_ work: inout U64[>..], _ q: Int, _ a: Int, _ d: Int, _ n: Int) {
+/// work[a..<a + count + n] by work[d..<d + n], n of two limbs or more and
+/// its top bit set, a limb of the quotient at a time by Knuth's algorithm
+/// D: the quotient's 'count' limbs at q, the remainder left in a's low n
+/// limbs. Each digit is estimated from the top two limbs of what is left
+/// and the top two of the divisor, at most one too large, and put right
+/// when it is. The dividend's top n limbs are less than the divisor.
+fn knuthAt(_ work: inout U64[>..], _ q: Int, _ a: Int, _ d: Int, _ n: Int, _ count: Int) {
     let top = U128(work[d + n - 1])
     let next = U128(work[d + n - 2])
     let base: U128 = 18446744073709551616
-    var j = n - 1
+    var j = count - 1
     while j >= 0 {
         let numerator = (U128(work[a + j + n]) << 64) | U128(work[a + j + n - 1])
         var estimate = numerator / top

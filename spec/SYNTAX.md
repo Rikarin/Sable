@@ -1049,6 +1049,16 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   same-type (`where S.Element == T`), `Sized`, `Copyable`, `Sendable`.
 - A method's `where Self: P` is asked of each call of it, and known in its
   body: `fn resolve<T>(_: T.Type) -> T where Self: Provides<T>`.
+- **Explicit type arguments** name a generic function's or method's type
+  parameters at a call, as they do a generic type's: `name<Int>()`,
+  `zeroOf<F64>()`, `Sizes().pair<String, Int>(1)`, `"12".parse<Int>()`. All of
+  them are given, in order (S3000 counts them; a function that is not generic
+  takes none, S3001), and each is checked against its constraints like an
+  inferred one (S3007). The arguments must then agree with them: a `T.Type`
+  argument given as well is of that `T`. Where an argument or the result's
+  context already says what `T` is, none are written; the library names a
+  type at a call by a metatype parameter (docs/06 §6.4, "Naming a type at a
+  call").
 - Variance: generic types are invariant. Protocol existentials are covariant in
   their associated types only when declared `out`:
 

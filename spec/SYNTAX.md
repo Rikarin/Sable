@@ -129,12 +129,18 @@ Module-level `let`s and `var`s, and types' static stored properties, are given
 their initial values once, on one thread, before `main` begins (and before a
 library's first function runs): each after the ones its initial value reads,
 itself or through the functions it calls, and otherwise in the order they are
-written, the standard library's first. Reading one costs nothing but the read.
-Two that need each other have no order, which is an error (S3411). A call
-through a protocol, or of a method subclasses override, may go to any of the
-program's types: what their own members read comes first too, where that leaves
-an order. For a value worked out when it is first asked for, a type has `lazy`
-properties (§13).
+written. Reading one costs nothing but the read. Two that need each other have
+no order, which is an error (S3411). A call through a protocol, or of a method
+subclasses override, may go to any of the program's types: what their own
+members read comes first too, where that leaves an order. For a value worked
+out when it is first asked for, a type has `lazy` properties (§13).
+
+The standard library's are the exception, as Swift's globals are: each is
+given its initial value the first time code reaches it, by the thread that
+does (another that reaches it meanwhile waits), and one holding what is
+released is destroyed as the program ends, the last set up first. A program
+pays for none it does not use, and a read checks first that the global was
+set up. One whose initial value reaches the global itself traps.
 
 Shadowing in a nested scope is allowed; shadowing in the same scope is an error.
 

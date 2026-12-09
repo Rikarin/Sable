@@ -130,7 +130,11 @@ extension FunctionEmitter {
     /// store of one, or a destroy — which may run a deinit — may share or
     /// replace it. An 'array_set' says for itself.
     static fn keepsSole(_ instruction: SilInstruction) -> Bool {
-        if instruction is IntegerLiteralInst || instruction is FloatLiteralInst || instruction is MetadataInst || instruction is FunctionRefInst || instruction is GlobalAddrInst || instruction is CondFailInst {
+        if let global = instruction as? GlobalAddrInst {
+            return !FunctionEmitter.setsUp(global)
+        }
+
+        if instruction is IntegerLiteralInst || instruction is FloatLiteralInst || instruction is MetadataInst || instruction is FunctionRefInst || instruction is CondFailInst {
             return true
         }
 
@@ -1731,6 +1735,34 @@ extension FunctionEmitter {
         text.append(LlvmLifetimes.mark(body.build(), lifetimeSlots, clearedSlots))
         text.append("}\n")
         return text.build()
+    }
+
+    /// Whether reaching a global sets it up first: one set up on first use
+    /// (SilModule.lazyGlobals), reached anywhere but in its own initialiser,
+    /// which sets it, and its own deinit, which runs only once it was.
+    static fn setsUp(_ global: GlobalAddrInst) -> Bool {
+        guard let function = global.block?.function, let silModule = function.owningModule, silModule.lazyGlobals.contains(global.global) else {
+            return false
+        }
+
+        return function.name != SilGen.globalInitPrefix + global.global && function.name != SilGen.globalDeinitPrefix + global.global
+    }
+
+    /// Sets up a global on first use, unless it is: its token read, and
+    /// 'sable_global_once' called with its initialiser while not 1.
+    fn setUpOnFirstUse(_ name: String) {
+        let token = emitter.globalToken(name)
+        let state = fresh()
+        let ready = fresh()
+        let start = newLabel("global.start")
+        let done = newLabel("global.ready")
+        line("\(state) = load atomic i64, ptr \(token) acquire, align 8")
+        line("\(ready) = icmp eq i64 \(state), 1")
+        line("br i1 \(ready), label %\(done), label %\(start), !prof !{!\"branch_weights\", i32 2000, i32 1}")
+        continueAt(start)
+        line("call void @sable_global_once(ptr \(token), ptr @\(LlvmEmitter.global(SilGen.globalInitPrefix + name)))")
+        line("br label %\(done)")
+        continueAt(done)
     }
 
     fn fresh() -> String {

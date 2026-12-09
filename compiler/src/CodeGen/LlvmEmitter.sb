@@ -73,6 +73,10 @@ public final class LlvmEmitter {
     var nextAliasNode: Int = 9100000
 
     var silModule: SilModule? = none
+
+    /// The objects '@immortal' globals hold that are laid out as globals of
+    /// their own, and the globals that are constants so (#761).
+    var staticObjects: StaticObjects = StaticObjects.empty
     var reachable: Set<String>? = none
     var inherited: Set<ClassType>? = none
 
@@ -320,6 +324,7 @@ extension LlvmEmitter {
     fn emitModule(_ silModule: SilModule) -> String {
         AsyncLowering.run(silModule)
         self.silModule = silModule
+        staticObjects = StaticObjects.of(silModule)
 
         // Code compiled once, for a call that opens a Type or polymorphic recursion, may make a generic class's object.
         silModule.unspecialisedGenerics = silModule.functions.contains(where: { $0.isUnspecialised })
@@ -450,13 +455,24 @@ extension LlvmEmitter {
         // Globals: zero until the entry point's start initialises them.
         // Separately compiled, every unit has the globals, and the linker keeps one of each.
         // One C sees ('@export var') is named for C, and visible to it.
+        // One whose value is objects laid out as globals is a constant, their
+        // addresses, from the start (StaticObjects).
+        output.append(staticObjects.declarations())
         for (globalName, globalType) in silModule.globals {
             let exported = isExportedGlobal(globalName)
             let linkage = silModule.unit != none ? exported ? "linkonce_odr" : "linkonce_odr hidden" : exported ? "dso_local" : "internal"
             output.append(globalStorage(globalName))
-            output.append(" = \(linkage) global ")
-            output.append(LlvmEmitter.type(globalType))
-            output.append(" zeroinitializer")
+            if let constant = staticObjects.constants[globalName] {
+                output.append(" = \(linkage) constant ")
+                output.append(LlvmEmitter.type(globalType))
+                output.append(" ")
+                output.append(constant)
+            } else {
+                output.append(" = \(linkage) global ")
+                output.append(LlvmEmitter.type(globalType))
+                output.append(" zeroinitializer")
+            }
+
             output.append(comdat(globalStorage(globalName), linkage))
             output.append(LlvmEmitter.storageAlign(globalType))
             if let variable = debug?.globalVariable(globalName, globalType, local: silModule.unit == none) {

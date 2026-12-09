@@ -126,7 +126,7 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 | `//@ agree: <arguments>` | a second command line, run on its own copy of the case, that must give the same output, standard error and exit status as `run:` (the interpreter beside the native program: `run: run`, `agree: interpret`) |
 | `//@ steps [<path>]` | the case is a script of commands run in turn on one directory (below), rather than one `run:`; the script is that file of the case, or the main text, which is then no file of the case's |
 | `//@ view: <view>` | what of standard output is compared (below; default `stdout`) |
-| `//@ stderr: none` or `grep [-o] <regex>` | what of standard error is compared: nothing, or what the `grep` or `grep -o` view keeps of it (timings, a list that grows with the library) |
+| `//@ stderr: none` or `grep [-o] <regex>` | what of standard error is compared: nothing, or what the `grep` or `grep -o` view keeps of it (timings, a list that grows with the library, what a debugger says of itself); in a case of `steps`, of each command |
 | `//@ check: <check>...` | properties checked besides the output (below) |
 | `//@ stdin` | the main file is given on standard input rather than as an argument (`run: fmt -`) |
 | `//@ stdin: <path>` | that file of the case is given on standard input |

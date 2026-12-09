@@ -489,6 +489,19 @@ def outside_quotes(text, needle):
     return found
 
 
+def stderr_kept(case, err):
+    """What of standard error is compared: all of it, or as `stderr:` says,
+    'none' or 'grep [-o] <regex>' as the view; of each command, in a case of
+    `steps`."""
+    how = case.directives.get("stderr")
+    if how is None:
+        return err
+    how = how.strip()
+    if how != "none" and not how.startswith("grep "):
+        raise BadTest(f"{case.name}: stderr is 'none' or 'grep [-o] <regex>'")
+    return "" if how == "none" else grepped(case, how[len("grep "):], err)
+
+
 def run_steps(case, sable, directory):
     """A case of `steps`: its script's commands run in turn in the case's
     directory, each command's output headed by its line."""
@@ -645,7 +658,7 @@ def run_steps(case, sable, directory):
                     if completed.returncode != 0:
                         out.append(f"//--- exit {completed.returncode}\n")
                 else:
-                    out.append(shown(case, view, stdout, stderr, completed.returncode, (here, directory)))
+                    out.append(shown(case, view, stdout, stderr_kept(case, stderr), completed.returncode, (here, directory)))
             elif word == "start":
                 # A program in the background, named for the steps that drive it.
                 name, _, more = rest.partition(" ")
@@ -702,7 +715,7 @@ def run_steps(case, sable, directory):
                 if status is None:
                     return Result(case, failure=f"'{text}': it did not end within {timeout:g}s", actual=said())
                 stdout, stderr = cleaned(stdout, directory), cleaned(stderr, directory)
-                out.append(shown(case, program.view, stdout, stderr, status, (here, directory)) if program.view != "-"
+                out.append(shown(case, program.view, stdout, stderr_kept(case, stderr), status, (here, directory)) if program.view != "-"
                            else f"//--- exit {status}\n" if status != 0 else "")
             else:
                 raise BadTest(f"{case.name}: unknown step '{text}'")
@@ -1166,12 +1179,7 @@ def evaluate(case, out, err, status, main, main_text, context):
     elif view[0] == "none":
         actual = None
     else:
-        if "stderr" in d:
-            # What of standard error is compared: 'none', or 'grep [-o] <regex>' as the view.
-            how = d["stderr"].strip()
-            if how != "none" and not how.startswith("grep "):
-                raise BadTest(f"{case.name}: stderr is 'none' or 'grep [-o] <regex>'")
-            err = "" if how == "none" else grepped(case, how[len("grep "):], err)
+        err = stderr_kept(case, err)
         actual = shown(case, d.get("view", "stdout"), out, err, status, context.place())
     return Result(case, failure="\n".join(failures) or None, actual=actual)
 

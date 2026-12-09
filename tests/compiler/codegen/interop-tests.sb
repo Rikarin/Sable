@@ -1102,6 +1102,103 @@ fn main() {
 //@ run: dump ir --target wasm32-wasi
 //@ view: grep ^declare .*@"c_point"
 //@ check: clean
+//=== the-documented-binding-of-zlib-runs
+//@ run: run -q
+//@ no-file
+//@ requires: os:linux|macos
+//@ view: grep -o (?m)^zlib 1\.|: 60 bytes in (?=\d\d$)|^the same words, and the same words again, and the same words$
+// From InteropTests.TheDocumentedBindingOfZlibRuns: the worked binding of
+// docs/06 ("Calling C"), as it stood there when this was moved (keep the
+// two alike), linked with zlib, which its build script asks for, and run.
+// zlib's version and how small it packs the text are its own: only that
+// it is 1.x and packs 60 bytes into a two-digit count are shown. Not on
+// Windows, which has no zlib.
+module Zlib
+
+import Sable.Interop
+
+public union ZlibError: Error {
+    Failed(code: Int)
+
+    public fn description() -> String {
+        return match self {
+            case .Failed(let code) => "zlib failed with \(code)"
+        }
+    }
+}
+
+// What zlib.h declares. 'unsafe': it is given pointers.
+@extern("c", "compressBound")
+fn bound(_ length: CUnsignedLong) -> CUnsignedLong
+
+@extern("c", "compress")
+unsafe fn deflate(_ into: RawPtr<U8>, _ intoLength: RawPtr<CUnsignedLong>, _ from: RawPtr<U8>, _ length: CUnsignedLong) -> CInt
+
+@extern("c", "uncompress")
+unsafe fn inflate(_ into: RawPtr<U8>, _ intoLength: RawPtr<CUnsignedLong>, _ from: RawPtr<U8>, _ length: CUnsignedLong) -> CInt
+
+@extern("c", "zlibVersion")
+fn version() -> CStr
+
+/// The bytes as zlib packs them.
+public fn compressed(_ bytes: U8[:]) throws(ZlibError) -> U8[>..] {
+    return try filled(Int(bound(CUnsignedLong(bytes.count)))) { (into: RawPtr<U8>, length: RawPtr<CUnsignedLong>) -> CInt in
+        return bytes.withPointer { (from: RawPtr<U8>) -> CInt in
+            unsafe {
+                return deflate(into, length, from, CUnsignedLong(bytes.count))
+            }
+        }
+    }
+}
+
+/// The bytes zlib packed, 'length' of them at most.
+public fn decompressed(_ bytes: U8[:], upTo length: Int) throws(ZlibError) -> U8[>..] {
+    return try filled(length) { (into: RawPtr<U8>, length: RawPtr<CUnsignedLong>) -> CInt in
+        return bytes.withPointer { (from: RawPtr<U8>) -> CInt in
+            unsafe {
+                return inflate(into, length, from, CUnsignedLong(bytes.count))
+            }
+        }
+    }
+}
+
+// Room for a C function to fill, which says how much of it it filled.
+fn filled(_ room: Int, _ fill: (RawPtr<U8>, RawPtr<CUnsignedLong>) -> CInt) throws(ZlibError) -> U8[>..] {
+    var bytes = U8[>..](repeating: 0, count: room)
+    var length = CUnsignedLong(room)
+    let code = bytes.withMutablePointer { (into: RawPtr<U8>) -> CInt in
+        return Memory.withPointer(to: &length) { (place: RawPtr<CUnsignedLong>) -> CInt in fill(into, place) }
+    }
+    if code != 0 {
+        throw ZlibError.Failed(code: Int(code))
+    }
+    bytes.removeLast(room - Int(length))
+    return bytes
+}
+
+fn main() {
+    let text = "the same words, and the same words again, and the same words".utf8Bytes()
+    let packed = try! compressed(text)
+    print("zlib \(version().string): \(text.count) bytes in \(packed.count)")
+    print(String.fromUtf8Lossy(try! decompressed(packed, upTo: text.count)))
+}
+//--- build.sb
+module Build
+
+fn main() {
+    print("sable:link-lib=z")
+}
+//--- sable.toml
+[package]
+name = "zlib-binding"
+version = "0.1.0"
+
+[[bin]]
+name = "zlib-binding"
+path = "the-documented-binding-of-zlib-runs.sb"
+
+[build]
+script = "build.sb"
 //=== an-objective-c-class-is-defined-with-sable-methods-of-cs-types-arm64-macos
 //@ run: dump ir --target arm64-apple-macosx13.0
 //@ view: grep ^define internal .*c_entry\.P\.inset|libobjc\.A\.dylib|objc_allocateClassPair|objc_msgSend_stret

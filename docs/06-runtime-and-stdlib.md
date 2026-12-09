@@ -3014,6 +3014,22 @@ keep this year (`GetDynamicTimeZoneInformation`), as a POSIX rule that is
 also its id, `<+01>-1<+02>-2,M3.5.0/2,M10.5.0/3`: the right offsets now,
 not the zone's history. ICU is where to go when that is not enough.
 
+**Windows' zone ids.** Windows names a zone by an id of its own ("Central
+Europe Standard Time"), one for each rule its registry keeps, which several
+IANA zones share. `TimeZone.ianaId(ofWindows:territory:)` and
+`windowsId(ofIana:)` convert between them on every system, as .NET's
+`TryConvertWindowsIdToIanaId` and `TryConvertIanaIdToWindowsId` do, by
+CLDR's windowsZones table, which the library compiles in
+(`WindowsZoneTable.sb`, about 20 kB of text, two string constants searched
+where they are, nothing built from them): a territory picks among a Windows
+id's zones, the world's (`001`) where it has none of its own, and an IANA
+id is looked up by any of its aliases (CLDR's `timezone.xml`). What
+converts to an IANA id is the name the database has the zone under now,
+`Asia/Kolkata`, where .NET gives CLDR's older one, `Asia/Calcutta`.
+`tools/conformance/time/fetch.py` downloads the two files of CLDR 49,
+`run.py --table` writes the table from them, and `run.py` asks every line
+of them of the library: all 1,472 answers agree.
+
 **Patterns.** `format(pattern:)` is .NET's custom and standard date and
 time format strings, in the invariant culture, and
 `tests/lib/Sable.Time/PatternTableTests.sb` holds it to what .NET 11's

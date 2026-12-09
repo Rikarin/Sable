@@ -40,18 +40,19 @@ import Sable.Collections
 /// nowhere else, up to 'singleCallerThreshold', since its body is then
 /// moved rather than copied; and each literal argument the callee branches
 /// on adds 'constantBonus', since the branch it decides folds away with
-/// what it skips. Given a closure it calls only on a path that never comes
-/// back, as 'precondition' its message, the callee's blocks on that path
-/// cost nothing: inlined, the closure is made only there. A callee with a
-/// loop is not inlined — but an iterator adaptor's 'next()', a lazy
-/// filter's, whose loop is its caller's loop's way through the iterator it
-/// holds — nor one that never returns, which is cold and whose frame a
-/// trap's backtrace shows, nor, into a loop, one that allocates something
-/// it does not return: in its own frame that can be on the stack, but in
-/// the caller's loop only if it is gone before the loop comes round, which
-/// the callee's blocks may not let it be. What it returns has left its
-/// frame anyway, so an initialiser is inlined, and the caller may then keep
-/// the object in its frame.
+/// what it skips. The callee's blocks on a path that never comes back — a
+/// failed check's, which traps out of line — cost nothing up to
+/// 'coldAllowance' (hotCost); given a closure it calls only there, as
+/// 'precondition' its message, nothing at all: inlined, the closure is made
+/// only there. A callee with a loop is not inlined — but an iterator
+/// adaptor's 'next()', a lazy filter's, whose loop is its caller's loop's
+/// way through the iterator it holds — nor one that never returns, which
+/// is cold and whose frame a trap's backtrace shows, nor, into a loop, one
+/// that allocates something it does not return: in its own frame that can
+/// be on the stack, but in the caller's loop only if it is gone before the
+/// loop comes round, which the callee's blocks may not let it be. What it
+/// returns has left its frame anyway, so an initialiser is inlined, and the
+/// caller may then keep the object in its frame.
 ///
 /// Callees are inlined into their callers bottom up, so a small function
 /// is inlined with what it has inlined already; a recursive call stays a
@@ -72,6 +73,10 @@ public final class Inliner: SilPass {
 
     /// What a call costs beyond an instruction's one.
     public static let callCost: Int = 4
+
+    /// What a callee's blocks that never come back may cost before they
+    /// count (hotCost): a failed check's message and its call to trap.
+    public static let coldAllowance: Int = Inliner.threshold
 
     public init() { }
 
@@ -203,7 +208,37 @@ public final class Inliner: SilPass {
         }
 
         budget += Inliner.constantBonus * Inliner.decidingConstants(callee, call)
-        return Inliner.cost(callee, budget, Inliner.calledOnlyCold(callee, call)) <= budget && (!Inliner.loops(callee) || Inliner.adaptor(callee))
+        return Inliner.hotCost(callee, budget, Inliner.calledOnlyCold(callee, call) != none) <= budget && (!Inliner.loops(callee) || Inliner.adaptor(callee))
+    }
+
+    /// What inlining the function costs on the way that comes back: its
+    /// blocks from which a 'return' or 'throw' is reached. A block that
+    /// never comes back — a failed 'precondition''s, which works out its
+    /// message and calls out of line to trap — is cold: it runs once, if
+    /// ever, and LLVM lays it out of the way, behind a branch it weights
+    /// as never taken. So it costs nothing up to 'coldAllowance', and only
+    /// what passes that counts, as what each copy would add in size; with
+    /// 'everyCold', nothing at all — the closure the call gives the callee,
+    /// which it calls only there, is made only there, inlined.
+    static fn hotCost(_ callee: SilFunction, _ limit: Int, _ everyCold: Bool) -> Int {
+        let cold = Inliner.coldBlocks(callee)
+        let hot = Inliner.cost(callee, limit, cold)
+        if everyCold || cold.isEmpty || hot > limit {
+            return hot
+        }
+
+        var coldCost = 0
+        for block in callee.blocks {
+            if !cold.contains(block) {
+                continue
+            }
+
+            for instruction in block.instructions {
+                coldCost += Inliner.instructionCost(instruction)
+            }
+        }
+
+        return coldCost > Inliner.coldAllowance ? hot + coldCost - Inliner.coldAllowance : hot
     }
 
     /// The callee's blocks that never come back — from which no 'return' or
@@ -401,6 +436,13 @@ public final class Inliner: SilPass {
         return false
     }
 
+    /// Whether the function is cold: it never comes back — it only traps,
+    /// as the out-of-line end of a failed 'precondition' — and has no loop,
+    /// so it runs once at most. LLVM is told (FunctionEmitter), and weights
+    /// each branch to a call of it as never taken.
+    public static fn cold(_ function: SilFunction) -> Bool =>
+        !function.blocks.isEmpty && !function.blocks.contains(where: { $0.terminator is ReturnInst || $0.terminator is ThrowInst }) && !Inliner.loops(function)
+
     /// True when a block can be reached again from itself.
     static fn inLoop(_ block: SilBlock) -> Bool {
         var seen = Set<SilBlock>()
@@ -428,7 +470,7 @@ public final class Inliner: SilPass {
     public static fn wouldInline(_ callee: SilFunction) -> Bool =>
         callee.inline != .Never && !callee.vectorised
         && !callee.blocks.isEmpty && !callee.isUnspecialised
-        && (callee.inline == .Always || Inliner.cost(callee, Inliner.threshold) <= Inliner.threshold && !Inliner.loops(callee))
+        && (callee.inline == .Always || Inliner.hotCost(callee, Inliner.threshold, false) <= Inliner.threshold && !Inliner.loops(callee))
 
     /// Whether to inline the code of a closure that is only called and
     /// destroyed where it is made, at each of its calls. What that saves is

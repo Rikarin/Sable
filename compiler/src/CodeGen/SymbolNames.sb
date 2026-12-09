@@ -1,0 +1,393 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/SymbolNames.cs.
+//
+// The C#'s names are UTF-16 strings indexed by code unit; here a name is
+// read as its scalars, which for the ASCII every SIL name's punctuation and
+// identifiers are made of is the same. The C#'s ConcurrentDictionary of
+// mangled names is a static Dictionary: the compiler emits on one thread.
+// MangleIr's and DemangleIr's regular expression, ([@$])"sable\.([^"]*)",
+// is a scan of the IR's bytes that finds what it finds.
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Text
+
+/// A function's or a record's symbol, from its SIL name (#300): the name
+/// behind 'sable.', shortened by substitutions as Swift's mangling shortens
+/// its own (docs/05 §5.4, "Symbols").
+///
+/// A SIL name is made of chains, qualified names such as
+/// 'Sable.Core.Collection', between the punctuation that says what the
+/// thing is ('$generic$witness$…', '$of$', 'witnesses.T.P'). Read left to
+/// right, each chain is written as its parts, where a run of them is, the
+/// longest first,
+///
+/// - a back-reference, '~', a number and '_', to the start of a chain the
+///   name has had before: each chain's every prefix of four characters or
+///   more that is not one of the below is numbered from 0 as the chain
+///   ends, as Swift numbers its substitutions; a reference is used only
+///   where it is shorter than what it stands for;
+/// - or a module of the standard library, '~' and a lower-case letter
+///   ('Sable.Core' is '~a', 'Sable' alone '~s'), or a word its names are
+///   full of, '~' and a capital ('witnesses' is '~A'): 'modules' and
+///   'words', as Swift's known substitutions are.
+///
+/// A '~' of the name itself is '~~', and an '@' (SIL's '@thick',
+/// '@opaque(T)') '~^': an ELF linker reads 'name@version' as a symbol's
+/// version, and one linking a shared library fails on a version it does
+/// not know. A name with nothing to substitute is its symbol as it is
+/// ('sable.Main.main'), as most of a program's own are. The symbol depends
+/// on the name alone, so that every unit gives a function or a record the
+/// same one, which 'linkonce_odr' needs. A backtrace names a frame by its
+/// SIL name again: the runtime reads the symbol back with the same tables
+/// ('runtime/symbols.c', which a test holds to these), as 'demangle' does.
+public struct SymbolNames {
+    /// The standard library's modules a symbol names in two characters, by
+    /// the letter after '~' ('s' is 'Sable').
+    public static var modules: (code: Char, text: String)[>..] => [
+        (code: 'a', text: "Sable.Core"), (code: 'b', text: "Sable.Collections"), (code: 'c', text: "Sable.Concurrency"), (code: 'd', text: "Sable.Text"), (code: 'e', text: "Sable.IO"),
+        (code: 'f', text: "Sable.Time"), (code: 'g', text: "Sable.Math"), (code: 'h', text: "Sable.Net"), (code: 'i', text: "Sable.Process"), (code: 'j', text: "Sable.Serialize"),
+        (code: 'k', text: "Sable.Testing"), (code: 'l', text: "Sable.Crypto"), (code: 'm', text: "Sable.Globalization"), (code: 'n', text: "Sable.Diagnostics"), (code: 'o', text: "Sable.Hosting"),
+        (code: 'p', text: "Sable.Interop"), (code: 'q', text: "Sable.Validation"), (code: 'r', text: "Sable.Build"), (code: 's', text: "Sable"), (code: 't', text: "Sable.DependencyInjection"),
+        (code: 'u', text: "Sable.Generators"),
+    ]
+
+    /// The words symbols are full of, by the capital after '~'.
+    public static var words: (code: Char, text: String)[>..] => [
+        (code: 'A', text: "witnesses"), (code: 'B', text: "generic"), (code: 'C', text: "witness"), (code: 'D', text: "opaque"), (code: 'E', text: "template"), (code: 'F', text: "conformances"),
+        (code: 'G', text: "associated"), (code: 'H', text: "associated_conformances"), (code: 'I', text: "cache"), (code: 'J', text: "shape"), (code: 'K', text: "Element"), (code: 'L', text: "String"),
+        (code: 'M', text: "Int"), (code: 'N', text: "debugDescription"), (code: 'O', text: "Bool"), (code: 'P', text: "thick"), (code: 'Q', text: "throws"), (code: 'R', text: "Error"),
+        (code: 'S', text: "destroy"), (code: 'T', text: "visit"), (code: 'U', text: "reabstract"), (code: 'V', text: "convert"), (code: 'W', text: "describe"), (code: 'X', text: "closure"),
+        (code: 'Y', text: "Self"), (code: 'Z', text: "accessors"),
+    ]
+
+    /// The fixed words both ways, made once by whichever thread asks first;
+    /// and each name mangled, by any thread emitting (the C#'s
+    /// ConcurrentDictionary).
+    static let fixedMade: OnceCell<Dictionary<String, String>> = OnceCell()
+    static let fixedByCodeMade: OnceCell<Dictionary<Char, String>> = OnceCell()
+    static let mangled: Mutex<Dictionary<String, String>> = Mutex([:])
+
+    static var fixed: Dictionary<String, String> {
+        get {
+            return SymbolNames.fixedMade.getOrInit({
+                var made: Dictionary<String, String> = [:]
+                for entry in SymbolNames.modules {
+                    made[entry.text] = "~\(entry.code)"
+                }
+
+                for entry in SymbolNames.words {
+                    made[entry.text] = "~\(entry.code)"
+                }
+
+                return made
+            })
+        }
+    }
+
+    static var fixedByCode: Dictionary<Char, String> {
+        get {
+            return SymbolNames.fixedByCodeMade.getOrInit({
+                var made: Dictionary<Char, String> = [:]
+                for entry in SymbolNames.modules {
+                    made[entry.code] = entry.text
+                }
+
+                for entry in SymbolNames.words {
+                    made[entry.code] = entry.text
+                }
+
+                return made
+            })
+        }
+    }
+
+    static fn isStart(_ c: Char) -> Bool => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+
+    static fn isPart(_ c: Char) -> Bool => SymbolNames.isStart(c) || (c >= '0' && c <= '9')
+
+    static fn scalarsOf(_ text: String) -> Char[>..] {
+        var scalars: Char[>..] = []
+        for c in text.scalars {
+            scalars.append(c)
+        }
+
+        return scalars
+    }
+
+    static fn text(_ scalars: Char[>..], _ start: Int, _ end: Int) -> String {
+        let builder = TextBuilder()
+        for i in start..<end {
+            builder.append(scalars[i])
+        }
+
+        return builder.build()
+    }
+
+    /// The symbol of the SIL name 'name', without 'sable.'.
+    public static fn mangle(_ name: String) -> String {
+        if let known = SymbolNames.mangled.withLock({ $0[name] }) {
+            return known
+        }
+
+        let table = Substitutions()
+        let output = TextBuilder()
+        let scalars = SymbolNames.scalarsOf(name)
+        var parts: String[>..] = []
+        var i = 0
+        while i < scalars.count {
+            let c = scalars[i]
+            if !SymbolNames.isStart(c) {
+                // '@' (SIL's '@thick', '@opaque(T)') is never written: an ELF
+                // linker reads 'name@version' as a symbol's version.
+                if c == '~' {
+                    output.append("~~")
+                } else if c == '@' {
+                    output.append("~^")
+                } else {
+                    output.append(c)
+                }
+
+                i += 1
+                continue
+            }
+
+            // A chain: its parts, each a letter or '_' and what follows, joined by dots.
+            parts = []
+            while true {
+                let start = i
+                while i < scalars.count && SymbolNames.isPart(scalars[i]) {
+                    i += 1
+                }
+
+                parts.append(SymbolNames.text(scalars, start, i))
+                if i + 1 < scalars.count && scalars[i] == '.' && SymbolNames.isStart(scalars[i + 1]) {
+                    i += 1
+                    continue
+                }
+
+                break
+            }
+
+            var at = 0
+            while at < parts.count {
+                if at > 0 {
+                    output.append('.')
+                }
+
+                var taken = 1
+                var text = parts[at]
+                var end = parts.count
+                while end > at {
+                    var joined: String[>..] = []
+                    for p in at..<end {
+                        joined.append(parts[p])
+                    }
+
+                    let key = joined.joined(separator: ".")
+                    if let index = table.index(key) {
+                        let reference = SymbolNames.reference(index)
+                        if reference.count < key.count {
+                            taken = end - at
+                            text = reference
+                            break
+                        }
+                    }
+
+                    if let code = SymbolNames.fixed[key] {
+                        taken = end - at
+                        text = code
+                        break
+                    }
+
+                    end -= 1
+                }
+
+                output.append(text)
+                at += taken
+            }
+
+            table.remember(parts)
+        }
+
+        let symbol = output.build()
+        _ = SymbolNames.mangled.withLock({ $0.insert(symbol, forKey: name) })
+        return symbol
+    }
+
+    /// The SIL name a symbol (without 'sable.') is of; the text as it is
+    /// where it is not one 'mangle' makes.
+    public static fn demangle(_ symbol: String) -> String {
+        if !symbol.contains(character: '~') {
+            return symbol
+        }
+
+        let table = Substitutions()
+        let output = TextBuilder()
+        let scalars = SymbolNames.scalarsOf(symbol)
+        var i = 0
+        while i < scalars.count {
+            if scalars[i] == '~' && i + 1 < scalars.count && (scalars[i + 1] == '~' || scalars[i + 1] == '^') {
+                output.append(scalars[i + 1] == '~' ? '~' : '@')
+                i += 2
+                continue
+            }
+
+            guard let (first, next) = SymbolNames.component(scalars, i, table) else {
+                output.append(scalars[i])
+                i += 1
+                continue
+            }
+
+            var chain = first
+            i = next
+            while i + 1 < scalars.count && scalars[i] == '.' {
+                guard let (more, after) = SymbolNames.component(scalars, i + 1, table) else {
+                    break
+                }
+
+                chain += "." + more
+                i = after
+            }
+
+            output.append(chain)
+            table.remember(chain.split(separator: '.'))
+        }
+
+        return output.build()
+    }
+
+    /// A chain's part at 'at', read back: what it stands for and where it
+    /// ends; none where none starts there.
+    static fn component(_ symbol: Char[>..], _ at: Int, _ table: Substitutions) -> (String, Int)? {
+        if at >= symbol.count {
+            return none
+        }
+
+        if SymbolNames.isStart(symbol[at]) {
+            var end = at
+            while end < symbol.count && SymbolNames.isPart(symbol[end]) {
+                end += 1
+            }
+
+            return (SymbolNames.text(symbol, at, end), end)
+        }
+
+        if symbol[at] != '~' || at + 1 >= symbol.count {
+            return none
+        }
+
+        if let text = SymbolNames.fixedByCode[symbol[at + 1]] {
+            return (text, at + 2)
+        }
+
+        var digits = at + 1
+        while digits < symbol.count && symbol[digits] >= '0' && symbol[digits] <= '9' {
+            digits += 1
+        }
+
+        if digits > at + 1 && digits < symbol.count && symbol[digits] == '_' {
+            if let index = try? Int.parse(SymbolNames.text(symbol, at + 1, digits)) {
+                if let referenced = table.key(index) {
+                    return (referenced, digits + 1)
+                }
+            }
+        }
+
+        return none
+    }
+
+    static fn reference(_ index: Int) -> String => "~\(index)_"
+
+    /// The module's LLVM IR with every Sable symbol made its mangled form:
+    /// each '@"sable.…"' and COMDAT '$"sable.…"', whatever wrote it.
+    public static fn mangleIr(_ ir: String) -> String => SymbolNames.replaceSymbols(ir, demangling: false)
+
+    /// The module's LLVM IR with every Sable symbol read back as its SIL
+    /// name: what a reader of the IR wants to see.
+    public static fn demangleIr(_ ir: String) -> String => SymbolNames.replaceSymbols(ir, demangling: true)
+
+    /// Each match of '([@$])"sable\.([^"]*)"' in the IR, replaced.
+    static fn replaceSymbols(_ ir: String, demangling: Bool) -> String {
+        let bytes = ir.utf8Bytes()
+        let output = TextBuilder()
+        let quotedPrefix: U8[>..] = [0x22, 0x73, 0x61, 0x62, 0x6C, 0x65, 0x2E] // "sable.
+        var copied = 0
+        var i = 0
+        while i < bytes.count {
+            let c = bytes[i]
+            if (c == 0x40 || c == 0x24) && i + 1 + quotedPrefix.count <= bytes.count {
+                var matches = true
+                for k in 0..<quotedPrefix.count {
+                    if bytes[i + 1 + k] != quotedPrefix[k] {
+                        matches = false
+                        break
+                    }
+                }
+
+                if matches {
+                    let start = i + 1 + quotedPrefix.count
+                    var end = start
+                    while end < bytes.count && bytes[end] != 0x22 {
+                        end += 1
+                    }
+
+                    if end < bytes.count {
+                        let name = String.fromUtf8Lossy(bytes[start..<end])
+                        let symbol = demangling ? SymbolNames.demangle(name) : SymbolNames.mangle(name)
+                        if demangling || symbol != name {
+                            output.append(String.fromUtf8Lossy(bytes[copied..<(i + 1)]))
+                            output.append("\"")
+                            output.append(LlvmEmitter.symbolPrefix)
+                            output.append(symbol)
+                            output.append("\"")
+                            copied = end + 1
+                        }
+
+                        i = end + 1
+                        continue
+                    }
+                }
+            }
+
+            i += 1
+        }
+
+        if copied == 0 {
+            return ir
+        }
+
+        output.append(String.fromUtf8Lossy(bytes[copied..<bytes.count]))
+        return output.build()
+    }
+}
+
+/// The prefixes a name has numbered so far, both ways.
+final class Substitutions {
+    var indices: Dictionary<String, Int> = [:]
+    var keys: String[>..] = []
+
+    init() { }
+
+    fn index(_ key: String) -> Int? => indices[key]
+
+    fn key(_ index: Int) -> String? => index < keys.count ? keys[index] : none
+
+    /// Numbers a chain's prefixes, as both directions do once it ends.
+    fn remember(_ parts: String[>..]) {
+        let key = TextBuilder()
+        for end in 0..<parts.count {
+            if end > 0 {
+                key.append(".")
+            }
+
+            key.append(parts[end])
+            let text = key.build()
+            if text.count >= 4 && SymbolNames.fixed[text] == none && indices[text] == none {
+                indices[text] = keys.count
+                keys.append(text)
+            }
+        }
+    }
+}

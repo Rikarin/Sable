@@ -3,6 +3,8 @@
 // sources in the workspace, and rebuilding it. Inside the Sable repository
 // the server compiles the standard library from the workspace's lib/; a
 // sable built before lib/ last changed may not compile it at all (#284).
+// The compiler is compiler/, which embeds lib/ and runtime/: all three are
+// its sources.
 "use strict";
 
 const vscode = require("vscode");
@@ -11,15 +13,39 @@ const fs = require("fs");
 const path = require("path");
 const sable = require("./sable");
 
-/** The command that builds the driver, in the repository: what the extension prefers to start. */
-const BUILD = ["build", "src/Sable.Driver", "-c", "Release", "-m:2"];
+/** The arguments of `sable` that build the compiler, run in the repository's compiler/: what the extension prefers to start. */
+const BUILD = ["build", "--release"];
+
+/** The executable's name. */
+const EXE = process.platform === "win32" ? "sable.exe" : "sable";
 
 /**
  * Whether a folder is the compiler's own repository.
  * @param {string} root
  */
 function isCompilerRepository(root) {
-  return fs.existsSync(path.join(root, "src", "Sable.Driver", "Sable.Driver.csproj")) && fs.existsSync(path.join(root, "lib", "Sable.Core"));
+  return (
+    fs.existsSync(path.join(root, "compiler", "package.sb")) &&
+    fs.existsSync(path.join(root, "compiler", "src", "main.sb")) &&
+    fs.existsSync(path.join(root, "lib", "Sable.Core"))
+  );
+}
+
+/**
+ * The repository's own build of the compiler, the release profile's first;
+ * undefined when neither profile is built.
+ * @param {string} root
+ * @returns {string | undefined}
+ */
+function ownBuild(root) {
+  for (const profile of ["release", "dev"]) {
+    const built = path.join(root, "compiler", "target", profile, EXE);
+    if (fs.existsSync(built)) {
+      return built;
+    }
+  }
+
+  return undefined;
 }
 
 /**
@@ -47,29 +73,22 @@ function resolve(command) {
 }
 
 /**
- * When a sable was built: the newer of the executable and its `sable.dll`,
- * which holds the compiler and the embedded library (an incremental build
- * may leave the executable's launcher as it was).
+ * When a sable was built: its executable's time, which holds the compiler
+ * and the embedded library and runtime.
  * @param {string} file
  * @returns {number | undefined} milliseconds since the epoch
  */
 function builtAt(file) {
-  let newest;
-  for (const candidate of [file, path.join(path.dirname(file), "sable.dll")]) {
-    try {
-      const time = fs.statSync(candidate).mtimeMs;
-      newest = newest === undefined || time > newest ? time : newest;
-    } catch {
-      // Not there.
-    }
+  try {
+    return fs.statSync(file).mtimeMs;
+  } catch {
+    return undefined;
   }
-
-  return newest;
 }
 
 /**
- * The most recently changed source of the compiler — under lib/ and src/,
- * leaving out builds' output and hidden folders.
+ * The most recently changed source of the compiler — under lib/, runtime/
+ * and compiler/, leaving out builds' output (target/) and hidden folders.
  * @param {string} root
  * @returns {{ file: string, time: number } | undefined}
  */
@@ -86,14 +105,14 @@ function newestSource(root) {
     }
 
     for (const entry of entries) {
-      if (entry.name.startsWith(".") || (entry.isDirectory() && (entry.name === "bin" || entry.name === "obj"))) {
+      if (entry.name.startsWith(".") || (entry.isDirectory() && entry.name === "target")) {
         continue;
       }
 
       const full = path.join(directory, entry.name);
       if (entry.isDirectory()) {
         walk(full);
-      } else if (/\.(sb|cs|csproj|xml|md)$/.test(entry.name)) {
+      } else if (/\.(sb|c|h|mjs|xml|txt|md)$/.test(entry.name)) {
         const time = fs.statSync(full).mtimeMs;
         if (!newest || time > newest.time) {
           newest = { file: full, time };
@@ -102,7 +121,8 @@ function newestSource(root) {
     }
   };
   walk(path.join(root, "lib"));
-  walk(path.join(root, "src"));
+  walk(path.join(root, "runtime"));
+  walk(path.join(root, "compiler"));
   return newest;
 }
 
@@ -176,9 +196,11 @@ async function warnIfStale(command) {
 }
 
 /**
- * Builds the driver in the compiler's repository — with the server
- * stopped, since the build replaces the files it runs from — then starts
- * the server again on the new build.
+ * Builds the compiler in the compiler's repository (`sable build --release`
+ * in compiler/) — with the server stopped, since the build replaces the
+ * file it runs from — then starts the server again on the new build. The
+ * sable that builds it is the repository's own build, run from a copy, as
+ * the build replaces it; or, with none built yet, `sable` on the PATH.
  * @param {{ stop: () => Promise<void>, start: () => Promise<void> }} server
  * @returns {Promise<boolean>} whether the build succeeded
  */
@@ -189,23 +211,36 @@ async function rebuild(server) {
     return false;
   }
 
+  const root = folder.uri.fsPath;
   const output = sable.channel();
-  output.appendLine(`> dotnet ${BUILD.join(" ")}`);
   await server.stop();
+  const built = ownBuild(root);
+  const copies = built ? fs.mkdtempSync(path.join(require("os").tmpdir(), "sable-rebuild-")) : undefined;
+  let builder = "sable";
+  if (built && copies) {
+    builder = path.join(copies, EXE);
+    fs.copyFileSync(built, builder);
+    fs.chmodSync(builder, fs.statSync(built).mode);
+  }
+
+  output.appendLine(`> ${built ?? builder} ${BUILD.join(" ")}  (in compiler/)`);
   const code = await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: "Sable: rebuilding the language server" },
     () =>
       new Promise((done) => {
-        const child = cp.spawn("dotnet", BUILD, { cwd: folder.uri.fsPath, env: process.env });
+        const child = cp.spawn(builder, BUILD, { cwd: path.join(root, "compiler"), env: process.env });
         child.stdout.setEncoding("utf8").on("data", (text) => output.append(text));
         child.stderr.setEncoding("utf8").on("data", (text) => output.append(text));
         child.on("error", (error) => {
-          output.appendLine(`cannot run dotnet: ${error.message}`);
+          output.appendLine(`cannot run ${builder}: ${error.message}`);
           done(-1);
         });
         child.on("close", done);
       }),
   );
+  if (copies) {
+    fs.rmSync(copies, { recursive: true, force: true });
+  }
 
   if (code !== 0) {
     output.show(true);
@@ -216,4 +251,4 @@ async function rebuild(server) {
   return code === 0;
 }
 
-module.exports = { isCompilerRepository, resolve, builtAt, newestSource, compare, warnIfStale, rebuild, BUILD };
+module.exports = { isCompilerRepository, ownBuild, resolve, builtAt, newestSource, compare, warnIfStale, rebuild, BUILD };

@@ -1,0 +1,1016 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilPasses.cs: SilPassException, the pass manager
+// (SilPassManager) and PromoteSlots. ISilPass, the protocol every pass
+// has, is SilPass (SilPass.sb).
+//
+// A pass that leaves SIL the verifier rejects is a compiler bug: the C#
+// throws a SilPassException, which here is an error type, thrown by
+// 'SilPassManager.run' (and 'verify'), which are 'throws(SilPassException)'.
+// What the C# throws for an opt-level it does not know, an
+// ArgumentOutOfRangeException — a caller's mistake, not the SIL's — is a
+// 'fatalError' here.
+//
+// Renamed from the C#, for keywords: SilPassManager.Default is
+// 'defaultPasses', and Optimising 'optimisingPasses' to go with it.
+//
+// The C#'s pass lists are static properties made once; here they are
+// static computed properties, made each time they are asked for: a pass
+// holds no state between runs.
+//
+// The traversal of 'reachable' follows the module's tables in their order,
+// which for its Dictionary tables is the order their entries were added, as
+// .NET's Dictionary has it while nothing is removed.
+
+import Sable.Collections
+import Sable.IO
+
+/// A pass left SIL the verifier rejects: a compiler bug, named by the pass.
+public struct SilPassException: Error {
+    public let message: String
+
+    public init(_ message: String) {
+        self.message = message
+    }
+
+    public fn description() -> String {
+        return message
+    }
+}
+
+/// Runs passes over a module, verifying after every one (docs/04 §2.1: "A
+/// SIL verifier runs after every pass in debug builds. Non-negotiable.").
+public struct SilPassManager {
+    /// The passes every build runs, in order, but a debug one: what keeps
+    /// ARC's traffic down.
+    ///
+    /// Copies are forwarded before loads are borrowed and after: each
+    /// uncovers more of the other.
+    public static var defaultPasses: (any SilPass)[>..] {
+        get {
+            return [
+                ReadElementReferences(), PromoteSlots(), InitFields(), ForwardCopies(), BorrowLoads(), ReadInPlace(), LendInlineArrays(), BorrowHeld(), BorrowViews(), ForwardCopies(), BorrowFields(), BorrowLocals(), BorrowLets(), BorrowWalks(),
+                PromoteToStack(), BorrowCaptures(), ReadInPlace(), HoistUniqueness(), TakePayloads(), OwnUpcasts(),
+            ]
+        }
+    }
+
+    /// The passes an optimised build runs, in order.
+    ///
+    /// Unspecialised generic code is first specialised where its types are
+    /// known (Specialise), so that what follows sees it as the specialised
+    /// lowering writes it. Calls the vtable can only answer one way are
+    /// made direct, and those it answers with one of a few small overrides
+    /// test for each first; loads only borrowed for a call are borrowed
+    /// before the call is inlined, as afterwards the borrow would span the
+    /// callee's blocks; then small callees are inlined, then the
+    /// '@autoclosure' closures they call or drop (InlineClosures), and the
+    /// chain of blocks each call leaves merged, so that the passes after
+    /// see the callee's body in the caller's; a loop too big to inline that
+    /// is given a closure with no context is called as a copy made for
+    /// that code (SpecialiseClosures); what is left is tidied last. An
+    /// unoptimised build keeps its calls, so that a trap's backtrace names
+    /// every frame.
+    public static var optimisingPasses: (any SilPass)[>..] {
+        get {
+            var passes: (any SilPass)[>..] = [Specialise(), Devirtualise(), SpeculativeDevirtualise(), BorrowLoads(), Inliner(), InlineClosures(), Simplify(), SpecialiseClosures(), SplitSlots()]
+            passes.append(contentsOf: SilPassManager.defaultPasses)
+            passes.append(contentsOf: [ExplodeArguments(), CanonicalLoops(), VersionLoops(), ProveNoOverflow(), Simplify()] as (any SilPass)[>..])
+            return passes
+        }
+    }
+
+    /// The passes a build at a profile's 'opt-level' runs (docs/05
+    /// §5.2.5): clang's level, '0' to '3', 's' or 'z'.
+    ///
+    /// - '0': 'defaultPasses', the ARC passes alone; every call stays a call.
+    /// - '1': those, after devirtualising and tidying the blocks; nothing is
+    ///   inlined, so a backtrace still names every frame SIL wrote, and
+    ///   nothing is duplicated.
+    /// - '2' and '3': 'optimisingPasses'. What '3' adds is LLVM's.
+    /// - 's': 'optimisingPasses' without loop versioning, which copies a
+    ///   loop for its fast path, or speculative devirtualisation, which
+    ///   copies a call for each guess; generic code is specialised only
+    ///   where it is small or called in a loop.
+    /// - 'z': without the inliner too, which copies callees into every caller.
+    ///
+    /// The same, with a profile's pass (CallProfile) — one that counts the
+    /// calls, or one that guesses from the counts — where the devirtualising
+    /// passes end and the inliner has not started.
+    public static fn forLevel(_ optLevel: String, _ profile: (any SilPass)?) -> (any SilPass)[>..] {
+        let passes = SilPassManager.forLevel(optLevel)
+        guard let counting = profile else {
+            return passes
+        }
+
+        var at = 0
+        for i in 0..<passes.count {
+            if SilPassManager.devirtualises(passes[i]) {
+                at = i + 1
+            }
+        }
+
+        var placed: (any SilPass)[>..] = []
+        for i in 0..<at {
+            placed.append(passes[i])
+        }
+
+        placed.append(counting)
+        for i in at..<passes.count {
+            placed.append(passes[i])
+        }
+
+        return placed
+    }
+
+    /// The C#'s 'p is Specialise or Devirtualise or SpeculativeDevirtualise'.
+    static fn devirtualises(_ pass: any SilPass) -> Bool => pass is Specialise || pass is Devirtualise || pass is SpeculativeDevirtualise
+
+    public static fn forLevel(_ optLevel: String) -> (any SilPass)[>..] {
+        match optLevel {
+            case "0" => return SilPassManager.defaultPasses
+            case "1" => {
+                var passes: (any SilPass)[>..] = [Devirtualise(), Simplify(), ExpandViews()]
+                passes.append(contentsOf: SilPassManager.defaultPasses)
+                return passes
+            }
+            case "2", "3" => return SilPassManager.optimisingPasses
+            case "s" => {
+                var passes: (any SilPass)[>..] = [Specialise(forSize: true), Devirtualise(), BorrowLoads(), Inliner(), InlineClosures(), Simplify()]
+                passes.append(contentsOf: SilPassManager.defaultPasses)
+                passes.append(contentsOf: [ProveNoOverflow(), Simplify()] as (any SilPass)[>..])
+                return passes
+            }
+            case "z" => {
+                var passes: (any SilPass)[>..] = [Devirtualise(), Simplify(), ExpandViews()]
+                passes.append(contentsOf: SilPassManager.defaultPasses)
+                passes.append(Simplify())
+                return passes
+            }
+            default => fatalError("an opt-level is 0, 1, 2, 3, s or z (Parameter 'optLevel')\nActual value was \(optLevel).")
+        }
+    }
+
+    /// Drops every function the entry point cannot reach: through calls
+    /// and function values, the globals' initialiser, the deinits and
+    /// vtables of the classes it makes, and every struct's deinit.
+    public static fn removeUnreachable(_ silModule: SilModule) {
+        guard let reached = SilPassManager.reachable(silModule) else {
+            return
+        }
+
+        _ = silModule.removeAll({ !reached.contains($0.name) })
+        // An error's box nothing makes keeps its type, which a catch may ask about, with its base's methods.
+        for type in silModule.types {
+            guard let box = type as? ClassType, let base = box.superclass, base.name == "any$Error" else {
+                continue
+            }
+
+            for i in 0..<box.vTable.count {
+                let method = box.vTable[i].method
+                if !reached.contains(box.vTable[i].function), let inherited = base.vTable.first(where: { $0.method == method }) {
+                    box.vTable[i] = (method: method, function: inherited.function)
+                }
+            }
+        }
+    }
+
+    /// The functions the entry point can reach, by name — or, in a
+    /// library, its exports; none for any other module with no entry point.
+    public static fn reachable(_ silModule: SilModule) -> Set<String>? {
+        if silModule.entryPoint == none && !silModule.isLibrary {
+            return none
+        }
+
+        var reached = Set<String>()
+        // What C calls is reached from outside.
+        let pending = Stack<String>()
+        pending.push("$globals.init")
+        pending.push("$globals.deinit")
+        for export in silModule.exports.keys {
+            pending.push(export)
+        }
+
+        if let entry = silModule.entryPoint {
+            pending.push(entry)
+        }
+
+        // A generic class's deinit, for objects of a class the runtime makes: in a unit, another's code may make them.
+        if silModule.unit != none || silModule.isLibrary {
+            for (_, deinitName) in silModule.genericDeinits {
+                pending.push(deinitName)
+            }
+        }
+
+        // What gives a class made at run time its superclass, and its vtable's entries.
+        for (_, accessor) in silModule.superclassAccessors {
+            pending.push(accessor)
+        }
+
+        // A template table's entries: for instances of its type made at run time.
+        for table in silModule.witnessTables {
+            if !table.isTemplate {
+                continue
+            }
+
+            for entry in table.entries {
+                if let function = entry.function {
+                    pending.push(function)
+                }
+            }
+
+            for accessor in table.accessors {
+                pending.push(accessor)
+            }
+        }
+
+        for type in silModule.types {
+            if let structType = type as? StructType {
+                if let deinitName = structType.deinitFunction {
+                    pending.push(deinitName)
+                }
+            } else if let classType = type as? ClassType {
+                // A class's deinit runs only on an object of it, so in a
+                // program compiled whole it is reached where one is made,
+                // below; a library's or a unit's objects may be made elsewhere.
+                if let classDeinit = classType.deinitFunction, silModule.unit != none || silModule.isLibrary {
+                    pending.push(classDeinit)
+                }
+
+                // A class's vtable is part of its metadata, which is
+                // emitted whether or not anything makes one (an
+                // existential's box among them), so what it names stays.
+                // An error's box is reached where the error is boxed, below.
+                if let base = classType.superclass, base.name == "any$Error" {
+                    continue
+                }
+
+                for entry in classType.vTable {
+                    pending.push(entry.function)
+                }
+            }
+        }
+
+        // A witness table's witnesses are reached with its conformer's
+        // metadata: a type made, boxed in an existential, or asked about.
+        var tables: Dictionary<String, SilWitnessTable[>..]> = [:]
+        for table in silModule.witnessTables {
+            var list = tables[table.conformer.description] ?? []
+            list.append(table)
+            tables[table.conformer.description] = list
+        }
+
+        // (A table's own witnesses take Self's metadata too, but know the type.)
+        let unspecialised = silModule.functions.contains(where: { $0.isUnspecialised && !$0.name.hasPrefix("$generic$witness$") })
+        var tabled = Set<String>()
+
+        // The protocols whose tables the code reached asks for, and those a table asked for refines.
+        let whole = silModule.unit == none && !silModule.isLibrary
+        var asked = Set<String>()
+        var waiting: Dictionary<String, SilWitnessTable[>..]> = [:]
+        var refines: Dictionary<String, SilWitnessTable> = [:]
+        for table in silModule.witnessTables {
+            if refines[table.protocolName] == none {
+                refines[table.protocolName] = table
+            }
+        }
+
+        fn entries(_ table: SilWitnessTable) {
+            for entry in table.entries {
+                if let witness = entry.function {
+                    pending.push(witness)
+                }
+            }
+        }
+
+        fn ask(_ protocolName: String) {
+            if !asked.insert(protocolName) {
+                return
+            }
+
+            if let held = waiting.remove(protocolName) {
+                for table in held {
+                    entries(table)
+                }
+            }
+
+            if let refined = refines[protocolName] {
+                for base in refined.bases {
+                    ask(base)
+                }
+
+                for (_, each) in refined.associatedConformances {
+                    ask(each)
+                }
+            }
+        }
+
+        // Those of a generic type's arguments are reached by what reads them from its metadata: a template table's entries, a deinit compiled once.
+        let readsArguments = !silModule.genericDeinits.isEmpty || silModule.witnessTables.contains(where: { $0.isTemplate })
+        // Code compiled once for every type makes 'T[]' and 'T?' of a 'T' it
+        // is given, and asks for their tables: the registry finds the one a
+        // structural type of that element has, by the element's metadata.
+        var structuralOf: Dictionary<String, SilType[>..]> = [:]
+        if unspecialised {
+            for table in silModule.witnessTables {
+                if table.isTemplate {
+                    continue
+                }
+
+                if let element = SilModule.structuralElement(table.conformer) {
+                    var list = structuralOf[element.description] ?? []
+                    list.append(table.conformer)
+                    structuralOf[element.description] = list
+                }
+            }
+        }
+
+        fn witnesses(_ start: SilType?) {
+            var current = start
+            while let type = current, tabled.insert(type.description) {
+                if unspecialised {
+                    for structural in structuralOf[type.description] ?? [] {
+                        witnesses(structural)
+                    }
+                }
+
+                if readsArguments, let nominal = type as? NominalType, !nominal.typeArguments.isEmpty {
+                    for argument in nominal.typeArguments {
+                        witnesses(argument)
+                    }
+                }
+
+                if readsArguments, let element = SilModule.structuralElement(type) {
+                    witnesses(element)
+                }
+
+                for table in tables[type.description] ?? [] {
+                    // In a program compiled whole, only a table code asks for by its protocol.
+                    if whole && !asked.contains(table.protocolName) {
+                        var held = waiting[table.protocolName] ?? []
+                        held.append(table)
+                        waiting[table.protocolName] = held
+                    } else {
+                        entries(table)
+                    }
+
+                    // Its associated types' metadata, which unspecialised code
+                    // reads from it and finds their own tables by.
+                    if unspecialised {
+                        for (_, associated) in table.associatedTypes {
+                            witnesses(associated)
+                        }
+                    }
+                }
+
+                current = none
+                if let classType = type as? ClassType, let base = classType.superclass {
+                    current = base
+                }
+            }
+        }
+
+        var made = Set<ClassType>()
+        var describing = false
+        var debugDescribing = false
+        var erasing = false
+        var boxing = false
+        var casting = false
+        var calling = false
+        while let name = pending.pop() {
+            if !reached.insert(name) {
+                continue
+            }
+
+            guard let function = silModule.find(name) else {
+                continue
+            }
+
+            for associated in function.associatedMetadata {
+                ask(associated.protocolName)
+            }
+
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let asks = instruction as? BuiltinInst, asks.name.hasPrefix("witness_table"), let colon = asks.name.indexOf(character: ':'), colon > 0 {
+                        ask(asks.name.slice(from: colon + 1, to: asks.name.count))
+                    }
+
+                    if let reference = instruction as? FunctionRefInst {
+                        pending.push(reference.function)
+                    } else if let alloc = instruction as? AllocRefInst {
+                        // A class made, or called through: every method its vtable, or a subclass's, may dispatch to.
+                        var type: ClassType? = alloc.classType
+                        while let each = type {
+                            if made.insert(each) {
+                                for entry in each.vTable {
+                                    pending.push(entry.function)
+                                }
+
+                                if let madeDeinit = each.deinitFunction {
+                                    pending.push(madeDeinit)
+                                }
+                            }
+
+                            type = each.superclass
+                        }
+
+                        for entry in alloc.classType.vTable {
+                            pending.push(entry.function)
+                        }
+
+                        witnesses(alloc.classType)
+                        if alloc.classType.hasGenericDeinit, let display = alloc.classType.displayName, let angle = display.indexOf(character: '<'), angle > 0,
+                            let genericDeinit = silModule.genericDeinits[display.slice(from: 0, to: angle)] {
+                            pending.push(genericDeinit)
+
+                            // Code compiled once for every type makes an object
+                            // of whichever instance its metadata says: each
+                            // instance's deinit may be the one run.
+                            let family = display.slice(from: 0, to: angle + 1)
+                            for instance in silModule.types {
+                                if let instanceClass = instance as? ClassType, let instanceDeinit = instanceClass.deinitFunction, let instanceName = instanceClass.displayName, instanceName.hasPrefix(family) {
+                                    pending.push(instanceDeinit)
+                                }
+                            }
+                        }
+
+                        if alloc.classType.typeArguments.count == 1 && alloc.classType.name.hasPrefix("any$box$of$") {
+                            witnesses(alloc.classType.typeArguments[0])
+                        }
+                    } else if let metadata = instruction as? MetadataInst {
+                        witnesses(metadata.described)
+                    } else if let builtin = instruction as? BuiltinInst {
+                        // A boxed value written out: whatever type it is, its describer.
+                        if builtin.name == "generic_describe" && !describing {
+                            describing = true
+                            for (_, describer) in silModule.describers {
+                                pending.push(describer.function)
+                            }
+                        } else if builtin.name == "generic_debug_describe" && !debugDescribing {
+                            debugDescribing = true
+                            for (_, describer) in silModule.debugDescribers {
+                                pending.push(describer.function)
+                            }
+                        } else if builtin.name == "opaque_erase_error" && !erasing {
+                            erasing = true
+                            for (_, eraser) in silModule.errorErasers {
+                                pending.push(eraser.function)
+                            }
+                        } else if builtin.name == "opaque_box" && !boxing {
+                            boxing = true
+                            for (_, boxer) in silModule.boxers {
+                                pending.push(boxer.function)
+                            }
+                        } else if builtin.name == "callable_members" && !calling {
+                            calling = true
+                            for (_, members) in silModule.callables {
+                                pending.push(members.function)
+                            }
+                        } else if builtin.name == "existential_cast" && !casting {
+                            casting = true
+                            for (_, caster) in silModule.casters {
+                                pending.push(caster.function)
+                            }
+                        }
+                    } else if let dispatch = instruction as? ClassMethodInst {
+                        for type in silModule.types {
+                            guard let classType = type as? ClassType else {
+                                continue
+                            }
+
+                            // An error's box is made where the error is boxed and nowhere else, which
+                            // reaches its vtable: one nothing reached boxes — a library's, of an error
+                            // the program never meets — is no 'any Error' here.
+                            if let base = classType.superclass, base.name == "any$Error", !made.contains(classType) {
+                                continue
+                            }
+
+                            if let target = classType.vTable.first(where: { $0.method == dispatch.method }) {
+                                pending.push(target.function)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return reached
+    }
+
+    /// Whether the verifier runs after every pass rather than once after
+    /// them all (docs/04 §2.1): in a debug build of the compiler, and with
+    /// 'SABLE_VERIFY_PASSES=1', which the test suites set for every
+    /// compilation they make, in process or not. Otherwise the passes'
+    /// result is verified once — after every pass, the verifier was two
+    /// thirds of the time an optimised standard library's passes took
+    /// (docs/05 §5.4) — and a failure names no pass: built again with the
+    /// variable set, it does.
+    public static var verifiesEachPass: Bool {
+        get {
+            #if DEBUG
+            return true
+            #else
+            let value = Environment.variable("SABLE_VERIFY_PASSES")
+            return value == "1" || value == "true" || value == "yes"
+            #endif
+        }
+    }
+
+    /// Runs the passes over the module, in order.
+    ///
+    /// 'afterEach' is called with each pass's name and the module as the
+    /// pass left it: what 'sable dump sil --each-pass' prints (#496).
+    public static fn run(_ silModule: SilModule, _ passes: (any SilPass)[>..], _ afterEach: ((String, SilModule) -> ())? = none) throws(SilPassException) {
+        // A build without dynamic exclusivity checks loses them before the
+        // passes, which then see the code as it runs.
+        if !silModule.checkExclusivity {
+            SharedStorage.dropChecks(silModule)
+        }
+
+        let each = SilPassManager.verifiesEachPass
+        for pass in passes {
+            pass.runModule(silModule)
+            if let after = afterEach {
+                after(pass.name, silModule)
+            }
+
+            if each {
+                try SilPassManager.verify(silModule, "the '\(pass.name)' pass")
+            }
+        }
+
+        if !each {
+            try SilPassManager.verify(silModule, "the passes (SABLE_VERIFY_PASSES=1 names the one)")
+        }
+    }
+
+    static fn verify(_ silModule: SilModule, _ after: String) throws(SilPassException) {
+        let problems = SilVerifier.verify(silModule)
+        if problems.isEmpty {
+            return
+        }
+
+        // With SABLE_PASS_DUMP set, the functions the problems name, as the pass left them.
+        var dump = ""
+        if Environment.variable("SABLE_PASS_DUMP") != none {
+            var printed: String[>..] = []
+            for function in silModule.functions {
+                let named = "@" + function.name + " "
+                if problems.contains(where: { $0.hasPrefix(named) }) {
+                    printed.append(SilPrinter.print(function))
+                }
+            }
+
+            dump = "\n\n" + printed.joined(separator: "\n")
+        }
+
+        throw SilPassException("SIL failed verification after \(after):\n\(problems.joined(separator: "\n"))\(dump)")
+    }
+}
+
+/// Promotes stack slots to SSA values: SIL's mem2reg.
+///
+/// A slot whose only uses are 'load', 'store' and its 'dealloc_stack'
+/// holds nothing anyone else can see, so it can be a value instead. Each
+/// load becomes the value last stored on the way to it; where paths join
+/// and the slot is read afterwards, the value becomes a block argument —
+/// pruned SSA, so no argument is added where nothing reads it. Edges that
+/// cannot take new arguments, from a 'cond_br', 'switch_enum' or
+/// 'try_apply', are given a block of their own first.
+///
+/// The lowering keeps every local in a slot, which is simple and
+/// obviously right; this is what makes it cheap. A slot that would need a
+/// value on some path where none was ever stored is left alone, rather
+/// than given an invented one.
+///
+/// The C# keys the new arguments by a (block, slot) pair, here a
+/// BlockSlot; the blocks taking them, a HashSet in the C#, are a list in
+/// the order the C#'s set has them, which is the order the edges given a
+/// block of their own are added to the function in.
+public final class PromoteSlots: SilPass {
+    public init() { }
+
+    public var name: String => "promote-slots"
+
+    public fn run(_ function: SilFunction) {
+        var candidates = PromoteSlots.promotable(function)
+        while !candidates.isEmpty {
+            guard let refused = PromoteSlots.tryPromote(function, candidates) else {
+                return
+            }
+
+            // A slot needing a value from nowhere: leave it in memory and
+            // promote the rest.
+            if let at = candidates.firstIndex(of: refused) {
+                _ = candidates.remove(at: at)
+            }
+        }
+    }
+
+    static fn promotable(_ function: SilFunction) -> AllocStackInst[>..] {
+        var slots: AllocStackInst[>..] = []
+        var disqualified = Set<AllocStackInst>()
+
+        for block in function.blocks {
+            for instruction in block.instructions {
+                // A non-trivial slot's storage is what holds its value alive,
+                // and starts empty: it stays in memory.
+                if let slot = instruction as? AllocStackInst {
+                    if slot.elementType.isTrivial {
+                        slots.append(slot)
+                    }
+
+                    continue
+                }
+
+                for i in 0..<instruction.operands.count {
+                    guard let used = instruction.operands[i] as? AllocStackInst else {
+                        continue
+                    }
+
+                    // Stored to, not stored somewhere.
+                    let fine = instruction is LoadInst || (instruction is StoreInst && i == 1) || instruction is DeallocStackInst
+                    if !fine {
+                        _ = disqualified.insert(used)
+                    }
+                }
+            }
+        }
+
+        return slots.filter({ !disqualified.contains($0) })
+    }
+
+    /// Promotes the slots, or returns one that cannot be, having changed nothing.
+    static fn tryPromote(_ function: SilFunction, _ slots: AllocStackInst[>..]) -> AllocStackInst? {
+        let reachable = SilVerifier.dominators(function)
+        let blocks = function.blocks.filter({ reachable[$0] != none })
+        let predecessors = PromoteSlots.predecessors(blocks)
+
+        // Liveness: a slot is live into a block when some path from its start
+        // reads the slot before writing it.
+        var liveIn: Dictionary<AllocStackInst, Set<SilBlock>> = [:]
+        for slot in slots {
+            liveIn[slot] = PromoteSlots.liveIn(slot, blocks, predecessors)
+        }
+
+        // Where values meet: a block with several predecessors that the slot
+        // is live into needs an argument. (Iterating over the dominance
+        // frontier would place fewer; with pruning by liveness, this is
+        // correct and simple, and a later pass can drop arguments that only
+        // ever receive one value.)
+        var arguments = Set<BlockSlot>()
+        var takingArguments: SilBlock[>..] = []
+        var taking = Set<SilBlock>()
+        for slot in slots {
+            for block in blocks {
+                if block != function.entry && predecessors[block]!.count > 1 && liveIn[slot]!.contains(block) {
+                    _ = arguments.insert(BlockSlot(block, slot))
+                    if taking.insert(block) {
+                        takingArguments.append(block)
+                    }
+                }
+            }
+        }
+
+        // Check, before changing anything, that every value can be found.
+        for slot in slots {
+            if !PromoteSlots.defined(slot, function, blocks, predecessors, liveIn) {
+                return slot
+            }
+        }
+
+        PromoteSlots.rewrite(function, slots, blocks, predecessors, arguments, takingArguments)
+        return none
+    }
+
+    static fn predecessors(_ blocks: SilBlock[>..]) -> Dictionary<SilBlock, SilBlock[>..]> {
+        var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        for block in blocks {
+            predecessors[block] = []
+        }
+
+        for block in blocks {
+            for successor in block.successors {
+                if let known = predecessors[successor] {
+                    var list = known
+                    list.append(block)
+                    predecessors[successor] = list
+                }
+            }
+        }
+
+        return predecessors
+    }
+
+    static fn liveIn(_ slot: AllocStackInst, _ blocks: SilBlock[>..], _ predecessors: Dictionary<SilBlock, SilBlock[>..]>) -> Set<SilBlock> {
+        // Per block: does it read before writing, and does it write at all?
+        var readsFirst = Set<SilBlock>()
+        var writes = Set<SilBlock>()
+        for block in blocks {
+            for instruction in block.instructions {
+                if let load = instruction as? LoadInst, load.address == slot {
+                    if !writes.contains(block) {
+                        _ = readsFirst.insert(block)
+                    }
+                } else if let store = instruction as? StoreInst, store.address == slot {
+                    _ = writes.insert(block)
+                }
+            }
+        }
+
+        var live = readsFirst
+        let pending = Queue<SilBlock>(readsFirst.toArray())
+        while let next = pending.dequeue() {
+            for predecessor in predecessors[next]! {
+                if !writes.contains(predecessor) && live.insert(predecessor) {
+                    pending.enqueue(predecessor)
+                }
+            }
+        }
+
+        return live
+    }
+
+    /// True when every read of the slot will find a value: walking forward
+    /// from the entry, a block whose predecessors disagree takes an
+    /// argument, and one where no value has arrived must not read.
+    static fn defined(
+        _ slot: AllocStackInst,
+        _ function: SilFunction,
+        _ blocks: SilBlock[>..],
+        _ predecessors: Dictionary<SilBlock, SilBlock[>..]>,
+        _ liveIn: Dictionary<AllocStackInst, Set<SilBlock>>,
+    ) -> Bool {
+        // A forward "may be undefined" analysis: it starts out defined
+        // everywhere and grows from the entry, so a loop's back edge does not
+        // hold its header undefined for ever.
+        var undefinedOut: Dictionary<SilBlock, Bool> = [:]
+        for block in blocks {
+            undefinedOut[block] = false
+        }
+
+        var changed = true
+        while changed {
+            changed = false
+            for block in blocks {
+                var undefined = block == function.entry || predecessors[block]!.contains(where: { undefinedOut[$0]! })
+
+                for instruction in block.instructions {
+                    if let store = instruction as? StoreInst, store.address == slot {
+                        undefined = false
+                    }
+                }
+
+                if undefinedOut[block]! != undefined {
+                    undefinedOut[block] = undefined
+                    changed = true
+                }
+            }
+        }
+
+        // A block the slot is live into must not be reachable without a value.
+        for block in liveIn[slot]! {
+            if block == function.entry || predecessors[block]!.contains(where: { undefinedOut[$0]! }) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn rewrite(
+        _ function: SilFunction,
+        _ slots: AllocStackInst[>..],
+        _ _blocks: SilBlock[>..],
+        _ predecessors: Dictionary<SilBlock, SilBlock[>..]>,
+        _ arguments: Set<BlockSlot>,
+        _ takingArguments: SilBlock[>..],
+    ) {
+        // Blocks that take new arguments must only be branched to by 'br',
+        // which can carry them; give any other edge a block of its own.
+        for target in takingArguments {
+            var distinct: SilBlock[>..] = []
+            for predecessor in predecessors[target]! {
+                if !distinct.contains(predecessor) {
+                    distinct.append(predecessor)
+                }
+            }
+
+            for predecessor in distinct {
+                if predecessor.terminator is BranchInst {
+                    continue
+                }
+
+                PromoteSlots.splitEdges(function, predecessor, target)
+            }
+        }
+
+        // The new arguments, in slot order.
+        var argumentOf: Dictionary<BlockSlot, SilArgument> = [:]
+        for slot in slots {
+            for target in takingArguments {
+                if arguments.contains(BlockSlot(target, slot)) {
+                    argumentOf[BlockSlot(target, slot)] = target.addArgument(slot.elementType)
+                }
+            }
+        }
+
+        // Renaming, block by block in dominator-tree order: each block starts
+        // with its own argument, or its immediate dominator's value.
+        let dominators = SilVerifier.dominators(function)
+        let reached = function.blocks.filter({ dominators[$0] != none })
+        var position: Dictionary<SilBlock, Int> = [:]
+        for i in 0..<reached.count {
+            position[reached[i]] = i
+        }
+
+        // The C#'s OrderBy, which keeps the order of blocks with as many dominators.
+        let order = reached.sorted(by: { a, b in
+            let above = dominators[a]!.count
+            let below = dominators[b]!.count
+            return above < below || above == below && position[a]! < position[b]!
+        })
+
+        var valueOut: Dictionary<BlockSlot, SilValue> = [:]
+        var replace: Dictionary<SilValue, SilValue> = [:]
+        let isSlot = Set<AllocStackInst>(slots)
+
+        fn valueIn(_ block: SilBlock, _ slot: AllocStackInst) -> SilValue? {
+            if let argument = argumentOf[BlockSlot(block, slot)] {
+                return argument
+            }
+
+            // The value flowing in is what its immediate dominator ended with.
+            var immediate: SilBlock? = none
+            var most = -1
+            for d in dominators[block]! {
+                if d != block && dominators[d]!.count > most {
+                    most = dominators[d]!.count
+                    immediate = d
+                }
+            }
+
+            guard let above = immediate else {
+                return none
+            }
+
+            return valueOut[BlockSlot(above, slot)]
+        }
+
+        for block in order {
+            // Each slot's value here; a slot with none is not in it.
+            var current: Dictionary<AllocStackInst, SilValue> = [:]
+            for slot in slots {
+                if let value = valueIn(block, slot) {
+                    current[slot] = value
+                }
+            }
+
+            for instruction in block.instructions {
+                if let load = instruction as? LoadInst, let slot = load.address as? AllocStackInst, isSlot.contains(slot) {
+                    guard let value = current[slot] else {
+                        fatalError("a promoted load with no value")
+                    }
+
+                    replace[load] = value
+                    PromoteSlots.remove(load, block)
+                } else if let store = instruction as? StoreInst, let slot = store.address as? AllocStackInst, isSlot.contains(slot) {
+                    current[slot] = PromoteSlots.resolve(store.value, replace)
+                    PromoteSlots.remove(store, block)
+                } else if let dealloc = instruction as? DeallocStackInst, let slot = dealloc.address as? AllocStackInst, isSlot.contains(slot) {
+                    PromoteSlots.remove(dealloc, block)
+                } else if let slot = instruction as? AllocStackInst, isSlot.contains(slot) {
+                    PromoteSlots.remove(slot, block)
+                }
+            }
+
+            for slot in slots {
+                if let value = current[slot] {
+                    valueOut[BlockSlot(block, slot)] = value
+                }
+            }
+        }
+
+        // Each branch into a block with new arguments passes the slots' values.
+        for target in takingArguments {
+            let passed = slots.filter({ argumentOf[BlockSlot(target, $0)] != none })
+            let branching = order.filter({ $0.successors.contains(target) })
+            for predecessor in branching {
+                let branch = predecessor.terminator as! BranchInst
+                var operands = branch.operands
+                for slot in passed {
+                    guard let value = valueOut[BlockSlot(predecessor, slot)] else {
+                        fatalError("a branch with no value to pass")
+                    }
+
+                    operands.append(value)
+                }
+
+                let replacement = BranchInst(target, operands)
+                replacement.location = branch.location
+                replacement.block = predecessor
+                predecessor.instructions[predecessor.instructions.count - 1] = replacement
+            }
+        }
+
+        // Every remaining use of a promoted load now uses its value.
+        for block in function.blocks {
+            for instruction in block.instructions {
+                for i in 0..<instruction.operands.count {
+                    if replace[instruction.operands[i]] != none {
+                        instruction.setOperand(i, PromoteSlots.resolve(instruction.operands[i], replace))
+                    }
+                }
+            }
+        }
+    }
+
+    /// The C#'s List.Remove: the instruction, gone from its block.
+    static fn remove(_ instruction: SilInstruction, _ block: SilBlock) {
+        if let at = block.instructions.firstIndex(of: instruction) {
+            _ = block.instructions.remove(at: at)
+        }
+    }
+
+    static fn resolve(_ value: SilValue, _ replace: Dictionary<SilValue, SilValue>) -> SilValue {
+        var resolved = value
+        while let next = replace[resolved] {
+            resolved = next
+        }
+
+        return resolved
+    }
+
+    /// Routes every edge from 'from' to 'to' through a new block that takes
+    /// what the edge passed and branches on.
+    static fn splitEdges(_ function: SilFunction, _ from: SilBlock, _ to: SilBlock) {
+        fn newEdge() -> SilBlock {
+            let edge = function.addBlock()
+            var passed: SilValue[>..] = []
+            for argument in to.arguments {
+                passed.append(edge.addArgument(argument.type, guaranteed: argument.isGuaranteed))
+            }
+
+            let branch = BranchInst(to, passed)
+            branch.location = from.terminator?.location
+            _ = edge.append(branch)
+            return edge
+        }
+
+        if let conditional = from.terminator as? CondBranchInst {
+            let whenTrue = conditional.whenTrue == to ? newEdge() : conditional.whenTrue
+            let whenFalse = conditional.whenFalse == to ? newEdge() : conditional.whenFalse
+            let replacement = CondBranchInst(conditional.condition, whenTrue, conditional.trueArguments, whenFalse, conditional.falseArguments)
+            replacement.location = conditional.location
+            replacement.block = from
+            from.instructions[from.instructions.count - 1] = replacement
+            return
+        }
+
+        if let switchEnum = from.terminator as? SwitchEnumInst {
+            for i in 0..<switchEnum.cases.count {
+                if switchEnum.cases[i].target == to {
+                    switchEnum.cases[i] = (caseIndex: switchEnum.cases[i].caseIndex, target: newEdge())
+                }
+            }
+
+            if let fallback = switchEnum.defaultTarget, fallback == to {
+                switchEnum.defaultTarget = newEdge()
+            }
+
+            return
+        }
+
+        if let tryApply = from.terminator as? TryApplyInst {
+            if tryApply.normal == to {
+                tryApply.normal = newEdge()
+            }
+
+            if tryApply.error == to {
+                tryApply.error = newEdge()
+            }
+        }
+    }
+}
+
+/// A block and a slot: the C#'s (SilBlock, AllocStackInst) key of
+/// PromoteSlots' tables.
+struct BlockSlot: Hashable {
+    let block: SilBlock
+    let slot: AllocStackInst
+
+    init(_ block: SilBlock, _ slot: AllocStackInst) {
+        self.block = block
+        self.slot = slot
+    }
+
+    operator == (lhs: BlockSlot, rhs: BlockSlot) -> Bool {
+        return lhs.block == rhs.block && lhs.slot == rhs.slot
+    }
+
+    fn hash(into hasher: inout Hasher) {
+        hasher.combine(block.serial)
+        hasher.combine(slot.serial)
+    }
+}

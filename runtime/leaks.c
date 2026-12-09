@@ -247,6 +247,33 @@ void sable_heap_watch(int64_t how) {
     spin_unlock(&tracked_lock);
 }
 
+// The program is a tool, the compiler in Sable (compiler/src/main.sb calls
+// this first): SABLE_CHECK_LEAKS and SABLE_STATS are for the programs it
+// builds and runs, which are given them, not for its own objects. What was
+// tracked before is forgotten, nothing is counted or tracked from now on but
+// for a heap watch or a plugin, and nothing is reported as it exits.
+void sable_runtime_tool(void) {
+    spin_lock(&tracked_lock);
+    runtime_tool = true;
+    tracking_all = false;
+    births_checked = false;
+    set_clear(&leak_set);
+    if (watch_depth == 0) {
+        for (size_t i = 0; i < birth_set.capacity; i++) {
+            if (birth_set.slots[i] != NULL && birth_set.slots[i] != TRACKED_GONE) {
+                free((void *)(uintptr_t)birth_set.serials[i]);
+            }
+        }
+
+        set_clear(&birth_set);
+    }
+
+    sable_counting = false;
+    tracking = watch_depth > 0 || plugins_tracked();
+    observing = tracking;
+    spin_unlock(&tracked_lock);
+}
+
 // An object made in a frame, which no allocation counts, is alive: counted, and kept in the set when leaks are checked.
 static void object_born(SableObject *object) {
     thread_count(&current_thread()->gone_objects, -1);

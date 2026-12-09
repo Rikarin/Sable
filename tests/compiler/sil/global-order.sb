@@ -1,0 +1,132 @@
+//@ env: SABLE_VERIFY_PASSES=1
+// Globals and statics are given their initial values each after those it
+// reads, whatever order they are declared in; ones that need each other are
+// an error (S3411). They used to be set in declaration order, and one
+// reading a later one read zero (GlobalOrderTests). The tests of several
+// files or modules are not here: a command compiles one file.
+//=== values
+//@ run: interpret
+//@ check: clean
+// Each test's globals, renamed apart, each line labelled with its test:
+// AGlobalReadingALaterOneIsSetAfterIt 44; WhatAFunctionReadsIsSetBeforeTheGlobalThatCallsIt
+// 3 and 2; AnObjectsFieldsInitialValuesCountAsItsInitialisers hello;
+// GlobalsThatNeedNothingOfEachOtherKeepTheirOrder a, b, c (printed as they
+// are set, before main); AClosureAStaticOnlyStoresDoesNotNeedIt 42 (#470);
+// WhatAClosureMayReadIsSetBeforeTheGlobalThatMakesIt 42;
+// WhatACallMayReadDoesNotComeBeforeWhatItSurelyReads [1, 2], 3, 7.
+module M
+
+// AGlobalReadingALaterOneIsSetAfterIt
+let total: Int = base * 2 + 2
+let base: Int = 21
+
+// WhatAFunctionReadsIsSetBeforeTheGlobalThatCallsIt
+let offsetTotal: Int = offset() + 1
+fn offset() -> Int { return Config.extra }
+struct Config {
+    static let extra: Int = Config.seed + 1
+    static let seed: Int = 1
+}
+
+// AnObjectsFieldsInitialValuesCountAsItsInitialisers
+class Greeter { var text: String = greeting }
+let greeter: Greeter = Greeter()
+let greeting: String = "hello"
+
+// GlobalsThatNeedNothingOfEachOtherKeepTheirOrder
+let a: Int = say("a")
+let b: Int = say("b")
+let c: Int = say("c")
+fn say(_ s: String) -> Int {
+    print("GlobalsThatNeedNothingOfEachOtherKeepTheirOrder: \(s)")
+    return 0
+}
+
+// AClosureAStaticOnlyStoresDoesNotNeedIt
+final class Key {
+    let changed: (Int) -> Int
+    init(changed: @escaping (Int) -> Int) { self.changed = changed }
+}
+final class Owner {
+    static let key: Key = Key(changed: (value: Int) => Owner.twice(value))
+    static fn twice(_ value: Int) -> Int { return Owner.key === Owner.key ? value * 2 : 0 }
+}
+
+// WhatAClosureMayReadIsSetBeforeTheGlobalThatMakesIt
+fn apply(_ body: () -> Int) -> Int { return body() }
+let applied: Int = apply(() => appliedBase * 2)
+let appliedBase: Int = 21
+
+// WhatACallMayReadDoesNotComeBeforeWhatItSurelyReads
+protocol Maker { fn make() -> Int }
+struct Plain: Maker { fn make() -> Int { return 1 } }
+struct FromLater: Maker { fn make() -> Int { return later + middle } }
+fn made(_ maker: any Maker) -> Int { return maker.make() }
+let first: Int[] = [made(Plain()), 2]
+let middle: Int = later + 1
+let later: Int = first[0] + 2 - first[1] + 1 + first.count
+
+fn main() {
+    print("AGlobalReadingALaterOneIsSetAfterIt: \(total)")
+    print("WhatAFunctionReadsIsSetBeforeTheGlobalThatCallsIt: \(offsetTotal) \(Config.extra)")
+    print("AnObjectsFieldsInitialValuesCountAsItsInitialisers: \(greeter.text)")
+    print("AClosureAStaticOnlyStoresDoesNotNeedIt: \(Owner.key.changed(21))")
+    print("WhatAClosureMayReadIsSetBeforeTheGlobalThatMakesIt: \(applied)")
+    print("WhatACallMayReadDoesNotComeBeforeWhatItSurelyReads: \(first) \(later - 1) \(made(FromLater()) - 2)")
+}
+
+//=== two-globals-that-read-each-other
+//@ run: dump sil
+//@ view: claims
+// TwoGlobalsThatReadEachOtherAreAnError: one S3411, "the initial values of
+// 'a' and 'b' need each other, so none can be set first: 'a' reads 'b' and
+// 'b' reads 'a' through 'twice()'".
+module M
+let a: Int = b + 1   //! S3411 the initial values of 'a' and 'b' need each other, so none can be set first: 'a' reads 'b' and 'b' reads 'a' through 'twice()'
+let b: Int = twice()
+fn twice() -> Int { return a * 2 }
+fn main() { print(a) }
+
+//=== a-static-that-needs-itself
+//@ run: dump sil
+//@ view: claims
+// AStaticThatNeedsItselfIsAnError: one S3411, "the initial value of 'S.n'
+// needs itself: 'S.n' reads 'S.n' through 'again()'".
+module M
+struct S { static let n: Int = again() }   //! S3411 the initial value of 'S.n' needs itself: 'S.n' reads 'S.n' through 'again()'
+fn again() -> Int { return S.n }
+fn main() { print(S.n) }
+
+//=== a-closure-called-in-place
+//@ run: dump sil
+//@ view: claims
+// AClosureCalledInPlaceStillNeedsWhatItReads: a closure literal called where
+// it is made runs with the initial value: one S3411.
+module M
+struct S { static let n: Int = (() => S.n + 1)() }   //! S3411
+fn main() { print(S.n) }
+
+//=== a-check-without-an-entry-point-a-stored-closure
+//@ run: check
+//@ check: clean
+// ACheckReportsWhatABuildDoesWithoutAnEntryPoint (#470): a check, with no
+// entry point to set the globals up, says what a build does: a closure a
+// static only stores is no cycle (no S3411) ...
+module M
+final class Key {
+    let changed: (Int) -> Int
+    init(changed: @escaping (Int) -> Int) { self.changed = changed }
+}
+final class Owner {
+    static let key: Key = Key(changed: (value: Int) => Owner.twice(value))
+    static fn twice(_ value: Int) -> Int { return Owner.key === Owner.key ? value * 2 : 0 }
+}
+
+//=== a-check-without-an-entry-point-a-cycle
+//@ run: check
+//@ view: claims
+// ... and a static that needs itself is one S3411, "the initial value of
+// 'S.n' needs itself: 'S.n' reads 'S.n' through 'again()'".
+module M
+struct S { static let n: Int = again() }   //! S3411 the initial value of 'S.n' needs itself: 'S.n' reads 'S.n' through 'again()'
+fn again() -> Int { return S.n }

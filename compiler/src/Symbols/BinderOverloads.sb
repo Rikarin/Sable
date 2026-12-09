@@ -1,0 +1,2091 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Binder.cs: overload resolution. Which of a call's
+// candidates fits its arguments best (ResolveOverload, Score), how the
+// arguments line up with each one's parameters (Align), what a generic
+// one's type arguments are (Infer), and how two that fit equally well are
+// told apart (MoreSpecific, RequirementAndDefault, ReadOnlyOfTwo,
+// ByAwaiting).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What an overload is resolved for: a call, or a subscript read or stored through.
+enum SubscriptUse {
+    None
+    Read
+    Store
+}
+
+/// The type a call opens a 'Type' argument as for a callee's type parameter.
+struct OpenedTypeEntry {
+    let argument: BoundExpression
+    let parameter: TypeParameterSymbol
+    let opened: TypeParameterSymbol
+
+    init(_ argument: BoundExpression, _ parameter: TypeParameterSymbol, _ opened: TypeParameterSymbol) {
+        self.argument = argument
+        self.parameter = parameter
+        self.opened = opened
+    }
+}
+
+extension Binder {
+    // -----------------------------------------------------------------------
+    // Two candidates that fit alike
+    // -----------------------------------------------------------------------
+
+    /// The type a function is declared on, or the one its extension extends.
+    static fn declaringTypeOf(_ function: FunctionSymbol) -> NamedTypeSymbol? {
+        if let declaredIn = function.containingSymbol as? ExtensionSymbol {
+            return declaredIn.extendedType.originalDefinition
+        }
+
+        if let type = function.containingSymbol as? NamedTypeSymbol {
+            return type.originalDefinition
+        }
+
+        return none
+    }
+
+    /// Of two methods that fit a call equally well, the one declared closer
+    /// to the type: on the type (or the array) itself rather than in a
+    /// protocol's extension, or in a protocol refining the other's. None
+    /// when neither is.
+    static fn moreSpecific(_ first: FunctionSymbol, _ second: FunctionSymbol) -> FunctionSymbol? {
+        guard let a = Binder.declaringTypeOf(first), let b = Binder.declaringTypeOf(second) else {
+            return none
+        }
+
+        // Of two extensions of one type, the one that says what a type
+        // parameter is over one that only says what it conforms to:
+        // 'extension Tensor where T == F32' over 'where T: Numeric', as
+        // the one for F32 is the one written for it.
+        if a === b {
+            let aPins = (first.containingSymbol as? ExtensionSymbol).map { !$0.sameTypeRequirements.isEmpty } ?? false
+            let bPins = (second.containingSymbol as? ExtensionSymbol).map { !$0.sameTypeRequirements.isEmpty } ?? false
+            if aPins == bPins {
+                return none
+            }
+
+            return aPins ? first : second
+        }
+
+        // Of two array extensions of the same kind, the one for an element
+        // type of its own over the one for any: 'extension U8[:]' over
+        // 'extension<Element> Element[:]', as a byte array's own search
+        // is faster than the generic one.
+        if let arrayA = a.extendedArray, let arrayB = b.extendedArray, arrayA.arrayKind == arrayB.arrayKind {
+            let aGeneric = arrayA.elementType is TypeParameterSymbol
+            let bGeneric = arrayB.elementType is TypeParameterSymbol
+            if aGeneric != bGeneric {
+                return aGeneric ? second : first
+            }
+
+            // And of two for any element, the one that asks more of it:
+            // 'extension<Element: SIMDScalar> Element[:]' over
+            // 'extension<Element: Equatable> Element[:]', as SIMDScalar
+            // refines Comparable and so Equatable.
+            if aGeneric {
+                let elementA = arrayA.elementType as! TypeParameterSymbol
+                let elementB = arrayB.elementType as! TypeParameterSymbol
+                let aImplies = Binder.implies(elementA, elementB)
+                let bImplies = Binder.implies(elementB, elementA)
+                if aImplies == bImplies {
+                    return none
+                }
+
+                return aImplies ? first : second
+            }
+        }
+
+        let aIsProtocol = a.typeKind == .Protocol
+        let bIsProtocol = b.typeKind == .Protocol
+        if aIsProtocol != bIsProtocol {
+            return aIsProtocol ? second : first
+        }
+
+        if !aIsProtocol {
+            return none
+        }
+
+        if Binder.refines(a, b) {
+            return first
+        }
+
+        if Binder.refines(b, a) {
+            return second
+        }
+
+        return none
+    }
+
+    static fn refines(_ proto: NamedTypeSymbol, _ other: NamedTypeSymbol) -> Bool {
+        return AssociatedTypes.refinedProtocols(proto).contains(where: { $0 === other })
+    }
+
+    /// Whether whatever meets the one parameter's constraints meets the other's.
+    static fn implies(_ one: TypeParameterSymbol, _ other: TypeParameterSymbol) -> Bool {
+        var met: NamedTypeSymbol[>..] = []
+        for part in Binder.constraintParts(one) {
+            if let named = part as? NamedTypeSymbol {
+                met.append(named)
+            }
+        }
+
+        for wanted in Binder.constraintParts(other) {
+            var fits = false
+            for has in met {
+                if has.equals(wanted) {
+                    fits = true
+                } else if let named = wanted as? NamedTypeSymbol, Binder.refines(has, named) {
+                    fits = true
+                }
+            }
+
+            if !fits {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn constraintParts(_ parameter: TypeParameterSymbol) -> TypeSymbol[>..] {
+        var parts: TypeSymbol[>..] = []
+        for constraint in parameter.constraints {
+            for part in CompositionTypeSymbol.partsOf(constraint) {
+                parts.append(part)
+            }
+        }
+
+        return parts
+    }
+
+    /// Added to a read-only subscript's cost where it is stored through, so
+    /// that any that fits and can store wins.
+    static var readOnlySubscriptCost: Int => 1 << 20
+
+    /// What an argument whose shape alone the parameter's type cannot be
+    /// costs: more than any conversion, so another overload that takes it
+    /// wins.
+    static var misshapenArgumentCost: Int => 1 << 16
+
+    /// A struct, a class, a union, an enum or a builtin type.
+    static fn isValueKind(_ kind: TypeKind) -> Bool {
+        return kind == .Struct || kind == .Class || kind == .Union || kind == .Enum || kind == .Builtin
+    }
+
+    /// True for an argument that waits for its parameter's type and could
+    /// not be bound to it whatever is in it: an array literal where a
+    /// struct, a class, a union or a builtin type as String is wanted, a
+    /// dictionary literal where a value that is no dictionary is, a leading
+    /// dot where an array is, or where the type has no member of its name.
+    /// 'on([.Interrupt, .Quit])' means the 'on' that takes an array, and
+    /// 'on(.Interrupt)' the other; '.decimal' is of the one whose type has
+    /// a 'decimal'.
+    fn isMisshapen(_ given: ExpressionSyntax?, _ wanted: TypeSymbol) -> Bool {
+        guard let start = given else {
+            return false
+        }
+
+        var argument = start
+        while let parenthesized = ParenthesizedExpressionSyntax.cast(argument.node) {
+            argument = parenthesized.expression
+        }
+
+        var type = Binder.expand(wanted)
+        while let optional = type as? OptionalTypeSymbol {
+            // '.Some(x)' and '.None' are any optional's.
+            if ArrayExpressionSyntax.cast(argument.node) == none {
+                var called = argument
+                if let invocation = InvocationExpressionSyntax.cast(argument.node), ImplicitMemberAccessExpressionSyntax.cast(invocation.expression.node) != none {
+                    called = invocation.expression
+                }
+
+                if let member = ImplicitMemberAccessExpressionSyntax.cast(called.node), let name = IdentifierNameSyntax.cast(member.name.node),
+                    name.identifier.text == "Some" || name.identifier.text == "None" {
+                    return false
+                }
+            }
+
+            type = Binder.expand(optional.underlyingType)
+        }
+
+        let node = argument.node
+        if ArrayExpressionSyntax.cast(node) != none {
+            guard let named = type as? NamedTypeSymbol else {
+                return false
+            }
+
+            return !named.isFlags && Binder.isValueKind(named.typeKind)
+        }
+
+        if DictionaryExpressionSyntax.cast(node) != none {
+            if (type as? ArrayTypeSymbol) != none || (type as? FunctionTypeSymbol) != none || (type as? TupleTypeSymbol) != none {
+                return true
+            }
+
+            guard let named = type as? NamedTypeSymbol else {
+                return false
+            }
+
+            return Binder.isValueKind(named.typeKind) && !core.isDictionary(named)
+        }
+
+        if let member = ImplicitMemberAccessExpressionSyntax.cast(node) {
+            return lacksMember(member, type)
+        }
+
+        if let invocation = InvocationExpressionSyntax.cast(node), let member = ImplicitMemberAccessExpressionSyntax.cast(invocation.expression.node) {
+            return lacksMember(member, type)
+        }
+
+        // A closure that names more or fewer parameters than the function
+        // has is for an overload that has as many.
+        if let closure = ClosureExpressionSyntax.cast(node) {
+            guard let function = type as? FunctionTypeSymbol else {
+                return false
+            }
+
+            return closure.signature.parameters.count != function.parameterTypes.count
+        }
+
+        if let brace = BraceClosureExpressionSyntax.cast(node), let header = brace.header {
+            guard let function = type as? FunctionTypeSymbol else {
+                return false
+            }
+
+            return header.parameters.count != function.parameterTypes.count
+        }
+
+        return false
+    }
+
+    fn lacksMember(_ member: ImplicitMemberAccessExpressionSyntax, _ type: TypeSymbol?) -> Bool {
+        if (type as? ArrayTypeSymbol) != none {
+            return true
+        }
+
+        guard let named = type as? NamedTypeSymbol, Binder.isValueKind(named.typeKind), let name = ExpressionSyntax.cast(member.name.node).flatMap({ Binder.calleeName($0) }), !name.isEmpty else {
+            return false
+        }
+
+        return !Binder.hasMember(named, name) && lookupMemberOfKind(named, name, instance: false) == none
+    }
+
+    static fn hasMember(_ type: TypeSymbol?, _ name: String) -> Bool {
+        guard let named = type as? NamedTypeSymbol else {
+            return false
+        }
+
+        return !named.members(named: name).isEmpty
+    }
+
+    /// Of two subscripts, the one with no setter, when the other has one;
+    /// none when both or neither do.
+    static fn readOnlyOfTwo(_ first: FunctionSymbol, _ second: FunctionSymbol) -> FunctionSymbol? {
+        let firstStores = first.hasSetter
+        let secondStores = second.hasSetter
+        if !firstStores && secondStores {
+            return first
+        }
+
+        if firstStores && !secondStores {
+            return second
+        }
+
+        return none
+    }
+
+    /// Of two overloads that differ in whether a closure's parameter is
+    /// async, the one the closure is written for: the async one when it
+    /// awaits. None when they do not differ so.
+    static fn byAwaiting(_ first: FunctionSymbol, _ second: FunctionSymbol, _ arguments: BoundExpression[>..], _ labels: String?[>..]) -> FunctionSymbol? {
+        let firstSlots = Binder.align(first, labels, arguments.count)
+        let secondSlots = Binder.align(second, labels, arguments.count)
+        for i in 0..<arguments.count {
+            guard arguments[i] is BoundUnboundClosure, let syntax = ExpressionSyntax.cast(arguments[i].syntax) else {
+                continue
+            }
+
+            let written = Binder.unparenthesised(syntax)
+            guard ClosureExpressionSyntax.cast(written.node) != none || BraceClosureExpressionSyntax.cast(written.node) != none,
+                let a = Binder.takenBy(first, firstSlots[i]),
+                let b = Binder.takenBy(second, secondSlots[i]),
+                a.isAsync != b.isAsync else {
+                continue
+            }
+
+            return a.isAsync == Binder.awaits(written.node) ? first : second
+        }
+
+        return none
+    }
+
+    static fn takenBy(_ function: FunctionSymbol, _ slot: Int) -> FunctionTypeSymbol? {
+        return slot < function.parameters.count ? function.parameters[slot].type as? FunctionTypeSymbol : none
+    }
+
+    /// What a closure within it awaits is that closure's.
+    static fn awaits(_ node: SyntaxNode) -> Bool {
+        for child in node.children {
+            var found = false
+            match child {
+                case .Node(let inner)  => found = ClosureExpressionSyntax.cast(inner) == none && BraceClosureExpressionSyntax.cast(inner) == none && Binder.awaits(inner)
+                case .Token(let token) => found = token.kind == SableKind.AwaitKeyword.raw
+                default                => found = false
+            }
+
+            if found {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// What a protocol's requirement is declared on, or its default's
+    /// extension extends.
+    static fn requirementOwner(_ function: FunctionSymbol) -> Symbol? {
+        if let declaredIn = function.containingSymbol as? ExtensionSymbol {
+            return declaredIn.extendedType
+        }
+
+        return function.containingSymbol
+    }
+
+    static fn requirementAndDefault(_ first: FunctionSymbol, _ second: FunctionSymbol) -> FunctionSymbol? {
+        let firstInExtension = first.containingSymbol is ExtensionSymbol
+        let secondInExtension = second.containingSymbol is ExtensionSymbol
+        guard let proto = Binder.requirementOwner(first) as? NamedTypeSymbol, proto.typeKind == .Protocol,
+            let other = Binder.requirementOwner(second), other === proto,
+            first.parameters.count == second.parameters.count,
+            first.typeParameters.count == second.typeParameters.count,
+            firstInExtension != secondInExtension else {
+            return none
+        }
+
+        // A generic requirement and its default each have parameters of
+        // their own: 'replaceSubrange<C>' is the same method under either's C.
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for i in 0..<second.typeParameters.count {
+            map[second.typeParameters[i]] = first.typeParameters[i]
+        }
+
+        let renamed = TypeSubstitution(map)
+        for i in 0..<first.parameters.count {
+            if !first.parameters[i].type.equals(renamed.apply(second.parameters[i].type)) {
+                return none
+            }
+        }
+
+        return firstInExtension ? second : first
+    }
+
+    // -----------------------------------------------------------------------
+    // Arguments and parameters
+    // -----------------------------------------------------------------------
+
+    /// The parameter the argument at 'index' is passed to, a variadic one's
+    /// for each of its elements.
+    static fn parameterFor(_ function: FunctionSymbol, _ slots: Int[>..], _ index: Int) -> ParameterSymbol? {
+        let parameters = function.parameters
+        if index < slots.count && slots[index] < parameters.count {
+            return parameters[slots[index]]
+        }
+
+        if parameters.count > 0 && parameters[parameters.count - 1].isVariadic {
+            return parameters[parameters.count - 1]
+        }
+
+        return none
+    }
+
+    /// What an argument is written as, for the parameter it is passed to:
+    /// the 'T' an '@autoclosure () -> T' wraps, unless it is already the
+    /// closure made of it.
+    static fn argumentTypeFor(_ parameter: ParameterSymbol, _ wanted: TypeSymbol, _ argument: BoundExpression) -> TypeSymbol {
+        let madeAlready = (argument as? BoundClosure).map { $0.isAutoclosure } ?? false
+        if parameter.isAutoclosure && !madeAlready, let deferred = wanted as? FunctionTypeSymbol, deferred.parameterTypes.isEmpty {
+            return deferred.returnType
+        }
+
+        return wanted
+    }
+
+    /// The field a synthesised memberwise initialiser's parameter stands
+    /// for, when that field has an initial value to default to.
+    static fn memberwiseField(_ parameter: ParameterSymbol) -> FieldSymbol? {
+        guard parameter.hasDefaultValue, parameter.isSynthesized, let function = parameter.containingSymbol as? FunctionSymbol,
+            function.functionKind == .Initializer, function.isSynthesized, let type = function.containingSymbol as? NamedTypeSymbol else {
+            return none
+        }
+
+        for member in type.members(named: parameter.name) {
+            if let field = member as? FieldSymbol, field.hasInitializer {
+                return field
+            }
+        }
+
+        return none
+    }
+
+    /// An argument not bound yet that does not fit a parameter of the
+    /// type wanted by its shape alone: what it is, or none.
+    static fn shapeMismatch(_ argument: ExpressionSyntax, _ wanted: TypeSymbol) -> String? {
+        let target = (wanted as? OptionalTypeSymbol)?.underlyingType ?? wanted
+        let node = Binder.unparenthesised(argument).node
+        if ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none {
+            if let named = target as? NamedTypeSymbol, named.typeKind != .Protocol {
+                return "a closure"
+            }
+
+            if target is TupleTypeSymbol || target is ArrayTypeSymbol || Binder.asksForMembers(target) {
+                return "a closure"
+            }
+
+            return none
+        }
+
+        if ImplicitMemberAccessExpressionSyntax.cast(node) != none || Binder.callsImplicitMember(node) {
+            return target is FunctionTypeSymbol ? "an implicit member, which no function type has" : none
+        }
+
+        if KeyPathExpressionSyntax.cast(node) != none {
+            if let named = target as? NamedTypeSymbol, named.typeKind != .Protocol, named.name != "KeyPath" {
+                return "a key path"
+            }
+
+            return target is TupleTypeSymbol || target is ArrayTypeSymbol ? "a key path" : none
+        }
+
+        if DictionaryExpressionSyntax.cast(node) != none {
+            return target is FunctionTypeSymbol || target is TupleTypeSymbol || target is ArrayTypeSymbol ? "a dictionary" : none
+        }
+
+        return none
+    }
+
+    /// An existential of a protocol that requires something: no function
+    /// type has the members.
+    static fn asksForMembers(_ type: TypeSymbol) -> Bool {
+        guard let existential = type as? ExistentialTypeSymbol else {
+            return false
+        }
+
+        for part in CompositionTypeSymbol.partsOf(existential.constraint) {
+            if let named = part as? NamedTypeSymbol, named.members.contains(where: { $0.containingSymbol is NamedTypeSymbol }) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// '.f(x)': a call of an implicit member.
+    static fn callsImplicitMember(_ node: SyntaxNode) -> Bool {
+        guard let invocation = InvocationExpressionSyntax.cast(node) else {
+            return false
+        }
+
+        return ImplicitMemberAccessExpressionSyntax.cast(invocation.expression.node) != none
+    }
+
+    /// An argument whose error type only stands in until a candidate types
+    /// it: a closure not bound yet, or a tuple whose only errors are
+    /// 'none's and '[]'s, as in '("a", none)'. It is no error of its own.
+    static fn waitsForItsType(_ argument: BoundExpression) -> Bool {
+        if argument is BoundUnboundClosure {
+            return true
+        }
+
+        if argument is BoundLiteral {
+            guard let syntax = ExpressionSyntax.cast(argument.syntax) else {
+                return false
+            }
+
+            return Binder.isNoneSyntax(syntax)
+        }
+
+        if let tuple = argument as? BoundTuple {
+            return tuple.elements.allSatisfy({ !TypeSubstitution.containsError($0.type) || Binder.waitsForItsType($0) })
+        }
+
+        if let array = argument as? BoundArray, array.elements.isEmpty, ArrayExpressionSyntax.cast(array.syntax) != none {
+            return true
+        }
+
+        return false
+    }
+
+    /// Whether a call's array literal, each element converted, is an array
+    /// of an existential, an optional, a class or a tuple of one: '[1, "a"]'
+    /// an '(any Any)[]', '[a, b]' a 'G?[]', '[circle, square]' a 'Shape[]',
+    /// '[("uv", float2)]' a '(String, TypeSymbol)[]'.
+    fn fitsBoxed(_ argument: BoundExpression, _ target: TypeSymbol) -> Bool {
+        guard let array = argument as? BoundArray, let written = array.asWritten, !written.isEmpty, let element = Binder.boxedElement(target) else {
+            return false
+        }
+
+        for each in written {
+            var fits = false
+            if each is BoundArray && Binder.boxedElement(element) != none {
+                fits = fitsBoxed(each, element)
+            } else if TypeSubstitution.containsError(each.type) {
+                // Its error has been reported, but for a literal's of no one type.
+                fits = !(each is BoundArray)
+            } else {
+                fits = conversions.classify(each.type, element, Binder.isLiteral(each)) != none || writtenTuple(each, element) != none
+            }
+
+            if !fits {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The element type of an array of an existential, of an optional, of
+    /// a class, of a tuple of one, or of such arrays: what an argument's
+    /// literal is converted to element by element.
+    static fn boxedElement(_ target: TypeSymbol) -> TypeSymbol? {
+        let unwrapped = (target as? OptionalTypeSymbol)?.underlyingType ?? target
+        guard let array = unwrapped as? ArrayTypeSymbol else {
+            return none
+        }
+
+        let element = array.elementType
+        return Binder.widens(element) || Binder.boxedElement(element) != none ? element : none
+    }
+
+    /// An element type that values of other types become, each by a
+    /// conversion of its own: an existential, an optional, a class, or a
+    /// tuple of one.
+    static fn widens(_ element: TypeSymbol) -> Bool {
+        if element is ExistentialTypeSymbol || element is OptionalTypeSymbol {
+            return true
+        }
+
+        if let named = element as? NamedTypeSymbol, named.typeKind == .Class || named.typeKind == .Actor {
+            return true
+        }
+
+        if let tuple = element as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { Binder.widens($0) })
+        }
+
+        return false
+    }
+
+    /// A tuple literal's elements, where each converts to its own element
+    /// of a tuple type though the tuple does not: '("uv", float2)' for a
+    /// '(String, TypeSymbol)'. None for anything else.
+    fn writtenTuple(_ expression: BoundExpression, _ target: TypeSymbol) -> TypeSymbol[>..]? {
+        guard let tuple = expression as? BoundTuple, TupleExpressionSyntax.cast(tuple.syntax) != none, let tupleType = Binder.expand(target) as? TupleTypeSymbol else {
+            return none
+        }
+
+        let parts = tupleType.elementTypes
+        if parts.count != tuple.elements.count || !Binder.sameLabels(tuple.type as? TupleTypeSymbol, tupleType) {
+            return none
+        }
+
+        for element in tuple.elements {
+            if TypeSubstitution.containsError(element.type) {
+                return none
+            }
+        }
+
+        for k in 0..<parts.count {
+            let element = tuple.elements[k]
+            if conversions.classify(element.type, parts[k], Binder.isLiteral(element)) == none && writtenTuple(element, parts[k]) == none {
+                return none
+            }
+        }
+
+        return parts
+    }
+
+    /// What a tuple literal taken element by element (writtenTuple) costs
+    /// a call: its elements' conversions together.
+    /// Whether a tuple literal's labels are the wanted tuple's, where both
+    /// name an element: '(x: 1, y: 2)' is no '(a: Int, b: Int)'.
+    static fn sameLabels(_ written: TupleTypeSymbol?, _ wanted: TupleTypeSymbol) -> Bool {
+        guard let written = written else {
+            return true
+        }
+
+        var k = 0
+        while k < written.elementNames.count && k < wanted.elementNames.count {
+            if let a = written.elementNames[k], let b = wanted.elementNames[k], a != b {
+                return false
+            }
+
+            k += 1
+        }
+
+        return true
+    }
+
+    fn writtenTupleCost(_ tuple: BoundTuple, _ parts: TypeSymbol[>..]) -> Int {
+        var cost = 0
+        for k in 0..<parts.count {
+            let element = tuple.elements[k]
+            if let kind = conversions.classify(element.type, parts[k], Binder.isLiteral(element)) {
+                cost += Conversions.cost(kind)
+            } else if let inner = element as? BoundTuple, let innerParts = writtenTuple(inner, parts[k]) {
+                cost += writtenTupleCost(inner, innerParts)
+            }
+        }
+
+        return cost
+    }
+
+    /// A key path type's root and value.
+    fn keyPathArguments(_ type: TypeSymbol?) -> (root: TypeSymbol, value: TypeSymbol)? {
+        let unwrapped = (type as? OptionalTypeSymbol)?.underlyingType ?? type
+        guard let named = Binder.expand(unwrapped) as? NamedTypeSymbol, named.typeArguments.count == 2, let keyPath = core.keyPath, named.originalDefinition === keyPath else {
+            return none
+        }
+
+        return (root: named.typeArguments[0], value: named.typeArguments[1])
+    }
+
+    // -----------------------------------------------------------------------
+    // Inference
+    // -----------------------------------------------------------------------
+
+    /// Works out a generic function's type arguments from the call.
+    ///
+    /// What a numeric literal says is weakest: it fits many types, so it
+    /// only decides a parameter nothing else did. First the other
+    /// arguments, then the type the context wants back — 'let r: I8[>..] =
+    /// wrap(3)' makes T an I8 — and only then the literals, where a float
+    /// among them wins over an integer: 'pick(1, 2.5)' is a pick of F64s.
+    fn infer(_ function: FunctionSymbol, _ arguments: BoundExpression[>..], _ labels: String?[>..], _ outer: TypeSubstitution, expectedType: TypeSymbol? = none) -> TypeSubstitution {
+        var inferrable: TypeParameterSymbol[>..] = []
+        for parameter in function.typeParameters {
+            inferrable.append(parameter)
+        }
+
+        for parameter in ownerTypeParameters {
+            inferrable.append(parameter)
+        }
+
+        if inferrable.isEmpty {
+            return TypeSubstitution.empty
+        }
+
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        let slots = Binder.align(function, labels, arguments.count)
+        var literalWanted: TypeSymbol[>..] = []
+        var literalArguments: BoundExpression[>..] = []
+        for i in 0..<arguments.count {
+            if slots[i] >= function.parameters.count {
+                break
+            }
+
+            let parameter = function.parameters[slots[i]]
+            var wanted = Binder.argumentTypeFor(parameter, outer.apply(parameter.type), arguments[i])
+            // Each of a variadic parameter's arguments is one of its elements.
+            if parameter.isVariadic, let variadic = wanted as? ArrayTypeSymbol {
+                wanted = variadic.elementType
+            }
+
+            if isNumericLiteral(arguments[i]) {
+                literalWanted.append(wanted)
+                literalArguments.append(arguments[i])
+                continue
+            }
+
+            // A tuple literal's elements, each as an argument of its own.
+            if let tuple = arguments[i] as? BoundTuple, let tupleType = wanted as? TupleTypeSymbol, tupleType.elementTypes.count == tuple.elements.count {
+                let parts = tupleType.elementTypes
+                for k in 0..<tuple.elements.count {
+                    if isNumericLiteral(tuple.elements[k]) {
+                        literalWanted.append(parts[k])
+                        literalArguments.append(tuple.elements[k])
+                    } else {
+                        _ = TypeSubstitution.unify(parts[k], said(tuple.elements[k].type, inferrable), inferrable, &map)
+                    }
+                }
+
+                continue
+            }
+
+            _ = TypeSubstitution.unify(wanted, said(Binder.adaptForInference(wanted, arguments[i]), inferrable), inferrable, &map)
+        }
+
+        // A 'Type' given for a 'T.Type' that nothing else settles opens it:
+        // T is the type the value holds at run time (SYNTAX.md "Opening a type").
+        for i in 0..<arguments.count {
+            if i < slots.count && slots[i] < function.parameters.count,
+                let metatype = outer.apply(function.parameters[slots[i]].type) as? MetatypeTypeSymbol,
+                let opening = metatype.instanceType as? TypeParameterSymbol,
+                function.typeParameters.contains(where: { $0 === opening }), map[opening] == none {
+                let held = Binder.decayed(function.parameters[slots[i]].type, arguments[i].type)
+                if held.equals(core.type) || (held as? ExistentialTypeSymbol)?.metatypeOf != none {
+                    map[opening] = openedType(arguments[i], opening)
+                }
+            }
+        }
+
+        if let expected = expectedType, Binder.anyUnsettled(inferrable, map) {
+            inferFromContext(outer.apply(function.returnType), expected, inferrable, &map)
+        }
+
+        Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
+        Binder.inferFromConformances(function, outer, inferrable, &map)
+
+        for j in 0..<literalWanted.count {
+            let wanted = literalWanted[j]
+            let argument = literalArguments[j]
+            // A float literal where an integer one decided: both are floats.
+            if let parameter = wanted as? TypeParameterSymbol, let earlier = map[parameter],
+                earlier.equals(core.int), argument.type.equals(core.f64),
+                Binder.hasOtherLiteral(literalWanted, literalArguments, wanted, argument) {
+                map[parameter] = core.f64
+                continue
+            }
+
+            _ = TypeSubstitution.unify(wanted, argument.type, inferrable, &map)
+        }
+
+        // What only a literal settled says the rest: 'init(each a: A) where
+        // B == A[>..]' of 'Two(each: 8)'.
+        if literalWanted.count > 0 && Binder.anyUnsettled(inferrable, map) {
+            Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
+        }
+
+        // 'apply { 7 }' for 'apply<T, E>(_ f: () throws(E) -> T)': a closure
+        // that cannot throw throws nothing, so E is Never.
+        for i in 0..<arguments.count {
+            if i < slots.count && slots[i] < function.parameters.count,
+                let functionType = outer.apply(function.parameters[slots[i]].type) as? FunctionTypeSymbol,
+                let thrown = functionType.thrownType as? TypeParameterSymbol,
+                inferrable.contains(where: { $0 === thrown }), map[thrown] == none,
+                let adapted = Binder.adaptForInference(function.parameters[slots[i]].type, arguments[i]) as? FunctionTypeSymbol,
+                adapted.thrownType == none {
+                map[thrown] = core.never
+            }
+        }
+
+        return TypeSubstitution(map)
+    }
+
+    /// Whether any of 'inferrable' is not settled in 'map' yet.
+    static fn anyUnsettled(_ inferrable: TypeParameterSymbol[>..], _ map: Dictionary<TypeParameterSymbol, TypeSymbol>) -> Bool {
+        for parameter in inferrable {
+            if map[parameter] == none {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether another literal than 'argument' is passed for 'wanted'.
+    static fn hasOtherLiteral(_ wanted: TypeSymbol[>..], _ arguments: BoundExpression[>..], _ parameter: TypeSymbol, _ argument: BoundExpression) -> Bool {
+        for k in 0..<wanted.count {
+            if wanted[k] === parameter && arguments[k] !== argument {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    fn isNumericLiteral(_ expression: BoundExpression) -> Bool {
+        guard expression is BoundLiteral else {
+            return false
+        }
+
+        return expression.type.equals(core.int) || expression.type.equals(core.f64)
+    }
+
+    /// An argument's type as inference should see it.
+    ///
+    /// An array literal's storage kind comes from the context, so it must
+    /// not be the thing that stops a parameter being inferred. A named
+    /// function passed where a function is wanted, 'map(xs, dbl)', is the
+    /// one overload of that shape, as a function type.
+    static fn adaptForInference(_ parameter: TypeSymbol, _ argument: BoundExpression) -> TypeSymbol {
+        if let wanted = parameter as? ArrayTypeSymbol, let array = argument as? BoundArray, let actual = array.type as? ArrayTypeSymbol, actual.arrayKind != wanted.arrayKind {
+            return ArrayTypeSymbol(actual.elementType, wanted.arrayKind)
+        }
+
+        if let function = parameter as? FunctionTypeSymbol, let group = argument as? BoundFunctionGroup {
+            let fitting = group.candidates.filter { $0.typeParameters.isEmpty && $0.parameters.count == function.parameterTypes.count }
+            if fitting.count == 1 {
+                return Binder.apply(fitting[0].functionType, group.substitution ?? TypeSubstitution.empty)
+            }
+        }
+
+        // 'keep(compare)' for 'keep<F>(_ f: F)': the one function named says what F is.
+        if parameter is TypeParameterSymbol, let only = argument as? BoundFunctionGroup, only.candidates.count == 1, only.candidates[0].typeParameters.isEmpty {
+            return Binder.apply(only.candidates[0].functionType, only.substitution ?? TypeSubstitution.empty)
+        }
+
+        return Binder.decayed(parameter, argument.type)
+    }
+
+    /// A function type with a substitution applied, keeping which of its
+    /// parameters are 'inout' and '@escaping'.
+    static fn apply(_ type: FunctionTypeSymbol, _ substitution: TypeSubstitution) -> FunctionTypeSymbol {
+        if substitution.isEmpty {
+            return type
+        }
+
+        let made = FunctionTypeSymbol(
+            substitution.applyAll(type.parameterTypes),
+            substitution.apply(type.returnType),
+            isAsync: type.isAsync,
+            thrownType: type.thrownType.map { substitution.apply($0) }
+        )
+        made.inOutParameters = type.inOutParameters
+        made.escapingParameters = type.escapingParameters
+        return made
+    }
+
+    /// A reference passed where a value is wanted is the value it refers
+    /// to: 'show(choose(s))', with 'choose' giving a 'String&', makes
+    /// 'show<T>' a 'show<String>', as passing to a 'String' parameter would
+    /// read the string. Only a 'T&' parameter takes the reference itself.
+    static fn decayed(_ parameter: TypeSymbol, _ argument: TypeSymbol) -> TypeSymbol {
+        if let reference = argument as? ReferenceTypeSymbol, reference.relativeWidth == none, !(parameter is ReferenceTypeSymbol) {
+            return reference.referencedType
+        }
+
+        return argument
+    }
+
+    /// What a type says where 'inferrable' are to be inferred: an argument
+    /// bound for a parameter still open — '[]' for a 'T[:]', '{ none }' for
+    /// a '() -> T?' — has the open parameter for its type, which says
+    /// nothing of it, as an error does not. In the function's own body its
+    /// parameters are types like any other, and a call of itself can be
+    /// given them.
+    fn said(_ given: TypeSymbol, _ inferrable: TypeParameterSymbol[>..]) -> TypeSymbol {
+        // What the requirements in force say a type parameter is, it is:
+        // 'self' in 'extension Box where T == F32' is a Box<F32>.
+        let type = conversions.equivalence.canonical(given)
+        var unsaid: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for parameter in inferrable {
+            if TypeSubstitution.mentions(type, parameter) && !isInScope(parameter) {
+                unsaid[parameter] = ErrorTypeSymbol.instance
+            }
+        }
+
+        return unsaid.isEmpty ? type : TypeSubstitution(unsaid).apply(type)
+    }
+
+    /// What an argument's conformance says: 'Rules(validator)', its
+    /// initialiser 'init<V: Validator<T>>(_ v: V)', makes the rules of the
+    /// 'T' its 'V' conforms for.
+    static fn inferFromConformances(
+        _ function: FunctionSymbol,
+        _ outer: TypeSubstitution,
+        _ inferrable: TypeParameterSymbol[>..],
+        _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>
+    ) {
+        for parameter in function.typeParameters {
+            guard let named = map[parameter] as? NamedTypeSymbol else {
+                continue
+            }
+
+            for constraint in parameter.constraints {
+                guard let proto = constraint as? NamedTypeSymbol, proto.isConstructed, proto.typeKind == .Protocol else {
+                    continue
+                }
+
+                let substitution = TypeSubstitution.forType(named)
+                for conformance in named.originalDefinition.baseTypes {
+                    if let base = conformance as? NamedTypeSymbol, base.originalDefinition === proto.originalDefinition {
+                        _ = TypeSubstitution.unify(outer.apply(proto), substitution.apply(base), inferrable, &map)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The type a 'Type' argument is opened as for a callee's type
+    /// parameter: one of its own, with the parameter's constraints,
+    /// standing for whatever type the value holds when the call runs.
+    fn openedType(_ argument: BoundExpression, _ parameter: TypeParameterSymbol) -> TypeParameterSymbol {
+        for entry in openedTypes {
+            if entry.argument === argument && entry.parameter === parameter {
+                return entry.opened
+            }
+        }
+
+        let opened = TypeParameterSymbol(parameter.name, parameter.containingSymbol!, none, parameter.ordinal)
+        opened.openedFrom = parameter
+        opened.constraints = parameter.constraints
+        opened.allowsNoncopyable = parameter.allowsNoncopyable
+        openedTypes.append(OpenedTypeEntry(argument, parameter, opened))
+        return opened
+    }
+
+    /// What a 'where A == B' says of a parameter the arguments left open,
+    /// once the other side is known: 'init<E>(grouping: E[:]) where Value
+    /// == E[>..]' makes Value from E.
+    static fn inferFromSameTypeRequirements(
+        _ function: FunctionSymbol,
+        _ outer: TypeSubstitution,
+        _ inferrable: TypeParameterSymbol[>..],
+        _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>
+    ) {
+        // An initialiser of a constrained extension says as much of the type
+        // it makes: 'Stopwatch()', of 'extension Stopwatch where C ==
+        // MonotonicClock', is a Stopwatch<MonotonicClock>. So does a static
+        // function called through the type named bare.
+        var requirements: SameTypeRequirement[>..] = []
+        for requirement in function.sameTypeRequirements {
+            requirements.append(requirement)
+        }
+
+        if let declaredIn = function.containingSymbol as? ExtensionSymbol, !declaredIn.sameTypeRequirements.isEmpty,
+            function.functionKind == .Initializer || function.isStatic {
+            for requirement in declaredIn.sameTypeRequirements {
+                requirements.append(requirement)
+            }
+        }
+
+        if requirements.isEmpty {
+            return
+        }
+
+        // Each pass may settle what the next needs: 'where A == B, B == E[>..]'.
+        for _ in 0..<requirements.count {
+            let before = map.count
+            for requirement in requirements {
+                let known = Binder.combine(outer, TypeSubstitution(map))
+                let l = known.apply(requirement.left)
+                let r = known.apply(requirement.right)
+                if let lp = l as? TypeParameterSymbol, inferrable.contains(where: { $0 === lp }), map[lp] == none, !Binder.mentionsUnsettled(r, inferrable, map) {
+                    _ = TypeSubstitution.unify(l, r, inferrable, &map)
+                } else if let rp = r as? TypeParameterSymbol, inferrable.contains(where: { $0 === rp }), map[rp] == none, !Binder.mentionsUnsettled(l, inferrable, map) {
+                    _ = TypeSubstitution.unify(r, l, inferrable, &map)
+                } else if Binder.mentionsUnsettled(r, inferrable, map) && !Binder.mentionsUnsettled(l, inferrable, map) {
+                    // 'where S.Element == (Key, Value)': the known side's
+                    // parts are the open side's.
+                    _ = TypeSubstitution.unify(r, l, inferrable, &map)
+                } else if Binder.mentionsUnsettled(l, inferrable, map) && !Binder.mentionsUnsettled(r, inferrable, map) {
+                    _ = TypeSubstitution.unify(l, r, inferrable, &map)
+                }
+            }
+
+            if map.count == before {
+                return
+            }
+        }
+    }
+
+    /// Whether a type still mentions a parameter nothing has settled.
+    static fn mentionsUnsettled(_ type: TypeSymbol, _ inferrable: TypeParameterSymbol[>..], _ map: Dictionary<TypeParameterSymbol, TypeSymbol>) -> Bool {
+        for parameter in inferrable {
+            if map[parameter] == none && TypeSubstitution.mentions(type, parameter) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// What the type the context wants back says of the parameters the
+    /// arguments left open — kept only where it meets their constraints,
+    /// since a context that converts, as an optional does, may ask for a
+    /// type the parameter could never be.
+    fn inferFromContext(
+        _ returnType: TypeSymbol,
+        _ expectedType: TypeSymbol,
+        _ inferrable: TypeParameterSymbol[>..],
+        _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>
+    ) {
+        var fromContext = map
+        if !TypeSubstitution.unify(returnType, expectedType, inferrable, &fromContext) {
+            return
+        }
+
+        for (parameter, type) in fromContext {
+            if map[parameter] != none || type.isError || !satisfiesAll(type, parameter.constraints) {
+                continue
+            }
+
+            map[parameter] = type
+        }
+    }
+
+    /// Whether a type meets every one of the constraints.
+    fn satisfiesAll(_ type: TypeSymbol, _ constraints: TypeSymbol[>..]) -> Bool {
+        for constraint in constraints {
+            if !Conversions.satisfies(type, constraint, conversions.equivalence) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Whether an argument written with a label, or with none, can be a parameter's.
+    static fn labelFits(_ parameter: ParameterSymbol, _ label: String?) -> Bool {
+        guard let written = label else {
+            return parameter.label == none || parameter.label == "_" || parameter.label == parameter.name
+        }
+
+        if written == Binder.trailingClosureLabel {
+            return true
+        }
+
+        return (parameter.label ?? parameter.name) == written
+    }
+
+    /// Whether a call's labels are those of a function's parameters, one for one.
+    static fn labelsFit(_ function: FunctionSymbol, _ labels: String?[>..]) -> Bool {
+        let count = function.parameters.count < labels.count ? function.parameters.count : labels.count
+        for i in 0..<count {
+            if !Binder.labelFits(function.parameters[i], labels[i]) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// What a constrained extension's initialiser, or static function
+    /// called through the type named bare, asks of the type that it does
+    /// not meet, or none where it meets it all or is not known yet. What
+    /// another member's extension asks was checked where it was looked up.
+    fn unmetByOwner(_ function: FunctionSymbol, _ substitution: TypeSubstitution, settled: Bool = false) -> String? {
+        guard let declaredIn = function.containingSymbol as? ExtensionSymbol, declaredIn.isConstrained,
+            function.functionKind == .Initializer || function.isStatic && !ownerTypeParameters.isEmpty else {
+            return none
+        }
+
+        for parameter in ownerTypeParameters {
+            let found = substitution.lookup(parameter)
+            let unsettled = found == none || found.isError
+            if unsettled && !(settled && isInScope(parameter)) {
+                return none
+            }
+        }
+
+        return declaredIn.unmet(substitution, conversions.equivalence)
+    }
+
+    /// How many of a call's arguments leave out a label the parameter each
+    /// is passed to ('align') has.
+    static fn labelsLeftOut(_ function: FunctionSymbol, _ labels: String?[>..]) -> Int {
+        let slots = Binder.align(function, labels, labels.count)
+        var leftOut = 0
+        for i in 0..<slots.count {
+            if labels[i] == none && slots[i] < function.parameters.count && function.parameters[slots[i]].label != "_" {
+                leftOut += 1
+            }
+        }
+
+        return leftOut
+    }
+
+    // -----------------------------------------------------------------------
+    // Choosing an overload
+    // -----------------------------------------------------------------------
+
+    /// The conversion of an argument whose parts take their types from the
+    /// parameter's ('takesParameterType') to the type 'wanted', part by
+    /// part, as binding it again with that type will type them: '(0, 1)'
+    /// for an '(F32, F32)', '(path, .NonZero)' for a '(Path2D, FillRule)',
+    /// '[[0x42]]' for a 'U8[:][:]', 'c ? 0 : 0x11' for a 'U8'. None where it
+    /// is no such argument, or a part does not convert.
+    fn classifyByContext(_ argument: BoundExpression, _ wanted: TypeSymbol) -> ConversionKind? {
+        guard let syntax = ExpressionSyntax.cast(argument.syntax), Binder.takesParameterType(syntax) || isFlagsLiteral(syntax, wanted) else {
+            return none
+        }
+
+        return classifyPart(syntax, wanted)
+    }
+
+    /// An array literal where a '@flags' enum is wanted: its flags,
+    /// together, as '[ShaderStage.Vertex, .Fragment]'.
+    fn isFlagsLiteral(_ syntax: ExpressionSyntax, _ wanted: TypeSymbol) -> Bool {
+        guard let array = ArrayExpressionSyntax.cast(Binder.unparenthesised(syntax).node), array.elements.count > 0, let named = Binder.expand(wanted) as? NamedTypeSymbol else {
+            return false
+        }
+
+        return named.isFlags
+    }
+
+    fn classifyPart(_ written: ExpressionSyntax, _ wanted: TypeSymbol) -> ConversionKind? {
+        let syntax = Binder.unparenthesised(written)
+        let node = syntax.node
+        let target = Binder.expand(wanted)
+        if ImplicitMemberAccessExpressionSyntax.cast(node) != none || Binder.callsImplicitMember(node) {
+            if target == none || (target as? FunctionTypeSymbol) != none || isMisshapen(syntax, wanted) {
+                return none
+            }
+
+            return .LiteralTyping
+        }
+
+        // 'none' is any optional, and nothing else.
+        if let literal = LiteralExpressionSyntax.cast(node), literal.token.kind == SableKind.NoneKeyword.raw {
+            return wanted is OptionalTypeSymbol ? .LiteralTyping : none
+        }
+
+        // Identity where every part is its own type already, a literal's
+        // typing where one is not, and nothing where one does not fit.
+        if let tuple = TupleExpressionSyntax.cast(node), Binder.isTypedByContext(syntax) {
+            guard let tupleType = target as? TupleTypeSymbol, tupleType.elementTypes.count == tuple.elements.count else {
+                return none
+            }
+
+            var kind: ConversionKind = .Identity
+            for k in 0..<tuple.elements.count {
+                guard let each = classifyPart(tuple.elements[k].expression, tupleType.elementTypes[k]) else {
+                    return none
+                }
+
+                if each != .Identity {
+                    kind = .LiteralTyping
+                }
+            }
+
+            return kind
+        }
+
+        // Each flag is one of the enum, and the literal the enum: an
+        // element that names another enum's is for another overload. One
+        // that waited with a leading dot among them has not been bound.
+        if let flagsArray = ArrayExpressionSyntax.cast(node), flagsArray.elements.count > 0, let flags = target as? NamedTypeSymbol, flags.isFlags {
+            for k in 0..<flagsArray.elements.count {
+                let element = flagsArray.elements[k]
+                var part: ConversionKind? = none
+                if Binder.isTypedByContext(element) || bound[element.node] != none {
+                    part = classifyPart(element, flags)
+                } else {
+                    part = conversions.classify(speculate(element, none).type, flags, false)
+                }
+
+                if part == none {
+                    return none
+                }
+            }
+
+            return .LiteralTyping
+        }
+
+        // '[]' is any array, and nothing else.
+        if let empty = ArrayExpressionSyntax.cast(node), empty.elements.isEmpty {
+            if target is ArrayTypeSymbol {
+                return .LiteralTyping
+            }
+
+            if let optional = wanted as? OptionalTypeSymbol, Binder.expand(optional.underlyingType) is ArrayTypeSymbol {
+                return .LiteralTyping
+            }
+
+            return none
+        }
+
+        if let array = ArrayExpressionSyntax.cast(node), array.elements.count > 0, Binder.isTypedByContext(syntax) {
+            guard let arrayType = target as? ArrayTypeSymbol else {
+                return none
+            }
+
+            var kind: ConversionKind = .Identity
+            for k in 0..<array.elements.count {
+                guard let each = classifyPart(array.elements[k], arrayType.elementType) else {
+                    return none
+                }
+
+                if each != .Identity {
+                    kind = .LiteralTyping
+                }
+            }
+
+            return kind
+        }
+
+        if let conditional = ConditionalExpressionSyntax.cast(node) {
+            var erred = false
+            if let earlier = bound[node] as? BoundExpression {
+                erred = earlier.type.isError
+            }
+
+            if Binder.isTypedByContext(syntax) || erred {
+                let whenTrue = classifyPart(conditional.whenTrue, wanted)
+                let whenFalse = classifyPart(conditional.whenFalse, wanted)
+                guard let first = whenTrue, let second = whenFalse else {
+                    return none
+                }
+
+                return first == .Identity && second == .Identity ? .Identity : .LiteralTyping
+            }
+        }
+
+        if let found = bound[node] as? BoundExpression {
+            return conversions.classify(found.type, wanted, Binder.isLiteral(found) || Binder.isLiteralOnly(node))
+        }
+
+        return none
+    }
+
+    /// Picks the overload that fits, preferring the one needing the fewest
+    /// conversions.
+    fn resolveOverload(
+        _ candidates: FunctionSymbol[>..],
+        _ arguments: BoundExpression[>..],
+        _ labels: String?[>..],
+        _ syntax: SyntaxNode,
+        _ outer: TypeSubstitution,
+        use: SubscriptUse = .None
+    ) -> FunctionSymbol? {
+        var best: FunctionSymbol? = none
+        var bestCost = Int.max
+        var bestViews = 0
+        var ambiguous = false
+        var rejectedCandidates: FunctionSymbol[>..] = []
+        var rejectedReasons: String[>..] = []
+        var tied: FunctionSymbol[>..] = []
+
+        for candidate in candidates {
+            guard let scored = score(candidate, arguments, labels, outer) else {
+                rejectedCandidates.append(candidate)
+                rejectedReasons.append(rejection ?? "it does not fit")
+                continue
+            }
+
+            // A subscript stored through must be one that can store: one
+            // with no 'set' is chosen only when none that fits has one, and
+            // is then refused as read-only (BindAssignment).
+            var cost = scored
+            if use == .Store && !candidate.hasSetter {
+                cost += Binder.readOnlySubscriptCost
+            }
+
+            // An array passed to an array's own member as the slice it takes
+            // costs nothing beside a protocol's extension that takes it as any
+            // sequence: 'xs.append(contentsOf: ys)' is the array's, which
+            // copies its elements at once.
+            let views = arrayViews
+            var against = bestCost
+            var own = cost
+            if let current = best {
+                if Binder.isArraysOwn(candidate) && Binder.isProtocols(current) {
+                    own -= views
+                } else if Binder.isArraysOwn(current) && Binder.isProtocols(candidate) {
+                    against -= bestViews
+                }
+            }
+
+            if own < against {
+                best = candidate
+                bestCost = cost
+                bestViews = views
+                ambiguous = false
+                tied = []
+                continue
+            }
+
+            guard own == against, let current = best else {
+                continue
+            }
+
+            // A concrete overload beats one that had to infer a parameter:
+            // 'both(aPoint)' means the one written for Point.
+            if candidate.typeParameters.count < current.typeParameters.count {
+                best = candidate
+                bestCost = cost
+                bestViews = views
+                ambiguous = false
+                tied = []
+                continue
+            }
+
+            if candidate.typeParameters.count > current.typeParameters.count {
+                continue
+            }
+
+            // A protocol's requirement and the default an extension of it
+            // gives are one method: the requirement, which dispatch resolves
+            // to the conforming type's own, or to the default.
+            if let requirement = Binder.requirementAndDefault(current, candidate) {
+                best = requirement
+                continue
+            }
+
+            // The type's own method beats what a protocol's extension gives
+            // every conformer, and a more refined protocol's beats the one
+            // it refines: an array's 'contains(element:)' is the one for it.
+            if let specific = Binder.moreSpecific(current, candidate) {
+                if specific === candidate {
+                    bestCost = cost
+                    bestViews = views
+                }
+
+                best = specific
+                continue
+            }
+
+            // Two subscripts of unrelated protocols' extensions, one of which
+            // can store as well: 'xs[^1]' on an array is RandomAccessCollection's
+            // and MutableCollection's. Either reads the same element; a read
+            // takes the one that only reads, which is written for reading.
+            if use == .Read, let reader = Binder.readOnlyOfTwo(current, candidate) {
+                best = reader
+                continue
+            }
+
+            // 'find(x)' is 'find(_ x: T)', which takes no label, rather than
+            // 'find(at: T)', which lets it be left out.
+            let fewer = Binder.labelsLeftOut(candidate, labels) - Binder.labelsLeftOut(current, labels)
+            if fewer != 0 {
+                if fewer < 0 {
+                    best = candidate
+                    bestCost = cost
+                    bestViews = views
+                    ambiguous = false
+                    tied = []
+                }
+
+                continue
+            }
+
+            // 'measure { work() }' is the overload whose body is synchronous,
+            // 'measure { await work() }' the one whose body is async.
+            if let suspending = Binder.byAwaiting(current, candidate, arguments, labels) {
+                best = suspending
+                continue
+            }
+
+            ambiguous = true
+            tied.append(candidate)
+        }
+
+        // An argument that is already an error fits every candidate or none,
+        // and either way its own error has been reported: 'print(missing())'
+        // is not also ambiguous between every 'print'. A closure, 'none' or
+        // '[]' not bound yet stands in with an error type, and is no error.
+        var argumentError = false
+        for argument in arguments {
+            if TypeSubstitution.containsError(argument.type) && !Binder.waitsForItsType(argument) {
+                argumentError = true
+            }
+        }
+
+        // A function's name stands in with one too, until a candidate says
+        // which function type it is to be.
+        var unreported = argumentError
+        for argument in arguments {
+            if !(argument is BoundUnboundClosure || argument is BoundFunctionGroup || !TypeSubstitution.containsError(argument.type)) {
+                unreported = false
+            }
+        }
+
+        // Each rejected candidate keeps its reason, so the error can say what
+        // was wrong rather than only that something was (docs/04 §1.2).
+        guard let chosen = best else {
+            if argumentError && !unreported {
+                return none
+            }
+
+            let name = candidates.isEmpty ? "?" : candidates[0].name
+            var message = ""
+            if candidates.count == 1 && rejectedCandidates.count == 1 {
+                message = "'\(name)' cannot be called with these arguments: \(rejectedReasons[0])"
+            } else {
+                message = "no overload of '\(name)' takes these arguments"
+                let shown = rejectedCandidates.count < 3 ? rejectedCandidates.count : 3
+                for k in 0..<shown {
+                    message += "; '\(Binder.signature(rejectedCandidates[k]))': \(rejectedReasons[k])"
+                }
+
+                if rejectedCandidates.count > 3 {
+                    message += "; and \(rejectedCandidates.count - 3) more"
+                }
+            }
+
+            error(.ERR_NoMatchingOverload, syntax.span, message)
+            return none
+        }
+
+        if ambiguous && !argumentError {
+            var contenders: FunctionSymbol[>..] = [chosen]
+            for each in tied {
+                if contenders.count < 3 && !contenders.contains(where: { $0 === each }) {
+                    contenders.append(each)
+                }
+            }
+
+            var quoted: String[>..] = []
+            for contender in contenders {
+                quoted.append("'\(Binder.signature(contender))'")
+            }
+
+            error(.ERR_AmbiguousOverload, syntax.span, "the call to '\(chosen.name)' is ambiguous between \(quoted.joined(separator: " and "))")
+        }
+
+        return chosen
+    }
+
+    /// A member an extension of an array declares.
+    static fn isArraysOwn(_ function: FunctionSymbol) -> Bool {
+        guard let declaredIn = function.containingSymbol as? ExtensionSymbol else {
+            return false
+        }
+
+        return declaredIn.extendedType.originalDefinition.extendedArray != none
+    }
+
+    /// A member an extension of a protocol gives every type that conforms to it.
+    static fn isProtocols(_ function: FunctionSymbol) -> Bool {
+        guard let declaredIn = function.containingSymbol as? ExtensionSymbol else {
+            return false
+        }
+
+        return declaredIn.extendedType.typeKind == .Protocol
+    }
+
+    fn reject(_ reason: String) -> Int? {
+        rejection = reason
+        return none
+    }
+
+    static fn plural(_ count: Int, _ noun: String) -> String {
+        return count == 1 ? "1 \(noun)" : "\(count) \(noun)s"
+    }
+
+    /// A candidate as the source would declare it: 'insert(_: T, at: Int)'.
+    static fn signature(_ function: FunctionSymbol) -> String {
+        var parameters: String[>..] = []
+        for parameter in function.parameters {
+            parameters.append("\(parameter.label ?? parameter.name): \(parameter.type.toDisplayString())")
+        }
+
+        return "\(function.name)(\(parameters.joined(separator: ", ")))"
+    }
+
+    fn score(_ candidate: FunctionSymbol, _ arguments: BoundExpression[>..], _ labels: String?[>..], _ outer: TypeSubstitution) -> Int? {
+        rejection = none
+        let substitution = Binder.combine(outer, infer(candidate, arguments, labels, outer))
+        let parameters = candidate.parameters
+
+        var needed = 0
+        for parameter in parameters {
+            if !parameter.hasDefaultValue && !parameter.isVariadic {
+                needed += 1
+            }
+        }
+
+        // An argument past the parameters is the last one's element only if it is variadic.
+        let variadic = !parameters.isEmpty && parameters[parameters.count - 1].isVariadic
+        let slots = Binder.align(candidate, labels, arguments.count)
+
+        if arguments.count < needed {
+            return reject("it needs \(Binder.plural(needed, "argument")), and this passes \(arguments.count)")
+        }
+
+        if !variadic && arguments.count > 0 && slots[slots.count - 1] >= parameters.count {
+            return reject("it takes \(Binder.plural(parameters.count, "argument")), and this passes \(arguments.count)")
+        }
+
+        // A parameter a label passed over must have a default to take.
+        for p in 0..<parameters.count {
+            if !parameters[p].hasDefaultValue && !parameters[p].isVariadic && !slots.contains(p) {
+                return reject("'\(parameters[p].name)' has no default, and this passes nothing for it")
+            }
+        }
+
+        if let unmet = unmetByOwner(candidate, substitution) {
+            return reject("it is there only where \(unmet)")
+        }
+
+        var cost = 0
+        arrayViews = 0
+        for i in 0..<arguments.count {
+            // Everything from a variadic parameter on is one of its elements.
+            var slotted: ParameterSymbol? = none
+            if slots[i] < parameters.count {
+                slotted = parameters[slots[i]]
+            } else if parameters.count > 0 && parameters[parameters.count - 1].isVariadic {
+                slotted = parameters[parameters.count - 1]
+            }
+
+            guard let parameter = slotted else {
+                break
+            }
+
+            let written: String? = i < labels.count ? labels[i] : none
+            if i < labels.count && written == Binder.trailingClosureLabel {
+                // A trailing closure written without a label goes to the
+                // parameter it was aligned with, labelled or not, as
+                // Swift's does: checked by its conversion below.
+            } else if parameter.isVariadic && i > 0 && slots[i - 1] == slots[i] {
+                // A variadic parameter's label goes on the first of its
+                // elements only, as in 'sum(of: 1, 2, 3)'; the rest follow
+                // unlabelled.
+                if let repeated = written {
+                    return reject(
+                        "argument \(i + 1) is labelled '\(repeated)', and it is another element "
+                        + "of '\(parameter.name)', which takes its label only on the first"
+                    )
+                }
+            } else if let label = written {
+                // A written label must match the parameter's.
+                let expected = parameter.label ?? parameter.name
+                if expected != label {
+                    return reject("argument \(i + 1) is labelled '\(label)', and the parameter is '\(expected)'")
+                }
+            } else if i < labels.count, let requiredLabel = parameter.label, requiredLabel != "_", requiredLabel != parameter.name {
+                // The parameter declares a distinct external label, so one
+                // is required at the call site.
+                return reject("argument \(i + 1) needs the label '\(requiredLabel):'")
+            }
+
+            var wanted = Binder.argumentTypeFor(parameter, substitution.apply(parameter.type), arguments[i])
+            if parameter.isVariadic, let elements = wanted as? ArrayTypeSymbol {
+                wanted = elements.elementType
+            }
+
+            // An argument not bound yet fits a parameter of its shape alone:
+            // a closure one that takes a function, '.Fast' one of a type
+            // that could have such a member, which a function's does not.
+            if arguments[i] is BoundUnboundClosure, let unbound = ExpressionSyntax.cast(arguments[i].syntax), let mismatch = Binder.shapeMismatch(unbound, wanted) {
+                return reject("argument \(i + 1) is \(mismatch), and '\(parameter.name)' takes '\(wanted.toDisplayString())'")
+            }
+
+            // A function named as a value has the parameters it has: 'f' of
+            // two does not fit a '(A) -> Void', whatever A may be.
+            if let functions = arguments[i] as? BoundFunctionGroup, let functionType = wanted as? FunctionTypeSymbol,
+                functions.candidates.allSatisfy({ ($0.containingSymbol is ModuleSymbol || $0.isStatic) && $0.parameters.count != functionType.parameterTypes.count }) {
+                return reject("argument \(i + 1) takes \(Binder.plural(functions.candidates[0].parameters.count, "argument")), and '\(parameter.name)' is '\(wanted.toDisplayString())'")
+            }
+
+            // Nor is a key path a value of a type parameter in scope, which
+            // whoever is generic over it chooses.
+            var keyPath: KeyPathExpressionSyntax? = none
+            if arguments[i] is BoundUnboundClosure {
+                keyPath = KeyPathExpressionSyntax.cast(arguments[i].syntax)
+            }
+
+            if keyPath != none && wanted is TypeParameterSymbol && !Binder.containsUninferred(wanted, candidate) {
+                return reject("argument \(i + 1) is a key path, and '\(parameter.name)' takes '\(wanted.toDisplayString())'")
+            }
+
+            // A key path not bound yet leads somewhere, which a 'KeyPath<T, V?>'
+            // takes only where that is optional, and better than a
+            // 'KeyPath<T, V>' does.
+            if let path = keyPath, let ends = keyPathArguments(wanted), let led = keyPathValue(path, ends.root, candidate) {
+                let to = ends.value
+                if to is OptionalTypeSymbol && !(led is OptionalTypeSymbol) && Binder.containsUninferred(to, candidate) {
+                    return reject("argument \(i + 1) is a key path to '\(led.toDisplayString())', and '\(parameter.name)' takes '\(wanted.toDisplayString())'")
+                }
+
+                if (to is OptionalTypeSymbol) != (led is OptionalTypeSymbol) {
+                    cost += 1
+                }
+            }
+
+            let byContext = classifyByContext(arguments[i], wanted)
+            // '[ShaderStage.Vertex, .Fragment]' is the flags of the enum its
+            // elements are of, and of no other.
+            if byContext == none, let flagsSyntax = ExpressionSyntax.cast(arguments[i].syntax), isFlagsLiteral(flagsSyntax, wanted) {
+                return reject("argument \(i + 1) holds flags that are not '\(wanted.toDisplayString())'")
+            }
+
+            var conversion = byContext
+            if conversion == none && !keepsItsElements(arguments[i], wanted) {
+                conversion = conversions.classify(arguments[i].type, wanted, Binder.isLiteral(arguments[i]) || Binder.isLiteralOnly(arguments[i].syntax))
+            }
+
+            // An '@autoclosure' parameter passed on bare is the overload it
+            // was meant for, and is told to call it (S3516).
+            if conversion == none && parameter.isAutoclosure, let access = arguments[i] as? BoundParameterAccess, access.parameter.isAutoclosure {
+                continue
+            }
+
+            // An array literal whose elements each become what the
+            // parameter's are. One whose parts are typed by the parameter's
+            // is consistent once they are.
+            var inconsistent = false
+            if byContext == none, let array = arguments[i] as? BoundArray, let asWritten = array.asWritten, !asWritten.isEmpty, TypeSubstitution.containsError(arguments[i].type) {
+                inconsistent = true
+            }
+
+            if (conversion == none || inconsistent) && fitsBoxed(arguments[i], wanted) {
+                cost += Conversions.cost(.Existential) + 1
+                continue
+            }
+
+            // A tuple literal whose elements each convert to the parameter's,
+            // though the tuple does not: '(s: "x", box: box)' for a
+            // '(s: String, box: Box?)' (#644).
+            if conversion == none, let tupleLiteral = arguments[i] as? BoundTuple, let tupleParts = writtenTuple(tupleLiteral, wanted) {
+                cost += writtenTupleCost(tupleLiteral, tupleParts)
+                continue
+            }
+
+            guard let kind = conversion, !inconsistent else {
+                return reject(
+                    "argument \(i + 1) is '\(arguments[i].type.toDisplayString())', "
+                    + "and '\(parameter.name)' takes '\(wanted.toDisplayString())'"
+                )
+            }
+
+            cost += Conversions.cost(kind)
+
+            // '[1, 2]' is an array of Int before it is one of F64, as '1' is
+            // an Int: one of its own elements costs less.
+            if kind == .LiteralTyping, let writtenArray = arguments[i].type as? ArrayTypeSymbol, let givenArray = wanted as? ArrayTypeSymbol,
+                !writtenArray.elementType.equals(givenArray.elementType) {
+                cost += 1
+            }
+
+            if kind == .ArrayView {
+                arrayViews += 1
+            }
+
+            if let waiting = arguments[i] as? BoundUnboundClosure, isMisshapen(ExpressionSyntax.cast(waiting.syntax), wanted) {
+                cost += Binder.misshapenArgumentCost
+            }
+        }
+
+        // A candidate whose constraints the inferred arguments do not meet is
+        // not a candidate: 'needsNamed(aPoint)' has no overload, rather than
+        // an overload that then complains.
+        for typeParameter in candidate.typeParameters {
+            guard let argument = substitution.lookup(typeParameter) else {
+                continue
+            }
+
+            for constraint in typeParameter.constraints {
+                let applied = substitution.apply(constraint)
+                if !Conversions.satisfies(argument, applied, conversions.equivalence) {
+                    return reject(
+                        "'\(typeParameter.name)' would be '\(argument.toDisplayString())', "
+                        + "which is not '\(applied.toDisplayString())'\(PlainData.because(argument, applied))"
+                    )
+                }
+            }
+        }
+
+        // 'where A.Item == B.Item' holds only when the arguments make the two
+        // the same, as the caller's own requirements understand sameness.
+        for requirement in candidate.sameTypeRequirements {
+            let leftType = substitution.apply(requirement.left)
+            let rightType = substitution.apply(requirement.right)
+
+            if Binder.containsUninferred(leftType, candidate) || Binder.containsUninferred(rightType, candidate)
+                || containsOwnerParameter(leftType) || containsOwnerParameter(rightType) {
+                continue
+            }
+
+            if !conversions.equivalence.areSame(leftType, rightType) {
+                return reject(
+                    "it requires '\(requirement.left.toDisplayString()) == \(requirement.right.toDisplayString())', "
+                    + "and here they are '\(leftType.toDisplayString())' and '\(rightType.toDisplayString())'"
+                )
+            }
+        }
+
+        // 'where C.Item: Comparable' holds only when what C became says so.
+        for requirement in candidate.conformanceRequirements {
+            let subjectType = substitution.apply(requirement.subject)
+            if Binder.containsUninferred(subjectType, candidate) || containsOwnerParameter(subjectType) {
+                continue
+            }
+
+            let applied = substitution.apply(requirement.constraint)
+            if !Conversions.satisfies(subjectType, applied, conversions.equivalence) {
+                return reject(
+                    "it requires '\(requirement.subject.toDisplayString()): \(applied.toDisplayString())', "
+                    + "and '\(subjectType.toDisplayString())' is not"
+                )
+            }
+        }
+
+        return cost
+    }
+
+    /// The parameter each argument is passed to, in order. Arguments fill
+    /// the parameters left to right, but a labelled one may pass over
+    /// parameters with defaults to reach the one its label names:
+    /// 'connect(host: h, timeout: t)' leaves 'port' its default. A
+    /// memberwise initialiser's parameter for a field with an initial value
+    /// is passed over the same way: 'D(b: 2)' leaves 'a' its initial value.
+    /// An index past the last parameter is an argument with nowhere to go;
+    /// from a variadic parameter on, every argument is one of its elements.
+    static fn align(_ function: FunctionSymbol, _ labels: String?[>..], _ count: Int) -> Int[>..] {
+        let parameters = function.parameters
+        var slots: Int[>..] = []
+        var next = 0
+        for i in 0..<count {
+            let written: String? = i < labels.count ? labels[i] : none
+            if i < labels.count && written == Binder.trailingClosureLabel {
+                // Swift's forward scan: a parameter with a default that could
+                // not take a closure is passed over, 'scale: Int = 2' in
+                // 'f(3) { … }' of 'f(_ x: Int, scale: Int = 2, by: (Int) -> Int)'.
+                // An '@autoclosure' one takes the value its closure gives,
+                // never a closure written as one.
+                while next < parameters.count - 1
+                    && !parameters[next].isVariadic
+                    && (parameters[next].hasDefaultValue && parameters[next].isDeclared || Binder.memberwiseField(parameters[next]) != none)
+                    && (parameters[next].isAutoclosure || !Binder.resemblesFunction(parameters[next].type)) {
+                    next += 1
+                }
+            } else if let label = written {
+                var reach = next
+                while reach < parameters.count
+                    && (parameters[reach].hasDefaultValue && !parameters[reach].isVariadic && parameters[reach].isDeclared
+                        || Binder.memberwiseField(parameters[reach]) != none)
+                    && !Binder.namesParameter(parameters[reach], label) {
+                    reach += 1
+                }
+
+                if reach < parameters.count && Binder.namesParameter(parameters[reach], label) {
+                    next = reach
+                } else if next < parameters.count && parameters[next].isVariadic && !Binder.namesParameter(parameters[next], label) {
+                    // A label ends a variadic parameter's elements, reaching
+                    // the parameter after it that it names, past ones with
+                    // defaults: 'f(1, 2, file: f)' of 'f(_ xs: Int..., file: String = #file)'.
+                    reach = next + 1
+                    while reach < parameters.count
+                        && parameters[reach].hasDefaultValue && parameters[reach].isDeclared
+                        && !Binder.namesParameter(parameters[reach], label) {
+                        reach += 1
+                    }
+
+                    if reach < parameters.count && Binder.namesParameter(parameters[reach], label) {
+                        next = reach
+                    }
+                }
+            } else {
+                // An argument without a label passes over a labelled parameter
+                // with a default when the arguments left are no more than the
+                // parameters after it that need one, as a trailing closure
+                // would: 'cast(ray, { … })' of 'cast(_ ray: Ray, within:
+                // F32 = .infinity, _ visit: (Hit) -> Bool)' leaves 'within'
+                // its default. It passes over such parameters, too, to reach
+                // a parameter that asks for no label, when the arguments left
+                // without a label are no more than the parameters from there
+                // on that ask for none: 'E("a", [1, 2])' of 'init(_ name:
+                // String, tags: String[>..] = [], _ children: Int[>..] = [])'
+                // leaves 'tags' its default, and 'f(1, h: 2)' of 'f(to: Int? =
+                // none, _ s: Int, h: Int = 0)' leaves 'to' its (#476).
+                var reach = next
+                while reach < parameters.count - 1 && Binder.isLabelledDefault(parameters[reach]) {
+                    reach += 1
+                }
+
+                if reach > next && parameters[reach].label == "_" {
+                    let unlabelled = Binder.unlabelledParameters(parameters, reach)
+                    if unlabelled < 0 || Binder.unlabelledLeft(labels, i, count) <= unlabelled {
+                        next = reach
+                    }
+                }
+
+                while next < parameters.count - 1
+                    && Binder.isLabelledDefault(parameters[next])
+                    && count - i <= Binder.parametersNeeded(parameters, next + 1) {
+                    next += 1
+                }
+            }
+
+            if next < parameters.count && parameters[next].isVariadic {
+                slots.append(next)
+            } else {
+                slots.append(next)
+                next += 1
+            }
+        }
+
+        return slots
+    }
+
+    /// A declared parameter with a default, not variadic, that asks for a label.
+    static fn isLabelledDefault(_ parameter: ParameterSymbol) -> Bool {
+        return parameter.hasDefaultValue && parameter.isDeclared && !parameter.isVariadic && parameter.label != "_"
+    }
+
+    static fn namesParameter(_ parameter: ParameterSymbol, _ label: String) -> Bool {
+        return (parameter.label ?? parameter.name) == label
+    }
+
+    /// The arguments from 'from' on written without a label, a trailing
+    /// closure among them: the ones a parameter that asks for none can take.
+    static fn unlabelledLeft(_ labels: String?[>..], _ from: Int, _ count: Int) -> Int {
+        var left = 0
+        var j = from
+        while j < count {
+            if j >= labels.count || labels[j] == none || labels[j] == Binder.trailingClosureLabel {
+                left += 1
+            }
+
+            j += 1
+        }
+
+        return left
+    }
+
+    /// The parameters from 'from' on that an argument must be passed for;
+    /// with a variadic one among them, which takes what is left, -1, so
+    /// that nothing is passed over for them.
+    static fn parametersNeeded(_ parameters: ParameterSymbol[>..], _ from: Int) -> Int {
+        var needed = 0
+        var p = from
+        while p < parameters.count {
+            if parameters[p].isVariadic {
+                return -1
+            }
+
+            if !parameters[p].hasDefaultValue && Binder.memberwiseField(parameters[p]) == none {
+                needed += 1
+            }
+
+            p += 1
+        }
+
+        return needed
+    }
+
+    /// The parameters from 'from' on that ask for no label; with a variadic
+    /// one among them, which takes what is left, -1.
+    static fn unlabelledParameters(_ parameters: ParameterSymbol[>..], _ from: Int) -> Int {
+        var unlabelled = 0
+        var p = from
+        while p < parameters.count {
+            if parameters[p].label == "_" {
+                if parameters[p].isVariadic {
+                    return -1
+                }
+
+                unlabelled += 1
+            }
+
+            p += 1
+        }
+
+        return unlabelled
+    }
+
+    static fn resemblesFunction(_ type: TypeSymbol) -> Bool {
+        if type is FunctionTypeSymbol || type is TypeParameterSymbol {
+            return true
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return Binder.resemblesFunction(optional.underlyingType)
+        }
+
+        return false
+    }
+
+    /// Whether a type still names a parameter of the type a bare call
+    /// infers ('ownerTypeParameters').
+    fn containsOwnerParameter(_ type: TypeSymbol) -> Bool {
+        return !ownerTypeParameters.isEmpty && ownerTypeParameters.contains(where: { TypeSubstitution.mentions(type, $0) })
+    }
+
+    /// True when a type still names one of the candidate's own, uninferred,
+    /// parameters.
+    static fn containsUninferred(_ type: TypeSymbol, _ candidate: FunctionSymbol) -> Bool {
+        if let parameter = type as? TypeParameterSymbol {
+            return candidate.typeParameters.contains(where: { $0 === parameter })
+        }
+
+        if let member = type as? DependentMemberTypeSymbol {
+            return Binder.containsUninferred(member.baseType, candidate)
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return named.typeArguments.contains(where: { Binder.containsUninferred($0, candidate) })
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return Binder.containsUninferred(optional.underlyingType, candidate)
+        }
+
+        if let metatype = type as? MetatypeTypeSymbol {
+            return Binder.containsUninferred(metatype.instanceType, candidate)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return Binder.containsUninferred(array.elementType, candidate)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { Binder.containsUninferred($0, candidate) })
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            return function.parameterTypes.contains(where: { Binder.containsUninferred($0, candidate) })
+                || Binder.containsUninferred(function.returnType, candidate)
+        }
+
+        return false
+    }
+
+    /// An array literal's element typed by the others where nothing else
+    /// types it: an expression of literals alone, a member of the element
+    /// type named alone, as '.High' or '.some(1)', or a tuple with such a
+    /// member, as '(.Fragment, "b")'.
+    static fn takesOthersType(_ syntax: ExpressionSyntax) -> Bool {
+        return Binder.isLiteralOnly(syntax.node) || Binder.namesImplicitMember(syntax)
+    }
+
+    /// An implicit member, '.High' or '.some(1)', alone or in a tuple
+    /// literal, or a 'none' in one: what no type is known for without the
+    /// context's. A 'none' alone is an optional of the others' type already.
+    static fn namesImplicitMember(_ syntax: ExpressionSyntax) -> Bool {
+        let node = syntax.node
+        if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
+            return Binder.namesImplicitMember(parenthesized.expression)
+        }
+
+        if ImplicitMemberAccessExpressionSyntax.cast(node) != none {
+            return true
+        }
+
+        if InvocationExpressionSyntax.cast(node) != none {
+            return Binder.callsImplicitMember(node)
+        }
+
+        if let tuple = TupleExpressionSyntax.cast(node) {
+            for k in 0..<tuple.elements.count {
+                if Binder.namesImplicitMember(tuple.elements[k].expression) || Binder.isNoneSyntax(tuple.elements[k].expression) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// An argument whose type is the parameter's it is passed to, which is
+    /// not known until the overload is: an expression of literals alone (a
+    /// bare literal is typed by the conversion already), or an array
+    /// literal with one among its elements — '[1 << 40, 2]' for a 'U64[:]'.
+    /// It is bound first to choose the overload, then again with the
+    /// parameter's type.
+    static fn takesParameterType(_ syntax: ExpressionSyntax) -> Bool {
+        let node = syntax.node
+        if LiteralExpressionSyntax.cast(node) != none {
+            return false
+        }
+
+        if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
+            return Binder.takesParameterType(parenthesized.expression)
+        }
+
+        // '[1, 2]' is typed by its conversion already, as a bare literal
+        // is; '[[1, 2]]' and '[c ? 1 : 2]' are not.
+        if let array = ArrayExpressionSyntax.cast(node) {
+            for k in 0..<array.elements.count {
+                let element = array.elements[k]
+                if LiteralExpressionSyntax.cast(Binder.unparenthesised(element).node) == none && Binder.isTypedByContext(element) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        // 'c ? A() : B()' for an 'any Named': neither branch is the
+        // other's type, but each is the parameter's.
+        if ConditionalExpressionSyntax.cast(node) != none {
+            return true
+        }
+
+        return Binder.isTypedByContext(syntax)
+    }
+
+    /// A part of an argument whose type is the one its place in the
+    /// parameter's type gives it: a number literal or an expression of
+    /// them, a member named alone ('.NonZero'), an array literal, and a
+    /// tuple or conditional with one among its parts, at any depth —
+    /// '(path, .NonZero)' for a '(Path2D, FillRule)', '[[0x42]]' for a
+    /// 'U8[:][:]', 'c ? 0 : 0x11' for a 'U8'.
+    static fn isTypedByContext(_ syntax: ExpressionSyntax) -> Bool {
+        let node = Binder.unparenthesised(syntax).node
+        if ImplicitMemberAccessExpressionSyntax.cast(node) != none || Binder.callsImplicitMember(node) {
+            return true
+        }
+
+        // 'none' is of no type until its place gives one: '("a", none)' for a '(String, String?)'.
+        if let literal = LiteralExpressionSyntax.cast(node), literal.token.kind == SableKind.NoneKeyword.raw {
+            return true
+        }
+
+        if let tuple = TupleExpressionSyntax.cast(node) {
+            for k in 0..<tuple.elements.count {
+                if Binder.isTypedByContext(tuple.elements[k].expression) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        // An array literal has no storage kind of its own: '[["a"]]' is a 'String[:][:]' where one is wanted.
+        // Nor has '[]' an element type: '(false, [])' for a '(Bool, String[>..])'.
+        if ArrayExpressionSyntax.cast(node) != none {
+            return true
+        }
+
+        if let conditional = ConditionalExpressionSyntax.cast(node) {
+            return Binder.isTypedByContext(conditional.whenTrue) || Binder.isTypedByContext(conditional.whenFalse)
+        }
+
+        return Binder.isLiteralOnly(node)
+    }
+
+    /// The type an argument for 'parameter' is bound to, once the call is
+    /// resolved: none while inference has left it open.
+    static fn parameterTypeFor(_ parameter: ParameterSymbol?, _ substitution: TypeSubstitution, _ function: FunctionSymbol) -> TypeSymbol? {
+        guard let given = parameter else {
+            return none
+        }
+
+        var type = substitution.apply(given.type)
+        if given.isVariadic, let variadic = type as? ArrayTypeSymbol {
+            type = variadic.elementType
+        }
+
+        return Binder.containsUninferred(type, function) ? none : type
+    }
+
+    /// True for an array literal bound already whose elements are of
+    /// another number type than the array wanted, and not all of them
+    /// literals that bend to it: '[count, 1]' of an 'Int' is no 'U8[:]'.
+    fn keepsItsElements(_ expression: BoundExpression, _ given: TypeSymbol) -> Bool {
+        var target = given
+        while let optional = target as? OptionalTypeSymbol {
+            target = optional.underlyingType
+        }
+
+        guard let array = expression as? BoundArray, let own = array.type as? ArrayTypeSymbol, let wantedArray = target as? ArrayTypeSymbol else {
+            return false
+        }
+
+        let wanted = wantedArray.elementType
+        return !own.elementType.equals(wanted)
+            && core.isNumeric(wanted)
+            && !array.elements.allSatisfy({ Binder.bendsAsLiteral($0) })
+    }
+
+    /// A literal, a converted literal, or an expression of literals alone.
+    static fn bendsAsLiteral(_ element: BoundExpression) -> Bool {
+        if element is BoundLiteral {
+            return true
+        }
+
+        if let conversion = element as? BoundConversion, conversion.operand is BoundLiteral {
+            return true
+        }
+
+        return Binder.isLiteralOnly(element.syntax)
+    }
+}

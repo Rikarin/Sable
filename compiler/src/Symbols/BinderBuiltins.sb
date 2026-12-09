@@ -1,0 +1,1045 @@
+module Compiler.Symbols
+
+// The compiler's builtins and what else the binder writes for a program:
+// '#file' and the rest, '#available' and '#embed' (BindAvailable,
+// BindEmbed, BindBuiltin, Binder.cs); '#expression' and the call bound
+// around the values of its first argument (Binder.Expressions.cs); a
+// hole's format spec (Binder.Interpolation.cs); key paths
+// (Binder.KeyPaths.cs); a 'LogMessage' made of a literal template
+// (CheckLogTemplate, Binder.LogMessage.cs); a compound type written as an
+// expression (BindExpressionCore's TypeExpressionSyntax); and whether an
+// integer literal fits its type (CheckIntegerFits).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Math
+import Sable.Syntax
+import Sable.Text
+
+extension Compilation {
+    /// Sable.Diagnostics' 'LogMessage', which a '@logMessage' function logs
+    /// through.
+    var logMessageType: NamedTypeSymbol? {
+        get {
+            guard let diagnostics = getModule("Sable.Diagnostics") else {
+                return none
+            }
+
+            return diagnostics.type(named: "LogMessage")
+        }
+    }
+}
+
+extension Binder {
+    // -----------------------------------------------------------------------
+    // Builtins
+    // -----------------------------------------------------------------------
+
+    /// '#available(macos: "14", *)': true where the build's minimum, an
+    /// enclosing check or the declaration it is in already says so, false
+    /// on a platform it does not name, and otherwise asked of the system
+    /// when the program runs (spec/SYNTAX.md §22.1).
+    fn bindAvailable(_ syntax: BuiltinExpressionSyntax) -> BoundExpression {
+        let node = syntax.node
+        let (read, problem) = Availability.of(syntax.argumentList)
+        guard let asked = read else {
+            error(.ERR_MalformedBuiltin, node.span, "'#" + (problem ?? ""))
+            return BoundError(node)
+        }
+
+        let options = scope.tree.options
+        let target = options.targetOs
+        if !asked.isOn(target) {
+            let result = BoundLiteral(node, core.bool, LiteralValue.Token(SyntaxValue.Boolean(false)))
+            record(node, result)
+            return result
+        }
+
+        var known = Availability.max(options.minimumOsVersion, Availability.checked(node, target))
+        var here: Symbol? = containingSymbol
+        while let symbol = here {
+            known = Availability.max(known, compilation.attributeFactsOf(symbol).1?.versionOn(target))
+            here = symbol.containingSymbol
+        }
+
+        guard let version = asked.versionOn(target) else {
+            let result = BoundLiteral(node, core.bool, LiteralValue.Token(SyntaxValue.Boolean(true)))
+            record(node, result)
+            return result
+        }
+
+        if let checked = known, checked >= version {
+            let result = BoundLiteral(node, core.bool, LiteralValue.Token(SyntaxValue.Boolean(true)))
+            record(node, result)
+            return result
+        }
+
+        let result = BoundBuiltin(node, core.bool, "available", version: version)
+        record(node, result)
+        return result
+    }
+
+    /// '#embed("file")', a file's text as a 'String'; and
+    /// '#embed(directory: "dir", matching: "*.sb")', every file of a
+    /// directory as an array of '(path: String, text: String)' by path:
+    /// literals, read as the program is compiled. A path is relative to the
+    /// directory of the file that embeds it ('SourceFile.directory').
+    fn bindEmbed(_ syntax: BuiltinExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        let node = syntax.node
+        guard let list = syntax.argumentList else {
+            return failEmbed(node, node.span, "'#embed' names what it embeds: '#embed(\"file\")' or '#embed(directory: \"dir\", matching: \"*.txt\")'")
+        }
+
+        var labels: String?[>..] = []
+        var values: String[>..] = []
+        for argument in list.arguments {
+            guard let value = Compilation.stringLiteral(argument.expression.node) else {
+                return failEmbed(node, argument.node.span, "what '#embed' embeds is named by a string literal")
+            }
+
+            labels.append(argument.nameToken?.text)
+            values.append(value)
+        }
+
+        let isFile = labels.count == 1 && labels[0] == none
+        let isDirectory = labels.count >= 1 && labels.count <= 2 && labels[0] == "directory" && (labels.count == 1 || labels[1] == "matching")
+        if !isFile && !isDirectory {
+            return failEmbed(node, list.node.span, "'#embed' takes a file, '#embed(\"file\")', or a directory and what of it, '#embed(directory: \"dir\", matching: \"*.txt\")'")
+        }
+
+        guard let directory = (compilation.treeOf(node) ?? scope.tree).directory else {
+            return failEmbed(node, node.span, "a file that is not on disk embeds nothing: there is no directory its paths are in")
+        }
+
+        if isFile {
+            let (text, error) = EmbeddedFiles.text(directory, values[0])
+            guard let found = text else {
+                return failEmbed(node, list.node.span, error ?? "")
+            }
+
+            let literal = BoundLiteral(node, core.string, .Token(.Text(found)))
+            record(node, literal)
+            return literal
+        }
+
+        let (files, problem) = EmbeddedFiles.directory(directory, values[0], values.count > 1 ? values[1] : none)
+        guard let embedded = files else {
+            return failEmbed(node, list.node.span, problem ?? "")
+        }
+
+        let names: String?[>..] = ["path", "text"]
+        let element = TupleTypeSymbol([core.string, core.string], names)
+        var elements: BoundExpression[>..] = []
+        for file in embedded {
+            elements.append(BoundTuple(node, element, [BoundLiteral(node, core.string, .Token(.Text(file.path))), BoundLiteral(node, core.string, .Token(.Text(file.text)))]))
+        }
+
+        var kind = ArrayKind.Fixed
+        if let expected = expectedType as? ArrayTypeSymbol {
+            kind = expected.arrayKind
+        }
+
+        let array = BoundArray(node, ArrayTypeSymbol(element, kind), elements)
+        record(node, array)
+        return array
+    }
+
+    fn failEmbed(_ node: SyntaxNode, _ span: TextSpan, _ message: String) -> BoundExpression {
+        error(.ERR_Embed, span, message)
+        return BoundError(node)
+    }
+
+    /// Binds '#file' and the rest, per spec/lexical.md §9.
+    fn bindBuiltin(_ syntax: BuiltinExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        let node = syntax.node
+        let name = syntax.nameToken.text
+        if name == "expression" {
+            return bindExpressionBuiltin(syntax, expectedType)
+        }
+
+        if name == "available" {
+            return bindAvailable(syntax)
+        }
+
+        if name == "embed" {
+            return bindEmbed(syntax, expectedType)
+        }
+
+        var type: TypeSymbol = ErrorTypeSymbol.instance
+        if name == "file" || name == "function" || name == "module" {
+            type = core.string
+        } else if name == "line" || name == "column" {
+            type = core.int
+        }
+
+        if type.isError {
+            error(.ERR_NameNotFound, node.span, "there is no compiler builtin called '#\(name)'")
+            return BoundError(node)
+        }
+
+        let result = BoundBuiltin(node, type, name)
+        record(node, result)
+        return result
+    }
+
+    /// A compound type written where an expression goes, which only '.self'
+    /// follows: the member access turns it into the metatype.
+    /// 'Outer.Inner.self' of a generic Inner is the generic type itself.
+    fn bindTypeExpression(_ written: TypeExpressionSyntax) -> BoundExpression {
+        let node = written.node
+        var type: TypeSymbol? = none
+        if let qualified = QualifiedNameSyntax.cast(written.type.node), let parent = Compilation.syntaxParent(node), let member = MemberAccessExpressionSyntax.cast(parent),
+            let name = IdentifierNameSyntax.cast(member.name.node), name.identifier.text == "self" {
+            type = sub(compilation.typeBinder.bindDefinition(qualified, containingSymbol, scope))
+        }
+
+        let result = BoundTypeExpression(node, type ?? sub(compilation.typeBinder.bindType(written.type, containingSymbol, scope)))
+        record(node, result)
+        return result
+    }
+
+    /// Reports an integer literal that its type cannot hold, 'let x: I8 =
+    /// 200', where the type is given to it, rather than leaving lowering to
+    /// find out.
+    fn checkIntegerFits(_ literal: BoundLiteral, _ type: TypeSymbol) {
+        guard let range = core.integerRange(type), let value = literal.value else {
+            return
+        }
+
+        var number: BigInt? = none
+        match value {
+            case .Int64(let n) => {
+                number = BigInt(n)
+            }
+            case .Int128(let n) => {
+                number = BigInt(n)
+            }
+            case .Token(let token) => {
+                if case .Integer(let n) = token {
+                    number = BigInt(n)
+                }
+            }
+        }
+
+        if let written = number, written < range.low || written > range.high {
+            error(.ERR_IntegerDoesNotFit, literal.syntax.span, "'\(written)' does not fit in '\(type.toDisplayString())', which holds \(range.low) through \(range.high)")
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // '#expression' (Binder.Expressions.cs)
+    // -----------------------------------------------------------------------
+
+    /// '#expression' itself, which is a parameter's default value and
+    /// nothing else.
+    fn bindExpressionBuiltin(_ syntax: BuiltinExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        let node = syntax.node
+        if !Binder.isLaterParameterDefault(node) {
+            error(.ERR_InvalidExpressionCapture, node.span, "'#expression' is the default value of a parameter that is not the first: what the call's first argument is written as")
+            return BoundError(node)
+        }
+
+        guard let expected = expectedType, !expected.isError else {
+            return BoundError(node)
+        }
+
+        if Binder.captureMembers(expected) == none {
+            error(
+                .ERR_InvalidExpressionCapture,
+                node.span,
+                "a parameter whose default is '#expression' is a class with 'static fn begin()', which makes one, and 'fn note<T>(_ text: String, _ value: T) -> T', as Sable.Testing's 'CapturedExpression' is; '\(expected.toDisplayString())' is not"
+            )
+            return BoundError(node)
+        }
+
+        let result = BoundBuiltin(node, expected, "expression")
+        record(node, result)
+        return result
+    }
+
+    /// Whether a node is the default value of a parameter that is not its
+    /// list's first.
+    static fn isLaterParameterDefault(_ node: SyntaxNode) -> Bool {
+        guard let parent = Compilation.syntaxParent(node), EqualsValueClauseSyntax.cast(parent) != none else {
+            return false
+        }
+
+        guard let declared = Compilation.syntaxParent(parent), let parameter = ParameterSyntax.cast(declared) else {
+            return false
+        }
+
+        guard let listed = Compilation.syntaxParent(declared), let list = ParameterListSyntax.cast(listed) else {
+            return false
+        }
+
+        return list.parameters[0].node != parameter.node
+    }
+
+    /// What takes the values of a capture's type, or none when it is no
+    /// such type.
+    static fn captureMembers(_ type: TypeSymbol) -> (begin: FunctionSymbol, note: FunctionSymbol)? {
+        guard let named = type as? NamedTypeSymbol, named.typeKind == .Class, named.typeParameters.isEmpty else {
+            return none
+        }
+
+        guard let begin = Binder.captureMember(named, "begin", true, 0, 0), begin.returnType.equals(named), let note = Binder.captureMember(named, "note", false, 1, 2) else {
+            return none
+        }
+
+        return (begin: begin, note: note)
+    }
+
+    static fn captureMember(_ named: NamedTypeSymbol, _ name: String, _ isStatic: Bool, _ typeParameters: Int, _ parameters: Int) -> FunctionSymbol? {
+        for member in named.members(named: name) {
+            if let function = member as? FunctionSymbol, function.isStatic == isStatic, function.typeParameters.count == typeParameters, function.parameters.count == parameters {
+                return function
+            }
+        }
+
+        return none
+    }
+
+    /// A call given '#expression', bound around the values of its first
+    /// argument; none for any other.
+    fn capturingExpression(_ call: BoundCall) -> BoundExpression? {
+        var at = -1
+        for i in 0..<call.arguments.count {
+            if let builtin = call.arguments[i] as? BoundBuiltin, builtin.name == "expression", builtin.syntax == call.syntax {
+                at = i
+                break
+            }
+        }
+
+        if at < 1 {
+            return none
+        }
+
+        guard let members = Binder.captureMembers(call.arguments[at].type), let type = call.arguments[at].type as? NamedTypeSymbol else {
+            return none
+        }
+
+        let local = LocalSymbol("$expression", containingSymbol, none, false)
+        local.typeResolver = { type }
+        let capture = ExpressionCapture(local, members.note, compilation.coreProtocol("Debug"))
+        var arguments = call.arguments
+        arguments[0] = capture.whole(call.arguments[0])
+        arguments[at] = BoundLocalAccess(call.syntax, local)
+        let made = BoundCall(call.syntax, call.receiver, call.function, arguments, type: call.type)
+        made.substitution = call.substitution
+        let begin = BoundCall(call.syntax, BoundTypeExpression(call.syntax, type), members.begin, [], type: type)
+        let arm = BoundMatchArm(call.syntax, [BoundBindingPattern(call.syntax, type, local)], none, made)
+        let result = BoundMatch(call.syntax, call.type, begin, [arm])
+        result.capturedCall = made
+        return result
+    }
+
+    // -----------------------------------------------------------------------
+    // Format specs (Binder.Interpolation.cs)
+    // -----------------------------------------------------------------------
+
+    /// The hole's format spec, checked: a spec is read the same for every
+    /// type, but a kind, a precision or a number's options that the value's
+    /// type would ignore is a mistake the compiler can see. None for a spec
+    /// that is not one, which is reported, and the hole then written as if
+    /// it had none.
+    ///
+    /// The C# counts where the spec stops in UTF-16 code units; positions
+    /// here are bytes, so it counts the scalars' UTF-8 lengths.
+    fn bindFormatSpec(_ hole: InterpolationSyntax, _ part: BoundExpression) -> BoundFormatSpec? {
+        guard let token = hole.formatToken else {
+            return none
+        }
+
+        var text = ""
+        if let value = token.green.value {
+            match value {
+                case .Text(let written) => text = written
+                default                 => text = ""
+            }
+        }
+
+        let (read, errorAt, problem) = FormatSpecifier.parse(text)
+        guard let spec = read else {
+            // The scalar it stops at, after the colon.
+            var offset = 1
+            var length = 0
+            var index = 0
+            for c in text {
+                if index < errorAt {
+                    offset += c.utf8Length
+                } else if index == errorAt {
+                    length = c.utf8Length
+                }
+
+                index += 1
+            }
+
+            error(.ERR_FormatSpecMalformed, TextSpan(start: token.span.start + offset, length: length), "'\(text)' is not a format spec: \(problem)")
+            return none
+        }
+
+        if !part.type.isError {
+            checkFormatSpec(spec, part.type, token.span)
+        }
+
+        guard let value = spec.bind(core, hole.node) else {
+            return none
+        }
+
+        return BoundFormatSpec(hole.node, value, spec)
+    }
+
+    /// Reports what of the spec the type would ignore.
+    fn checkFormatSpec(_ spec: FormatSpecifier, _ type: TypeSymbol, _ at: TextSpan) {
+        let name = type.toDisplayString()
+        var letter = ""
+        if let written = spec.kindLetter {
+            letter = "'\(written)'"
+        }
+
+        let isFloat = core.floats.contains(where: { $0.equals(type) })
+        if core.isInteger(type) || isFloat {
+            let integer = core.isInteger(type)
+            let kinds = integer ? FormatSpecifier.integerKinds : FormatSpecifier.floatKinds
+            if !kinds.contains(spec.kind) {
+                if integer {
+                    error(.ERR_FormatKindNotForType, at, "\(letter) writes a float, and '\(name)' is an integer, written with d, x, X, o, b or ?; convert it, F64(value), to write it as a float")
+                } else {
+                    error(.ERR_FormatKindNotForType, at, "\(letter) writes an integer, and '\(name)' is a float, written with e, E, f, g, G, % or ?")
+                }
+
+                return
+            }
+
+            let radix = spec.kind == "Hex" || spec.kind == "UpperHex" || spec.kind == "Octal" || spec.kind == "Binary"
+            let general = spec.kind == "General" || spec.kind == "UpperGeneral"
+            if spec.kind == "Debug" && spec.hasNumberOptions {
+                error(.ERR_FormatOptionNotForType, at, "'?' writes the value as Debug describes it: a sign, '#', '0' or a separator means nothing to it")
+            } else if integer && spec.precision != none {
+                error(.ERR_FormatOptionNotForType, at, "a precision means nothing to '\(name)', an integer: it has no digits after a point")
+            } else if integer && spec.alternate && !spec.isPrettyDebug && !radix {
+                error(.ERR_FormatOptionNotForType, at, "'#' writes a radix's prefix, '0x', '0o' or '0b', so it goes with x, X, o or b")
+            } else if !integer && spec.alternate && !spec.isPrettyDebug && !general {
+                error(.ERR_FormatOptionNotForType, at, "'#' keeps the trailing zeros 'g' and 'G' drop, so it goes with g or G")
+            }
+
+            return
+        }
+
+        let plain = spec.kind == "Automatic" || spec.kind == "Debug"
+        if type.equals(core.string) || type.equals(core.char) || type.equals(core.bool) {
+            if !plain {
+                error(.ERR_FormatKindNotForType, at, "\(letter) writes a number, and '\(name)' is written as it is, or with ? as a literal is")
+            } else if spec.hasNumberOptions {
+                error(.ERR_FormatOptionNotForType, at, "a sign, '#', '0' or a separator is for a number, not a '\(name)'")
+            } else if spec.precision != none && !type.equals(core.string) {
+                error(.ERR_FormatOptionNotForType, at, "a precision means nothing to a '\(name)': only a string's keeps that many of its scalars")
+            }
+
+            return
+        }
+
+        // A type of the program's own decides what its spec means, if it
+        // writes itself; one that does not is written as it always is, and
+        // can only be padded.
+        if let formattable = core.formattable, Conversions.satisfies(type, formattable) {
+            return
+        }
+
+        if !plain || spec.precision != none || spec.hasNumberOptions {
+            error(.ERR_FormatSpecNeedsFormattable, at, "'\(name)' is not Formattable, so a fill, an alignment, a width and ? are all of the spec that apply to it")
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Key paths (Binder.KeyPaths.cs)
+    // -----------------------------------------------------------------------
+
+    /// The name a key path's body reads its root by.
+    static var keyPathRootName: String => "$0"
+
+    /// '\.address.city' is Sable.Core's 'KeyPath<Customer, String>' where
+    /// that is wanted, made of the path as text and a closure reading it,
+    /// '{ $0.address.city }'; where a function is wanted, it is the closure
+    /// alone.
+    fn bindKeyPath(_ syntax: KeyPathExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        let node = syntax.node
+        guard let keyPath = core.keyPath else {
+            error(.ERR_NotSupportedYet, node.span, "'KeyPathExpression' is not bound yet")
+            return BoundError(node)
+        }
+
+        var unwrapped = expectedType
+        if let optional = expectedType as? OptionalTypeSymbol {
+            unwrapped = optional.underlyingType
+        }
+
+        let wanted = Binder.expand(unwrapped)
+        let function = wanted as? FunctionTypeSymbol
+        var root: TypeSymbol? = none
+        var value: TypeSymbol? = none
+        if let arguments = keyPathArguments(wanted) {
+            root = arguments.root
+            value = arguments.value
+        } else if let only = function, only.parameterTypes.count == 1 {
+            root = only.parameterTypes[0]
+            value = only.returnType
+        }
+
+        if let written = Binder.rootOf(syntax).type {
+            root = sub(compilation.typeBinder.bindType(written, containingSymbol, scope))
+        }
+
+        guard let start = root, !mentionsOpen(start) else {
+            error(.ERR_CannotInferType, node.span, "what this key path starts from cannot be inferred here, so write its type, as in '\\Customer.name'")
+            return BoundError(node)
+        }
+
+        if start.isError {
+            return BoundError(node)
+        }
+
+        // What it leads to is its own to say, unless the context knows.
+        let savedOpen = openTypeParameters
+        var leads: TypeSymbol = keyPath.typeParameters[1]
+        if let known = value, !mentionsOpen(known) {
+            leads = known
+        } else {
+            openTypeParameters.append(keyPath.typeParameters[1])
+        }
+
+        var reading: TypeSymbol = FunctionTypeSymbol([start], leads, isAsync: false, thrownType: none)
+        if let given = function {
+            reading = given
+        }
+
+        let closure = bindClosure(ExpressionSyntax.cast(node)!, none, SeparatedSyntaxList<ClosureParameterSyntax>(none), none, none, syntax.body.node, reading, hasParameterList: false)
+        openTypeParameters = savedOpen
+        if function != none {
+            return closure
+        }
+
+        guard let made = closure as? BoundClosure, let read = made.type as? FunctionTypeSymbol else {
+            return closure
+        }
+
+        if read.returnType.isError {
+            return BoundError(node)
+        }
+
+        return makeKeyPath(node, start, read.returnType, Binder.keyPathText(syntax.body), closure)
+    }
+
+    /// 'KeyPath(path: …, read: …)', as the compiler writes it.
+    fn makeKeyPath(_ syntax: SyntaxNode, _ root: TypeSymbol, _ value: TypeSymbol, _ path: String, _ read: BoundExpression) -> BoundExpression {
+        let keyPath = core.keyPath!
+        let type = keyPath.construct([root, value])
+        var initializers: FunctionSymbol[>..] = []
+        for member in keyPath.members(named: "init") {
+            if let initializer = member as? FunctionSymbol, !initializer.isSynthesized {
+                initializers.append(initializer)
+            }
+        }
+
+        let group = BoundFunctionGroup(syntax, none, initializers)
+        group.substitution = TypeSubstitution.forType(type)
+        let text = BoundLiteral(syntax, core.string, LiteralValue.Token(SyntaxValue.Text(path)))
+        return bindCallToGroup(syntax, group, [text, read], ["path", "read"], [], type)
+    }
+
+    /// The type of what a key path leads to from a root, as a question:
+    /// nothing is reported. None where it leads nowhere, or where the root
+    /// is the call's to infer.
+    fn keyPathValue(_ syntax: KeyPathExpressionSyntax, _ root: TypeSymbol, _ candidate: FunctionSymbol) -> TypeSymbol? {
+        guard let keyPath = core.keyPath else {
+            return none
+        }
+
+        if Binder.rootOf(syntax).type == none && Binder.containsUninferred(root, candidate) {
+            return none
+        }
+
+        let saved = openTypeParameters
+        openTypeParameters.append(keyPath.typeParameters[1])
+        let speculated = speculate(ExpressionSyntax.cast(syntax.node)!, keyPath.construct([root, keyPath.typeParameters[1]]))
+        openTypeParameters = saved
+        return keyPathArguments(speculated.type)?.value
+    }
+
+    fn bindKeyPathRoot(_ syntax: KeyPathRootExpressionSyntax) -> BoundExpression {
+        if let parameter = lookupLocal(Binder.keyPathRootName) as? ParameterSymbol {
+            return BoundParameterAccess(syntax.node, parameter)
+        }
+
+        return BoundError(syntax.node)
+    }
+
+    static fn rootOf(_ syntax: KeyPathExpressionSyntax) -> KeyPathRootExpressionSyntax {
+        var expression = syntax.body
+        while let access = MemberAccessExpressionSyntax.cast(expression.node) {
+            expression = access.expression
+        }
+
+        return KeyPathRootExpressionSyntax.cast(expression.node)!
+    }
+
+    /// 'address.city' for '\.address?.city': the members' names, from the
+    /// root on.
+    static fn keyPathText(_ body: ExpressionSyntax) -> String {
+        var names: String[>..] = []
+        var expression = body
+        while let access = MemberAccessExpressionSyntax.cast(expression.node) {
+            var name = access.name.node.text.trimmed()
+            if let identifier = IdentifierNameSyntax.cast(access.name.node) {
+                name = identifier.identifier.text
+                if let value = identifier.identifier.green.value {
+                    match value {
+                        case .Text(let text) => name = text
+                        default              => name = identifier.identifier.text
+                    }
+                }
+            }
+
+            names.append(name)
+            expression = access.expression
+        }
+
+        names.reverse()
+        return names.joined(separator: ".")
+    }
+
+    // -----------------------------------------------------------------------
+    // Log templates (Binder.LogMessage.cs)
+    // -----------------------------------------------------------------------
+
+    /// A 'LogMessage' made by hand of a literal template: the template is
+    /// read where it is made, and a 'log' of one, made in the call or kept
+    /// in a 'let', is given as many values as it has placeholders. What the
+    /// runtime would trap on, said before it runs.
+    fn checkLogTemplate(_ bound: BoundExpression) {
+        guard let call = bound as? BoundCall, let owner = call.function.containingSymbol as? NamedTypeSymbol, owner.name == "LogMessage",
+            let logMessage = compilation.logMessageType, owner.originalDefinition === logMessage else {
+            return
+        }
+
+        if call.function.functionKind == .Initializer {
+            if call.arguments.count == 2, let literal = call.arguments[1] as? BoundLiteral, let text = Binder.literalText(literal) {
+                let (read, problem) = LogTemplate.read(text)
+                if read == none {
+                    error(.ERR_LogTemplate, literal.syntax.span, problem)
+                }
+            }
+
+            return
+        }
+
+        guard call.function.name == "log", let template = Binder.literalTemplate(call.receiver), let read = LogTemplate.read(template).0 else {
+            return
+        }
+
+        if read.placeholders.count != call.arguments.count - 1 {
+            error(
+                .ERR_LogTemplate,
+                call.syntax.span,
+                "the log template \"\(template)\" has \(Binder.placeholdersText(read.placeholders.count)), and this 'log' gives \(Binder.valuesText(call.arguments.count - 1))"
+            )
+        }
+    }
+
+    static fn placeholdersText(_ count: Int) -> String {
+        return count == 1 ? "1 placeholder" : "\(count) placeholders"
+    }
+
+    static fn valuesText(_ count: Int) -> String {
+        return count == 1 ? "1 value" : "\(count) values"
+    }
+
+    /// A literal's value, where it is a string.
+    static fn literalText(_ literal: BoundLiteral) -> String? {
+        guard let value = literal.value else {
+            return none
+        }
+
+        match value {
+            case .Token(let token) => {
+                match token {
+                    case .Text(let text) => return text
+                    default              => return none
+                }
+            }
+            default => return none
+        }
+    }
+
+    /// The literal template a 'LogMessage' was made of, where it plainly
+    /// was: in the expression, or in the 'let' it is kept in.
+    static fn literalTemplate(_ receiver: BoundExpression?) -> String? {
+        guard let given = receiver else {
+            return none
+        }
+
+        if let call = given as? BoundCall, call.function.functionKind == .Initializer, call.arguments.count == 2, let literal = call.arguments[1] as? BoundLiteral {
+            return Binder.literalText(literal)
+        }
+
+        if let access = given as? BoundLocalAccess, !access.local.isMutable {
+            return Binder.writtenTemplate(access.local.declaringSyntax)
+        }
+
+        if let access = given as? BoundFieldAccess, !access.field.isMutable {
+            return Binder.writtenTemplate(access.field.declaringSyntax)
+        }
+
+        return none
+    }
+
+    /// 'let m = LogMessage(.Info, "…")': the literal it is initialised with.
+    static fn writtenTemplate(_ declarations: SyntaxNode[>..]) -> String? {
+        // The pattern a local is declared by is in its declarator; a
+        // property is its declaration.
+        var declarator: VariableDeclaratorSyntax? = none
+        var at: SyntaxNode? = declarations.isEmpty ? none : declarations[0]
+        while let node = at, declarator == none {
+            if let found = VariableDeclaratorSyntax.cast(node) {
+                declarator = found
+            } else if let local = LocalDeclarationStatementSyntax.cast(node) {
+                declarator = local.declarator
+            } else if let field = FieldDeclarationSyntax.cast(node) {
+                declarator = field.declarator
+            }
+
+            if declarator == none && (StatementSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none) {
+                return none
+            }
+
+            at = Compilation.syntaxParent(node)
+        }
+
+        guard let initializer = declarator?.initializer, let invocation = InvocationExpressionSyntax.cast(initializer.value.node), let list = invocation.argumentList else {
+            return none
+        }
+
+        if list.arguments.count != 2 || !invocation.expression.node.text.trimmed().hasSuffix("LogMessage") {
+            return none
+        }
+
+        return Compilation.stringLiteral(list.arguments[1].expression.node)
+    }
+}
+
+/// Puts a note of its value around each part of an expression that has one
+/// worth telling (Binder.Expressions.cs's ExpressionCapture).
+final class ExpressionCapture {
+    let local: LocalSymbol
+    let note: FunctionSymbol
+    let debug: NamedTypeSymbol?
+
+    init(_ local: LocalSymbol, _ note: FunctionSymbol, _ debug: NamedTypeSymbol?) {
+        self.local = local
+        self.note = note
+        self.debug = debug
+    }
+
+    /// The whole argument, always noted, for what it is written as.
+    fn whole(_ expression: BoundExpression) -> BoundExpression {
+        return noted(parts(expression, whole: true), expression, whole: true)
+    }
+
+    /// A part: noted, if its value is worth telling, with its own parts.
+    fn part(_ expression: BoundExpression) -> BoundExpression {
+        // 'user?.name.count' is one step, which lowering takes whole.
+        if ExpressionCapture.isChain(expression) {
+            return noted(expression, expression)
+        }
+
+        // A conversion the compiler put in is written as its operand.
+        if let conversion = expression as? BoundConversion {
+            if conversion.conversionKind == .Explicit {
+                return noted(parts(expression), expression)
+            }
+
+            if conversion.conversionKind == .LiteralTyping {
+                return expression
+            }
+
+            return ExpressionCapture.converted(conversion, part(conversion.operand))
+        }
+
+        return noted(parts(expression), expression)
+    }
+
+    /// An optional chain, or what may be one: '?' in what it is written as,
+    /// through a member, a call or an index.
+    static fn isChain(_ expression: BoundExpression) -> Bool {
+        var through = expression is BoundCall || expression is BoundIndirectCall || expression is BoundFieldAccess || expression is BoundIndexAccess
+        if let conversion = expression as? BoundConversion, conversion.conversionKind == .OptionalWrap {
+            through = true
+        }
+
+        return through && expression.syntax.text.contains("?")
+    }
+
+    /// The expression with its parts noted, and not itself.
+    fn parts(_ expression: BoundExpression, whole: Bool = false) -> BoundExpression {
+        if ExpressionCapture.isChain(expression) {
+            return expression
+        }
+
+        if let binary = expression as? BoundBinaryOperator {
+            // What the whole compares is told even when it is a literal.
+            let left = operand(binary.left, whole)
+            let right = operand(binary.right, whole)
+            let made = BoundBinaryOperator(binary.syntax, binary.type, binary.operatorKind, left, right, method: binary.method)
+            made.structural = binary.structural
+            return made
+        }
+
+        if let unary = expression as? BoundUnaryOperator {
+            let kind = unary.operatorKind
+            if kind == .Not || kind == .Negate || kind == .Plus || kind == .Complement || kind == .UserDefined {
+                return BoundUnaryOperator(unary.syntax, unary.type, kind, part(unary.operand), method: unary.method)
+            }
+
+            if kind == .Await {
+                return BoundUnaryOperator(unary.syntax, unary.type, kind, parts(unary.operand, whole: whole), method: unary.method)
+            }
+
+            return expression
+        }
+
+        if let attempt = expression as? BoundTry {
+            if (attempt.tryKind == .Propagate || attempt.tryKind == .Optional || attempt.tryKind == .Force) && attempt.fallback == none {
+                return BoundTry(attempt.syntax, attempt.type, parts(attempt.expression, whole: whole), attempt.tryKind, none)
+            }
+
+            return expression
+        }
+
+        if let conversion = expression as? BoundConversion {
+            return ExpressionCapture.converted(conversion, whole ? parts(conversion.operand, whole: whole) : part(conversion.operand))
+        }
+
+        if let conditional = expression as? BoundConditional {
+            return BoundConditional(conditional.syntax, conditional.type, part(conditional.condition), part(conditional.whenTrue), part(conditional.whenFalse))
+        }
+
+        if let call = expression as? BoundCall {
+            return called(call)
+        }
+
+        if let field = expression as? BoundFieldAccess, let receiver = field.receiver, let readFrom = read(receiver) {
+            return ExpressionCapture.withReceiver(field, readFrom)
+        }
+
+        if let index = expression as? BoundIndexAccess, index.subscriptFunction == none {
+            var indices: BoundExpression[>..] = []
+            for each in index.indices {
+                indices.append(part(each))
+            }
+
+            let made = BoundIndexAccess(index.syntax, index.type, read(index.receiver) ?? index.receiver, indices)
+            made.substitution = index.substitution
+            return made
+        }
+
+        return expression
+    }
+
+    fn operand(_ operand: BoundExpression, _ compared: Bool) -> BoundExpression {
+        if compared, let literal = ExpressionCapture.unconverted(operand) as? BoundLiteral, literal.value != none {
+            return noted(operand, operand, whole: true)
+        }
+
+        return part(operand)
+    }
+
+    static fn unconverted(_ expression: BoundExpression) -> BoundExpression {
+        if let conversion = expression as? BoundConversion, conversion.conversionKind != .Explicit {
+            return ExpressionCapture.unconverted(conversion.operand)
+        }
+
+        return expression
+    }
+
+    static fn converted(_ conversion: BoundConversion, _ operand: BoundExpression) -> BoundExpression {
+        let made = BoundConversion(conversion.syntax, conversion.type, operand, conversion.conversionKind)
+        made.isUnchecked = conversion.isUnchecked
+        return made
+    }
+
+    static fn withReceiver(_ field: BoundFieldAccess, _ receiver: BoundExpression) -> BoundExpression {
+        let made = BoundFieldAccess(field.syntax, receiver, field.field, type: field.type)
+        made.substitution = field.substitution
+        made.flattensChain = field.flattensChain
+        return made
+    }
+
+    fn called(_ call: BoundCall) -> BoundExpression {
+        // An argument passed on as it is: storage the call writes to or
+        // refers to, a closure, or what stands for where the call is.
+        let function = call.function
+        var arguments = call.arguments
+        if arguments.count == function.parameters.count {
+            var noted: BoundExpression[>..] = []
+            for i in 0..<arguments.count {
+                let parameter = function.parameters[i]
+                let plain = parameter.modifier == .None && !parameter.isAutoclosure && !parameter.isByReference && !parameter.isVariadic
+                noted.append(plain && arguments[i].syntax != call.syntax ? part(arguments[i]) : arguments[i])
+            }
+
+            arguments = noted
+        }
+
+        var receiver = call.receiver
+        if let written = call.receiver, !function.isMutating && !function.isStatic {
+            receiver = read(written) ?? written
+        }
+
+        let made = BoundCall(call.syntax, receiver, function, arguments, type: call.type)
+        made.substitution = call.substitution
+        return made
+    }
+
+    /// What a member is read from, noted if its value says something; none
+    /// to leave it as it is.
+    fn read(_ receiver: BoundExpression) -> BoundExpression? {
+        if receiver is BoundTypeExpression || receiver is BoundMetatype || receiver is BoundSuperAccess || receiver is BoundSelfAccess || receiver.type is ReferenceTypeSymbol {
+            return none
+        }
+
+        return part(receiver)
+    }
+
+    fn noted(_ inner: BoundExpression, _ written: BoundExpression, whole: Bool = false) -> BoundExpression {
+        let type = inner.type
+        if !whole && ExpressionCapture.isUnnoted(ExpressionCapture.unconverted(written)) || !ExpressionCapture.notable(type) {
+            return inner
+        }
+
+        // An object is told only if it says how: all it reaches would say
+        // little.
+        if !whole && type.isReferenceType {
+            guard let describes = debug, Conversions.satisfies(type, describes) else {
+                return inner
+            }
+        }
+
+        let text = BoundLiteral(written.syntax, note.parameters[0].type, LiteralValue.Token(SyntaxValue.Text(ExpressionCapture.text(written.syntax))))
+        let call = BoundCall(written.syntax, BoundLocalAccess(written.syntax, local), note, [text, inner], type: type)
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        map[note.typeParameters[0]] = type
+        call.substitution = TypeSubstitution(map)
+        return call
+    }
+
+    /// What is written as itself, so that its value says nothing more.
+    static fn isUnnoted(_ written: BoundExpression) -> Bool {
+        if written is BoundLiteral || written is BoundTypeExpression || written is BoundMetatype || written is BoundFunctionReference || written is BoundClosure {
+            return true
+        }
+
+        if written is BoundArray || written is BoundDictionary || written is BoundTuple || written is BoundFunctionGroup || written is BoundBuiltin {
+            return true
+        }
+
+        return written is BoundUnionCaseConstruction || written is BoundSelfAccess || written is BoundSuperAccess
+    }
+
+    /// A value that can be kept beside the one that is used: a copy that
+    /// nothing else owns the storage of.
+    static fn notable(_ type: TypeSymbol) -> Bool {
+        if type.isError || Copyability.isNoncopyable(type) {
+            return false
+        }
+
+        if type is FunctionTypeSymbol || type is MetatypeTypeSymbol || type is ReferenceTypeSymbol || type is OpaqueTypeSymbol {
+            return false
+        }
+
+        if let array = type as? ArrayTypeSymbol, array.arrayKind == .Slice {
+            return false
+        }
+
+        if let named = type as? NamedTypeSymbol, named.name == "Void" || named.name == "Never", named.containingSymbol?.name == "Sable.Core" {
+            return false
+        }
+
+        var seen: TypeSymbol[>..] = []
+        return !ExpressionCapture.isLent(type, &seen)
+    }
+
+    /// A region, or a value holding a reference or one, in an optional, a
+    /// tuple, an array or a struct's field: kept beside the expression in
+    /// its capture, an object that may outlive the region (docs/04 §3.3),
+    /// it would be rejected.
+    static fn isLent(_ type: TypeSymbol, _ seen: inout TypeSymbol[>..]) -> Bool {
+        if type is ReferenceTypeSymbol {
+            return true
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return ExpressionCapture.isLent(optional.underlyingType, &seen)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            for element in tuple.elementTypes {
+                if ExpressionCapture.isLent(element, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return ExpressionCapture.isLent(array.elementType, &seen)
+        }
+
+        guard let named = type as? NamedTypeSymbol else {
+            return false
+        }
+
+        if named.typeKind == .Builtin && named.name == "Region" {
+            return true
+        }
+
+        if named.typeKind != .Struct || seen.contains(where: { $0.equals(named) }) {
+            return false
+        }
+
+        seen.append(named)
+        let substitution = TypeSubstitution.forType(named)
+        for field in DerivedConformance.storedFields(named.originalDefinition) {
+            if ExpressionCapture.isLent(substitution.apply(field.type), &seen) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// What it is written as, on one line.
+    static fn text(_ syntax: SyntaxNode) -> String {
+        var lines: String[>..] = []
+        let builder = TextBuilder()
+        for c in syntax.text {
+            if c == '\n' || c == '\r' {
+                let line = builder.build().trimmed()
+                if !line.isEmpty {
+                    lines.append(line)
+                }
+
+                builder.clear()
+            } else {
+                builder.append(c)
+            }
+        }
+
+        let last = builder.build().trimmed()
+        if !last.isEmpty {
+            lines.append(last)
+        }
+
+        return lines.joined(separator: " ")
+    }
+}

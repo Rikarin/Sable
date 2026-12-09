@@ -317,10 +317,16 @@ static void platform_start(void) {
 // ---- Memory ----------------------------------------------------------------
 
 // What VirtualAlloc gives starts on its allocation granularity, 64 KiB: a
-// slab no larger is aligned to its size as it comes. A larger one is found
-// by reserving twice the size, giving it back, and taking the aligned part
-// of it — which another thread may take first, so it is tried again.
+// slab no larger is aligned to its size as it comes, and is taken so. A
+// larger one is found by reserving twice the size, giving it back, and
+// taking the aligned part of it — which another thread may take first, so
+// it is tried again. (Every slab once went that way: threads that all
+// wanted slabs at once took each other's holes until one gave up.)
 static void *map_slab(size_t size) {
+    if (size <= 64 * 1024) {
+        return VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    }
+
     for (int attempt = 0; attempt < 16; attempt++) {
         char *reserved = VirtualAlloc(NULL, size * 2, MEM_RESERVE, PAGE_NOACCESS);
         if (reserved == NULL) {
@@ -1202,10 +1208,33 @@ static PlatformSocket socket_connect(const PlatformAddress *address) {
 }
 
 static int socket_connected(PlatformSocket socket) {
+    // Asked first, not last: Windows names the peer of a connection still
+    // being made, and sets SO_ERROR only once select has seen it fail. A
+    // caller that does not wait for the reactor (the compiler's
+    // interpreter) would otherwise find a refused connection made.
+    fd_set writable, failed;
+    FD_ZERO(&writable);
+    FD_ZERO(&failed);
+    FD_SET((SOCKET)socket, &writable);
+    FD_SET((SOCKET)socket, &failed);
+    struct timeval now = { 0, 0 };
+    int ready = select(0, NULL, &writable, &failed, &now);
+    if (ready == SOCKET_ERROR) {
+        return socket_fail();
+    }
+
+    if (ready == 0) {
+        return IO_WOULD_BLOCK;
+    }
+
     int error = 0;
     int length = sizeof error;
     if (getsockopt((SOCKET)socket, SOL_SOCKET, SO_ERROR, (char *)&error, &length) != 0) {
         return socket_fail();
+    }
+
+    if (error == 0 && FD_ISSET((SOCKET)socket, &failed)) {
+        error = WSAECONNREFUSED;
     }
 
     if (error != 0) {
@@ -1215,18 +1244,11 @@ static int socket_connected(PlatformSocket socket) {
 
     struct sockaddr_storage peer;
     int peer_length = sizeof peer;
-    if (getpeername((SOCKET)socket, (struct sockaddr *)&peer, &peer_length) == 0) {
-        return 0;
+    if (getpeername((SOCKET)socket, (struct sockaddr *)&peer, &peer_length) != 0) {
+        return socket_fail();
     }
 
-    int code = WSAGetLastError();
-    WSAPOLLFD now = { .fd = (SOCKET)socket, .events = POLLWRNORM };
-    if (WSAPoll(&now, 1, 0) == 0) {
-        return IO_WOULD_BLOCK;
-    }
-
-    WSASetLastError(code);
-    return socket_fail();
+    return 0;
 }
 
 static PlatformSocket socket_datagram(const PlatformAddress *address, int flags) {
@@ -2305,6 +2327,74 @@ static char *user_name(void) {
 static char *user_locale(void) {
     wchar_t name[LOCALE_NAME_MAX_LENGTH];
     return GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH) > 0 ? from_wide(name) : NULL;
+}
+
+// A zone's name in a POSIX rule, of its offset east of UTC in minutes, as
+// the IANA database names a zone without an abbreviation: "<+01>", "<-0330>".
+static int time_zone_name(char *out, size_t size, long east) {
+    long magnitude = east < 0 ? -east : east;
+    return magnitude % 60 == 0 ? snprintf(out, size, "<%c%02ld>", east < 0 ? '-' : '+', magnitude / 60)
+                               : snprintf(out, size, "<%c%02ld%02ld>", east < 0 ? '-' : '+', magnitude / 60, magnitude % 60);
+}
+
+// An offset in a POSIX rule, of its minutes west of UTC: "-1", "-5:30", "8".
+static int time_zone_offset(char *out, size_t size, long west) {
+    long magnitude = west < 0 ? -west : west;
+    return magnitude % 60 == 0 ? snprintf(out, size, "%s%ld", west < 0 ? "-" : "", magnitude / 60)
+                               : snprintf(out, size, "%s%ld:%02ld", west < 0 ? "-" : "", magnitude / 60, magnitude % 60);
+}
+
+// When a change happens, as a POSIX rule writes it: Windows's "the wDay-th
+// (5: the last) wDayOfWeek of wMonth" is "Mm.w.d"; a date of one year, its
+// day of that year counted from 0. The time after it is the local time of
+// the change, a part of a second taking it to the next ("23:59:59.999", as
+// some zones end a day, is 24:00).
+static int time_zone_change(char *out, size_t size, const SYSTEMTIME *at) {
+    int written;
+    if (at->wYear == 0) {
+        written = snprintf(out, size, ",M%u.%u.%u", at->wMonth, at->wDay, at->wDayOfWeek);
+    } else {
+        static const int before[] = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
+        int leap = (at->wYear % 4 == 0 && at->wYear % 100 != 0) || at->wYear % 400 == 0;
+        int day = before[(at->wMonth - 1) % 12] + (leap && at->wMonth > 2) + at->wDay - 1;
+        written = snprintf(out, size, ",%d", day);
+    }
+
+    if (written < 0 || (size_t)written >= size) {
+        return written;
+    }
+
+    long seconds = at->wHour * 3600L + at->wMinute * 60L + at->wSecond + (at->wMilliseconds > 0);
+    int more = seconds % 3600 == 0 ? snprintf(out + written, size - written, "/%ld", seconds / 3600)
+        : seconds % 60 == 0        ? snprintf(out + written, size - written, "/%ld:%02ld", seconds / 3600, seconds / 60 % 60)
+                                   : snprintf(out + written, size - written, "/%ld:%02ld:%02ld", seconds / 3600, seconds / 60 % 60, seconds % 60);
+    return more < 0 ? more : written + more;
+}
+
+// Windows keeps its zones in the registry, by its own names: the one it is
+// set to, as the rule its clocks keep this year.
+static char *system_time_zone(void) {
+    DYNAMIC_TIME_ZONE_INFORMATION zone;
+    if (GetDynamicTimeZoneInformation(&zone) == TIME_ZONE_ID_INVALID) {
+        return NULL;
+    }
+
+    char rule[160];
+    size_t length = 0;
+    long standard = zone.Bias + zone.StandardBias;
+    length += time_zone_name(rule, sizeof rule, -standard);
+    length += time_zone_offset(rule + length, sizeof rule - length, standard);
+    if (zone.DaylightDate.wMonth != 0 && zone.StandardDate.wMonth != 0 && !zone.DynamicDaylightTimeDisabled) {
+        long daylight = zone.Bias + zone.DaylightBias;
+        length += time_zone_name(rule + length, sizeof rule - length, -daylight);
+        length += time_zone_offset(rule + length, sizeof rule - length, daylight);
+        // Into daylight saving time at the standard time's clock, out of it
+        // at its own, as POSIX's rule has them.
+        length += time_zone_change(rule + length, sizeof rule - length, &zone.DaylightDate);
+        length += time_zone_change(rule + length, sizeof rule - length, &zone.StandardDate);
+    }
+
+    return strdup(rule);
 }
 
 static char *home_directory(void) {

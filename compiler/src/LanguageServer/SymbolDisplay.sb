@@ -1,0 +1,421 @@
+module Main
+
+// src/Sable.LanguageServer/SymbolDisplay.cs: how a symbol reads in a hover,
+// and the protocol's kinds of symbols.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+struct SymbolDisplay {
+    /// The declaration as it would be written, without its body.
+    static fn signature(_ symbol: Symbol) -> String {
+        if let function = symbol as? FunctionSymbol {
+            return SymbolDisplay.functionSignature(function, true)
+        }
+
+        if let field = symbol as? FieldSymbol {
+            return "\(field.isStatic ? "static " : "")\(field.isMutable ? "var" : "let") \(field.name): \(SymbolDisplay.type(field.type))"
+        }
+
+        if let local = symbol as? LocalSymbol {
+            return "\(local.isMutable ? "var" : "let") \(local.name): \(SymbolDisplay.type(local.type))"
+        }
+
+        if let parameter = symbol as? ParameterSymbol {
+            return "\(SymbolDisplay.modifier(parameter.modifier))\(parameter.name): \(SymbolDisplay.attributes(parameter))\(SymbolDisplay.type(parameter.type))"
+        }
+
+        if let named = symbol as? NamedTypeSymbol {
+            let builder = TextBuilder()
+            builder.append(SymbolDisplay.keyword(named.typeKind))
+            builder.append(" ")
+            builder.append(named.name)
+            if !named.typeParameters.isEmpty {
+                builder.append("<")
+                for (i, p) in named.typeParameters.enumerated() {
+                    if i > 0 {
+                        builder.append(", ")
+                    }
+
+                    builder.append(p.name)
+                }
+
+                builder.append(">")
+            }
+
+            let bases = named.baseTypes
+            if !bases.isEmpty {
+                builder.append(": ")
+                for (i, b) in bases.enumerated() {
+                    if i > 0 {
+                        builder.append(", ")
+                    }
+
+                    builder.append(SymbolDisplay.type(b))
+                }
+            }
+
+            return builder.build()
+        }
+
+        if let unionCase = symbol as? UnionCaseSymbol {
+            if unionCase.payload.isEmpty {
+                return "case \(unionCase.name)"
+            }
+
+            let builder = TextBuilder()
+            builder.append("case \(unionCase.name)(")
+            for (i, p) in unionCase.payload.enumerated() {
+                if i > 0 {
+                    builder.append(", ")
+                }
+
+                builder.append("\(p.name): \(SymbolDisplay.type(p.type))")
+            }
+
+            builder.append(")")
+            return builder.build()
+        }
+
+        if let enumCase = symbol as? EnumCaseSymbol {
+            return "case \(enumCase.name)"
+        }
+
+        if let parameter = symbol as? TypeParameterSymbol {
+            let constraints = parameter.constraints
+            if constraints.isEmpty {
+                return parameter.name
+            }
+
+            let builder = TextBuilder()
+            builder.append(parameter.name)
+            builder.append(": ")
+            for (i, c) in constraints.enumerated() {
+                if i > 0 {
+                    builder.append(" & ")
+                }
+
+                builder.append(SymbolDisplay.type(c))
+            }
+
+            return builder.build()
+        }
+
+        if let aliased = symbol as? AliasSymbol {
+            return "alias \(aliased.name)"
+        }
+
+        if let declared = symbol as? ModuleSymbol {
+            return "module \(declared.name)"
+        }
+
+        if let type = symbol as? TypeSymbol {
+            return SymbolDisplay.type(type)
+        }
+
+        return symbol.name
+    }
+
+    static fn functionSignature(_ function: FunctionSymbol, _ withKeyword: Bool) -> String {
+        let builder = TextBuilder()
+        if withKeyword {
+            // What a caller must vouch for is the first thing hover says.
+            if function.isUnsafe {
+                builder.append("unsafe ")
+            }
+
+            if function.isStatic {
+                builder.append("static ")
+            }
+
+            if function.isMutating {
+                builder.append("mutating ")
+            }
+        }
+
+        match function.functionKind {
+            case .Initializer   => builder.append("init")
+            case .Deinitializer => return "deinit"
+            case .Operator => {
+                builder.append("operator ")
+                builder.append(function.name)
+                builder.append(" ")
+            }
+            case .Subscript => builder.append("subscript")
+            case _ => {
+                if withKeyword {
+                    builder.append("fn ")
+                }
+
+                builder.append(function.name)
+            }
+        }
+
+        if !function.typeParameters.isEmpty {
+            builder.append("<")
+            for (i, p) in function.typeParameters.enumerated() {
+                if i > 0 {
+                    builder.append(", ")
+                }
+
+                builder.append(p.name)
+            }
+
+            builder.append(">")
+        }
+
+        builder.append("(")
+        for (i, p) in function.parameters.enumerated() {
+            if i > 0 {
+                builder.append(", ")
+            }
+
+            builder.append(SymbolDisplay.parameter(p))
+        }
+
+        builder.append(")")
+        if function.isAsync {
+            builder.append(" async")
+        }
+
+        if function.isRethrows {
+            builder.append(" rethrows")
+        } else if let thrown = function.thrownType {
+            builder.append(" throws(")
+            builder.append(SymbolDisplay.type(thrown))
+            builder.append(")")
+        }
+
+        if function.functionKind != .Initializer && function.functionKind != .Deinitializer {
+            let result = function.returnType
+            if !result.isError && result.toDisplayString() != "Void" {
+                builder.append(" -> ")
+                builder.append(SymbolDisplay.type(result))
+            }
+        }
+
+        return builder.build()
+    }
+
+    static fn parameter(_ parameter: ParameterSymbol) -> String {
+        var label = ""
+        if let written = parameter.label, written != parameter.name {
+            label = written + " "
+        }
+
+        let ellipsis = parameter.isVariadic ? "..." : ""
+        let defaulted = parameter.hasDefaultValue ? " = …" : ""
+        return "\(label)\(SymbolDisplay.modifier(parameter.modifier))\(parameter.name): \(SymbolDisplay.attributes(parameter))\(SymbolDisplay.type(parameter.type))\(ellipsis)\(defaulted)"
+    }
+
+    /// What a parameter's attributes say of its type, as the declaration
+    /// writes them.
+    static fn attributes(_ parameter: ParameterSymbol) -> String {
+        return (parameter.isAutoclosure ? "@autoclosure " : "") + (parameter.isEscaping ? "@escaping " : "") + (parameter.isSendable ? "@Sendable " : "")
+    }
+
+    static fn modifier(_ modifier: ParameterModifier) -> String {
+        match modifier {
+            case .InOut     => return "inout "
+            case .Out       => return "out "
+            case .Consuming => return "consuming "
+            case .In        => return "in "
+            case _          => return ""
+        }
+    }
+
+    static fn type(_ type: TypeSymbol) -> String => type.toDisplayString()
+
+    /// The protocol's CompletionItemKind for a symbol.
+    static fn completionKind(_ symbol: Symbol) -> Int {
+        if let function = symbol as? FunctionSymbol {
+            if function.functionKind == .Initializer {
+                return 4
+            }
+
+            if let container = function.containingSymbol, container is NamedTypeSymbol || container is ExtensionSymbol {
+                return 2
+            }
+
+            return 3
+        }
+
+        if let field = symbol as? FieldSymbol {
+            return field.isComputed ? 10 : 5
+        }
+
+        if symbol is LocalSymbol || symbol is ParameterSymbol {
+            return 6
+        }
+
+        if let type = symbol as? NamedTypeSymbol {
+            match type.typeKind {
+                case .Protocol     => return 8
+                case .Enum, .Union => return 13
+                case .Struct       => return 22
+                case _             => return 7
+            }
+        }
+
+        if symbol is UnionCaseSymbol || symbol is EnumCaseSymbol {
+            return 20
+        }
+
+        if symbol is TypeParameterSymbol {
+            return 25
+        }
+
+        if symbol is ModuleSymbol {
+            return 9
+        }
+
+        if symbol is AliasSymbol {
+            return 7
+        }
+
+        return 1
+    }
+
+    static fn keyword(_ kind: TypeKind) -> String {
+        match kind {
+            case .Class    => return "class"
+            case .Actor    => return "actor"
+            case .Protocol => return "protocol"
+            case .Union    => return "union"
+            case .Enum     => return "enum"
+            case _         => return "struct"
+        }
+    }
+
+    /// The documentation comment above a declaration: its '///' lines,
+    /// markers stripped.
+    static fn documentation(_ symbol: Symbol) -> String? {
+        if symbol.declarations.isEmpty {
+            return none
+        }
+
+        var declaration = symbol.declarations[0]
+
+        // A field's comment sits before 'var', a local's before 'let'.
+        if VariableDeclaratorSyntax.cast(declaration) != none, let owner = declaration.parent {
+            declaration = owner
+        }
+
+        guard let first = declaration.firstToken else {
+            return none
+        }
+
+        var lines: String[>..] = []
+        for trivia in first.leadingTrivia {
+            let kind = trivia.kind as SableKind
+            if kind == .DocCommentTrivia {
+                for raw in trivia.text.split(separator: '\n') {
+                    var line = raw.trimmedEnd(where: { $0 == '\r' }).trimmedStart()
+                    if line.hasPrefix("///") {
+                        line = line.slice(from: 3, to: line.count)
+                    }
+
+                    lines.append(line.hasPrefix(" ") ? line.slice(from: 1, to: line.count) : line)
+                }
+            } else if kind == .LineCommentTrivia || kind == .BlockCommentTrivia {
+                // An ordinary comment between the doc comment and the declaration ends it.
+                lines = []
+            }
+        }
+
+        while !lines.isEmpty && lines[lines.count - 1].isEmpty {
+            _ = lines.removeLast()
+        }
+
+        if lines.isEmpty {
+            return none
+        }
+
+        let text = TextBuilder()
+        for (i, line) in lines.enumerated() {
+            if i > 0 {
+                text.append("\n")
+            }
+
+            text.append(line)
+        }
+
+        return text.build()
+    }
+
+    /// Whether a declaration is one of a file's own, not a type's.
+    static fn isTopLevel(_ declaration: SyntaxNode) -> Bool {
+        var at = declaration.parent
+        while let parent = at, parent.isList {
+            at = parent.parent
+        }
+
+        guard let parent = at else {
+            return false
+        }
+
+        return CompilationUnitSyntax.cast(parent) != none
+    }
+
+    /// The protocol's SymbolKind for a declaration's symbol.
+    static fn symbolKindOf(_ declaration: SyntaxNode) -> Int {
+        if StructDeclarationSyntax.cast(declaration) != none {
+            return 23
+        }
+
+        if ClassDeclarationSyntax.cast(declaration) != none || ActorDeclarationSyntax.cast(declaration) != none {
+            return 5
+        }
+
+        if ProtocolDeclarationSyntax.cast(declaration) != none {
+            return 11
+        }
+
+        if UnionDeclarationSyntax.cast(declaration) != none || EnumDeclarationSyntax.cast(declaration) != none {
+            return 10
+        }
+
+        if ExtensionDeclarationSyntax.cast(declaration) != none {
+            return 19
+        }
+
+        if FunctionDeclarationSyntax.cast(declaration) != none {
+            return SymbolDisplay.isTopLevel(declaration) ? 12 : 6
+        }
+
+        if InitDeclarationSyntax.cast(declaration) != none || DeinitDeclarationSyntax.cast(declaration) != none {
+            return 9
+        }
+
+        if OperatorDeclarationSyntax.cast(declaration) != none {
+            return 25
+        }
+
+        if SubscriptDeclarationSyntax.cast(declaration) != none {
+            return 6
+        }
+
+        if FieldDeclarationSyntax.cast(declaration) != none {
+            return SymbolDisplay.isTopLevel(declaration) ? 13 : 8
+        }
+
+        if ConstDeclarationSyntax.cast(declaration) != none {
+            return 14
+        }
+
+        if UnionCaseDeclarationSyntax.cast(declaration) != none || EnumCaseDeclarationSyntax.cast(declaration) != none {
+            return 22
+        }
+
+        if AliasDeclarationSyntax.cast(declaration) != none {
+            return 26
+        }
+
+        return 13
+    }
+}

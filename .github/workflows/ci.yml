@@ -1,8 +1,10 @@
-# Builds and tests the compiler on Linux (x64 and arm64), macOS and Windows,
-# runs programs built for WebAssembly under WASI and programs cross-built for
-# arm64 Linux and for Windows on the machines they are for, checks the
-# library is formatted, and checks the VS Code extension — on every push to the main
-# branches and every pull request.
+# Builds the compiler (compiler/, built by the release
+# tools/bootstrap/release.txt pins) on Linux (x64 and arm64), macOS and
+# Windows and runs its tests and the library's with it, builds it by itself
+# (bootstrap), runs programs built for WebAssembly under WASI, on iOS and
+# Android, and cross-built for arm64 Linux and for Windows on the machines
+# they are for, checks the library is formatted, and checks the VS Code
+# extension — on every push to the main branches and every pull request.
 name: CI
 
 on:
@@ -22,16 +24,16 @@ defaults:
   run:
     shell: bash
 
-env:
-  DOTNET_NOLOGO: "1"
-  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
-
 jobs:
-  # Every test project but Sable.CodeGen.Tests, which the codegen job runs
-  # in shards; then the timing tests and the formatting check. (Its
-  # coverage is coverage.yml's; the doc examples are the doc-examples job's.)
+  # The runtime compiled on its own, the library's vectorised code at each
+  # width, and the formatting check, on the compiler the selfhost job built
+  # for each platform. (The compiler's tests are selfhost-tests', the
+  # library's and its doc examples library-tests', its coverage
+  # coverage.yml's.)
   test:
     name: Test (${{ matrix.os }})
+    needs: selfhost
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -39,26 +41,26 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
-      # The timing tests include some of Sable.CodeGen.Tests': as the codegen job.
-      SABLE_TEST_NATIVE: all
-      # Linux arm64 leaves the fuzz tests to the nightly job, which runs them
-      # on x64: what they find is the compiler's, not the machine's. Its
-      # runners are no faster, and the job must end inside the limit.
-      TEST_FILTER: ${{ matrix.os == 'ubuntu-24.04-arm' && 'Category!=Fuzz&Category!=Timing' || 'Category!=Timing' }}
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "11.0.x"
-
-      # Native code is compiled with clang, and the debugger tests drive lldb
-      # and, on Linux, gdb; macOS has clang and lldb with Xcode.
-      - name: Install clang and lldb
+      # Native code is compiled with clang; macOS has it with Xcode.
+      - name: Install clang
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lldb gdb
+          sudo apt-get install -y -qq clang
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-${{ runner.os }}${{ matrix.os == 'ubuntu-24.04-arm' && '-ARM64' || '' }}
+          path: compiler/target/release
+
+      - name: The compiler
+        run: |
+          chmod +x "$SABLE"
+          "$SABLE" --version
 
       # The Windows image has LLVM's clang and lld, and Visual Studio's C
       # runtime and Windows SDK, which clang finds by itself.
@@ -70,28 +72,20 @@ jobs:
       - name: Runtime compiles
         run: clang -c -O2 -Wall -Wextra runtime/sable_runtime.c -o "$RUNNER_TEMP/sable_runtime.o"
 
-      - name: Build
-        run: dotnet build Sable.slnx -c Release
+      - uses: actions/setup-python@v5
+        if: matrix.os == 'ubuntu-24.04'
+        with:
+          python-version: "3.13"
 
-      # A test that hangs is stopped and named, rather than taking the job
-      # to its limit with nothing said: none takes near half an hour.
-      - name: Test
-        run: |
-          for project in Sable.Syntax.Tests Sable.Symbols.Tests Sable.SIL.Tests Sable.LanguageServer.Tests; do
-            dotnet test "tests/$project" -c Release --no-build --logger "console;verbosity=minimal" --filter "$TEST_FILTER" \
-              --blame-hang-timeout 30m --blame-hang-dump-type none
-          done
-
-      # The front end again, with the standard library's declarations taken
-      # from its interface rather than its source (docs/05 §5.4). Once, on
-      # Linux x64: what it compares is the same everywhere.
+      # The front end's cases (tests/compiler/symbols) again, with the
+      # standard library's declarations taken from its interface rather than
+      # its source (docs/05 §5.4). Once, on Linux x64: what it compares is
+      # the same everywhere.
       - name: Symbols against the library's interface
         if: matrix.os == 'ubuntu-24.04'
         env:
           SABLE_LIBRARY_SYMBOLS: interface
-        run: |
-          dotnet test tests/Sable.Symbols.Tests -c Release --no-build --logger "console;verbosity=minimal" --filter "$TEST_FILTER" \
-            --blame-hang-timeout 30m --blame-hang-dump-type none
+        run: python -I tools/compiler-tests.py --sable "$SABLE" --nightly skip tests/compiler/symbols
 
       # The library's vectorised code at each width the processor can be held
       # to (docs/06 §6.4, "SIMD"; #229), each pass on purpose: 16 bytes, the
@@ -134,9 +128,9 @@ jobs:
             for path in "${paths[@]}"; do
               echo "::group::$path ($width bytes)"
               if [ -n "$portable" ]; then
-                SABLE_PORTABLE="$portable" SABLE_VECTOR_BYTES="$width" src/Sable.Driver/bin/Release/net11.0/sable test "$path" || failed+=("$path ($width)")
+                SABLE_PORTABLE="$portable" SABLE_VECTOR_BYTES="$width" "$SABLE" test "$path" || failed+=("$path ($width)")
               else
-                SABLE_VECTOR_BYTES="$width" src/Sable.Driver/bin/Release/net11.0/sable test "$path" || failed+=("$path ($width)")
+                SABLE_VECTOR_BYTES="$width" "$SABLE" test "$path" || failed+=("$path ($width)")
               fi
               echo "::endgroup::"
             done
@@ -146,74 +140,302 @@ jobs:
             exit 1
           fi
 
-      # The tests that measure time, alone: with the rest of the suite running
-      # beside them a shared runner's two or three cores are not theirs. One
-      # project at a time (-m:1), as each would be what the other measures.
-      - name: Timing tests
-        if: matrix.os != 'ubuntu-24.04-arm'
-        run: dotnet test Sable.slnx -c Release --no-build -m:1 --logger "console;verbosity=normal" --filter "Category=Timing"
-
       - name: Library and examples are formatted
-        run: src/Sable.Driver/bin/Release/net11.0/sable fmt --check lib examples tools/fuzz
+        run: '"$SABLE" fmt --check lib examples tools/fuzz compiler/src'
 
-  # The ```sable examples of the library's doc comments, each module's run as
-  # its tests (sable test --doc). Once, on Linux x64: the library's code is
-  # the same everywhere. Every module, whichever fail. A job of its own, beside
-  # the test job: after it, the two took 76 to over 90 minutes, and the test
-  # job was stopped at its limit inside them. On a pull request, only the
-  # modules its change reaches (sable test --affected, docs/05 §5.2.17), which
-  # is every one when the compiler or the runtime changed; a push to master,
-  # a run by hand, or a pull request labelled 'full-ci' runs every module.
-  doc-examples:
-    name: Standard library doc examples
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+  # The compiler (compiler/, #496), built by the release
+  # tools/bootstrap/release.txt pins with the release profile, on each
+  # platform, as what it reads of the system (paths, the target, clang) is
+  # each platform's own: what the other jobs test. Optimised, as the dev
+  # build took 3-8 times as long on the tests (#666). Linux arm64's is the
+  # test job's alone there.
+  selfhost:
+    name: The compiler in Sable (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     env:
-      SELECT: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+      CANDIDATE: compiler/target/release/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          # The selection is measured from the merge base with the base branch.
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
 
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "11.0.x"
+      # The compiler, built by the pinned release and uploaded for the jobs
+      # that test it (.github/actions/build-port).
+      - uses: ./.github/actions/build-port
+
+      # compiler/src/Syntax/*.g.sb as tools/syntax/generate.sb writes them
+      # from Syntax.xml, SyntaxKinds.txt and ErrorCodes.txt.
+      - name: The syntax's generated files, by tools/syntax/generate.sb
+        run: '"$CANDIDATE" run tools/syntax/generate.sb -- --check'
+
+  # tests/compiler (tools/compiler-tests.py, tests/compiler/README.md) run
+  # on the compiler the selfhost job built and uploaded: the compiler's
+  # tests. In shards, each test file in one of them (--shard: the same
+  # split on every OS, balanced by the files' weights,
+  # tools/ci/compiler-test-weights.txt), each runner's cores running its
+  # cases side by side. The cases marked '//@ nightly' are
+  # left to compiler-tests.yml. Each shard uploads its files' times, from
+  # which 'tools/compiler-tests.py --weigh' rewrites the weights. The
+  # shards wait for every OS's selfhost job; one whose syntax check failed
+  # still uploaded the port, and its tests still run.
+  #
+  # What the cases need: clang (Linux's from the archive, with clang++ and
+  # binutils' ar; macOS's with Xcode, ar beside it; Windows' from LLVM, with
+  # clang++ and llvm-ar). A case whose need a runner lacks is skipped and
+  # named ('requires:'); the browser case's Node and wasi-sdk are the
+  # selfhost-browser job's.
+  selfhost-tests:
+    name: Compiler tests on the compiler in Sable ${{ matrix.shard }} (${{ matrix.os }})
+    needs: selfhost
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+        # Three shards on Linux and Windows, six on macOS, whose runner has
+        # three cores to their four: SHARDS below says the same. Each is
+        # sized to take about half an hour, at most 40 minutes; add shards
+        # when one takes longer. They were eight and ten with the port's dev
+        # build; its release build ran a slice of these cases 3.4 times as
+        # fast on Windows (#666), and the counts were cut by that. With four
+        # on macOS, two of them reached the hour (run 48104726512) while the
+        # other two took under 20 minutes: six, and 90 minutes, until a run's
+        # times say whether a case there hangs.
+        shard: [1, 2, 3, 4, 5, 6]
+        exclude:
+          - { os: ubuntu-24.04, shard: 4 }
+          - { os: ubuntu-24.04, shard: 5 }
+          - { os: ubuntu-24.04, shard: 6 }
+          - { os: windows-2025, shard: 4 }
+          - { os: windows-2025, shard: 5 }
+          - { os: windows-2025, shard: 6 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      SHARDS: ${{ startsWith(matrix.os, 'macos') && '6' || '3' }}
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Install clang
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang
 
-      - name: Build
-        run: dotnet build src/Sable.Driver -c Release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
 
-      - name: Doc examples
-        env:
-          BASE: origin/${{ github.base_ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-${{ runner.os }}
+          path: compiler/target/release
+
+      - name: The compiler in Sable and the C tools
         run: |
-          sable="$PWD/src/Sable.Driver/bin/Release/net11.0/sable"
-          modules=(lib/*/)
-          if [ "$SELECT" = true ]; then
-            (cd lib && "$sable" test --affected "$BASE" --doc --list --json) > "$RUNNER_TEMP/affected.json"
-            mapfile -t modules < <(jq -r '.tests[] | select(.docExamples) | .directory + "/"' "$RUNNER_TEMP/affected.json")
-            {
-              echo "### Doc examples a change since $BASE reaches"
-              jq -r 'if .everything then "Every module: \(.everything)" else (.tests[] | select(.docExamples) | "- \(.name) <- \(.reason)") end' "$RUNNER_TEMP/affected.json"
-              echo
-              echo "${#modules[@]} of $(ls -d lib/*/ | wc -l) modules run; the others run on master. Label the pull request 'full-ci' to run them all."
-              jq -r 'if (.unmapped | length) > 0 then "\nUnmapped: \(.unmapped | join("; "))" else empty end' "$RUNNER_TEMP/affected.json"
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
-          failed=()
-          for module in "${modules[@]}"; do
-            echo "== $module"
-            "$sable" test --doc "$module" || failed+=("$module")
-          done
-          if [[ ${#failed[@]} -gt 0 ]]; then
-            echo "doc examples failed: ${failed[*]}" >&2
-            exit 1
-          fi
+          chmod +x "$SABLE"
+          clang --version
+          clang++ --version
+          command -v ar || command -v llvm-ar
+
+      # The library's units built once, specialised and not, before the
+      # cases start: nothing makes concurrent builds of a unit wait for the
+      # first, so on a cold cache every case of a shard's start built them
+      # itself, over 100 s each on the dev build, and some timed out.
+      - name: Warm the build cache
+        run: |
+          printf 'module Warm\n\n@main\nfn main() {\n    print("warm")\n}\n' > "$RUNNER_TEMP/warm.sb"
+          "$SABLE" run "$RUNNER_TEMP/warm.sb"
+          SABLE_GENERICS=unspecialised "$SABLE" run "$RUNNER_TEMP/warm.sb"
+
+      - name: Compiler tests (tests/compiler)
+        run: >-
+          python -I tools/compiler-tests.py --sable "$SABLE"
+          --shard "${{ matrix.shard }}/$SHARDS" --nightly skip
+          --times --record "$RUNNER_TEMP/compiler-test-times.txt"
+
+      - name: Upload the times
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiler-test-times-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/compiler-test-times.txt
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # The standard library's own tests on the compiler in Sable the selfhost
+  # job built and uploaded (tools/library-tests.py): every module of
+  # lib/package.sb, its tests (tests/lib/<Module>) in AGENTS.md's two
+  # modes (default, SABLE_GENERICS=unspecialised), and its doc examples
+  # (sable test --doc), each with the shared check on, as sable test runs
+  # every test, on Linux, macOS and Windows. In
+  # shards, each unit (a module in a mode) in one of them (--shard: the same
+  # split on every OS, balanced by the units' weights,
+  # tools/ci/library-test-weights.txt), sized to take about half an hour,
+  # at most 40 minutes; add shards when one takes longer. A unit a runner
+  # cannot run is skipped and named with its reason (the script's SKIPS),
+  # and a test that skips itself on a runner says so in the log. Each
+  # shard uploads its units' times, from which
+  # 'tools/library-tests.py --weigh' rewrites the weights.
+  library-tests:
+    name: Library tests on the compiler in Sable ${{ matrix.shard }} (${{ matrix.os }})
+    needs: selfhost
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+        # Four shards on Linux and Windows, five on macOS, whose runner has
+        # three cores to their four: SHARDS below says the same. They were
+        # 28 and 35 with the port's dev build (about 4.4 times the C#
+        # driver's time, some 8 hours of a runner's time per OS); its
+        # release build ran Sable.Text, Collections and Serialize 4.7 times
+        # as fast on Windows (#666), and the counts were cut by that.
+        shard: [1, 2, 3, 4, 5]
+        exclude:
+          - { os: ubuntu-24.04, shard: 5 }
+          - { os: windows-2025, shard: 5 }
+    runs-on: ${{ matrix.os }}
+    # macOS's shards 2 and 3 reached the hour on run 48104726512: 90
+    # minutes there, to tell slow from hung by the times they record.
+    timeout-minutes: ${{ startsWith(matrix.os, 'macos') && 90 || 60 }}
+    env:
+      SHARDS: ${{ startsWith(matrix.os, 'macos') && '5' || '4' }}
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-${{ runner.os }}
+          path: compiler/target/release
+
+      - name: The compiler in Sable and the C compiler
+        run: |
+          chmod +x "$SABLE"
+          clang --version
+
+      - name: The library's tests and doc examples
+        run: >-
+          python -I tools/library-tests.py --sable "$SABLE"
+          --shard "${{ matrix.shard }}/$SHARDS"
+          --record "$RUNNER_TEMP/library-test-times.txt"
+
+      - name: Upload the times
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: library-test-times-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/library-test-times.txt
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # The browser case of tests/compiler (cli/browser-tests.sb) on the compiler
+  # in Sable: as the wasi job's, wasi-sdk's clang builds wasm32-browser and
+  # Node runs it, which SABLE_WASI_TESTS says this runner has.
+  selfhost-browser:
+    name: Compiler tests on the compiler in Sable (wasm32-browser under Node)
+    needs: selfhost
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      WASI_SDK_VERSION: "25"
+      CC: /opt/wasi-sdk/bin/clang
+      SABLE_WASI_TESTS: required
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install wasi-sdk
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/wasi-sdk.tar.gz"             "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION}/wasi-sdk-${WASI_SDK_VERSION}.0-x86_64-linux.tar.gz"
+          sudo mkdir -p /opt/wasi-sdk
+          sudo tar -xzf "$RUNNER_TEMP/wasi-sdk.tar.gz" -C /opt/wasi-sdk --strip-components=1
+          "$CC" --version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-Linux
+          path: compiler/target/release
+
+      # -v: a skip names its reason, so that one that went missing shows.
+      - name: The browser case
+        run: |
+          chmod +x "$SABLE"
+          python -I tools/compiler-tests.py --sable "$SABLE" -v tests/compiler/cli/browser-tests.sb | tee "$RUNNER_TEMP/browser.log"
+          ! grep -q "^skip " "$RUNNER_TEMP/browser.log"
+
+  # The compiler built by itself (docs/selfhost.md, "Bootstrapping"):
+  # compiler/ built by the released compiler
+  # tools/bootstrap/release.txt pins (stage 1), then by stage 1 (stage 2),
+  # then by stage 2 (stage 3). Stages 2 and 3 are one source built by two
+  # builds of one compiler, so they must be the same program
+  # (tools/bootstrap/bootstrap.py compare: what the loader maps, the link's
+  # stamps left out).
+  bootstrap:
+    name: Bootstrap (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+
+      # As the selfhost job's: a build holds the compiler and clang on its
+      # largest unit at once.
+      - name: More swap
+        if: runner.os == 'Linux'
+        run: |
+          sudo fallocate -l 16G /mnt/more-swap
+          sudo chmod 600 /mnt/more-swap
+          sudo mkswap /mnt/more-swap
+          sudo swapon /mnt/more-swap
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/cache@v4
+        with:
+          path: target/bootstrap
+          key: bootstrap-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/bootstrap/release.txt') }}
+
+      - name: The pinned release
+        run: python -I tools/bootstrap/bootstrap.py fetch
+
+      - name: Stages 1, 2 and 3
+        run: python -I tools/bootstrap/bootstrap.py stages --into "$RUNNER_TEMP/stages"
 
   # Programs under ThreadSanitizer (tools/tsan/run.sh): the runtime and the
   # program instrumented, run with SABLE_CHECK_LEAKS set; a race, a leak or
@@ -221,155 +443,32 @@ jobs:
   # runtime's epochs (#302) are what it watches. Once, on Linux x64.
   tsan:
     name: ThreadSanitizer
+    needs: selfhost
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "11.0.x"
 
       - name: Install clang
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang
 
-      - name: Build
-        run: dotnet build src/Sable.Driver -c Release
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-Linux
+          path: compiler/target/release
 
       # Ubuntu 24.04's kernel randomises mmap with more bits than TSan's
       # shadow memory allows: fewer, or it stops at once.
       - name: The queue under ThreadSanitizer
-        env:
-          SABLE: src/Sable.Driver/bin/Release/net11.0/sable
         run: |
+          chmod +x "$SABLE"
           sudo sysctl vm.mmap_rnd_bits=28
           tools/tsan/run.sh tools/tsan/queue.sb
-
-  # Sable.CodeGen.Tests — native code, the runtime, packages and the CLI —
-  # split by test class into shards that run side by side
-  # (tools/ci/codegen-shard.sh, whose count the matrix's 'shard' must list:
-  # ShardTests checks both). Every test that holds native code and the
-  # interpreter to the same answer builds natively here (SABLE_TEST_NATIVE),
-  # where locally only those marked [Native] do.
-  codegen:
-    name: CodeGen tests ${{ matrix.shard }} (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
-        shard: [1, 2, 3, 4, 5]
-    runs-on: ${{ matrix.os }}
-    # The whole project's shards took 150 to 180 minutes together on macOS,
-    # and about as long on Windows, where each test program is linked by
-    # lld-link and started as a process; the shards are balanced by the
-    # classes' weights (tools/ci/codegen-weights.txt), each about a fifth.
-    timeout-minutes: ${{ matrix.os == 'windows-2025' && 100 || 90 }}
-    env:
-      SABLE_TEST_NATIVE: all
-      # As the test job: Linux arm64 leaves the fuzz tests to the nightly job.
-      TEST_FILTER: ${{ matrix.os == 'ubuntu-24.04-arm' && 'Category!=Fuzz&Category!=Timing' || 'Category!=Timing' }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "11.0.x"
-
-      - name: Install clang and lldb
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lldb gdb
-
-      # VulkanTriangleTests (examples/vulkan-triangle) needs a Vulkan loader
-      # with a driver, glslc for its shaders and the Khronos validation
-      # layer; only the shard that has the class installs them, and says
-      # SABLE_VULKAN_TESTS=required, so that the test fails rather than
-      # skips where one went missing. No runner has a GPU:
-      # - Linux: lavapipe (Mesa's Vulkan on the CPU) from the distribution.
-      # - macOS: MoltenVK (Vulkan on Metal) and the loader from Homebrew,
-      #   MoltenVK named to the loader by its manifest.
-      # - Windows: the LunarG SDK (the loader, glslc and the layer) and
-      #   lavapipe from mesa-dist-win's MSVC build, named by its manifest.
-      - name: Does this shard run VulkanTriangleTests?
-        id: vulkan
-        run: |
-          if tools/ci/codegen-shard.sh --classes ${{ matrix.shard }} | grep -qx VulkanTriangleTests; then
-            echo "needed=true" >> "$GITHUB_OUTPUT"
-            echo "SABLE_VULKAN_TESTS=required" >> "$GITHUB_ENV"
-          fi
-
-      - name: Install Vulkan (loader, lavapipe, glslc, validation layer)
-        if: runner.os == 'Linux' && steps.vulkan.outputs.needed == 'true'
-        run: sudo apt-get install -y -qq libvulkan1 mesa-vulkan-drivers glslc vulkan-validationlayers
-
-      - name: Install Vulkan (loader, MoltenVK, glslc, validation layer)
-        if: runner.os == 'macOS' && steps.vulkan.outputs.needed == 'true'
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: |
-          brew install vulkan-loader molten-vk shaderc vulkan-validationlayers
-          icd=$(find "$(brew --prefix molten-vk)/" -name MoltenVK_icd.json | head -n 1)
-          test -n "$icd" || { echo "no MoltenVK_icd.json in $(brew --prefix molten-vk)" >&2; exit 1; }
-          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
-          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
-          glslc --version
-
-      - name: Install Vulkan (LunarG SDK, lavapipe)
-        if: runner.os == 'Windows' && steps.vulkan.outputs.needed == 'true'
-        env:
-          VULKAN_SDK_VERSION: "1.4.309.0"
-          MESA_VERSION: "24.3.4"
-        run: |
-          sdk="C:/VulkanSDK/$VULKAN_SDK_VERSION"
-          curl -fsSL --retry 5 -o "$RUNNER_TEMP/vulkan_sdk.exe"             "https://sdk.lunarg.com/sdk/download/$VULKAN_SDK_VERSION/windows/vulkan_sdk.exe"
-          "$RUNNER_TEMP/vulkan_sdk.exe" --root "$sdk" --accept-licenses --default-answer --confirm-command install
-          echo "VULKAN_SDK=$sdk" >> "$GITHUB_ENV"
-          echo "$sdk/Bin" >> "$GITHUB_PATH"
-          # The SDK puts the loader in System32; where it has not, its own copy.
-          if [[ ! -f "$WINDIR/System32/vulkan-1.dll" && ! -f "$sdk/Bin/vulkan-1.dll" ]]; then
-            echo "no vulkan-1.dll in System32 or $sdk/Bin" >&2
-            exit 1
-          fi
-
-          curl -fsSL --retry 5 -o "$RUNNER_TEMP/mesa.7z"             "https://github.com/pal1000/mesa-dist-win/releases/download/$MESA_VERSION/mesa3d-$MESA_VERSION-release-msvc.7z"
-          7z e "$RUNNER_TEMP/mesa.7z" -o"$RUNNER_TEMP/lavapipe" x64/vulkan_lvp.dll x64/lvp_icd.x86_64.json
-          icd=$(cygpath -w "$RUNNER_TEMP/lavapipe/lvp_icd.x86_64.json")
-          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
-          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
-          # The runner's processes are elevated, and an elevated process's
-          # loader ignores those two variables: it reads its drivers from
-          # the registry, where lavapipe's manifest is named too.
-          powershell -NoProfile -Command "New-Item -Path 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -Force | Out-Null; New-ItemProperty -Path 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -Name '$icd' -PropertyType DWord -Value 0 -Force | Out-Null"
-          reg query 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers'
-          "$sdk/Bin/glslc.exe" --version
-
-      - name: Show the C compiler
-        run: clang --version
-
-      - name: Build
-        run: dotnet build tests/Sable.CodeGen.Tests -c Release
-
-      - name: Test
-        run: >-
-          dotnet test tests/Sable.CodeGen.Tests -c Release --no-build --logger "console;verbosity=minimal"
-          --logger "trx;LogFileName=codegen.trx" --results-directory TestResults
-          --filter "($(tools/ci/codegen-shard.sh ${{ matrix.shard }}))&$TEST_FILTER"
-          --blame-hang-timeout 30m --blame-hang-dump-type none
-
-      # What each test took, from which tools/ci/codegen-weights.py weighs
-      # the classes again when the shards grow apart.
-      - name: Upload the test results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: codegen-trx-${{ matrix.os }}-${{ matrix.shard }}
-          path: TestResults/*.trx
-          retention-days: 14
-          if-no-files-found: ignore
 
   # Programs built for wasm32-wasi (runtime/platform_wasi.c) and run under
   # wasmtime, for wasm32-wasip1-threads with its threads, and for
@@ -382,19 +481,16 @@ jobs:
   # (runtime/browser/sable.mjs) and requestAnimationFrame played by a queue.
   wasi:
     name: WASI (wasm32-wasi, wasm32-wasip1-threads and wasm32-wasip2 under wasmtime; wasm32-browser under Node)
+    needs: selfhost
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       WASI_SDK_VERSION: "25"
       CC: /opt/wasi-sdk/bin/clang
-      # WasiTests fail, rather than pass vacuously, without wasmtime or a sysroot.
-      SABLE_WASI_TESTS: required
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "11.0.x"
 
       - name: Install wasi-sdk
         run: |
@@ -424,21 +520,27 @@ jobs:
           "$CC" --target=wasm32-wasip2 --sysroot=/opt/wasi-sdk/share/wasi-sysroot \
             -c -O2 -Wall -Wextra runtime/sable_runtime.c -o "$RUNNER_TEMP/sable_runtime_sockets.o"
 
-      - name: Build
-        run: dotnet build tests/Sable.CodeGen.Tests -c Release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
 
-      # BrowserTests build examples/browser-canvas, which imports the page's
-      # functions, is called back from requestAnimationFrame, and gives the
-      # page its pixels where they are in its memory.
-      - name: WASI and browser tests
-        run: >-
-          dotnet test tests/Sable.CodeGen.Tests -c Release --no-build
-          --logger "console;verbosity=normal"
-          --filter "Category!=Fuzz&Category!=Timing&(FullyQualifiedName~WasiTests|FullyQualifiedName~BrowserTests)"
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-Linux
+          path: compiler/target/release
+
+      - name: The compiler
+        run: chmod +x "$SABLE"
+
+      # tests/compiler/codegen/wasi-tests.sb, whose cases 'requires:'
+      # wasmtime (-v: a skip names its reason). The browser case
+      # (cli/browser-tests.sb, examples/browser-canvas) is selfhost-browser's.
+      - name: WASI tests
+        run: python -I tools/compiler-tests.py --sable "$SABLE" -v tests/compiler/codegen/wasi-tests.sb
 
       - name: Hello, world under wasmtime
         run: |
-          src/Sable.Driver/bin/Release/net11.0/sable build examples/01-hello.sb --target wasm32-wasi -o "$RUNNER_TEMP/hello.wasm"
+          "$SABLE" build examples/01-hello.sb --target wasm32-wasi -o "$RUNNER_TEMP/hello.wasm"
           wasmtime run "$RUNNER_TEMP/hello.wasm"
 
       # Fixed32 and Fixed64 give the same bits on every target (#322): their
@@ -446,7 +548,7 @@ jobs:
       # process a module is.
       - name: Sable.Math's fixed-point tests under wasmtime
         run: >-
-          src/Sable.Driver/bin/Release/net11.0/sable test --target wasm32-wasi
+          "$SABLE" test --target wasm32-wasi
           tests/lib/Sable.Math/Fixed32Tests.sb tests/lib/Sable.Math/Fixed64Tests.sb
 
       # The library's vectorised code with no vector unit at all (#229): wasm32
@@ -456,27 +558,27 @@ jobs:
       # and several starts.
       - name: Vectorised library code without SIMD, under wasmtime
         run: |
-          sable=src/Sable.Driver/bin/Release/net11.0/sable
-          $sable test --target wasm32-wasi \
+          sable="$SABLE"
+          "$sable" test --target wasm32-wasi \
             "tests/lib/Sable.Core/Array+VectorSearchTests.sb" "tests/lib/Sable.Core/Array+AggregatesTests.sb" \
             "tests/lib/Sable.Core/Array+ReorderTests.sb" "tests/lib/Sable.Core/Array+AsciiTests.sb"
-          $sable test --target wasm32-wasi tests/lib/Sable.Text/Base64Tests.sb tests/lib/Sable.Text/HexTests.sb \
+          "$sable" test --target wasm32-wasi tests/lib/Sable.Text/Base64Tests.sb tests/lib/Sable.Text/HexTests.sb \
             tests/lib/Sable.Text/AsciiTests.sb tests/lib/Sable.Text/Utf8Tests.sb tests/lib/Sable.Text/TextSupport.sb
-          $sable test --target wasm32-wasi tests/lib/Sable.IO.Hashing/Adler32Tests.sb tests/lib/Sable.IO.Hashing/Crc32Tests.sb \
+          "$sable" test --target wasm32-wasi tests/lib/Sable.IO.Hashing/Adler32Tests.sb tests/lib/Sable.IO.Hashing/Crc32Tests.sb \
             tests/lib/Sable.IO.Hashing/Crc64Tests.sb tests/lib/Sable.IO.Hashing/HashingSupport.sb
-          $sable test --target wasm32-wasi tests/lib/Sable.Math/VectorKernelsTests.sb
+          "$sable" test --target wasm32-wasi tests/lib/Sable.Math/VectorKernelsTests.sb
 
       # The same in the browser's module, run by Node as by a page.
       - name: Sable.Math's fixed-point tests in the browser's module under Node
         run: >-
-          src/Sable.Driver/bin/Release/net11.0/sable test --target wasm32-browser
+          "$SABLE" test --target wasm32-browser
           tests/lib/Sable.Math/Fixed32Tests.sb tests/lib/Sable.Math/Fixed64Tests.sb
 
       # Sable.Concurrency's tests on WASI's threads, the pool's workers
       # among them; what WASI has not (a thread's priority) is skipped.
       - name: Sable.Concurrency's tests on wasm32-wasip1-threads under wasmtime
         run: >-
-          src/Sable.Driver/bin/Release/net11.0/sable test --target wasm32-wasip1-threads
+          "$SABLE" test --target wasm32-wasip1-threads
           tests/lib/Sable.Concurrency/*.sb
 
       # TCP and UDP over loopback through wasi:sockets, each wait the
@@ -484,7 +586,7 @@ jobs:
       # port, dual stack, multicast, broadcast) is skipped.
       - name: Sable.Net's TCP and UDP tests on wasm32-wasip2 under wasmtime
         run: >-
-          src/Sable.Driver/bin/Release/net11.0/sable test --target wasm32-wasip2
+          "$SABLE" test --target wasm32-wasip2
           tests/lib/Sable.Net/TcpListenerTests.sb tests/lib/Sable.Net/TcpStreamTests.sb
           tests/lib/Sable.Net/UdpSocketTests.sb tests/lib/Sable.Net/NetSupport.sb
 
@@ -492,7 +594,7 @@ jobs:
       # every target (#320): checked against BigInt here too.
       - name: Sable.Math.Geometry's predicate and Delaunay tests under wasmtime
         run: >-
-          src/Sable.Driver/bin/Release/net11.0/sable test --target wasm32-wasi
+          "$SABLE" test --target wasm32-wasi
           tests/lib/Sable.Math.Geometry/ExactPredicatesTests.sb tests/lib/Sable.Math.Geometry/ExactArithmetic.sb
           tests/lib/Sable.Math.Geometry/DelaunayTriangulationTests.sb tests/lib/Sable.Math.Geometry/DelaunayTetrahedralizationTests.sb
 
@@ -502,17 +604,26 @@ jobs:
   # runtime; the compiler finds the SDK with xcrun.
   ios:
     name: iOS (arm64 simulator)
+    needs: selfhost
+    if: ${{ !cancelled() }}
     runs-on: macos-15
     timeout-minutes: 60
     env:
-      # MobileTests fail, rather than pass vacuously, without a booted simulator.
-      SABLE_MOBILE_TESTS: ios
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-python@v5
         with:
-          dotnet-version: "11.0.x"
+          python-version: "3.13"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-macOS
+          path: compiler/target/release
+
+      - name: The compiler
+        run: chmod +x "$SABLE"
 
       - name: Boot a simulator
         run: |
@@ -531,22 +642,16 @@ jobs:
           clang --target=arm64-apple-ios17.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
             -c -O2 -Wall -Wextra runtime/sable_runtime.c -o "$RUNNER_TEMP/sable_runtime_device.o"
 
-      - name: Build
-        run: dotnet build Sable.slnx -c Release -m:2
-
       - name: Mobile tests
-        run: >-
-          dotnet test tests/Sable.CodeGen.Tests -c Release --no-build
-          --logger "console;verbosity=normal"
-          --filter "FullyQualifiedName~MobileTests"
+        run: python -I tools/compiler-tests.py --sable "$SABLE" -v tests/compiler/codegen/mobile-tests.sb
 
       - name: Sable.Core's tests on the simulator
-        run: src/Sable.Driver/bin/Release/net11.0/sable test tests/lib/Sable.Core --target arm64-apple-ios-simulator
+        run: '"$SABLE" test tests/lib/Sable.Core --target arm64-apple-ios-simulator'
 
       # The exact predicates and the Delaunay meshes on them (#320).
       - name: Sable.Math.Geometry's predicate and Delaunay tests on the simulator
         run: >-
-          src/Sable.Driver/bin/Release/net11.0/sable test --target arm64-apple-ios-simulator
+          "$SABLE" test --target arm64-apple-ios-simulator
           tests/lib/Sable.Math.Geometry/ExactPredicatesTests.sb tests/lib/Sable.Math.Geometry/ExactArithmetic.sb
           tests/lib/Sable.Math.Geometry/DelaunayTriangulationTests.sb tests/lib/Sable.Math.Geometry/DelaunayTetrahedralizationTests.sb
 
@@ -559,18 +664,27 @@ jobs:
   # sdkmanager, avdmanager, the emulator and adb.
   android:
     name: Android (x86_64 emulator)
+    needs: selfhost
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      # MobileTests fail, rather than pass vacuously, without a booted emulator.
-      SABLE_MOBILE_TESTS: android
       SYSTEM_IMAGE: system-images;android-35;default;x86_64
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-python@v5
         with:
-          dotnet-version: "11.0.x"
+          python-version: "3.13"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-Linux
+          path: compiler/target/release
+
+      - name: The compiler
+        run: chmod +x "$SABLE"
 
       - name: The NDK's clang and the SDK's tools
         run: |
@@ -618,35 +732,27 @@ jobs:
               -c -O2 -Wall -Wextra runtime/sable_runtime.c -o "$RUNNER_TEMP/sable_runtime-$arch.o"
           done
 
-      - name: Build
-        run: dotnet build Sable.slnx -c Release -m:2
-
       - name: Mobile tests
-        run: >-
-          dotnet test tests/Sable.CodeGen.Tests -c Release --no-build
-          --logger "console;verbosity=normal"
-          --filter "FullyQualifiedName~MobileTests"
+        run: python -I tools/compiler-tests.py --sable "$SABLE" -v tests/compiler/codegen/mobile-tests.sb
 
       - name: Hello, world for Android
         run: |
-          src/Sable.Driver/bin/Release/net11.0/sable build examples/01-hello.sb --target aarch64-linux-android -o "$RUNNER_TEMP/hello"
+          "$SABLE" build examples/01-hello.sb --target aarch64-linux-android -o "$RUNNER_TEMP/hello"
           file "$RUNNER_TEMP/hello"
-          src/Sable.Driver/bin/Release/net11.0/sable run examples/01-hello.sb --target x86_64-linux-android
+          "$SABLE" run examples/01-hello.sb --target x86_64-linux-android
 
       - name: Sable.Core's tests on the emulator
-        run: src/Sable.Driver/bin/Release/net11.0/sable test tests/lib/Sable.Core --target x86_64-linux-android
+        run: '"$SABLE" test tests/lib/Sable.Core --target x86_64-linux-android'
 
       # The exact predicates and the Delaunay meshes on them (#320).
       - name: Sable.Math.Geometry's predicate and Delaunay tests on the emulator
         run: >-
-          src/Sable.Driver/bin/Release/net11.0/sable test --target x86_64-linux-android
+          "$SABLE" test --target x86_64-linux-android
           tests/lib/Sable.Math.Geometry/ExactPredicatesTests.sb tests/lib/Sable.Math.Geometry/ExactArithmetic.sb
           tests/lib/Sable.Math.Geometry/DelaunayTriangulationTests.sb tests/lib/Sable.Math.Geometry/DelaunayTetrahedralizationTests.sb
 
       # tools/android/apk.sh: a NativeActivity app, installed and started; its status is the app's.
       - name: An app on the emulator
-        env:
-          SABLE: src/Sable.Driver/bin/Release/net11.0/sable
         run: |
           tools/android/apk.sh tools/android/hello.sb "$RUNNER_TEMP/app" | tee "$RUNNER_TEMP/app.log"
           grep -q "hello from Sable on android x86_64" "$RUNNER_TEMP/app.log"
@@ -662,33 +768,38 @@ jobs:
   # arm64 runner (#396).
   linux-cross:
     name: Linux arm64 (cross-built on x86-64)
+    needs: selfhost
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "11.0.x"
 
       - name: Install clang and lld
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld
 
-      - name: Build
-        run: dotnet build src/Sable.Driver -c Release
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-Linux
+          path: compiler/target/release
+
+      - name: The compiler
+        run: chmod +x "$SABLE"
 
       - name: The sysroot
         run: |
-          src/Sable.Driver/bin/Release/net11.0/sable target add aarch64-unknown-linux-gnu
-          src/Sable.Driver/bin/Release/net11.0/sable target list
+          "$SABLE" target add aarch64-unknown-linux-gnu
+          "$SABLE" target list
 
       - name: Cross-build
         run: |
           mkdir -p "$RUNNER_TEMP/cross"
           for example in 01-hello 02-shapes; do
-            src/Sable.Driver/bin/Release/net11.0/sable build "examples/$example.sb" --target aarch64-unknown-linux-gnu -o "$RUNNER_TEMP/cross/$example"
+            "$SABLE" build "examples/$example.sb" --target aarch64-unknown-linux-gnu -o "$RUNNER_TEMP/cross/$example"
             file "$RUNNER_TEMP/cross/$example" | tee /dev/stderr | grep -q "ARM aarch64"
           done
 
@@ -726,19 +837,18 @@ jobs:
   # last part to take Microsoft's newer SDK.
   windows-cross:
     name: Windows x64 (cross-built on Linux)
+    needs: selfhost
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable
       XWIN_VERSION: "0.10.0"
       XWIN_SHA256: d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88
       LLVM_WINDOWS_VERSION: "22.1.8"
       LLVM_WINDOWS_SHA256: 16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "11.0.x"
 
       # lld for lld-link; llvm for llvm-lib, which archives the runtime.
       # clang 19 is the first to take -Xmicrosoft-windows-sys-root, and the
@@ -750,8 +860,13 @@ jobs:
           sudo apt-get install -y -qq clang-20 lld-20 llvm-20 p7zip-full
           echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
 
-      - name: Build
-        run: dotnet build src/Sable.Driver -c Release
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-Linux
+          path: compiler/target/release
+
+      - name: The compiler
+        run: chmod +x "$SABLE"
 
       # Where a build for the triple finds it without --sysroot.
       - uses: actions/cache@v4
@@ -786,7 +901,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/cross"
           for example in 01-hello 02-shapes; do
-            src/Sable.Driver/bin/Release/net11.0/sable build "examples/$example.sb" --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/cross/$example.exe"
+            "$SABLE" build "examples/$example.sb" --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/cross/$example.exe"
             file "$RUNNER_TEMP/cross/$example.exe" | tee /dev/stderr | grep -q "PE32+ executable.*x86-64"
           done
 
@@ -816,8 +931,8 @@ jobs:
   # Sable.Math.Tensors' expected values are NumPy's: what the committed
   # tests/lib/Sable.Math.Tensors/NumpyTests.sb says must be what
   # tools/conformance/tensors/numpy_cases.py makes with the NumPy it was
-  # written by (its header names it; the pin below is the same). No .NET:
-  # the job is a pip install and a script, well under a minute. It also
+  # written by (its header names it; the pin below is the same). No
+  # compiler: the job is a pip install and a script, well under a minute. It also
   # times NumPy's matmul of the benchmark's matrices — the OpenBLAS its
   # wheel brings — for the log; that fails nothing.
   numpy:

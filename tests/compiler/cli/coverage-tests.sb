@@ -1,0 +1,147 @@
+//@ run: test {file} --coverage -j 2 --lcov {file}
+//@ view: file
+//=== the-tests-lines-are-counted-and-reported
+// 'sable test --coverage' (#205): each block of the measured code counted as
+// it runs, in every test process, one that traps too, and written as LCOV
+// (over this file, once it is compiled, so that the view shows it): the
+// trapping test ran the line it trapped on, and its counts were kept; both
+// tests found n not negative, one found it zero, one not.
+module Calc
+
+import Sable.Testing
+
+public fn classify(_ n: Int) -> String {
+    if n < 0 {
+        return "negative"
+    }
+    if n == 0 {
+        return "zero"
+    }
+    return "positive"
+}
+
+fn unused() -> Int {
+    return 42
+}
+
+fn last(_ xs: Int[>..]) -> Int {
+    return xs[xs.count]
+}
+
+@test
+fn positives() {
+    assertEqual(classify(3), "positive")
+}
+
+@test
+fn zero() {
+    assertEqual(classify(0), "zero")
+}
+
+@test(traps)
+fn pastTheEnd() {
+    print(last([1, 2]))
+}
+//=== code-never-lowered-is-reported-as-not-run
+// A generic function nothing calls has no SIL, yet its lines are reported, as
+// not run.
+module Generic
+
+import Sable.Testing
+
+fn twice<T>(_ value: T) -> T[>..] {
+    let pair: T[>..] = [value, value]
+    return pair
+}
+
+@test
+fn nothing() { }
+//=== a-derived-member-is-not-a-line-of-its-file
+// What @derive made is the compiler's code, not the file's: a type whose
+// tests never compare, hash or print it has no line of it not run, at the
+// attribute (#506).
+module Shapes
+
+import Sable.Testing
+
+@derive(Equatable, Hashable, Debug)
+public struct Descriptor: Sendable {
+    public var size: Int
+
+    public var label: String = ""
+}
+
+@test
+fn constructs() {
+    let made = Descriptor(size: 4)
+    expect(made.size == 4)
+    expect(made.label == "")
+}
+//=== a-test-that-leaves-a-task-parked-passes-measured
+//@ run: test {file} --coverage -j 1
+//@ view: none
+//@ check: clean
+module CoverageParkedChild
+
+import Sable.Concurrency
+import Sable.Testing
+import Sable.Time
+
+// A test that returns while the task it spawned is still parked, going
+// through a debounced channel no one closes, with the debounce's tasks
+// (one going through the channel, a timer asleep on a TestClock) around it:
+// the tasks still waiting as the program ends are dropped while the counts
+// are written, and none of them runs again on a worker meanwhile (#347).
+@test
+fn aTestLeavesItsConsumerParked() async {
+    let clock = TestClock()
+    let input = Channel<Int>()
+    let seen = Mutex<Int[>..]>([])
+    let debounced = input.debounce(for: Duration.seconds(1), clock: clock)
+    _ = Task.spawn {
+        for await value in debounced {
+            seen.withLock { $0.append(value) }
+        }
+    }
+    for i in 1...5 {
+        await input.send(i)
+    }
+    await Task.settle()
+    await clock.advance(by: Duration.seconds(1))
+    expect(seen.withLock { $0 } == [5])
+}
+//=== cover-counts-the-librarys-code
+//@ run: test tests --cover lib/Sable.Collections/Stack.sb --lcov {file}
+// '--cover' counts the standard library's code the tests run instead of the
+// program's: the lines of lib/Sable.Collections/Stack.sb, by the name it is
+// embedded with, and of no other file (the LCOV file is written over this
+// one). A method no test calls is there as not run. A directory is its
+// files, as one program.
+//--- tests/StackTests.sb
+module StackTests
+
+import Sable.Collections
+import Sable.Testing
+
+@test
+fn popsWhatWasPushed() {
+    let stack = Stack<Int>()
+    stack.push(1)
+    assertEqual(stack.pop() ?? 0, 1)
+}
+//=== cover-of-no-module-is-refused
+//@ run: test tests --cover Sable.NoSuchModule
+//@ view: stdout
+// The program has a main file the command does not read.
+//--- tests/StackTests.sb
+module StackTests
+
+import Sable.Collections
+import Sable.Testing
+
+@test
+fn popsWhatWasPushed() {
+    let stack = Stack<Int>()
+    stack.push(1)
+    assertEqual(stack.pop() ?? 0, 1)
+}

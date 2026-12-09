@@ -242,7 +242,7 @@ opening delimiter, not at EOF.
 
 ```
 #if #elseif #else #endif
-#file #line #column #function #module #expression #available(...)
+#file #line #column #function #module #expression #available(...) #embed(...)
 #error("message") #warning("message")
 ```
 
@@ -252,9 +252,9 @@ them and the IDE can offer to switch configurations. The directive lines
 themselves are `Directive` trivia.
 
 A directive must be the first thing on its line, which is what separates it
-from the `#file`-style builtins — those seven names are read as builtins
+from the `#file`-style builtins — those eight names are read as builtins
 wherever they appear, and any other `#name` at the start of a line is a
-directive, reported as unknown if it is not one of the directives above. `#available(macos: "14", *)` asks whether the running system is at least that version (SYNTAX.md §22.1). The condition after `#if` and `#elseif` may
+directive, reported as unknown if it is not one of the directives above. `#available(macos: "14", *)` asks whether the running system is at least that version (SYNTAX.md §22.1), and `#embed("file.txt")` is a file's text, read as the program is compiled (SYNTAX.md §21.1). The condition after `#if` and `#elseif` may
 use identifiers, `true`, `false`, `os(...)`, `arch(...)`, `feature(...)`, `!`,
 `&&`, `||` and parentheses, and nothing else: it is evaluated before any
 semantic analysis exists. A malformed condition disables its region and reports

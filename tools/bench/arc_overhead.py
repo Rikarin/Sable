@@ -26,6 +26,8 @@ import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tools"))
+import sable_executable  # noqa: E402
 BENCHMARKS = ["binary-trees", "nbody", "shapes", "sort", "words", "orders"]
 
 DOUBLE = """
@@ -71,10 +73,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="sable-arc-") as scratch:
         scratch = pathlib.Path(scratch)
-        subprocess.run(
-            ["dotnet", "build", str(ROOT / "src" / "Sable.Driver"), "-c", "Release", "-o", str(scratch / "compiler"), "-v", "quiet", "-nologo"],
-            check=True, stdout=subprocess.DEVNULL,
-        )
+        compiler = sable_executable.sable("Release")
         doubled = doubled_runtime(scratch / "doubled-runtime")
 
         total, manual_total = 0.0, 0.0
@@ -82,7 +81,7 @@ def main():
         for name in BENCHMARKS:
             ir = scratch / f"{name}.ll"
             with ir.open("w") as out:
-                subprocess.run([scratch / "compiler" / "sable", "build", ROOT / "benchmarks" / "programs" / name / f"{name}.sb", "--emit", "llvm-ir"], check=True, stdout=out)
+                subprocess.run([compiler, "build", ROOT / "benchmarks" / "programs" / name / f"{name}.sb", "--emit", "llvm-ir"], check=True, stdout=out)
             plain, twice, c = scratch / name, scratch / f"{name}.twice", scratch / f"{name}.c"
             subprocess.run(["clang", "-O2", "-Wno-override-module", ir, ROOT / "runtime" / "sable_runtime.c", "-o", plain, "-lm"], check=True)
             subprocess.run(["clang", "-O2", "-Wno-override-module", ir, doubled, "-o", twice, "-lm"], check=True)

@@ -1,0 +1,881 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SpecialiseClosures.cs.
+//
+// The C#'s private 'Run(function, module)' is 'runFunction' here, and its
+// private 'Specialise' 'specialiseCall', beside the pass's own 'run'. Its
+// nested Tracer is 'ClosureTracer', at the top level. 'Closures', an
+// iterator in the C#, gives its closures as an array, in the same order:
+// nothing it does changes what a later one finds. The paths of fields are
+// arrays of Int; a path the C# matches as '[]' is an empty one.
+
+import Sable.Collections
+
+/// A closure known at a call: the parameter it is given as, the path of
+/// fields to it within the parameter, the closure, and its code.
+struct KnownClosure {
+    let index: Int
+    let path: Int[>..]
+    let closure: PartialApplyInst
+    let code: SilFunction
+}
+
+/// Specialises a function that loops over a closure it is given for the
+/// closure it is given (#179): a copy of the callee whose calls of that
+/// closure are calls of its code, inlined, where the call passes a closure
+/// the caller made: as an argument, one with no context — a literal one
+/// that captures nothing — or, with a context or none, a field of a struct
+/// it made, as a lazy sequence holds its filter's and its map's (#228).
+///
+/// 'values.reduce(0) { $0 + $1 }' calls 'reduce', a loop too big to
+/// inline, with a closure it calls for each element: each is a call through
+/// a function value. The copy calls the closure's code directly and inlines
+/// it; it is called from where the closure is made, and from any other call
+/// passing the same code there. The copy is given the closure as before, so
+/// nothing changes of what is owned: only where its calls go. A closure
+/// with a context is called with its context, taken as the copy starts and
+/// borrowed for the call (copied, of a parameter it owns), and the trivial
+/// fields its inlined code reads are read there once (hoistReads).
+///
+/// A closure converted to a function type that throws, or throws another
+/// error, is one of the conversion thunks of SilGen.conversionThunk, whose
+/// context is a box holding the closure converted. Where that is a closure
+/// with no context, the thunk is specialised for it first: a copy that
+/// calls its code and needs no box, so that the conversion is a closure
+/// with no context too.
+///
+/// A callee is copied once for each set of closures it is given, and only
+/// one with a loop (another is inlined whole) costing at most 'limit'; one
+/// that is async, generic in how it is called, or calls itself is left
+/// alone. A build for size makes none.
+public final class SpecialiseClosures: SilPass {
+    /// The most a looping callee may cost (Inliner.cost) to be copied.
+    public static let limit: Int = 2 * Inliner.singleCallerThreshold
+
+    public init() { }
+
+    public var name: String => "specialise-closures"
+
+    public fn run(_ function: SilFunction) {
+        if let silModule = function.owningModule {
+            SpecialiseClosures.runFunction(function, silModule)
+        }
+    }
+
+    public fn runModule(_ silModule: SilModule) {
+        let functions = silModule.functions
+        for function in functions {
+            SpecialiseClosures.runFunction(function, silModule)
+        }
+    }
+
+    static fn runFunction(_ function: SilFunction, _ silModule: SilModule) {
+        if function.blocks.isEmpty || function.isUnspecialised {
+            return
+        }
+
+        var changed = false
+        var closures: PartialApplyInst[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let closure = instruction as? PartialApplyInst {
+                    closures.append(closure)
+                }
+            }
+        }
+
+        for closure in closures {
+            if SpecialiseClosures.unboxConversion(function, silModule, closure) {
+                changed = true
+            }
+        }
+
+        for call in SpecialiseClosures.callsOf(function) {
+            if SpecialiseClosures.specialiseCall(function, silModule, call, none) {
+                changed = true
+            }
+        }
+
+        if changed {
+            Simplify().run(function)
+        }
+    }
+
+    /// The function's 'apply's and 'try_apply's, in order.
+    static fn callsOf(_ function: SilFunction) -> SilInstruction[>..] {
+        var calls: SilInstruction[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if instruction is ApplyInst || instruction is TryApplyInst {
+                    calls.append(instruction)
+                }
+            }
+        }
+
+        return calls
+    }
+
+    /// The code of a closure with no context, not async, that the module
+    /// has: what a call of it can call directly.
+    static fn code(_ value: SilValue, _ silModule: SilModule) -> SilFunction? {
+        guard let closure = value as? PartialApplyInst, closure.context == none else {
+            return none
+        }
+
+        return SpecialiseClosures.codeOf(closure, silModule)
+    }
+
+    // ---- Conversions --------------------------------------------------------
+
+    /// A conversion thunk's closure, whose box holds a closure with no
+    /// context and is used for nothing else, made a closure of the thunk
+    /// specialised for that code, with no context.
+    static fn unboxConversion(_ function: SilFunction, _ silModule: SilModule, _ closure: PartialApplyInst) -> Bool {
+        guard let thunkRef = closure.function as? FunctionRefInst, let context = closure.context, let box = context as? AllocRefInst,
+            thunkRef.function.hasPrefix("$convert$"), let thunk = silModule.find(thunkRef.function), !thunk.blocks.isEmpty else {
+            return false
+        }
+
+        let uses = Uses(function)
+        let held = uses.of(box)
+        if held.count != 2 || !held.contains(where: { $0 === closure }) {
+            return false
+        }
+
+        var fields: RefElementAddrInst[>..] = []
+        for use in held {
+            if let found = use as? RefElementAddrInst {
+                fields.append(found)
+            }
+        }
+
+        // 'SingleOrDefault': more than one is the C#'s exception, which a
+        // box of two uses, one the closure, cannot have.
+        guard fields.count == 1, fields[0].fieldIndex == 0 else {
+            return false
+        }
+
+        let field = fields[0]
+        let (accesses, checks) = SpecialiseClosures.accesses(uses, field)
+        guard accesses.count == 1, let store = accesses[0] as? StoreInst, store.kind == .Init, store.address === field,
+            let inner = store.value as? PartialApplyInst, let code = SpecialiseClosures.code(inner, silModule), uses.of(inner).count == 1 else {
+            return false
+        }
+
+        let name = "\(thunk.name)$for$\(code.name)"
+        if silModule.find(name) == none {
+            guard let made = SpecialiseClosures.unboxed(thunk, name, inner, code) else {
+                return false
+            }
+
+            _ = silModule.add(made)
+            Simplify().run(made)
+        }
+
+        let specialised = silModule.find(name)!
+        let block = closure.block!
+        let at = SilEdit.indexOf(block.instructions, closure)
+        let reference = SilEdit.placed(FunctionRefInst(specialised.name, specialised.type), block, closure.location)
+        let replacement = SilEdit.placed(PartialApplyInst(reference, none, closure.thickType), block, closure.location)
+        block.instructions[at] = replacement
+        block.instructions.insert(reference, at: at)
+        Uses.replace(function, closure, replacement)
+        var gone = checks
+        gone.append(contentsOf: [store as SilInstruction, field, box, inner])
+        for instruction in gone {
+            SilEdit.remove(instruction.block!, instruction)
+        }
+
+        return true
+    }
+
+    /// The thunk, copied, its call of the closure in its box a call of the
+    /// closure's code.
+    static fn unboxed(_ thunk: SilFunction, _ name: String, _ inner: PartialApplyInst, _ code: SilFunction) -> SilFunction? {
+        let copy = SpecialiseClosures.copy(thunk, name)
+        let context = copy.entry.arguments[copy.entry.arguments.count - 1]
+        let uses = Uses(copy)
+        let contextUses = uses.of(context)
+        guard contextUses.count == 1, let cast = contextUses[0] as? UncheckedRefCastInst else {
+            return none
+        }
+
+        let castUses = uses.of(cast)
+        guard castUses.count == 1, let field = castUses[0] as? RefElementAddrInst else {
+            return none
+        }
+
+        let (accesses, checks) = SpecialiseClosures.accesses(uses, field)
+        guard accesses.count == 1, let callee = accesses[0] as? LoadBorrowInst else {
+            return none
+        }
+
+        var calls: SilInstruction[>..] = []
+        for u in uses.of(callee) {
+            if (u is ApplyInst || u is TryApplyInst) && u.operands[0] === callee {
+                calls.append(u)
+            }
+        }
+
+        if calls.count != 1 {
+            return none
+        }
+
+        let call = calls[0]
+        if uses.of(callee).contains(where: { u in !(u is EndBorrowInst) && u !== call }) || SpecialiseClosures.passesAsArgument(call, callee) {
+            return none
+        }
+
+        let direct = SpecialiseClosures.callDirectly(copy, call, inner.function as! FunctionRefInst, inner.thickType, none)
+        for end in uses.of(callee) {
+            if end is EndBorrowInst {
+                SilEdit.remove(end.block!, end)
+            }
+        }
+
+        var gone = checks
+        gone.append(contentsOf: [callee as SilInstruction, field, cast])
+        for instruction in gone {
+            SilEdit.remove(instruction.block!, instruction)
+        }
+
+        if Inliner.wouldInline(code) {
+            Inliner.inline(copy, direct, code)
+            copy.removeUnreachableBlocks()
+        }
+
+        return copy
+    }
+
+    /// The C#'s 'call.Operands.Skip(1).Contains(value)'.
+    static fn passesAsArgument(_ call: SilInstruction, _ value: SilValue) -> Bool {
+        var i = 1
+        while i < call.operands.count {
+            if call.operands[i] === value {
+                return true
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+
+    /// The uses of a box's field, apart from its dynamic exclusivity
+    /// checks: a field no one else can reach is never accessed in conflict,
+    /// and its checks go with it.
+    static fn accesses(_ uses: Uses, _ field: SilValue) -> (SilInstruction[>..], SilInstruction[>..]) {
+        var rest: SilInstruction[>..] = []
+        var checks: SilInstruction[>..] = []
+        for use in uses.of(field) {
+            if let check = use as? BuiltinInst, check.name == "access_check_modify" || check.name == "access_check_read" {
+                checks.append(use)
+            } else if !rest.contains(where: { $0 === use }) {
+                rest.append(use)
+            }
+        }
+
+        return (rest, checks)
+    }
+
+    // ---- Looping callees ----------------------------------------------------
+
+    /// A call of a looping function given closures it calls — as
+    /// arguments, or as fields of the structs it is given, as a lazy
+    /// sequence holds its filter's and its map's — a call of its copy for
+    /// them.
+    static fn specialiseCall(_ function: SilFunction, _ silModule: SilModule, _ call: SilInstruction, _ passed: Dictionary<SilValue, PartialApplyInst>?) -> Bool {
+        guard let reference = call.operands[0] as? FunctionRefInst, let callee = silModule.find(reference.function), callee !== function, SpecialiseClosures.copyable(callee) else {
+            return false
+        }
+
+        let parameters = callee.entry.arguments
+        let given = ClosureTracer(function)
+        var known: KnownClosure[>..] = []
+        var i = 0
+        while i < parameters.count && i + 1 < call.operands.count {
+            // A closure with a context is called directly only where a struct holds it: given as the argument
+            // itself (a sort's comparison, an iterate's body), copies for it cost instructions where LLVM
+            // had already inlined well (FrozenCreate 1.5 %, Collate 0.4 %, OffsetAllocators 0.3 % more).
+            for (path, closure) in SpecialiseClosures.closures(given, call.operands[i + 1], call, [], 0, passed) {
+                if let code = SpecialiseClosures.codeOf(closure, silModule), closure.context == none || !path.isEmpty {
+                    known.append(KnownClosure(index: i, path: path, closure: closure, code: code))
+                }
+            }
+
+            i += 1
+        }
+
+        if known.isEmpty {
+            return false
+        }
+
+        // What the callee does with each: calls it, or passes it on to
+        // another function, which a copy then calls a copy of, given it.
+        let called = ClosureTracer(callee)
+        var kept: KnownClosure[>..] = []
+        for k in known {
+            if !SpecialiseClosures.called(callee, called, k.index, k.path).isEmpty || SpecialiseClosures.passesOn(callee, called, k) {
+                kept.append(k)
+            }
+        }
+
+        known = kept
+        if known.isEmpty {
+            return false
+        }
+
+        // Copied for its loop, or for the copies it passes the closure on
+        // to, and not too big; one given the closure by a copy is copied as
+        // its caller was, whatever it costs: the closure's way down a
+        // sort's helpers, each then the code written for that comparison.
+        if passed == none
+            && (Inliner.cost(callee, SpecialiseClosures.limit) > SpecialiseClosures.limit || !Inliner.loops(callee) && !known.contains(where: { k in SpecialiseClosures.passesOn(callee, called, k) })) {
+            return false
+        }
+
+        var parts: String[>..] = []
+        for k in known {
+            var path: String[>..] = ["\(k.index)"]
+            for step in k.path {
+                path.append("\(step)")
+            }
+
+            parts.append("\(path.joined(separator: "."))$\((k.closure.function as! FunctionRefInst).function)")
+        }
+
+        let name = "\(callee.name)$closures$\(parts.joined(separator: "$"))"
+        if silModule.find(name) == none {
+            let copy = SpecialiseClosures.copy(callee, name)
+            let tracer = ClosureTracer(copy)
+            var through: SilInstruction[>..][>..] = []
+            for k in known {
+                through.append(SpecialiseClosures.called(copy, tracer, k.index, k.path))
+            }
+
+            var contexts: SilValue[>..] = []
+            var direct: (call: SilInstruction, code: SilFunction)[>..] = []
+            var k = 0
+            while k < known.count {
+                let each = known[k]
+                var context: SilValue? = none
+                if each.closure.context != none {
+                    context = SpecialiseClosures.context(copy, each.index, each.path)
+                }
+
+                if let taken = context {
+                    contexts.append(taken)
+                }
+
+                for site in through[k] {
+                    let value = site.operands[0]
+                    let made = SpecialiseClosures.callDirectly(copy, site, each.closure.function as! FunctionRefInst, each.closure.thickType, context)
+                    SpecialiseClosures.unborrow(copy, value)
+                    if Inliner.wouldInline(each.code) {
+                        direct.append((call: made, code: each.code))
+                    }
+                }
+
+                k += 1
+            }
+
+            for (made, code) in direct {
+                Inliner.inline(copy, made, code)
+            }
+
+            for context in contexts {
+                SpecialiseClosures.hoistReads(copy, context)
+            }
+
+            // The chain of blocks each inlined call leaves, merged, as the
+            // passes after look at a block at a time: an element read for
+            // the closure is then read in place (BorrowLoads' kin).
+            _ = silModule.add(copy)
+            Simplify().run(copy)
+
+            // The closures with no context it passes on, to another function
+            // or to itself, are given to copies of those too: found by name
+            // once made, so that a recursion calls its own copy.
+            var passedOn = Dictionary<SilValue, PartialApplyInst>()
+            for each in known {
+                if each.path.isEmpty && each.closure.context == none {
+                    passedOn[copy.entry.arguments[each.index]] = each.closure
+                }
+            }
+
+            if passedOn.count > 0 {
+                var changed = false
+                for inner in SpecialiseClosures.callsOf(copy) {
+                    if SpecialiseClosures.specialiseCall(copy, silModule, inner, passedOn) {
+                        changed = true
+                    }
+                }
+
+                if changed {
+                    Simplify().run(copy)
+                }
+            }
+        }
+
+        let specialised = silModule.find(name)!
+        let callBlock = call.block!
+        let target = SilEdit.placed(FunctionRefInst(specialised.name, specialised.type), callBlock, call.location)
+        callBlock.instructions.insert(target, at: SilEdit.indexOf(callBlock.instructions, call))
+        call.setOperand(0, target)
+        return true
+    }
+
+    /// The code of a closure, with a context or none, not async, that the
+    /// module has.
+    static fn codeOf(_ closure: PartialApplyInst, _ silModule: SilModule) -> SilFunction? {
+        guard let code = closure.function as? FunctionRefInst, !closure.thickType.signature.isAsync, let found = silModule.find(code.function),
+            !found.blocks.isEmpty, !found.isUnspecialised else {
+            return none
+        }
+
+        return found
+    }
+
+    /// The closures an argument is, or holds in the structs it is made of,
+    /// each with the path of fields to it.
+    static fn closures(_ tracer: ClosureTracer, _ argument: SilValue, _ at: SilInstruction, _ path: Int[>..], _ depth: Int, _ passed: Dictionary<SilValue, PartialApplyInst>?) -> (path: Int[>..], closure: PartialApplyInst)[>..] {
+        if depth > 4 {
+            return []
+        }
+
+        guard let traced = tracer.trace(argument, [], at, 0), traced.path.isEmpty else {
+            return []
+        }
+
+        let value = traced.value
+        if let closure = value as? PartialApplyInst {
+            return [(path: path, closure: closure)]
+        }
+
+        // A parameter of a copy, given a closure with no context.
+        if path.isEmpty, let parameters = passed, let given = parameters[value] {
+            return [(path: path, closure: given)]
+        }
+
+        var found: (path: Int[>..], closure: PartialApplyInst)[>..] = []
+        if let structure = value as? StructInst {
+            var field = 0
+            while field < structure.operands.count {
+                let type = structure.operands[field].type
+                if type is ThickFunctionType || type is StructType {
+                    var deeper = path
+                    deeper.append(field)
+                    found.append(contentsOf: SpecialiseClosures.closures(tracer, structure.operands[field], at, deeper, depth + 1, none))
+                }
+
+                field += 1
+            }
+        }
+
+        return found
+    }
+
+    /// The calls, as the callee, of the closure at a path of fields of a
+    /// parameter.
+    static fn called(_ function: SilFunction, _ tracer: ClosureTracer, _ index: Int, _ path: Int[>..]) -> SilInstruction[>..] {
+        let parameter = function.entry.arguments[index] as SilValue
+        var calls: SilInstruction[>..] = []
+        for block in function.blocks {
+            for call in block.instructions {
+                if (call is ApplyInst || call is TryApplyInst) && call.operands[0].type is ThickFunctionType && !SpecialiseClosures.passesAsArgument(call, call.operands[0]),
+                    let traced = tracer.trace(call.operands[0], [], call, 0), traced.value === parameter, traced.path == path {
+                    calls.append(call)
+                }
+            }
+        }
+
+        return calls
+    }
+
+    /// Whether a function passes a closure with no context, a parameter of
+    /// its own, to a function it calls, itself included: what a copy of it
+    /// then passes to a copy of that one.
+    static fn passesOn(_ function: SilFunction, _ tracer: ClosureTracer, _ known: KnownClosure) -> Bool {
+        if !known.path.isEmpty || known.closure.context != none {
+            return false
+        }
+
+        let parameter = function.entry.arguments[known.index] as SilValue
+        for block in function.blocks {
+            for call in block.instructions {
+                if !(call is ApplyInst) && !(call is TryApplyInst) || !(call.operands[0] is FunctionRefInst) {
+                    continue
+                }
+
+                var o = 1
+                while o < call.operands.count {
+                    if let traced = tracer.trace(call.operands[o], [], call, 0), traced.path.isEmpty, traced.value === parameter {
+                        return true
+                    }
+
+                    o += 1
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// The context of the closure at a path of fields of a parameter, taken
+    /// as the function starts: borrowed, as the parameter is for the call;
+    /// or, of a parameter the function owns, a copy, destroyed wherever it
+    /// ends.
+    static fn context(_ copy: SilFunction, _ index: Int, _ path: Int[>..]) -> SilValue {
+        let entry = copy.entry
+        var at = 0
+        var value = entry.arguments[index] as SilValue
+        for field in path {
+            let extract = SilEdit.placed(StructExtractInst(value, field), entry, none)
+            entry.instructions.insert(extract, at: at)
+            at += 1
+            value = extract
+        }
+
+        let owned = copy.type.isOwned(index)
+        let context = SilEdit.placed(BuiltinInst(owned ? "closure_context" : "closure_context_borrowed", SilType.object, [value]), entry, none)
+        entry.instructions.insert(context, at: at)
+        if owned {
+            for block in copy.blocks {
+                let last = block.instructions[block.instructions.count - 1]
+                if last is ReturnInst || last is ThrowInst {
+                    let destroy = SilEdit.placed(DestroyValueInst(context), block, last.location)
+                    block.instructions.insert(destroy, at: block.instructions.count - 1)
+                }
+            }
+        }
+
+        return context
+    }
+
+    /// A closure borrowed only to be called, no longer called: the borrow goes.
+    static fn unborrow(_ function: SilFunction, _ callee: SilValue) {
+        guard let borrow = callee as? LoadBorrowInst else {
+            return
+        }
+
+        let uses = Uses(function).of(borrow)
+        if uses.contains(where: { !($0 is EndBorrowInst) }) {
+            return
+        }
+
+        var gone = uses
+        gone.append(borrow)
+        for instruction in gone {
+            SilEdit.remove(instruction.block!, instruction)
+        }
+    }
+
+    /// The trivial fields of a closure's context that its inlined code
+    /// reads, read once, as the function starts: nothing writes a field of
+    /// a context once it is made, and the function holds the context the
+    /// while. A loop that divides by what its closure captured then divides
+    /// by what it does not change (VersionLoops).
+    static fn hoistReads(_ copy: SilFunction, _ context: SilValue) {
+        let uses = Uses(copy)
+        var reads: SilInstruction[>..] = []
+        for use in uses.of(context) {
+            guard let cast = use as? UncheckedRefCastInst else {
+                continue
+            }
+
+            for fieldUse in uses.of(cast) {
+                guard let field = fieldUse as? RefElementAddrInst else {
+                    continue
+                }
+
+                let accesses = uses.of(field)
+                // A read's dynamic exclusivity check goes with it, first: nothing writes the field to conflict.
+                for access in accesses {
+                    if let load = access as? LoadInst, load.kind == .Trivial {
+                        continue
+                    }
+
+                    if let check = access as? BuiltinInst, check.name == "access_check_read" {
+                        continue
+                    }
+
+                    return
+                }
+
+                reads.append(cast)
+                reads.append(field)
+                // 'OrderBy(a is LoadInst)', a stable sort: the checks first.
+                for access in accesses {
+                    if !(access is LoadInst) {
+                        reads.append(access)
+                    }
+                }
+
+                for access in accesses {
+                    if access is LoadInst {
+                        reads.append(access)
+                    }
+                }
+            }
+        }
+
+        let entry = copy.entry
+        var at = SilEdit.indexOf(entry.instructions, context as! SilInstruction) + 1
+        var moved = Set<SilValue>()
+        for read in reads {
+            if !moved.insert(read) {
+                continue
+            }
+
+            SilEdit.remove(read.block!, read)
+            read.block = entry
+            entry.instructions.insert(read, at: at)
+            at += 1
+        }
+    }
+
+    /// Whether a callee is one to copy: nothing that makes it unlike any
+    /// other function.
+    static fn copyable(_ callee: SilFunction) -> Bool =>
+        !callee.blocks.isEmpty && callee.inline != .Never && !callee.vectorised && !callee.isUnspecialised
+        && !callee.type.isAsync && callee.hiddenFrame == none && callee.trampolineTarget == none
+
+    /// A call through a closure made a call of its code in its place, given
+    /// the context, or none.
+    static fn callDirectly(_ function: SilFunction, _ call: SilInstruction, _ code: FunctionRefInst, _ type: ThickFunctionType, _ context: SilValue?) -> SilInstruction {
+        let block = call.block!
+        let at = SilEdit.indexOf(block.instructions, call)
+        let target = SilEdit.placed(FunctionRefInst(code.function, type.implementation), block, call.location)
+        var noContext: BuiltinInst? = none
+        if context == none {
+            noContext = SilEdit.placed(BuiltinInst("no_context", SilType.object, []), block, call.location)
+        }
+
+        var arguments: SilValue[>..] = []
+        var i = 1
+        while i < call.operands.count {
+            arguments.append(call.operands[i])
+            i += 1
+        }
+
+        if let given = context {
+            arguments.append(given)
+        } else {
+            arguments.append(noContext!)
+        }
+
+        var direct: SilInstruction
+        if let apply = call as? ApplyInst {
+            direct = ApplyInst(target, apply.type, arguments)
+        } else if let tryApply = call as? TryApplyInst {
+            direct = TryApplyInst(target, tryApply.resultType, arguments, tryApply.normal, tryApply.error)
+        } else {
+            fatalError("a call to make direct that is neither an apply nor a try_apply")
+        }
+
+        direct.block = block
+        direct.location = call.location
+        direct.inlinedSite = call.inlinedSite
+        block.instructions[at] = direct
+        if let made = noContext {
+            block.instructions.insert(made, at: at)
+        }
+
+        block.instructions.insert(target, at: at)
+        Uses.replace(function, call, direct)
+        return direct
+    }
+
+    /// A copy of a function, under another name: its blocks, instructions
+    /// and what a debugger is told of it.
+    static fn copy(_ original: SilFunction, _ name: String) -> SilFunction {
+        let copy = SilFunction(name, original.type)
+        copy.displayName = original.displayName
+        copy.inline = original.inline
+        copy.sourceFile = original.sourceFile
+        copy.line = original.line
+        copy.resultRoots = original.resultRoots
+        copy.parameterNames.append(contentsOf: original.parameterNames)
+        copy.scopes.append(contentsOf: original.scopes)
+
+        var blocks = Dictionary<SilBlock, SilBlock>()
+        var values = Dictionary<SilValue, SilValue>()
+        for block in original.blocks {
+            let into = copy.addBlock()
+            blocks[block] = into
+            for argument in block.arguments {
+                values[argument] = into.addArgument(argument.type, guaranteed: argument.isGuaranteed)
+            }
+        }
+
+        var copied: SilInstruction[>..] = []
+        for block in original.blocks {
+            for instruction in block.instructions {
+                let made = instruction.clone({ $0 }, { blocks[$0]! })
+                made.inlinedSite = instruction.inlinedSite
+                values[instruction] = made
+                _ = blocks[block]!.append(made)
+                copied.append(made)
+            }
+        }
+
+        for instruction in copied {
+            var i = 0
+            while i < instruction.operands.count {
+                if let replacement = values[instruction.operands[i]] {
+                    instruction.setOperand(i, replacement)
+                }
+
+                i += 1
+            }
+        }
+
+        return copy
+    }
+}
+
+/// What a value is made from, and the path of fields within it: seen
+/// through copies, fields of structs, and local slots whose part read is
+/// stored once, before the read, and otherwise only read. The C#'s
+/// SpecialiseClosures.Tracer.
+final class ClosureTracer {
+    let function: SilFunction
+    let uses: Uses
+    var dominators: Dictionary<SilBlock, Set<SilBlock>>? = none
+
+    init(_ function: SilFunction) {
+        self.function = function
+        uses = Uses(function)
+    }
+
+    fn trace(_ value: SilValue, _ path: Int[>..], _ at: SilInstruction, _ depth: Int) -> (value: SilValue, path: Int[>..])? {
+        if depth > 16 {
+            return none
+        }
+
+        if let copy = value as? CopyValueInst {
+            return trace(copy.operands[0], path, at, depth + 1)
+        }
+
+        if let extract = value as? StructExtractInst {
+            var deeper: Int[>..] = [extract.fieldIndex]
+            deeper.append(contentsOf: path)
+            return trace(extract.value, deeper, at, depth + 1)
+        }
+
+        if let structure = value as? StructInst, !path.isEmpty {
+            var rest: Int[>..] = []
+            var i = 1
+            while i < path.count {
+                rest.append(path[i])
+                i += 1
+            }
+
+            return trace(structure.operands[path[0]], rest, at, depth + 1)
+        }
+
+        if let load = value as? LoadBorrowInst {
+            return address(load.address, path, at, depth + 1)
+        }
+
+        if let load = value as? LoadInst, load.kind != .Take {
+            return address(load.address, path, at, depth + 1)
+        }
+
+        return (value: value, path: path)
+    }
+
+    fn address(_ address: SilValue, _ path: Int[>..], _ at: SilInstruction, _ depth: Int) -> (value: SilValue, path: Int[>..])? {
+        if let field = address as? StructElementAddrInst {
+            var deeper: Int[>..] = [field.fieldIndex]
+            deeper.append(contentsOf: path)
+            return self.address(field.address, deeper, at, depth + 1)
+        }
+
+        if let slot = address as? AllocStackInst, let found = stored(slot, path) {
+            let store = found.store
+            let length = found.length
+            var before = false
+            if store.block! === at.block! {
+                before = SilEdit.indexOf(store.block!.instructions, store) < SilEdit.indexOf(at.block!.instructions, at)
+            } else {
+                if dominators == none {
+                    dominators = SilVerifier.dominators(function)
+                }
+
+                if let set = dominators![at.block!] {
+                    before = set.contains(store.block!)
+                }
+            }
+
+            if !before {
+                return none
+            }
+
+            var rest: Int[>..] = []
+            var i = length
+            while i < path.count {
+                rest.append(path[i])
+                i += 1
+            }
+
+            return trace(store.value, rest, at, depth + 1)
+        }
+
+        return none
+    }
+
+    /// Whether 'start' is the first elements of 'path'.
+    static fn startsWith(_ path: Int[>..], _ start: Int[>..]) -> Bool {
+        if start.count > path.count {
+            return false
+        }
+
+        var i = 0
+        while i < start.count {
+            if path[i] != start[i] {
+                return false
+            }
+
+            i += 1
+        }
+
+        return true
+    }
+
+    /// The one store to a slot that reaches the part of it at a path, and
+    /// the length of the path it stores to: none if anything else may write
+    /// that part.
+    fn stored(_ slot: AllocStackInst, _ path: Int[>..]) -> (store: StoreInst, length: Int)? {
+        var only: StoreInst? = none
+        var length = 0
+        var pending: (address: SilValue, path: Int[>..])[>..] = [(address: slot, path: [])]
+        while !pending.isEmpty {
+            let (address, at) = pending.removeLast()
+            let within = ClosureTracer.startsWith(path, at)
+            let overlaps = within || path.count < at.count && ClosureTracer.startsWith(at, path)
+            for user in uses.of(address) {
+                if let field = user as? StructElementAddrInst {
+                    var deeper = at
+                    deeper.append(field.fieldIndex)
+                    pending.append((address: field as SilValue, path: deeper))
+                } else if user is LoadBorrowInst || user is DestroyAddrInst || user is DeallocStackInst {
+                    continue
+                } else if let load = user as? LoadInst, load.kind != .Take {
+                    continue
+                } else if let store = user as? StoreInst, store.address === address, within, only == none {
+                    only = store
+                    length = at.count
+                } else if overlaps {
+                    return none
+                }
+            }
+        }
+
+        guard let found = only else {
+            return none
+        }
+
+        return (store: found, length: length)
+    }
+}

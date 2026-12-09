@@ -1,0 +1,1132 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilPrinter.cs: SIL as text, in the form SilParser reads
+// back.
+//
+// Values are numbered '%0', '%1', … in order of definition through the
+// function, block arguments included, and blocks are 'bb0', 'bb1', … in
+// order. Printing then parsing then printing gives the same text, which
+// the tests hold.
+//
+// A float literal is written as .NET's ToString("R") writes a double — the
+// shortest digits that read back, in plain notation from 1E-04 up to 15
+// digits before the point, otherwise as 'dE+xx' — which 'roundTrip' makes
+// of the shortest digits Sable's own text of the number has.
+//
+// The C#'s Print(module, keepBlockOrder, include) has its 'include' as a
+// closure that may be none.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Text
+
+public struct SilPrinter {
+    public static fn print(_ silModule: SilModule) -> String => SilPrinter.print(silModule, keepBlockOrder: false)
+
+    /// The module as SIL text; with 'keepBlockOrder', a function whose
+    /// blocks are printed in another order than its own — a block before
+    /// one that dominates it — says its own after its type,
+    /// 'blocks(2, 0, 1)', and reads back with its blocks in that order:
+    /// what a library's interface keeps, so that the passes see its
+    /// functions as lowering made them (LibraryInterface).
+    public static fn print(_ silModule: SilModule, keepBlockOrder: Bool) -> String => SilPrinter.print(silModule, keepBlockOrder: keepBlockOrder, include: none)
+
+    /// 'print(module, keepBlockOrder:)', with only the functions 'include'
+    /// picks: the module's types, globals and tables, and those functions'
+    /// bodies.
+    public static fn print(_ silModule: SilModule, keepBlockOrder: Bool, include: ((SilFunction) -> Bool)?) -> String {
+        let builder = TextBuilder()
+
+        // Types first, each after the types it holds, so that the parser
+        // never meets a name it has not seen. From the roots in name order,
+        // so that the text depends only on which types there are — a cycle
+        // through a class or an array would otherwise print differently for
+        // each order they were made in.
+        var printed = Set<SilType>()
+        let roots = silModule.types.sorted(by: { $0.name < $1.name })
+        for type in roots {
+            SilPrinter.declare(builder, type, &printed)
+        }
+
+        for global in silModule.globals {
+            builder.append("sil_global @")
+            builder.append(global.name)
+            builder.append(" : $")
+            builder.append(global.type.description)
+            builder.append('\n')
+        }
+
+        for entry in silModule.foreign {
+            builder.append("sil_extern @")
+            builder.append(entry.key)
+            builder.append(" : $")
+            builder.append(entry.value.type.description)
+            builder.append(" = ")
+            builder.append(SilPrinter.quote(entry.value.symbol))
+            if let fixedCount = silModule.foreignVariadic[entry.key] {
+                builder.append(" variadic ")
+                builder.append(fixedCount)
+            }
+
+            builder.append('\n')
+        }
+
+        for entry in silModule.exports {
+            builder.append("sil_export @")
+            builder.append(entry.key)
+            builder.append(" = ")
+            builder.append(SilPrinter.quote(entry.value))
+            builder.append('\n')
+        }
+
+        SilPrinter.registered(builder, "sil_describer $", silModule.describers)
+        SilPrinter.registered(builder, "sil_debug_describer $", silModule.debugDescribers)
+        SilPrinter.registered(builder, "sil_error_eraser $", silModule.errorErasers)
+        SilPrinter.registered(builder, "sil_boxer $", silModule.boxers)
+        SilPrinter.registered(builder, "sil_caster $", silModule.casters)
+        SilPrinter.registered(builder, "sil_callable $", silModule.callables)
+
+        for type in SilPrinter.sortedKeys(silModule.genericDeinits) {
+            builder.append("sil_generic_deinit ")
+            builder.append(SilPrinter.quote(type))
+            builder.append(" = @")
+            builder.append(silModule.genericDeinits[type]!)
+            builder.append('\n')
+        }
+
+        for type in SilPrinter.sortedKeys(silModule.superclassAccessors) {
+            builder.append("sil_superclass ")
+            builder.append(SilPrinter.quote(type))
+            builder.append(" = @")
+            builder.append(silModule.superclassAccessors[type]!)
+            builder.append('\n')
+        }
+
+        // What says which structural types have the templates below: the
+        // rest the declarations say, where the module was lowered.
+        for conformance in silModule.structuralConformances {
+            let hasTemplate = silModule.witnessTables.contains(where: { t in
+                if !t.isTemplate || t.protocolName != conformance.protocolName {
+                    return false
+                }
+
+                if let kind = SilModule.templateKind(t) {
+                    return kind == conformance.kind
+                }
+
+                return false
+            })
+
+            if !hasTemplate {
+                continue
+            }
+
+            builder.append("sil_structural ")
+            builder.append(SilPrinter.quote(conformance.kind.name))
+            builder.append(" ")
+            builder.append(SilPrinter.quote(conformance.protocolName))
+            for requirement in conformance.requirements {
+                builder.append(" ")
+                builder.append(SilPrinter.quote(requirement))
+            }
+
+            builder.append('\n')
+        }
+
+        for table in silModule.witnessTables {
+            builder.append(table.isTemplate ? "sil_template_table $" : "sil_witness_table $")
+            builder.append(table.conformer.description)
+            builder.append(" : ")
+            builder.append(SilPrinter.quote(table.protocolName))
+            builder.append(" {\n")
+            for entry in table.entries {
+                builder.append("  ")
+                builder.append(SilPrinter.quote(entry.requirement))
+                builder.append(": ")
+                if let function = entry.function, let type = entry.type {
+                    builder.append("@\(function) : $\(type.description)")
+                } else {
+                    builder.append("none")
+                }
+
+                builder.append('\n')
+            }
+
+            for associated in table.associatedTypes {
+                builder.append("  associated ")
+                builder.append(SilPrinter.quote(associated.name))
+                builder.append(": $")
+                builder.append(associated.type.description)
+                builder.append('\n')
+            }
+
+            for accessor in table.accessors {
+                builder.append("  accessor @")
+                builder.append(accessor)
+                builder.append('\n')
+            }
+
+            for conformance in table.associatedConformances {
+                builder.append("  conforms ")
+                builder.append(conformance.associatedType)
+                builder.append(": ")
+                builder.append(SilPrinter.quote(conformance.protocolName))
+                builder.append('\n')
+            }
+
+            for refined in table.bases {
+                builder.append("  base ")
+                builder.append(SilPrinter.quote(refined))
+                builder.append('\n')
+            }
+
+            builder.append("}\n")
+        }
+
+        let declaresAny = silModule.types.count > 0 || silModule.globals.count > 0 || silModule.foreign.count > 0 || silModule.exports.count > 0 || silModule.witnessTables.count > 0
+            || silModule.describers.count > 0 || silModule.debugDescribers.count > 0 || silModule.errorErasers.count > 0 || silModule.boxers.count > 0 || silModule.casters.count > 0
+            || silModule.callables.count > 0 || silModule.genericDeinits.count > 0
+        if declaresAny && silModule.functions.contains(where: { SilPrinter.included(include, $0) }) {
+            builder.append('\n')
+        }
+
+        var first = true
+        for function in silModule.functions {
+            if !SilPrinter.included(include, function) {
+                continue
+            }
+
+            if !first {
+                builder.append('\n')
+            }
+
+            first = false
+            SilPrinter.print(function, builder, keepBlockOrder: keepBlockOrder)
+        }
+
+        return builder.build()
+    }
+
+    /// Whether 'include' picks the function: the C#'s 'include?.Invoke(f) != false'.
+    static fn included(_ include: ((SilFunction) -> Bool)?, _ function: SilFunction) -> Bool {
+        if let pick = include {
+            return pick(function)
+        }
+
+        return true
+    }
+
+    /// A nominal type's declaration, after those of the types it holds.
+    static fn declare(_ builder: TextBuilder, _ type: NominalType, _ printed: inout Set<SilType>) {
+        // The C#'s HashSet<NominalType> compares types as they compare: by name.
+        if !printed.insert(type) {
+            return
+        }
+
+        for nested in SilPrinter.contained(type) {
+            SilPrinter.declare(builder, nested, &printed)
+        }
+
+        if let structType = type as? StructType {
+            builder.append("sil_struct ")
+            builder.append(structType.name)
+            builder.append(structType.isNoncopyable ? " @noncopy" : "")
+            builder.append(structType.isInline ? " @inline" : "")
+            builder.append(structType.isPacked ? " @packed" : "")
+            if structType.alignment > 0 {
+                builder.append(" @align(\(structType.alignment))")
+            }
+
+            builder.append(" { ")
+            builder.append(SilPrinter.fieldList(structType.fields))
+            builder.append(" }")
+            if let deinitName = structType.deinitFunction {
+                builder.append(" deinit @")
+                builder.append(deinitName)
+            }
+
+            builder.append(SilPrinter.described(structType))
+            builder.append('\n')
+        } else if let enumType = type as? EnumType {
+            builder.append("sil_enum ")
+            builder.append(enumType.name)
+            builder.append(enumType.isNoncopyable ? " @noncopy" : "")
+            builder.append(" { ")
+            var cases: String[>..] = []
+            for c in enumType.cases {
+                if let payload = c.payload {
+                    cases.append("\(c.name)($\(payload.description))")
+                } else {
+                    cases.append(c.name)
+                }
+            }
+
+            builder.append(cases.joined(separator: ", "))
+            builder.append(" }")
+            builder.append(SilPrinter.described(enumType))
+            builder.append('\n')
+        } else if let classType = type as? ClassType {
+            builder.append("sil_class ")
+            builder.append(classType.name)
+            if let superclass = classType.superclass {
+                builder.append(" : ")
+                builder.append(superclass.name)
+            }
+
+            builder.append(" { ")
+            builder.append(SilPrinter.fieldList(classType.fields))
+            builder.append(" }")
+            if classType.vTable.count > 0 {
+                var methods: String[>..] = []
+                for m in classType.vTable {
+                    methods.append("\(m.method): @\(m.function)")
+                }
+
+                builder.append(" vtable { ")
+                builder.append(methods.joined(separator: ", "))
+                builder.append(" }")
+            }
+
+            if let deinitName = classType.deinitFunction {
+                builder.append(" deinit @")
+                builder.append(deinitName)
+            }
+
+            if classType.hasGenericDeinit {
+                builder.append(" generic_deinit")
+            }
+
+            if let emptyFrom = classType.emptyFrom {
+                builder.append(" empty_from ")
+                builder.append(emptyFrom)
+            }
+
+            if classType.unmanagedFields.count > 0 {
+                builder.append(" unmanaged(")
+                var first = true
+                for field in classType.unmanagedFields {
+                    if !first {
+                        builder.append(", ")
+                    }
+
+                    builder.append(field)
+                    first = false
+                }
+
+                builder.append(")")
+            }
+
+            builder.append(SilPrinter.described(classType))
+            builder.append('\n')
+        }
+    }
+
+    static fn fieldList(_ fields: (name: String, type: SilType)[>..]) -> String {
+        var texts: String[>..] = []
+        for f in fields {
+            texts.append("\(f.name): $\(f.type.description)")
+        }
+
+        return texts.joined(separator: ", ")
+    }
+
+    /// The keys of a dictionary of strings, in ordinal order.
+    static fn sortedKeys<V>(_ dictionary: Dictionary<String, V>) -> String[>..] {
+        var keys: String[>..] = []
+        for (key, _) in dictionary {
+            keys.append(key)
+        }
+
+        return keys.sorted(by: { $0 < $1 })
+    }
+
+    /// One line of the functions registered for types — describers,
+    /// erasers, boxers, … — in the order of the types' names.
+    static fn registered(_ builder: TextBuilder, _ lead: String, _ entries: Dictionary<String, (type: SilType, function: String)>) {
+        for key in SilPrinter.sortedKeys(entries) {
+            let entry = entries[key]!
+            builder.append(lead)
+            builder.append(entry.type.description)
+            builder.append(" = @")
+            builder.append(entry.function)
+            builder.append('\n')
+        }
+    }
+
+    /// The named types a type mentions, directly or inside tuples and arrays.
+    ///
+    /// Only an order for reading: the parser knows every declared name
+    /// before it reads any, since a class or an array may name a type that
+    /// contains it.
+    static fn contained(_ type: SilType) -> NominalType[>..] {
+        var parts: SilType[>..] = []
+        if let structType = type as? StructType {
+            for f in structType.fields {
+                parts.append(f.type)
+            }
+        } else if let classType = type as? ClassType {
+            for f in classType.fields {
+                parts.append(f.type)
+            }
+
+            if let superclass = classType.superclass {
+                parts.append(superclass)
+            }
+        } else if let enumType = type as? EnumType {
+            for c in enumType.cases {
+                if let payload = c.payload {
+                    parts.append(payload)
+                }
+            }
+        } else if let tuple = type as? TupleType {
+            parts = tuple.elements
+        } else if let array = type as? ArrayType {
+            parts = [array.element]
+        } else if let slice = type as? SliceType {
+            parts = [slice.element]
+        } else if let fixedArray = type as? FixedArrayType {
+            parts = [fixedArray.element]
+        } else if let weakStorage = type as? WeakStorageType {
+            parts = [weakStorage.optional]
+        } else if let unownedStorage = type as? UnownedStorageType {
+            parts = [unownedStorage.referent]
+        }
+
+        var found: NominalType[>..] = []
+        for part in parts {
+            if let nominal = part as? NominalType {
+                found.append(nominal)
+            } else {
+                for inner in SilPrinter.contained(part) {
+                    found.append(inner)
+                }
+            }
+        }
+
+        return found
+    }
+
+    public static fn print(_ function: SilFunction) -> String {
+        let builder = TextBuilder()
+        SilPrinter.print(function, builder, keepBlockOrder: false)
+        return builder.build()
+    }
+
+    /// The blocks in the order they are printed: as the function has them,
+    /// except that a block waits until every block that dominates it has
+    /// been printed. A value is then always printed before its uses, which
+    /// the parser needs for an instruction whose meaning depends on its
+    /// operand's type ('struct_extract' finds its field by the struct's). A
+    /// pass can break the order the function has: promoting a slot to a
+    /// value hands a block the value of one created after it, as the block
+    /// an 'if let' binds in is created after the one it leads to. Where the
+    /// function's order is already so, it is kept as it is. SIL with a use
+    /// its definition does not dominate (which the verifier rejects, but
+    /// the parser reads) can have a value printed after a use in that
+    /// order; it is then printed in the function's order, the one it was
+    /// read in.
+    static fn inPrintOrder(_ function: SilFunction) -> SilBlock[>..] {
+        let ordered = SilPrinter.inDominanceOrder(function)
+        return SilPrinter.definesBeforeUses(ordered) ? ordered : function.blocks
+    }
+
+    /// Whether, read through these blocks in order, every value of theirs
+    /// is defined before it is used.
+    static fn definesBeforeUses(_ blocks: SilBlock[>..]) -> Bool {
+        var local = Set<SilValue>()
+        for block in blocks {
+            for argument in block.arguments {
+                _ = local.insert(argument)
+            }
+
+            for instruction in block.instructions {
+                _ = local.insert(instruction)
+            }
+        }
+
+        var defined = Set<SilValue>()
+        for block in blocks {
+            for argument in block.arguments {
+                _ = defined.insert(argument)
+            }
+
+            for instruction in block.instructions {
+                if instruction.operands.contains(where: { local.contains($0) && !defined.contains($0) }) {
+                    return false
+                }
+
+                _ = defined.insert(instruction)
+            }
+        }
+
+        return true
+    }
+
+    static fn inDominanceOrder(_ function: SilFunction) -> SilBlock[>..] {
+        if function.blocks.isEmpty {
+            return []
+        }
+
+        let dominators = SilVerifier.dominators(function)
+        var printed = Set<SilBlock>()
+        var ordered: SilBlock[>..] = []
+        var waiting = function.blocks
+        while !waiting.isEmpty {
+            var next = waiting.firstIndex(where: { block in
+                guard let above = dominators[block] else {
+                    return true
+                }
+
+                return above.toArray().allSatisfy({ d in d == block || printed.contains(d) })
+            }) ?? -1
+
+            // Dominance has no cycles, so some block is always ready; this is a guard.
+            if next < 0 {
+                next = 0
+            }
+
+            ordered.append(waiting[next])
+            _ = printed.insert(waiting[next])
+            _ = waiting.remove(at: next)
+        }
+
+        return ordered
+    }
+
+    static fn print(_ function: SilFunction, _ builder: TextBuilder, keepBlockOrder: Bool = false) {
+        var names: Dictionary<SilValue, String> = [:]
+        var blocks: Dictionary<SilBlock, String> = [:]
+        let ordered = SilPrinter.inPrintOrder(function)
+
+        for i in 0..<ordered.count {
+            blocks[ordered[i]] = "bb\(i)"
+        }
+
+        for block in ordered {
+            for argument in block.arguments {
+                names[argument] = "%\(names.count)"
+            }
+
+            for instruction in block.instructions {
+                if instruction.hasResult {
+                    names[instruction] = "%\(names.count)"
+                }
+            }
+        }
+
+        builder.append("sil @")
+        builder.append(function.name)
+        builder.append(" : $")
+        builder.append(function.type.description)
+        if let roots = function.resultRoots {
+            var texts: String[>..] = []
+            for root in roots {
+                texts.append("\(root)")
+            }
+
+            builder.append(" roots(")
+            builder.append(texts.joined(separator: ", "))
+            builder.append(")")
+        }
+
+        if keepBlockOrder && !SilPrinter.sameBlocks(ordered, function.blocks) {
+            var labels: String[>..] = []
+            for b in function.blocks {
+                if let label = blocks[b] {
+                    labels.append(label.slice(from: 2, to: label.count))
+                } else {
+                    labels.append("0")
+                }
+            }
+
+            builder.append(" blocks(")
+            builder.append(labels.joined(separator: ", "))
+            builder.append(")")
+        }
+
+        if function.inline != .Default {
+            builder.append(" inline(")
+            builder.append(function.inline == .Always ? "always" : "never")
+            builder.append(")")
+        }
+
+        if function.vectorised {
+            builder.append(" vectorised")
+        }
+
+        for associated in function.associatedMetadata {
+            builder.append(" associated(")
+            builder.append(SilPrinter.quote(associated.name))
+            builder.append(", ")
+            builder.append(SilPrinter.quote(associated.base))
+            builder.append(", ")
+            builder.append(SilPrinter.quote(associated.protocolName))
+            builder.append(", ")
+            builder.append(associated.index)
+            if let table = associated.table {
+                builder.append(", ")
+                builder.append(SilPrinter.quote(table))
+                for step in associated.path {
+                    builder.append(", ")
+                    builder.append(step)
+                }
+            }
+
+            builder.append(")")
+        }
+
+        if let file = function.sourceFile {
+            builder.append(" loc ")
+            builder.append(SilPrinter.quote(file))
+            builder.append(":")
+            builder.append(function.line)
+        }
+
+        builder.append(" {\n")
+
+        for block in ordered {
+            builder.append(blocks[block]!)
+            if block.arguments.count > 0 {
+                let isEntry = block == function.blocks[0]
+                var texts: String[>..] = []
+                for (i, a) in block.arguments.enumerated() {
+                    let name = SilPrinter.name(names, a)
+                    if isEntry && i < function.parameterNames.count {
+                        texts.append("\(name) : $\(a.type.description) var \(SilPrinter.quote(function.parameterNames[i]))")
+                    } else if a.isGuaranteed {
+                        texts.append("\(name) : @guaranteed $\(a.type.description)")
+                    } else {
+                        texts.append("\(name) : $\(a.type.description)")
+                    }
+                }
+
+                builder.append("(")
+                builder.append(texts.joined(separator: ", "))
+                builder.append(")")
+            }
+
+            builder.append(":\n")
+
+            for instruction in block.instructions {
+                builder.append("  ")
+                if instruction.hasResult {
+                    builder.append(SilPrinter.name(names, instruction))
+                    builder.append(" = ")
+                }
+
+                builder.append(instruction.opcode)
+                SilPrinter.operandsOf(instruction, builder, names, blocks)
+
+                if let location = instruction.location {
+                    builder.append(" loc ")
+                    builder.append(location.description)
+                }
+
+                builder.append('\n')
+            }
+        }
+
+        builder.append("}\n")
+    }
+
+    /// Whether two lists hold the same blocks in the same order.
+    static fn sameBlocks(_ a: SilBlock[>..], _ b: SilBlock[>..]) -> Bool {
+        if a.count != b.count {
+            return false
+        }
+
+        for i in 0..<a.count {
+            if a[i] !== b[i] {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn name(_ names: Dictionary<SilValue, String>, _ value: SilValue) -> String => names[value] ?? "%<undefined>"
+
+    static fn label(_ blocks: Dictionary<SilBlock, String>, _ block: SilBlock) -> String => blocks[block] ?? "bb<undefined>"
+
+    static fn nameList(_ names: Dictionary<SilValue, String>, _ values: SilValue[>..]) -> String {
+        var texts: String[>..] = []
+        for value in values {
+            texts.append(SilPrinter.name(names, value))
+        }
+
+        return texts.joined(separator: ", ")
+    }
+
+    static fn target(_ names: Dictionary<SilValue, String>, _ blocks: Dictionary<SilBlock, String>, _ block: SilBlock, _ arguments: SilValue[>..]) -> String {
+        let label = SilPrinter.label(blocks, block)
+        if arguments.isEmpty {
+            return label
+        }
+
+        return "\(label)(\(SilPrinter.nameList(names, arguments)))"
+    }
+
+    /// What follows an instruction's opcode: its flags, operands, types and targets.
+    static fn operandsOf(_ instruction: SilInstruction, _ builder: TextBuilder, _ names: Dictionary<SilValue, String>, _ blocks: Dictionary<SilBlock, String>) {
+        if let literal = instruction as? IntegerLiteralInst {
+            builder.append(" $")
+            builder.append(literal.type.description)
+            builder.append(", ")
+            builder.append("\(literal.wideValue)")
+        } else if let literal = instruction as? StringLiteralInst {
+            builder.append(" ")
+            builder.append(SilPrinter.quote(literal.value))
+        } else if let metadata = instruction as? MetadataInst {
+            builder.append(" $")
+            builder.append(metadata.described.description)
+        } else if let literal = instruction as? FloatLiteralInst {
+            builder.append(" $")
+            builder.append(literal.type.description)
+            builder.append(", ")
+            builder.append(SilPrinter.roundTrip(literal.value))
+        } else if let builtin = instruction as? BuiltinInst {
+            builder.append(builtin.inBounds ? " [in_bounds]" : builtin.noOverflow ? " [no_overflow]" : builtin.reassociate ? " [reassoc]" : "")
+            builder.append(" ")
+            builder.append(SilPrinter.quote(builtin.name))
+            builder.append("(")
+            builder.append(SilPrinter.nameList(names, builtin.operands))
+            builder.append(") : $")
+            builder.append(builtin.type.description)
+        } else if let alloc = instruction as? AllocStackInst {
+            builder.append(alloc.unmanaged ? " [unmanaged]" : "")
+            builder.append(" $")
+            builder.append(alloc.elementType.description)
+            if let variable = alloc.variableName {
+                builder.append(", var ")
+                builder.append(SilPrinter.quote(variable))
+            }
+        } else if let structInst = instruction as? StructInst {
+            builder.append(structInst.borrowed ? " [borrowed]" : "")
+            builder.append(" $")
+            builder.append(structInst.type.description)
+            builder.append(" (")
+            builder.append(SilPrinter.nameList(names, structInst.operands))
+            builder.append(")")
+        } else if let extract = instruction as? StructExtractInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, extract.value))
+            builder.append(", #")
+            builder.append((extract.value.type as! StructType).fields[extract.fieldIndex].name)
+        } else if let take = instruction as? StructTakeInst {
+            builder.append(" [take] ")
+            builder.append(SilPrinter.name(names, take.value))
+            builder.append(", #")
+            builder.append((take.value.type as! StructType).fields[take.fieldIndex].name)
+        } else if let element = instruction as? StructElementAddrInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, element.address))
+            builder.append(", #")
+            builder.append(((element.address.type as! AddressType).pointee as! StructType).fields[element.fieldIndex].name)
+        } else if let tuple = instruction as? TupleInst {
+            builder.append(" $")
+            builder.append(tuple.type.description)
+            builder.append(" (")
+            builder.append(SilPrinter.nameList(names, tuple.operands))
+            builder.append(")")
+        } else if let extract = instruction as? TupleExtractInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, extract.value))
+            builder.append(", ")
+            builder.append(extract.element)
+        } else if let element = instruction as? TupleElementAddrInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, element.address))
+            builder.append(", ")
+            builder.append(element.element)
+        } else if let payloadAddress = instruction as? EnumPayloadAddrInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, payloadAddress.address))
+            builder.append(", #")
+            builder.append(payloadAddress.enumType.cases[payloadAddress.caseIndex].name)
+        } else if let enumInst = instruction as? EnumInst {
+            builder.append(" $")
+            builder.append(enumInst.type.description)
+            builder.append(", #")
+            builder.append(enumInst.enumType.cases[enumInst.caseIndex].name)
+            if let payload = enumInst.payload {
+                builder.append(", ")
+                builder.append(SilPrinter.name(names, payload))
+            }
+        } else if let switchEnum = instruction as? SwitchEnumInst {
+            let enumType = switchEnum.value.type as! EnumType
+            builder.append(switchEnum.takes ? " [take] " : " ")
+            builder.append(SilPrinter.name(names, switchEnum.value))
+            for c in switchEnum.cases {
+                builder.append(", case #")
+                builder.append(enumType.cases[c.caseIndex].name)
+                builder.append(": ")
+                builder.append(SilPrinter.label(blocks, c.target))
+            }
+
+            if let fallback = switchEnum.defaultTarget {
+                builder.append(", default ")
+                builder.append(SilPrinter.label(blocks, fallback))
+            }
+        } else if let condFail = instruction as? CondFailInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, condFail.condition))
+            builder.append(", ")
+            builder.append(SilPrinter.quote(condFail.message))
+        } else if let throwInst = instruction as? ThrowInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, throwInst.error))
+        } else if let tryApply = instruction as? TryApplyInst {
+            SilPrinter.appendLent(builder, tryApply.lent)
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, tryApply.callee))
+            builder.append("(")
+            builder.append(SilPrinter.nameList(names, tryApply.arguments))
+            builder.append(") : $")
+            builder.append(tryApply.resultType.description)
+            builder.append(", normal ")
+            builder.append(SilPrinter.label(blocks, tryApply.normal))
+            builder.append(", error ")
+            builder.append(SilPrinter.label(blocks, tryApply.error))
+        } else if let dealloc = instruction as? DeallocStackInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, dealloc.address))
+        } else if let load = instruction as? LoadInst {
+            builder.append(" [")
+            builder.append(load.kind == .Trivial ? "trivial" : load.kind == .Copy ? "copy" : "take")
+            builder.append("] ")
+            builder.append(SilPrinter.name(names, load.address))
+        } else if let weakStorage = instruction as? LoadWeakInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, weakStorage.address))
+        } else if let unownedStorage = instruction as? LoadUnownedInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, unownedStorage.address))
+        } else if let weakStorage = instruction as? StoreWeakInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, weakStorage.value))
+            builder.append(" to ")
+            builder.append(SilPrinter.name(names, weakStorage.address))
+        } else if let unownedStorage = instruction as? StoreUnownedInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, unownedStorage.value))
+            builder.append(" to ")
+            builder.append(SilPrinter.name(names, unownedStorage.address))
+        } else if let borrow = instruction as? LoadBorrowInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, borrow.address))
+        } else if let end = instruction as? EndBorrowInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, end.borrowed))
+        } else if let copy = instruction as? CopyValueInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, copy.value))
+        } else if instruction is WeakCopyValueInst || instruction is UnownedCopyValueInst || instruction is StrongCopyWeakValueInst || instruction is StrongCopyUnownedValueInst {
+            builder.append((instruction as? StrongCopyUnownedValueInst)?.borrowed == true ? " [borrowed] " : " ")
+            builder.append(SilPrinter.name(names, instruction.operands[0]))
+        } else if let destroy = instruction as? DestroyValueInst {
+            builder.append(destroy.uncounted ? " [uncounted] " : " ")
+            builder.append(SilPrinter.name(names, destroy.value))
+        } else if let destroy = instruction as? DestroyAddrInst {
+            builder.append(destroy.uncounted ? " [uncounted] " : " ")
+            builder.append(SilPrinter.name(names, destroy.address))
+        } else if let alloc = instruction as? AllocRefInst {
+            builder.append(alloc.onStack ? " [stack]" : "")
+            builder.append(alloc.unassigned ? " [unassigned]" : "")
+            builder.append(" $")
+            builder.append(alloc.classType.description)
+        } else if let element = instruction as? RefElementAddrInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, element.reference))
+            builder.append(", #")
+            builder.append((element.reference.type as! ClassType).fields[element.fieldIndex].name)
+        } else if let store = instruction as? StoreInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, store.value))
+            builder.append(" to [")
+            builder.append(store.kind == .Init ? "init" : "assign")
+            builder.append("] ")
+            builder.append(SilPrinter.name(names, store.address))
+        } else if let partial = instruction as? PartialApplyInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, partial.function))
+            builder.append("(")
+            if let context = partial.context {
+                builder.append(SilPrinter.name(names, context))
+            }
+
+            builder.append(") : $")
+            builder.append(partial.type.description)
+        } else if let upcast = instruction as? UpcastInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, upcast.value))
+            builder.append(" : $")
+            builder.append(upcast.type.description)
+        } else if let owned = instruction as? OwnedUpcastInst {
+            builder.append(" [owned] ")
+            builder.append(SilPrinter.name(names, owned.value))
+            builder.append(" : $")
+            builder.append(owned.type.description)
+        } else if let method = instruction as? ClassMethodInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, method.reference))
+            builder.append(", #")
+            builder.append(method.method)
+            builder.append(" : $")
+            builder.append(method.type.description)
+        } else if let cast = instruction as? UncheckedRefCastInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, cast.value))
+            builder.append(" : $")
+            builder.append(cast.type.description)
+        } else if let reference = instruction as? FunctionRefInst {
+            builder.append(" @")
+            builder.append(reference.function)
+            builder.append(" : $")
+            builder.append(reference.type.description)
+        } else if let global = instruction as? GlobalAddrInst {
+            builder.append(" @")
+            builder.append(global.global)
+            builder.append(" : $")
+            builder.append(global.type.description)
+        } else if let apply = instruction as? ApplyInst {
+            SilPrinter.appendLent(builder, apply.lent)
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, apply.callee))
+            builder.append("(")
+            builder.append(SilPrinter.nameList(names, apply.arguments))
+            builder.append(") : $")
+            builder.append(apply.type.description)
+        } else if let branch = instruction as? BranchInst {
+            builder.append(" ")
+            builder.append(SilPrinter.target(names, blocks, branch.target, branch.operands))
+        } else if let conditional = instruction as? CondBranchInst {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, conditional.condition))
+            builder.append(", ")
+            builder.append(SilPrinter.target(names, blocks, conditional.whenTrue, conditional.trueArguments))
+            builder.append(", ")
+            builder.append(SilPrinter.target(names, blocks, conditional.whenFalse, conditional.falseArguments))
+        } else if let ret = instruction as? ReturnInst, let value = ret.value {
+            builder.append(" ")
+            builder.append(SilPrinter.name(names, value))
+        }
+    }
+
+    /// ' [lent 1, 2]': the closure arguments a call's callee does not keep.
+    static fn appendLent(_ builder: TextBuilder, _ lent: Int[>..]) {
+        if !lent.isEmpty {
+            var texts: String[>..] = []
+            for i in lent {
+                texts.append("\(i)")
+            }
+
+            builder.append(" [lent ")
+            builder.append(texts.joined(separator: ", "))
+            builder.append("]")
+        }
+    }
+
+    /// What a nominal type's declaration says after its body: a generic
+    /// instance's type arguments and its name as Sable writes it, and the
+    /// protocols its metadata's conformance records name.
+    static fn described(_ type: NominalType) -> String {
+        let text = TextBuilder()
+        if !type.typeArguments.isEmpty {
+            var arguments: String[>..] = []
+            for a in type.typeArguments {
+                arguments.append("$\(a.description)")
+            }
+
+            text.append(" type_arguments(")
+            text.append(arguments.joined(separator: ", "))
+            text.append(")")
+        }
+
+        if let display = type.displayName {
+            text.append(" display ")
+            text.append(SilPrinter.quote(display))
+        }
+
+        if type.conformances.count > 0 {
+            var quoted: String[>..] = []
+            for c in type.conformances {
+                quoted.append(SilPrinter.quote(c))
+            }
+
+            text.append(" conforms(")
+            text.append(quoted.joined(separator: ", "))
+            text.append(")")
+        }
+
+        if type.conditionalConformances.count > 0 {
+            var each: String[>..] = []
+            for c in type.conditionalConformances {
+                var requirements: String[>..] = []
+                for r in c.requirements {
+                    requirements.append("\(r.argument) \(SilPrinter.quote(r.protocolName))")
+                }
+
+                each.append("\(SilPrinter.quote(c.protocolName)) where(\(requirements.joined(separator: ", ")))")
+            }
+
+            text.append(" conforms_where(")
+            text.append(each.joined(separator: ", "))
+            text.append(")")
+        }
+
+        return text.build()
+    }
+
+    /// A string as SIL text writes it: quoted, with escapes for what cannot
+    /// appear bare.
+    public static fn quote(_ value: String) -> String {
+        let builder = TextBuilder()
+        builder.append("\"")
+        for c in value {
+            let code = c.codePoint
+            if code == 0x22 {
+                builder.append("\\\"")
+            } else if code == 0x5C {
+                builder.append("\\\\")
+            } else if code == 0x0A {
+                builder.append("\\n")
+            } else if code == 0x09 {
+                builder.append("\\t")
+            } else if code < 0x20 || code == 0x7F {
+                builder.append("\\u{")
+                builder.append(Lexer.hex(Int(code), 1))
+                builder.append("}")
+            } else {
+                builder.append(c)
+            }
+        }
+
+        builder.append("\"")
+        return builder.build()
+    }
+
+    /// A double as .NET's ToString("R", InvariantCulture) writes it: the
+    /// shortest digits that read back as the same number, in plain notation
+    /// when the point falls from three places before the first digit to
+    /// seventeen (or as many digits as there are) after it, else as
+    /// '1.5E+20', '1E-05'; 'NaN', 'Infinity', '-Infinity'; and '-0'.
+    public static fn roundTrip(_ value: F64) -> String {
+        if value.isNaN {
+            return "NaN"
+        }
+
+        if value.isInfinite {
+            return value < 0 ? "-Infinity" : "Infinity"
+        }
+
+        let negative = value.isSignMinus
+        let sign = negative ? "-" : ""
+        if value == 0 {
+            return "\(sign)0"
+        }
+
+        // Sable's text of the number: the shortest digits that read back,
+        // as '1.5e-07', '100.0' or '0.0001'.
+        var text = "\(negative ? -value : value)"
+        var mantissa: Char[>..] = []
+        var exponent = 0
+        var inExponent = false
+        var exponentText = ""
+        for c in text {
+            if inExponent {
+                exponentText += "\(c)"
+            } else if c == 'e' || c == 'E' {
+                inExponent = true
+            } else {
+                mantissa.append(c)
+            }
+        }
+
+        if inExponent {
+            exponent = (exponentText.hasPrefix("+") ? exponentText.slice(from: 1, to: exponentText.count) : exponentText).toInt() ?? 0
+        }
+
+        // The digits, and the point after so many of them (the C#'s
+        // 'scale': the number is 0.d1d2… × 10^scale).
+        var digits: Char[>..] = []
+        var whole = -1
+        for c in mantissa {
+            if c == '.' {
+                whole = digits.count
+            } else {
+                digits.append(c)
+            }
+        }
+
+        if whole < 0 {
+            whole = digits.count
+        }
+
+        var scale = whole + exponent
+        var start = 0
+        while start < digits.count && digits[start] == '0' {
+            start += 1
+            scale -= 1
+        }
+
+        var end = digits.count
+        while end > start && digits[end - 1] == '0' {
+            end -= 1
+        }
+
+        var kept: Char[>..] = []
+        for i in start..<end {
+            kept.append(digits[i])
+        }
+
+        text = ""
+        let maxDigits = kept.count > 17 ? kept.count : 17
+        if scale > maxDigits || scale < -3 {
+            // Scientific: one digit, the rest after a point, 'E', a sign and
+            // at least two digits of exponent.
+            var mantissaText = "\(kept[0])"
+            if kept.count > 1 {
+                mantissaText += "."
+                for i in 1..<kept.count {
+                    mantissaText += "\(kept[i])"
+                }
+            }
+
+            let power = scale - 1
+            let magnitude = power < 0 ? -power : power
+            let powerText = magnitude < 10 ? "0\(magnitude)" : "\(magnitude)"
+            return "\(sign)\(mantissaText)E\(power < 0 ? "-" : "+")\(powerText)"
+        }
+
+        if scale <= 0 {
+            var fraction = ""
+            for _ in 0..<(-scale) {
+                fraction += "0"
+            }
+
+            for c in kept {
+                fraction += "\(c)"
+            }
+
+            return "\(sign)0.\(fraction)"
+        }
+
+        var integral = ""
+        var fraction = ""
+        for i in 0..<kept.count {
+            if i < scale {
+                integral += "\(kept[i])"
+            } else {
+                fraction += "\(kept[i])"
+            }
+        }
+
+        var padding = scale - kept.count
+        while padding > 0 {
+            integral += "0"
+            padding -= 1
+        }
+
+        return fraction.isEmpty ? "\(sign)\(integral)" : "\(sign)\(integral).\(fraction)"
+    }
+}

@@ -1,0 +1,190 @@
+//@ env: SABLE_VERIFY_PASSES=1
+// '@builtin' members, lowered: the builtin in place at each call, with no
+// function made for it, and a declaration that disagrees with the builtin it
+// names reported where it is written (BuiltinLoweringTests).
+//=== builtins-in-place
+//@ run: interpret
+//@ check: clean
+// Four tests on one program, each its own functions:
+// - A call is the builtin in place: M.tidy's builtins are 'print_String',
+//   'string_trimmed', 'string_count', in that order, and no function is made
+//   for String.trimmed or print. tidy = 3.
+// - Characters are ordered by the builtin: M.probe has 'cmp_lt_Char' and
+//   'cmp_ge_Char' and no apply (Sable.Core's 'operator <' on Char, whose
+//   body is the same comparison, used to call itself forever). probe = true.
+// - A family's member is the builtin of the type Self stands for, on a
+//   concrete type and in each instance of generic code: M.family's builtins
+//   but 'add_*' are 'count_leading_zeros_I8', 'rotate_left_I8',
+//   'count_ones_I8'; M.zeros$of$U16's are 'count_leading_zeros_U16' alone,
+//   and it has no apply. family = 8.
+// - Generic arithmetic is the instruction once monomorphised: the builtins of
+//   M.total$of$Int and M.total$of$F32 are 'mul_*', 'add_*', 'sub_*', and
+//   their one apply is the getter of 'one'. arithmetic = 17.5.
+module M
+fn tidy(_ s: String) -> Int {
+    print(s)
+    return s.trimmed().count
+}
+fn probe(_ a: Char, _ b: Char) -> Bool { return a < b || a >= b }
+fn zeros<T: FixedWidthInteger>(_ x: T) -> Int { return x.leadingZeroCount }
+fn family(_ x: I8, _ y: U16) -> Int { return x.leadingZeroCount + zeros(y) + x.rotatedLeft(by: 3).popCount }
+fn total<T: Numeric>(_ a: T, _ b: T) -> T { return a * b + a - T.one }
+fn arithmetic() -> F32 { return F32(total(3, 4)) + total(1.5 as F32, 2.0) }
+fn main() {
+    print("tidy = \(tidy("  abc "))")
+    print("probe = \(probe('a', 'b'))")
+    print("family = \(family(1, 0x8000))")
+    print("arithmetic = \(arithmetic())")
+}
+
+//=== builtins-in-place-sil
+//@ source: builtins-in-place
+//@ run: dump sil --each-pass
+//@ view: sil after=lowering sil:M.tidy sil:*String.trimmed sil:*.print* sil:M.probe sil:M.family sil:M.zeros$of$U16 sil:M.total$of$*
+//@ check: clean
+//=== static-builtin-witness
+//@ run: interpret
+//@ check: clean
+// A static builtin declared outside Sable.Core, in a standard library
+// module, as Sable.Math declares F64's and F32's elementary functions: it
+// witnesses a protocol's static requirement, and a generic call through the
+// requirement is the type's builtin, applied to the arguments, once
+// monomorphised: power$of$F64 and power$of$F32 have their 'math_pow_*'
+// builtin alone and no apply; probe has 'math_pow_F64'. probe = 1041.0.
+// (The C# test put probe in a module M of its own; here it is in the
+// library module.)
+module Sable.Probe
+public protocol Powers {
+    static fn power(_ x: Self, _ y: Self) -> Self
+}
+extension F64: Powers {
+    @builtin("math_pow_F64")
+    public static fn power(_ x: F64, _ y: F64) -> F64
+}
+extension F32: Powers {
+    @builtin("math_pow_F32")
+    public static fn power(_ x: F32, _ y: F32) -> F32
+}
+public fn power<T: Powers>(_ x: T, _ y: T) -> T => T.power(x, y)
+fn probe() -> F64 { return power(2.0, 10.0) + F64(power(2.0 as F32, 3.0)) + F64.power(3.0, 2.0) }
+fn main() { print("probe = \(probe())") }
+
+//=== static-builtin-witness-sil
+//@ source: static-builtin-witness
+//@ run: dump sil --each-pass
+//@ view: sil after=lowering sil:*power$of$* sil:Sable.Probe.probe
+//@ check: clean
+//=== unknown-builtin
+//@ run: check
+//@ view: claims
+// A name no builtin has is an error.
+module Sable.Core
+extension String {
+    @builtin("string_reversed")   //! S7001 'string_reversed'
+    public fn reversed() -> String
+}
+
+//=== signature-mismatch
+//@ run: check
+//@ view: claims
+// A declaration that disagrees with its builtin is an error (a theory: a
+// declaration each); so is a call into the runtime whose declaration is not
+// C's: an 'int32_t' is an I32.
+module Sable.Core
+extension String {
+    @builtin("string_trimmed")   //! S7002 (String) -> String
+    public fn tidied() -> Int
+}
+extension String {
+    @builtin("string_at")   //! S7002 (String, Int) -> Char
+    public fn at(index: Int, again: Int) -> Char
+}
+extension String {
+    @builtin("string_at")   //! S7002 (String, Int) -> Char
+    public static fn staticAt(index: Int) -> Char
+}
+extension Char {
+    @builtin("string_count")   //! S7002 (String) -> Int
+    public var size: Int { get }
+}
+extension String {
+    @builtin("string_concat")   //! S7002 other than by value
+    public fn joining(other: inout String) -> String
+}
+@builtin("fd_close")   //! S7002 (I32) -> Bool
+fn close(_ descriptor: Int) -> Bool
+
+//=== family-without-a-builtin
+//@ run: check
+//@ view: claims
+// A family is checked against each built-in type that conforms to its
+// protocol, as any builtin is against its one: no 'sqrt_I8'.
+module Sable.Core
+public protocol Rooted {
+    fn root() -> Self
+}
+extension Rooted {
+    @builtin("sqrt_Self")   //! S7001 'sqrt_I8'
+    public fn root() -> Self
+}
+extension I8: Rooted { }
+
+//=== family-meeting-no-requirement
+//@ run: check
+//@ view: claims
+// A family meeting no requirement is an error.
+module Sable.Core
+public protocol Rooted { }
+extension Rooted {
+    @builtin("sqrt_Self")   //! S3082 meets none
+    public fn root() -> Self
+}
+extension F64: Rooted { }
+
+//=== runtime-calls
+//@ run: interpret
+// The interpreter runs the runtime's calls it can: a descriptor duplicated
+// and closed, and closed again, which fails (on Windows too, whose C runtime
+// would otherwise end the process), closures given to C numbered; and says
+// of one only the runtime has that it is the runtime's. probeDescriptor =
+// true, probeCallbacks = 1, then a trap: "'sable_ipc_lock' is the
+// runtime's". A file of Sable.Core stands for the library, so 'say' is
+// declared here.
+module Sable.Core
+@builtin("fd_duplicate")
+fn duplicateDescriptor(_ descriptor: I32) -> I32
+@builtin("fd_close")
+fn closeDescriptor(_ descriptor: I32) -> Bool
+@builtin("callback_begin")
+fn callbackBegin(_ closure: Int, _ confined: Bool) -> Int
+@builtin("callback_end")
+fn callbackEnd(_ context: Int)
+@builtin("ipc_lock")
+fn lockTry(_ path: Int, _ length: Int) -> Int
+@builtin("print_String")
+fn say(_ s: String)
+public fn probeDescriptor() -> Bool {
+    let copy = duplicateDescriptor(2)
+    return copy > 2 && closeDescriptor(copy) && !closeDescriptor(copy)
+}
+public fn probeCallbacks() -> Int {
+    let first = callbackBegin(0, true)
+    let second = callbackBegin(0, false)
+    callbackEnd(first)
+    callbackEnd(second)
+    return second - first
+}
+public fn probeLock() -> Int {
+    return lockTry(0, 0)
+}
+public fn main() {
+    if probeDescriptor() { say("probeDescriptor = true") } else { say("probeDescriptor = false") }
+    if probeCallbacks() == 1 { say("probeCallbacks = 1") } else { say("probeCallbacks = not 1") }
+    _ = probeLock()
+}
+
+//=== runtime-calls-sil
+//@ source: runtime-calls
+//@ run: dump sil --each-pass
+//@ view: sil after=lowering sil:Sable.Core.probeLock
+//@ check: clean

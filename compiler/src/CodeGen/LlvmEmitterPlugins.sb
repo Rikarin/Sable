@@ -1,0 +1,706 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/LlvmEmitter.Plugins.cs: a plugin's units, which reach
+// the runtime through the program that loads them.
+//
+// Ported whole. 'sable dump ir' of a program never takes 'pluginImports':
+// only a plugin's units do, which a build with '--emit plugin' or
+// '--emit patch' compiles (BuildCommandPlugins.sb).
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Text
+
+/// A plugin's units (#243, docs/06 §6.3): code that runs in a program it
+/// was not linked with, on that program's runtime. It has no runtime of its
+/// own, so what a unit's IR calls of the runtime, and reads of its
+/// variables, it reaches through the program — by name, as the program's
+/// 'sable_plugin_lookup' gives each — and its constructors are run by its
+/// start, which the program calls once it has read the plugin's manifest,
+/// rather than by the loader.
+///
+/// Each runtime function the IR declares becomes a thunk of the same name
+/// and type, which loads the function's address from a slot and calls it
+/// (a tail call where the target allows: not where a large result comes
+/// back in memory, as at -O0 on Windows): the first call fills the slot.
+/// Each runtime variable becomes a slot filled at the start, read where
+/// code reads the variable — the runtime's own, so a count, a flag or an
+/// identity compared is the program's — and, where a constant record points
+/// at it (a string literal's metadata, a type's value witnesses), a copy of
+/// it the start makes, the same bytes. A thread-local one is asked of the
+/// runtime for the thread reading it.
+///
+/// Every unit of a plugin, the standard library's among them, is compiled
+/// so; the thunks, slots and copies are 'linkonce_odr', one of each for the
+/// plugin. 'pluginGlue' is the rest: the manifest, and the start that fills
+/// the slots and calls each unit's start, its constructors in the order
+/// they would have run.
+extension LlvmEmitter {
+    /// The runtime's variables compiled code may read, each a slot in a
+    /// plugin. One the IR names that is not here is a compiler error, so
+    /// that a new one is added here and not missed.
+    static var pluginVariables: String[>..] => [
+        "sable_retains", "sable_releases", "sable_counting", "sable_threaded", "sable_hash_seed", "sable_processor_known",
+        "sable_lent_array_metadata", "sable_frame_block_metadata", "sable_string_metadata", "sable_bits_witnesses", "sable_reference_witnesses",
+    ]
+
+    /// Those a constant record may point at, with their sizes: a copy of each, made at the start.
+    static var pluginCopies: (name: String, type: String)[>..] => [
+        (name: "sable_string_metadata", type: "%SableMetadata"), (name: "sable_bits_witnesses", type: "%SableValueWitnesses"), (name: "sable_reference_witnesses", type: "%SableValueWitnesses"),
+    ]
+
+    static var pluginLookup: String => "@\"sable.plugin.lookup\""
+
+    static fn pluginSlot(_ name: String) -> String => "@\"sable.plugin.import.\(name)\""
+
+    static fn pluginName(_ name: String) -> String => "@\"sable.plugin.name.\(name)\""
+
+    static fn pluginCopy(_ name: String) -> String => "@\"sable.plugin.copy.\(name)\""
+
+    /// The function a plugin's start calls for this unit: the constructors it would have had, in order.
+    static fn pluginStart(_ unit: String, _ constructors: String[>..]) -> String {
+        let text = TextBuilder("define hidden void \(LlvmEmitter.pluginStartName(unit))() {\nentry:\n")
+        for constructor in constructors {
+            text.append("  call void \(constructor)()\n")
+        }
+
+        text.append("  ret void\n}\n\n")
+        return text.build()
+    }
+
+    /// A unit's start, by its name.
+    public static fn pluginStartName(_ unit: String) -> String => "@\"sable.plugin.start.\(unit)\""
+
+    /// Where 'part' first is in 'text' at or after the scalar 'from', or -1:
+    /// the C#'s IndexOf.
+    static fn pluginIndexOf(_ text: String, _ part: String, from: Int = 0) -> Int {
+        let length = part.count
+        var i = from
+        while i + length <= text.count {
+            if text.slice(from: i, to: i + length) == part {
+                return i
+            }
+
+            i += 1
+        }
+
+        return -1
+    }
+
+    /// A runtime function's declaration: its result and its parameters, as
+    /// written; none for any other line. With 'sable', also a function of
+    /// another unit ('@"sable.…"'): a patch's, which the program has (#324).
+    static fn runtimeDeclaration(_ line: String, sable: Bool = false) -> (result: String, name: String, parameters: String)? {
+        if !line.hasPrefix("declare ") {
+            return none
+        }
+
+        var at = LlvmEmitter.pluginIndexOf(line, "@sable_")
+        var name = ""
+        var opening = -1
+        if at >= 0 {
+            opening = LlvmEmitter.pluginIndexOf(line, "(", from: at)
+            name = opening < 0 ? "" : line.slice(from: at + 1, to: opening)
+        } else if sable {
+            at = LlvmEmitter.pluginIndexOf(line, "@\"sable.")
+            if at < 0 {
+                return none
+            }
+
+            let close = LlvmEmitter.pluginIndexOf(line, "\"", from: at + 2)
+            opening = close + 1
+            name = line.slice(from: at + 2, to: close)
+            if opening >= line.count || line.at(index: opening) != '(' {
+                return none
+            }
+        } else {
+            return none
+        }
+
+        if opening < 0 {
+            return none
+        }
+
+        var depth = 0
+        var i = opening
+        while i < line.count {
+            let c = line.at(index: i)
+            if c == '(' {
+                depth += 1
+            } else if c == ')' {
+                depth -= 1
+            }
+
+            if depth == 0 {
+                return (result: line.slice(from: "declare ".count, to: at).trimmed(), name: name, parameters: line.slice(from: opening + 1, to: i))
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    /// A plugin unit's IR with the runtime reached through the program: its
+    /// functions through thunks, its variables through slots and copies
+    /// (above). With 'patch', a patch's unit (#324): the functions of other
+    /// units it calls, and every global, are the program's too, found by
+    /// their names; its start fills the globals' slots before anything
+    /// else.
+    ///
+    /// The C#'s regular expressions (ExternalVariable, GlobalName and
+    /// RuntimeName) are scanned for by hand: 'externalVariable',
+    /// 'globalNames' and 'runtimeNames'. Its sets, which keep the order
+    /// names are first added in, are arrays here.
+    fn pluginImports(_ ir: String, patch: SilModule? = none) -> String {
+        var lines = LlvmEmitter.irLines(ir)
+        var variables: String[>..] = []
+        var threadLocal: String[>..] = []
+        var globals: String[>..] = []
+        if patch != none {
+            // Its globals are the program's: their definitions go, and code reads them through slots.
+            for line in lines {
+                if line.hasPrefix("@\"sable.global.") && line.contains(" = ") {
+                    let found = LlvmEmitter.globalNames(line)
+                    if !found.isEmpty && !globals.contains(found[0].name) {
+                        globals.append(found[0].name)
+                    }
+                }
+            }
+
+            var kept: String[>..] = []
+            for line in lines {
+                if !(line.hasPrefix("@\"sable.global.") || line.hasPrefix("$\"sable.global.")) {
+                    kept.append(line)
+                }
+            }
+
+            lines = kept
+        }
+
+        for line in lines {
+            if let variable = LlvmEmitter.externalVariable(line) {
+                let name = variable.name
+                if variable.threadLocal {
+                    if !threadLocal.contains(name) {
+                        threadLocal.append(name)
+                    }
+                } else {
+                    if !variables.contains(name) {
+                        variables.append(name)
+                    }
+
+                    if !LlvmEmitter.pluginVariables.contains(name) {
+                        fatalError("a plugin reads the runtime's '\(name)', which LlvmEmitter.PluginVariables does not list")
+                    }
+                }
+            }
+        }
+
+        var copies: String[>..] = []
+        for (name, _) in LlvmEmitter.pluginCopies {
+            copies.append(name)
+        }
+
+        let output = TextBuilder()
+        var inFunction = false
+        var fresh = 0
+        var defined: String[>..] = []
+        let thunks = TextBuilder()
+        for raw in lines {
+            var line = raw
+            if LlvmEmitter.externalVariable(line) != none {
+                continue
+            }
+
+            if let declaration = LlvmEmitter.runtimeDeclaration(line, sable: patch != none) {
+                if !defined.contains(declaration.name) {
+                    defined.append(declaration.name)
+                    thunks.append(thunk(declaration.result, declaration.name, declaration.parameters))
+                }
+
+                continue
+            }
+
+            if line.hasPrefix("define ") {
+                inFunction = true
+            } else if line == "}" {
+                inFunction = false
+            }
+
+            let globalsRead = globals.isEmpty ? [] : LlvmEmitter.globalNames(line)
+            let readsGlobal = !globalsRead.isEmpty
+            if LlvmEmitter.runtimeNames(line).isEmpty && !readsGlobal {
+                output.append(line)
+                output.append("\n")
+                continue
+            }
+
+            if readsGlobal {
+                if !inFunction {
+                    fatalError("a patch's constant points at a global: \(line)")
+                }
+
+                // The program's global, where its slot says it is.
+                let at = TextBuilder()
+                let replaced = TextBuilder()
+                let scalars = LlvmEmitter.scalarsOf(line)
+                var from = 0
+                for found in globalsRead {
+                    let value = "%\"plugin.\(fresh)\""
+                    fresh += 1
+                    at.append("  \(value) = load ptr, ptr \(LlvmEmitter.pluginSlot(found.name)), align 8\n")
+                    replaced.append(LlvmEmitter.scalarText(scalars, from, found.start))
+                    replaced.append(value)
+                    from = found.end
+                }
+
+                replaced.append(LlvmEmitter.scalarText(scalars, from, scalars.count))
+                line = replaced.build()
+                output.append(at.build())
+                if LlvmEmitter.runtimeNames(line).isEmpty {
+                    output.append(line)
+                    output.append("\n")
+                    continue
+                }
+            }
+
+            let scalars = LlvmEmitter.scalarsOf(line)
+            let names = LlvmEmitter.runtimeNames(line)
+            if !inFunction {
+                // A constant record's pointer: at the copy.
+                let replaced = TextBuilder()
+                var from = 0
+                for found in names {
+                    replaced.append(LlvmEmitter.scalarText(scalars, from, found.start))
+                    if variables.contains(found.name) {
+                        if !copies.contains(found.name) {
+                            fatalError("a plugin's constant points at the runtime's '\(found.name)', which has no copy")
+                        }
+
+                        replaced.append(LlvmEmitter.pluginCopy(found.name))
+                    } else if threadLocal.contains(found.name) {
+                        fatalError("a plugin's constant points at the runtime's thread-local '\(found.name)'")
+                    } else {
+                        replaced.append(LlvmEmitter.scalarText(scalars, found.start, found.end))
+                    }
+
+                    from = found.end
+                }
+
+                replaced.append(LlvmEmitter.scalarText(scalars, from, scalars.count))
+                output.append(replaced.build())
+                output.append("\n")
+                continue
+            }
+
+            // Code: the program's variable, where its slot says it is.
+            let loads = TextBuilder()
+            let rewritten = TextBuilder()
+            var from = 0
+            for found in names {
+                rewritten.append(LlvmEmitter.scalarText(scalars, from, found.start))
+                from = found.end
+                if !variables.contains(found.name) && !threadLocal.contains(found.name) {
+                    rewritten.append(LlvmEmitter.scalarText(scalars, found.start, found.end))
+                    continue
+                }
+
+                if line.contains(" = phi ") {
+                    fatalError("a plugin's phi reads the runtime's '\(found.name)'")
+                }
+
+                let value = "%\"plugin.\(fresh)\""
+                fresh += 1
+                if threadLocal.contains(found.name) {
+                    loads.append("  \(value) = call ptr @sable_plugin_thread_local(ptr \(LlvmEmitter.pluginName(found.name)))\n")
+                } else {
+                    loads.append("  \(value) = load ptr, ptr \(LlvmEmitter.pluginSlot(found.name)), align 8\n")
+                }
+
+                rewritten.append(value)
+            }
+
+            rewritten.append(LlvmEmitter.scalarText(scalars, from, scalars.count))
+            output.append(loads.build())
+            output.append(rewritten.build())
+            output.append("\n")
+        }
+
+        // What every unit of the plugin has one of.
+        let shared = TextBuilder()
+        pluginShared(shared, LlvmEmitter.pluginLookup, "\(LlvmEmitter.pluginLookup) = linkonce_odr hidden global ptr null, align 8")
+        for name in variables {
+            pluginShared(shared, LlvmEmitter.pluginSlot(name), "\(LlvmEmitter.pluginSlot(name)) = linkonce_odr hidden global ptr null, align 8")
+        }
+
+        for (name, type) in LlvmEmitter.pluginCopies {
+            pluginShared(shared, LlvmEmitter.pluginCopy(name), "\(LlvmEmitter.pluginCopy(name)) = linkonce_odr hidden global \(type) zeroinitializer, align 8")
+        }
+
+        var named: String[>..] = []
+        var all = defined
+        all.append(contentsOf: threadLocal)
+        all.append(contentsOf: globals)
+        all.append("sable_plugin_thread_local")
+        for name in all {
+            if !named.contains(name) {
+                named.append(name)
+            }
+        }
+
+        for name in named {
+            pluginShared(shared, LlvmEmitter.pluginName(name), "\(LlvmEmitter.pluginName(name)) = linkonce_odr hidden constant [\(name.utf8Count + 1) x i8] c\"\(name)\\00\", align 1")
+        }
+
+        if !threadLocal.isEmpty && !defined.contains("sable_plugin_thread_local") {
+            thunks.append(thunk("ptr", "sable_plugin_thread_local", "ptr"))
+        }
+
+        // A patch's globals' slots, filled as its start begins: where the program keeps each.
+        if let patched = patch {
+            let bind = TextBuilder("define internal void @\"sable.hot.bind\"() {\nentry:\n")
+            bind.append("  %lookup = load ptr, ptr \(LlvmEmitter.pluginLookup), align 8\n")
+            var index = 0
+            for name in globals {
+                pluginShared(shared, LlvmEmitter.pluginSlot(name), "\(LlvmEmitter.pluginSlot(name)) = linkonce_odr hidden global ptr null, align 8")
+                bind.append("  %g\(index) = call ptr %lookup(ptr \(LlvmEmitter.pluginName(name)))\n  store ptr %g\(index), ptr \(LlvmEmitter.pluginSlot(name)), align 8\n")
+                index += 1
+            }
+
+            bind.append("  ret void\n}\n")
+            thunks.append(bind.build())
+            let start = "define hidden void \(LlvmEmitter.pluginStartName(patched.pluginUnit ?? ""))() {\nentry:\n"
+            let text = output.build()
+            if !text.contains(start) {
+                fatalError("a patch's unit has no start")
+            }
+
+            output.clear()
+            output.append(text.replacing(start, with: start + "  call void @\"sable.hot.bind\"()\n"))
+        }
+
+        output.append(shared.build())
+        output.append(thunks.build())
+        return output.build()
+    }
+
+    /// A definition each unit of a plugin has one of: in a comdat of its
+    /// own on Windows.
+    fn pluginShared(_ shared: TextBuilder, _ symbol: String, _ definition: String) {
+        shared.append(windows ? definition.replacing(", align ", with: ", comdat, align ") : definition)
+        shared.append("\n")
+        if windows {
+            shared.append("$")
+            shared.append(symbol.slice(from: 1, to: symbol.count))
+            shared.append(" = comdat any\n")
+        }
+    }
+
+    /// The IR's lines, as the C#'s Split('\n') gives them: a piece after
+    /// the last break, empty or not, is a line too.
+    static fn irLines(_ ir: String) -> String[>..] {
+        var lines: String[>..] = []
+        let line = TextBuilder()
+        for c in ir {
+            if c == '\n' {
+                lines.append(line.build())
+                line.clear()
+            } else {
+                line.append(c)
+            }
+        }
+
+        lines.append(line.build())
+        return lines
+    }
+
+    /// The scalars from 'from' up to 'to', as text.
+    static fn scalarText(_ scalars: Char[>..], _ from: Int, _ to: Int) -> String {
+        let text = TextBuilder()
+        var i = from
+        while i < to {
+            text.append(scalars[i])
+            i += 1
+        }
+
+        return text.build()
+    }
+
+    /// Whether the scalar is one of '[A-Za-z0-9_]'.
+    static fn isRuntimeNameScalar(_ c: Char) -> Bool {
+        let p = c.codePoint
+        return (p >= 0x61 && p <= 0x7A) || (p >= 0x41 && p <= 0x5A) || (p >= 0x30 && p <= 0x39) || p == 0x5F
+    }
+
+    /// Whether the scalar is a word character, as a regular expression's
+    /// '\b' has it: ASCII's letters, digits and '_', and taken to be any
+    /// scalar past ASCII (none is in a runtime name).
+    static fn isWordScalar(_ c: Char) -> Bool => LlvmEmitter.isRuntimeNameScalar(c) || c.codePoint > 127
+
+    /// The C#'s ExternalVariable,
+    /// '^@(sable_[A-Za-z0-9_]+) = external (thread_local )?(global|constant) (.*?)(, align \d+)?$':
+    /// the variable's name and whether it is thread-local; none for any
+    /// other line.
+    static fn externalVariable(_ line: String) -> (name: String, threadLocal: Bool)? {
+        if !line.hasPrefix("@sable_") {
+            return none
+        }
+
+        let scalars = LlvmEmitter.scalarsOf(line)
+        var end = 7
+        while end < scalars.count && LlvmEmitter.isRuntimeNameScalar(scalars[end]) {
+            end += 1
+        }
+
+        if end == 7 {
+            return none
+        }
+
+        let rest = LlvmEmitter.scalarText(scalars, end, scalars.count)
+        var after = ""
+        var threadLocal = false
+        if rest.hasPrefix(" = external thread_local ") {
+            after = rest.slice(from: " = external thread_local ".count, to: rest.count)
+            threadLocal = true
+        } else if rest.hasPrefix(" = external ") {
+            after = rest.slice(from: " = external ".count, to: rest.count)
+        } else {
+            return none
+        }
+
+        if !after.hasPrefix("global ") && !after.hasPrefix("constant ") {
+            return none
+        }
+
+        return (name: LlvmEmitter.scalarText(scalars, 1, end), threadLocal: threadLocal)
+    }
+
+    /// The C#'s GlobalName, '@"(sable\.global\.[^"]+)"': each match's
+    /// scalars, start and end, and the name in its quotes, left to right.
+    static fn globalNames(_ line: String) -> (start: Int, end: Int, name: String)[>..] {
+        var found: (start: Int, end: Int, name: String)[>..] = []
+        let scalars = LlvmEmitter.scalarsOf(line)
+        let opening = LlvmEmitter.scalarsOf("@\"sable.global.")
+        var i = 0
+        while true {
+            let at = LlvmEmitter.indexOf(scalars, opening, i)
+            if at < 0 {
+                break
+            }
+
+            var end = at + opening.count
+            while end < scalars.count && scalars[end] != '"' {
+                end += 1
+            }
+
+            if end == at + opening.count || end >= scalars.count {
+                // '[^"]+' takes at least one, and a quote closes it.
+                i = at + 1
+                continue
+            }
+
+            found.append((start: at, end: end + 1, name: LlvmEmitter.scalarText(scalars, at + 2, end)))
+            i = end + 1
+        }
+
+        return found
+    }
+
+    /// The C#'s RuntimeName, '@(sable_[A-Za-z0-9_]+)\b': each match's
+    /// scalars, start and end, and the name, left to right.
+    static fn runtimeNames(_ line: String) -> (start: Int, end: Int, name: String)[>..] {
+        var found: (start: Int, end: Int, name: String)[>..] = []
+        if !line.contains("@sable_") {
+            return found
+        }
+
+        let scalars = LlvmEmitter.scalarsOf(line)
+        let opening = LlvmEmitter.scalarsOf("@sable_")
+        var i = 0
+        while true {
+            let at = LlvmEmitter.indexOf(scalars, opening, i)
+            if at < 0 {
+                break
+            }
+
+            var end = at + opening.count
+            while end < scalars.count && LlvmEmitter.isRuntimeNameScalar(scalars[end]) {
+                end += 1
+            }
+
+            if end == at + opening.count || (end < scalars.count && LlvmEmitter.isWordScalar(scalars[end])) {
+                i = at + 1
+                continue
+            }
+
+            found.append((start: at, end: end, name: LlvmEmitter.scalarText(scalars, at + 1, end)))
+            i = end
+        }
+
+        return found
+    }
+
+    /// The words before a return type that are its attributes, not it.
+    static var returnAttributes: Set<String> => Set<String>(["zeroext", "signext", "noalias", "nonnull", "noundef", "inreg"])
+
+    /// A runtime function as a thunk: its slot, filled from the program on
+    /// the first call, and a jump to what it holds.
+    fn thunk(_ result: String, _ name: String, _ parameters: String) -> String {
+        if parameters.contains("...") {
+            fatalError("a plugin calls the runtime's variadic '\(name)', which no thunk forwards")
+        }
+
+        let parts = LlvmEmitter.splitParameters(parameters)
+        var named: String[>..] = []
+        for (i, p) in parts.enumerated() {
+            named.append("\(p) %a\(i)")
+        }
+
+        // The linkage words skipped, then the attributes, as the C#'s SkipWhiles.
+        let linkage = LlvmEmitter.linkageWords
+        var kept: String[>..] = []
+        var skipping = true
+        for word in result.split(separator: ' ') {
+            if word.isEmpty {
+                continue
+            }
+
+            if skipping && linkage.contains(word) {
+                continue
+            }
+
+            skipping = false
+            kept.append(word)
+        }
+
+        let returned = kept.joined(separator: " ")
+        let attributes = LlvmEmitter.returnAttributes
+        var typeWords: String[>..] = []
+        skipping = true
+        for word in kept {
+            if skipping && attributes.contains(word) {
+                continue
+            }
+
+            skipping = false
+            typeWords.append(word)
+        }
+
+        let type = typeWords.joined(separator: " ")
+        let slot = LlvmEmitter.pluginSlot(name)
+        let comdat = windows ? " comdat" : ""
+        let text = TextBuilder()
+        text.append("\(slot) = linkonce_odr hidden global ptr null\(windows ? ", comdat" : ""), align 8\n")
+        if windows {
+            text.append("$\(slot.slice(from: 1, to: slot.count)) = comdat any\n$\"\(name)\" = comdat any\n")
+        }
+
+        let arguments = named.joined(separator: ", ")
+        text.append("define linkonce_odr hidden \(returned) @\"\(name)\"(\(arguments))\(comdat) {\n")
+        text.append("entry:\n  %known = load ptr, ptr \(slot), align 8\n  %found = icmp ne ptr %known, null\n  br i1 %found, label %call, label %find\n")
+        text.append("find:\n  %lookup = load ptr, ptr \(LlvmEmitter.pluginLookup), align 8\n  %looked = call ptr %lookup(ptr \(LlvmEmitter.pluginName(name)))\n  store ptr %looked, ptr \(slot), align 8\n  br label %call\n")
+        text.append("call:\n  %target = phi ptr [ %known, %entry ], [ %looked, %find ]\n")
+        let call = "tail call \(returned) %target(\(arguments))"
+        text.append(type == "void" ? "  \(call)\n  ret void\n}\n" : "  %r = \(call)\n  ret \(type) %r\n}\n")
+        return text.build()
+    }
+
+    /// A parameter list's parameters: split at the commas outside brackets.
+    static fn splitParameters(_ parameters: String) -> String[>..] {
+        var parts: String[>..] = []
+        var depth = 0
+        var start = 0
+        var i = 0
+        for c in parameters {
+            if c == '{' || c == '[' || c == '(' || c == '<' {
+                depth += 1
+            } else if c == '}' || c == ']' || c == ')' || c == '>' {
+                depth -= 1
+            } else if c == ',' && depth == 0 {
+                parts.append(parameters.slice(from: start, to: i).trimmed())
+                start = i + 1
+            }
+
+            i += 1
+        }
+
+        if parameters.trimmed().count > 0 {
+            parts.append(parameters.slice(from: start, to: parameters.count).trimmed())
+        }
+
+        return parts
+    }
+
+    /// What a plugin is linked with besides its units: its manifest, and its
+    /// start — the program's lookup kept, each variable's slot filled and
+    /// each copy made, then each unit's start called in the order given
+    /// (the libraries' first, the plugin's own last). Exported, as the
+    /// program finds them by name.
+    public static fn pluginGlue(_ manifest: String, _ units: String[>..], _ target: NativeTarget) -> String {
+        let windows = target.platform == NativePlatform.Windows
+        let export = windows ? "dllexport " : ""
+        var shared: (symbol: String, definition: String)[>..] = [(symbol: LlvmEmitter.pluginLookup, definition: "global ptr null, align 8")]
+        for name in LlvmEmitter.pluginVariables {
+            shared.append((symbol: LlvmEmitter.pluginSlot(name), definition: "global ptr null, align 8"))
+            shared.append((symbol: LlvmEmitter.pluginName(name), definition: "constant [\(name.utf8Count + 1) x i8] c\"\(name)\\00\", align 1"))
+        }
+
+        for (name, type) in LlvmEmitter.pluginCopies {
+            shared.append((symbol: LlvmEmitter.pluginCopy(name), definition: "global \(type) zeroinitializer, align 8"))
+        }
+
+        let bytes = manifest.utf8Bytes()
+        let text = TextBuilder("%SableMetadata = type { ptr, ptr, i64, ptr, ptr, i64, i64, ptr, ptr }\n%SableValueWitnesses = type { ptr, ptr, ptr, ptr, ptr, ptr }\n\n")
+        let escaped = TextBuilder()
+        let digits: Char[>..] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+        // Each byte as it is where it is printable ASCII, else '\XX'.
+        for c in manifest {
+            if c.codePoint >= 32 && c.codePoint < 127 && c != '"' && c != '\\' {
+                escaped.append(c)
+                continue
+            }
+
+            for b in String.fromChar(character: c).utf8Bytes() {
+                escaped.append("\\")
+                escaped.append(digits[Int(b >> 4)])
+                escaped.append(digits[Int(b & 15)])
+            }
+        }
+
+        text.append("@sable_plugin_manifest = \(export)constant [\(bytes.count + 1) x i8] c\"\(escaped.build())\\00\", align 1\n")
+        for (symbol, definition) in shared {
+            text.append("\(symbol) = linkonce_odr hidden \(windows ? definition.replacing(", align ", with: ", comdat, align ") : definition)\n")
+            if windows {
+                text.append("$\(symbol.slice(from: 1, to: symbol.count)) = comdat any\n")
+            }
+        }
+
+        text.append("\n")
+        for unit in units {
+            text.append("declare hidden void \(LlvmEmitter.pluginStartName(unit))()\n")
+        }
+
+        text.append("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n\n")
+        text.append("define \(export)void @sable_plugin_start(ptr %lookup) {\nentry:\n  store ptr %lookup, ptr \(LlvmEmitter.pluginLookup), align 8\n")
+        var index = 0
+        for name in LlvmEmitter.pluginVariables {
+            text.append("  %v\(index) = call ptr %lookup(ptr \(LlvmEmitter.pluginName(name)))\n  store ptr %v\(index), ptr \(LlvmEmitter.pluginSlot(name)), align 8\n")
+            index += 1
+        }
+
+        for (name, type) in LlvmEmitter.pluginCopies {
+            text.append("  %s\(index) = getelementptr \(type), ptr null, i32 1\n  %n\(index) = ptrtoint ptr %s\(index) to i64\n")
+            text.append("  %c\(index) = load ptr, ptr \(LlvmEmitter.pluginSlot(name)), align 8\n")
+            text.append("  call void @llvm.memcpy.p0.p0.i64(ptr \(LlvmEmitter.pluginCopy(name)), ptr %c\(index), i64 %n\(index), i1 false)\n")
+            index += 1
+        }
+
+        for unit in units {
+            text.append("  call void \(LlvmEmitter.pluginStartName(unit))()\n")
+        }
+
+        text.append("  ret void\n}\n")
+        return SymbolNames.mangleIr(text.build())
+    }
+}

@@ -1,0 +1,286 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/ExtensionSymbol.cs and ValuePredicate.cs.
+
+import Compiler.Syntax
+import Sable.Syntax
+
+/// The scope an 'extension' introduces between its members and the type it
+/// extends. Its members belong to the extended type and are added to its
+/// member list; this holds the names the extension gives the type's
+/// parameters, which only its members see. It is not a type and cannot be
+/// named.
+public final class ExtensionSymbol: Symbol {
+    public unowned let extendedType: NamedTypeSymbol
+
+    /// The module the extension is written in, which may not be the
+    /// extended type's.
+    public let declaringModule: ModuleSymbol?
+
+    /// The extended type's parameters under the names this extension wrote.
+    public var typeParameterAliases: AliasSymbol[>..] = []
+
+    /// The 'where T == Int' requirements of a constrained extension.
+    public var sameTypeRequirements: SameTypeRequirement[>..] = []
+
+    /// Its 'where T: P' requirements, which hold only inside it.
+    public var conformanceRequirements: ConformanceRequirement[>..] = []
+
+    /// The protocols this extension conforms the type to, if any.
+    public var conformances: TypeSymbol[>..] = []
+
+    public init(_ extendedType: NamedTypeSymbol, _ declaration: SyntaxNode?, declaringModule: ModuleSymbol? = none) {
+        self.extendedType = extendedType
+        self.declaringModule = declaringModule
+        super.init(declaration)
+    }
+
+    public override var kind: SymbolKind => .Extension
+
+    public override var name: String => extendedType.name
+
+    public override var containingSymbol: Symbol? => extendedType
+
+    public override var declaredAccessibility: Accessibility => extendedType.declaredAccessibility
+
+    /// True when the extension has requirements, so its members and
+    /// conformances are conditional.
+    public var isConstrained: Bool => !sameTypeRequirements.isEmpty || !conformanceRequirements.isEmpty
+
+    /// The first requirement the extended type, read through 'substitution',
+    /// does not meet, said as the extension says it; none when it meets
+    /// them all.
+    fn unmet(_ substitution: TypeSubstitution, _ context: TypeEquivalence?) -> String? {
+        let equivalence = context ?? TypeEquivalence.empty
+
+        for requirement in sameTypeRequirements {
+            if !equivalence.areSame(substitution.apply(requirement.left), substitution.apply(requirement.right)) {
+                return "'\(requirement.left.toDisplayString()) == \(requirement.right.toDisplayString())'"
+            }
+        }
+
+        for requirement in conformanceRequirements {
+            if !Conversions.satisfies(substitution.apply(requirement.subject), substitution.apply(requirement.constraint), equivalence) {
+                return "'\(requirement.subject.toDisplayString()): \(requirement.constraint.toDisplayString())'"
+            }
+        }
+
+        return none
+    }
+
+    public override var qualifiedName: String => extendedType.qualifiedName
+}
+
+/// A const-generic predicate as a type holds it, the 'N > 0' of
+/// 'struct Buf<T, N: Int> where N > 0', bound from its expression when the
+/// type is declared.
+public struct ValuePredicate {
+    /// The predicate as written, trimmed, as a diagnostic quotes it.
+    public let text: String
+    public let root: ValuePredicateNode
+
+    public init(_ text: String, _ root: ValuePredicateNode) {
+        self.text = text
+        self.root = root
+    }
+}
+
+/// A part of a predicate.
+public union ValuePredicateNode {
+    /// A whole number.
+    Number(I64)
+
+    /// 'true' or 'false'.
+    Truth(Bool)
+
+    /// A value parameter, 'N'.
+    Parameter(String)
+
+    /// '-x' or '!x', by its operator's text.
+    Unary(String, ValuePredicateNode)
+
+    /// 'a op b', by its operator's text.
+    Binary(String, ValuePredicateNode, ValuePredicateNode)
+}
+
+extension ValuePredicate {
+    /// The predicate an expression is, or none when it is not one
+    /// (ValuePredicate.cs:35, Bind).
+    static fn bind(_ expression: ExpressionSyntax) -> ValuePredicate? {
+        guard let root = ValuePredicate.bindNode(expression) else {
+            return none
+        }
+
+        return ValuePredicate(expression.node.text.trimmed(), root)
+    }
+
+    static fn bindNode(_ expression: ExpressionSyntax) -> ValuePredicateNode? {
+        let node = expression.node
+        if let literal = LiteralExpressionSyntax.cast(node) {
+            if literal.token.kind == SableKind.TrueKeyword.raw {
+                return .Truth(true)
+            }
+
+            if literal.token.kind == SableKind.FalseKeyword.raw {
+                return .Truth(false)
+            }
+
+            if let number = try? I64.parse(literal.token.text.replacing("_", with: "")) {
+                return .Number(number)
+            }
+
+            return none
+        }
+
+        if let name = IdentifierNameSyntax.cast(node) {
+            return .Parameter(name.identifier.text)
+        }
+
+        if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
+            return ValuePredicate.bindNode(parenthesized.expression)
+        }
+
+        if let unary = PrefixUnaryExpressionSyntax.cast(node) {
+            guard let operand = ValuePredicate.bindNode(unary.operand) else {
+                return none
+            }
+
+            return .Unary(unary.operatorToken.text, operand)
+        }
+
+        if let binary = BinaryExpressionSyntax.cast(node) {
+            guard let left = ValuePredicate.bindNode(binary.left), let right = ValuePredicate.bindNode(binary.right) else {
+                return none
+            }
+
+            return .Binary(binary.operatorToken.text, left, right)
+        }
+
+        return none
+    }
+
+    /// Whether it holds for the values given; none when it has none — it
+    /// divides by zero, overflows, names a value not given, or is not true
+    /// or false (ValuePredicate.cs:56, Evaluate). The C#'s values are
+    /// numbers or truths; here each part is asked for the one its operator
+    /// gives.
+    fn evaluate(_ values: Dictionary<String, I64>) -> Bool? {
+        return ValuePredicate.truth(root, values)
+    }
+
+    static fn number(_ node: ValuePredicateNode, _ values: Dictionary<String, I64>) -> I64? {
+        match node {
+            case .Number(let value) => {
+                return value
+            }
+            case .Truth(let truth) => {
+                return none
+            }
+            case .Parameter(let name) => {
+                return values[name]
+            }
+            case .Unary(let op, let operand) => {
+                guard op == "-", let value = ValuePredicate.number(operand, values) else {
+                    return none
+                }
+
+                return value.checkedNeg()
+            }
+            case .Binary(let op, let left, let right) => {
+                guard let l = ValuePredicate.number(left, values), let r = ValuePredicate.number(right, values) else {
+                    return none
+                }
+
+                if op == "+" {
+                    return l.checkedAdd(r)
+                }
+
+                if op == "-" {
+                    return l.checkedSub(r)
+                }
+
+                if op == "*" {
+                    return l.checkedMul(r)
+                }
+
+                if op == "/" && r != 0 {
+                    return l.checkedDiv(r)
+                }
+
+                if op == "%" && r != 0 {
+                    return l.checkedRem(r)
+                }
+
+                return none
+            }
+        }
+    }
+
+    static fn truth(_ node: ValuePredicateNode, _ values: Dictionary<String, I64>) -> Bool? {
+        match node {
+            case .Number(let value) => {
+                return none
+            }
+            case .Truth(let truth) => {
+                return truth
+            }
+            case .Parameter(let name) => {
+                return none
+            }
+            case .Unary(let op, let operand) => {
+                guard op == "!", let value = ValuePredicate.truth(operand, values) else {
+                    return none
+                }
+
+                return !value
+            }
+            case .Binary(let op, let left, let right) => {
+                if op == "&&" || op == "||" {
+                    guard let l = ValuePredicate.truth(left, values), let r = ValuePredicate.truth(right, values) else {
+                        return none
+                    }
+
+                    return op == "&&" ? l && r : l || r
+                }
+
+                if let l = ValuePredicate.number(left, values), let r = ValuePredicate.number(right, values) {
+                    if op == "==" {
+                        return l == r
+                    }
+
+                    if op == "!=" {
+                        return l != r
+                    }
+
+                    if op == "<" {
+                        return l < r
+                    }
+
+                    if op == "<=" {
+                        return l <= r
+                    }
+
+                    if op == ">" {
+                        return l > r
+                    }
+
+                    if op == ">=" {
+                        return l >= r
+                    }
+
+                    return none
+                }
+
+                if op == "==" || op == "!=" {
+                    guard let l = ValuePredicate.truth(left, values), let r = ValuePredicate.truth(right, values) else {
+                        return none
+                    }
+
+                    return op == "==" ? l == r : l != r
+                }
+
+                return none
+            }
+        }
+    }
+}

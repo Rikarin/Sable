@@ -1,0 +1,1817 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.cs:12193-13124, 13302-13394, 13599-13637 and
+// 13794-14164: FunctionLowering's calls — a call to a declared function, its
+// arguments borrowed, lent, handed or written in place, and 'invoke', which
+// applies it; what a callee's type parameters stand for at a call and the
+// witness a requirement's call reaches; calls through 'any Error', through
+// an existential's table, to a variadic C function and through a closure;
+// and the intrinsics written here ('arena.alloc', RawMemory's, 'blackBox',
+// '#file' and the rest). Its other half, the values made here (closures,
+// function values, existentials), is SilGenLowerClosureValues.sb.
+//
+// The C#'s List<SilValue> of borrows, which the methods it is given to add
+// to, is an 'inout' array. A C# 'out' parameter is a returned optional
+// ('callsUnspecialised'). The C#'s nested 'Release' of Invoke is
+// 'releaseBorrow', and its nested 'FunctionName' of CompilerBuiltin is
+// 'functionName'. The static 'Lent' is 'lentOf': 'lent' is a field.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension FunctionLowering {
+    // -------------------------------------------------------------------
+    // Calls
+    // -------------------------------------------------------------------
+
+    fn call(_ given: BoundCall) -> SilValue? {
+        var call = given
+        locate(call.syntax)
+
+        // A static member of an 'any P.Type' (SilGen.Opening.cs).
+        if let received = FunctionLowering.openedReceiver(call) {
+            return openedMetatypeUse(call, received, none)
+        }
+
+        var isOpening = false
+        if let opening = openingCall {
+            isOpening = opening === call
+        }
+
+        // A call that opens a Type: its metadata and tables found first (SilGen.Opening.cs).
+        if !isOpening && call.arguments.contains(where: { $0 is BoundConversion && ($0 as! BoundConversion).conversionKind == .Open }) {
+            return openedCall(call, none)
+        }
+
+        // Generic code given an existential for a type parameter: the existential opened (SilGen.Opening.cs).
+        if !isOpening, let opening = opensExistential(call) {
+            return openedExistentialCall(call, opening)
+        }
+
+        var callee = call.function
+
+        // An inline array's members are the inline layout's, whatever declares them.
+        if let inlineArray = call.receiver, isInlineArray(inlineArray) {
+            return callee.name == "append" ? inlineAppend(call) : inlineArrayMember(inlineArray, callee.name, call)
+        }
+
+        // The standard library's @builtin members: the builtin, here (SilGen.Builtins.cs).
+        if callee.builtin != none {
+            return builtinCall(call, callee)
+        }
+
+        // A generic one is called as a generic function is, given its context.
+        if SilGen.isLocalFunction(callee) && generator.captures(callee) && callee.typeParameters.isEmpty {
+            return localFunctionCall(call)
+        }
+
+        // Sable.Core's @builtin members that name no builtin: the compiler writes their bodies.
+        if SilGen.isCompilerWritten(callee) && callee.name == "blackBox" && callee.containingSymbol is ModuleSymbol {
+            return blackBox(call)
+        }
+
+        if SilGen.isCompilerWritten(callee) && callee.name == "compileError" && callee.containingSymbol is ModuleSymbol {
+            return self.compileError(call)
+        }
+
+        if SilGen.isCompilerWritten(callee) {
+            let owner = SilGen.owner(callee)?.originalDefinition
+
+            // 'Runtime.waitForSocket(socket, writable:)': a place the task
+            // suspends until the I/O reactor says the socket is ready.
+            if FunctionLowering.isNamed(owner, "Runtime", inModule: "Sable.Core") && callee.name == "waitForSocket" {
+                guard let socket = expression(call.arguments[0]), let writable = expression(call.arguments[1]) else {
+                    return none
+                }
+
+                _ = emit(BuiltinInst("task_io_wait", SilType.unit, [socket, writable]))
+                return UnitValue.instance
+            }
+
+            // Tasks: made, slept, and yielded to (SilGen.Tasks.cs).
+            if let declared = owner, let task = core.task, declared === task {
+                if callee.name == "spawn" || callee.name == "detached" {
+                    return spawn(call, callee.name == "detached")
+                }
+
+                if callee.name == "installCancellationHandler" {
+                    return installCancellationHandler(call)
+                }
+
+                if callee.name == "waitForGroup" {
+                    guard let group = expression(call.arguments[0]) else {
+                        return none
+                    }
+
+                    _ = emit(BuiltinInst("task_group_wait", SilType.unit, [group]))
+                    return UnitValue.instance
+                }
+
+                if callee.name == "park" {
+                    guard let list = expression(call.arguments[0]) else {
+                        return none
+                    }
+
+                    _ = emit(BuiltinInst("task_park", SilType.unit, [list]))
+                    return UnitValue.instance
+                }
+
+                if callee.name == "parkCancellably" {
+                    guard let list = expression(call.arguments[0]), let ticket = expression(call.arguments[1]) else {
+                        return none
+                    }
+
+                    _ = emit(BuiltinInst("task_park_cancellable", SilType.unit, [list, ticket]))
+                    return UnitValue.instance
+                }
+
+                if callee.name == "runBlocking" {
+                    return runBlocking(call)
+                }
+
+                if callee.name == "sleepUncancelled" {
+                    guard let nanoseconds = expression(call.arguments[0]) else {
+                        return none
+                    }
+
+                    _ = emit(BuiltinInst("task_sleep", SilType.unit, [nanoseconds]))
+                    return UnitValue.instance
+                }
+
+                if callee.name == "cancel" {
+                    return cancelTask(call)
+                }
+
+                _ = emit(BuiltinInst("task_yield", SilType.unit))
+                return UnitValue.instance
+            }
+
+            // What runs a closure somewhere else, or later (SilGen.Tasks.cs).
+            if FunctionLowering.isNamed(owner, "Runtime", inModule: "Sable.Core") && callee.name == "pushTaskLocal"
+                && callee.parameters.count == 2 && callee.parameters[1].name == "holder" {
+                return keepTaskLocal(call)
+            }
+
+            if FunctionLowering.isNamed(owner, "Runtime", inModule: "Sable.Core")
+                && (callee.name == "startThread" || callee.name == "runLoop" || callee.name == "setThreadLocal" || callee.name == "pushTaskLocal") {
+                var builtin = "task_local_push"
+                if callee.name == "startThread" {
+                    builtin = "thread_start"
+                } else if callee.name == "runLoop" {
+                    builtin = "thread_loop"
+                } else if callee.name == "setThreadLocal" {
+                    builtin = "thread_local_set"
+                }
+
+                return handOver(call, builtin)
+            }
+
+            // 'Runtime.share(value)': its objects counted atomically from now on.
+            if FunctionLowering.isNamed(owner, "Runtime", inModule: "Sable.Core") && callee.name == "share" {
+                return rawMemoryIntrinsic(call, "share")
+            }
+
+            // A value at a raw address (RawMemory.sb): the type is the
+            // call's, as specialised here — the result, or the value given.
+            if FunctionLowering.isNamed(owner, "RawMemory", inModule: "Sable.Core") {
+                return rawMemoryIntrinsic(call, callee.name)
+            }
+
+            // C function pointers (SilGen.Foreign.cs).
+            if FunctionLowering.isNamed(owner, "CFunction", inModule: "Sable.Interop") || FunctionLowering.isNamed(callee, "cFunction", inModule: "Sable.Interop") {
+                return foreignIntrinsic(call)
+            }
+
+            // An inline-layout value's bytes (SilGen.Inline.cs).
+            if let declared = owner, let bytes = core.bytes, declared === bytes {
+                return bytesOf(call)
+            }
+
+            // 'arena.alloc(value)'.
+            if let declared = owner, declared.equals(core.regionType) {
+                return regionAlloc(call)
+            }
+
+            // A type's metadata, and its value witnesses (SilGen.Metadata.cs).
+            if let declared = owner, declared.equals(core.type) {
+                return metadataIntrinsic(call)
+            }
+
+            // 'type(of: x)': the dynamic type of the value (SilGen.Metadata.cs).
+            if FunctionLowering.isNamed(callee, "type", inModule: "Sable.Core") {
+                return dynamicType(call)
+            }
+
+            // Reflection (SilGen.Reflection.cs).
+            return intrinsic(call)
+        }
+
+        // 'flags.contains(.Write)', on a '@flags' enum: every flag of the
+        // argument set in the receiver.
+        if callee.name == "contains" && callee.isSynthesized, let flagsType = callee.containingSymbol as? NamedTypeSymbol, flagsType.isFlags {
+            return flagsContains(call, flagsType)
+        }
+
+        // 'self.init(…)' in a value type's initialiser: what the other
+        // initialiser builds is self, stored where self is being built.
+        if callee.functionKind == .Initializer && call.receiver is BoundSelfAccess && !(lowerType(call.type) is ClassType) {
+            guard let selfSlot = selfAddress else {
+                return missing(call, "'self.init' here")
+            }
+
+            let rebuilt = BoundCall(call.syntax, none, callee, call.arguments, type: call.type)
+            rebuilt.substitution = call.substitution
+            guard let built = expression(rebuilt) else {
+                return none
+            }
+
+            _ = emit(StoreInst(owned(built), selfSlot, .Init))
+            return UnitValue.instance
+        }
+
+        // 'super.init()' where the superclass has only the implicit
+        // initialiser: its fields' initial values, stored into this object.
+        let inheritedInit = generator.compilation.inheritedInitializers[callee] != none
+        if callee.functionKind == .Initializer && callee.isSynthesized && callee.parameters.isEmpty
+            && !inheritedInit, let superAccess = call.receiver as? BoundSuperAccess {
+            return superImplicitInit(call, superAccess)
+        }
+
+        // A class or actor's implicit 'init()'.
+        if !inheritedInit && callee.functionKind == .Initializer && callee.isSynthesized && callee.parameters.isEmpty,
+            let implicitClass = lowerType(call.type) as? ClassType {
+            return implicitInit(call, implicitClass)
+        }
+
+        // Inline layout: a value from bytes, its 'fromBytes' synthesised
+        // for InlineLayout (Compilation.InlineLayout.cs); an inline array's members.
+        if callee.name == "fromBytes" && callee.isStatic, let inlineOwner = callee.containingSymbol as? NamedTypeSymbol, inlineOwner.isInlineLayout {
+            return fromBytes(call)
+        }
+
+        // A synthesised memberwise initialiser is the struct, built from its fields.
+        if !inheritedInit && callee.functionKind == .Initializer && callee.isSynthesized {
+            guard let structType = lowerType(call.type) as? StructType else {
+                return missing(call, "initialising '\(sub(call.type).toDisplayString())'")
+            }
+
+            guard let fields = evaluate(call.arguments) else {
+                return none
+            }
+
+            if fields.count != structType.fields.count {
+                for field in fields {
+                    destroy(field)
+                }
+
+                return missing(call, "a memberwise initialiser that leaves a field to its default")
+            }
+
+            var stored: SilValue[>..] = []
+            for i in 0..<fields.count {
+                let fieldType = structType.fields[i].type
+                stored.append(SilGen.intoField(fieldType, asFunction(fields[i], fieldType), { self.emit($0) }))
+            }
+
+            return emit(StructInst(structType, stored))
+        }
+
+        // A protocol's member on self, where an extension's instance has an
+        // existential as its Self: through the existential, as on any other.
+        if call.receiver == none && SilGen.hasSelf(callee), let calleeOwner = SilGen.ownerOf(callee), calleeOwner.typeKind == .Protocol,
+            let ownOwner = SilGen.ownerOf(symbol)?.originalDefinition, ownOwner.typeKind == .Protocol, let ownSelf = ownOwner.selfTypeParameter,
+            let ownSelfType = substitution.lookup(ownSelf), ownSelfType is ExistentialTypeSymbol {
+            let rebuilt = BoundCall(call.syntax, BoundSelfAccess(call.syntax, ownSelf, isMutable: symbol.isMutating), callee, call.arguments, type: call.type)
+            rebuilt.substitution = call.substitution
+            call = rebuilt
+        }
+
+        // A requirement of Error's, called on 'any Error': through the
+        // object's vtable, where its box put the error type's own.
+        if let calleeOwner = SilGen.ownerOf(callee), calleeOwner.typeKind == .Protocol, let errorReceiver = call.receiver, isAnyError(errorReceiver.type) {
+            return errorCall(errorReceiver, SilGen.slotName(callee), call.arguments, call)
+        }
+
+        // A protocol's requirement, called on an existential: through its
+        // table; a member of an extension of the protocol, on the value
+        // opened as a type known by its metadata.
+        if let calleeOwner = SilGen.ownerOf(callee), calleeOwner.typeKind == .Protocol, let existentialReceiver = call.receiver,
+            sub(existentialReceiver.type) is ExistentialTypeSymbol, !isMemberOfInstance(existentialReceiver, callee, SilGen.slotName(callee)) {
+            if isRequirementOf(existentialReceiver, SilGen.slotName(callee)) && !FunctionLowering.opensForResult(callee, callee.returnType, callee.thrownType)
+                && generator.ownShape(callee) == none {
+                return existentialCall(existentialReceiver, SilGen.slotName(callee), call.arguments, call, callee)
+            }
+
+            let original = call
+            let requirement = callee
+            return openedExistential(existentialReceiver, requirement, requirement.isMutating, original, { selfExpression, opened in
+                let opening = FunctionLowering.opening(original.substitution, opened)
+                let rebuilt = BoundCall(original.syntax, selfExpression, requirement, original.arguments, type: opening.apply(requirement.returnType))
+                rebuilt.substitution = opening
+                return rebuilt
+            }, original.type)
+        }
+
+        // 'C()' for C: RangeReplaceableCollection, C an array: '[]'.
+        if let calleeOwner = SilGen.ownerOf(callee), calleeOwner.typeKind == .Protocol, callee.functionKind == .Initializer, callee.parameters.isEmpty,
+            let made = call.receiver as? BoundTypeExpression, let emptyArray = sub(made.referencedType) as? ArrayTypeSymbol {
+            return arrayLiteral(BoundArray(call.syntax, emptyArray, []), emptyArray)
+        }
+
+        // A requirement called on a type parameter of unspecialised code:
+        // through the witness table it is given.
+        if let calleeOwner = SilGen.ownerOf(callee), calleeOwner.typeKind == .Protocol, let opaqueSelf = opaqueSelf(call) {
+            return genericRequirementCall(call, opaqueSelf)
+        }
+
+        // A protocol's requirement, called on a type parameter: the
+        // concrete type's own member, now that the type is known.
+        if let calleeOwner = SilGen.ownerOf(callee), calleeOwner.typeKind == .Protocol, let witnessFunction = witness(call) {
+            if witnessFunction.builtin != none {
+                return builtinCall(call, witnessFunction)
+            }
+
+            // 'T.fromBytes(…)' where T is an @inline_layout struct: its synthesised body.
+            if witnessFunction.name == "fromBytes" && witnessFunction.isStatic, let inlineOwner = witnessFunction.containingSymbol as? NamedTypeSymbol, inlineOwner.isInlineLayout {
+                return fromBytes(call)
+            }
+
+            callee = witnessFunction
+        }
+
+        // C's '...': declared for the types this call passes.
+        if let cName = callee.foreignName, !callee.parameters.isEmpty && callee.parameters[callee.parameters.count - 1].isVariadic {
+            return variadicForeignCall(call, callee, cName)
+        }
+
+        // A method that overrides one whose slot is in another convention: called as that one.
+        if SilGen.hasSelf(callee) && !(call.receiver is BoundSuperAccess) && generator.isDynamic(callee), let root = generator.dynamicRoot(callee) {
+            var receiver: BoundExpression = BoundSelfAccess(call.syntax, SilGen.selfType(symbol, substitution), isMutable: false)
+            if let given = call.receiver {
+                receiver = given
+            }
+
+            callee = root
+            let rebuilt = BoundCall(call.syntax, receiver, root, call.arguments, type: call.type)
+            rebuilt.substitution = call.substitution
+            call = rebuilt
+        }
+
+        var name = ""
+        var resolvedType: FunctionType? = none
+        var genericShape: GenericShape? = none
+        var unspecialised = false
+        let bound = SilGen.isGeneric(callee) ? ownSelfBound(callee, callSubstitution(call, callee)) : TypeSubstitution.empty
+        var mentionsMetadata = false
+        if SilGen.isGeneric(callee) && !genericMetadata.isEmpty {
+            var metadataKeys: TypeParameterSymbol[>..] = []
+            for (key, _) in genericMetadata {
+                metadataKeys.append(key)
+            }
+
+            for parameter in bound.parameters {
+                if let given = bound.lookup(parameter), SilGen.mentions(given, metadataKeys) {
+                    mentionsMetadata = true
+                }
+            }
+        }
+
+        if SilGen.isGeneric(callee), let shape = callsUnspecialised(callee, bound, call.syntax) {
+            // One instance for every type (#297): boxes, metadata and witness tables.
+            genericShape = shape
+            unspecialised = true
+            guard let generic = generator.unspecialisedInstance(callee, shape, call.syntax) else {
+                failed = true
+                return none
+            }
+
+            name = generic.name
+            resolvedType = generic.type
+        } else if SilGen.isGeneric(callee) && mentionsMetadata {
+            return missing(call, "'\(callee.name)' with a type parameter of unspecialised code")
+        } else if SilGen.isGeneric(callee) {
+            guard let instance = generator.instance(callee, callSubstitution(call, callee), call.syntax, polymorphic: true) else {
+                failed = true
+                return none
+            }
+
+            // The instance that serves every type: its arguments boxed
+            // as the existentials it takes, and its result unboxed.
+            if let polymorphic = generator.polymorphicOf(instance.name) {
+                let (handled, result) = polymorphicCall(call, callee, polymorphic.substitution)
+                if handled {
+                    return result
+                }
+            }
+
+            name = instance.name
+            resolvedType = instance.type
+        } else {
+            guard let plainName = generator.names[callee] else {
+                return missing(call, "the call '\(FunctionLowering.describe(call.syntax))'")
+            }
+
+            name = plainName
+            resolvedType = generator.silModule.find(name)?.type ?? generator.signatureOf(callee, call.syntax, TypeSubstitution.empty)
+            if resolvedType == none {
+                failed = true
+                return none
+            }
+        }
+
+        guard let found = resolvedType else {
+            return none
+        }
+
+        var type = found
+
+        // 'super.init(...)': the superclass's initialising half, given this
+        // object; 'self.init(...)' in a class's initialiser: its own
+        // class's other one, likewise.
+        let superInit = callee.functionKind == .Initializer && (call.receiver is BoundSuperAccess || call.receiver is BoundSelfAccess)
+        if superInit {
+            name = SilGen.initializerName(name)
+            type = SilGen.initializerType(type)
+        }
+
+        // Everything passed is borrowed for the call: a parameter as it
+        // is, anything evaluated as a temporary destroyed after.
+        var arguments: SilValue[>..] = []
+        var borrows: SilValue[>..] = []
+        var ownedArguments: SilValue[>..] = []
+        let inPlace = unspecialised && lendsInPlace(callee, type, call)
+        if SilGen.hasSelf(callee) || superInit {
+            var selfArgument: SilValue? = none
+            if type.parameters[0] is AddressType {
+                if let receiver = call.receiver, !(receiver is BoundSelfAccess) {
+                    // Part of what a subscript's 'modify' gives, changed
+                    // where it is when the arguments cannot reach it.
+                    selfArgument = placeOf(receiver, &borrows, call.arguments)
+                } else {
+                    selfArgument = selfAddress
+                }
+
+                if let place = selfArgument {
+                    selfArgument = asMutableSliceReceiver(call, place, type.parameters[0], &borrows)
+                }
+            } else if let receiver = call.receiver {
+                if inPlace && SilType.isIndirect(type.parameters[0]), let receiverType = lowerType(sub(receiver.type)), !SilType.isIndirect(receiverType),
+                    let lentInPlace = genericInPlace(receiver, receiverType, type.parameters[0], &borrows) {
+                    // A local the callee knows only as Self: lent where it is.
+                    selfArgument = lentInPlace
+                } else {
+                    selfArgument = borrow(receiver)
+                    if let borrowed = selfArgument {
+                        borrows.append(borrowed)
+                        selfArgument = asSliceReceiver(borrowed, type.parameters[0], &borrows)
+                    }
+                }
+            } else {
+                // A self nothing here can change is lent to the call, not copied.
+                let lends = selfIsUnchanging && !type.isOwned(0)
+                if let value = selfValue {
+                    selfArgument = value
+                } else if let address = selfAddress {
+                    selfArgument = lends ? lendSelf(address) : hold(emit(LoadInst(address)))
+                }
+
+                if selfArgument == none, let captured = capturedSelf() {
+                    selfArgument = hold(captured)
+                }
+
+                if let held = selfArgument, isOwned(held) {
+                    borrows.append(held)
+                }
+
+                // A protocol's default, its Self an array, calling what the
+                // slice's extension declares: self, viewed as a slice.
+                if let held = selfArgument {
+                    selfArgument = asSliceReceiver(held, type.parameters[0], &borrows)
+                }
+            }
+
+            guard var selfPassed = selfArgument else {
+                return missing(call, "the receiver of this call")
+            }
+
+            // A method a superclass declares takes the object as that class.
+            if let selfClass = selfPassed.type as? ClassType, let parameterClass = type.parameters[0] as? ClassType, selfClass != parameterClass {
+                selfPassed = asClass(selfPassed, selfClass, parameterClass)
+            }
+
+            // One unspecialised code knows only by its metadata (a protocol
+            // extension's member) takes it where it is, seen as Self.
+            if unspecialised && SilType.mentionsOpaque(type.parameters[0]) && !SilType.sameErasingOpaque(selfPassed.type, type.parameters[0]) {
+                selfPassed = genericReceiver(selfPassed, type.parameters[0], &borrows)
+            }
+
+            arguments.append(selfPassed)
+        }
+
+        // A variadic parameter takes the arguments from its position on,
+        // gathered into an array — unless the binder gathered them, as it
+        // does a subscript's indices.
+        var variadicAt = -1
+        if callee.parameters.count > 0 && callee.parameters[callee.parameters.count - 1].isVariadic {
+            var gatheredByBinder = false
+            if call.arguments.count == callee.parameters.count, let pack = call.arguments[call.arguments.count - 1] as? BoundArray, pack.isVariadicPack {
+                gatheredByBinder = true
+            }
+
+            if !gatheredByBinder {
+                variadicAt = callee.parameters.count - 1
+            }
+        }
+
+        var passed = call.arguments.count
+        if variadicAt >= 0 {
+            passed = variadicAt
+        }
+
+        checkExclusivity(call, callee, type.parameters.count > 0 && type.parameters[0] is AddressType && SilGen.hasSelf(callee))
+        if arguments.count > 0 && arguments[0].type is AddressType && SilGen.hasSelf(callee) {
+            beginAccess(arguments[0], modify: true, &borrows)
+        }
+
+        let firstArgument = arguments.count
+        for i in 0..<passed {
+            // A value of a type parameter's type, to unspecialised code: borrowed where it is.
+            // So is an optional or a tuple of them, laid out at run time.
+            if unspecialised && i < callee.parameters.count && SilType.isIndirect(type.parameters[arguments.count]) {
+                let given = SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), callee.parameters[i].type)
+                // A 'consuming' one is handed it, as a specialised callee is (#342).
+                if type.isOwned(arguments.count) {
+                    guard let handed = genericOwnedArgument(call.arguments[i], given, type.parameters[arguments.count]) else {
+                        return none
+                    }
+
+                    arguments.append(hold(handed))
+                    ownedArguments.append(handed)
+                    continue
+                }
+
+                guard let genericArgument = genericArgument(call.arguments[i], given, type.parameters[arguments.count], &borrows, inPlace) else {
+                    return none
+                }
+
+                arguments.append(genericArgument)
+                continue
+            }
+
+            // A function of them, in the generic convention: the closure
+            // as it is, or a thunk over it that converts (#297).
+            let parameterModifier = i < callee.parameters.count ? callee.parameters[i].modifier : ParameterModifier.None
+            if unspecialised && i < callee.parameters.count && !callee.parameters[i].isByReference && (parameterModifier == .None || parameterModifier == .In)
+                && !type.isOwned(arguments.count), let genericFunction = type.parameters[arguments.count] as? ThickFunctionType, SilType.mentionsOpaque(genericFunction) {
+                guard let functionArgument = genericFunctionArgument(call.arguments[i], genericFunction, &borrows) else {
+                    endAll(borrows)
+                    return none
+                }
+
+                arguments.append(functionArgument)
+                continue
+            }
+
+            // An optional function of them, likewise.
+            if unspecialised && i < callee.parameters.count && FunctionLowering.isOptionalFunction(type.parameters[arguments.count])
+                && SilType.mentionsOpaque(type.parameters[arguments.count]) && !type.isOwned(arguments.count) {
+                let optionalFunction = type.parameters[arguments.count]
+                guard let given = expression(call.arguments[i]) else {
+                    endAll(borrows)
+                    return none
+                }
+
+                let converted = hold(asFunction(owned(given), optionalFunction))
+                arguments.append(converted)
+                borrows.append(converted)
+                continue
+            }
+
+            // An array of them, or a generic struct holding them by reference: the same bits, seen as the callee's.
+            if unspecialised && i < callee.parameters.count && !callee.parameters[i].isByReference && (parameterModifier == .None || parameterModifier == .In)
+                && !type.isOwned(arguments.count) && SilType.mentionsOpaque(type.parameters[arguments.count]) && !(type.parameters[arguments.count] is AddressType) {
+                let arrayParameter = type.parameters[arguments.count]
+                guard var array = borrow(call.arguments[i]) else {
+                    endAll(borrows)
+                    return none
+                }
+
+                borrows.append(array)
+                array = asSliceReceiver(array, arrayParameter, &borrows)
+                arguments.append(array.type == arrayParameter ? array : emit(BuiltinInst("opaque_borrow_as", arrayParameter, [array])))
+                continue
+            }
+
+            // A 'T&' argument of inline bytes is a view of them.
+            if i < callee.parameters.count && callee.parameters[i].isByReference
+                && arguments.count < type.parameters.count && type.parameters[arguments.count] is InlinePointerType {
+                var viewed = call.arguments[i]
+                if let shared = viewed as? BoundConversion, shared.conversionKind == .Reference {
+                    viewed = shared.operand
+                }
+
+                guard let viewValue = view(viewed, &borrows) else {
+                    return none
+                }
+
+                arguments.append(viewValue)
+                continue
+            }
+
+            // A 'T&' argument passes where it is, or a temporary when it
+            // is nowhere: the binder made it a reference.
+            if i < callee.parameters.count && callee.parameters[i].isByReference
+                && arguments.count < type.parameters.count && type.parameters[arguments.count] is AddressType {
+                guard let referred = expression(call.arguments[i]) else {
+                    return none
+                }
+
+                arguments.append(referred)
+                if referred.type is AddressType {
+                    beginAccess(referred, modify: false, &borrows)
+                }
+
+                continue
+            }
+
+            // An inout or out argument passes where it is; the rest are borrowed.
+            if i < callee.parameters.count && (callee.parameters[i].modifier == .InOut || callee.parameters[i].modifier == .Out) {
+                var others: BoundExpression[>..]? = none
+                if call.receiver == none || call.receiver is BoundSelfAccess {
+                    var rest: BoundExpression[>..] = []
+                    for j in 0..<call.arguments.count {
+                        if j != i {
+                            rest.append(call.arguments[j])
+                        }
+                    }
+
+                    others = rest
+                }
+
+                guard let inoutAddress = inoutArgument(call.arguments[i], &borrows, others) else {
+                    return none
+                }
+
+                arguments.append(inoutAddress)
+
+                // To unspecialised code, a type parameter's: the same storage, seen as the callee's.
+                let changed = type.parameters[arguments.count - 1]
+                if unspecialised && changed != inoutAddress.type && SilType.mentionsOpaque(changed) {
+                    arguments[arguments.count - 1] = emit(BuiltinInst("opaque_cast", changed, [inoutAddress]))
+                }
+
+                continue
+            }
+
+            // An owned parameter is handed a value of its own, held until the call.
+            if type.isOwned(arguments.count) {
+                guard let handed = expression(call.arguments[i]) else {
+                    return none
+                }
+
+                arguments.append(hold(owned(handed)))
+                ownedArguments.append(arguments[arguments.count - 1])
+                continue
+            }
+
+            guard let value = borrow(call.arguments[i]) else {
+                return none
+            }
+
+            // A parameter of Self, met for an array by a slice's extension: the array viewed as one.
+            borrows.append(value)
+            arguments.append(arguments.count < type.parameters.count ? asSliceReceiver(value, type.parameters[arguments.count], &borrows) : value)
+        }
+
+        for handed in ownedArguments {
+            _ = unhold(handed)
+        }
+
+        // The closures the callee's parameters say it does not keep: one argument each.
+        var lentArguments: Int[>..] = []
+        if arguments.count == firstArgument + passed {
+            var indices: Int[>..] = []
+            for i in 0..<passed {
+                if i < callee.parameters.count && FunctionLowering.lendsClosure(callee.parameters[i]) {
+                    indices.append(firstArgument + i)
+                }
+            }
+
+            lentArguments = FunctionLowering.lentOf(arguments, indices)
+        }
+
+        if variadicAt >= 0 {
+            // To unspecialised code, gathered as the type they are here, and seen as the callee's.
+            let taken = type.parameters[arguments.count]
+            var gatheredAs: SilType? = taken
+            if unspecialised && SilType.mentionsOpaque(taken) {
+                gatheredAs = lowerType(SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), callee.parameters[callee.parameters.count - 1].type))
+            }
+
+            var rest: BoundExpression[>..] = []
+            var j = variadicAt
+            while j < call.arguments.count {
+                rest.append(call.arguments[j])
+                j += 1
+            }
+
+            guard let gatherType = gatheredAs, let gathered = gather(gatherType, rest) else {
+                return missing(call, "the variadic arguments of this call")
+            }
+
+            if gatherType != taken {
+                _ = hold(gathered)
+                borrows.append(gathered)
+                arguments.append(emit(BuiltinInst("opaque_borrow_as", taken, [gathered])))
+            } else if type.isOwned(arguments.count) {
+                arguments.append(gathered)
+            } else {
+                arguments.append(hold(gathered))
+                borrows.append(gathered)
+            }
+        }
+
+        // Unspecialised code's metadata and witness tables, after the rest,
+        // and before them where a result of a type parameter's type goes.
+        var genericOutPlace: (passed: SilValue, slot: AllocStackInst)? = none
+        var genericError: (passed: SilValue, slot: AllocStackInst?, cannotThrow: Bool)? = none
+        var openedBuffer: SilValue? = none
+        if let shape = genericShape {
+            if type.result == SilType.unit && arguments.count < type.parameters.count, let calleeResult = SilGen.resultOf(callee), !calleeResult.equals(core.void) {
+                let returned = SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), calleeResult)
+                if type.parameters[arguments.count] is AddressType, let resultMetadata = openedBufferMetadata(returned) {
+                    // Of a type a Type was opened as: a buffer its metadata sizes, let go if the call throws.
+                    let buffer = emit(BuiltinInst("opaque_alloc", type.parameters[arguments.count], [resultMetadata]))
+                    openedBuffer = buffer
+                    arguments.append(buffer)
+                    borrows.append(OnError({ _ = self.emit(BuiltinInst("opaque_free", SilType.unit, [buffer])) }))
+                } else {
+                    genericOutPlace = genericOut(type.parameters[arguments.count], returned)
+                    if let into = genericOutPlace {
+                        arguments.append(into.passed)
+                    }
+                }
+            }
+
+            // An error of a type parameter's type or an associated type's: where it goes.
+            if let errorAddress = type.thrown as? AddressType, arguments.count < type.parameters.count && type.parameters[arguments.count] == errorAddress {
+                guard let calleeThrown = callee.thrownType, let place = genericErrorOut(errorAddress, SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), calleeThrown)) else {
+                    endAll(borrows)
+                    return missing(call, "where this call's error goes")
+                }
+
+                genericError = place
+                arguments.append(place.passed)
+            }
+
+            guard let hidden = genericHiddenArguments(shape, bound, call.syntax, callee) else {
+                endAll(borrows)
+                return none
+            }
+
+            arguments.append(contentsOf: hidden)
+        }
+
+        // A generic local function that captures: its context, last.
+        if SilGen.isLocalFunction(callee) && !callee.typeParameters.isEmpty && generator.captures(callee) {
+            guard let localContext = localFunctionValue(callee, call) else {
+                return none
+            }
+
+            _ = hold(localContext)
+            arguments.append(localContext)
+            borrows.append(localContext)
+        }
+
+        // A method a subclass may override is found through the vtable;
+        // 'super.m()' calls the superclass's own.
+        var code: SilValue
+        if SilGen.hasSelf(callee) && !(call.receiver is BoundSuperAccess) && generator.isDynamic(callee) {
+            code = emit(ClassMethodInst(arguments[0], SilGen.vTableSlot(callee), type))
+        } else {
+            code = emit(FunctionRefInst(name, type))
+        }
+
+        // Into an actor, or onto the main actor, from outside it: a hop
+        // there and back (SilGen.Actors.cs).
+        let (hops, main) = crossing(callee)
+        var back: SilValue? = none
+        if hops && (main || (!arguments.isEmpty && arguments[0].type is ClassType)) {
+            var actorValue: SilValue? = none
+            if !main {
+                actorValue = arguments[0]
+            }
+
+            back = hopInto(actorValue, arguments)
+        }
+
+        // A 'rethrows' callee given functions that throw nothing throws
+        // nothing: the binder asked for no 'try', and nothing handles it.
+        // Nor does a 'rethrows(E)' one whose E is Never here.
+        var cannotThrow = false
+        var errorSlot: AllocStackInst? = none
+        if let place = genericError {
+            cannotThrow = place.cannotThrow
+            errorSlot = place.slot
+        }
+
+        if !cannotThrow && callee.isRethrows && FunctionLowering.rethrownBy(call) == none {
+            if let also = callee.rethrownAlso {
+                cannotThrow = throwsNothing(sub(call.substitution.apply(also)))
+            } else {
+                cannotThrow = true
+            }
+        }
+
+        let invoked = invoke(code, type, arguments, &borrows, call.syntax, cannotThrow: cannotThrow, hopBack: back, errorSlot: errorSlot, lent: lentArguments)
+        if let written = genericOutPlace {
+            return shareWritten(takeOut(invoked, written.slot), back)
+        }
+
+        if let buffer = openedBuffer {
+            if invoked == none || current == none {
+                return invoked
+            }
+
+            return buffer
+        }
+
+        // A function of them it gives back, as a function of the types it has here.
+        if unspecialised, let function1 = invoked, function1.type is ThickFunctionType || FunctionLowering.isOptionalFunction(function1.type),
+            let here = lowerType(call.type), here != function1.type, current != none {
+            return asFunction(function1, here)
+        }
+
+        // A result of an array of them, or of a generic struct holding them by reference, seen as the type it is here.
+        if unspecialised, let arrayResult = invoked {
+            let resultType = arrayResult.type
+            var openedArray = false
+            if let listed = call.type as? ArrayTypeSymbol, FunctionLowering.isOpenedHere(listed.elementType), resultType is ArrayType {
+                openedArray = true
+            }
+
+            if !openedArray && SilType.mentionsOpaque(resultType) && !SilType.isIndirect(resultType), let wanted = lowerType(call.type), wanted != arrayResult.type {
+                return emit(BuiltinInst("opaque_take_as", wanted, [arrayResult]))
+            }
+        }
+
+        return invoked
+    }
+
+    /// A type of the given name a module of the given name declares: the
+    /// C#'s '{ Name: "Runtime", ContainingSymbol: ModuleSymbol { Name: "Sable.Core" } }'.
+    static fn isNamed(_ symbol: Symbol?, _ name: String, inModule moduleName: String) -> Bool {
+        guard let named = symbol, named.name == name, let declaring = named.containingSymbol as? ModuleSymbol else {
+            return false
+        }
+
+        return declaring.name == moduleName
+    }
+
+    /// An optional function, as the C#'s
+    /// 'EnumType { Cases: [("Some", ThickFunctionType), ("None", null)] }'.
+    static fn isOptionalFunction(_ type: SilType) -> Bool {
+        guard let optional = type as? EnumType, optional.cases.count == 2 else {
+            return false
+        }
+
+        return optional.cases[0].name == "Some" && optional.cases[0].payload is ThickFunctionType && optional.cases[1].name == "None" && optional.cases[1].payload == none
+    }
+
+    /// Calls a function or a closure with borrowed arguments: 'apply', or
+    /// 'try_apply' with the borrows ended on both of its edges.
+    ///
+    /// 'hopBack': after a call into an actor, where the task ran before, to
+    /// hop back to on either way out. 'lent': the arguments the callee's type
+    /// says it does not keep, closures given to parameters not '@escaping'
+    /// (ApplyInst.lent).
+    fn invoke(
+        _ reference: SilValue, _ type: FunctionType, _ arguments: SilValue[>..], _ borrows: inout SilValue[>..], _ at: SyntaxNode, cannotThrow: Bool = false,
+        hopBack back: SilValue? = none, errorSlot: AllocStackInst? = none, lent lentGiven: Int[>..] = []
+    ) -> SilValue? {
+        beginAccesses(borrows)
+        guard let thrown = type.thrown else {
+            let apply = ApplyInst(reference, type.result, arguments)
+            apply.lent = lentGiven
+            _ = emit(apply)
+            if let hop = back {
+                var applied: SilValue? = none
+                if type.result != SilType.unit {
+                    applied = apply
+                }
+
+                hopBack(hop, applied)
+            }
+
+            endAll(borrows)
+            if type.result == SilType.unit {
+                return UnitValue.instance
+            }
+
+            return apply
+        }
+
+        // A throwing call: on to the normal block with the result, or the
+        // error to whatever handles it here. Its borrows end on both.
+        let normal = function.addBlock()
+        var result: SilArgument? = none
+        if type.result != SilType.unit {
+            result = normal.addArgument(type.result)
+        }
+
+        let errorBlock = function.addBlock()
+        let error = errorBlock.addArgument(thrown)
+        var i = borrows.count - 1
+        while i >= 0 {
+            _ = unhold(borrows[i])
+            if let lentSource = lentFrom[borrows[i]] {
+                _ = unhold(lentSource)
+            }
+
+            i -= 1
+        }
+
+        let tryApply = TryApplyInst(reference, type.result, arguments, normal, errorBlock)
+        tryApply.lent = lentGiven
+        jump(tryApply)
+
+        current = errorBlock
+        if let hop = back {
+            hopBack(hop, error)
+        }
+
+        i = borrows.count - 1
+        while i >= 0 {
+            releaseBorrow(borrows[i], failing: true)
+            i -= 1
+        }
+
+        if cannotThrow {
+            // An error written where it was told — none, here — is no value to destroy.
+            if !(error.type is AddressType) {
+                destroy(error)
+            }
+
+            jump(UnreachableInst())
+        } else if let slot = errorSlot {
+            // An error written where it was told, of a type known here: taken from there.
+            routeError(shareWritten(emit(LoadInst(slot, slot.elementType.isTrivial ? LoadKind.Trivial : LoadKind.Take)), back)!, at)
+        } else {
+            routeError(error, at)
+        }
+
+        current = normal
+        if let hop = back {
+            hopBack(hop, result)
+        }
+
+        i = borrows.count - 1
+        while i >= 0 {
+            releaseBorrow(borrows[i])
+            _ = lentFrom.remove(borrows[i])
+            i -= 1
+        }
+
+        if let value = result {
+            return value
+        }
+
+        return UnitValue.instance
+    }
+
+    /// Invoke's 'Release': already off the temporaries, a borrow of a
+    /// place is ended, an access closed, a temporary destroyed.
+    fn releaseBorrow(_ borrow: SilValue, failing: Bool = false) {
+        if let marker = borrow as? AccessMarker {
+            _ = emit(BuiltinInst("access_end", SilType.unit, [marker.address]))
+        } else if let writeBack = borrow as? WriteBack {
+            // A property changed in place is set again whichever way
+            // the call leaves.
+            writeBack.run()
+        } else if borrow is DeferredStep {
+            // Nothing to end.
+        } else if let step = borrow as? OnError {
+            // Only on the error's path.
+            if failing {
+                step.run()
+            }
+        } else if let borrowed = borrow as? LoadBorrowInst {
+            _ = emit(EndBorrowInst(borrowed))
+            releaseOuter(borrowed)
+        } else {
+            destroy(borrow)
+            // An inline array's slice: the array it views, after.
+            if let viewedSource = lentFrom[borrow] {
+                releaseBorrow(viewedSource, failing: failing)
+            }
+        }
+    }
+
+    /// What the callee's type parameters stand for at a call, in this
+    /// instance: what the binder inferred, seen through this instance's own
+    /// substitution; for a member, what the receiver's type says; failing
+    /// both, what they stand for here — a call from inside the same generic
+    /// type.
+    static fn isNoneLiteral(_ expression: BoundExpression) -> Bool {
+        if let literal = expression as? BoundLiteral {
+            return literal.value == none
+        }
+
+        if let conversion = expression as? BoundConversion {
+            return FunctionLowering.isNoneLiteral(conversion.operand)
+        }
+
+        return false
+    }
+
+    /// An object as a class it is of, or inherits from — seen as the one
+    /// code compiled once for its arguments takes.
+    fn asClass(_ value: SilValue, _ from: ClassType, _ to: ClassType) -> SilValue {
+        if SilType.sameErasingOpaque(from, to, opaqueOnly: true) {
+            return emit(BuiltinInst("opaque_borrow_as", to, [value]))
+        }
+
+        var walk = from.superclass
+        while let at = walk {
+            if at != to && SilType.sameErasingOpaque(at, to, opaqueOnly: true) {
+                return emit(BuiltinInst("opaque_borrow_as", to, [emit(UpcastInst(value, at))]))
+            }
+
+            walk = at.superclass
+        }
+
+        return emit(UpcastInst(value, to))
+    }
+
+    fn callSubstitution(_ call: BoundCall, _ callee: FunctionSymbol) -> TypeSubstitution {
+        // An array extension's member: what its element is, from the array's.
+        // In a protocol's default implementation, 'first()' is called on
+        // self: the type Self stands for, whose own type arguments
+        // a generic conformer's member needs.
+        // 'C.from(…)', static, is called on the type the call says Self
+        // is. A protocol's member called from an extension of a protocol
+        // refining it is called on this function's own Self.
+        var receiverOf: TypeSymbol? = none
+        if let r = call.receiver {
+            receiverOf = sub(r.type)
+        } else if let protocolOwner = SilGen.ownerOf(call.function)?.originalDefinition, protocolOwner.typeKind == .Protocol, let implicitSelf = protocolOwner.selfTypeParameter {
+            if let statedSelf = call.substitution.lookup(implicitSelf) {
+                receiverOf = sub(statedSelf)
+            } else if let here = substitution.lookup(implicitSelf) {
+                receiverOf = here
+            } else if let ownOwner = SilGen.ownerOf(symbol)?.originalDefinition, ownOwner.typeKind == .Protocol, let ownSelf = ownOwner.selfTypeParameter {
+                receiverOf = substitution.lookup(ownSelf)
+            }
+        }
+
+        var receiver = TypeSubstitution.empty
+        if let receiverType = receiverOf {
+            let calleeOwner = SilGen.ownerOf(callee)
+            if let carrier = calleeOwner, carrier.extendedArray != none {
+                receiver = Compilation.matchArray(carrier, receiverType) ?? TypeSubstitution.empty
+            } else if let optionalOwner = calleeOwner, optionalOwner.extendedOptional != none, let optional = receiverType as? OptionalTypeSymbol {
+                receiver = TypeSubstitution.forType(core.optional.construct([optional.underlyingType]))
+            } else {
+                var forType = receiverType
+                if let named = receiverType as? NamedTypeSymbol, let owner = SilGen.constructedOwner(named, callee) {
+                    forType = owner
+                } else if let existential = receiverType as? ExistentialTypeSymbol, let instance = FunctionLowering.instanceIn(existential.constraint, SilGen.ownerOf(callee)) {
+                    forType = instance
+                }
+
+                receiver = TypeSubstitution.forType(forType)
+            }
+        }
+
+        // A local function sees the type parameters around it as this
+        // instance has them.
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        if SilGen.isLocalFunction(callee) {
+            for parameter in substitution.parameters {
+                map[parameter] = substitution.lookup(parameter)!
+            }
+        }
+
+        // A protocol's default implementation: Self is the receiver's type.
+        if let protocolOwner = SilGen.ownerOf(callee)?.originalDefinition, protocolOwner.typeKind == .Protocol, let selfParameter = protocolOwner.selfTypeParameter {
+            var receiverType: TypeSymbol? = none
+            if let selfReceiver = call.receiver {
+                receiverType = sub(selfReceiver.type)
+            } else {
+                receiverType = substitution.lookup(selfParameter) ?? receiverOf
+            }
+
+            if let known = receiverType {
+                map[selfParameter] = known
+            }
+        }
+
+        // What this instance's own parameters stand for is the fallback
+        // only for one the call says nothing of: a protocol's default
+        // called on an F64 from an instance where Self is an F32 is the
+        // F64's, which the receiver said above.
+        for parameter in SilGen.typeParametersOf(callee) {
+            var boundTo: TypeSymbol? = none
+            if let inferred = call.substitution.lookup(parameter) {
+                boundTo = sub(inferred)
+            } else if let fromReceiver = receiver.lookup(parameter) {
+                boundTo = fromReceiver
+            } else if map[parameter] == none {
+                boundTo = substitution.lookup(parameter)
+            }
+
+            if let given = boundTo {
+                map[parameter] = given
+            }
+        }
+
+        // A generic requirement's witness has its own parameters, standing
+        // for what the call gave the requirement's, in order.
+        if callee !== call.function && callee.typeParameters.count == call.function.typeParameters.count {
+            for i in 0..<callee.typeParameters.count {
+                if map[callee.typeParameters[i]] == none, let given = call.substitution.lookup(call.function.typeParameters[i]) {
+                    map[callee.typeParameters[i]] = sub(given)
+                }
+            }
+        }
+
+        // A 'some P' parameter stands for the type of what is passed to it.
+        for opaque in SilGen.opaqueParametersOf(callee) {
+            guard let standsFor = opaque.opaqueParameter else {
+                continue
+            }
+
+            var k = 0
+            while k < callee.parameters.count && k < call.arguments.count {
+                let parameter = callee.parameters[k]
+                let argument = call.arguments[k]
+                k += 1
+                if !parameter.type.equals(standsFor) {
+                    continue
+                }
+
+                var passedType = argument.type
+                if let opened = argument as? BoundConversion, opened.conversionKind == .Existential, opened.type is OpaqueTypeSymbol {
+                    passedType = opened.operand.type
+                }
+
+                let passed = sub(passedType)
+
+                // Two arguments of different types for one 'some P' have no one instance.
+                if let earlier = map[opaque], !earlier.equals(passed) {
+                    map[opaque] = ErrorTypeSymbol.instance
+                } else {
+                    map[opaque] = passed
+                }
+            }
+        }
+
+        return TypeSubstitution(map)
+    }
+
+    /// The member of the receiver's concrete type that implements a
+    /// protocol requirement.
+    fn witness(_ call: BoundCall) -> FunctionSymbol? {
+        // 'T.decode(…)': a static requirement, on the type 'T' stands for.
+        var receiverType: TypeSymbol? = none
+        if let receiver = call.receiver {
+            if let typeExpression = receiver as? BoundTypeExpression {
+                receiverType = sub(typeExpression.referencedType)
+            } else {
+                receiverType = sub(receiver.type)
+            }
+        } else if let protocolOwner = SilGen.ownerOf(call.function)?.originalDefinition, protocolOwner.typeKind == .Protocol, let selfParameter = protocolOwner.selfTypeParameter {
+            receiverType = callSubstitution(call, call.function).lookup(selfParameter)
+        }
+
+        if let concrete = receiverType as? NamedTypeSymbol {
+            return implementationByArguments(concrete, call) ?? SilGen.implementation(concrete, call.function)
+        }
+
+        if let array = receiverType as? ArrayTypeSymbol {
+            return generator.arrayImplementation(array, call.function)
+        }
+
+        if let optional = receiverType as? OptionalTypeSymbol {
+            return SilGen.implementation(nominal(optional)!, call.function)
+        }
+
+        return none
+    }
+
+    /// Of a type that conforms to several instances of one generic protocol
+    /// — 'Provides<Int>' and 'Provides<String>' — the member that takes
+    /// what the call gives; none for any other.
+    fn implementationByArguments(_ concrete: NamedTypeSymbol, _ call: BoundCall) -> FunctionSymbol? {
+        guard !call.arguments.isEmpty, let protocolType = SilGen.ownerOf(call.function)?.originalDefinition, protocolType.typeKind == .Protocol,
+            !protocolType.typeParameters.isEmpty, !SilGen.isExtensionOnly(call.function) else {
+            return none
+        }
+
+        // The C#'s 'concrete.SupertypesOf(protocol).Take(2).Count() < 2':
+        // the distinct instances of the protocol the type has.
+        var instances: NamedTypeSymbol[>..] = []
+        for supertype in Conversions.supertypes(concrete) {
+            if let instance = supertype as? NamedTypeSymbol, instance.originalDefinition === protocolType.originalDefinition, !instances.contains(where: { $0.equals(instance) }) {
+                instances.append(instance)
+                if instances.count == 2 {
+                    break
+                }
+            }
+        }
+
+        if instances.count < 2 {
+            return none
+        }
+
+        let own = TypeSubstitution.forType(concrete)
+        var given: TypeSymbol[>..] = []
+        for argument in call.arguments {
+            given.append(sub(argument.type))
+        }
+
+        for member in concrete.originalDefinition.members {
+            guard let f = member as? FunctionSymbol, f.name == call.function.name, f.isStatic == call.function.isStatic, f.typeParameters.isEmpty,
+                SilGen.sameLabels(f, call.function) else {
+                continue
+            }
+
+            var all = true
+            var k = 0
+            while k < f.parameters.count && k < given.count {
+                if !own.apply(f.parameters[k].type).equals(given[k]) {
+                    all = false
+                    break
+                }
+
+                k += 1
+            }
+
+            if all {
+                return f
+            }
+        }
+
+        return none
+    }
+
+    /// A requirement of Error's called on 'any Error': the slot of the
+    /// object's vtable its box filled, given the object and the arguments.
+    fn errorCall(_ receiver: BoundExpression, _ slot: String, _ argumentExpressions: BoundExpression[>..], _ at: BoundNode) -> SilValue? {
+        let anyError = generator.anyErrorType()
+        guard let entry = generator.errorSlots(anyError).first(where: { $0.slot == slot }) else {
+            return missing(at, "calling '\(slot)' through 'any Error'")
+        }
+
+        let type = entry.type
+        guard let error = borrow(receiver) else {
+            return none
+        }
+
+        var arguments: SilValue[>..] = [error]
+        var borrows: SilValue[>..] = [error]
+        for argument in argumentExpressions {
+            guard let value = borrow(argument) else {
+                return none
+            }
+
+            arguments.append(value)
+            borrows.append(value)
+        }
+
+        let method = emit(ClassMethodInst(error, slot, type))
+        return invoke(method, type, arguments, &borrows, at.syntax)
+    }
+
+    /// A requirement called on an existential (#299): its entry of the
+    /// existential's table, given the value where the box holds it, the
+    /// arguments, and the metadata. One that changes the value — a mutating
+    /// method, a property's setter — is given the value's address, the box
+    /// first made the existential's own.
+    ///
+    /// 'requirement': the requirement called, whose parameters say which
+    /// closures its witnesses do not keep.
+    fn existentialCall(_ receiver: BoundExpression, _ slot: String, _ argumentExpressions: BoundExpression[>..], _ at: BoundNode, _ requirement: FunctionSymbol? = none) -> SilValue? {
+        let layout = lowerType(receiver.type) as? StructType
+        guard let existentialLayout = layout, let requiredEntry = generator.requirementOf(existentialLayout, slot), let type = requiredEntry.type,
+            type.parameters.count == argumentExpressions.count + 2, !(type.thrown is AddressType),
+            type.parameters[0] is OpaqueType || ((type.parameters[0] as? AddressType)?.pointee is OpaqueType) else {
+            return missing(at, "calling '\(slot)' through '\(sub(receiver.type).toDisplayString())'")
+        }
+
+        let changes = type.parameters[0] is AddressType
+        var arguments: SilValue[>..] = []
+        var borrows: SilValue[>..] = []
+        var existentialValue: SilValue? = none
+        if !changes {
+            existentialValue = borrow(receiver)
+            guard let borrowed = existentialValue else {
+                return none
+            }
+
+            borrows.append(borrowed)
+        }
+
+        for i in 0..<argumentExpressions.count {
+            var argument: SilValue? = none
+            if type.parameters[i + 1] is AddressType {
+                argument = address(argumentExpressions[i], &borrows)
+            } else {
+                argument = borrow(argumentExpressions[i])
+                if let borrowed = argument {
+                    borrows.append(borrowed)
+                }
+            }
+
+            guard let given = argument else {
+                endAll(borrows)
+                return none
+            }
+
+            arguments.append(given)
+        }
+
+        var selfValue: SilValue
+        var metadata: SilValue
+        var table: SilValue
+        if let existential = existentialValue {
+            metadata = emit(StructExtractInst(existential, 1))
+            table = emit(StructExtractInst(existential, SilGen.existentialTables + requiredEntry.part))
+            selfValue = emit(BuiltinInst("box_project", type.parameters[0], [emit(StructExtractInst(existential, 0)), metadata]))
+        } else {
+            guard let receiverAddress = address(receiver, &borrows) else {
+                endAll(borrows)
+                return none
+            }
+
+            metadata = emit(LoadInst(emit(StructElementAddrInst(receiverAddress, 1))))
+            table = emit(LoadInst(emit(StructElementAddrInst(receiverAddress, SilGen.existentialTables + requiredEntry.part))))
+            beginAccess(receiverAddress, modify: true, &borrows)
+            selfValue = emit(BuiltinInst("box_project_unique", type.parameters[0], [emit(StructElementAddrInst(receiverAddress, 0)), metadata]))
+        }
+
+        let code = emit(BuiltinInst("witness_generic:\(requiredEntry.entry)", type, [SilGen.requirementTable({ self.emit($0) }, table, requiredEntry)]))
+        var passed: SilValue[>..] = [selfValue]
+        passed.append(contentsOf: arguments)
+        passed.append(metadata)
+        var lentIndices: Int[>..] = []
+        if let called = requirement, called.parameters.count == arguments.count {
+            var indices: Int[>..] = []
+            for i in 0..<arguments.count {
+                if FunctionLowering.lendsClosure(called.parameters[i]) {
+                    indices.append(i + 1)
+                }
+            }
+
+            lentIndices = FunctionLowering.lentOf(passed, indices)
+        }
+
+        return invoke(code, type, passed, &borrows, at.syntax, lent: lentIndices)
+    }
+
+    /// A call to a variadic C function: the fixed arguments as any C call
+    /// passes them, then each of the rest as the value it is — not the
+    /// CVarArg the binder saw it as — through a declaration of the function
+    /// for exactly these types, which the emitter calls with C's '...' (and
+    /// its default promotions).
+    fn variadicForeignCall(_ call: BoundCall, _ callee: FunctionSymbol, _ cName: String) -> SilValue? {
+        let fixedCount = callee.parameters.count - 1
+        var arguments: SilValue[>..] = []
+        for i in 0..<call.arguments.count {
+            var argument = call.arguments[i]
+            while i >= fixedCount, let toProtocol = argument as? BoundConversion, let protocolType = toProtocol.type as? NamedTypeSymbol, protocolType.typeKind == .Protocol {
+                argument = toProtocol.operand
+            }
+
+            guard let value = borrow(argument) else {
+                for each in arguments {
+                    end(each)
+                }
+
+                return none
+            }
+
+            arguments.append(value)
+        }
+
+        let result = callee.returnType === core.void ? SilType.unit : lowerType(callee.returnType)
+        guard let resultType = result else {
+            for each in arguments {
+                end(each)
+            }
+
+            return missing(call, "the result of '\(callee.name)'")
+        }
+
+        var parameterTypes: SilType[>..] = []
+        for argument in arguments {
+            parameterTypes.append(argument.type)
+        }
+
+        let type = FunctionType(parameterTypes, resultType)
+        var variadicNames: String[>..] = []
+        for k in fixedCount..<type.parameters.count {
+            variadicNames.append(SilGen.sanitise(type.parameters[k].description))
+        }
+
+        let name = "\(generator.names[callee]!)$va$\(variadicNames.joined(separator: "$"))"
+        generator.silModule.foreign[name] = (symbol: cName, type: type)
+        generator.silModule.foreignVariadic[name] = fixedCount
+        locate(call.syntax)
+        let made = emit(ApplyInst(emit(FunctionRefInst(name, type)), resultType, arguments))
+        for each in arguments {
+            end(each)
+        }
+
+        if resultType == SilType.unit {
+            return UnitValue.instance
+        }
+
+        return made
+    }
+
+    /// Of these argument indices, the closures: what a call's
+    /// 'ApplyInst.lent' names. The C#'s 'Lent' ('lent' is a field).
+    static fn lentOf(_ arguments: SilValue[>..], _ indices: Int[>..]) -> Int[>..] {
+        var lentIndices: Int[>..] = []
+        for i in indices {
+            if i < arguments.count && arguments[i].type is ThickFunctionType {
+                lentIndices.append(i)
+            }
+        }
+
+        return lentIndices
+    }
+
+    /// Of a callee's parameters, those that only lend the closure they are
+    /// given: of function type, not '@escaping', declared (one no source
+    /// declares is taken to keep it), not the caller's storage, and not
+    /// '@Sendable', whose closure runs alongside the caller, as a task or a
+    /// thread that may outlive the call ('Task.spawn', 'Thread.spawn').
+    static fn lendsClosure(_ parameter: ParameterSymbol) -> Bool =>
+        !parameter.isEscaping && !parameter.isCallersStorage && !parameter.isSynthesized && !parameter.isSendable && parameter.type is FunctionTypeSymbol
+
+    /// A call through a closure: the closure and the arguments, all
+    /// borrowed for the call.
+    fn indirectCall(_ call: BoundIndirectCall) -> SilValue? {
+        locate(call.syntax)
+        guard let callee = borrow(call.callee), let thick = callee.type as? ThickFunctionType else {
+            return missing(call, "this call through a value")
+        }
+
+        var arguments: SilValue[>..] = []
+        var borrows: SilValue[>..] = [callee]
+        let functionType = sub(call.callee.type) as? FunctionTypeSymbol
+        for i in 0..<call.arguments.count {
+            let argument = call.arguments[i]
+
+            // An inout argument passes where it is, as to a declared function.
+            if let declared = functionType, declared.isInOut(i) {
+                guard let inoutAddress = inoutArgument(argument, &borrows, none) else {
+                    return none
+                }
+
+                arguments.append(inoutAddress)
+                continue
+            }
+
+            guard let value = borrow(argument) else {
+                return none
+            }
+
+            arguments.append(value)
+            borrows.append(value)
+        }
+
+        // A function of a type parameter's values, in the generic
+        // convention: its result written where this call says (#297).
+        var writesError = false
+        if let errorAddress = thick.signature.thrown as? AddressType, !thick.signature.parameters.isEmpty,
+            thick.signature.parameters[thick.signature.parameters.count - 1] == errorAddress {
+            writesError = true
+        }
+
+        var into: (passed: SilValue, slot: AllocStackInst)? = none
+        if arguments.count == thick.signature.parameters.count - (writesError ? 2 : 1) && thick.signature.result == SilType.unit {
+            into = genericOut(thick.signature.parameters[arguments.count], sub(call.type))
+            if let result = into {
+                arguments.append(result.passed)
+            }
+        }
+
+        // And an error of one, where it goes.
+        var error: (passed: SilValue, slot: AllocStackInst?, cannotThrow: Bool)? = none
+        if writesError {
+            guard let declared = functionType, let thrown = declared.thrownType, let place = genericErrorOut(thick.signature.thrown! as! AddressType, thrown) else {
+                endAll(borrows)
+                return missing(call, "where this call's error goes")
+            }
+
+            error = place
+            arguments.append(place.passed)
+        }
+
+        // What the closure's type says it does not keep: an argument for each parameter, before the hidden ones.
+        var lentIndices: Int[>..] = []
+        if let declared = functionType {
+            var indices: Int[>..] = []
+            for i in 0..<call.arguments.count {
+                if !declared.isEscaping(i) && !declared.isInOut(i) && i < declared.parameterTypes.count && sub(declared.parameterTypes[i]) is FunctionTypeSymbol {
+                    indices.append(i)
+                }
+            }
+
+            lentIndices = FunctionLowering.lentOf(arguments, indices)
+        }
+
+        var cannotThrow = false
+        var errorSlot: AllocStackInst? = none
+        if let place = error {
+            cannotThrow = place.cannotThrow
+            errorSlot = place.slot
+        }
+
+        let invoked = invoke(callee, thick.signature, arguments, &borrows, call.syntax, cannotThrow: cannotThrow, errorSlot: errorSlot, lent: lentIndices)
+        if let written = into {
+            return takeOut(invoked, written.slot)
+        }
+
+        return invoked
+    }
+
+    /// 'arena.alloc(value)', Sable.Core's '@builtin': room in the region,
+    /// the value moved there, its address back.
+    fn regionAlloc(_ call: BoundCall) -> SilValue? {
+        guard let receiver = call.receiver, call.arguments.count == 1 else {
+            return missing(call, "'alloc' without a region and a value")
+        }
+
+        guard let allocated = expression(call.arguments[0]) else {
+            return none
+        }
+
+        _ = hold(allocated)
+        guard let regionValue = borrow(receiver) else {
+            return none
+        }
+
+        let room = emit(BuiltinInst("region_alloc", SilType.address(allocated.type), [regionValue]))
+        _ = unhold(allocated)
+        _ = emit(StoreInst(owned(allocated), room, .Init))
+        end(regionValue)
+        return room
+    }
+
+    /// 'RawMemory.load(address)' and the rest, Sable.Core's '@builtin's
+    /// under 'RawPtr': a value of the call's type copied out of the memory
+    /// at an address, moved out of it, or moved into it — the builtins
+    /// 'raw_load', 'raw_take' and 'raw_init', of that type.
+    fn rawMemoryIntrinsic(_ call: BoundCall, _ name: String) -> SilValue? {
+        // A value many tasks will reach, every object it holds made to be
+        // counted atomically from now on, as one crossing to a task is.
+        if name == "share" && call.arguments.count == 1 {
+            guard let sharedValue = borrow(call.arguments[0]) else {
+                return none
+            }
+
+            _ = emit(BuiltinInst("share", SilType.unit, [sharedValue]))
+            end(sharedValue)
+            return UnitValue.instance
+        }
+
+        // Where a value, an array's elements or a slice's are, and the end
+        // of what is done there: the storage is the caller's, 'inout', or
+        // kept alive, in between.
+        if (name == "addressOf" || name == "addressEnd" || name == "arrayAddress") && call.arguments.count == 1 {
+            var borrows: SilValue[>..] = []
+            guard let at = address(FunctionLowering.unconverted(call.arguments[0]), &borrows) else {
+                endAll(borrows)
+                return none
+            }
+
+            var instruction = BuiltinInst("address_end", SilType.unit, [at])
+            if name == "addressOf" {
+                instruction = BuiltinInst("address_begin", SilType.int, [at])
+            } else if name == "arrayAddress" {
+                instruction = BuiltinInst("array_address", SilType.int, [at])
+            }
+
+            let made = emit(instruction)
+            endAll(borrows)
+            if name == "addressEnd" {
+                return UnitValue.instance
+            }
+
+            return made
+        }
+
+        // Where an object is: its identity, for as long as it lives (ObjectIdentity, #578).
+        if name == "objectAddress" && call.arguments.count == 1 {
+            guard let held = borrow(call.arguments[0]) else {
+                return none
+            }
+
+            if !(held.type is ClassType) {
+                end(held)
+                return missing(call, "the address of a '\(held.type.description)', which is not an object")
+            }
+
+            let objectAt = emit(BuiltinInst("object_address", SilType.int, [held]))
+            end(held)
+            return objectAt
+        }
+
+        if (name == "sliceAddress" || name == "sliceEnd") && call.arguments.count == 1 {
+            guard let slice = borrow(call.arguments[0]) else {
+                return none
+            }
+
+            let at = emit(BuiltinInst(name == "sliceEnd" ? "slice_end" : "slice_address", name == "sliceEnd" ? SilType.unit : SilType.int, [slice]))
+            end(slice)
+            if name == "sliceEnd" {
+                return UnitValue.instance
+            }
+
+            return at
+        }
+
+        // A slice's bytes as another type's slice: the same buffer (Array+Views.sb).
+        if name == "reinterpret" && call.arguments.count == 4 {
+            guard let viewType = lowerType(call.type) as? SliceType else {
+                return missing(call, "the slice 'reinterpret' gives")
+            }
+
+            guard let slice = borrow(call.arguments[0]) else {
+                return none
+            }
+
+            guard let from = expression(call.arguments[1]), let to = expression(call.arguments[2]) else {
+                end(slice)
+                return none
+            }
+
+            let reinterpreted = emit(BuiltinInst("slice_reinterpret", viewType, [slice, from, to]))
+            end(slice)
+            return reinterpreted
+        }
+
+        // An element of an array that holds none set once, in place: what
+        // a cache of places made one at a time writes (OnceSlots).
+        if name == "initializeElement" && call.arguments.count == 3 {
+            guard let array = borrow(call.arguments[0]) else {
+                return none
+            }
+
+            guard let index = expression(call.arguments[1]), let made = expression(call.arguments[2]) else {
+                end(array)
+                return none
+            }
+
+            _ = emit(BuiltinInst("array_init_once", SilType.unit, [array, index, owned(made)]))
+            end(array)
+            return UnitValue.instance
+        }
+
+        var builtin: String? = none
+        if name == "load" {
+            builtin = "raw_load"
+        } else if name == "loadUnaligned" {
+            builtin = "raw_load_unaligned"
+        } else if name == "take" {
+            builtin = "raw_take"
+        } else if name == "initialize" {
+            builtin = "raw_init"
+        } else if name == "initializeUnaligned" {
+            builtin = "raw_init_unaligned"
+        }
+
+        guard let rawBuiltin = builtin, call.arguments.count == (rawBuiltin.hasPrefix("raw_init") ? 2 : 1) else {
+            return missing(call, "the builtin 'RawMemory.\(name)'")
+        }
+
+        guard let rawAddress = expression(call.arguments[0]) else {
+            return none
+        }
+
+        if call.arguments.count == 1 {
+            // A Void, or a Never, is nothing in memory.
+            guard let type = lowerType(call.type) else {
+                return missing(call, "the type '\(call.type.toDisplayString())' in raw memory")
+            }
+
+            if type == SilType.unit {
+                return UnitValue.instance
+            }
+
+            return emit(BuiltinInst(rawBuiltin, type, [rawAddress]))
+        }
+
+        guard let value = expression(call.arguments[1]) else {
+            return none
+        }
+
+        if value.type != SilType.unit {
+            _ = emit(BuiltinInst(rawBuiltin, SilType.unit, [rawAddress, owned(value)]))
+        }
+
+        return UnitValue.instance
+    }
+
+    /// 'blackBox(value)': the value, put in a slot the builtin 'black_box'
+    /// is given the address of, and taken out again. Natively that is an
+    /// empty assembly statement that may read and write any memory, so the
+    /// optimiser must compute the value and cannot know what comes back: a
+    /// benchmark's work is not deleted or folded away.
+    fn blackBox(_ call: BoundCall) -> SilValue? {
+        guard call.arguments.count == 1 else {
+            return missing(call, "'blackBox' without a value")
+        }
+
+        guard let value = expression(call.arguments[0]) else {
+            return none
+        }
+
+        let ownedValue = owned(value)
+        let slot = newSlot(ownedValue.type, "$blackBox")
+        _ = emit(StoreInst(ownedValue, slot, .Init))
+        _ = emit(BuiltinInst(SilBuiltins.blackBox, SilType.unit, [slot]))
+        return emit(LoadInst(slot, ownedValue.type.isTrivial ? LoadKind.Trivial : LoadKind.Take))
+    }
+
+    /// '#file', '#line', '#column', '#function' and '#module'
+    /// (spec/lexical.md §9): where they are written, known now, so each is a
+    /// literal. The place is the builtin's own file's: a default argument's
+    /// is its call's, and the globals' initialiser lowers every file's
+    /// globals with the first file's text.
+    fn compilerBuiltin(_ builtin: BoundBuiltin) -> SilValue? {
+        var text = source
+        var fileName = generator.treeOf(source)?.path ?? "<unknown>"
+        if let tree = generator.compilation.treeOf(builtin.syntax) {
+            text = generator.textOf(tree)
+            fileName = tree.path
+        }
+
+        let position = text.linePosition(builtin.syntax.span.start)
+        match builtin.name {
+            case "file"     => return emit(StringLiteralInst(fileName))
+            case "line"     => return emit(IntegerLiteralInst(SilType.int, position.line))
+            case "column"   => return emit(IntegerLiteralInst(SilType.int, position.column))
+            case "function" => return emit(StringLiteralInst(FunctionLowering.functionName(symbol)))
+
+            // What the build's minimum does not settle, the system running the program is asked.
+            case "available" => {
+                guard let version = builtin.version else {
+                    return missing(builtin, "the builtin '#\(builtin.name)'")
+                }
+
+                return emit(BuiltinInst(
+                    "os_version_at_least",
+                    SilType.bool,
+                    [
+                        emit(IntegerLiteralInst(SilType.int, version.major)),
+                        emit(IntegerLiteralInst(SilType.int, version.minor)),
+                        emit(IntegerLiteralInst(SilType.int, version.build.max(other: 0))),
+                    ]
+                ))
+            }
+            case "module" => {
+                var container: Symbol? = symbol
+                while let at = container, !(at is ModuleSymbol) {
+                    container = at.containingSymbol
+                }
+
+                return emit(StringLiteralInst(container?.name ?? ""))
+            }
+            default => return missing(builtin, "the builtin '#\(builtin.name)'")
+        }
+    }
+
+    /// CompilerBuiltin's 'FunctionName': a closure is in the function that
+    /// wrote it; an accessor is named for its property or subscript; the
+    /// rest by their own names.
+    static fn functionName(_ given: Symbol?) -> String {
+        var function = given
+        while let unnamed = function as? FunctionSymbol, unnamed.name == "" {
+            function = unnamed.containingSymbol
+        }
+
+        guard let named = function else {
+            return ""
+        }
+
+        if let accessor = named as? FunctionSymbol, accessor.functionKind == .Accessor, let member = accessor.containingSymbol {
+            return member.name
+        }
+
+        return named.name
+    }
+
+    static fn describe(_ syntax: SyntaxNode) -> String {
+        let text = syntax.text.trimmed()
+        let lines = text.split(separator: '\n')
+        let line = lines.isEmpty ? "" : lines[0]
+        return line.count > 40 ? String(line.dropLast(line.count - 40)) + "…" : line
+    }
+}

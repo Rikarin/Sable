@@ -1,0 +1,188 @@
+module Compiler.SIL
+
+// src/Sable.SIL/BorrowViews.cs.
+
+import Sable.Collections
+
+/// A view of a local array — not an inline one, which a view copies out —
+/// ('slice_of' of a 'load_borrow' of its slot, the borrow ended at once)
+/// lasts, borrowed, as long as the view does, where nothing writes the slot
+/// meanwhile: the borrow's end sinks to the view's destroys, wherever they
+/// are, and the view is 'slice_of_borrowed' — no retain of the buffer, no
+/// release. A loop that changes an array, then passes views of it to calls,
+/// 'dot(x, y)' each turn, makes one each turn.
+///
+/// Every path from the view must reach one of its destroys without coming
+/// back to the view, and on the way nothing may be given the slot's address
+/// but to read it: a slot on the stack is written by nothing else. An async
+/// function is left alone: what it holds across a suspension its frame
+/// keeps.
+public final class BorrowViews: SilPass {
+    public init() { }
+
+    public var name: String => "borrow-views"
+
+    public fn run(_ function: SilFunction) {
+        if function.type.isAsync {
+            return
+        }
+
+        var uses: Uses? = none
+        for block in function.blocks {
+            var i = 0
+            while i < block.instructions.count {
+                guard let view = block.instructions[i] as? BuiltinInst, view.name == "slice_of", view.operands.count == 1, let borrow = view.operands[0] as? LoadBorrowInst,
+                    let slot = borrow.address as? AllocStackInst, !view.type.isTrivial, borrow.type is ArrayType else {
+                    i += 1
+                    continue
+                }
+
+                if uses == none {
+                    uses = Uses(function)
+                }
+
+                guard let known = uses, let found = BorrowViews.ends(function, block, i, view, borrow, slot, known) else {
+                    i += 1
+                    continue
+                }
+
+                view.rename("slice_of_borrowed")
+                SilEdit.remove(block, found.end)
+                for destroy in found.destroys {
+                    let destroyBlock = destroy.block!
+                    let at = SilEdit.indexOf(destroyBlock.instructions, destroy)
+                    destroyBlock.instructions[at] = SilEdit.placed(EndBorrowInst(borrow), destroyBlock, destroy.location)
+                }
+
+                uses = none
+                i += 1
+            }
+        }
+    }
+
+    /// The borrow's end, just after the view, and the view's destroys; none when the borrow cannot last to them.
+    static fn ends(_ _function: SilFunction, _ block: SilBlock, _ at: Int, _ view: BuiltinInst, _ borrow: LoadBorrowInst, _ slot: AllocStackInst, _ uses: Uses)
+        -> (end: EndBorrowInst, destroys: DestroyValueInst[>..])? {
+        // The borrow is used by the view alone after it, and ends in the view's block.
+        var end: EndBorrowInst? = none
+        for user in uses.of(borrow) {
+            if user === view {
+                continue
+            }
+
+            if let ended = user as? EndBorrowInst, ended.block! === block, end == none, SilEdit.indexOf(block.instructions, ended) > at {
+                end = ended
+                continue
+            }
+
+            if !(user.block! === block) || SilEdit.indexOf(block.instructions, user) > at {
+                return none
+            }
+        }
+
+        guard let ending = end else {
+            return none
+        }
+
+        var destroys: DestroyValueInst[>..] = []
+        for user in uses.of(view) {
+            if let destroy = user as? DestroyValueInst, !destroy.uncounted {
+                destroys.append(destroy)
+            } else if Uses.consumes(user, view) {
+                return none
+            }
+        }
+
+        // A view gone in its own block is left as it is: around a call LLVM
+        // then inlines, its retain and release cost less than what borrowing
+        // changes in the inlined code (frustum-cull's culling loop, 2% slower).
+        if destroys.count == 0 || destroys.allSatisfy({ d in d.block! === block }) {
+            return none
+        }
+
+        // Every path on from the view, to a destroy: nothing on it writes the slot.
+        var targets = Set<SilInstruction>()
+        for destroy in destroys {
+            _ = targets.insert(destroy)
+        }
+
+        var seen = Set<SilBlock>()
+        var pending: (block: SilBlock, from: Int)[>..] = [(block: block, from: at + 1)]
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            let current = next.block
+            var reached = false
+            var k = next.from
+            while k < current.instructions.count {
+                let instruction = current.instructions[k]
+                if targets.contains(instruction) {
+                    reached = true
+                    break
+                }
+
+                if !(instruction === ending) && BorrowViews.writes(instruction, slot) {
+                    return none
+                }
+
+                if instruction is ReturnInst || instruction is ThrowInst || instruction is UnreachableInst {
+                    return none
+                }
+
+                k += 1
+            }
+
+            if reached {
+                continue
+            }
+
+            for successor in current.successors {
+                if successor === block {
+                    return none
+                }
+
+                if seen.insert(successor) {
+                    pending.append((block: successor, from: 0))
+                }
+            }
+        }
+
+        // A destroy in the view's own block comes after the borrow's end, which it then takes the place of.
+        return (end: ending, destroys: destroys)
+    }
+
+    /// Whether the instruction may write the slot: given its address, or one inside it, other than to read.
+    static fn writes(_ instruction: SilInstruction, _ slot: AllocStackInst) -> Bool {
+        if let load = instruction as? LoadInst, load.kind != .Take {
+            return false
+        }
+
+        if instruction is LoadBorrowInst || instruction is EndBorrowInst || instruction is StructElementAddrInst || instruction is TupleElementAddrInst {
+            return false
+        }
+
+        return instruction.operands.contains(where: { o in o.type is AddressType && BorrowViews.inSlot(o, slot) })
+    }
+
+    static fn inSlot(_ address: SilValue, _ slot: AllocStackInst) -> Bool {
+        var at = address
+        var depth = 0
+        while depth < 32 {
+            depth += 1
+            if let found = at as? AllocStackInst {
+                return found === slot
+            }
+
+            if let element = at as? StructElementAddrInst {
+                at = element.address
+            } else if let element = at as? TupleElementAddrInst {
+                at = element.address
+            } else if let element = at as? EnumPayloadAddrInst {
+                at = element.address
+            } else {
+                return false
+            }
+        }
+
+        return true
+    }
+}

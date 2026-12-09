@@ -1,0 +1,489 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Binder.cs: tuples and arrays (BindTuple to BindArray,
+// 8329-8572), '@flags' arrays (BindFlags, 9115), dictionaries
+// (BindDictionary, 9195) and record expressions (BindRecordExpression and
+// InferredRecordType, 9375-9526).
+
+import Compiler.Syntax
+import Sable.Syntax
+
+extension Binder {
+    fn bindTuple(_ syntax: TupleExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        let written = syntax.elements.toArray()
+
+        // '(1, 2)' where '(I64, I64)' is wanted: each element is read against
+        // its own expected type, as an array literal's are, so a literal can
+        // take the type the context asks for.
+        var expected: TypeSymbol[>..]? = none
+        if let wanted = Binder.expand(expectedType) as? TupleTypeSymbol, wanted.elementTypes.count == written.count {
+            expected = wanted.elementTypes
+        }
+
+        var elements: BoundExpression[>..] = []
+        var names: String?[>..] = []
+        for (i, element) in written.enumerated() {
+            if let types = expected {
+                let bound = bindExpression(element.expression, expectedType: types[i])
+                if conversions.hasImplicitConversion(bound.type, types[i], sourceIsLiteral: Binder.isLiteral(bound)) {
+                    elements.append(convert(bound, types[i], element.expression.node))
+                } else {
+                    elements.append(bound)
+                }
+            } else {
+                elements.append(bindExpression(element.expression))
+            }
+
+            names.append(element.nameToken.map { $0.text })
+        }
+
+        // '()' is the unit value, of the unit type 'Void' (TypeBinder).
+        var type: TypeSymbol = core.void
+        if !elements.isEmpty {
+            type = TupleTypeSymbol(elements.map { $0.type }, names)
+        }
+
+        return BoundTuple(syntax.node, type, elements)
+    }
+
+    /// Notes the array literals an argument holds: what their elements are
+    /// may be for the parameter to say.
+    fn addArrayArgument(_ argument: ExpressionSyntax) {
+        guard let array = ArrayExpressionSyntax.cast(Binder.unparenthesised(argument).node) else {
+            return
+        }
+
+        arrayArguments.append(array.node)
+        for element in array.elements {
+            addArrayArgument(element)
+        }
+    }
+
+    /// A 'none' no context gave a type: an optional of nothing yet.
+    static fn isUntypedNone(_ expression: BoundExpression) -> Bool {
+        guard let optional = expression.type as? OptionalTypeSymbol, optional.underlyingType.isError else {
+            return false
+        }
+
+        return Binder.isNone(expression)
+    }
+
+    fn bindArray(_ syntax: ArrayExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        var isArgument = false
+        if let at = arrayArguments.firstIndex(where: { $0 == syntax.node }) {
+            _ = arrayArguments.remove(at: at)
+            isArgument = expectedType == none
+        }
+
+        var inconsistent: (element: SyntaxNode, message: String)? = none
+
+        // '[.Read, .Write]' where a '@flags' enum is wanted: the flags,
+        // together.
+        if let flags = Binder.expand(expectedType) as? NamedTypeSymbol, flags.isFlags {
+            return bindFlags(syntax, flags)
+        }
+
+        var wantedType = expectedType
+
+        // An optional array's literal is the array's, then wrapped.
+        if let optional = wantedType as? OptionalTypeSymbol, let wrapped = optional.underlyingType as? ArrayTypeSymbol {
+            wantedType = wrapped
+        }
+
+        wantedType = Binder.theCaseOf(wantedType, { $0 is ArrayTypeSymbol })
+
+        // A parameter a 'where Value == E[>..]' makes an array is that array.
+        if let pending = wantedType, pending is TypeParameterSymbol || pending is DependentMemberTypeSymbol, let same = conversions.equivalence.canonical(pending) as? ArrayTypeSymbol {
+            wantedType = same
+        }
+
+        var expectedElement: TypeSymbol? = (wantedType as? ArrayTypeSymbol)?.elementType
+
+        // With no type asked for, the literals and the implicit members take
+        // the others' type, as they would one the context gave:
+        // '[0x54, 0x5A, version]' of a U8 is a U8 array, and
+        // '[Level.Low, .High]' a Level array. The others are bound first to
+        // say what it is.
+        let written = syntax.elements.toArray()
+        let literalElements = expectedElement == none && written.contains(where: { Binder.takesOthersType($0) }) && !written.allSatisfy { Binder.takesOthersType($0) }
+        var bound: BoundExpression?[>..] = []
+        for element in written {
+            if !literalElements || !Binder.takesOthersType(element) {
+                bound.append(bindExpression(element, expectedType: expectedElement))
+            } else {
+                bound.append(none)
+            }
+        }
+
+        if literalElements {
+            var others: TypeSymbol = ErrorTypeSymbol.instance
+            var found = false
+            for each in bound {
+                if let typed = each, !Binder.isUntypedNone(typed) {
+                    others = typed.type
+                    found = true
+                    break
+                }
+            }
+
+            if !found {
+                for each in bound {
+                    if let typed = each {
+                        others = typed.type
+                        break
+                    }
+                }
+            }
+
+            for i in 0..<bound.count {
+                if bound[i] == none {
+                    bound[i] = bindExpression(written[i], expectedType: others.isError ? none : others)
+                }
+            }
+        }
+
+        var elements: BoundExpression[>..] = []
+        for each in bound {
+            elements.append(each!)
+        }
+
+        var asWritten = elements
+
+        // 'T[..k]' holds at most k; 'T[k]' holds exactly k, where it is.
+        if let bounded = wantedType as? ArrayTypeSymbol, let capacity = bounded.capacity {
+            if bounded.arrayKind == .Inline && elements.count > Int(capacity) {
+                error(.ERR_TypeMismatch, syntax.node.span, "'\(bounded.toDisplayString())' holds at most \(capacity) elements, and this literal has \(elements.count)")
+            }
+
+            if bounded.arrayKind == .Fixed && elements.count != Int(capacity) {
+                error(.ERR_TypeMismatch, syntax.node.span, "'\(bounded.toDisplayString())' holds exactly \(capacity) elements, and this literal has \(elements.count)")
+            }
+        }
+
+        // '[Int.self, String.self]': types of several, so Types.
+        if expectedElement == none && elements.count > 1 && elements.contains(where: { !$0.type.equals(elements[0].type) }) && elements.allSatisfy({ $0.type is MetatypeTypeSymbol || $0.type.equals(core.type) }) {
+            expectedElement = core.type
+        }
+
+        var elementType: TypeSymbol
+        if let known = expectedElement {
+            // The context says what the elements are, so each one is checked
+            // against that rather than taken on trust.
+            elements = elements.map { convert($0, known, $0.syntax) }
+            elementType = known
+        } else if elements.isEmpty {
+            elementType = ErrorTypeSymbol.instance
+        } else {
+            // '[a, none]' holds a 'G?': the elements that are something say
+            // what, and a 'none' among them makes it optional.
+            elementType = (elements.first(where: { !Binder.isUntypedNone($0) }) ?? elements[0]).type
+            var optionalOfSomething = false
+            if let optional = elementType as? OptionalTypeSymbol, !optional.underlyingType.isError {
+                optionalOfSomething = true
+            }
+
+            if optionalOfSomething || !elementType.isError && elements.contains(where: { Binder.isUntypedNone($0) }) {
+                let typed: TypeSymbol = (elementType as? OptionalTypeSymbol) ?? OptionalTypeSymbol(elementType)
+                elementType = typed
+                var retyped: BoundExpression[>..] = []
+                for each in elements {
+                    if Binder.isUntypedNone(each) {
+                        retyped.append(bindExpression(ExpressionSyntax.cast(each.syntax)!, expectedType: typed))
+                    } else {
+                        retyped.append(each)
+                    }
+                }
+
+                elements = retyped
+                asWritten = elements
+            }
+
+            for element in elements {
+                if element.type.equals(elementType) {
+                    continue
+                }
+
+                if conversions.hasImplicitConversion(element.type, elementType, sourceIsLiteral: Binder.isLiteral(element)) {
+                    continue
+                }
+
+                let message = "this element is '\(element.type.toDisplayString())' but the array holds '\(elementType.toDisplayString())'"
+                if isArgument {
+                    inconsistent = (element: element.syntax, message: message)
+                } else {
+                    error(.ERR_InconsistentArrayElements, element.syntax.span, message)
+                }
+
+                elementType = ErrorTypeSymbol.instance
+                break
+            }
+
+            // The first element said what the array holds; the others that
+            // differ get there by a conversion — '[j, true]' of a 'Json' puts
+            // the Bool in the union — and the array holds what it made. One
+            // already of that type is left as it is: an argument's literal is
+            // checked once the call says what its elements are.
+            if !elementType.isError {
+                let holds = elementType
+                elements = elements.map { $0.type.equals(holds) ? $0 : convert($0, holds, $0.syntax) }
+            }
+        }
+
+        if elements.isEmpty && expectedElement == none {
+            error(.ERR_CannotInferType, syntax.node.span, "an empty array needs a type annotation")
+        }
+
+        // An array literal has no storage kind of its own; like a numeric
+        // literal, it takes the one the context asks for.
+        var arrayKind: ArrayKind = .Fixed
+        if let expected = wantedType as? ArrayTypeSymbol {
+            arrayKind = expected.arrayKind
+        }
+
+        let result = BoundArray(syntax.node, ArrayTypeSymbol(elementType, arrayKind), elements)
+        result.asWritten = isArgument ? asWritten : none
+        result.inconsistent = inconsistent
+        return result
+    }
+
+    fn bindFlags(_ syntax: ArrayExpressionSyntax, _ flags: NamedTypeSymbol) -> BoundExpression {
+        var elements: BoundExpression[>..] = []
+        for element in syntax.elements {
+            elements.append(bindExpression(element, expectedType: flags))
+        }
+
+        return combineFlags(syntax.node, elements, flags)
+    }
+
+    /// A '@flags' enum's flags, each converted to it as it comes, or'ed
+    /// together: none of them, its zero.
+    fn combineFlags(_ syntax: SyntaxNode, _ elements: BoundExpression[>..], _ flags: NamedTypeSymbol) -> BoundExpression {
+        var combined: BoundExpression? = none
+        for element in elements {
+            let value = convert(element, flags, element.syntax)
+            if let before = combined {
+                combined = BoundBinaryOperator(syntax, flags, .Or, before, value)
+            } else {
+                combined = value
+            }
+        }
+
+        return combined ?? BoundConversion(syntax, flags, BoundLiteral(syntax, compilation.enumRawType(flags), LiteralValue.Int64(0)), .Explicit)
+    }
+
+    /// Where a union is expected, the one case of it a literal could be:
+    /// '["a", 1.5]' for a 'Json' is its 'Json[]', so the elements are bound
+    /// expecting a Json each. The expected type itself otherwise.
+    static fn theCaseOf(_ expected: TypeSymbol?, _ fits: (TypeSymbol) -> Bool) -> TypeSymbol? {
+        guard let cases = StructuralUnionTypeSymbol.of(expected) else {
+            return expected
+        }
+
+        var candidates: TypeSymbol[>..] = []
+        for each in cases.cases {
+            if fits(each) {
+                candidates.append(each)
+                if candidates.count == 2 {
+                    break
+                }
+            }
+        }
+
+        return candidates.count == 1 ? candidates[0] : expected
+    }
+
+    /// Binds '["a": 1]' and the empty '[:]'.
+    fn bindDictionary(_ syntax: DictionaryExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        var expectedKey: TypeSymbol? = none
+        var expectedValue: TypeSymbol? = none
+
+        let wantedType = Binder.theCaseOf(expectedType, { core.isDictionary($0) })
+        if let wanted = wantedType as? NamedTypeSymbol, core.isDictionary(wanted), wanted.typeArguments.count == 2 {
+            expectedKey = wanted.typeArguments[0]
+            expectedValue = wanted.typeArguments[1]
+        }
+
+        var entries: BoundDictionaryEntry[>..] = []
+        var keyType = expectedKey
+        var valueType = expectedValue
+
+        for entry in syntax.entries {
+            let key = bindExpression(entry.key, expectedType: keyType)
+            let value = bindExpression(entry.value, expectedType: valueType)
+
+            let keyIs = keyType ?? key.type
+            let valueIs = valueType ?? value.type
+            keyType = keyIs
+            valueType = valueIs
+
+            entries.append(BoundDictionaryEntry(convert(key, keyIs, entry.key.node), convert(value, valueIs, entry.value.node)))
+        }
+
+        guard let key = keyType, let value = valueType else {
+            error(.ERR_CannotInferType, syntax.node.span, "an empty dictionary needs a type annotation")
+            return BoundError(syntax.node)
+        }
+
+        guard let dictionary = core.dictionary else {
+            error(.ERR_NotAType, syntax.node.span, "a dictionary needs Sable.Core's 'Dictionary', which is not here")
+            return BoundError(syntax.node)
+        }
+
+        // Its key must be Hashable, as '[Key: Value]' written out asks: a key
+        // type the context gave was checked where it was written.
+        if expectedKey == none {
+            compilation.typeBinder.checkTypeArguments(dictionary, [key, value], syntax.node.span, containingSymbol, syntax.node)
+        }
+
+        let result = BoundDictionary(syntax.node, dictionary.construct([key, value]), entries)
+        record(syntax.node, result)
+        return result
+    }
+
+    fn bindRecordExpression(_ syntax: RecordExpressionSyntax) -> BoundExpression {
+        // 'Pair { first: 1, second: "a" }' names a generic type without its
+        // arguments, which the field values settle — so the name is resolved
+        // first and the arguments inferred, rather than demanded up front.
+        var type: TypeSymbol
+        if let inferred = inferredRecordType(syntax) {
+            type = inferred
+        } else {
+            type = sub(compilation.typeBinder.bindType(syntax.type, containingSymbol, scope))
+        }
+
+        guard let named = type as? NamedTypeSymbol else {
+            if !type.isError {
+                error(.ERR_NotAValue, syntax.type.node.span, "'\(type.toDisplayString())' has no fields to initialise")
+            }
+
+            return BoundError(syntax.node)
+        }
+
+        let substitution = TypeSubstitution.forType(named)
+        var fields: BoundRecordField[>..] = []
+        var initialized: String[>..] = []
+
+        for initializer in syntax.fields {
+            let name = initializer.nameToken.text
+            var field: FieldSymbol? = none
+            for member in named.members(named: name) {
+                if let found = member as? FieldSymbol {
+                    field = found
+                    break
+                }
+            }
+
+            // An observed property is initialised in its storage: a value
+            // being made has no old value to observe.
+            if let observed = field, let storage = observed.backingField, compilation.observedProperties[observed] != none {
+                field = storage
+            }
+
+            guard let target = field else {
+                error(.ERR_NameNotFound, initializer.nameToken.span, "'\(named.toDisplayString())' has no field named '\(name)'")
+                continue
+            }
+
+            // A value holds its stored fields alone: a static one is the
+            // type's, a computed one is worked out.
+            if target.isStatic || target.isComputed && target.backingField == none {
+                let what = target.isStatic ? "static" : "computed"
+                error(.ERR_NameNotFound, initializer.nameToken.span, "'\(name)' is \(what), so a value of '\(named.toDisplayString())' does not hold it, and it has no place here")
+                if let dropped = initializer.expression {
+                    _ = bindExpression(dropped)
+                }
+
+                continue
+            }
+
+            if initialized.contains(name) {
+                error(.ERR_DuplicateDeclaration, initializer.nameToken.span, "'\(name)' is initialised more than once")
+            } else {
+                initialized.append(name)
+            }
+
+            let fieldType = substitution.apply(target.type)
+
+            var value: BoundExpression
+            if let expression = initializer.expression {
+                value = convert(bindExpression(expression, expectedType: fieldType), fieldType, expression.node)
+            } else {
+                value = BoundError(initializer.node)
+            }
+
+            fields.append(BoundRecordField(target, value))
+        }
+
+        var missing: String[>..] = []
+        for member in named.members {
+            if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed, !field.hasInitializer, !initialized.contains(field.displayName) {
+                missing.append(field.displayName)
+            }
+        }
+
+        if !missing.isEmpty {
+            let message = missing.count == 1 ? "'\(missing[0])' is not initialised" : "'\(missing.joined(separator: "', '"))' are not initialised"
+            error(.ERR_MissingFieldInitializer, syntax.node.span, message)
+        }
+
+        // What a generic type's record leaves out, read with the type
+        // arguments it has here.
+        if missing.isEmpty && !substitution.isEmpty {
+            for member in named.members {
+                if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed, field.hasInitializer, !initialized.contains(field.displayName),
+                    let value = fieldDefault(syntax.node, field, substitution.apply(field.type), substitution) {
+                    fields.append(BoundRecordField(field, value))
+                }
+            }
+        }
+
+        return BoundRecordExpression(syntax.node, named, fields)
+    }
+
+    /// A generic type written without its arguments in a record literal,
+    /// with the arguments read off the field values.
+    fn inferredRecordType(_ syntax: RecordExpressionSyntax) -> NamedTypeSymbol? {
+        guard let name = SimpleNameTypeSyntax.cast(syntax.type.node), name.typeArgumentList == none else {
+            return none
+        }
+
+        let found = compilation.typeBinder.lookup(name.identifier.text, containingSymbol, scope, name.node.span)
+        guard let definition = found as? NamedTypeSymbol, definition.typeArguments.isEmpty, !definition.typeParameters.isEmpty else {
+            return none
+        }
+
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+
+        // The field values are bound again below, in the position they turn
+        // out to have, so this pass asks rather than tells.
+        diagnosticBag.suppress()
+        for initializer in syntax.fields {
+            guard let expression = initializer.expression else {
+                continue
+            }
+
+            var field: FieldSymbol? = none
+            for member in definition.members(named: initializer.nameToken.text) {
+                if let found = member as? FieldSymbol {
+                    field = found
+                    break
+                }
+            }
+
+            guard let target = field else {
+                continue
+            }
+
+            _ = TypeSubstitution.unify(target.type, bindExpression(expression).type, definition.typeParameters, &map)
+        }
+
+        diagnosticBag.unsuppress()
+
+        if map.count != definition.typeParameters.count {
+            return none
+        }
+
+        let substitution = TypeSubstitution(map)
+        return definition.construct(definition.typeParameters.map { substitution.apply($0) })
+    }
+}

@@ -1,0 +1,195 @@
+//@ env: SABLE_VERIFY_PASSES=1
+// Closures the passes take apart (PassTests, second half): an autoclosure or
+// a small closure inlined where it is called leaves no closure, no context
+// and no call of its code behind; one made in the frame holds what it
+// captures unowned where something else keeps that alive for longer.
+//=== release-assert
+//@ run: interpret -O2
+//@ check: clean
+// AReleaseAssertLeavesNoClosureBehind: an '@autoclosure' argument is a
+// closure inlined away (#289): in a release build (-O defines RELEASE),
+// 'assert' is empty, so its condition and message, closures before the
+// passes, are made and destroyed and nothing more; afterwards nothing of
+// them is left, and nothing they would have done is done: probe(1) = 3, and
+// nothing else printed ('evaluated' is not).
+// As lowered (release-assert-lowered): closures in M.probe, a
+// 'partial_apply' of a closure's code that is always inlined. After the
+// passes (release-assert-sil): no 'partial_apply' and no '$context'
+// allocated in any of M's functions, no 'function_ref' of a '$closure' in
+// M.probe, and no 'alloc_ref' there but '[stack]' ones (the box of 'n').
+module M
+fn counted(_ value: Bool) -> Bool {
+    print("evaluated")
+    return value
+}
+fn probe(_ limit: Int) -> Int {
+    var n = 2
+    assert(counted(n < limit), "n is \(n), and the limit \(limit)")
+    n = n + 1
+    return n
+}
+fn main() {
+    print("probe(1) = \(probe(1))")
+}
+//=== release-assert-lowered
+//@ source: release-assert
+//@ run: dump sil -O2 --each-pass
+//@ view: sil after=lowering sil:M.probe sil:M.probe$*
+//@ check: clean
+//=== release-assert-sil
+//@ source: release-assert
+//@ run: dump sil -O2
+//@ view: sil sil:M.*
+//@ check: clean
+//=== inlined-closures
+//@ run: interpret -O0
+//@ check: clean
+// AnAutoclosureCalledByAnInlinedCalleeIsInlinedWhereItIsCalled: a callee
+// that asks for an '@autoclosure' argument, inlined, has the argument's
+// code inlined where it asks, its captures read straight from the caller:
+// no closure is made, and the result is as before: probe(5) = 19, at -O0
+// and -O2 (inlined-closures-O2).
+// ASmallClosureCalledOnBothWaysOfAnInlinedBranchMakesNoContext: a trailing
+// closure that is no autoclosure, given to an inlined function that calls
+// it on both ways of a branch, is inlined in both: no closure is made, nor
+// its context, and the result is as before: both(6) = 324.
+// At -O2 (inlined-closures-sil): M.probe has no 'partial_apply' and no
+// 'apply' of anything but a 'function_ref'; M.both has no 'partial_apply'
+// and no 'alloc_ref'.
+module M
+fn orElse(_ value: Int?, _ fallback: @autoclosure () -> Int) -> Int {
+    if let v = value {
+        return v
+    }
+    return fallback()
+}
+fn probe(_ n: Int) -> Int {
+    var calls = 0
+    let words = ["a", "b"]
+    let first = orElse(none, n * 2 + words.count)
+    let second = orElse(7, n * 1000)
+    calls = calls + first + second
+    return calls
+}
+@inline(always)
+fn either(_ flag: Bool, _ body: (Int) -> Int) -> Int {
+    if flag {
+        return body(1) + 100
+    }
+    return body(2)
+}
+fn both(_ n: Int) -> Int {
+    var total = 0
+    for i in 0..<n {
+        total += either(i % 2 == 0) { x in x * i }
+    }
+    return total
+}
+fn main() {
+    print("probe(5) = \(probe(5))")
+    print("both(6) = \(both(6))")
+}
+//=== inlined-closures-O2
+//@ source: inlined-closures
+//@ run: interpret -O2
+//@ check: clean
+//=== inlined-closures-sil
+//@ source: inlined-closures
+//@ run: dump sil -O2
+//@ view: sil sil:M.probe sil:M.both
+//@ check: clean
+//=== frame-closures-O0
+//@ run: interpret -O0
+//@ check: clean
+// AClosureMadeInTheFrameHoldsWhatItCapturesUnowned: a closure made in the
+// frame holds what it captures unowned where something else keeps that
+// alive for longer (#573): 'self' of a struct method, a parameter the
+// caller lends, and a local the function holds until after the closure is
+// gone: no copy as it is made, the context's field 'unmanaged', so that
+// nothing releases it. A closure kept in a local and called twice, and one
+// that escapes, still copy; so does each in every opt-level, the
+// interpreter's answer the same: probe() = 2614433 at -O0 and -O2.
+// In the SIL (frame-closures-O0-sil, frame-closures-O2-sil):
+// M.Mesh.above$closure0$context and M.local$closure0$context are
+// 'unmanaged(0)'; M.Mesh.above and M.local have no 'copy_value' and no
+// 'load [copy]'; M.held$closure0$context and M.escapes$closure0$context,
+// where there are any, have no unmanaged field.
+module M
+final class Tag {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+struct Mesh {
+    let points: Int[>..]
+    let tag: Tag
+
+    @inline(never)
+    fn visit(_ body: (Int) -> Bool) -> Int {
+        var hits = 0
+        for i in 0..<points.count {
+            if body(i) {
+                hits += 1
+            }
+        }
+        return hits
+    }
+
+    @inline(never)
+    fn above(_ limit: Int) -> Int {
+        return visit { self.points[$0] > limit && self.tag.n > 0 }
+    }
+}
+
+var kept: (() -> Int)? = none
+
+@inline(never)
+fn keep(_ body: @escaping () -> Int) {
+    kept = body
+}
+
+@inline(never)
+fn local(_ n: Int) -> Int {
+    let mesh = Mesh(points: [1, 5, n], tag: Tag(n))
+    return mesh.visit { mesh.points[$0] >= n }
+}
+
+@inline(never)
+fn held(_ n: Int) -> Int {
+    let mesh = Mesh(points: [n, n], tag: Tag(n))
+    let count = { mesh.points.count + mesh.tag.n }
+    return count() + count()
+}
+
+@inline(never)
+fn escapes(_ mesh: Mesh) {
+    keep { mesh.points.count + mesh.tag.n }
+}
+
+fn probe() -> Int {
+    let mesh = Mesh(points: [3, 9, 4, 12], tag: Tag(1))
+    var total = 0
+    for limit in 0..<10 {
+        total += mesh.above(limit)
+    }
+    escapes(Mesh(points: [1, 2, 3], tag: Tag(30)))
+    return total * 100000 + local(7) * 10000 + held(20) * 100 + kept!()
+}
+
+fn main() {
+    print("probe() = \(probe())")
+}
+//=== frame-closures-O0-sil
+//@ source: frame-closures-O0
+//@ run: dump sil -O0
+//@ view: sil sil:M.Mesh.above sil:M.local M.*$context
+//@ check: clean
+//=== frame-closures-O2
+//@ source: frame-closures-O0
+//@ run: interpret -O2
+//@ check: clean
+//=== frame-closures-O2-sil
+//@ source: frame-closures-O0
+//@ run: dump sil -O2
+//@ view: sil sil:M.Mesh.above sil:M.local M.*$context
+//@ check: clean

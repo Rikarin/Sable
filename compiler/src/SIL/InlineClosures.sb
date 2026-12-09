@@ -1,0 +1,297 @@
+module Compiler.SIL
+
+// src/Sable.SIL/InlineClosures.cs.
+//
+// The C#'s 'Insert(block, ref at, …)' takes 'at' inout. TakeApart's stores
+// by field are a Dictionary, gone through in the order the fields were
+// first stored, as .NET's is (nothing is removed from it).
+
+import Sable.Collections
+
+/// Inlines a closure called where it is made, and takes its context apart:
+/// what an '@autoclosure' argument (SYNTAX.md §5) comes to once the inliner
+/// has put the callee's body in the caller.
+///
+/// A closure whose code is 'inline(always)' — an autoclosure's — that the
+/// function only calls and destroys is no closure at all: each call is its
+/// code, inlined with the context as its argument, and each destroy the
+/// context's. So is one whose code the inliner would inline there
+/// (Inliner.inlinesClosure), in code that is not compiled once for every
+/// type: a body given to 'withPointer', or a trailing closure given to an
+/// inlined function, as 'tracer.withSpan("a") { … }' with nothing
+/// listening. Nothing is left of the 'partial_apply'. A callee that never
+/// asked for the value, as 'assert' in a release build, leaves it only
+/// destroyed, and its argument is then never worked out.
+///
+/// A closure's context that nothing but the closure's inlined code reads —
+/// each field stored once, where it is made, and only loaded after — is its
+/// fields: each load is the value stored, a copy of it, or it borrowed, and
+/// the context's destroy is the stored values'. Nothing is allocated, on
+/// the heap or the stack; what the closure captured by reference, a box,
+/// may then not escape either, and PromoteToStack makes it in the frame.
+public final class InlineClosures: SilPass {
+    public init() { }
+
+    public var name: String => "inline-closures"
+
+    public fn run(_ function: SilFunction) {
+        guard let silModule = function.owningModule, !function.blocks.isEmpty else {
+            return
+        }
+
+        var changed = true
+        while changed {
+            changed = false
+            var closures: PartialApplyInst[>..] = []
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let closure = instruction as? PartialApplyInst {
+                        closures.append(closure)
+                    }
+                }
+            }
+
+            for closure in closures {
+                guard let code = closure.function as? FunctionRefInst, !closure.thickType.signature.isAsync,
+                    let callee = silModule.find(code.function), !callee.blocks.isEmpty,
+                    callee !== function, callee.inline != .Never,
+                    let uses = InlineClosures.onlyCalled(closure, Uses(function)) else {
+                    continue
+                }
+
+                var calls = 0
+                for use in uses {
+                    if use is ApplyInst {
+                        calls += 1
+                    }
+                }
+
+                if callee.inline == .Always || !function.isUnspecialised && Inliner.inlinesClosure(callee, calls) {
+                    InlineClosures.unclose(function, closure, code, callee, uses)
+                    changed = true
+                }
+            }
+
+            var contexts: AllocRefInst[>..] = []
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let context = instruction as? AllocRefInst {
+                        contexts.append(context)
+                    }
+                }
+            }
+
+            for context in contexts {
+                if InlineClosures.takeApart(function, context) {
+                    changed = true
+                }
+            }
+        }
+    }
+
+    /// The calls, destroys and copies of a closure — each copy only called
+    /// and destroyed too — when that is all it is used for; none when it is
+    /// passed, stored or returned.
+    static fn onlyCalled(_ closure: PartialApplyInst, _ uses: Uses) -> SilInstruction[>..]? {
+        var found: SilInstruction[>..] = []
+        var pending: SilValue[>..] = [closure]
+        while !pending.isEmpty {
+            let value = pending.removeLast()
+            for user in uses.of(value) {
+                if let apply = user as? ApplyInst, apply.callee === value, !apply.arguments.contains(where: { $0 === value }) {
+                    found.append(user)
+                } else if user is DestroyValueInst {
+                    found.append(user)
+                } else if let copy = user as? CopyValueInst {
+                    found.append(copy)
+                    pending.append(copy)
+                } else {
+                    return none
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// Each call of the closure becomes its code, inlined with the
+    /// closure's context for its own; the closure's destroy is the
+    /// context's, and a copy's is nothing.
+    static fn unclose(_ function: SilFunction, _ closure: PartialApplyInst, _ code: FunctionRefInst, _ callee: SilFunction, _ uses: SilInstruction[>..]) {
+        let context = closure.context
+        var calls: ApplyInst[>..] = []
+        for use in uses {
+            let block = use.block!
+            var at = SilEdit.indexOf(block.instructions, use)
+            if let apply = use as? ApplyInst {
+                // Only a vehicle for the inliner, which reads the context off
+                // it as the code's last argument.
+                var passed: SilValue
+                if let given = context {
+                    passed = given
+                } else {
+                    passed = InlineClosures.insert(block, &at, BuiltinInst("no_context", SilType.object), use.location)
+                }
+
+                var arguments = apply.arguments
+                arguments.append(passed)
+                let direct = SilEdit.placed(ApplyInst(code, apply.type, arguments), block, apply.location)
+                block.instructions[at] = direct
+                Uses.replace(function, apply, direct)
+                calls.append(direct)
+            } else if let destroy = use as? DestroyValueInst, destroy.value === closure, let given = context {
+                block.instructions[at] = SilEdit.placed(DestroyValueInst(given), block, destroy.location)
+            } else {
+                _ = block.instructions.remove(at: at)
+            }
+        }
+
+        SilEdit.remove(closure.block!, closure)
+        for call in calls {
+            Inliner.inline(function, call, callee)
+        }
+    }
+
+    static fn insert(_ block: SilBlock, _ at: inout Int, _ instruction: SilInstruction, _ location: SilLocation?) -> SilValue {
+        instruction.block = block
+        instruction.location = location
+        block.instructions.insert(instruction, at: at)
+        at += 1
+        return instruction
+    }
+
+    /// Replaces a closure's context nothing else holds with what was stored
+    /// in it. False, and nothing changed, for any other object, or a context
+    /// used in any other way.
+    static fn takeApart(_ function: SilFunction, _ context: AllocRefInst) -> Bool {
+        let type = context.classType
+        if type.deinitFunction != none || !type.name.hasSuffix("$context") {
+            return false
+        }
+
+        let uses = Uses(function)
+        var stores = Dictionary<Int, StoreInst>()
+        var loads: (load: SilInstruction, field: Int)[>..] = []
+        var destroys: DestroyValueInst[>..] = []
+        var dropped: SilInstruction[>..] = []
+        var pending: SilValue[>..] = [context]
+        while !pending.isEmpty {
+            let value = pending.removeLast()
+            for user in uses.of(value) {
+                if let cast = user as? UncheckedRefCastInst {
+                    dropped.append(cast)
+                    pending.append(cast)
+                } else if let field = user as? RefElementAddrInst, !(type.fields[field.fieldIndex].type is WeakStorageType), !(type.fields[field.fieldIndex].type is UnownedStorageType) {
+                    dropped.append(field)
+                    for access in uses.of(field) {
+                        if let store = access as? StoreInst, store.address === field, stores[field.fieldIndex] == none {
+                            stores[field.fieldIndex] = store
+                        } else if let load = access as? LoadInst, load.kind == .Trivial || load.kind == .Copy {
+                            loads.append((load: access as SilInstruction, field: field.fieldIndex))
+                        } else if access is LoadBorrowInst {
+                            loads.append((load: access as SilInstruction, field: field.fieldIndex))
+                        } else if let check = access as? BuiltinInst, check.name == "access_check_modify" || check.name == "access_check_read" {
+                            // A field no one else can reach is never accessed
+                            // in conflict: its dynamic exclusivity checks go with it.
+                            dropped.append(access)
+                        } else {
+                            return false
+                        }
+                    }
+                } else if let shared = user as? BuiltinInst, shared.name == "share_into", shared.operands[0] === value {
+                    dropped.append(shared)
+                } else if let destroy = user as? DestroyValueInst, value === context {
+                    destroys.append(destroy)
+                } else {
+                    return false
+                }
+            }
+        }
+
+        if destroys.isEmpty {
+            return false
+        }
+
+        // Each load is of a value stored before it, on every path to it.
+        var dominators: Dictionary<SilBlock, Set<SilBlock>>? = none
+        fn before(_ first: SilInstruction, _ then: SilInstruction) -> Bool {
+            if first.block! === then.block! {
+                return SilEdit.indexOf(first.block!.instructions, first) < SilEdit.indexOf(then.block!.instructions, then)
+            }
+
+            if dominators == none {
+                dominators = SilVerifier.dominators(function)
+            }
+
+            if let over = dominators![then.block!] {
+                return over.contains(first.block!)
+            }
+
+            return false
+        }
+
+        for (load, field) in loads {
+            guard let store = stores[field], before(store, load) else {
+                return false
+            }
+        }
+
+        for (_, store) in stores {
+            for destroy in destroys {
+                if !before(store, destroy) {
+                    return false
+                }
+            }
+        }
+
+        for (load, field) in loads {
+            let stored = stores[field]!.value
+            let block = load.block!
+            if let copied = load as? LoadInst, copied.kind == .Copy {
+                let copy = SilEdit.placed(CopyValueInst(stored), block, load.location)
+                block.instructions[SilEdit.indexOf(block.instructions, load)] = copy
+                Uses.replace(function, load, copy)
+            } else if load is LoadBorrowInst {
+                for end in uses.of(load) {
+                    if end is EndBorrowInst {
+                        SilEdit.remove(end.block!, end)
+                    }
+                }
+
+                SilEdit.remove(block, load)
+                Uses.replace(function, load, stored)
+            } else {
+                SilEdit.remove(block, load)
+                Uses.replace(function, load, stored)
+            }
+        }
+
+        // The context's destroy was its fields' release: now the values' —
+        // but for a field that held its value without owning it
+        // (BorrowCaptures).
+        for destroy in destroys {
+            let block = destroy.block!
+            var at = SilEdit.indexOf(block.instructions, destroy)
+            _ = block.instructions.remove(at: at)
+            for (field, store) in stores {
+                if type.ownsField(field) {
+                    block.instructions.insert(SilEdit.placed(DestroyValueInst(store.value), block, destroy.location), at: at)
+                    at += 1
+                }
+            }
+        }
+
+        var gone: SilInstruction[>..] = []
+        for (_, store) in stores {
+            gone.append(store)
+        }
+
+        gone.append(contentsOf: dropped)
+        gone.append(context)
+        for instruction in gone {
+            SilEdit.remove(instruction.block!, instruction)
+        }
+
+        return true
+    }
+}

@@ -1,0 +1,199 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Compilation.Builtins.cs: '@builtin("name")', how the
+// standard library declares, in Sable, a member whose body is one of SIL's
+// builtins; and '@builtin', naming none, one whose body the compiler writes
+// for each type or call it is used with.
+//
+// Only the standard library may do this: Sable.Core and the other modules
+// named Sable.*. A builtin assumes what its signature says and nothing
+// checks it at run time, so anywhere else it would be a way round the type
+// system. '@builtin' with no name is for what no one signature says, and
+// only Sable.Core and Sable.Interop, whose declarations SilGen knows, may
+// declare one (S3081).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension Compilation {
+    public static var builtinAttribute: String => "builtin"
+
+    /// The segment of a builtin's name that stands for the conforming type,
+    /// in a family declared in a protocol's extension.
+    public static var builtinFamilySelf: String => "Self"
+
+    /// The modules whose '@builtin' declarations may name no builtin: those
+    /// whose bodies SilGen writes.
+    public static fn isCompilerWritten(_ unit: String?) -> Bool {
+        return unit == CoreLibrary.moduleName || unit == "Sable.Interop"
+    }
+
+    /// The builtin a function, operator or computed property declaration
+    /// names, or none: reporting a misuse, after which the declaration is an
+    /// ordinary one. (The C#'s three BuiltinOf overloads.)
+    fn builtinOf(_ declaration: SyntaxNode) -> String? {
+        if let function = FunctionDeclarationSyntax.cast(declaration) {
+            guard let attribute = builtinAttributeOf(function.attributes) else {
+                return none
+            }
+
+            if function.body != none || function.expressionBody != none {
+                return malformed(attribute, "a '@builtin' function has no body: the builtin is its body")
+            }
+
+            // The SIMD builtins take their signatures from the vectors they
+            // are given where they are used, so one may be generic over a
+            // vector's lane count.
+            if function.typeParameters != none && !Compilation.isSimdBuiltin(attribute) {
+                return malformed(attribute, "a '@builtin' function cannot be generic: a builtin works on the types its signature names")
+            }
+
+            // 'mutating' passes the receiver where it is, for the builtins
+            // that change an array in place: SIL lowering checks the builtin
+            // takes an address.
+            if function.asyncKeyword != none || Symbol.hasModifier(function.modifiers, .AsyncKeyword) {
+                return malformed(attribute, "a '@builtin' function is not async: a builtin runs to completion where it is applied")
+            }
+
+            return builtinNameOf(attribute)
+        }
+
+        if let operation = OperatorDeclarationSyntax.cast(declaration) {
+            guard let attribute = builtinAttributeOf(operation.attributes) else {
+                return none
+            }
+
+            if operation.body != none || operation.expressionBody != none {
+                return malformed(attribute, "a '@builtin' operator has no body: the builtin is its body")
+            }
+
+            return builtinNameOf(attribute)
+        }
+
+        if let field = FieldDeclarationSyntax.cast(declaration) {
+            guard let attribute = builtinAttributeOf(field.attributes) else {
+                return none
+            }
+
+            var bodilessGetter = false
+            if let list = field.accessors, list.accessors.count == 1 {
+                let only = list.accessors[0]
+                bodilessGetter = only.keyword.kind == SableKind.GetKeyword.raw && only.body == none && only.expressionBody == none
+            }
+
+            if !bodilessGetter || Symbol.hasModifier(field.modifiers, .StaticKeyword) {
+                return malformed(attribute, "a '@builtin' property is an instance property with a bodiless getter alone: 'var count: Int { get }'")
+            }
+
+            return builtinNameOf(attribute)
+        }
+
+        return none
+    }
+
+    /// True for a builtin name with a 'Self' segment: 'count_leading_zeros_Self'.
+    public static fn isBuiltinFamily(_ name: String) -> Bool {
+        return name.split(separator: '_').contains(Compilation.builtinFamilySelf)
+    }
+
+    /// A builtin named with a 'Self' segment is a family, one builtin for
+    /// each type: written once, in an extension of a protocol, it is the
+    /// default the built-in types conforming to the protocol take for a
+    /// requirement. Such a name belongs in a protocol's extension, and a
+    /// builtin in a protocol's extension needs one, as nothing else says
+    /// which type's builtin it is. None, reported, where either is broken.
+    fn builtinFamilyChecked(_ attributes: SyntaxList<AttributeSyntax>, _ name: String?, _ container: Symbol) -> String? {
+        guard let builtin = name else {
+            return none
+        }
+
+        var inProtocolExtension = false
+        if let ext = container as? ExtensionSymbol, ext.extendedType.typeKind == .Protocol {
+            inProtocolExtension = true
+        }
+
+        if Compilation.isBuiltinFamily(builtin) == inProtocolExtension {
+            return builtin
+        }
+
+        var found: AttributeSyntax? = none
+        for attribute in attributes {
+            if attribute.name.node.text.trimmed() == Compilation.builtinAttribute {
+                found = attribute
+                break
+            }
+        }
+
+        let attribute = found!
+        return inProtocolExtension
+            ? malformed(attribute, "a '@builtin' in a protocol's extension names a family, with a 'Self' segment the conforming type takes: '\(builtin)_Self'")
+            : malformed(attribute, "'\(builtin)' has a 'Self' segment, which only a protocol's extension can fill: a family belongs in one")
+    }
+
+    /// The one '@builtin' attribute in a list, or none; reports one outside
+    /// the standard library.
+    fn builtinAttributeOf(_ attributes: SyntaxList<AttributeSyntax>) -> AttributeSyntax? {
+        var found: AttributeSyntax? = none
+        for attribute in attributes {
+            if attribute.name.node.text.trimmed() != Compilation.builtinAttribute {
+                continue
+            }
+
+            if found != none {
+                _ = malformed(attribute, "a declaration names one builtin")
+                continue
+            }
+
+            found = attribute
+        }
+
+        // One naming none is the compiler's to write (checkAttributes).
+        guard let attribute = found, attribute.argumentList != none else {
+            return none
+        }
+
+        if !CoreLibrary.isStandardLibrary(currentScope?.moduleSymbol.name) {
+            reportDeclaration(
+                .ERR_BuiltinOutsideCore,
+                attribute.node.span,
+                "only the standard library (Sable.Core and the Sable.* modules) may declare a '@builtin': a builtin trusts its operands, so elsewhere it would sidestep the checks the language makes"
+            )
+            return none
+        }
+
+        return attribute
+    }
+
+    /// The name a well-formed '@builtin("name")' gives, or none (the C#'s
+    /// NameOf).
+    fn builtinNameOf(_ attribute: AttributeSyntax) -> String? {
+        if let list = attribute.argumentList, list.arguments.count == 1 {
+            let argument = list.arguments[0]
+            if argument.nameToken == none, let literal = LiteralExpressionSyntax.cast(argument.expression.node),
+                literal.token.kind == SableKind.StringLiteralToken.raw, let name = Compilation.stringLiteral(literal.node), !name.isEmpty {
+                return name
+            }
+        }
+
+        return malformed(attribute, "'@builtin' takes the builtin's name as one string literal, '@builtin(\"string_trimmed\")', or nothing for a body the compiler writes")
+    }
+
+    /// A SIMD builtin ('simd_…'), whose signature follows the vectors it is given.
+    static fn isSimdBuiltin(_ attribute: AttributeSyntax) -> Bool {
+        guard let list = attribute.argumentList, list.arguments.count == 1 else {
+            return false
+        }
+
+        guard let name = Compilation.stringLiteral(list.arguments[0].expression.node) else {
+            return false
+        }
+
+        return name.hasPrefix("simd_")
+    }
+
+    fn malformed(_ attribute: AttributeSyntax, _ message: String) -> String? {
+        reportDeclaration(.ERR_MalformedBuiltin, attribute.node.span, message)
+        return none
+    }
+}

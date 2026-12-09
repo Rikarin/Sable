@@ -1,0 +1,505 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.cs:7374-7807, FunctionLowering's "Conditions and
+// patterns": a condition branched on, '&&', '||' and '!' short-circuited,
+// 'if let' and 'if case'; and a value tested against a pattern, binding
+// what it names.
+//
+// The C#'s Func<SilValue> of a sub-pattern's value is a '() -> SilValue';
+// its static Payload, Describe and SlotUnder are FunctionLowering's statics
+// here, and IsMoveOnly, Mentions SilGen's. Parameters named as a method
+// is (the C#'s 'pattern', 'condition') are renamed, as a local would hide
+// the method.
+//
+// Nothing of this range is left as TODO(#496).
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension FunctionLowering {
+    // -------------------------------------------------------------------
+    // Conditions and patterns
+    // -------------------------------------------------------------------
+
+    /// Evaluates a condition and branches on it, short-circuiting '&&', '||' and '!'.
+    fn condition(_ predicate: BoundExpression, _ whenTrue: SilBlock, _ whenFalse: SilBlock) {
+        // Its outcomes: the right side run, or skipped.
+        if let conjunction = predicate as? BoundBinaryOperator, conjunction.operatorKind == .LogicalAnd {
+            var decision: SilDecision? = none
+            if let written = BinaryExpressionSyntax.cast(conjunction.syntax) {
+                decision = decide(written.operatorToken.span.start, "&&", "right side run", "right side skipped")
+            }
+
+            let right = mark(function.addBlock(), decision, 0)
+            condition(conjunction.left, right, land(whenFalse, decision, 1))
+            current = right
+            condition(conjunction.right, whenTrue, whenFalse)
+            return
+        }
+
+        if let disjunction = predicate as? BoundBinaryOperator, disjunction.operatorKind == .LogicalOr {
+            var decision: SilDecision? = none
+            if let written = BinaryExpressionSyntax.cast(disjunction.syntax) {
+                decision = decide(written.operatorToken.span.start, "||", "right side run", "right side skipped")
+            }
+
+            let right = mark(function.addBlock(), decision, 0)
+            condition(disjunction.left, land(whenTrue, decision, 1), right)
+            current = right
+            condition(disjunction.right, whenTrue, whenFalse)
+            return
+        }
+
+        if let negation = predicate as? BoundUnaryOperator, negation.operatorKind == .Not {
+            condition(negation.operand, whenFalse, whenTrue)
+            return
+        }
+
+        // 'if let x = e': matched when e holds a value, which x then is.
+        if let binding = predicate as? BoundConditionBinding, let local = binding.local {
+            // The slot ends with its scope before the source runs: in
+            // 'while let x = try it.next()', an error from the second
+            // 'next()' leaves with the first x still in the slot.
+            guard let bindingSlot = slotFor(local, binding.syntax) else {
+                return
+            }
+
+            if !boxed.contains(local) {
+                endsWithScope(bindingSlot)
+            }
+
+            guard let optionalValue = expression(binding.source) else {
+                return
+            }
+
+            let someIndex = (optionalValue.type as? EnumType)?.caseIndex("Some") ?? -1
+            guard let optionalType = optionalValue.type as? EnumType, someIndex >= 0 else {
+                fail(binding.syntax, "an 'if let' on something that is not optional")
+                return
+            }
+
+            let decision = decide(binding.syntax.span.start, "let", "some", "none")
+            let bound = mark(function.addBlock(), decision, 0)
+            let payload = FunctionLowering.payload(bound, optionalType.cases[someIndex].payload)
+            jump(SwitchEnumInst(optionalValue, [(caseIndex: someIndex, target: bound)], destroying(optionalValue, land(whenFalse, decision, 1))))
+            current = bound
+            // A move-only value is moved out of an optional the
+            // condition owns: a temporary's, or one moved (#344).
+            if isOwned(optionalValue) && SilGen.isMoveOnly(payload.type) {
+                bindLocal(local, emit(BuiltinInst("enum_take_payload", payload.type, [payload, optionalValue])), binding.syntax)
+            } else {
+                bindLocal(local, payload, binding.syntax)
+                destroy(optionalValue)
+            }
+
+            branch(whenTrue)
+            return
+        }
+
+        // 'if case .Circle(let r) = shape'.
+        if let binding = predicate as? BoundConditionBinding, let bindingPattern = binding.pattern {
+            if let value = expression(binding.source) {
+                let decision = decide(binding.syntax.span.start, "case", "matched", "not matched")
+                _ = hold(value)
+                pattern(bindingPattern, value, destroying(value, land(whenTrue, decision, 0)), destroying(value, land(whenFalse, decision, 1)))
+                _ = unhold(value)
+            }
+
+            return
+        }
+
+        if let flag = expression(predicate) {
+            jump(CondBranchInst(flag, whenTrue, [], whenFalse, []))
+        }
+    }
+
+    /// Tests a value against a pattern, binding what it names, and goes to
+    /// 'matched' or 'failed'. The value is borrowed; a binding stores a
+    /// copy.
+    fn pattern(_ node: BoundPattern, _ value: SilValue, _ matched: SilBlock, _ failed: SilBlock) {
+        if self.failed {
+            return
+        }
+
+        if node is BoundWildcardPattern {
+            branch(matched)
+            return
+        }
+
+        if let binding = node as? BoundBindingPattern {
+            if slotFor(binding.local, binding.syntax) != none {
+                // A function a generic union keeps in its own convention, as the one it has here: an optional one too.
+                var functionLike = value.type is ThickFunctionType
+                if !functionLike, let optionalType = value.type as? EnumType, optionalType.cases.count == 2, optionalType.cases[0].name == "Some", optionalType.cases[1].name == "None", optionalType.cases[1].payload == none, let somePayload = optionalType.cases[0].payload {
+                    functionLike = somePayload is ThickFunctionType
+                }
+
+                if functionLike, let here = lowerType(binding.local.type), here != value.type {
+                    bindLocal(binding.local, asFunction(value, here), binding.syntax)
+                    branch(matched)
+                    return
+                }
+
+                // A value held while the pattern runs — a match's
+                // subject, which the match destroys once the arm is
+                // chosen — is still its holder's, so the binding keeps
+                // a copy; storing it would end its life twice. A value
+                // the pattern made for the binding (an element, the
+                // rest of an array) is the binding's to keep.
+                let held = !value.type.isTrivial && !(value is UnitValue) && temporaries.contains(where: { $0 === value })
+                var kept = value
+                if held {
+                    kept = emit(CopyValueInst(value))
+                }
+
+                bindLocal(binding.local, kept, binding.syntax)
+                branch(matched)
+            }
+
+            return
+        }
+
+        if let literal = node as? BoundLiteralPattern, literal.value == none, let optionalType = value.type as? EnumType, optionalType.caseIndex("None") >= 0 {
+            let noneIndex = optionalType.caseIndex("None")
+            jump(SwitchEnumInst(value, [(caseIndex: noneIndex, target: matched)], failed))
+            return
+        }
+
+        if let literal = node as? BoundLiteralPattern {
+            guard let constant = literalValue(literal.value, literal.isNegative, value.type, literal.syntax) else {
+                return
+            }
+
+            let equal = emit(BuiltinInst("cmp_eq_\(value.type.description)", SilType.bool, [value, constant]))
+            destroy(constant)
+            jump(CondBranchInst(equal, matched, [], failed, []))
+            return
+        }
+
+        // '1...9', '0..<10', '...0', '5...': a bound left out is no
+        // test at all, and '..<' leaves its upper bound out.
+        if let range = node as? BoundRangePattern, range.lower == none || range.lower is BoundLiteralPattern, range.upper == none || range.upper is BoundLiteralPattern {
+            if let lower = range.lower as? BoundLiteralPattern {
+                guard let low = literalValue(lower.value, lower.isNegative, value.type, range.syntax) else {
+                    return
+                }
+
+                let aboveLow = function.addBlock()
+                let atLeast = emit(BuiltinInst("cmp_ge_\(value.type.description)", SilType.bool, [value, low]))
+                jump(CondBranchInst(atLeast, aboveLow, [], failed, []))
+                current = aboveLow
+            }
+
+            if let upper = range.upper as? BoundLiteralPattern {
+                guard let high = literalValue(upper.value, upper.isNegative, value.type, range.syntax) else {
+                    return
+                }
+
+                let comparison = range.isHalfOpen ? "cmp_lt" : "cmp_le"
+                let below = emit(BuiltinInst("\(comparison)_\(value.type.description)", SilType.bool, [value, high]))
+                jump(CondBranchInst(below, matched, [], failed, []))
+                return
+            }
+
+            branch(matched)
+            return
+        }
+
+        if let tuple = node as? BoundTuplePattern, value.type is TupleType {
+            var parts: (pattern: BoundPattern, value: () -> SilValue)[>..] = []
+            for (i, element) in tuple.elements.enumerated() {
+                parts.append((pattern: element, value: { () -> SilValue in self.emit(TupleExtractInst(value, i)) }))
+            }
+
+            sequence(parts, matched, failed)
+            return
+        }
+
+        if let array = node as? BoundArrayPattern, let elementType = ArrayType.elementOf(value.type) {
+            arrayPattern(array, value, elementType, matched, failed)
+            return
+        }
+
+        if let record = node as? BoundRecordPattern, !record.testsType, let structType = value.type as? StructType {
+            var parts: (pattern: BoundPattern, value: () -> SilValue)[>..] = []
+            for entry in record.fields {
+                let fieldIndex = structType.fieldIndex(entry.field.name)
+                parts.append((pattern: entry.pattern, value: { () -> SilValue in self.emit(StructExtractInst(value, fieldIndex)) }))
+            }
+
+            sequence(parts, matched, failed)
+            return
+        }
+
+        if let unionCase = node as? BoundUnionCasePattern, let enumType = value.type as? EnumType {
+            let index = enumType.caseIndex(unionCase.unionCase.name)
+            let target = function.addBlock()
+            let payloadType = enumType.cases[index].payload
+            var payload: SilValue? = none
+            if let type = payloadType {
+                payload = FunctionLowering.payload(target, type)
+            }
+
+            jump(SwitchEnumInst(value, [(caseIndex: index, target: target)], failed))
+            current = target
+
+            // An indirect case: the payload is borrowed out of its box
+            // for as long as the sub-patterns look at it.
+            if let boxPayload = payload, !unionCase.payload.isEmpty, generator.isIndirect(enumType, index) {
+                let boxedAddress = emit(RefElementAddrInst(boxPayload, 0))
+                if (boxPayload.type as! ClassType).fields[0].type.isTrivial {
+                    payloadPattern(unionCase, emit(LoadInst(boxedAddress)), matched, failed)
+                    return
+                }
+
+                let inner = emit(LoadBorrowInst(boxedAddress))
+                let innerMatched = function.addBlock()
+                let innerFailed = function.addBlock()
+                payloadPattern(unionCase, inner, innerMatched, innerFailed)
+
+                current = innerMatched
+                _ = emit(EndBorrowInst(inner))
+                branch(matched)
+
+                current = innerFailed
+                _ = emit(EndBorrowInst(inner))
+                branch(failed)
+                return
+            }
+
+            if let made = payload, !unionCase.payload.isEmpty {
+                payloadPattern(unionCase, made, matched, failed)
+            } else {
+                branch(matched)
+            }
+
+            return
+        }
+
+        // '.Some(p)' and 'p?': the payload, if there is one, against p.
+        if let somePattern = node as? BoundSomePattern, let optionalType = value.type as? EnumType, optionalType.caseIndex("Some") >= 0 {
+            let index = optionalType.caseIndex("Some")
+            let target = function.addBlock()
+            let payload = FunctionLowering.payload(target, optionalType.cases[index].payload)
+            jump(SwitchEnumInst(value, [(caseIndex: index, target: target)], failed))
+            current = target
+            pattern(somePattern.payload, payload, matched, failed)
+            return
+        }
+
+        if let enumCase = node as? BoundEnumCasePattern, let enumType = value.type as? EnumType {
+            jump(SwitchEnumInst(value, [(caseIndex: enumType.caseIndex(enumCase.enumCase.name), target: matched)], failed))
+            return
+        }
+
+        // A '@flags' enum's case, matched: the value is exactly it.
+        if let flag = node as? BoundEnumCasePattern, SilBuiltins.find("cmp_eq_\(value.type.description)") != none {
+            let raw = emit(IntegerLiteralInst(value.type, Int(flag.enumCase.rawValue)))
+            let same = emit(BuiltinInst("cmp_eq_\(value.type.description)", SilType.bool, [value, raw]))
+            jump(CondBranchInst(same, matched, [], failed, []))
+            return
+        }
+
+        if let either = node as? BoundOrPattern {
+            let right = function.addBlock()
+            pattern(either.left, value, matched, right)
+            current = right
+            pattern(either.right, value, matched, failed)
+            return
+        }
+
+        if let test = node as? BoundTypeTestPattern {
+            // 'let e as IoError' on a union: the case that carries it.
+            if generator.isUnion(value.type), let tested = lowerType(test.testedType) {
+                let index = (value.type as! EnumType).cases.firstIndex(where: { c in
+                    if let carried = c.payload {
+                        return carried == tested
+                    }
+
+                    return false
+                }) ?? -1
+
+                if index >= 0 {
+                    let target = function.addBlock()
+                    let payload = FunctionLowering.payload(target, tested)
+                    jump(SwitchEnumInst(value, [(caseIndex: index, target: target)], failed))
+                    current = target
+                    if let local = test.local {
+                        bindLocal(local, payload, test.syntax)
+                    }
+
+                    branch(matched)
+                    return
+                }
+            }
+
+            // ... and one only its metadata knows: asked of the box, and copied out of it.
+            if genericMetadata.count > 0, SilGen.mentions(test.testedType, metadataParameters()),
+                value.type == generator.anyErrorType() || generator.isExistentialLayout(value.type),
+                let held = lowerType(test.testedType), let heldMetadata = metadataOf(sub(test.testedType)) {
+                let slot = newSlot(held)
+                var box = value
+                if !(value.type is ClassType) {
+                    box = emit(StructExtractInst(value, 0))
+                }
+
+                let isOne = emit(BuiltinInst("existential_cast", SilType.bool, [box, heldMetadata, slot]))
+                let target = function.addBlock()
+                jump(CondBranchInst(isOne, target, [], failed, []))
+                current = target
+                if let local = test.local {
+                    bindLocal(local, emit(LoadInst(slot, .Take)), test.syntax)
+                } else {
+                    _ = emit(DestroyAddrInst(slot))
+                }
+
+                branch(matched)
+                return
+            }
+
+            // ... and on 'any Error': the object, if it boxes one.
+            if value.type == generator.anyErrorType(), let tested = lowerType(test.testedType) {
+                let box = generator.errorBox(tested)
+                let isA = emit(BuiltinInst("class_is:\(box.name)", SilType.bool, [value]))
+                let target = function.addBlock()
+                jump(CondBranchInst(isA, target, [], failed, []))
+                current = target
+                if let local = test.local {
+                    let object = emit(UncheckedRefCastInst(value, box))
+                    bindLocal(local, emit(LoadInst(emit(RefElementAddrInst(object, 0)))), test.syntax)
+                }
+
+                branch(matched)
+                return
+            }
+
+            // ... and on an object: itself, if it is of the class or a subclass.
+            if let fromClass = value.type as? ClassType, let toClass = lowerType(test.testedType) as? ClassType, toClass.isSubclassOf(fromClass) {
+                let target = function.addBlock()
+                jump(CondBranchInst(emit(BuiltinInst("class_is:\(toClass.name)", SilType.bool, [value])), target, [], failed, []))
+                current = target
+                if let local = test.local {
+                    bindLocal(local, emit(CopyValueInst(emit(UncheckedRefCastInst(value, toClass)))), test.syntax)
+                }
+
+                branch(matched)
+                return
+            }
+
+            // ... and on 'any P': the value, if the existential's box holds one.
+            if generator.isExistentialLayout(value.type) {
+                let target = castTarget(test.testedType)
+                guard let found = generator.existentialCast(target, test.syntax), let result = found.type.result as? EnumType else {
+                    fail(node.syntax, "the pattern '\(FunctionLowering.describe(node.syntax))'")
+                    return
+                }
+
+                let cast = emit(ApplyInst(emit(FunctionRefInst(found.name, found.type)), result, [emit(StructExtractInst(value, 0))]))
+                let someIndex = result.caseIndex("Some")
+                let bound = function.addBlock()
+                let payload = FunctionLowering.payload(bound, result.cases[someIndex].payload)
+                jump(SwitchEnumInst(cast, [(caseIndex: someIndex, target: bound)], destroying(cast, failed)))
+                current = bound
+                if let local = test.local {
+                    bindLocal(local, emit(CopyValueInst(payload)), test.syntax)
+                }
+
+                destroy(cast)
+                branch(matched)
+                return
+            }
+        }
+
+        fail(node.syntax, "the pattern '\(FunctionLowering.describe(node.syntax))'")
+    }
+
+    /// The type parameters unspecialised code is given the metadata of: the
+    /// C#'s '[.._genericMetadata.Keys]'.
+    fn metadataParameters() -> TypeParameterSymbol[>..] {
+        var all: TypeParameterSymbol[>..] = []
+        for (parameter, _) in genericMetadata {
+            all.append(parameter)
+        }
+
+        return all
+    }
+
+    /// '[a, b]' matches an array of exactly two elements; '[first, ...rest,
+    /// last]' one of at least two, whose middle 'rest' is a slice of,
+    /// sharing its buffer. The array may be a slice itself. The elements
+    /// are borrowed where they are, as the array is held for as long as
+    /// the patterns look; the middle is taken last, once every element has
+    /// matched, so a failed match has nothing to give back.
+    fn arrayPattern(_ array: BoundArrayPattern, _ value: SilValue, _ elementType: SilType, _ matched: SilBlock, _ failed: SilBlock) {
+        let restIndex = array.restIndex
+        let prefixCount = restIndex < 0 ? array.elements.count : restIndex
+        let suffixCount = restIndex < 0 ? 0 : array.elements.count - restIndex - 1
+
+        let count = emit(BuiltinInst("array_count", SilType.int, [value]))
+        let length = emit(IntegerLiteralInst(SilType.int, prefixCount + suffixCount))
+        let fits = emit(BuiltinInst(restIndex < 0 ? "cmp_eq_Int" : "cmp_ge_Int", SilType.bool, [count, length]))
+        let sized = function.addBlock()
+        jump(CondBranchInst(fits, sized, [], failed, []))
+        current = sized
+
+        fn element(_ index: () -> SilValue) -> SilValue => self.emit(BuiltinInst("array_get_borrowed", elementType, [value, index()]))
+
+        fn fromStart(_ i: Int) -> SilValue => self.emit(IntegerLiteralInst(SilType.int, i))
+
+        fn fromEnd(_ back: Int) -> SilValue => self.emit(BuiltinInst("sub_Int", SilType.int, [count, self.emit(IntegerLiteralInst(SilType.int, back))]))
+
+        var parts: (pattern: BoundPattern, value: () -> SilValue)[>..] = []
+        for i in 0..<prefixCount {
+            let at = i
+            parts.append((pattern: array.elements[at], value: { () -> SilValue in
+                element({ () -> SilValue in fromStart(at) })
+            }))
+        }
+
+        for j in 0..<suffixCount {
+            let back = suffixCount - j
+            parts.append((pattern: array.elements[restIndex + 1 + j], value: { () -> SilValue in
+                element({ () -> SilValue in fromEnd(back) })
+            }))
+        }
+
+        if restIndex >= 0 && !(array.elements[restIndex] is BoundWildcardPattern) {
+            parts.append((pattern: array.elements[restIndex], value: { () -> SilValue in
+                self.emit(BuiltinInst("array_slice", SliceType(elementType), [value, fromStart(prefixCount), fromEnd(suffixCount)]))
+            }))
+        }
+
+        sequence(parts, matched, failed)
+    }
+
+    /// A union case's sub-patterns, against its payload: the one field
+    /// itself, a tuple or not, or a tuple of the fields.
+    fn payloadPattern(_ unionCase: BoundUnionCasePattern, _ payload: SilValue, _ matched: SilBlock, _ failed: SilBlock) {
+        if unionCase.payload.count == 1 && unionCase.unionCase.payload.count == 1 {
+            pattern(unionCase.payload[0], payload, matched, failed)
+        } else {
+            var parts: (pattern: BoundPattern, value: () -> SilValue)[>..] = []
+            for (i, subPattern) in unionCase.payload.enumerated() {
+                parts.append((pattern: subPattern, value: { () -> SilValue in self.emit(TupleExtractInst(payload, i)) }))
+            }
+
+            sequence(parts, matched, failed)
+        }
+    }
+
+    /// Several sub-patterns that must all match, tested left to right.
+    fn sequence(_ parts: (pattern: BoundPattern, value: () -> SilValue)[>..], _ matched: SilBlock, _ failed: SilBlock) {
+        if parts.isEmpty {
+            branch(matched)
+            return
+        }
+
+        for i in 0..<parts.count {
+            let next = i == parts.count - 1 ? matched : function.addBlock()
+            pattern(parts[i].pattern, parts[i].value(), next, failed)
+            current = next === matched ? none : next
+        }
+    }
+}

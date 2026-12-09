@@ -1,0 +1,297 @@
+module Main
+
+// src/Sable.Driver/Packages/SableManifestEditor.cs: 'sable add' and 'sable
+// remove' on a 'package.sb' (docs/05 §5.2.7), and a new member added to a
+// 'workspace.sb': edits made through the syntax tree, at the spans of the
+// nodes they change, so every comment and every line not touched stays as
+// it was.
+//
+// It edits the 'Package { ... }' record that 'let manifest' is initialised
+// with, and the array literals of its dependency fields. Where a list is
+// computed instead — by a function, by '+' — it does not guess, and says
+// what to add and where. Offsets are the tree's, in UTF-8 bytes, so the
+// text is edited as its bytes.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+struct SableManifestEditor {
+    /// The field of a 'Package' for each kind of dependency.
+    static fn fieldFor(_ dev: Bool) -> String => dev ? "devDependencies" : "dependencies"
+
+    static var dependencyFields: String[>..] => ["dependencies", "devDependencies", "buildDependencies"]
+
+    /// A dependency as 'Sable.Build' writes it.
+    static fn element(_ name: String, _ version: String?, _ path: String?) -> String {
+        guard let directory = path else {
+            return ".registry(\(SableManifestEditor.quote(name)), \(SableManifestEditor.quote(version ?? "")))"
+        }
+
+        guard let requirement = version else {
+            return ".path(\(SableManifestEditor.quote(name)), \(SableManifestEditor.quote(directory)))"
+        }
+
+        return ".path(\(SableManifestEditor.quote(name)), \(SableManifestEditor.quote(directory)), version: \(SableManifestEditor.quote(requirement)))"
+    }
+
+    /// Sets the dependency in 'field': replaced where it is, else added at
+    /// the end of the list.
+    static fn set(_ text: String, _ file: String, _ field: String, _ name: String, _ element: String) throws(PackageError) -> String {
+        let (tree, record) = try SableManifestEditor.record(text, file, element, "manifest", "Package")
+        let bytes = text.utf8Bytes()
+        guard let fieldSyntax = SableManifestEditor.field(record, field) else {
+            return SableManifestEditor.addField(bytes, record, field, element)
+        }
+
+        let array = try SableManifestEditor.array(tree, file, fieldSyntax, field, element)
+        if array.elements.count == 0 {
+            return SableManifestEditor.replace(bytes, array.node.span, "[\(element)]")
+        }
+
+        for i in 0..<array.elements.count {
+            if SableManifestEditor.nameOf(array.elements[i]) == name {
+                return SableManifestEditor.replace(bytes, array.elements[i].node.span, element)
+            }
+        }
+
+        let last = array.elements[array.elements.count - 1].node.span
+        return SableManifestEditor.append(bytes, last, array.elements.separators.count == array.elements.count, SableManifestEditor.linesOf(array), element)
+    }
+
+    /// Removes the dependency from whichever dependency list has it; none
+    /// when none does.
+    static fn remove(_ text: String, _ file: String, _ name: String) throws(PackageError) -> String? {
+        let (_, record) = try SableManifestEditor.record(text, file, "(removing \(name))", "manifest", "Package")
+        let bytes = text.utf8Bytes()
+        for field in SableManifestEditor.dependencyFields {
+            guard let found = SableManifestEditor.field(record, field), let expression = found.expression, let array = ArrayExpressionSyntax.cast(expression.node) else {
+                continue
+            }
+
+            let elements = array.elements
+            let separators = elements.separators
+            for i in 0..<elements.count {
+                if SableManifestEditor.nameOf(elements[i]) != name {
+                    continue
+                }
+
+                let element = elements[i].node.span
+                let hasSeparator = i < separators.count
+                let end = hasSeparator ? separators[i].span.end : element.end
+                if SableManifestEditor.linesOf(array) {
+                    // The element's whole line, its indentation and line break with it.
+                    let start = SableManifestEditor.lastIndex(bytes, 0x0A, element.start - 1) + 1
+                    let lineEnd = SableManifestEditor.index(bytes, 0x0A, end)
+                    return SableManifestEditor.slice(bytes, 0, start) + SableManifestEditor.slice(bytes, lineEnd < 0 ? bytes.count : lineEnd + 1, bytes.count)
+                }
+
+                // On one line: the element and the separator beside it.
+                if hasSeparator {
+                    var after = end
+                    while after < bytes.count && bytes[after] == 0x20 {
+                        after += 1
+                    }
+
+                    return SableManifestEditor.slice(bytes, 0, element.start) + SableManifestEditor.slice(bytes, after, bytes.count)
+                }
+
+                if i > 0 {
+                    return SableManifestEditor.slice(bytes, 0, separators[i - 1].span.start) + SableManifestEditor.slice(bytes, element.end, bytes.count)
+                }
+
+                return SableManifestEditor.slice(bytes, 0, element.start) + SableManifestEditor.slice(bytes, element.end, bytes.count)
+            }
+        }
+
+        return none
+    }
+
+    /// Adds a member directory to the 'members' list of a 'workspace.sb', at
+    /// the end, laid out as the list is.
+    static fn addWorkspaceMember(_ text: String, _ file: String, _ member: String) throws(PackageError) -> String {
+        let element = SableManifestEditor.quote(member)
+        let (tree, record) = try SableManifestEditor.record(text, file, element, "workspace", "Workspace")
+        let bytes = text.utf8Bytes()
+        guard let field = SableManifestEditor.field(record, "members") else {
+            return SableManifestEditor.addField(bytes, record, "members", element)
+        }
+
+        let array = try SableManifestEditor.array(tree, file, field, "members", element)
+        if array.elements.count == 0 {
+            return SableManifestEditor.replace(bytes, array.node.span, "[\(element)]")
+        }
+
+        let last = array.elements[array.elements.count - 1].node.span
+        return SableManifestEditor.append(bytes, last, array.elements.separators.count == array.elements.count, SableManifestEditor.linesOf(array), element)
+    }
+
+    static fn record(_ text: String, _ file: String, _ element: String, _ value: String, _ type: String) throws(PackageError) -> (SourceFile, RecordExpressionSyntax) {
+        let tree = SourceFile(file, ParsedFile.parse(text, ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set<String>())))
+        if tree.diagnostics.contains(where: { $0.severity == .Error }) {
+            throw PackageError("\(file) does not parse, so it cannot be edited; fix it, or add \(element) by hand")
+        }
+
+        if let unit = CompilationUnitSyntax.cast(tree.root) {
+            for member in unit.members {
+                guard let declaration = FieldDeclarationSyntax.cast(member), let binding = BindingPatternSyntax.cast(declaration.declarator.pattern.node), binding.identifier.text == value else {
+                    continue
+                }
+
+                if let initializer = declaration.declarator.initializer, let record = RecordExpressionSyntax.cast(initializer.value.node) {
+                    return (tree, record)
+                }
+
+                break
+            }
+        }
+
+        throw PackageError("\(file): `let \(value)` is not written as `\(type) { ... }`, so it cannot be edited safely; add \(element) by hand")
+    }
+
+    static fn field(_ record: RecordExpressionSyntax, _ name: String) -> FieldInitializerSyntax? {
+        for field in record.fields {
+            if field.nameToken.text == name {
+                return field
+            }
+        }
+
+        return none
+    }
+
+    static fn array(_ tree: SourceFile, _ file: String, _ field: FieldInitializerSyntax, _ name: String, _ element: String) throws(PackageError) -> ArrayExpressionSyntax {
+        if let expression = field.expression, let array = ArrayExpressionSyntax.cast(expression.node) {
+            return array
+        }
+
+        throw PackageError("\(file):\(ManifestEvaluator.lineOf(tree.text, field.node.span.start)): '\(name)' is computed, not a list, so it cannot be edited safely; add \(element) to it there")
+    }
+
+    /// What a dependency element names: the first argument of
+    /// '.registry("name", ...)' and its kin.
+    static fn nameOf(_ element: ExpressionSyntax) -> String? {
+        guard let invocation = InvocationExpressionSyntax.cast(element.node), let arguments = invocation.argumentList, arguments.arguments.count > 0 else {
+            return none
+        }
+
+        guard let literal = LiteralExpressionSyntax.cast(arguments.arguments[0].expression.node), let value = literal.token.green.value else {
+            return none
+        }
+
+        match value {
+            case .Text(let text) => return text
+            default              => return none
+        }
+    }
+
+    /// Whether a list is written one element to a line.
+    static fn linesOf(_ array: ArrayExpressionSyntax) -> Bool => array.node.text.contains("\n")
+
+    /// A new last element after 'last', laid out as the list is.
+    static fn append(_ text: U8[>..], _ last: TextSpan, _ trailingComma: Bool, _ lines: Bool, _ element: String) -> String {
+        if !lines {
+            if trailingComma {
+                let comma = SableManifestEditor.commaEnd(text, last.end)
+                return SableManifestEditor.slice(text, 0, comma) + " \(element)," + SableManifestEditor.slice(text, comma, text.count)
+            }
+
+            return SableManifestEditor.slice(text, 0, last.end) + ", \(element)" + SableManifestEditor.slice(text, last.end, text.count)
+        }
+
+        let indent = SableManifestEditor.indentationAt(text, last.start)
+
+        // After the line's end, so a comment after the last element stays with it.
+        var after = SableManifestEditor.commaEnd(text, last.end)
+        let lineEnd = SableManifestEditor.index(text, 0x0A, after)
+        if lineEnd >= 0 {
+            let rest = SableManifestEditor.slice(text, after, lineEnd).trimmed()
+            if rest.isEmpty || rest.hasPrefix("//") {
+                after = lineEnd
+            }
+        }
+
+        if trailingComma {
+            return SableManifestEditor.slice(text, 0, after) + "\n\(indent)\(element)," + SableManifestEditor.slice(text, after, text.count)
+        }
+
+        return SableManifestEditor.slice(text, 0, last.end) + ",\n\(indent)\(element)" + SableManifestEditor.slice(text, last.end, text.count)
+    }
+
+    /// A new field at the end of the record, holding a list of the one element.
+    static fn addField(_ text: U8[>..], _ record: RecordExpressionSyntax, _ field: String, _ element: String) -> String {
+        let fields = record.fields
+        if fields.count == 0 {
+            return SableManifestEditor.replace(text, record.closeBraceToken.span, "\(field): [\(element)] }")
+        }
+
+        let last = fields[fields.count - 1].node.span
+        let indent = SableManifestEditor.indentationAt(text, last.start)
+        let entry = "\(field): [\n\(indent)    \(element),\n\(indent)]"
+        if fields.separators.count == fields.count {
+            let comma = SableManifestEditor.commaEnd(text, last.end)
+            return SableManifestEditor.slice(text, 0, comma) + "\n\(indent)\(entry)," + SableManifestEditor.slice(text, comma, text.count)
+        }
+
+        return SableManifestEditor.slice(text, 0, last.end) + ",\n\(indent)\(entry)" + SableManifestEditor.slice(text, last.end, text.count)
+    }
+
+    static fn commaEnd(_ text: U8[>..], _ position: Int) -> Int {
+        let comma = SableManifestEditor.index(text, 0x2C, position)
+        return comma < 0 ? position : comma + 1
+    }
+
+    static fn indentationAt(_ text: U8[>..], _ position: Int) -> String {
+        let lineStart = SableManifestEditor.lastIndex(text, 0x0A, position - 1 < 0 ? 0 : position - 1) + 1
+        var end = lineStart
+        while end < text.count && (text[end] == 0x20 || text[end] == 0x09) {
+            end += 1
+        }
+
+        return SableManifestEditor.slice(text, lineStart, end)
+    }
+
+    static fn replace(_ text: U8[>..], _ span: TextSpan, _ replacement: String) -> String =>
+        SableManifestEditor.slice(text, 0, span.start) + replacement + SableManifestEditor.slice(text, span.end, text.count)
+
+    /// The bytes from 'start' up to 'end', as text.
+    static fn slice(_ text: U8[>..], _ start: Int, _ end: Int) -> String {
+        if end <= start {
+            return ""
+        }
+
+        return String.fromUtf8Lossy(text[start..<end].toArray())
+    }
+
+    /// The first 'byte' at or after 'from'; -1 when there is none.
+    static fn index(_ text: U8[>..], _ byte: U8, _ from: Int) -> Int {
+        var i = from < 0 ? 0 : from
+        while i < text.count {
+            if text[i] == byte {
+                return i
+            }
+
+            i += 1
+        }
+
+        return -1
+    }
+
+    /// The last 'byte' at or before 'from'; -1 when there is none.
+    static fn lastIndex(_ text: U8[>..], _ byte: U8, _ from: Int) -> Int {
+        var i = from >= text.count ? text.count - 1 : from
+        while i >= 0 {
+            if text[i] == byte {
+                return i
+            }
+
+            i -= 1
+        }
+
+        return -1
+    }
+
+    /// A Sable string literal.
+    static fn quote(_ value: String) -> String => "\"" + value.replacing("\\", with: "\\\\").replacing("\"", with: "\\\"") + "\""
+}

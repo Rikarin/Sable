@@ -1,0 +1,157 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/NativeBuild.Plugins.cs: what a program that loads
+// plugins (#243, docs/06 §6.3) is linked with besides itself: a table of
+// its runtime's symbols by name, which a plugin's thunks are filled from,
+// and its manifest, which a plugin's is checked against. Given to the
+// runtime as the program starts ('sable_plugin_host', runtime/plugins.c).
+// A program not built to load plugins has neither, and pays nothing for
+// them.
+
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+extension NativeBuild {
+    /// The table's object, compiled into 'directory': every function and
+    /// variable the runtime compiled for these options defines for other
+    /// parts to link to, but its thread-locals, which a plugin asks the
+    /// runtime for instead.
+    public static fn pluginHostObject(_ options: NativeOptions, _ manifest: String, _ cache: BuildCache, _ directory: String) -> (result: NativeBuildResult, objectPath: String) {
+        let target = options.targetOrHost
+        let (result, symbols) = NativeBuild.runtimeSymbols(options, cache)
+        if !result.succeeded {
+            return (result: result, objectPath: "")
+        }
+
+        let source = Path.join(directory, "sable_plugin_host.c")
+        do {
+            try File.write(source, NativeBuild.pluginHostSource(symbols, manifest))
+        } catch {
+            return (result: NativeBuildResult(false, "could not write '\(source)': \(error)"), objectPath: "")
+        }
+
+        let objectPath = Path.join(directory, "sable_plugin_host" + (target.platform == .Windows ? ".obj" : ".o"))
+        var arguments: String[>..] = []
+        arguments.append(contentsOf: target.clangFlags)
+        arguments.append(contentsOf: NativeBuild.sysrootFlags(options))
+        arguments.append(contentsOf: NativeBuild.positionIndependentFlags(options))
+        arguments.append(contentsOf: ["-c", "-O0", source, "-o", objectPath])
+        guard let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) else {
+            return (result: NativeBuildResult(false, NativeBuild.missingCompilerMessage), objectPath: objectPath)
+        }
+
+        return (result: NativeBuildResult(exitCode == 0, output), objectPath: objectPath)
+    }
+
+    /// The C of the table: each symbol declared as what it is, the table
+    /// sorted by name, and a constructor that gives it to the runtime.
+    public static fn pluginHostSource(_ symbols: (name: String, function: Bool)[>..], _ manifest: String) -> String {
+        var sorted = symbols
+        sorted.sort(by: { $0.name < $1.name })
+        let text = TextBuilder("// The runtime's symbols, for the plugins this program loads: written by the Sable compiler.\n#include <stdint.h>\n\n")
+        text.append("typedef struct {\n    const char *name;\n    void *address;\n} SablePluginSymbol;\n\n")
+        for symbol in sorted {
+            text.append(symbol.function ? "void \(symbol.name)(void);\n" : "extern char \(symbol.name)[];\n")
+        }
+
+        text.append("\nstatic const SablePluginSymbol symbols[] = {\n")
+        for symbol in sorted {
+            text.append("    { \"\(symbol.name)\", (void *)\(symbol.name) },\n")
+        }
+
+        text.append("};\n\nstatic const char manifest[] = \"")
+        for b in manifest.utf8Bytes() {
+            // Printable ASCII as it is, but '"', '\' and '?' (a trigraph's
+            // start); any other byte as three octal digits.
+            if b >= 32 && b < 127 && b != 0x22 && b != 0x5C && b != 0x3F {
+                text.append(String.fromUtf8Lossy([b]))
+            } else {
+                let value = Int(b)
+                text.append("\\\(value / 64)\((value / 8) % 8)\(value % 8)")
+            }
+        }
+
+        text.append("\";\n\nvoid sable_plugin_host(const SablePluginSymbol *symbols, int64_t count, const char *manifest);\n\n")
+        text.append("__attribute__((constructor)) static void sable_plugin_host_start(void) {\n    sable_plugin_host(symbols, \(sorted.count), manifest);\n}\n")
+        return text.build()
+    }
+
+    /// What the runtime compiled for these options defines for other parts
+    /// to link to, read from its IR as a smaller runtime profile's absent
+    /// stubs are (RuntimeProfiles.absentStubs), and kept in the build cache
+    /// with the runtime's source.
+    static fn runtimeSymbols(_ options: NativeOptions, _ cache: BuildCache) -> (NativeBuildResult, (name: String, function: Bool)[>..]) {
+        let target = options.targetOrHost
+        var flags: String[>..] = []
+        flags.append(contentsOf: target.clangFlags)
+        flags.append(contentsOf: NativeBuild.sysrootFlags(options))
+        flags.append(contentsOf: NativeBuild.positionIndependentFlags(options))
+        flags.append(contentsOf: ["-S", "-emit-llvm", "-O0"])
+        flags.append(contentsOf: RuntimeProfiles.flags(options.runtime))
+        let key = cache.key("runtime-symbols", "sable-runtime", CompilerIdentity.version, CacheKey.checksum(NativeBuild.runtimeSource), target.triple, [
+            "flags=" + flags.joined(separator: " "),
+            "cc=" + CacheKey.checksum(NativeObjects.compilerIdentity),
+        ])
+        let listing = "symbols.txt"
+        let (directory, built) = cache.getOrCreate(key, "", { temporary in
+            let sources = Path.join(temporary, "src")
+            guard let main = try? NativeBuild.writeRuntime(sources) else {
+                return NativeBuildResult(false, "could not write the runtime's source")
+            }
+
+            let irPath = Path.join(temporary, "runtime.ll")
+            var arguments = flags
+            arguments.append(contentsOf: [main, "-o", irPath])
+            let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) ?? (-1, NativeBuild.missingCompilerMessage)
+            _ = try? Directory.remove(sources, recursive: true)
+            if exitCode != 0 {
+                return NativeBuildResult(false, output)
+            }
+
+            let ir = (try? File.read(irPath)) ?? ""
+            _ = try? File.remove(irPath)
+            var lines: String[>..] = []
+            var seen = Set<String>()
+            for exported in RuntimeProfiles.exported(ir) {
+                if !exported.name.hasPrefix("sable_") || exported.name == "sable_plugin_host" || exported.line.contains(" thread_local ") {
+                    continue
+                }
+
+                let line = (exported.function ? "f " : "v ") + exported.name
+                if !seen.contains(line) {
+                    seen.insert(line)
+                    lines.append(line)
+                }
+            }
+
+            // File.WriteAllLines: each line ended by the platform's break.
+            let text = TextBuilder()
+            for line in lines {
+                text.append(line)
+                text.append(Platform.newline)
+            }
+
+            if (try? File.write(Path.join(temporary, listing), text.build())) == none {
+                return NativeBuildResult(false, "could not write the runtime's symbols")
+            }
+
+            return NativeBuildResult(true, "")
+        })
+
+        if !built.succeeded {
+            return (built, [])
+        }
+
+        var symbols: (name: String, function: Bool)[>..] = []
+        let read = (try? File.read(Path.join(directory, listing))) ?? ""
+        for raw in read.split(separator: '\n') {
+            let line = raw.hasSuffix("\r") ? raw.slice(from: 0, to: raw.count - 1) : raw
+            if line.count > 2 {
+                symbols.append((name: line.slice(from: 2, to: line.count), function: line.hasPrefix("f")))
+            }
+        }
+
+        return (built, symbols)
+    }
+}

@@ -1,0 +1,764 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Constants.cs, lines 1-560: compile-time evaluation
+// (SYNTAX.md §21), each 'const' computed, and each 'comptime' block run,
+// while the program is compiled; and the program's side, each constant
+// written where it is read as the literal it came to.
+//
+// The values the C#'s interpreter gives, objects of several kinds, are a
+// ComputedValue here; what ConstantRead gives, an object, is a
+// ConstantReading. The C#'s null value is ComputedValue.Nothing, so its
+// 's_none', which stands for one, is not needed. The C#'s
+// ConditionalWeakTable of each compilation's table is a list
+// (ConstantTables).
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Syntax
+
+/// A constant's value as compile-time evaluation computed it: what the
+/// C#'s interpreter gives, a number, a Bool, a Char, a string, the parts of
+/// a struct or tuple, an array's elements, an enum's case — or Opaque, for
+/// one no literal can say (SilInterpreter.Opaque).
+public union ComputedValue {
+    /// The C#'s null: an enum case's missing payload, an empty array.
+    Nothing
+    Text(String)
+    Flag(Bool)
+    Scalar(Char)
+
+    /// A C# 'long'.
+    Signed(Int)
+
+    /// A C# 'ulong'.
+    Unsigned(U64)
+
+    /// A C# 'double' or 'float'.
+    Real(F64)
+
+    /// A struct's fields or a tuple's elements, in order (the C#'s 'object?[]').
+    Parts(ComputedValue[>..])
+
+    /// An array's elements (SilInterpreter.ArrayValue).
+    Elements(ComputedValue[>..])
+
+    /// An enum's case and its payload, Nothing for none (SilInterpreter.EnumValue).
+    Case(Int, ComputedValue)
+
+    /// One no literal can say: an object, a closure (SilInterpreter.Opaque).
+    Opaque
+}
+
+/// What a read of a constant is lowered to (the C#'s object ConstantRead
+/// gives): its initialiser, a literal; or the value computed.
+public union ConstantReading {
+    Literal(BoundLiteral)
+    Computed(ComputedValue)
+}
+
+/// What compile-time evaluation found: each constant's value, and what
+/// went wrong.
+final class ConstantTable {
+    /// Each constant computed, as the interpreter gives it.
+    var values: Dictionary<FieldSymbol, ComputedValue> = [:]
+
+    var diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile)[>..] = []
+
+    init() { }
+}
+
+/// Each compilation's constants, computed once (the C#'s
+/// ConditionalWeakTable s_constants): held while the compilation is, and
+/// let go of once it has gone. Any thread lowering may ask: the tables are
+/// kept under a Mutex, and evaluated outside it, as the C#'s are.
+final class ConstantTables {
+    static let tables: Mutex<ConstantTables[>..]> = Mutex([])
+
+    weak var compilation: Compilation? = none
+    let table: ConstantTable
+
+    init(_ compilation: Compilation, _ table: ConstantTable) {
+        self.compilation = compilation
+        self.table = table
+    }
+
+    /// The compilation's table, if it has one; the tables of compilations
+    /// that have gone let go of.
+    static fn find(_ tables: inout ConstantTables[>..], _ compilation: Compilation) -> ConstantTable? {
+        var live: ConstantTables[>..] = []
+        var found: ConstantTable? = none
+        for known in tables {
+            if let held = known.compilation {
+                live.append(known)
+                if held === compilation {
+                    found = known.table
+                }
+            }
+        }
+
+        tables = live
+        return found
+    }
+}
+
+/// A 'comptime' block to run: its syntax, the function it is the body of,
+/// and its body.
+struct ComptimeRun {
+    let syntax: SyntaxNode
+    let function: FunctionSymbol
+    let body: BoundBlock
+    let model: SemanticModel
+}
+
+/// In compile-time evaluation's own generator: its state.
+final class Evaluation {
+    let table: ConstantTable = ConstantTable()
+    var inProgress: Set<FieldSymbol> = Set<FieldSymbol>()
+
+    /// Of each constant being computed, how deep in lowering what is wanted
+    /// ('lowerDemanded') its computing began.
+    var depth: Dictionary<FieldSymbol, Int> = [:]
+
+    /// How deep in lowering what is wanted, alongside a constant's
+    /// initialiser, lowering is.
+    var wanting: Int = 0
+
+    /// Set when the constant being computed reads one that is being
+    /// computed further out, reached only through code wanted alongside
+    /// that one's initialiser, which it may never run: it is computed later,
+    /// in its own turn, and not now.
+    var deferred: Bool = false
+
+    /// Whether what is being lowered is a constant's initialiser itself,
+    /// not what else is wanted with it.
+    var inInitialiser: Bool = false
+    var failed: Set<FieldSymbol> = Set<FieldSymbol>()
+    var demanded: Set<String> = Set<String>()
+    var byName: Dictionary<String, FunctionSymbol> = [:]
+    var compileErrors: (site: SyntaxNode, tree: SourceFile)[>..] = []
+
+    var interpreter: SilInterpreter? = none
+
+    /// Set when code being lowered reads a constant that could not be
+    /// computed: that has been reported, and what reads it is not run, to
+    /// say only that it found nothing there.
+    var readAFailure: Bool = false
+
+    init() { }
+}
+
+extension SilGen {
+    /// Enough for a table any program would compute; a loop that never
+    /// ends stops here.
+    static var constantStepLimit: Int => 20_000_000
+
+    static var compileErrorPrefix: String => "compile error"
+
+    /// The most elements of arrays a constant is written with wherever it
+    /// is read.
+    static var mostElements: Int => 256
+
+    /// Computes every constant and runs every 'comptime' block: what that
+    /// reports, each with the file it is in. Done once per compilation;
+    /// lowering it uses what is found.
+    public static fn evaluateConstants(_ compilation: Compilation) -> (diagnostic: SableDiagnostic, tree: SourceFile)[>..] {
+        return SilGen.constantsOf(compilation, none).diagnostics
+    }
+
+    /// 'uncheckedTrees': the files the lowering asking does not check: their
+    /// constants are bound one at a time ('bodyModel'). 'program': the
+    /// program's declarations where they are gathered: of the standard
+    /// library's files it does not check, evaluation looks at those alone.
+    static fn constantsOf(_ compilation: Compilation, _ uncheckedTrees: ((SourceFile) -> Bool)?, _ program: SilProgram? = none) -> ConstantTable {
+        if let table = ConstantTables.tables.withLock({ tables in ConstantTables.find(&tables, compilation) }) {
+            return table
+        }
+
+        // What it lowers is what the code it runs calls by name: tables
+        // and what they hold, which code compiled once calls through, are
+        // a whole program's. It runs a copy for its types instead.
+        let genericsBefore = SilGen.useGenerics(.Specialised)
+        defer {
+            _ = SilGen.useGenerics(genericsBefore)
+        }
+
+        let generator = SilGen(compilation)
+        generator.evaluation = Evaluation()
+        generator.uncheckedFiles = uncheckedTrees
+        generator.program = program
+        let table = generator.evaluate()
+        // Of two threads that evaluate one compilation at once, the first
+        // kept is what both give (ConditionalWeakTable.GetValue).
+        return ConstantTables.tables.withLock({ tables in
+            if let kept = ConstantTables.find(&tables, compilation) {
+                return kept
+            }
+
+            tables.append(ConstantTables(compilation, table))
+            return table
+        })
+    }
+
+    fn evaluate() -> ConstantTable {
+        let evaluation = self.evaluation!
+        var constants: (field: FieldSymbol, syntax: ConstDeclarationSyntax, model: SemanticModel)[>..] = []
+        var blocks: ComptimeRun[>..] = []
+        for tree in compilation.syntaxTrees {
+            // Only a file declaring a constant or a 'comptime' block is
+            // bound here: asking a file's model for either binds every body
+            // of the file, which for a program's every file — the standard
+            // library's included — was most of a separately compiled build's
+            // time. A file the lowering does not check has its constants
+            // bound alone ('bodyModel'). A 'comptime' block may be in a body,
+            // so it is looked for by its keyword. The text is searched
+            // first: walking every file's tree for either was most of a
+            // small edit's lowering, the standard library's files having
+            // neither. A library taken from its interface has no block, and
+            // says which of its constants are computed.
+            if compilation.isFromInterface(tree) {
+                for declared in compilation.interfaceDeclarations(tree) {
+                    if let field = declared as? FieldSymbol, field.isConstant && !field.isKnownLiteral, let syntax = ConstDeclarationSyntax.cast(field.declarations[0]) {
+                        constants.append((field: field, syntax: syntax, model: compilation.getSemanticModel(tree)))
+                    }
+                }
+
+                continue
+            }
+
+            let text = tree.text
+            var declarations: ConstDeclarationSyntax[>..] = []
+            if text.contains("const") {
+                for node in tree.root.descendantNodes() {
+                    if let declaration = ConstDeclarationSyntax.cast(node) {
+                        declarations.append(declaration)
+                    }
+                }
+            }
+
+            let comptime = text.contains("comptime") && tree.root.descendantTokens().contains(where: { $0.kind == SableKind.ComptimeKeyword.raw })
+            if declarations.isEmpty && !comptime {
+                continue
+            }
+
+            let model = compilation.getSemanticModel(tree)
+            for declaration in declarations {
+                // A literal is its own value: lowering writes it where it is read.
+                if let field = compilation.getDeclaredSymbol(declaration.node) as? FieldSymbol, !(bodyModel(model, declaration.node).getFieldInitializer(field) is BoundLiteral) {
+                    constants.append((field: field, syntax: declaration, model: model))
+                }
+            }
+
+            if !comptime {
+                continue
+            }
+
+            for block in model.getComptimeBlocks() {
+                blocks.append(ComptimeRun(syntax: block.syntax, function: block.function, body: block.body, model: model))
+            }
+        }
+
+        if constants.isEmpty && blocks.isEmpty {
+            return evaluation.table
+        }
+
+        lowerAll()
+        for (symbol, named) in names {
+            if evaluation.byName[named] == none {
+                evaluation.byName[named] = symbol
+            }
+        }
+
+        evaluation.interpreter = SilInterpreter(silModule, SilGen.constantStepLimit)
+
+        for constant in constants {
+            ensureEvaluated(constant.field)
+        }
+
+        var count = 0
+        for block in blocks {
+            let name = "$comptime.\(count)"
+            count += 1
+            if lower(name, block.function, block.body, block.model), let interpreter = evaluation.interpreter {
+                _ = run(interpreter, name, block.syntax, block.model.tree, "the 'comptime' block")
+            }
+        }
+
+        // What lowering found wrong in code run here — a literal too large
+        // for its type, a construct not lowered yet — is the program's
+        // lowering's to report as well; here it is for 'sable check'.
+        for diagnostic in diagnosticBag.items {
+            evaluation.table.diagnostics.append((diagnostic: diagnostic, tree: treeAt(diagnostic)))
+        }
+
+        return evaluation.table
+    }
+
+    /// The file a lowering diagnostic is in: the one whose code it was
+    /// reported lowering.
+    fn treeAt(_ _diagnostic: SableDiagnostic) -> SourceFile => lastLowered ?? compilation.syntaxTrees[0]
+
+    /// Lowers a function of no parameters that runs 'body'; false when it
+    /// cannot be.
+    fn lower(_ name: String, _ symbol: FunctionSymbol, _ body: BoundBlock, _ model: SemanticModel) -> Bool {
+        let evaluation = self.evaluation!
+        let outer = evaluation.readAFailure
+        evaluation.readAFailure = false
+        let lowered = lowerNow(name, symbol, body, model) && !evaluation.readAFailure
+        evaluation.readAFailure = outer
+        return lowered
+    }
+
+    fn lowerNow(_ name: String, _ symbol: FunctionSymbol, _ body: BoundBlock, _ model: SemanticModel) -> Bool {
+        let before = diagnosticBag.count
+        lastLowered = model.tree
+        let function = SilFunction(name, FunctionType([], SilType.unit))
+        function.sourceFile = model.tree.path
+        let evaluation = self.evaluation!
+        let outer = evaluation.inInitialiser
+        evaluation.inInitialiser = true
+        FunctionLowering(self, symbol, function, textOf(model.tree), TypeSubstitution.empty).lower(body)
+        evaluation.inInitialiser = outer
+
+        function.removeUnreachableBlocks()
+        _ = silModule.add(function)
+        evaluation.inInitialiser = false
+        evaluation.wanting += 1
+        lowerDemanded()
+        evaluation.inInitialiser = outer
+        evaluation.wanting -= 1
+
+        return diagnosticBag.count == before
+    }
+
+    /// Computes the constant, unless it has been: what reading it, here,
+    /// needs first.
+    fn ensureEvaluated(_ field: FieldSymbol) {
+        let evaluation = self.evaluation!
+        if evaluation.table.values[field] != none || evaluation.failed.contains(field) {
+            return
+        }
+
+        guard field.declarations.count == 1, let declaration = ConstDeclarationSyntax.cast(field.declarations[0]), let model = modelOf(declaration.node) else {
+            _ = evaluation.failed.insert(field)
+            return
+        }
+
+        if evaluation.inProgress.contains(field) && evaluation.depth[field]! < evaluation.wanting {
+            // Reached through code merely wanted while it is computed, not
+            // through its initialiser: what reads it waits until it is.
+            evaluation.deferred = true
+            return
+        }
+
+        if !evaluation.inProgress.insert(field) {
+            _ = evaluation.failed.insert(field)
+            evaluation.table.diagnostics.append((
+                diagnostic: SableDiagnostic.error(.ERR_ConstantEvaluationFailed, declaration.identifier.span, "the constant '\(field.name)' is defined in terms of itself"),
+                tree: model.tree,
+            ))
+            return
+        }
+
+        evaluation.depth[field] = evaluation.wanting
+        let outerDeferred = evaluation.deferred
+        evaluation.deferred = false
+        computeConstant(field, declaration, model, evaluation)
+        _ = evaluation.inProgress.remove(field)
+        _ = evaluation.depth.remove(field)
+        evaluation.deferred = outerDeferred
+    }
+
+    /// The try block of the C#'s EnsureEvaluated
+    /// (src/Sable.SIL/SilGen.Constants.cs:284-309), whose finally its
+    /// caller runs.
+    fn computeConstant(_ field: FieldSymbol, _ declaration: ConstDeclarationSyntax, _ model: SemanticModel, _ evaluation: Evaluation) {
+        guard let initial = model.getFieldInitializer(field), let symbol = model.getConstantFunction(field), let global = globalOf(field) else {
+            _ = evaluation.failed.insert(field)
+            return
+        }
+
+        // The value, stored where the constant lives in the interpreter;
+        // reading it there is what any later constant does.
+        let target = BoundFieldAccess(initial.syntax, none, field)
+        let store = BoundExpressionStatement(initial.syntax, BoundAssignment(initial.syntax, target, initial))
+        let name = "$const.\(global.name)"
+        let lowered = lower(name, symbol, BoundBlock(declaration.node, [], [store]), model)
+        if evaluation.deferred {
+            // Its initialiser reads a constant not computed yet: it is
+            // lowered again, and run, when its turn comes.
+            _ = silModule.removeAll({ $0.name == name })
+            return
+        }
+
+        guard lowered, let interpreter = evaluation.interpreter, run(interpreter, name, declaration.initializer.value.node, model.tree, "the constant '\(field.name)'") else {
+            _ = evaluation.failed.insert(field)
+            return
+        }
+
+        evaluation.table.values[field] = interpreter.globalValue(global.name) ?? .Nothing
+    }
+
+    fn modelOf(_ syntax: SyntaxNode) -> SemanticModel? {
+        guard let tree = compilation.treeOf(syntax) else {
+            return none
+        }
+
+        return bodyModel(compilation.getSemanticModel(tree), syntax)
+    }
+
+    /// Runs the function in the interpreter; false, having said why, when it
+    /// traps.
+    fn run(_ interpreter: SilInterpreter, _ function: String, _ at: SyntaxNode, _ tree: SourceFile, _ what: String) -> Bool {
+        do {
+            _ = try interpreter.run(function)
+            return true
+        } catch {
+            return reportTrap(error.message, at, tree, what)
+        }
+    }
+
+    /// What Run does when the interpreter traps
+    /// (src/Sable.SIL/SilGen.Constants.cs:326-347): says why, and is false.
+    /// A 'compileError("...")' is reported at its call.
+    fn reportTrap(_ message: String, _ at: SyntaxNode, _ tree: SourceFile, _ what: String) -> Bool {
+        let evaluation = self.evaluation!
+        let table = evaluation.table
+        let marker = SilGen.compileErrorPrefix + " #"
+        if message.hasPrefix(marker) {
+            let rest = message.slice(from: marker.count, to: message.count)
+            var colon = -1
+            var position = 0
+            for c in rest {
+                if c == ':' {
+                    colon = position
+                    break
+                }
+
+                position += 1
+            }
+
+            if colon >= 0, let index = rest.slice(from: 0, to: colon).toInt(), index < evaluation.compileErrors.count {
+                let site = evaluation.compileErrors[index]
+                let said = rest.slice(from: colon + 1, to: rest.count)
+                table.diagnostics.append((diagnostic: SableDiagnostic.error(.ERR_CompileError, site.site.span, said.trimmed()), tree: site.tree))
+                return false
+            }
+        }
+
+        // Arithmetic that overflows or divides by zero is what the binder's
+        // folding of plain arithmetic reports too (S3201): one code,
+        // whether the arithmetic was written here or in a const fn.
+        let arithmetic = message == "integer overflow" || message == "division by zero"
+        let reason = message.contains("step limit") ? "computing it took more than 20,000,000 steps" : message
+        table.diagnostics.append((
+            diagnostic: SableDiagnostic.error(arithmetic ? .ERR_ConstantOverflow : .ERR_ConstantEvaluationFailed, at.span, "\(what) cannot be computed while compiling: \(reason)"),
+            tree: tree,
+        ))
+        return false
+    }
+
+    /// Lowers what the code lowered so far refers to and is not lowered yet
+    /// — functions it calls, instances of generic ones, the methods a class
+    /// it makes dispatches to — until nothing is missing.
+    fn lowerDemanded() {
+        let evaluation = self.evaluation!
+        var progress = true
+        while progress {
+            progress = false
+            while let next = pending.dequeue() {
+                let declared = declarationsBySymbol[next.symbol]!
+                lowerBody(next.symbol, declared.syntax, declared.model, next.name, next.type, next.substitution)
+                progress = true
+            }
+
+            var wanted: String[>..] = []
+            let functions = silModule.functions
+            for function in functions {
+                for block in function.blocks {
+                    for instruction in block.instructions {
+                        if let reference = instruction as? FunctionRefInst {
+                            wanted.append(reference.function)
+                        }
+                    }
+                }
+            }
+
+            // A class's methods: a call may reach any of them through its vtable.
+            for (_, symbol) in classes {
+                for member in symbol.originalDefinition.members {
+                    if let method = member as? FunctionSymbol, let name = names[method] {
+                        wanted.append(name)
+                    }
+                }
+            }
+
+            for name in wanted {
+                if silModule.find(name) != none || !evaluation.demanded.insert(name) {
+                    continue
+                }
+
+                guard let symbol = evaluation.byName[name], !SilGen.isGeneric(symbol), !SilGen.isCompilerWritten(symbol), let declaration = declarationsBySymbol[symbol] else {
+                    continue
+                }
+
+                if let type = signatureOf(symbol, declaration.syntax, TypeSubstitution.empty) {
+                    lowerBody(symbol, declaration.syntax, declaration.model, name, type, TypeSubstitution.empty)
+                    progress = true
+                }
+            }
+        }
+
+        for (type, _) in classes {
+            type.vTable = []
+        }
+
+        buildVTables()
+    }
+
+    // ---- The program's side ---------------------------------------------
+
+    /// What a read of the constant is lowered to, in the program: its
+    /// value, as computed; or its initialiser, when that is a literal; or
+    /// none, when it is read from its global. In compile-time evaluation,
+    /// it is computed first, and read from its global.
+    public fn constantRead(_ field: FieldSymbol) -> ConstantReading? {
+        if !field.isConstant {
+            return none
+        }
+
+        if let evaluation = self.evaluation {
+            // A literal is its own value, which nothing need be run for: and
+            // lowering what would run it lowers what else is wanted, code
+            // that reads it too among it.
+            if let literal = fieldInitializer(field) as? BoundLiteral {
+                return .Literal(literal)
+            }
+
+            // Being computed, and read by what else is lowered meanwhile
+            // (all that is wanted, not only what computes it): read from
+            // its global, as any later read is. An initialiser that reads
+            // it is the cycle 'ensureEvaluated' reports.
+            if evaluation.inProgress.contains(field) && !evaluation.inInitialiser {
+                return none
+            }
+
+            ensureEvaluated(field)
+            if evaluation.failed.contains(field) {
+                evaluation.readAFailure = true
+            } else if evaluation.inInitialiser && evaluation.table.values[field] == none {
+                // Not computed yet ('ensureEvaluated' deferred it): nor is
+                // the constant whose initialiser reads it.
+                evaluation.deferred = true
+            }
+
+            return none
+        }
+
+        guard let table = constants, let type = lower(field.type) else {
+            return none
+        }
+
+        if let value = table.values[field] {
+            return SilGen.isLiteral(value, type) && (writingGlobals || SilGen.elementsIn(value) <= SilGen.mostElements) ? .Computed(value) : none
+        }
+
+        if let literal = fieldInitializer(field) as? BoundLiteral {
+            return .Literal(literal)
+        }
+
+        return none
+    }
+
+    static fn elementsIn(_ value: ComputedValue) -> Int {
+        match value {
+            case .Elements(let elements) => {
+                var count = elements.count
+                for element in elements {
+                    count += SilGen.elementsIn(element)
+                }
+
+                return count
+            }
+            case .Parts(let parts) => {
+                var count = 0
+                for part in parts {
+                    count += SilGen.elementsIn(part)
+                }
+
+                return count
+            }
+            case .Case(_, let payload) => return SilGen.elementsIn(payload)
+            default                    => return 0
+        }
+    }
+
+    /// Whether the field is a constant whose value lowering can write, if
+    /// not wherever it is read.
+    fn isWrittenConstant(_ field: FieldSymbol) -> Bool {
+        guard field.isConstant, let table = constants, let type = lower(field.type), let value = table.values[field] else {
+            return false
+        }
+
+        return SilGen.isLiteral(value, type)
+    }
+
+    /// Whether lowering can write the value as a literal of the type.
+    static fn isLiteral(_ value: ComputedValue, _ type: SilType) -> Bool {
+        match value {
+            case .Text(_)     => return type == SilType.string
+            case .Flag(_)     => return type == SilType.bool
+            case .Scalar(_)   => return type == SilType.char
+            case .Signed(_)   => return SilType.integerInfo(type) != none || type == SilType.int
+            case .Unsigned(_) => return SilType.integerInfo(type) != none || type == SilType.int
+            case .Real(_)     => return SilType.isFloat(type)
+            case .Parts(let parts) => {
+                if let structType = type as? StructType {
+                    if parts.count != structType.fields.count {
+                        return false
+                    }
+
+                    for i in 0..<parts.count {
+                        if !SilGen.isLiteral(parts[i], structType.fields[i].type) {
+                            return false
+                        }
+                    }
+
+                    return true
+                }
+
+                if let tuple = type as? TupleType {
+                    if parts.count != tuple.elements.count {
+                        return false
+                    }
+
+                    for i in 0..<parts.count {
+                        if !SilGen.isLiteral(parts[i], tuple.elements[i]) {
+                            return false
+                        }
+                    }
+
+                    return true
+                }
+
+                return false
+            }
+            case .Nothing => return type is ArrayType
+            case .Elements(let elements) => {
+                guard let arrayType = type as? ArrayType else {
+                    return false
+                }
+
+                return SilBuiltins.isConstantElement(arrayType.element) && elements.allSatisfy({ SilGen.isLiteral($0, arrayType.element) })
+            }
+            case .Case(let index, let payload) => {
+                guard let enumType = type as? EnumType, index < enumType.cases.count else {
+                    return false
+                }
+
+                guard let payloadType = enumType.cases[index].payload else {
+                    if case .Nothing = payload {
+                        return true
+                    }
+
+                    return false
+                }
+
+                return SilGen.isLiteral(payload, payloadType)
+            }
+            case .Opaque => return false
+        }
+    }
+}
+
+extension FunctionLowering {
+    /// A constant's value, written where it is read.
+    fn constant(_ constant: ConstantReading, _ type: SilType, _ _at: SyntaxNode) -> SilValue? {
+        match constant {
+            case .Literal(let literal) => return expression(literal)
+            case .Computed(let value)  => return constantValue(value, type)
+        }
+    }
+
+    fn constantValue(_ value: ComputedValue, _ type: SilType) -> SilValue {
+        match value {
+            case .Text(let text)       => return emit(StringLiteralInst(text))
+            case .Flag(let flag)       => return emit(IntegerLiteralInst(SilType.bool, flag ? 1 : 0))
+            case .Scalar(let scalar)   => return emit(IntegerLiteralInst(SilType.char, Int(scalar.codePoint)))
+            case .Signed(let number)   => return emit(IntegerLiteralInst(type, number))
+            case .Unsigned(let number) => return emit(IntegerLiteralInst(type, Int.truncating(number)))
+            case .Real(let number)     => return emit(FloatLiteralInst(number, type))
+            case .Parts(let parts) => {
+                if let structType = type as? StructType {
+                    var fields: SilValue[>..] = []
+                    for i in 0..<parts.count {
+                        fields.append(constantValue(parts[i], structType.fields[i].type))
+                    }
+
+                    return emit(StructInst(structType, fields))
+                }
+
+                if let tuple = type as? TupleType {
+                    var elements: SilValue[>..] = []
+                    for i in 0..<parts.count {
+                        elements.append(constantValue(parts[i], tuple.elements[i]))
+                    }
+
+                    return emit(TupleInst(tuple, elements))
+                }
+            }
+            case .Nothing => {
+                if let empty = type as? ArrayType {
+                    return emit(BuiltinInst("array_empty", empty))
+                }
+            }
+            case .Elements(let elements) => {
+                if let arrayType = type as? ArrayType {
+                    var values: SilValue[>..] = []
+                    for element in elements {
+                        values.append(constantValue(element, arrayType.element))
+                    }
+
+                    return emit(BuiltinInst("array_literal", arrayType, values))
+                }
+            }
+            case .Case(let index, let payload) => {
+                if let enumType = type as? EnumType {
+                    var payloadValue: SilValue? = none
+                    if let payloadType = enumType.cases[index].payload {
+                        payloadValue = constantValue(payload, payloadType)
+                    }
+
+                    return emit(EnumInst(enumType, index, payloadValue))
+                }
+            }
+            case .Opaque => { }
+        }
+
+        fatalError("a constant of type \(type.description) is not a literal")
+    }
+
+    /// 'compileError("...")': a trap with the message. Run while compiling,
+    /// it is an error at this call; run in the program, in a const fn
+    /// called there, it stops it.
+    fn compileError(_ call: BoundCall) -> SilValue? {
+        var message = ""
+        if call.arguments.count == 1, let literal = FunctionLowering.unconverted(call.arguments[0]) as? BoundLiteral, let value = literal.value,
+            case .Token(let token) = value, case .Text(let text) = token {
+            message = text
+        }
+
+        var reason: String
+        if let evaluation = generator.evaluation {
+            reason = "\(SilGen.compileErrorPrefix) #\(evaluation.compileErrors.count): \(message)"
+            evaluation.compileErrors.append((site: call.syntax, tree: generator.modelOf(call.syntax)?.tree ?? generator.compilation.syntaxTrees[0]))
+        } else {
+            reason = "\(SilGen.compileErrorPrefix): \(message)"
+        }
+
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(SilType.bool, 1)), reason))
+        jump(UnreachableInst())
+        return UnitValue.instance
+    }
+}

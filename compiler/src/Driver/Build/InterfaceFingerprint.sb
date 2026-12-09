@@ -1,0 +1,898 @@
+module Main
+
+// src/Sable.Driver/Build/InterfaceFingerprint.cs: what a file shows other
+// units (FileInterface), each top-level declaration's part of it
+// (DeclarationPrint), and the fingerprint of a file's interface.
+//
+// The C# walks its red tree, whose lists are no nodes of their own: a
+// list's elements are its owner's children, and their parent is the owner.
+// Here a list is a node, so 'InterfaceFingerprint.children' and 'parentOf'
+// see through it. A kind is written as the C#'s number (SyntaxKindNumbers),
+// a token's place as the C#'s one-based line and column in UTF-16 units,
+// and a blanked body as the C# blanks it, a space for each UTF-16 unit, so
+// that a fingerprint, and an '.sbi' file, are the same bytes as the C#'s.
+// The C#'s regular expression for a dotted name is matched by hand.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+/// What a file shows other units, and what of theirs it may use: its
+/// interface's fingerprint; its source as others see it, every body that is
+/// not interface blanked; the fingerprint of its extensions, which reach
+/// every unit; the dotted names it writes, from which the units it depends
+/// on are found; each of its top-level declarations' own part of the
+/// interface, in order; and the names it writes anywhere, bodies included:
+/// what of other units' declarations it may use.
+final class FileInterface {
+    let fingerprint: String
+    let source: String
+    let extensions: String
+    let references: String[>..]
+    let declarations: DeclarationPrint[>..]
+    let uses: String[>..]
+
+    init(_ fingerprint: String, _ source: String, _ extensions: String, _ references: String[>..], _ declarations: DeclarationPrint[>..], _ uses: String[>..]) {
+        self.fingerprint = fingerprint
+        self.source = source
+        self.extensions = extensions
+        self.references = references
+        self.declarations = declarations
+        self.uses = uses
+    }
+}
+
+/// One top-level declaration's part of a file's interface — what a unit
+/// using it can depend on (docs/05 §5.4, "Dependencies by name"): the name
+/// it declares ('everyone' for a declaration that may matter to a unit that
+/// never writes its name — an operator, a global, a method declared on
+/// another type, anything not recognised), the fingerprint of its
+/// interface, and the names that interface mentions, which a unit using it
+/// depends on in turn.
+struct DeclarationPrint {
+    let name: String
+    let fingerprint: String
+    let mentions: String[>..]
+
+    /// The name of a declaration every dependent unit depends on.
+    static var everyone: String => "*"
+}
+
+/// A file's interface, as a fingerprint: everything in it that another
+/// unit's compiled code can depend on — every declaration, signature,
+/// field, initial value and generic body — and nothing that only its own
+/// unit's code depends on: the bodies of ordinary functions. A change to
+/// such a body leaves the fingerprint as it was, so that other units'
+/// objects stay valid.
+///
+/// A body is left out only where it is certain that it is lowered in its
+/// own unit and nowhere else: a function, initialiser, deinit, operator or
+/// property getter with no type parameters, no 'some' and no 'ref' in its
+/// signature and no attribute, at module level or in a struct, class,
+/// union, enum or actor with no type parameters — or in an extension of a
+/// type that the program declares, and declares only as such a type.
+/// Everything else counts as interface. Where code is lowered into another
+/// unit its position matters too, so the tokens of a body that is kept, of
+/// a declaration with an initial value and of a signature with a default
+/// argument are fingerprinted with their line and column.
+struct InterfaceFingerprint {
+    /// The simple names of the types whose extensions may hold bodies that
+    /// are not interface: declared, somewhere in the program, as a
+    /// non-generic struct, class, union, enum or actor, and as nothing else.
+    static fn concreteTypeNames(_ trees: SourceFile[>..]) -> Set<String> {
+        let (concrete, other) = InterfaceFingerprint.typeNames(trees)
+        var names = Set<String>()
+        for name in concrete {
+            if !other.contains(name) {
+                names.insert(name)
+            }
+        }
+
+        return names
+    }
+
+    /// The simple names of every type the files declare, of whatever kind,
+    /// aliases and associated types included.
+    static fn declaredTypeNames(_ trees: SourceFile[>..]) -> Set<String> {
+        let (concrete, other) = InterfaceFingerprint.typeNames(trees)
+        var names = concrete
+        for name in other {
+            names.insert(name)
+        }
+
+        return names
+    }
+
+    /// Whether 'name' is in the text as a whole word: not part of a longer
+    /// identifier, as 'Point' is of 'CodePoint'.
+    static fn mentionsWord(_ text: String, _ name: String) -> Bool {
+        let haystack = text.utf8Bytes()
+        let needle = name.utf8Bytes()
+        if needle.isEmpty || needle.count > haystack.count {
+            return false
+        }
+
+        var at = 0
+        while at + needle.count <= haystack.count {
+            var same = true
+            for k in 0..<needle.count {
+                if haystack[at + k] != needle[k] {
+                    same = false
+                    break
+                }
+            }
+
+            if same {
+                let end = at + needle.count
+                if (at == 0 || !InterfaceFingerprint.identifierPartBefore(haystack, at)) && (end == haystack.count || !InterfaceFingerprint.identifierPartAt(haystack, end)) {
+                    return true
+                }
+            }
+
+            at += 1
+        }
+
+        return false
+    }
+
+    /// Whether the scalar ending just before byte 'at' is a letter, a
+    /// digit or '_' (.NET's 'char.IsLetterOrDigit', on one UTF-16 unit).
+    static fn identifierPartBefore(_ bytes: U8[>..], _ at: Int) -> Bool {
+        var start = at - 1
+        while start > 0 && (bytes[start] & 0xC0) == 0x80 {
+            start -= 1
+        }
+
+        return InterfaceFingerprint.isLetterOrDigit(InterfaceFingerprint.scalarAt(bytes, start))
+    }
+
+    static fn identifierPartAt(_ bytes: U8[>..], _ at: Int) -> Bool {
+        return InterfaceFingerprint.isLetterOrDigit(InterfaceFingerprint.scalarAt(bytes, at))
+    }
+
+    static fn isLetterOrDigit(_ c: Char) -> Bool {
+        if c.codePoint < 0x80 {
+            return c.isAsciiAlphanumeric || c == '_'
+        }
+
+        // A scalar past the Basic Multilingual Plane is two UTF-16 units to
+        // .NET, neither of them a letter.
+        return c.codePoint < 0x10000 && (c.isLetter || c.generalCategory == .DecimalNumber)
+    }
+
+    /// The scalar whose UTF-8 starts at byte 'at'.
+    static fn scalarAt(_ bytes: U8[>..], _ at: Int) -> Char {
+        var end = at + 1
+        while end < bytes.count && (bytes[end] & 0xC0) == 0x80 {
+            end += 1
+        }
+
+        let text = String.fromUtf8Lossy(bytes[at..<end])
+        for c in text {
+            return c
+        }
+
+        return ' '
+    }
+
+    /// The non-generic struct, class, union, actor and enum names; and
+    /// every other type's.
+    static fn typeNames(_ trees: SourceFile[>..]) -> (Set<String>, Set<String>) {
+        var concrete = Set<String>()
+        var other = Set<String>()
+        // Types are declared at the top of a file or inside other types:
+        // their members are walked, not every node of every body.
+        var pending: SyntaxNode[>..] = []
+        for tree in trees {
+            if let unit = CompilationUnitSyntax.cast(tree.root) {
+                for member in InterfaceFingerprint.members(unit.node) {
+                    pending.append(member)
+                }
+            }
+
+            while !pending.isEmpty {
+                let node = pending.removeLast()
+                for member in InterfaceFingerprint.membersOf(node) {
+                    pending.append(member)
+                }
+
+                if let s = StructDeclarationSyntax.cast(node) {
+                    if s.typeParameters == none {
+                        concrete.insert(s.identifier.text)
+                    } else {
+                        other.insert(s.identifier.text)
+                    }
+                } else if let c = ClassDeclarationSyntax.cast(node) {
+                    if c.typeParameters == none {
+                        concrete.insert(c.identifier.text)
+                    } else {
+                        other.insert(c.identifier.text)
+                    }
+                } else if let u = UnionDeclarationSyntax.cast(node) {
+                    if u.typeParameters == none {
+                        concrete.insert(u.identifier.text)
+                    } else {
+                        other.insert(u.identifier.text)
+                    }
+                } else if let a = ActorDeclarationSyntax.cast(node) {
+                    if a.typeParameters == none {
+                        concrete.insert(a.identifier.text)
+                    } else {
+                        other.insert(a.identifier.text)
+                    }
+                } else if let e = EnumDeclarationSyntax.cast(node) {
+                    concrete.insert(e.identifier.text)
+                } else if let p = ProtocolDeclarationSyntax.cast(node) {
+                    other.insert(p.identifier.text)
+                } else if let aliased = AliasDeclarationSyntax.cast(node) {
+                    other.insert(aliased.identifier.text)
+                } else if let associated = AssociatedTypeDeclarationSyntax.cast(node) {
+                    other.insert(associated.identifier.text)
+                }
+            }
+        }
+
+        return (concrete, other)
+    }
+
+    /// A compilation unit's members.
+    static fn members(_ unit: SyntaxNode) -> SyntaxNode[>..] {
+        guard let view = CompilationUnitSyntax.cast(unit) else {
+            return []
+        }
+
+        var found: SyntaxNode[>..] = []
+        for member in view.members {
+            found.append(member.node)
+        }
+
+        return found
+    }
+
+    /// The members of a type or an extension; none for anything else.
+    static fn membersOf(_ node: SyntaxNode) -> SyntaxNode[>..] {
+        var found: SyntaxNode[>..] = []
+        if let s = StructDeclarationSyntax.cast(node) {
+            for member in s.members {
+                found.append(member.node)
+            }
+        } else if let c = ClassDeclarationSyntax.cast(node) {
+            for member in c.members {
+                found.append(member.node)
+            }
+        } else if let a = ActorDeclarationSyntax.cast(node) {
+            for member in a.members {
+                found.append(member.node)
+            }
+        } else if let p = ProtocolDeclarationSyntax.cast(node) {
+            for member in p.members {
+                found.append(member.node)
+            }
+        } else if let u = UnionDeclarationSyntax.cast(node) {
+            for member in u.members {
+                found.append(member.node)
+            }
+        } else if let e = EnumDeclarationSyntax.cast(node) {
+            for member in e.members {
+                found.append(member.node)
+            }
+        } else if let x = ExtensionDeclarationSyntax.cast(node) {
+            for member in x.members {
+                found.append(member.node)
+            }
+        }
+
+        return found
+    }
+
+    /// A node's children as the C#'s ChildNodesAndTokens gives them: a
+    /// list's elements in its place.
+    static fn children(_ node: SyntaxNode) -> SyntaxElement[>..] {
+        var all: SyntaxElement[>..] = []
+        for child in node.children {
+            if let inner = child.node, inner.isList {
+                for element in inner.children {
+                    all.append(element)
+                }
+            } else {
+                all.append(child)
+            }
+        }
+
+        return all
+    }
+
+    /// A node's parent as the C# has it: the owner of the list it is in.
+    static fn parentOf(_ node: SyntaxNode) -> SyntaxNode? {
+        guard let up = node.parent else {
+            return none
+        }
+
+        if up.isList {
+            return up.parent
+        }
+
+        return up
+    }
+
+    /// Whether a token under the node, outside 'except', is of one of the
+    /// kinds — walked a level at a time.
+    static fn anyToken(_ node: SyntaxNode, _ except: SyntaxNode?, _ kind: U16, _ other: U16? = none) -> Bool {
+        for child in InterfaceFingerprint.children(node) {
+            if let token = child.token {
+                if token.kind == kind || (other.map { $0 == token.kind } ?? false) {
+                    return true
+                }
+            } else if let inner = child.node, !InterfaceFingerprint.same(inner, except) && InterfaceFingerprint.anyToken(inner, none, kind, other) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn same(_ node: SyntaxNode, _ other: SyntaxNode?) -> Bool {
+        guard let that = other else {
+            return false
+        }
+
+        return node.kind == that.kind && node.span.start == that.span.start && node.span.length == that.span.length
+    }
+
+    /// The simple names of the types a file's extensions extend: all that
+    /// the program's 'concreteTypeNames' can change of its interface.
+    static fn extendedNames(_ tree: SourceFile) -> String[>..] {
+        var names: String[>..] = []
+        var pending = InterfaceFingerprint.members(tree.root)
+        while !pending.isEmpty {
+            let node = pending.removeLast()
+            for member in InterfaceFingerprint.membersOf(node) {
+                pending.append(member)
+            }
+
+            if let extended = ExtensionDeclarationSyntax.cast(node), let name = InterfaceFingerprint.lastName(extended) {
+                names.append(name)
+            }
+        }
+
+        return names
+    }
+
+    static fn lastName(_ extended: ExtensionDeclarationSyntax) -> String? {
+        var last: String? = none
+        for token in extended.type.node.descendantTokens() {
+            last = token.kind == SableKind.IdentifierToken.raw ? token.text : last
+        }
+
+        return last
+    }
+
+    /// One file's interface: its fingerprint, and its source as another
+    /// unit sees it — the file with each body that is not interface blanked
+    /// — the fingerprint of its extensions, the dotted names it writes
+    /// (looked for in the text, bodies and comments included: a module can
+    /// be named in full without an import), each top-level declaration's
+    /// print, and the names the file writes.
+    static fn of(_ tree: SourceFile, _ concreteTypes: Set<String>) -> FileInterface {
+        let text = tree.text
+        let places = TextPlaces(text)
+        let writer = FingerprintWriter(places, concreteTypes)
+        writer.node(tree.root, positional: false)
+        let source = places.blanked(writer.elided)
+
+        var found = Set<String>()
+        for name in places.dottedNames() {
+            found.insert(name)
+        }
+
+        let references = InterfaceFingerprint.sorted(found)
+
+        // Each declaration on its own, for the units that use it by name;
+        // extensions reach every unit through the extensions' fingerprint.
+        var declarations: DeclarationPrint[>..] = []
+        for member in InterfaceFingerprint.members(tree.root) {
+            if ExtensionDeclarationSyntax.cast(member) != none {
+                continue
+            }
+
+            let one = FingerprintWriter(places, concreteTypes)
+            one.node(member, positional: false)
+            declarations.append(DeclarationPrint(name: InterfaceFingerprint.declaredName(member), fingerprint: CacheKey.checksum(one.text.build()), mentions: InterfaceFingerprint.sorted(one.mentions)))
+        }
+
+        var identifiers = Set<String>()
+        for token in tree.root.descendantTokens() {
+            if token.kind == SableKind.IdentifierToken.raw {
+                identifiers.insert(token.text)
+            }
+        }
+
+        return FileInterface(CacheKey.checksum(writer.text.build()), source, CacheKey.checksum(writer.extensions.build()), references, declarations, InterfaceFingerprint.sorted(identifiers))
+    }
+
+    static fn sorted(_ names: Set<String>) -> String[>..] {
+        var all: String[>..] = []
+        for name in names {
+            all.append(name)
+        }
+
+        all.sort()
+        return all
+    }
+
+    /// The name a top-level declaration gives what it declares, by which a
+    /// unit using it is found; 'DeclarationPrint.everyone' for one that
+    /// matters to units that do not write a name of it.
+    static fn declaredName(_ member: SyntaxNode) -> String {
+        // 'fn Type.method' adds to a type, as an extension does.
+        if let f = FunctionDeclarationSyntax.cast(member) {
+            return f.dotToken == none && f.identifier.kind == SableKind.IdentifierToken.raw ? f.identifier.text : DeclarationPrint.everyone
+        }
+
+        if let s = StructDeclarationSyntax.cast(member) {
+            return s.identifier.text
+        }
+
+        if let c = ClassDeclarationSyntax.cast(member) {
+            return c.identifier.text
+        }
+
+        if let u = UnionDeclarationSyntax.cast(member) {
+            return u.identifier.text
+        }
+
+        if let e = EnumDeclarationSyntax.cast(member) {
+            return e.identifier.text
+        }
+
+        if let a = ActorDeclarationSyntax.cast(member) {
+            return a.identifier.text
+        }
+
+        if let p = ProtocolDeclarationSyntax.cast(member) {
+            return p.identifier.text
+        }
+
+        if let aliased = AliasDeclarationSyntax.cast(member) {
+            return aliased.identifier.text
+        }
+
+        return DeclarationPrint.everyone
+    }
+}
+
+/// A file's text with what the C# reads of it by UTF-16 unit: a byte
+/// offset's one-based line and column, a body blanked, the dotted names.
+final class TextPlaces {
+    let text: String
+    let bytes: U8[>..]
+
+    /// Its lines, as the C# counts them.
+    let lines: SourceLines
+
+    init(_ text: String) {
+        self.text = text
+        bytes = text.utf8Bytes()
+        lines = SourceLines(text)
+    }
+
+    /// The one-based line and column of a byte offset, the column in UTF-16
+    /// units (SourceText.GetLinePosition).
+    fn linePosition(_ position: Int) -> (line: Int, column: Int) => lines.linePosition(position)
+
+    /// The text with each body left out of what other units see: a block
+    /// becomes an empty one, an expression '0', and the rest spaces — a
+    /// space for each UTF-16 unit — with its line breaks kept, so that
+    /// everything after it is where it was.
+    fn blanked(_ bodies: (start: Int, end: Int)[>..]) -> String {
+        if bodies.isEmpty {
+            return text
+        }
+
+        var built: U8[>..] = []
+        built.reserveCapacity(bytes.count)
+        var at = 0
+        for body in bodies {
+            while at < body.start {
+                built.append(bytes[at])
+                at += 1
+            }
+
+            let block = bytes[body.start] == 0x7B
+            var first = true
+            while at < body.end {
+                let b = bytes[at]
+                var length = 1
+                if b >= 0xF0 {
+                    length = 4
+                } else if b >= 0xE0 {
+                    length = 3
+                } else if b >= 0xC0 {
+                    length = 2
+                }
+
+                let units = length == 4 ? 2 : 1
+                let last = at + length >= body.end
+                if b == 0x0A || b == 0x0D {
+                    built.append(b)
+                } else {
+                    for unit in 0..<units {
+                        if first && unit == 0 {
+                            built.append(block ? 0x7B : 0x30)
+                        } else if block && last && unit == units - 1 {
+                            built.append(0x7D)
+                        } else {
+                            built.append(0x20)
+                        }
+                    }
+                }
+
+                first = false
+                at += length
+            }
+        }
+
+        while at < bytes.count {
+            built.append(bytes[at])
+            at += 1
+        }
+
+        return String.fromUtf8Lossy(built)
+    }
+
+    /// Every name with a dot in it, which may name a module or something
+    /// in one, in order (the C#'s
+    /// '(?<![\w.])[\p{L}_][\p{L}\p{Nd}_]*(?:\.[\p{L}_][\p{L}\p{Nd}_]*)+').
+    fn dottedNames() -> String[>..] {
+        var chars: Char[>..] = []
+        for c in text {
+            chars.append(c)
+        }
+
+        var names: String[>..] = []
+        var i = 0
+        while i < chars.count {
+            if !TextPlaces.isStart(chars[i]) || i > 0 && (TextPlaces.isWord(chars[i - 1]) || chars[i - 1] == '.') {
+                i += 1
+                continue
+            }
+
+            var j = i + 1
+            while j < chars.count && TextPlaces.isPart(chars[j]) {
+                j += 1
+            }
+
+            var parts = 0
+            while j + 1 < chars.count && chars[j] == '.' && TextPlaces.isStart(chars[j + 1]) {
+                var k = j + 2
+                while k < chars.count && TextPlaces.isPart(chars[k]) {
+                    k += 1
+                }
+
+                j = k
+                parts += 1
+            }
+
+            if parts == 0 {
+                i += 1
+                continue
+            }
+
+            let name = TextBuilder()
+            for k in i..<j {
+                name.append(chars[k])
+            }
+
+            names.append(name.build())
+            i = j
+        }
+
+        return names
+    }
+
+    /// '[\p{L}_]' on one UTF-16 unit: a scalar past the Basic Multilingual
+    /// Plane is two, neither of them a letter.
+    static fn isStart(_ c: Char) -> Bool {
+        if c.codePoint < 0x80 {
+            return c.isAsciiLetter || c == '_'
+        }
+
+        return c.codePoint < 0x10000 && c.isLetter
+    }
+
+    /// '[\p{L}\p{Nd}_]'.
+    static fn isPart(_ c: Char) -> Bool {
+        if c.codePoint < 0x80 {
+            return c.isAsciiAlphanumeric || c == '_'
+        }
+
+        return c.codePoint < 0x10000 && (c.isLetter || c.generalCategory == .DecimalNumber)
+    }
+
+    /// '\w': a letter, a decimal digit, a nonspacing mark or a connector.
+    static fn isWord(_ c: Char) -> Bool {
+        if c.codePoint < 0x80 {
+            return c.isAsciiAlphanumeric || c == '_'
+        }
+
+        if c.codePoint >= 0x10000 {
+            return false
+        }
+
+        let category = c.generalCategory
+        return c.isLetter || category == .DecimalNumber || category == .NonspacingMark || category == .ConnectorPunctuation
+    }
+}
+
+/// Writes a file's interface, or one declaration's, as the text its
+/// fingerprint is a hash of: a line for each token, its kind's number and
+/// its text, with its place where the place matters.
+final class FingerprintWriter {
+    let places: TextPlaces
+    let concreteTypes: Set<String>
+    let text: TextBuilder = TextBuilder()
+
+    /// The names the interface written mentions.
+    var mentions: Set<String> = Set<String>()
+
+    /// The bodies left out, in document order, as byte offsets.
+    var elided: (start: Int, end: Int)[>..] = []
+
+    /// The extensions' part of 'text'. An extension adds to a type that
+    /// units which do not depend on it can see, so every unit is keyed by
+    /// every extension.
+    let extensions: TextBuilder = TextBuilder()
+
+    init(_ places: TextPlaces, _ concreteTypes: Set<String>) {
+        self.places = places
+        self.concreteTypes = concreteTypes
+    }
+
+    fn node(_ node: SyntaxNode, positional: Bool, elide: Bool = true) {
+        if ExtensionDeclarationSyntax.cast(node) == none {
+            write(node, positional, elide)
+            return
+        }
+
+        let inner = FingerprintWriter(places, concreteTypes)
+        inner.mentions = mentions
+        inner.write(node, positional, elide)
+        let written = inner.text.build()
+        text.append(written)
+        extensions.append(written)
+        // An extension's own extensions' part is in 'written' already.
+        mentions = inner.mentions
+        elided.append(contentsOf: inner.elided)
+    }
+
+    fn write(_ node: SyntaxNode, _ positional: Bool, _ elide: Bool) {
+        if elide && !positional, let body = body(node) {
+            // The declaration without its body: the body is its unit's own.
+            // A default argument is code too, made at each call.
+            let defaults = InterfaceFingerprint.anyToken(node, body, SableKind.EqualsToken.raw)
+            for child in InterfaceFingerprint.children(node) {
+                if let token = child.token {
+                    self.token(token, defaults)
+                } else if let inner = child.node {
+                    if InterfaceFingerprint.same(inner, body) {
+                        text.append("{…}\n")
+                        elided.append((start: body.span.start, end: body.span.start + body.span.length))
+                    } else {
+                        self.node(inner, positional: defaults, elide: false)
+                    }
+                }
+            }
+
+            return
+        }
+
+        var placed = positional
+        if !placed && FingerprintWriter.isFunctionLike(node) {
+            placed = true
+        }
+
+        // An initial value is code, lowered wherever the value is made.
+        let kind = node.kind
+        if !placed && (kind == SableKind.FieldDeclaration.raw || kind == SableKind.ConstDeclaration.raw || kind == SableKind.UnionCaseDeclaration.raw || kind == SableKind.EnumCaseDeclaration.raw)
+            && InterfaceFingerprint.anyToken(node, none, SableKind.EqualsToken.raw) {
+            placed = true
+        }
+
+        for child in InterfaceFingerprint.children(node) {
+            if let token = child.token {
+                self.token(token, placed)
+            } else if let inner = child.node {
+                self.node(inner, positional: placed, elide: elide)
+            }
+        }
+    }
+
+    fn token(_ token: SyntaxToken, _ positional: Bool) {
+        if token.kind == SableKind.IdentifierToken.raw {
+            mentions.insert(token.text)
+        }
+
+        text.append("\(SyntaxKindNumbers.of(token.kind)) ")
+        text.append(token.text)
+        if positional {
+            let (line, column) = places.linePosition(token.span.start)
+            text.append(" @\(line):\(column)")
+        }
+
+        text.append("\n")
+    }
+
+    static fn isFunctionLike(_ node: SyntaxNode) -> Bool {
+        let kind = node.kind
+        return kind == SableKind.FunctionDeclaration.raw || kind == SableKind.InitDeclaration.raw || kind == SableKind.DeinitDeclaration.raw || kind == SableKind.OperatorDeclaration.raw
+            || kind == SableKind.Accessor.raw || kind == SableKind.SubscriptDeclaration.raw
+    }
+
+    static fn hasModifier(_ modifiers: SyntaxTokenList, _ kind: U16) -> Bool {
+        for modifier in modifiers {
+            if modifier.kind == kind {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The body of a declaration whose body is not interface, or none.
+    fn body(_ node: SyntaxNode) -> SyntaxNode? {
+        var found: SyntaxNode? = none
+        var accessor = false
+        if let f = FunctionDeclarationSyntax.cast(node) {
+            // A 'const fn' runs wherever a constant calls it, while that unit compiles.
+            if f.typeParameters == none && f.attributes.count == 0 && !FingerprintWriter.hasModifier(f.modifiers, SableKind.ConstKeyword.raw) {
+                found = f.body?.node ?? f.expressionBody?.node
+            }
+        } else if let i = InitDeclarationSyntax.cast(node) {
+            if i.typeParameters == none && i.attributes.count == 0 && !FingerprintWriter.hasModifier(i.modifiers, SableKind.ConstKeyword.raw) {
+                found = i.body?.node
+            }
+        } else if let d = DeinitDeclarationSyntax.cast(node) {
+            if d.attributes.count == 0 {
+                found = d.body.node
+            }
+        } else if let o = OperatorDeclarationSyntax.cast(node) {
+            if o.attributes.count == 0 {
+                found = o.body?.node ?? o.expressionBody?.node
+            }
+        } else if let a = AccessorSyntax.cast(node) {
+            if a.attributes.count == 0 && a.keyword.kind == SableKind.GetKeyword.raw {
+                found = a.body?.node ?? a.expressionBody?.node
+                accessor = true
+            }
+        }
+
+        guard let body = found else {
+            return none
+        }
+
+        // Nothing in the signature that makes it generic or a reference
+        // ('T&'; an '&' that is something else only errs on the safe side).
+        if InterfaceFingerprint.anyToken(node, body, SableKind.SomeKeyword.raw, SableKind.AmpersandToken.raw) {
+            return none
+        }
+
+        // A getter's property: a stored-or-computed member of a type, not static.
+        var container = InterfaceFingerprint.parentOf(node)
+        if accessor {
+            guard let list = container, list.kind == SableKind.AccessorList.raw, let owner = InterfaceFingerprint.parentOf(list), let field = FieldDeclarationSyntax.cast(owner) else {
+                return none
+            }
+
+            if FingerprintWriter.hasModifier(field.modifiers, SableKind.StaticKeyword.raw) {
+                return none
+            }
+
+            let fieldParent = InterfaceFingerprint.parentOf(owner)
+            if let up = fieldParent, up.kind == SableKind.CompilationUnit.raw {
+                return none
+            }
+
+            container = fieldParent
+        }
+
+        guard let holder = container else {
+            return none
+        }
+
+        if holder.kind == SableKind.CompilationUnit.raw {
+            return body
+        }
+
+        if let s = StructDeclarationSyntax.cast(holder) {
+            return s.typeParameters == none && concreteChain(InterfaceFingerprint.parentOf(holder)) ? body : none
+        }
+
+        if let c = ClassDeclarationSyntax.cast(holder) {
+            return c.typeParameters == none && concreteChain(InterfaceFingerprint.parentOf(holder)) ? body : none
+        }
+
+        if let u = UnionDeclarationSyntax.cast(holder) {
+            return u.typeParameters == none && concreteChain(InterfaceFingerprint.parentOf(holder)) ? body : none
+        }
+
+        if let a = ActorDeclarationSyntax.cast(holder) {
+            return a.typeParameters == none && concreteChain(InterfaceFingerprint.parentOf(holder)) ? body : none
+        }
+
+        if EnumDeclarationSyntax.cast(holder) != none {
+            return concreteChain(InterfaceFingerprint.parentOf(holder)) ? body : none
+        }
+
+        if let extended = ExtensionDeclarationSyntax.cast(holder) {
+            return extended.whereClause == none && concreteChain(InterfaceFingerprint.parentOf(holder)) && extendsConcrete(extended) ? body : none
+        }
+
+        return none
+    }
+
+    static fn collect(_ node: SyntaxNode, _ tokens: inout SyntaxToken[>..]) {
+        for child in InterfaceFingerprint.children(node) {
+            if let token = child.token {
+                tokens.append(token)
+            } else if let inner = child.node {
+                FingerprintWriter.collect(inner, &tokens)
+            }
+        }
+    }
+
+    /// Whether a type's enclosing declarations, if any, are as concrete as
+    /// it is.
+    fn concreteChain(_ parent: SyntaxNode?) -> Bool {
+        guard let node = parent else {
+            return false
+        }
+
+        if node.kind == SableKind.CompilationUnit.raw {
+            return true
+        }
+
+        if let s = StructDeclarationSyntax.cast(node) {
+            return s.typeParameters == none && concreteChain(InterfaceFingerprint.parentOf(node))
+        }
+
+        if let c = ClassDeclarationSyntax.cast(node) {
+            return c.typeParameters == none && concreteChain(InterfaceFingerprint.parentOf(node))
+        }
+
+        if let u = UnionDeclarationSyntax.cast(node) {
+            return u.typeParameters == none && concreteChain(InterfaceFingerprint.parentOf(node))
+        }
+
+        if let a = ActorDeclarationSyntax.cast(node) {
+            return a.typeParameters == none && concreteChain(InterfaceFingerprint.parentOf(node))
+        }
+
+        if EnumDeclarationSyntax.cast(node) != none {
+            return concreteChain(InterfaceFingerprint.parentOf(node))
+        }
+
+        return false
+    }
+
+    /// An extension of a plain name (or a dotted one) that the program
+    /// declares only as a concrete type.
+    fn extendsConcrete(_ extended: ExtensionDeclarationSyntax) -> Bool {
+        var tokens: SyntaxToken[>..] = []
+        FingerprintWriter.collect(extended.type.node, &tokens)
+        if tokens.isEmpty {
+            return false
+        }
+
+        for token in tokens {
+            if token.kind != SableKind.IdentifierToken.raw && token.kind != SableKind.DotToken.raw {
+                return false
+            }
+        }
+
+        let last = tokens[tokens.count - 1]
+        return last.kind == SableKind.IdentifierToken.raw && concreteTypes.contains(last.text)
+    }
+}

@@ -1,0 +1,1203 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.cs, lines 6358-7373: FunctionLowering's Statements
+// section — each statement lowered, the loops over ranges, strides and
+// arrays, 'switch' and 'do'.
+//
+// The C#'s 'If', 'Switch', 'Do', 'Return' and 'Yield' are named with
+// backquotes, being keywords. 'Decide' (SilGen.Decisions.cs:27), whose
+// outcomes are 'params' in the C#, is given them as an array, as 'switch'
+// builds them.
+//
+// Not ported here: nothing of this range; what it calls of other ranges
+// (patterns and conditions, expressions, generators, 'async let', local
+// functions, inline arrays) is called by the C#'s names.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension FunctionLowering {
+    /// Lowers a statement, in a lexical scope of its own when it is a
+    /// nested block or binds names for one — a loop's variable, an 'if
+    /// let''s, a case's — so that a debugger shows a local only where it
+    /// can be named, and a shadowing one hides what it shadows.
+    fn statement(_ statement: BoundStatement) {
+        let outer = scope
+        let opens = statement is BoundBlock || statement is BoundForEach || statement is BoundIf || statement is BoundWhile || statement is BoundSwitch || statement is BoundDo
+        var isBody = false
+        if let bodyBlock = body, bodyBlock === statement {
+            isBody = true
+        }
+
+        if opens && !isBody {
+            let start = source.linePosition(statement.syntax.span.start)
+            function.scopes.append(SilScope(outer, start.line, start.column))
+            scope = function.scopes.count
+        }
+
+        defer {
+            scope = outer
+        }
+
+        lowerStatement(statement)
+    }
+
+    fn lowerStatement(_ statement: BoundStatement) {
+        if failed {
+            return
+        }
+
+        if !(statement is BoundBlock) {
+            locate(statement.syntax)
+        }
+
+        if let block = statement as? BoundBlock {
+            scopes.append([])
+            for child in block.statements {
+                self.statement(child)
+            }
+
+            if current != none {
+                runDefers(scopes.count - 1)
+            }
+
+            _ = scopes.removeLast()
+            return
+        }
+
+        if let deferred = statement as? BoundDefer {
+            scopes[scopes.count - 1].append(.Deferred(deferred.body))
+            return
+        }
+
+        if let declaration = statement as? BoundLocalDeclaration, declaration.local.isAsyncLet {
+            asyncLet(declaration)
+            return
+        }
+
+        if let declaration = statement as? BoundLocalDeclaration {
+            if let initializer = declaration.initializer {
+                if let initial = self.expression(initializer) {
+                    bindLocal(declaration.local, initial, declaration.syntax, declaration: true)
+                }
+            } else if boxed.contains(declaration.local) {
+                bindLocal(declaration.local, none, declaration.syntax)
+            } else if let declared = slotFor(declaration.local, declaration.syntax) {
+                endsWithScope(declared)
+            }
+
+            return
+        }
+
+        if let declaration = statement as? BoundPatternDeclaration {
+            guard let value = self.expression(declaration.initializer) else {
+                return
+            }
+
+            // Irrefutable, so the failing branch cannot be taken.
+            let matched = function.addBlock()
+            let failedBlock = function.addBlock()
+            _ = hold(value)
+            self.pattern(declaration.pattern, value, matched, failedBlock)
+            _ = unhold(value)
+            current = failedBlock
+            jump(UnreachableInst())
+            current = matched
+            destroy(value)
+            return
+        }
+
+        // 'writer.write("total: \(n)")' into a TextWriter: each piece
+        // written as it is made, with no string of them all.
+        if let written = statement as? BoundExpressionStatement, let call = written.expression as? BoundCall, call.arguments.count == 1, let interpolated = call.arguments[0] as? BoundInterpolatedString, writesInPieces(call, interpolated) {
+            writeInPieces(call, interpolated)
+            return
+        }
+
+        if let expressionStatement = statement as? BoundExpressionStatement {
+            // An assignment on its own: its value, which nothing reads, is not made.
+            var discarded: SilValue? = none
+            if let assignment = expressionStatement.expression as? BoundAssignment {
+                discarded = onActorFor(assignment, { self.assignment(assignment) })
+            } else {
+                discarded = self.expression(expressionStatement.expression)
+            }
+
+            if let value = discarded {
+                destroy(value)
+            }
+
+            return
+        }
+
+        if let returnStatement = statement as? BoundReturn {
+            if let returned = returnStatement.value {
+                // An assignment a function giving nothing returns is only a store.
+                var value: SilValue? = none
+                if let assignment = returned as? BoundAssignment, function.type.result == SilType.unit {
+                    value = self.assignment(assignment)
+                } else {
+                    value = self.expression(returned)
+                }
+
+                if let given = value {
+                    returnValue(given)
+                }
+            } else if symbol.functionKind == .Initializer && !initializing {
+                returnValue(takeSelf())
+            } else {
+                returnValue(none)
+            }
+
+            return
+        }
+
+        if let yieldStatement = statement as? BoundYield {
+            yieldValue(yieldStatement)
+            return
+        }
+
+        if let throwStatement = statement as? BoundThrow {
+            if let error = self.expression(throwStatement.value) {
+                // An error of type Never — a generic one's, made Never in
+                // this instance — has no value: the throw is never reached.
+                if sub(throwStatement.value.type).equals(core.never) {
+                    jump(UnreachableInst())
+                    return
+                }
+
+                routeError(error, throwStatement.syntax)
+            }
+
+            return
+        }
+
+        if let ifStatement = statement as? BoundIf {
+            self.`if`(ifStatement)
+            return
+        }
+
+        if let loop = statement as? BoundWhile {
+            let header = function.addBlock()
+            let loopBody = function.addBlock()
+            let after = function.addBlock()
+            branch(header)
+
+            // The loop's 'break' goes to after too. 'while true' decides nothing: only a jump leaves it.
+            var decision: SilDecision? = none
+            if let written = WhileStatementSyntax.cast(loop.syntax), !(loop.condition is BoundLiteral) {
+                decision = decide(written.whileKeyword.span.start, "while", ["true", "false"])
+            }
+
+            current = header
+            // What the condition binds ends with each time round, as an 'if''s does.
+            scopes.append([])
+            condition(loop.condition, mark(loopBody, decision, 0), land(after, decision, 1))
+
+            current = loopBody
+            inLoop(loop, after, header, { self.statement(loop.body) })
+            if current != none {
+                runDefers(scopes.count - 1)
+                branch(header)
+            }
+
+            current = after
+            runDefers(scopes.count - 1)
+            _ = scopes.removeLast()
+            return
+        }
+
+        if let loop = statement as? BoundRepeat {
+            let loopBody = function.addBlock()
+            let test = function.addBlock()
+            let after = function.addBlock()
+            branch(loopBody)
+
+            current = loopBody
+            inLoop(loop, after, test, { self.statement(loop.body) })
+            if current != none {
+                branch(test)
+            }
+
+            // The body is entered first, and the loop's 'break' goes to after.
+            var decision: SilDecision? = none
+            if let written = RepeatStatementSyntax.cast(loop.syntax), !(loop.condition is BoundLiteral) {
+                decision = decide(written.whileKeyword.span.start, "while", ["true", "false"])
+            }
+
+            current = test
+            condition(loop.condition, land(loopBody, decision, 0), land(after, decision, 1))
+
+            current = after
+            return
+        }
+
+        if let loop = statement as? BoundForEach {
+            if let range = loop.sequence as? BoundRange {
+                forRange(loop, range)
+                return
+            }
+
+            if core.isCountableRange(sub(loop.sequence.type)) {
+                forRangeValue(loop)
+                return
+            }
+
+            if core.isStride(sub(loop.sequence.type)) {
+                forStride(loop)
+                return
+            }
+
+            if loop.sequence.type is ArrayTypeSymbol && isInlineArray(loop.sequence) {
+                forInline(loop)
+                return
+            }
+
+            if loop.sequence.type is ArrayTypeSymbol {
+                forArray(loop)
+                return
+            }
+        }
+
+        if let jumpStatement = statement as? BoundBreak, let breakLoop = findLoop(jumpStatement.label) {
+            destroyTemporaries(breakLoop.temporaries)
+            runDefers(breakLoop.scopes)
+            branch(breakLoop.breakBlock)
+            return
+        }
+
+        if let jumpStatement = statement as? BoundContinue, let continueLoop = findLoop(jumpStatement.label, continues: true), let target = continueLoop.continueBlock {
+            destroyTemporaries(continueLoop.temporaries)
+            runDefers(continueLoop.scopes)
+            branch(target)
+            return
+        }
+
+        if let switchStatement = statement as? BoundSwitch {
+            self.`switch`(switchStatement)
+            return
+        }
+
+        if statement is BoundFallthrough, let last = fallthroughs.last, let next = last {
+            destroyTemporaries(next.temporaries)
+            runDefers(next.scopes)
+            branch(next.target)
+            return
+        }
+
+        if let doStatement = statement as? BoundDo {
+            self.`do`(doStatement)
+            return
+        }
+
+        // 'region arena { … }': a region for the block, ended with it.
+        if let scopedRegion = statement as? BoundScopedBlock, scopedRegion.scopeKind == .Region, scopedRegion.source == none, let arena = scopedRegion.name {
+            scopes.append([])
+            bindLocal(arena, emit(BuiltinInst("region_create", SilType.regionType)), scopedRegion.syntax)
+            self.statement(scopedRegion.body)
+            if current != none {
+                runDefers(scopes.count - 1)
+            }
+
+            _ = scopes.removeLast()
+            return
+        }
+
+        // 'region frame = pool { … }': the block allocates in 'pool' through
+        // 'frame', and gives back what it took as it ends. 'pool' is lent to
+        // 'frame' meanwhile: what the block allocates is rooted in 'frame',
+        // and dies with it.
+        if let scopedRegion = statement as? BoundScopedBlock, scopedRegion.scopeKind == .Region, let regionSource = scopedRegion.source, let frame = scopedRegion.name {
+            guard let lentValue = self.expression(regionSource), lentValue.type == SilType.regionType else {
+                fail(scopedRegion.syntax, "a region block whose source is not a region")
+                return
+            }
+
+            _ = emit(BuiltinInst("region_push", SilType.unit, [lentValue]))
+            scopes.append([])
+            bindLocal(frame, lentValue, scopedRegion.syntax)
+            scopes[scopes.count - 1].append(.RegionPop(slots[frame]!))
+            var lentSymbol: Symbol? = none
+            if let local = regionSource as? BoundLocalAccess {
+                lentSymbol = local.local
+            } else if let parameter = regionSource as? BoundParameterAccess {
+                lentSymbol = parameter.parameter
+            }
+
+            if let named = lentSymbol {
+                lent[named] = frame.name
+            }
+
+            self.statement(scopedRegion.body)
+            if let named = lentSymbol {
+                _ = lent.remove(named)
+            }
+
+            if current != none {
+                runDefers(scopes.count - 1)
+            }
+
+            _ = scopes.removeLast()
+            return
+        }
+
+        // 'comptime { … }' ran as the program was compiled (SilGen.Constants.cs).
+        if let scoped = statement as? BoundScopedBlock, scoped.scopeKind == .Comptime {
+            return
+        }
+
+        // 'unsafe { … }' and the like: a block, as far as lowering goes.
+        if let scoped = statement as? BoundScopedBlock, scoped.scopeKind != .Region {
+            self.statement(scoped.body)
+            return
+        }
+
+        if let local = statement as? BoundLocalFunction {
+            localFunction(local)
+            return
+        }
+
+        fail(statement.syntax, "the statement '\(FunctionLowering.describe(statement.syntax))'")
+    }
+
+    /// Stores an owned value: '[init]' for a trivial declaration, as its
+    /// slot is fresh; '[assign]' otherwise, which destroys any value the
+    /// storage held — the last iteration's, in a loop.
+    fn store(_ value: SilValue, _ address: SilValue, declaration: Bool = false) {
+        _ = emit(StoreInst(owned(value), address, declaration && value.type.isTrivial ? StoreKind.Init : StoreKind.Assign))
+    }
+
+    fn `if`(_ ifStatement: BoundIf) {
+        let after = function.addBlock()
+        var decision: SilDecision? = none
+        var isGuard = false
+        if let written = IfStatementSyntax.cast(ifStatement.syntax) {
+            decision = decide(written.ifKeyword.span.start, "if", ["true", "false"])
+        } else if let written = GuardStatementSyntax.cast(ifStatement.syntax) {
+            isGuard = true
+            decision = decide(written.guardKeyword.span.start, "guard", ["true", "false"])
+        }
+
+        // 'guard c else { body }': the body runs when c is false.
+        if isGuard {
+            let elseBody = function.addBlock()
+            condition(ifStatement.condition, land(after, decision, 0), mark(elseBody, decision, 1))
+            current = elseBody
+            self.statement(ifStatement.consequence)
+            if current != none {
+                branch(after)
+            }
+
+            current = after
+            return
+        }
+
+        // What the condition binds ends with the statement: a move-only
+        // value's deinit runs as the 'if' is done, not as the function is.
+        scopes.append([])
+        let consequence = function.addBlock()
+        let alternative = ifStatement.alternative == none ? after : function.addBlock()
+        condition(ifStatement.condition, mark(consequence, decision, 0), ifStatement.alternative == none ? land(after, decision, 1) : mark(alternative, decision, 1))
+
+        current = consequence
+        self.statement(ifStatement.consequence)
+        if current != none {
+            branch(after)
+        }
+
+        if let otherwise = ifStatement.alternative {
+            current = alternative
+            self.statement(otherwise)
+            if current != none {
+                branch(after)
+            }
+        }
+
+        current = after
+        runDefers(scopes.count - 1)
+        _ = scopes.removeLast()
+    }
+
+    /// 'for i in a..<b' and 'a...b': a counting loop, with no range built.
+    ///
+    /// 'for i in a...' has no upper bound: it counts until the loop is
+    /// left, and stepping past 'Int.max' traps as any overflow does.
+    fn forRange(_ loop: BoundForEach, _ range: BoundRange) {
+        guard let lowerBound = range.lower, loop.element != none else {
+            fail(loop.syntax, "a 'for' over a range with no lower bound")
+            return
+        }
+
+        guard let lower = self.expression(lowerBound) else {
+            return
+        }
+
+        var upper: SilValue? = none
+        if let upperBound = range.upper {
+            upper = self.expression(upperBound)
+            if upper == none {
+                return
+            }
+        }
+
+        countingLoop(loop, lower, upper, range.isInclusive)
+    }
+
+    /// 'for i in r', a range held in a variable or given by a call: the
+    /// same counting loop, over the bounds taken out of it.
+    fn forRangeValue(_ loop: BoundForEach) {
+        if loop.element == none {
+            fail(loop.syntax, "a 'for' over a range")
+            return
+        }
+
+        guard let range = self.expression(loop.sequence), let structType = range.type as? StructType else {
+            return
+        }
+
+        // 'a...' held in a variable has no upper bound to stop at.
+        let lower = emit(StructExtractInst(range, structType.fieldIndex("lowerBound")))
+        let upperIndex = structType.fieldIndex("upperBound")
+        var upper: SilValue? = none
+        if upperIndex >= 0 {
+            upper = emit(StructExtractInst(range, upperIndex))
+        }
+
+        destroy(range)
+        var isInclusive = false
+        if let named = sub(loop.sequence.type) as? NamedTypeSymbol {
+            isInclusive = named.originalDefinition.equals(core.closedRange)
+        }
+
+        countingLoop(loop, lower, upper, isInclusive)
+    }
+
+    /// The counter is of the bounds' own integer type, and steps with that
+    /// type's arithmetic, so stepping past its largest value traps. A range
+    /// of characters counts their code points, as Ints, and steps over the
+    /// surrogates, which are no characters.
+    fn countingLoop(_ loop: BoundForEach, _ lowerGiven: SilValue, _ upperGiven: SilValue?, _ isInclusive: Bool) {
+        var lower = lowerGiven
+        var upper = upperGiven
+        let isCharacter = lower.type == SilType.char
+        if !(SilType.isInteger(lower.type) || isCharacter) || slotFor(loop.element!, loop.syntax) == none {
+            fail(loop.syntax, "a 'for' over a range of \(lower.type)")
+            return
+        }
+
+        if isCharacter {
+            lower = emit(BuiltinInst("char_to_Int", SilType.int, [lower]))
+            if let given = upper {
+                upper = emit(BuiltinInst("char_to_Int", SilType.int, [given]))
+            }
+        }
+
+        let type = lower.type
+        let counter = newSlot(type)
+        _ = emit(StoreInst(lower, counter, .Init))
+
+        // In a generator the body may pause, and only what is in a slot is
+        // there when it resumes: the bound too.
+        var bound: AllocStackInst? = none
+        if generatorState != none, let given = upper {
+            let made = newSlot(type)
+            bound = made
+            _ = emit(StoreInst(given, made, .Init))
+        }
+
+        fn upperValue() -> SilValue {
+            if let slot = bound {
+                return emit(LoadInst(slot))
+            }
+
+            return upper!
+        }
+
+        let header = function.addBlock()
+        let loopBody = function.addBlock()
+        let step = function.addBlock()
+        let after = function.addBlock()
+        branch(header)
+
+        current = header
+        if upper == none {
+            branch(loopBody)
+        } else {
+            let counted = emit(LoadInst(counter))
+            let compare = isInclusive ? "cmp_le_\(type)" : "cmp_lt_\(type)"
+            let inside = emit(BuiltinInst(compare, SilType.bool, [counted, upperValue()]))
+            jump(CondBranchInst(inside, loopBody, [], after, []))
+        }
+
+        current = loopBody
+        var value: SilValue = emit(LoadInst(counter))
+        if isCharacter {
+            value = emit(TupleExtractInst(emit(BuiltinInst("char_from_Int", SilType.tuple([SilType.bool, SilType.char]), [value])), 1))
+        }
+
+        bindLocal(loop.element!, value, loop.syntax)
+        if let filter = loop.filter {
+            let filtered = function.addBlock()
+            condition(filter, filtered, step)
+            current = filtered
+        }
+
+        inLoop(loop, after, step, { self.statement(loop.body) })
+        if current != none {
+            branch(step)
+        }
+
+        // The last value of an inclusive range is the upper bound itself;
+        // stopping there, rather than stepping past it, keeps 'a...Int.max'
+        // from overflowing.
+        current = step
+        let last = emit(LoadInst(counter))
+        let more = function.addBlock()
+        if isInclusive && upper != none {
+            let atEnd = emit(BuiltinInst("cmp_eq_\(type)", SilType.bool, [last, upperValue()]))
+            jump(CondBranchInst(atEnd, after, [], more, []))
+        } else {
+            branch(more)
+        }
+
+        current = more
+        let one = emit(IntegerLiteralInst(type, 1))
+        let stepped = emit(BuiltinInst("add_\(type)", type, [last, one]))
+
+        _ = emit(StoreInst(stepped, counter, .Assign))
+
+        // After U+D7FF comes U+E000: the surrogates between are no characters.
+        if isCharacter {
+            let isSurrogate = emit(BuiltinInst("cmp_eq_Int", SilType.bool, [stepped, emit(IntegerLiteralInst(SilType.int, 0xD800))]))
+            let skip = function.addBlock()
+            jump(CondBranchInst(isSurrogate, skip, [], header, []))
+            current = skip
+            _ = emit(StoreInst(emit(IntegerLiteralInst(SilType.int, 0xE000)), counter, .Assign))
+        }
+
+        branch(header)
+
+        current = after
+    }
+
+    /// 'for i in stride(from: a, to: b, by: s)', and through: a counting
+    /// loop that steps by 's', as 'StrideIterator' does, with no iterator
+    /// made. Written in the loop, the call to 'stride' is not made either:
+    /// its arguments are the bounds.
+    ///
+    /// The step's sign is known only as the program runs, so each test asks
+    /// it; a step of zero gives nothing. A step that would pass Int's bounds
+    /// ends the loop instead, so a stride up to 'Int.max' does not overflow.
+    fn forStride(_ loop: BoundForEach) {
+        guard let element = loop.element, slotFor(element, loop.syntax) != none else {
+            fail(loop.syntax, "a 'for' over a stride")
+            return
+        }
+
+        let through = sub(loop.sequence.type).equals(core.strideThrough)
+        var startValue: SilValue? = none
+        var endValue: SilValue? = none
+        var strideValue: SilValue? = none
+        if let call = loop.sequence as? BoundCall, call.receiver == none, call.arguments.count == 3, call.function.name == "stride", let container = call.function.containingSymbol, container === core.unit {
+            startValue = self.expression(call.arguments[0])
+            if startValue == none {
+                return
+            }
+
+            endValue = self.expression(call.arguments[1])
+            if endValue == none {
+                return
+            }
+
+            strideValue = self.expression(call.arguments[2])
+            if strideValue == none {
+                return
+            }
+        } else {
+            guard let value = self.expression(loop.sequence), let structType = value.type as? StructType else {
+                return
+            }
+
+            startValue = emit(StructExtractInst(value, structType.fieldIndex("start")))
+            endValue = emit(StructExtractInst(value, structType.fieldIndex("end")))
+            strideValue = emit(StructExtractInst(value, structType.fieldIndex("step")))
+            destroy(value)
+        }
+
+        let start = startValue!
+        let end = endValue!
+        let stride = strideValue!
+        let type = SilType.int
+        let counter = newSlot(type)
+        _ = emit(StoreInst(start, counter, .Init))
+
+        // In a generator the body may pause, and only what is in a slot is
+        // there when it resumes: the end and the step too.
+        var endSlot: AllocStackInst? = none
+        var stepSlot: AllocStackInst? = none
+        if generatorState != none {
+            let endMade = newSlot(type)
+            endSlot = endMade
+            _ = emit(StoreInst(end, endMade, .Init))
+            let stepMade = newSlot(type)
+            stepSlot = stepMade
+            _ = emit(StoreInst(stride, stepMade, .Init))
+        }
+
+        fn endBound() -> SilValue {
+            if let slot = endSlot {
+                return emit(LoadInst(slot))
+            }
+
+            return end
+        }
+
+        fn stepValue() -> SilValue {
+            if let slot = stepSlot {
+                return emit(LoadInst(slot))
+            }
+
+            return stride
+        }
+
+        fn literal(_ value: Int) -> SilValue => emit(IntegerLiteralInst(type, value))
+
+        fn compare(_ how: String, _ left: SilValue, _ right: SilValue) -> SilValue => emit(BuiltinInst("cmp_\(how)_Int", SilType.bool, [left, right]))
+
+        let header = function.addBlock()
+        let up = function.addBlock()
+        let down = function.addBlock()
+        let loopBody = function.addBlock()
+        let step = function.addBlock()
+        let stepUp = function.addBlock()
+        let stepDown = function.addBlock()
+        let more = function.addBlock()
+        let after = function.addBlock()
+
+        // A step of zero never gets anywhere.
+        jump(CondBranchInst(compare("eq", stepValue(), literal(0)), after, [], header, []))
+
+        current = header
+        jump(CondBranchInst(compare("gt", stepValue(), literal(0)), up, [], down, []))
+
+        current = up
+        jump(CondBranchInst(compare(through ? "le" : "lt", emit(LoadInst(counter)), endBound()), loopBody, [], after, []))
+
+        current = down
+        jump(CondBranchInst(compare(through ? "ge" : "gt", emit(LoadInst(counter)), endBound()), loopBody, [], after, []))
+
+        current = loopBody
+        bindLocal(element, emit(LoadInst(counter)), loop.syntax)
+        if let filter = loop.filter {
+            let filtered = function.addBlock()
+            condition(filter, filtered, step)
+            current = filtered
+        }
+
+        inLoop(loop, after, step, { self.statement(loop.body) })
+        if current != none {
+            branch(step)
+        }
+
+        // The next value is past the end when it is past Int's bounds:
+        // asked without the addition that would overflow.
+        current = step
+        jump(CondBranchInst(compare("gt", stepValue(), literal(0)), stepUp, [], stepDown, []))
+
+        current = stepUp
+        let highest = emit(BuiltinInst("sub_Int", type, [literal(Int.max), stepValue()]))
+        jump(CondBranchInst(compare("le", emit(LoadInst(counter)), highest), more, [], after, []))
+
+        current = stepDown
+        let lowest = emit(BuiltinInst("sub_Int", type, [literal(Int.min), stepValue()]))
+        jump(CondBranchInst(compare("ge", emit(LoadInst(counter)), lowest), more, [], after, []))
+
+        current = more
+        let stepped = emit(BuiltinInst("add_Int", type, [emit(LoadInst(counter)), stepValue()]))
+        _ = emit(StoreInst(stepped, counter, .Assign))
+        branch(header)
+
+        current = after
+    }
+
+    /// 'for x in array': a counting loop over the array, or the slice, which
+    /// is kept in a slot of its own so that every way out of the loop
+    /// releases it with the rest.
+    fn forArray(_ loop: BoundForEach) {
+        // An array of move-only values is walked where it is, each element lent (#345).
+        if loop.element != none, let moveOnly = lowerType(loop.sequence.type) as? ArrayType, SilGen.isMoveOnly(moveOnly) {
+            if let place = moveOnlyPlace(loop.sequence) {
+                forArrayInPlace(loop, place, moveOnly.element)
+                return
+            }
+
+            // A borrowed parameter's: the value it is lent.
+            if loop.sequence is BoundParameterAccess, isBorrowable(loop.sequence), let lentArray = borrow(loop.sequence) {
+                forArrayInPlace(loop, lentArray, moveOnly.element)
+                return
+            }
+        }
+
+        guard let element = loop.element, let sequence = self.expression(loop.sequence), let elementType = ArrayType.elementOf(sequence.type), slotFor(element, loop.syntax) != none else {
+            fail(loop.syntax, "this 'for' over an array")
+            return
+        }
+
+        let sequenceType = sequence.type
+        let array = newSlot(sequenceType)
+        _ = emit(StoreInst(sequence, array, .Assign))
+        let counter = newSlot(SilType.int)
+        _ = emit(StoreInst(emit(IntegerLiteralInst(SilType.int, 0)), counter, .Init))
+
+        let header = function.addBlock()
+        let loopBody = function.addBlock()
+        let step = function.addBlock()
+        let after = function.addBlock()
+        branch(header)
+
+        current = header
+        let counted = emit(LoadInst(counter))
+        let held = emit(LoadInst(array))
+        let count = emit(BuiltinInst("array_count", SilType.int, [held]))
+        destroy(held)
+        jump(CondBranchInst(emit(BuiltinInst("cmp_lt_Int", SilType.bool, [counted, count])), loopBody, [], after, []))
+
+        current = loopBody
+
+        // The loop walks a copy of the array that nothing else can change,
+        // so each element stays alive and as it is while it is the loop's:
+        // the variable holds it unretained, read in place.
+        if !elementType.isTrivial && !boxed.contains(element) && closure == none && generatorState == none && !FunctionLowering.moves(loop.body, element) && (elementType as? NominalType)?.isNoncopyable != true, let elementSlot = slotFor(element, loop.syntax) {
+            elementSlot.unmanaged = true
+            let lentArray = emit(LoadBorrowInst(array))
+            let borrowed = emit(BuiltinInst("array_get_borrowed", elementType, [lentArray, emit(LoadInst(counter))]))
+            _ = emit(StoreInst(borrowed, elementSlot, .Assign))
+            _ = emit(EndBorrowInst(lentArray))
+        } else {
+            let again = emit(LoadInst(array))
+            let value = emit(BuiltinInst("array_get", elementType, [again, emit(LoadInst(counter))]))
+            destroy(again)
+            bindLocal(element, value, loop.syntax)
+        }
+
+        if let filter = loop.filter {
+            let filtered = function.addBlock()
+            condition(filter, filtered, step)
+            current = filtered
+        }
+
+        inLoop(loop, after, step, { self.statement(loop.body) })
+        if current != none {
+            branch(step)
+        }
+
+        current = step
+        let one = emit(IntegerLiteralInst(SilType.int, 1))
+        _ = emit(StoreInst(emit(BuiltinInst("add_Int", SilType.int, [emit(LoadInst(counter)), one])), counter, .Assign))
+        branch(header)
+
+        // The loop's copy goes as the loop ends: kept until the slot was
+        // next written, a loop run again later held the last run's array —
+        // all of its buffer — alive through everything in between. An
+        // inline array's copy holds no buffer, and goes with its slot.
+        current = after
+        if !(sequenceType is FixedArrayType) {
+            _ = emit(StoreInst(emit(BuiltinInst("array_empty", sequenceType)), array, .Assign))
+        }
+    }
+
+    /// 'for h in handles' of an array of move-only values: a counting loop
+    /// over the variable's own array, which is never copied, each element
+    /// lent to the loop's variable — held where the array holds it, read in
+    /// place, moved by nothing.
+    fn forArrayInPlace(_ loop: BoundForEach, _ place: SilValue, _ elementType: SilType) {
+        // The array: in a slot, borrowed for each look; or a value lent already.
+        fn lend() -> SilValue {
+            if place is AllocStackInst {
+                return emit(LoadBorrowInst(place))
+            }
+
+            return place
+        }
+
+        fn endLend(_ lentArray: SilValue) {
+            if lentArray is LoadBorrowInst {
+                _ = emit(EndBorrowInst(lentArray))
+            }
+        }
+
+        guard let elementSlot = slotFor(loop.element!, loop.syntax) else {
+            fail(loop.syntax, "this 'for' over an array")
+            return
+        }
+
+        elementSlot.unmanaged = true
+        let counter = newSlot(SilType.int)
+        _ = emit(StoreInst(emit(IntegerLiteralInst(SilType.int, 0)), counter, .Init))
+        let header = function.addBlock()
+        let loopBody = function.addBlock()
+        let step = function.addBlock()
+        let after = function.addBlock()
+        branch(header)
+
+        current = header
+        let counted = emit(LoadInst(counter))
+        let countedArray = lend()
+        let count = emit(BuiltinInst("array_count", SilType.int, [countedArray]))
+        endLend(countedArray)
+        jump(CondBranchInst(emit(BuiltinInst("cmp_lt_Int", SilType.bool, [counted, count])), loopBody, [], after, []))
+
+        current = loopBody
+        let lentArray = lend()
+        _ = emit(StoreInst(emit(BuiltinInst("array_get_borrowed", elementType, [lentArray, emit(LoadInst(counter))])), elementSlot, .Assign))
+        endLend(lentArray)
+        if let filter = loop.filter {
+            let filtered = function.addBlock()
+            condition(filter, filtered, step)
+            current = filtered
+        }
+
+        inLoop(loop, after, step, { self.statement(loop.body) })
+        if current != none {
+            branch(step)
+        }
+
+        current = step
+        let one = emit(IntegerLiteralInst(SilType.int, 1))
+        _ = emit(StoreInst(emit(BuiltinInst("add_Int", SilType.int, [emit(LoadInst(counter)), one])), counter, .Assign))
+        branch(header)
+        current = after
+    }
+
+    /// True when the code moves the parameter's value out: 'move p'.
+    static fn movesParameter(_ node: BoundNode, _ parameter: ParameterSymbol) -> Bool {
+        if let unary = node as? BoundUnaryOperator, unary.operatorKind == .Move, let moved = unary.operand as? BoundParameterAccess, moved.parameter === parameter {
+            return true
+        }
+
+        return node.children.contains(where: { FunctionLowering.movesParameter($0, parameter) })
+    }
+
+    /// True when the code stores to part of the parameter, calls a mutating
+    /// method on it or passes part of it inout: 'value.name = "x"',
+    /// 'value.bump()', 'grow(&value.size)'.
+    static fn changesParameter(_ node: BoundNode, _ parameter: ParameterSymbol) -> Bool {
+        if let assignment = node as? BoundAssignment, FunctionLowering.partOfParameter(assignment.target, parameter) {
+            return true
+        }
+
+        if let call = node as? BoundCall, call.function.isMutating, let receiver = call.receiver, FunctionLowering.partOfParameter(receiver, parameter) {
+            return true
+        }
+
+        if let group = node as? BoundFunctionGroup, let receiver = group.receiver, group.candidates.contains(where: { $0.isMutating }), FunctionLowering.partOfParameter(receiver, parameter) {
+            return true
+        }
+
+        if let unary = node as? BoundUnaryOperator, unary.operatorKind == .AddressOf, FunctionLowering.partOfParameter(unary.operand, parameter) {
+            return true
+        }
+
+        return node.children.contains(where: { FunctionLowering.changesParameter($0, parameter) })
+    }
+
+    /// ChangesParameter's local 'PartOf' (SilGen.cs:7027): whether an
+    /// expression is the parameter or a part of it held in its value.
+    static fn partOfParameter(_ expression: BoundExpression, _ parameter: ParameterSymbol) -> Bool {
+        if let access = expression as? BoundParameterAccess {
+            return access.parameter === parameter
+        }
+
+        // An existential counts as a reference, but its box is changed where it is.
+        if let field = expression as? BoundFieldAccess, let receiver = field.receiver, !receiver.type.isReferenceType || receiver.type is ExistentialTypeSymbol {
+            return FunctionLowering.partOfParameter(receiver, parameter)
+        }
+
+        if let index = expression as? BoundIndexAccess, !index.receiver.type.isReferenceType {
+            return FunctionLowering.partOfParameter(index.receiver, parameter)
+        }
+
+        if let element = expression as? BoundTupleElementAccess {
+            return FunctionLowering.partOfParameter(element.receiver, parameter)
+        }
+
+        if let conversion = expression as? BoundConversion, conversion.conversionKind == .Identity {
+            return FunctionLowering.partOfParameter(conversion.operand, parameter)
+        }
+
+        if let unwrap = expression as? BoundConversion, unwrap.isForceUnwrap {
+            return FunctionLowering.partOfParameter(unwrap.operand, parameter)
+        }
+
+        return false
+    }
+
+    /// True when the code moves the local's value out: 'move x'.
+    static fn moves(_ node: BoundNode, _ local: LocalSymbol) -> Bool {
+        if let unary = node as? BoundUnaryOperator, unary.operatorKind == .Move, let moved = unary.operand as? BoundLocalAccess, moved.local === local {
+            return true
+        }
+
+        return node.children.contains(where: { FunctionLowering.moves($0, local) })
+    }
+
+    fn inLoop(_ loop: BoundStatement, _ breakTarget: SilBlock, _ continueTarget: SilBlock, _ body: () -> Void) {
+        var label: String? = none
+        if let parent = loop.syntax.parent, let labeled = LabeledStatementSyntax.cast(parent) {
+            let text = labeled.label.text
+            if !text.isEmpty {
+                label = text
+            }
+        }
+
+        loops.append(LoweringLoop(label: label, breakBlock: breakTarget, continueBlock: continueTarget, scopes: scopes.count, temporaries: temporaries.count))
+        body()
+        _ = loops.removeLast()
+    }
+
+    fn findLoop(_ label: String?, continues: Bool = false) -> LoweringLoop? {
+        var i = loops.count - 1
+        while i >= 0 {
+            if !(continues && loops[i].continueBlock == none) {
+                if label == none || loops[i].label == label {
+                    return loops[i]
+                }
+            }
+
+            i -= 1
+        }
+
+        return none
+    }
+
+    /// 'switch': the cases' values compared with the subject in order, then
+    /// 'default' if there is one. A case runs to its end, unless a
+    /// 'fallthrough' goes on into the next or a 'break' leaves early. The
+    /// subject lives until a case is chosen.
+    fn `switch`(_ switchStatement: BoundSwitch) {
+        guard let subject = self.expression(switchStatement.subject) else {
+            return
+        }
+
+        let after = function.addBlock()
+        var bodies: SilBlock[>..] = []
+        for _ in switchStatement.cases {
+            bodies.append(function.addBlock())
+        }
+
+        var defaultBody: SilBlock? = none
+
+        // An outcome per case, and one for none when there is no 'default'.
+        var defaultIndex = -1
+        for i in 0..<switchStatement.cases.count {
+            if switchStatement.cases[i].values.isEmpty {
+                defaultIndex = i
+                break
+            }
+        }
+
+        var decision: SilDecision? = none
+        if let written = SwitchStatementSyntax.cast(switchStatement.syntax) {
+            var outcomes: String[>..] = []
+            for switchCase in switchStatement.cases {
+                if let caseSyntax = SwitchCaseSyntax.cast(switchCase.syntax), !switchCase.values.isEmpty {
+                    var texts: String[>..] = []
+                    for value in caseSyntax.values {
+                        texts.append(textOf(value.node))
+                    }
+
+                    outcomes.append("case " + texts.joined(separator: ", "))
+                } else {
+                    outcomes.append("default")
+                }
+            }
+
+            if defaultIndex < 0 {
+                outcomes.append("no case")
+            }
+
+            decision = decide(written.switchKeyword.span.start, "switch", outcomes)
+        }
+
+        _ = hold(subject)
+        for i in 0..<switchStatement.cases.count {
+            let switchCase = switchStatement.cases[i]
+            if switchCase.values.isEmpty {
+                defaultBody = bodies[i]
+                continue
+            }
+
+            for value in switchCase.values {
+                guard let equal = caseEquals(subject, value) else {
+                    return
+                }
+
+                let next = function.addBlock()
+                jump(CondBranchInst(equal, destroying(subject, land(bodies[i], decision, i)), [], next, []))
+                current = next
+            }
+        }
+
+        _ = unhold(subject)
+        destroy(subject)
+        if let chosen = defaultBody {
+            branch(land(chosen, decision, defaultIndex))
+        } else {
+            branch(land(after, decision, switchStatement.cases.count))
+        }
+
+        loops.append(LoweringLoop(label: none, breakBlock: after, continueBlock: none, scopes: scopes.count, temporaries: temporaries.count))
+        for i in 0..<switchStatement.cases.count {
+            current = bodies[i]
+            if i + 1 < bodies.count {
+                fallthroughs.append(LoweringFallthrough(target: bodies[i + 1], scopes: scopes.count, temporaries: temporaries.count))
+            } else {
+                fallthroughs.append(none)
+            }
+
+            scopes.append([])
+            for caseStatement in switchStatement.cases[i].statements {
+                self.statement(caseStatement)
+            }
+
+            if current != none {
+                runDefers(scopes.count - 1)
+                branch(after)
+            }
+
+            _ = scopes.removeLast()
+            _ = fallthroughs.removeLast()
+        }
+
+        _ = loops.removeLast()
+        current = after
+    }
+
+    /// Whether a switch's subject is one of its case's values: by case for
+    /// an enum, and by value for a number, character or string.
+    fn caseEquals(_ subject: SilValue, _ value: BoundExpression) -> SilValue? {
+        guard let candidate = self.expression(value) else {
+            return none
+        }
+
+        var equal: SilValue? = none
+        if FunctionLowering.isPayloadFree(subject.type) && candidate.type == subject.type {
+            equal = sameCase(subject, candidate, true)
+        } else if candidate.type == subject.type, let _ = SilBuiltins.find("cmp_eq_\(subject.type)") {
+            equal = emit(BuiltinInst("cmp_eq_\(subject.type)", SilType.bool, [subject, candidate]))
+        } else {
+            equal = missing(value, "a switch on '\(value.type.toDisplayString())'")
+        }
+
+        destroy(candidate)
+        return equal
+    }
+
+    fn `do`(_ doStatement: BoundDo) {
+        let after = function.addBlock()
+
+        if doStatement.catches.isEmpty {
+            self.statement(doStatement.body)
+            if current != none {
+                branch(after)
+            }
+
+            current = after
+            return
+        }
+
+        // The catches all see one error type: what the body can throw.
+        guard let errorType = errorTypeOf(doStatement) else {
+            fail(doStatement.syntax, "a 'do' whose catches take an error type that has no SIL type")
+            return
+        }
+
+        let dispatch = function.addBlock()
+        let error = dispatch.addArgument(errorType)
+
+        handlers.append(LoweringHandler(block: dispatch, type: errorType, scopes: scopes.count, temporaries: temporaries.count))
+        self.statement(doStatement.body)
+        _ = handlers.removeLast()
+        if current != none {
+            branch(after)
+        }
+
+        // Each catch in turn; one that does not match, or whose guard
+        // fails, passes the error to the next, and the last to whatever
+        // handles errors outside. The error lives until a catch is chosen.
+        current = dispatch
+        for clause in doStatement.catches {
+            let handlerBlock = function.addBlock()
+            let next = function.addBlock()
+
+            _ = hold(error)
+            if let caught = clause.pattern {
+                self.pattern(caught, error, handlerBlock, next)
+            } else {
+                branch(handlerBlock)
+            }
+
+            current = handlerBlock
+            if let local = clause.errorLocal {
+                var bound: SilValue = error
+                if !error.type.isTrivial {
+                    bound = emit(CopyValueInst(error))
+                }
+
+                bindLocal(local, bound, clause.syntax)
+            }
+
+            if let guardExpression = clause.guardExpression {
+                let guarded = function.addBlock()
+                condition(guardExpression, guarded, next)
+                current = guarded
+            }
+
+            _ = unhold(error)
+            destroy(error)
+            self.statement(clause.body)
+            if current != none {
+                branch(after)
+            }
+
+            current = next
+        }
+
+        // Nothing caught it: on to whatever handles errors outside — unless
+        // the last catch takes everything, when nothing gets this far.
+        // Where nothing outside could take it, the binder has checked that
+        // the catches cover every error. 'catch let error' and 'catch _'
+        // take everything, as a bare 'catch' does.
+        let last = doStatement.catches[doStatement.catches.count - 1]
+        var takesEverything = true
+        if let caught = last.pattern {
+            takesEverything = caught is BoundBindingPattern || caught is BoundWildcardPattern
+        }
+
+        if (takesEverything && last.guardExpression == none) || (handlers.isEmpty && function.type.thrown == none) {
+            jump(UnreachableInst())
+        } else {
+            routeError(error, doStatement.syntax)
+        }
+
+        current = after
+    }
+
+    /// The error type a 'do' body throws, from its catches' implicit error
+    /// local or patterns.
+    fn errorTypeOf(_ doStatement: BoundDo) -> SilType? {
+        for clause in doStatement.catches {
+            if let local = clause.errorLocal {
+                return lowerType(local.type)
+            }
+
+            if let caught = clause.pattern {
+                return lowerType(caught.inputType)
+            }
+        }
+
+        return none
+    }
+}

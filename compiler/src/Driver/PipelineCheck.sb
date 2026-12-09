@@ -1,0 +1,232 @@
+module Main
+
+// src/Sable.Driver/Pipeline.cs: type-checking without generating code
+// ('sable check', 'sable dump diagnostics'): Diagnose, CheckAndLint,
+// ConstantErrors, Errors and Warnings, and the library check
+// Library.CheckFor decides on (LibraryCheck.sb).
+
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Diagnostics
+import Sable.IO
+
+extension Pipeline {
+    /// The program's errors, each formatted against its file: what the
+    /// library's generators report for it, else what checking it reports,
+    /// else what computing its constants reports. No entry point is needed.
+    static fn check(_ given: SourceFile[>..]) -> String[>..] {
+        return Pipeline.diagnose(given).errors
+    }
+
+    /// The files but those 'standard' picks: which bodies to check, every
+    /// file's when none.
+    static fn bodiesOf(_ standard: ((SourceFile) -> Bool)?) -> (SourceFile) -> Bool {
+        guard let skipped = standard else {
+            return { _ in true }
+        }
+
+        return { tree in !skipped(tree) }
+    }
+
+    /// The standard library's files whose bodies are left alone, being
+    /// known to check cleanly with a program that cannot change that
+    /// (Library.CheckFor, LibraryCheck.Skipped); none when every body is
+    /// to be checked: a program that reaches into the library, one with
+    /// no library besides its own files, or $SABLE_CHECK_LIBRARY set.
+    static fn libraryChecked(_ compilation: Compilation, _ own: SourceFile[>..]) -> ((SourceFile) -> Bool)? {
+        return LibraryCheck.checkFor(compilation, own)?.skipped
+    }
+
+    /// A compilation of the program with the standard library it uses
+    /// (Pipeline.CompilationOf).
+    static fn compilationOf(_ program: SourceFile[>..]) -> Compilation {
+        var files = program
+        files.append(contentsOf: Library.forProgram(program, program[0].options))
+        return Compilation(files, program[0].options)
+    }
+
+    /// Type-checks a program: its errors, and the warnings about its own
+    /// files. Pipeline.Diagnose.
+    static fn diagnose(_ given: SourceFile[>..]) -> (errors: String[>..], warnings: String[>..]) {
+        let (program, reported, warned) = LibraryGenerators.expand(given)
+        if !reported.isEmpty {
+            return (errors: reported, warnings: warned)
+        }
+
+        let compilation = Pipeline.compilationOf(program)
+        var errors = Pipeline.errorsOf(compilation, program)
+        if errors.isEmpty {
+            errors = Pipeline.constantErrors(compilation, program)
+        }
+
+        var warnings = warned
+        warnings.append(contentsOf: Pipeline.warningsOf(compilation, program))
+        return (errors: errors, warnings: warnings)
+    }
+
+    /// 'sable check' with the lint set (docs/05 §5.7): the errors, the
+    /// compiler's warnings, and what the lints report over 'linted', a
+    /// lint at the error level among the errors. The lints run only on a
+    /// program that type-checks. Pipeline.CheckAndLint.
+    static fn checkAndLint(_ given: SourceFile[>..], _ configuration: LintConfiguration, _ linted: SourceFile[>..]) -> (errors: String[>..], warnings: String[>..]) {
+        let (program, reported, warned) = LibraryGenerators.expand(given)
+        if !reported.isEmpty {
+            return (errors: reported, warnings: warned)
+        }
+
+        let compilation = Pipeline.compilationOf(program)
+        var errors = Pipeline.errorsOf(compilation, program)
+        if errors.isEmpty {
+            errors = Pipeline.constantErrors(compilation, program)
+        }
+
+        var warnings = warned
+        warnings.append(contentsOf: Pipeline.warningsOf(compilation, program))
+        if !errors.isEmpty {
+            return (errors: errors, warnings: warnings)
+        }
+
+        for (diagnostic, tree) in Lints.runByFile(compilation, configuration, linted) {
+            if diagnostic.severity == .Error {
+                errors.append(LibraryGenerators.format(diagnostic, tree))
+            } else {
+                warnings.append(LibraryGenerators.format(diagnostic, tree))
+            }
+        }
+
+        return (errors: errors, warnings: warnings)
+    }
+
+    /// The type errors; and for a program without any, what the checks
+    /// that run on SIL say (moves, overlapping accesses, roots). Pipeline.Errors.
+    static fn errorsOf(_ compilation: Compilation, _ program: SourceFile[>..]) -> String[>..] {
+        let standard = Pipeline.libraryChecked(compilation, program)
+        let found = compilation.getAllDiagnosticsByFile(bodiesOf: Pipeline.bodiesOf(standard))
+        let errors = Pipeline.formatted(found, program)
+        if !errors.isEmpty {
+            return errors
+        }
+
+        return Pipeline.formatted(SilGen.check(compilation, onDemand: standard), program)
+    }
+
+    /// What computing the constants and running the comptime blocks
+    /// reports (SYNTAX.md §21). Pipeline.ConstantErrors.
+    static fn constantErrors(_ compilation: Compilation, _ program: SourceFile[>..]) -> String[>..] {
+        var found: (order: Int, start: Int, index: Int, diagnostic: SableDiagnostic, tree: SourceFile)[>..] = []
+        for (diagnostic, tree) in SilGen.evaluateConstants(compilation) {
+            if diagnostic.severity != .Error {
+                continue
+            }
+
+            let order = program.firstIndex(where: { $0 === tree }) ?? Int.max
+            found.append((order: order, start: diagnostic.span.start, index: found.count, diagnostic: diagnostic, tree: tree))
+        }
+
+        found.sort(by: { a, b in
+            if a.order != b.order {
+                return a.order < b.order
+            }
+
+            if a.start != b.start {
+                return a.start < b.start
+            }
+
+            return a.index < b.index
+        })
+
+        var errors: String[>..] = []
+        for error in found {
+            if error.order != Int.max && error.diagnostic.span.end <= error.tree.length {
+                errors.append(LibraryGenerators.format(error.diagnostic, error.tree))
+            } else {
+                errors.append("error[\(error.diagnostic.id)] in the standard library: \(error.diagnostic.message)")
+            }
+        }
+
+        return errors
+    }
+
+    /// The warnings in the program's own files, each formatted against its
+    /// file, in the program's order of files, then by place. Pipeline.Warnings.
+    static fn warningsOf(_ compilation: Compilation, _ program: SourceFile[>..]) -> String[>..] {
+        var found: (order: Int, start: Int, index: Int, diagnostic: SableDiagnostic, tree: SourceFile)[>..] = []
+        let all = compilation.getAllDiagnosticsByFile(bodiesOf: { tree in
+            program.contains(where: { $0 === tree })
+        })
+
+        for (diagnostic, placed) in all {
+            if diagnostic.severity != .Warning {
+                continue
+            }
+
+            guard let tree = placed, let order = program.firstIndex(where: { $0 === tree }) else {
+                continue
+            }
+
+            found.append((order: order, start: diagnostic.span.start, index: found.count, diagnostic: diagnostic, tree: tree))
+        }
+
+        found.sort(by: { a, b in
+            if a.order != b.order {
+                return a.order < b.order
+            }
+
+            if a.start != b.start {
+                return a.start < b.start
+            }
+
+            return a.index < b.index
+        })
+
+        var warnings: String[>..] = []
+        for warning in found {
+            warnings.append(LibraryGenerators.format(warning.diagnostic, warning.tree))
+        }
+
+        return warnings
+    }
+
+    /// The warnings — unreachable code, a 'try' on nothing that throws,
+    /// '#warning' — in the program's own files, each formatted against its
+    /// file. The standard library's are not the program's to act on, and
+    /// only the program's bodies are bound for them (Pipeline.Warnings).
+    static fn warnings(_ compilation: Compilation, _ program: SourceFile[>..]) -> String[>..] {
+        var found: (order: Int, start: Int, index: Int, diagnostic: SableDiagnostic, tree: SourceFile)[>..] = []
+        let isOwn = { (tree: SourceFile) -> Bool in
+            program.contains(where: { $0 === tree })
+        }
+
+        for (diagnostic, placed) in compilation.getAllDiagnosticsByFile(bodiesOf: isOwn) {
+            guard diagnostic.severity == .Warning, let tree = placed, let order = program.firstIndex(where: { $0 === tree }) else {
+                continue
+            }
+
+            found.append((order: order, start: diagnostic.span.start, index: found.count, diagnostic: diagnostic, tree: tree))
+        }
+
+        found.sort(by: Pipeline.inOrder)
+        var texts: String[>..] = []
+        for each in found {
+            texts.append(LibraryGenerators.format(each.diagnostic, each.tree))
+        }
+
+        return texts
+    }
+
+    /// By file in the program's order, then by place, then as found: the
+    /// C#'s OrderBy and ThenBy, which are stable.
+    static fn inOrder(_ a: (order: Int, start: Int, index: Int, diagnostic: SableDiagnostic, tree: SourceFile), _ b: (order: Int, start: Int, index: Int, diagnostic: SableDiagnostic, tree: SourceFile)) -> Bool {
+        if a.order != b.order {
+            return a.order < b.order
+        }
+
+        if a.start != b.start {
+            return a.start < b.start
+        }
+
+        return a.index < b.index
+    }
+}

@@ -1,0 +1,233 @@
+module Main
+
+// src/Sable.Driver/Commands/DocCommand.cs: 'sable doc', documentation from
+// '///' comments for the public declarations of the modules some files
+// declare, or of the standard library, as static HTML (HtmlDocWriter.sb),
+// or with '--json' as a symbol graph (JsonDocWriter.sb).
+//
+// In a package, and given no paths, it documents the package as a build
+// sees it: its library's modules, compiled with its dependencies and its
+// default features, not its 'tests/', and not its dependencies' modules,
+// which are theirs to document. As the C#'s, it runs no generator.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+
+struct DocCommand {
+    static fn run(_ arguments: String[:]) -> Int {
+        var paths: String[>..] = []
+        var output: String? = none
+        var json = false
+        var opening = false
+        var standardLibrary = false
+        var member: String? = none
+        var i = 0
+        while i < arguments.count {
+            let argument = arguments[i]
+            if argument == "--out" && i + 1 < arguments.count {
+                i += 1
+                output = arguments[i]
+            } else if (argument == "-p" || argument == "--package") && i + 1 < arguments.count {
+                i += 1
+                member = arguments[i]
+            } else if argument == "--json" {
+                json = true
+            } else if argument == "--open" {
+                opening = true
+            } else if argument == "--std" {
+                standardLibrary = true
+            } else if argument.hasPrefix("-") {
+                return ToolCommands.badUsage("doc")
+            } else {
+                paths.append(argument)
+            }
+
+            i += 1
+        }
+
+        if paths.count > 0 && (standardLibrary || member != none) || standardLibrary && member != none {
+            return ToolCommands.badUsage("doc")
+        }
+
+        var set: DocSet? = none
+        if standardLibrary {
+            set = DocCommand.standardLibrary()
+        } else if paths.isEmpty && Workspace.findManifestDirectory(NativeBuild.fullPath(".")) != none {
+            var documented: DocSet? = none
+            let failed = PackageCommand.guard {
+                let workspace = try PackageCommand.loadWorkspace()
+                if output == none {
+                    output = FmtCommand.combine(workspace.targetDirectory, "doc")
+                }
+
+                let (built, errors) = try DocCommand.forPackage(workspace, try PackageOperations.member(workspace, member))
+                documented = built
+                for error in errors {
+                    Lines.error(error)
+                    Lines.error("")
+                }
+
+                DiagnosticDocs.writeHint(errors)
+                return built == none ? 1 : 0
+            }
+
+            if failed != 0 {
+                return failed
+            }
+
+            set = documented
+        } else if member != none {
+            Lines.error("sable doc: -p names a workspace member, and there is no package here")
+            return 1
+        } else {
+            let files = FmtCommand.sourceFiles(paths.isEmpty ? ["."] : paths)
+            if files.isEmpty {
+                Lines.error("sable doc: no .sb files to document")
+                return 1
+            }
+
+            var trees: SourceFile[>..] = []
+            for file in files {
+                trees.append(SourceFile(file, ParsedFile.parse(Library.source(file), FmtCommand.options)))
+            }
+
+            let (built, errors) = DocCommand.forSources(trees)
+            guard let documented = built else {
+                for error in errors {
+                    Lines.error(error)
+                }
+
+                return 1
+            }
+
+            set = documented
+        }
+
+        guard let documented = set else {
+            return 1
+        }
+
+        let directory = output ?? FmtCommand.combine("target", "doc")
+        var written = ""
+        do {
+            try Directory.create(directory, recursive: true)
+            if json {
+                written = FmtCommand.combine(directory, "symbols.json")
+                try File.write(written, JsonDocWriter.render(documented))
+                Lines.out("wrote \(written)")
+            } else {
+                for (name, text) in HtmlDocWriter.render(documented) {
+                    try File.write(FmtCommand.combine(directory, name), text)
+                }
+
+                written = FmtCommand.combine(directory, "index.html")
+                Lines.out("wrote \(written): \(documented.modules.count) module(s), \(documented.entries.count) declaration(s)")
+            }
+        } catch {
+            Lines.error("sable doc: \(error)")
+            return 1
+        }
+
+        return opening ? Browser.open(NativeBuild.fullPath(written)) : 0
+    }
+
+    /// The documentation of a package: its library's modules (or, with no
+    /// library, its first binary's), compiled as a build compiles them;
+    /// none, with the errors, when they do not compile. DocCommand.ForPackage.
+    static fn forPackage(_ workspace: Workspace, _ member: LocalPackage) throws(PackageError) -> (DocSet?, String[>..]) {
+        var request = BuildRequest()
+        request.packageName = member.name
+        let graph = try PackageBuilder.resolve(workspace, request)
+        let bin = member.librarySources().isEmpty ? member.bins.first : none
+        let program = try PackageBuilder.program(graph, member.name, bin, GeneratedSources.nothing)
+        if program.isEmpty {
+            throw PackageError("package '\(member.name)' has no source files to document")
+        }
+
+        // A binary's entry file comes first, then the package's own library
+        // files. What its build script wrote is part of its library, and
+        // documented with it.
+        let own = bin != none ? 1 : graph.librarySources(graph.packages[member.name]!).count
+        var documented: SourceFile[>..] = []
+        for i in 0..<(own < program.count ? own : program.count) {
+            documented.append(program[i])
+        }
+
+        return DocCommand.forSources(program, documented: documented)
+    }
+
+    /// The documentation of the modules some files declare, compiled with
+    /// the library they import; none, with the errors, if they do not
+    /// compile (DocCommand.ForSources).
+    ///
+    /// The errors in the order of GetAllDiagnosticsByFile, each formatted
+    /// against its file. Only the files' own bodies are bound: the library's
+    /// are taken to be free of errors, as the compiler's pipeline takes them
+    /// (Pipeline.sb). One that has no file is formatted as Pipeline.Formatted
+    /// places it.
+    static fn forSources(_ trees: SourceFile[>..], documented: SourceFile[>..]? = none) -> (DocSet?, String[>..]) {
+        var files = trees
+        files.append(contentsOf: Library.forProgram(trees, FmtCommand.options))
+        let compilation = Compilation(files, FmtCommand.options)
+        var errors: String[>..] = []
+        let all = compilation.getAllDiagnosticsByFile(bodiesOf: { tree in
+            trees.contains(where: { $0 === tree })
+        })
+
+        for placed in all {
+            errors.append(contentsOf: Pipeline.formatted([placed], trees))
+        }
+
+        if !errors.isEmpty {
+            return (none, errors)
+        }
+
+        var modules: String[>..] = []
+        for tree in documented ?? trees {
+            if let name = tree.moduleName, !modules.contains(name) {
+                modules.append(name)
+            }
+        }
+
+        return (DocSet.build(compilation, modules), [])
+    }
+
+    /// The documentation of every module of the standard library, the core
+    /// among them: a file that imports every module, compiled with them.
+    static fn standardLibrary() -> DocSet {
+        let names = DocCommand.standardLibraryModules()
+        var source = "module Documentation\n"
+        for name in names {
+            if name != CoreLibrary.moduleName {
+                source += "import \(name)\n"
+            }
+        }
+
+        let everything = SourceFile("documentation.sb", ParsedFile.parse(source, FmtCommand.options))
+        var files: SourceFile[>..] = [everything]
+        files.append(contentsOf: Library.forProgram(files, FmtCommand.options))
+        return DocSet.build(Compilation(files, FmtCommand.options), names)
+    }
+
+    /// The modules of the standard library, the core first: every directory
+    /// of the 'lib/' the compiler carries, in the order of Library.ModuleNames: that of the files'
+    /// names in ordinal order, so a module comes after those its name
+    /// begins ('Sable.Math.Tensors/…' sorts before 'Sable.Math/…'), and the
+    /// file importing them all imports them in that order.
+    static fn standardLibraryModules() -> String[>..] {
+        var names: String[>..] = []
+        for name in Library.moduleNames() {
+            if name != CoreLibrary.moduleName {
+                names.append(name)
+            }
+        }
+
+        names.sort(by: { a, b in DocText.ordinalLess(a + "/", b + "/") })
+        var modules: String[>..] = [CoreLibrary.moduleName]
+        modules.append(contentsOf: names)
+        return modules
+    }
+}

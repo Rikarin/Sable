@@ -1,0 +1,1046 @@
+module Main
+
+// src/Sable.LanguageServer/LanguageServer.cs and
+// src/Sable.Driver/Commands/LspCommand.cs: 'sable lsp', the Language Server
+// Protocol over standard input and output, answered from the semantic
+// model directly.
+//
+// Concurrency. A thread reads the frames of standard input and hands them
+// to the loop, which does everything else, one message at a time in the
+// order they came: a change is applied before any later request, as the
+// C#'s loop applies it, and a request answers from the snapshot current
+// when it is handled, which is the one current when it arrived. Where the
+// C# runs each request on the thread pool, against its snapshot, this
+// answers it before reading on. A round of diagnostics runs once the
+// workspace has been quiet for 250 ms, and gives way to any message that
+// arrives meanwhile, as the C#'s is cancelled by a change. A request
+// '$/cancelRequest' names before it is handled is answered "cancelled".
+// A package's analysis is built on a thread of its own, as the C# builds it
+// on the thread pool (Analysis.cs GetAsync), and so is its lowering for its
+// checks, one at a time (InlayHints.sb), and the library's index
+// (CodeActions.sb): the loop answers meanwhile. The
+// round waits for what it needs; a request that needs what is being made
+// is put aside (LspError.pending) and handled again once it is there,
+// against its own snapshot, as the C#'s awaits it.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Process
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+struct LspCommand {
+    static fn run(_ arguments: String[>..]) -> Int {
+        for argument in arguments {
+            if argument != "--stdio" {
+                return ToolCommands.badUsage("lsp")
+            }
+        }
+
+        // What the C# returns from leaves the process at once, its read of
+        // standard input abandoned: this one's reader thread, waiting in a
+        // read, would keep the process going until the input ends.
+        let server = LanguageServer()
+        Process.exit(server.run())
+    }
+}
+
+/// What the server last worked out for one document: the diagnostics as
+/// the protocol carries them, and an id that changes when they do.
+final class DiagnosticReport {
+    let uri: String
+    let version: Int?
+    let isOpen: Bool
+    let resultId: String
+    let items: JsonValue[>..]
+    let file: SourceFile
+
+    /// Whether they include the SIL checks, or are the type errors alone.
+    let complete: Bool
+
+    init(_ uri: String, _ version: Int?, _ isOpen: Bool, _ resultId: String, _ items: JsonValue[>..], _ file: SourceFile, _ complete: Bool) {
+        self.uri = uri
+        self.version = version
+        self.isOpen = isOpen
+        self.resultId = resultId
+        self.items = items
+        self.file = file
+        self.complete = complete
+    }
+}
+
+final class LanguageServer {
+    let writer: FrameWriter = FrameWriter(Console.standardOutput)
+    let workspace: LspWorkspace = LspWorkspace()
+    let analyses: AnalysisCache = AnalysisCache()
+
+    /// The dependencies' files, parsed once while their text stays the same.
+    let dependencyTrees: DependencyTrees = DependencyTrees()
+
+    var initialized: Bool = false
+    var shutdown: Bool = false
+
+    /// The workspace folders, as full paths.
+    var folders: String[>..] = []
+
+    /// The client asks for diagnostics rather than being sent them.
+    var pull: Bool = false
+
+    /// The client takes 'workspace/diagnostic/refresh'.
+    var refresh: Bool = false
+
+    /// The client shows progress the server reports.
+    var progress: Bool = false
+
+    /// The client said 'initialized': it is ready for the server's requests.
+    var clientReady: Bool = false
+
+    /// The folders 'initialize' gave, to be read once the client is ready
+    /// for the progress of reading them (Folders.sb load).
+    var deferredLoad: String[>..]? = none
+
+    /// The client takes completions as snippets.
+    var snippets: Bool = false
+
+    /// The client lets the server say which files it wants to hear about.
+    var registerWatchers: Bool = false
+
+    /// Whether the files nobody opened are diagnosed: 'sable.diagnostics.workspace'.
+    var diagnoseClosed: Bool = true
+
+    /// The editor's 'inlayHints.enable'.
+    var inlayHints: Bool = true
+
+    /// The editor's 'lints.enable'.
+    var lints: Bool = true
+
+    /// The documents' latest reports, by LspWorkspace.keyOf.
+    var reports: Dictionary<String, DiagnosticReport> = [:]
+
+    /// Diagnostics are due, once the workspace has been quiet since 'lastChange'.
+    var due: Bool = false
+    var lastChange: Int = 0
+
+    /// Set when loading the files ends: the round it starts need not wait.
+    var loaded: Bool = false
+
+    /// The latest root summaries of each package, with the analysis they are of.
+    var roots: Dictionary<String, (analysis: Analysis, summaries: RootSummaries)> = [:]
+
+    /// The lowering under way on its own thread, if one is; how many have
+    /// been started; and whether the round is waiting for it to end.
+    var lowering: Lowering? = none
+    var loweringsStarted: Int = 0
+    var awaitingLowering: Bool = false
+
+    /// The round is waiting for an analysis being built.
+    var awaitingBuild: Bool = false
+
+    /// The requests waiting for an analysis or a lowering under way, in
+    /// the order they came, each with the snapshot it is of.
+    var parked: (id: JsonValue, method: String, parameters: JsonValue?, snapshot: LspSnapshot)[>..] = []
+
+    /// What has been shown the user of each failure, by what failed.
+    var failuresShown: Dictionary<String, String> = [:]
+
+    /// The requests the client cancelled before they were handled.
+    var cancelled = Set<String>()
+
+    /// Counts the requests the server sends.
+    var requests: Int = 0
+
+    /// The library's public names, once built (LibraryIndex), and their
+    /// building, begun when a fix or a completion has asked or the first
+    /// round of diagnostics is done.
+    var library: LibraryEntry[>..]? = none
+    var libraryIndexing: LibraryIndexing? = none
+
+    // The compilation the index's symbols are of: they are freed with it.
+    var libraryCompilation: Compilation? = none
+
+    /// The symbols of the latest completion list, and how many lists
+    /// there have been (Completion.sb).
+    var lastCompletion: CompletionMemory? = none
+    var completions: Int = 0
+
+    /// How long the workspace must be quiet before diagnostics are recomputed.
+    let diagnosticsDelay: Int = 250000000
+
+    /// The frames that arrived while a request waited for the client's
+    /// answer (Commands.sb answerTo), handled next, in order.
+    var backlog: Frame[>..] = []
+
+    /// The frames read and not yet handled.
+    let inbox: Mutex<Frame[>..]> = Mutex([])
+    let arrived: Condition = Condition()
+
+    init() { }
+
+    fn log(_ message: String) {
+        LanguageServer.logLine(message)
+    }
+
+    /// A line of the log, from any thread.
+    static fn logLine(_ message: String) {
+        var errors = StandardError()
+        errors.write("sable-lsp: \(message)\n")
+    }
+
+    /// Runs a handler; a panic in it is caught, logged and thrown as
+    /// InternalError with its message, where the C# catches any exception of
+    /// a handler to stay alive (LanguageServer.cs 305 and 353). What the
+    /// handler held is leaked, not unwound (Task.catchingPanic): the
+    /// snapshots it read do not change, and an analysis it was building is
+    /// not kept.
+    fn guarded<T>(_ method: String, _ body: () throws(LspError) -> T) throws(LspError) -> T {
+        var result: T? = none
+        var failure: LspError? = none
+        do {
+            try Task.catchingPanic({ () -> Void in
+                do {
+                    result = try body()
+                } catch {
+                    failure = error
+                }
+            })
+        } catch {
+            log("\(method) failed: \(error.description(backtrace: true))")
+            throw LspError(LspError.internalError, error.message)
+        }
+
+        if let failed = failure {
+            throw failed
+        }
+
+        return result!
+    }
+
+    /// The frames that have arrived, waiting no longer than 'nanoseconds'
+    /// for one (forever for none).
+    fn take(within nanoseconds: Int?) -> Frame[>..] {
+        if let wait = nanoseconds {
+            if wait <= 0 {
+                return inbox.withLock({ frames in
+                    let taken = frames
+                    frames = []
+                    return taken
+                })
+            }
+
+            return inbox.withLock(when: arrived, within: wait, { !$0.isEmpty }, { frames in
+                let taken = frames
+                frames = []
+                return taken
+            }) ?? []
+        }
+
+        return inbox.withLock(when: arrived, { !$0.isEmpty }, { frames in
+            let taken = frames
+            frames = []
+            return taken
+        })
+    }
+
+    /// Whether a message has arrived that the loop has not handled: a round
+    /// of diagnostics gives way to it.
+    var interrupted: Bool => !backlog.isEmpty || inbox.withLock({ !$0.isEmpty })
+
+    /// Serves until 'exit' or the end of the input; the exit code the
+    /// protocol asks for: 0 after 'shutdown', 1 otherwise.
+    fn run() -> Int {
+        let frames = inbox
+        let signal = arrived
+        _ = Thread.spawn(name: "sable-lsp-input", { () -> Void in
+            let reader = FrameReader(Console.standardInput)
+            while true {
+                let frame = reader.read()
+                frames.withLock({ $0.append(frame) })
+                signal.notifyAll()
+                if case .End = frame {
+                    return
+                }
+            }
+        })
+
+        while true {
+            var taken: Frame[>..] = []
+            if !backlog.isEmpty {
+                taken = backlog
+                backlog = []
+            } else if due && (awaitingLowering || awaitingBuild) {
+                // The round waits for the package being built or lowered:
+                // for that to end, or for a message, whichever comes first.
+                taken = take(within: none)
+            } else if due {
+                let wait = loaded ? 0 : lastChange + diagnosticsDelay - Runtime.monotonicNanoseconds()
+                taken = take(within: wait)
+                if taken.isEmpty {
+                    loaded = false
+                    // A round that panics is logged and given up until the
+                    // next change (Diagnostics.cs 87).
+                    do {
+                        try Task.catchingPanic({ self.diagnose() })
+                    } catch {
+                        log("diagnostics failed: \(error.description(backtrace: true))")
+                        due = false
+                    }
+
+                    continue
+                }
+            } else {
+                taken = take(within: none)
+            }
+
+            awaitingLowering = false
+            awaitingBuild = false
+
+            // A cancel for a request that came with it, not handled yet.
+            for frame in taken {
+                if case .Body(let text) = frame, text.contains("$/cancelRequest") {
+                    if let message = try? parse(text), Lsp.string(message, "method") == "$/cancelRequest", let id = Lsp.get(Lsp.get(message, "params"), "id") {
+                        cancelled.insert(Lsp.keyOf(id))
+                    }
+                }
+            }
+
+            for frame in taken {
+                match frame {
+                    case .End => return shutdown ? 0 : 1
+                    case .Lowered => {
+                        loweringEnded()
+                        resumeParked()
+                    }
+                    case .Indexed => {
+                        libraryIndexed()
+                        resumeParked()
+                    }
+                    case .Built => {
+                        if analyses.ended({ self.log($0) }) {
+                            resumeParked()
+                        }
+                    }
+                    case .Unreadable(let message) => {
+                        log("unreadable message: \(message)")
+                        sendError(none, LspError.parseError, message)
+                    }
+                    case .Body(let text) => {
+                        if !handle(text) {
+                            return shutdown ? 0 : 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handles one message; false once it was 'exit'.
+    fn handle(_ text: String) -> Bool {
+        var message: JsonValue = null()
+        do {
+            message = try parse(text)
+        } catch {
+            log("unreadable message: \(error)")
+            sendError(none, LspError.parseError, "\(error)")
+            return true
+        }
+
+        guard let method = Lsp.string(message, "method") else {
+            // A response to a request of ours: nothing waits for one.
+            return true
+        }
+
+        // The folders 'initialize' gave are read before anything but
+        // 'initialized', after which their reading is shown as progress.
+        if let pending = deferredLoad, method != "initialized" {
+            deferredLoad = none
+            load(pending, report: false)
+        }
+
+        let parameters = Lsp.get(message, "params")
+        guard let id = Lsp.get(message, "id") else {
+            if method == "exit" {
+                return false
+            }
+
+            do {
+                try guarded(method, { () throws(LspError) -> Void in try handleNotification(method, parameters) })
+            } catch {
+                // A panic was logged where it was caught.
+                if error.code != LspError.internalError {
+                    log("\(method) failed: \(error.message)")
+                }
+            }
+
+            return true
+        }
+
+        if method == "initialize" {
+            respond(id, initialize(parameters))
+            if !folders.isEmpty {
+                // The C# reports the progress of this reading once the
+                // client is ready, if it is not over by then: the reading
+                // waits for 'initialized' here, to be shown.
+                if progress {
+                    deferredLoad = folders
+                } else {
+                    load(folders)
+                }
+            }
+
+            return true
+        }
+
+        if method == "shutdown" {
+            shutdown = true
+            respond(id, null())
+            return true
+        }
+
+        if !initialized {
+            sendError(id, LspError.serverNotInitialized, "the server has not been initialised")
+            return true
+        }
+
+        if shutdown {
+            sendError(id, LspError.invalidRequest, "the server is shutting down")
+            return true
+        }
+
+        if !LanguageServer.serves(method) {
+            sendError(id, LspError.methodNotFound, "no method '\(method)'")
+            return true
+        }
+
+        let key = Lsp.keyOf(id)
+        if cancelled.contains(key) {
+            cancelled.remove(key)
+            sendError(id, LspError.requestCancelled, "cancelled")
+            return true
+        }
+
+        // The snapshot is the one current now: every change sent before
+        // the request, and none sent after.
+        answer(id, method, parameters, workspace.current)
+        return true
+    }
+
+    /// Answers a request against its snapshot, or puts it aside while what
+    /// it needs is made on another thread.
+    fn answer(_ id: JsonValue, _ method: String, _ parameters: JsonValue?, _ snapshot: LspSnapshot) {
+        do {
+            let result = try guarded(method, { () throws(LspError) -> JsonValue in try dispatch(method, snapshot, parameters) })
+            respond(id, result)
+        } catch {
+            if error.code == LspError.pending {
+                parked.append((id: id, method: method, parameters: parameters, snapshot: snapshot))
+                return
+            }
+
+            sendError(id, error.code, error.message)
+        }
+    }
+
+    /// An analysis or a lowering has ended: the requests put aside are
+    /// handled again, in the order they came; one cancelled meanwhile is
+    /// answered so.
+    fn resumeParked() {
+        let waiting = parked
+        parked = []
+        for request in waiting {
+            let key = Lsp.keyOf(request.id)
+            if cancelled.contains(key) {
+                cancelled.remove(key)
+                sendError(request.id, LspError.requestCancelled, "cancelled")
+                continue
+            }
+
+            answer(request.id, request.method, request.parameters, request.snapshot)
+        }
+    }
+
+    /// The methods the C# server answers.
+    static fn serves(_ method: String) -> Bool {
+        return LanguageServer.methods.contains(method)
+    }
+
+    static let methods: String[>..] = [
+        "textDocument/completion", "completionItem/resolve", "textDocument/hover", "textDocument/definition", "textDocument/declaration",
+        "textDocument/typeDefinition", "textDocument/implementation", "textDocument/references", "textDocument/documentHighlight",
+        "workspace/symbol", "textDocument/foldingRange", "textDocument/selectionRange", "textDocument/semanticTokens/full",
+        "textDocument/semanticTokens/range", "textDocument/codeAction", "textDocument/codeLens", "codeLens/resolve",
+        "textDocument/documentLink", "workspace/executeCommand", "textDocument/prepareCallHierarchy", "callHierarchy/incomingCalls",
+        "callHierarchy/outgoingCalls", "textDocument/prepareTypeHierarchy", "typeHierarchy/supertypes", "typeHierarchy/subtypes",
+        "textDocument/prepareRename", "textDocument/rename", "textDocument/documentSymbol", "textDocument/signatureHelp",
+        "textDocument/inlayHint", "textDocument/formatting", "textDocument/rangeFormatting", "textDocument/onTypeFormatting",
+        "textDocument/diagnostic", "workspace/diagnostic",
+    ]
+
+    fn dispatch(_ method: String, _ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        if method == "textDocument/completion" {
+            return try completion(snapshot, parameters)
+        }
+
+        if method == "completionItem/resolve" {
+            return completionResolve(parameters)
+        }
+
+        if method == "textDocument/signatureHelp" {
+            return try signatureHelp(snapshot, parameters)
+        }
+
+        if method == "textDocument/hover" {
+            return try hover(snapshot, parameters)
+        }
+
+        if method == "textDocument/definition" || method == "textDocument/declaration" {
+            return try definition(snapshot, parameters)
+        }
+
+        if method == "textDocument/typeDefinition" {
+            return try typeDefinition(snapshot, parameters)
+        }
+
+        if method == "textDocument/references" {
+            return try references(snapshot, parameters)
+        }
+
+        if method == "textDocument/documentHighlight" {
+            return try documentHighlight(snapshot, parameters)
+        }
+
+        if method == "workspace/symbol" {
+            return workspaceSymbols(snapshot, parameters)
+        }
+
+        if method == "textDocument/foldingRange" {
+            return try foldingRanges(snapshot, parameters)
+        }
+
+        if method == "textDocument/selectionRange" {
+            return try selectionRanges(snapshot, parameters)
+        }
+
+        if method == "textDocument/semanticTokens/full" {
+            return try semanticTokens(snapshot, parameters, none)
+        }
+
+        if method == "textDocument/semanticTokens/range" {
+            let range: LspRange? = Lsp.get(parameters, "range") != none ? Lsp.readRange(Lsp.get(parameters, "range")) : none
+            return try semanticTokens(snapshot, parameters, range)
+        }
+
+        if method == "textDocument/prepareRename" {
+            return try prepareRename(snapshot, parameters)
+        }
+
+        if method == "textDocument/rename" {
+            return try rename(snapshot, parameters)
+        }
+
+        if method == "textDocument/documentSymbol" {
+            return try documentSymbols(snapshot, parameters)
+        }
+
+        if method == "textDocument/codeAction" {
+            return try codeActions(snapshot, parameters)
+        }
+
+        if method == "textDocument/diagnostic" {
+            return try documentDiagnostics(snapshot, parameters)
+        }
+
+        if method == "workspace/diagnostic" {
+            return workspaceDiagnostics(snapshot, parameters)
+        }
+
+        if method == "workspace/executeCommand" {
+            return try executeCommand(snapshot, parameters)
+        }
+
+        if method == "textDocument/codeLens" {
+            return try codeLenses(snapshot, parameters)
+        }
+
+        if method == "codeLens/resolve" {
+            return try codeLensResolve(snapshot, parameters)
+        }
+
+        if method == "textDocument/documentLink" {
+            return try documentLinks(snapshot, parameters)
+        }
+
+        if method == "textDocument/formatting" {
+            return try formatting(snapshot, parameters)
+        }
+
+        if method == "textDocument/rangeFormatting" {
+            return try rangeFormatting(snapshot, parameters)
+        }
+
+        if method == "textDocument/onTypeFormatting" {
+            return try onTypeFormatting(snapshot, parameters)
+        }
+
+        if method == "textDocument/inlayHint" {
+            return try inlayHints(snapshot, parameters)
+        }
+
+        if method == "textDocument/implementation" {
+            return try implementation(snapshot, parameters)
+        }
+
+        if method == "textDocument/prepareCallHierarchy" {
+            return try prepareCallHierarchy(snapshot, parameters)
+        }
+
+        if method == "callHierarchy/incomingCalls" {
+            return try incomingCalls(snapshot, parameters)
+        }
+
+        if method == "callHierarchy/outgoingCalls" {
+            return try outgoingCalls(snapshot, parameters)
+        }
+
+        if method == "textDocument/prepareTypeHierarchy" {
+            return try prepareTypeHierarchy(snapshot, parameters)
+        }
+
+        if method == "typeHierarchy/supertypes" {
+            return try supertypesOf(snapshot, parameters)
+        }
+
+        if method == "typeHierarchy/subtypes" {
+            return try subtypesOf(snapshot, parameters)
+        }
+
+        throw LspError(LspError.methodNotFound, "no method '\(method)'")
+    }
+
+    fn handleNotification(_ method: String, _ parameters: JsonValue?) throws(LspError) {
+        if method == "initialized" {
+            clientInitialized()
+            if let pending = deferredLoad {
+                deferredLoad = none
+                load(pending)
+            }
+
+            return
+        }
+
+        if method == "$/cancelRequest" {
+            // A request handled already: nothing to cancel.
+            return
+        }
+
+        if method == "textDocument/didOpen" {
+            let document = Lsp.get(parameters, "textDocument")
+            workspace.open(Lsp.string(document, "uri") ?? "", Lsp.string(document, "text") ?? "", Lsp.int(document, "version"))
+            changed()
+            return
+        }
+
+        if method == "textDocument/didChange" {
+            let document = Lsp.get(parameters, "textDocument")
+            var changes: (range: LspRange?, text: String)[>..] = []
+            for change in Lsp.items(Lsp.get(parameters, "contentChanges")) {
+                let range: LspRange? = Lsp.get(change, "range") != none ? Lsp.readRange(Lsp.get(change, "range")) : none
+                changes.append((range: range, text: Lsp.string(change, "text") ?? ""))
+            }
+
+            try workspace.change(Lsp.string(document, "uri") ?? "", Lsp.int(document, "version"), changes)
+            changed()
+            return
+        }
+
+        if method == "textDocument/didClose" {
+            // A file of the workspace goes back to what is on disk, and keeps
+            // being diagnosed; any other is gone, and the next round clears
+            // its diagnostics.
+            workspace.close(Lsp.string(Lsp.get(parameters, "textDocument"), "uri") ?? "", folders)
+            changed()
+            return
+        }
+
+        if method == "workspace/didChangeWatchedFiles" {
+            var packages = false
+            var reloaded = false
+            for change in Lsp.items(Lsp.get(parameters, "changes")) {
+                guard let uri = Lsp.string(change, "uri") else {
+                    continue
+                }
+
+                if uri.hasSuffix(".sb") && workspace.reload(uri, folders) {
+                    reloaded = true
+                }
+
+                // Only a package's own files count: not a copy in a hidden
+                // folder, a dependency's, or a build's output.
+                if LanguageServer.isPackageFile(uri), let path = LspWorkspace.pathOf(uri), LspWorkspace.isSource(path, folders) {
+                    packages = true
+                }
+            }
+
+            // A manifest or the lock changed: the packages may have too.
+            if packages {
+                load([])
+            }
+
+            if reloaded || packages {
+                changed()
+            }
+
+            return
+        }
+
+        if method == "textDocument/didSave" {
+            // The editor has the text already; but a client that watches no
+            // files says this much about a manifest saved.
+            if let uri = Lsp.string(Lsp.get(parameters, "textDocument"), "uri"), LanguageServer.isPackageFile(uri) {
+                load([])
+            }
+
+            return
+        }
+
+        if method == "workspace/didChangeWorkspaceFolders" {
+            changeFolders(parameters)
+            return
+        }
+
+        if method == "workspace/didChangeConfiguration" {
+            if let settings = Lsp.get(Lsp.get(parameters, "settings"), "sable") {
+                readSettings(settings)
+                changed()
+            }
+
+            return
+        }
+    }
+
+    /// A file whose change can change the packages: a manifest, or the lock file.
+    static fn isPackageFile(_ uri: String) -> Bool {
+        let name = Path.fileName(LspWorkspace.pathOf(uri) ?? uri)
+        return name == "package.sb" || name == "workspace.sb" || name == "sable.toml" || name == "sable.lock"
+    }
+
+    fn initialize(_ parameters: JsonValue?) -> JsonValue {
+        initialized = true
+        readClient(parameters)
+        var unique: String[>..] = []
+        for folder in LanguageServer.foldersOf(parameters) {
+            if !unique.contains(folder) {
+                unique.append(folder)
+            }
+        }
+
+        folders = unique
+        var capabilities: Member[>..] = [
+            member("positionEncoding", text("utf-16")),
+            member("textDocumentSync", object([member("openClose", boolean(true)), member("change", integer(2)), member("save", object([member("includeText", boolean(false))]))])),
+            member("workspace", object([member("workspaceFolders", object([member("supported", boolean(true)), member("changeNotifications", boolean(true))]))])),
+            member("completionProvider", object([member("triggerCharacters", array([text(".")])), member("resolveProvider", boolean(true))])),
+            member("hoverProvider", boolean(true)),
+            member("definitionProvider", boolean(true)),
+            member("declarationProvider", boolean(true)),
+            member("typeDefinitionProvider", boolean(true)),
+            member("implementationProvider", boolean(true)),
+            member("documentHighlightProvider", boolean(true)),
+            member("workspaceSymbolProvider", boolean(true)),
+            member("foldingRangeProvider", boolean(true)),
+            member("selectionRangeProvider", boolean(true)),
+            member("semanticTokensProvider", object([member("legend", LanguageServer.semanticTokensLegend()), member("full", boolean(true)), member("range", boolean(true))])),
+            member("codeActionProvider", object([member("codeActionKinds", array([text("quickfix"), text("source.fixAll")]))])),
+            member("codeLensProvider", object([member("resolveProvider", boolean(true))])),
+            member("documentLinkProvider", object([member("resolveProvider", boolean(false))])),
+            member("executeCommandProvider", object([member("commands", array([text(LanguageServer.fixAllCommand)]))])),
+            member("callHierarchyProvider", boolean(true)),
+            member("typeHierarchyProvider", boolean(true)),
+            member("referencesProvider", boolean(true)),
+            member("renameProvider", object([member("prepareProvider", boolean(true))])),
+            member("documentSymbolProvider", boolean(true)),
+            member("signatureHelpProvider", object([member("triggerCharacters", array([text("("), text(",")])), member("retriggerCharacters", array([text(",")]))])),
+            member("inlayHintProvider", boolean(true)),
+            member("documentFormattingProvider", boolean(true)),
+            member("documentRangeFormattingProvider", boolean(true)),
+            member("documentOnTypeFormattingProvider", object([member("firstTriggerCharacter", text("}"))])),
+        ]
+
+        // A client that can pull diagnostics is not also sent them: it would
+        // show each twice.
+        if pull {
+            capabilities.append(member("diagnosticProvider", object([
+                member("identifier", text("sable")), member("interFileDependencies", boolean(true)), member("workspaceDiagnostics", boolean(true)),
+            ])))
+        }
+
+        return object([
+            member("capabilities", object(capabilities)),
+            member("serverInfo", object([member("name", text("sable-lsp")), member("version", text("0.1"))])),
+        ])
+    }
+
+    /// The command that applies every fix of a file (Commands.cs).
+    static let fixAllCommand: String = "sable.fixAll"
+
+    /// What a references lens runs: a client command, since showing a list
+    /// of places is the editor's to do; the VS Code extension maps it to its
+    /// own references view (Commands.cs).
+    static let showReferencesCommand: String = "sable.showReferences"
+
+    // -----------------------------------------------------------------------
+    // Messages
+    // -----------------------------------------------------------------------
+
+    fn respond(_ id: JsonValue, _ result: JsonValue) {
+        writer.write(object([member("jsonrpc", text("2.0")), member("id", id), member("result", result)]))
+    }
+
+    fn sendError(_ id: JsonValue?, _ code: Int, _ message: String) {
+        writer.write(object([
+            member("jsonrpc", text("2.0")), member("id", id ?? null()), member("error", object([member("code", integer(code)), member("message", text(message))])),
+        ]))
+    }
+
+    fn notify(_ method: String, _ parameters: JsonValue) {
+        writer.write(object([member("jsonrpc", text("2.0")), member("method", text(method)), member("params", parameters)]))
+    }
+
+    /// Sends a request to the client: its id, by which its answer is
+    /// waited for (Commands.sb answerTo), if it is.
+    fn sendRequest(_ method: String, _ parameters: JsonValue) -> String {
+        requests += 1
+        let id = "sable-\(requests)"
+        writer.write(object([member("jsonrpc", text("2.0")), member("id", text(id)), member("method", text(method)), member("params", parameters)]))
+        return id
+    }
+
+    /// Shows a warning unless the same one about the same thing was shown last.
+    fn showOnce(_ about: String, _ fingerprint: String, _ message: String) {
+        if failuresShown[about] == fingerprint {
+            return
+        }
+
+        failuresShown[about] = fingerprint
+        log(message)
+        notify("window/showMessage", object([member("type", integer(2)), member("message", text(message))]))
+    }
+
+    // -----------------------------------------------------------------------
+    // Analyses
+    // -----------------------------------------------------------------------
+
+    /// The analysis of a document's package in exactly a snapshot; pending
+    /// while it is built (LspError.pending), the request answered again
+    /// once it is.
+    fn analysisOf(_ snapshot: LspSnapshot, _ document: LspDocument) throws(LspError) -> Analysis {
+        return try analysisOf(snapshot, snapshot.keyOf(document))
+    }
+
+    fn analysisOf(_ snapshot: LspSnapshot, _ key: String) throws(LspError) -> Analysis {
+        guard let analysis = readyAnalysis(snapshot, key) else {
+            throw LspError.waiting
+        }
+
+        return analysis
+    }
+
+    /// The analysis of a package in exactly a snapshot, if it is built; its
+    /// build begun if it is not under way.
+    fn readyAnalysis(_ snapshot: LspSnapshot, _ key: String) -> Analysis? {
+        guard let analysis = analyses.ready(snapshot, key, { known, key in self.startBuild(known, key) }) else {
+            return none
+        }
+
+        showFailures(analysis)
+        return analysis
+    }
+
+    /// Begins building the analysis of a package on a thread of its own
+    /// (Analysis.cs GetAsync's Task.Run): what it needs of the loop's —
+    /// its dependencies' trees, its generators — worked out here and handed
+    /// over; as it ends, it wakes the loop (Frame.Built).
+    fn startBuild(_ snapshot: LspSnapshot, _ key: String) -> AnalysisBuild {
+        let input = Mutex<AnalysisInput?>(analysisInput(snapshot, key))
+        let build = AnalysisBuild(snapshot, key)
+        let outcome = build.outcome
+        let frames = inbox
+        let signal = arrived
+        build.thread = Thread.spawn(name: "sable-lsp-analysis", stackSize: 64 * 1024 * 1024, { () -> Void in
+            let given = input.withLock({ held in
+                let taken = held!
+                held = none
+                return taken
+            })
+
+            var made: Analysis? = none
+            var panic: PanicInfo? = none
+            do {
+                made = try Task.catchingPanic({ Analysis.build(given.snapshot, given.key, given.dependencies, given.generate, given.lints) })
+            } catch {
+                panic = error
+            }
+
+            let analysis = made
+            let raised = panic
+            outcome.withLock({ $0 = (done: true, analysis: analysis, panic: raised) })
+            frames.withLock({ $0.append(.Built) })
+            signal.notifyAll()
+        })
+
+        return build
+    }
+
+    /// What building the analysis of a package takes: its documents, its
+    /// dependencies' files and the workspace's own library, with its
+    /// generators and at its lint levels; the loose files with the
+    /// library's generators.
+    fn analysisInput(_ snapshot: LspSnapshot, _ key: String) -> AnalysisInput {
+        let project = snapshot.layout.projects.first(where: { $0.directory == key })
+        var dependencies: SourceFile[>..] = []
+        if let known = project {
+            dependencies = dependencyTrees.of(known, snapshot, { self.log($0) })
+        }
+
+        for tree in LanguageServer.workspaceLibrary(snapshot, key) {
+            if !dependencies.contains(where: { $0 === tree }) {
+                dependencies.append(tree)
+            }
+        }
+
+        var generate: ((SourceFile[>..], SourceFile[>..]) -> GeneratedTrees)? = none
+        if let known = project {
+            if let run = known.generate {
+                generate = { trees, others in LanguageServer.generated(run, trees, others) }
+            }
+        } else {
+            generate = { trees, _ in
+                // A panic is caught under the lock, which it would
+                // otherwise keep, and raised again past it.
+                let (made, panic) = LanguageServer.generating.withLock({ _ -> (GeneratedTrees?, PanicInfo?) in
+                    do {
+                        let found = try Task.catchingPanic({ LibraryGenerators.forEditor(trees) })
+                        return (GeneratedTrees(found.0, found.1), none)
+                    } catch {
+                        return (none, error)
+                    }
+                })
+
+                if let raised = panic {
+                    fatalError(raised.message)
+                }
+
+                return made!
+            }
+        }
+
+        return AnalysisInput(snapshot: snapshot, key: key, dependencies: dependencies, generate: generate, lints: project?.lints ?? LintConfiguration.`default`)
+    }
+
+    /// Held while generators run: one program at a time, as the caches of
+    /// what they compile and write are the process's.
+    static let generating: Mutex<Int> = Mutex(0)
+
+    /// The standard library's files, when the workspace holds its package
+    /// (the compiler's repository, whose lib/ has a manifest): the other
+    /// packages and the loose files are compiled with those, as they are in
+    /// the editor, in place of the embedded ones.
+    static fn workspaceLibrary(_ snapshot: LspSnapshot, _ key: String) -> SourceFile[>..] {
+        guard let library = snapshot.layout.projects.first(where: { $0.name == LanguageServer.libraryPackage }), library.directory != key else {
+            return []
+        }
+
+        var trees: SourceFile[>..] = []
+        for (_, document) in snapshot.documents {
+            if snapshot.keyOf(document) == library.directory, let name = CoreLibrary.moduleOf(document.file), CoreLibrary.isStandardLibrary(name) {
+                trees.append(document.file)
+            }
+        }
+
+        trees.sort(by: { compareText($0.path, $1.path) < 0 })
+        return trees
+    }
+
+    /// The name 'lib/package.sb' gives the standard library.
+    static let libraryPackage: String = "sable"
+
+    /// The generators' output; a generator program that fails outright is
+    /// logged, and leaves the package without it.
+    static fn generated(_ run: (SourceFile[>..], SourceFile[>..]) -> GeneratedTrees, _ trees: SourceFile[>..], _ others: SourceFile[>..]) -> GeneratedTrees {
+        // A panic is caught under the lock, which it would otherwise keep.
+        return LanguageServer.generating.withLock({ _ in
+            var result = GeneratedTrees.nothing
+            do {
+                try Task.catchingPanic({ () -> Void in
+                    result = run(trees, others)
+                })
+            } catch {
+                LanguageServer.logLine("the source generators failed: \(error.message)")
+            }
+
+            return result
+        })
+    }
+
+    /// Says, once, that a library or dependency file the package is
+    /// compiled with does not compile (#284): those files are no
+    /// document's, so no diagnostic would show it.
+    fn showFailures(_ analysis: Analysis) {
+        var failing = Set<String>()
+        for (tree, error) in analysis.failures {
+            let file = tree.path
+            failing.insert(file)
+            let place = analysis.positionText(tree, error.span.start)
+            let what = analysis.isLibrary(tree) ? "The standard library" : "A dependency"
+            showOnce("file:\(file)", "\(error.id) \(error.message)",
+                "\(what) does not compile: \(file):\(place): error \(error.id): \(error.message). If this sable is older than the code, rebuild it.")
+        }
+
+        for tree in analysis.compilation.syntaxTrees {
+            if !failing.contains(tree.path) {
+                failuresShown["file:\(tree.path)"] = none
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Positions
+    // -----------------------------------------------------------------------
+
+    /// The document a request is about.
+    fn documentOf(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> LspDocument {
+        let uri = Lsp.string(Lsp.get(parameters, "textDocument"), "uri") ?? ""
+        guard let document = snapshot.find(uri) else {
+            throw LspError(LspError.invalidParams, "'\(uri)' is not open")
+        }
+
+        return document
+    }
+
+    /// The document and offset a text-document-position request is about.
+    fn locate(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> (document: LspDocument, offset: Int) {
+        guard let uri = Lsp.string(Lsp.get(parameters, "textDocument"), "uri") else {
+            throw LspError(LspError.invalidParams, "no textDocument")
+        }
+
+        guard let document = snapshot.find(uri) else {
+            throw LspError(LspError.invalidParams, "'\(uri)' is not open")
+        }
+
+        let position = Lsp.get(parameters, "position") != none ? Lsp.readPosition(Lsp.get(parameters, "position")) : LspPosition(0, 0)
+        return (document: document, offset: document.lines.offsetOf(position))
+    }
+}
+
+extension Analysis {
+    /// 'line:column' of an offset of a tree, one-based, the column in UTF-16
+    /// units: what the C#'s LinePosition prints.
+    fn positionText(_ tree: SourceFile, _ offset: Int) -> String {
+        let position = LineIndex(tree.parsed.text).positionOf(offset)
+        return "\(position.line + 1):\(position.character + 1)"
+    }
+}

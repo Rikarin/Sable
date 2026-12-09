@@ -1,0 +1,806 @@
+module Main
+
+// src/Sable.Driver/Bindgen.cs: what a C type is in Sable (Map, MapField,
+// MapSpelling, Pointee, Function, ObjCType), its zero, its layout on a
+// 64-bit target, and the spellings clang gives (Strip, SplitParameters,
+// ReturnType). The C#'s regexes of a spelling (ArrayType, FunctionPointer,
+// FunctionType, ParameterName) are matched by hand here, as each matches.
+
+import Compiler.CodeGen
+import Sable.Collections
+
+extension Bindgen {
+    /// A function type's result, from clang's spelling of it ('int (int, int)'); none for one returning a function.
+    static fn returnType(_ functionType: String) -> String? {
+        var depth = 0
+        var i = functionType.utf8Count - 1
+        while i >= 0 {
+            let c = functionType.utf8[i]
+            depth += c == 0x29 ? 1 : c == 0x28 ? -1 : 0
+            if depth == 0 {
+                let result = functionType.slice(from: 0, to: i).trimmed()
+                return result.contains(character: '(') ? none : result
+            }
+
+            i -= 1
+        }
+
+        return none
+    }
+
+    /// What a C type is in Sable, through every typedef.
+    static fn map(_ type: ClangNode?, _ context: BindgenContext, _ unbindable: [String: String], depth: Int = 0) -> Mapped {
+        let spelled = Bindgen.strip(ClangJson.string(type, "qualType") ?? "")
+        return Bindgen.mapSpelling(spelled, context, unbindable, depth)
+    }
+
+    /// '^(.+?)\s*((?:\[\d+\])+)$': an array's element and its dimensions.
+    static fn arrayType(_ spelled: String) -> (String, String)? {
+        let bytes = spelled.utf8Bytes()
+        let n = bytes.count
+        if n == 0 || bytes[n - 1] != 0x5D {
+            return none
+        }
+
+        // The starts of the '[n]' at the end, from the last.
+        var starts: Int[>..] = []
+        var end = n
+        while end > 0 && bytes[end - 1] == 0x5D {
+            var at = end - 2
+            while at >= 0 && bytes[at] >= 0x30 && bytes[at] <= 0x39 {
+                at -= 1
+            }
+
+            if at < 0 || bytes[at] != 0x5B || at == end - 2 {
+                break
+            }
+
+            starts.append(at)
+            end = at
+        }
+
+        if starts.isEmpty {
+            return none
+        }
+
+        let run = starts[starts.count - 1]
+        var white = run
+        while white > 0 && Bindgen.isSpace(bytes[white - 1]) {
+            white -= 1
+        }
+
+        // The element, as short as it can be: one character at least.
+        var element = white
+        var dimensions = run
+        if white == 0 {
+            if run > 0 {
+                element = 1
+            } else if starts.count > 1 {
+                element = starts[starts.count - 2]
+                dimensions = element
+            } else {
+                return none
+            }
+        }
+
+        // '.' matches no line feed.
+        if spelled.slice(from: 0, to: element).contains(character: '\n') {
+            return none
+        }
+
+        return (spelled.slice(from: 0, to: element), spelled.slice(from: dimensions, to: n))
+    }
+
+    static fn isSpace(_ b: U8) -> Bool => b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C
+
+    static fn isWord(_ b: U8) -> Bool => (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x5F
+
+    /// '^([^()]+?)\s*\(\*\s*\)\((.*)\)$' (FunctionPointer), or, 'pointer'
+    /// false, '^([^()]+?)\s*\((.*)\)$' (FunctionType): the result and the
+    /// parameters.
+    static fn functionSpelling(_ spelled: String, pointer: Bool) -> (String, String)? {
+        let bytes = spelled.utf8Bytes()
+        let n = bytes.count
+        var openAt = 0
+        while openAt < n && bytes[openAt] != 0x28 && bytes[openAt] != 0x29 {
+            openAt += 1
+        }
+
+        if openAt == 0 || openAt >= n || bytes[openAt] != 0x28 || n == 0 || bytes[n - 1] != 0x29 {
+            return none
+        }
+
+        // The result, as short as it can be, white space after it the '\s*''s.
+        var result = openAt
+        while result > 0 && Bindgen.isSpace(bytes[result - 1]) {
+            result -= 1
+        }
+
+        if result == 0 {
+            result = 1
+        }
+
+        var at = openAt + 1
+        if pointer {
+            if at >= n || bytes[at] != 0x2A {
+                return none
+            }
+
+            at += 1
+            while at < n && Bindgen.isSpace(bytes[at]) {
+                at += 1
+            }
+
+            if at + 1 >= n || bytes[at] != 0x29 || bytes[at + 1] != 0x28 {
+                return none
+            }
+
+            at += 2
+        }
+
+        if at > n - 1 {
+            return none
+        }
+
+        let parameters = spelled.slice(from: at, to: n - 1)
+        let head = spelled.slice(from: 0, to: result)
+        if parameters.contains(character: '\n') || head.contains(character: '\n') {
+            return none
+        }
+
+        return (head, parameters)
+    }
+
+    /// A struct's field: as a parameter is, or an inline array, 'CFloat[4]', of C's array.
+    static fn mapField(_ field: ClangNode, _ context: BindgenContext, _ unbindable: [String: String]) -> Mapped {
+        let spelled = Bindgen.strip(Bindgen.qualType(field))
+        guard let (elementSpelling, dimensions) = Bindgen.arrayType(spelled) else {
+            return Bindgen.mapSpelling(spelled, context, unbindable, 0)
+        }
+
+        // The elements of every dimension, as a C# long multiplies them.
+        var count = 1
+        for part in dimensions.split(omittingEmpty: true, where: { $0 == '[' || $0 == ']' }) {
+            count = count &* ((try? Int.parse(part)) ?? 0)
+        }
+
+        let element = Bindgen.mapSpelling(Bindgen.strip(elementSpelling), context, unbindable, 0)
+        guard let sable = element.sable else {
+            return element
+        }
+
+        if count <= 0 || count > 1 << 20 {
+            return Mapped.no("an array of \(count) elements")
+        }
+
+        var made = element
+        made.sable = "\(sable)[\(count)]"
+        return made
+    }
+
+    static fn mapSpelling(_ spelled: String, _ context: BindgenContext, _ unbindable: [String: String], _ depth: Int) -> Mapped {
+        if depth > 32 {
+            return Mapped.no("a typedef that never ends")
+        }
+
+        if let named = context.named[spelled] {
+            return named
+        }
+
+        if let imported = Bindgen.imported(spelled, context, unbindable, depth) {
+            return imported
+        }
+
+        // A struct or union declared in a field: 'union (unnamed at webgpu.h:5:5)'.
+        if let nestedRecord = context.recordBySpelling[spelled] {
+            let nestedId = ClangJson.id(nestedRecord)
+            return unbindable[nestedId] != none ? Mapped.no("\(context.structs[nestedId] ?? ""), which is not bound") : Bindgen.structMapped(context.structs[nestedId] ?? "", context)
+        }
+
+        // A pointer to an interface's table pointer, JNI's 'JNIEnv *': the interface.
+        if spelled.hasSuffix("*") {
+            let table = Bindgen.strip(spelled.slice(from: 0, to: spelled.utf8Count - 1))
+            if context.interfaces[table] != none {
+                return Mapped.of(Bindgen.identifier(table)).withPointer()
+            }
+        }
+
+        if let objc = Bindgen.objcType(spelled, context) {
+            return objc
+        }
+
+        if spelled == "va_list" || spelled == "__builtin_va_list" || spelled == "__gnuc_va_list" || spelled == "__va_list_tag" {
+            return Mapped.no("C's variable arguments (\(spelled))")
+        }
+
+        if let (result, parameters) = Bindgen.functionSpelling(spelled, pointer: true) {
+            return Bindgen.function(result, parameters, context, unbindable, depth)
+        }
+
+        // A pointer to a function that gives a function: an address, and no more.
+        if spelled.contains("(*") {
+            return Mapped.of("RawPtr<Opaque>").withPointer()
+        }
+
+        if spelled.hasSuffix("*") {
+            return Bindgen.pointee(spelled.slice(from: 0, to: spelled.utf8Count - 1).trimmed(), context, unbindable, depth)
+        }
+
+        if spelled.contains(character: '[') {
+            return Mapped.no("an array (\(spelled))")
+        }
+
+        if spelled.contains(character: '(') {
+            return Mapped.no("a function (\(spelled))")
+        }
+
+        if let fixedWidth = Bindgen.fixedWidth(spelled) {
+            return Mapped.of(fixedWidth)
+        }
+
+        if let builtin = Bindgen.builtin(spelled) {
+            return builtin.isEmpty ? Mapped.no("C's '\(spelled)', which Sable has no type for") : Mapped.of(builtin)
+        }
+
+        if let structName = context.structByName[spelled] {
+            var id = ""
+            for (key, value) in context.structs {
+                if value == structName {
+                    id = key
+                    break
+                }
+            }
+
+            let tag = spelled.split(separator: ' ')[0]
+            return unbindable[id] != none ? Mapped.no("\(tag) \(structName), which is not bound") : Bindgen.structMapped(structName, context)
+        }
+
+        if let enumName = context.enumByName[spelled] {
+            return Mapped.of(enumName)
+        }
+
+        if spelled.hasPrefix("enum ") {
+            return Mapped.of("CInt")
+        }
+
+        if spelled.hasPrefix("union ") {
+            return Mapped.no("a union this header does not define (\(spelled))")
+        }
+
+        if spelled.hasPrefix("struct ") {
+            return Mapped.no("\(spelled), which this header does not define")
+        }
+
+        if let typedef = context.typedefs[spelled] {
+            // A typedef of a struct or enum is that struct or enum, by clang's id.
+            if let declared = Bindgen.taggedId(typedef) {
+                if let record = context.structs[declared] {
+                    return unbindable[declared] != none ? Mapped.no("\(record), which is not bound") : Bindgen.structMapped(record, context)
+                }
+
+                if let enumType = context.enums[declared] {
+                    return Mapped.of(enumType)
+                }
+
+                if context.enumIds.contains(declared) {
+                    return Mapped.of("CInt")
+                }
+            }
+
+            let underlying = Bindgen.underlying(typedef)
+            return underlying == spelled ? Mapped.no("'\(spelled)', which this header does not define") : Bindgen.mapSpelling(Bindgen.strip(underlying), context, unbindable, depth + 1)
+        }
+
+        return Mapped.no("'\(spelled)', which this header does not define")
+    }
+
+    /// A struct's, union's or enum's C spelling: 'struct VkExtent2D'.
+    static fn tagSpelling(_ node: ClangNode) -> String {
+        let tag = ClangJson.kind(node) == "EnumDecl" ? "enum" : ClangJson.string(node, "tagUsed") ?? "struct"
+        return tag + " " + Bindgen.nameOf(node)
+    }
+
+    /// An alias's number, or the type itself.
+    static fn scalar(_ type: String, _ context: BindgenContext) -> String => context.scalars[type] ?? type
+
+    /// Whether a Sable type is a number or a Bool: what a typedef of one is an alias of.
+    static fn isScalar(_ sable: String) -> Bool {
+        return Bindgen.isInteger(sable) || sable == "Bool" || sable == "CFloat" || sable == "CDouble" || sable == "F32" || sable == "F64"
+    }
+
+    /// A type of a header another module binds ('--import'): that module's,
+    /// by the name its binding gives it — a handle, an enum, a struct, a
+    /// function pointer's or a number's alias, or the '…Flags' alias of its
+    /// flags — or none where it binds none, and the type is mapped to what
+    /// it names.
+    static fn imported(_ spelled: String, _ context: BindgenContext, _ unbindable: [String: String], _ depth: Int) -> Mapped? {
+        var owner = ""
+        var known: Mapped? = none
+        if let cached = context.importedTypes[spelled] {
+            owner = (context.importedTypedefs[spelled] ?? context.importedTags[spelled]!).0
+            known = cached.sable == none ? none : cached
+        } else if let (tagModule, node) = context.importedTags[spelled] {
+            owner = tagModule
+            let name = "\(owner).\(Bindgen.identifier(Bindgen.nameOf(node)))"
+            let isEnum = ClangJson.kind(node) == "EnumDecl"
+            context.kinds[name] = isEnum ? (name.contains("FlagBits") ? .Flags : .Enum) : ClangJson.string(node, "tagUsed") == "union" ? .Union : .Struct
+            let mapped = Mapped.of(name).withPointer(!isEnum && Bindgen.hasPointer(node, context, 0))
+            context.importedTypes[spelled] = mapped
+            known = mapped
+        } else if let (typedefModule, node) = context.importedTypedefs[spelled] {
+            owner = typedefModule
+            context.importedTypes[spelled] = Mapped(sable: none, reason: none) // a typedef that names itself ends
+            known = Bindgen.importedTypedef(spelled, typedefModule, node, context, unbindable, depth)
+            context.importedTypes[spelled] = known ?? Mapped(sable: none, reason: none)
+        } else {
+            return none
+        }
+
+        if known != none {
+            _ = context.usedModules.insert(owner)
+        }
+
+        return known
+    }
+
+    /// What another owner binds a typedef of its headers as, by the rules this binding follows for its own.
+    static fn importedTypedef(_ typedefName: String, _ owner: String, _ node: ClangNode, _ context: BindgenContext, _ unbindable: [String: String], _ depth: Int) -> Mapped? {
+        let name = "\(owner).\(Bindgen.identifier(typedefName))"
+        let spelled = Bindgen.strip(Bindgen.qualType(node))
+
+        // A handle: a pointer to a struct nothing defines.
+        if spelled.hasPrefix("struct ") && spelled.hasSuffix("*") {
+            let pointee = spelled.slice(from: 0, to: spelled.utf8Count - 1)
+            if !pointee.contains(character: '*') && !context.definedTags.contains(pointee.trimmed()) {
+                context.kinds[name] = .Handle
+                return Mapped.of(name).withPointer()
+            }
+        }
+
+        // A struct, union or enum, by the name of its typedef, which is the type's or an alias of it.
+        let declared = Bindgen.taggedId(node)
+        if let id = declared, let record = context.records[id] {
+            context.kinds[name] = ClangJson.string(record, "tagUsed") == "union" ? .Union : .Struct
+            return Mapped.of(name).withPointer(Bindgen.hasPointer(record, context, 0))
+        }
+
+        if let id = declared, context.enumDecls.contains(id) {
+            context.kinds[name] = typedefName.contains("FlagBits") ? .Flags : .Enum
+            return Mapped.of(name)
+        }
+
+        // A function pointer's type.
+        let underlying = Bindgen.mapSpelling(spelled, context, unbindable, depth + 1)
+        if let sable = underlying.sable, sable.hasPrefix("CFunction<") {
+            let function = Mapped.of(name).withPointer()
+            context.named[name] = function
+            return function
+        }
+
+        // The '…Flags' alias of its flags.
+        let bits = typedefName.replacing("Flags", with: "FlagBits")
+        if bits != typedefName && !typedefName.contains("FlagBits") && context.definedTags.contains("enum " + bits) {
+            context.kinds[name] = .Flags
+            return Mapped.of(name)
+        }
+
+        // A number's alias.
+        if let of = underlying.sable, !underlying.pointer && Bindgen.isScalar(Bindgen.scalar(of, context)) {
+            context.scalars[name] = Bindgen.scalar(of, context)
+            return Mapped.of(name)
+        }
+
+        return none
+    }
+
+    /// Whether a struct of another module's has a pointer in it, or one of its structs has: C's to follow.
+    static fn hasPointer(_ record: ClangNode, _ context: BindgenContext, _ depth: Int) -> Bool {
+        if depth > 32 {
+            return true
+        }
+
+        for field in Bindgen.fields(record) {
+            let type = ClangJson.get(field, "type")
+            let given = Bindgen.strip(ClangJson.string(type, "desugaredQualType") ?? ClangJson.string(type, "qualType") ?? "")
+            if given.contains(character: '*') || given.contains(character: '(') {
+                return true
+            }
+
+            var element = given
+            if let (inner, _) = Bindgen.arrayType(given) {
+                element = Bindgen.strip(inner)
+            }
+
+            for (_, other) in context.records {
+                if !Bindgen.nameOf(other).isEmpty && Bindgen.tagSpelling(other) == element {
+                    if Bindgen.hasPointer(other, context, depth + 1) {
+                        return true
+                    }
+
+                    break
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// What a typedef stands for, as clang spells it.
+    static fn underlying(_ typedef: ClangNode) -> String {
+        let type = ClangJson.get(typedef, "type")
+        return ClangJson.string(type, "desugaredQualType") ?? ClangJson.string(type, "qualType") ?? ""
+    }
+
+    /// A bound struct: one that has a pointer, or may have, is C's to follow.
+    static fn structMapped(_ name: String, _ context: BindgenContext) -> Mapped => Mapped.of(name).withPointer(context.withPointers.contains(name))
+
+    /// A pointer to a C type: to what Sable has for it, or to an empty enum of its name.
+    static fn pointee(_ pointee: String, _ context: BindgenContext, _ unbindable: [String: String], _ depth: Int) -> Mapped {
+        if pointee == "void" || pointee.isEmpty || pointee.contains(character: '[') || pointee.contains(character: '(') {
+            return Mapped.of("RawPtr<Opaque>").withPointer()
+        }
+
+        // A pointer to a function, by the name of the function's type: not one of a function's
+        // pointer's ('PFN_xrVoidFunction *'), which is a pointer to that pointer.
+        if let typedef = context.typedefs[pointee] {
+            let functionType = Bindgen.strip(Bindgen.qualType(typedef))
+            if !functionType.contains("(*"), let (result, parameters) = Bindgen.functionSpelling(functionType, pointer: false) {
+                return Bindgen.function(result, parameters, context, unbindable, depth)
+            }
+        }
+
+        let mapped = Bindgen.mapSpelling(pointee, context, unbindable, depth + 1)
+        if mapped.sable == "void" {
+            return Mapped.of("RawPtr<Opaque>").withPointer()
+        }
+
+        if let known = mapped.sable {
+            return Mapped.of("RawPtr<\(known)>").withPointer()
+        }
+
+        var name = pointee
+        for tag in ["struct ", "union "] {
+            if name.hasPrefix(tag) {
+                name = name.slice(from: tag.utf8Count, to: name.utf8Count)
+            }
+        }
+
+        var plain = !name.isEmpty
+        for b in name.utf8Bytes() {
+            if !Bindgen.isWord(b) {
+                plain = false
+            }
+        }
+
+        if !plain {
+            return Mapped.of("RawPtr<Opaque>").withPointer()
+        }
+
+        // A typedef of one of the header's structs goes by the struct's name.
+        let opaque = context.structByName["struct " + name] ?? Bindgen.identifier(name)
+        _ = context.opaque.insert(opaque)
+        return Mapped.of("RawPtr<\(opaque)>").withPointer()
+    }
+
+    /// A C function pointer, by its result and parameters as clang spells them.
+    static fn function(_ result: String, _ parameters: String, _ context: BindgenContext, _ unbindable: [String: String], _ depth: Int) -> Mapped {
+        let pointer = Mapped.of("RawPtr<Opaque>").withPointer()
+        let given = Bindgen.splitParameters(parameters)
+
+        // One Sable has no function type for is an address, and no more.
+        var mapped: String[>..] = []
+        var missing = false
+        for p in given {
+            if p == "..." {
+                missing = true
+                continue
+            }
+
+            let one = Bindgen.mapSpelling(Bindgen.strip(p), context, unbindable, depth + 1)
+            if let sable = one.sable {
+                mapped.append(sable)
+            } else {
+                missing = true
+            }
+        }
+
+        let returned = Bindgen.mapSpelling(Bindgen.strip(result), context, unbindable, depth + 1)
+        guard let returnedType = returned.sable, !missing else {
+            return pointer
+        }
+
+        let type = "(\(mapped.joined(separator: ", "))) -> \(returnedType == "void" ? "()" : returnedType)"
+        return Mapped.of("CFunction<\(type)>").withPointer()
+    }
+
+    /// A parameter list as clang spells it, split at its commas: none for 'void'.
+    static fn splitParameters(_ parameters: String) -> String[>..] {
+        var given: String[>..] = []
+        var nesting = 0
+        var start = 0
+        let n = parameters.utf8Count
+        var i = 0
+        while i <= n {
+            if i == n || (parameters.utf8[i] == 0x2C && nesting == 0) {
+                given.append(parameters.slice(from: start, to: i).trimmed())
+                start = i + 1
+            } else {
+                let c = parameters.utf8[i]
+                nesting += c == 0x28 || c == 0x3C ? 1 : c == 0x29 || c == 0x3E ? -1 : 0
+            }
+
+            i += 1
+        }
+
+        if given.count == 1 && (given[0] == "" || given[0] == "void") {
+            given.removeAll()
+        }
+
+        return given
+    }
+
+    /// A C type's size, alignment and scalars, on a 64-bit target.
+    static fn layout(_ spelled: String, _ context: BindgenContext, _ depth: Int) -> CLayout {
+        if depth > 32 {
+            return CLayout(size: 0, align: 1, scalars: "int")
+        }
+
+        if spelled.hasSuffix("*") || spelled.contains("(*") {
+            return CLayout(size: 8, align: 8, scalars: "int")
+        }
+
+        if let (elementSpelling, dimensions) = Bindgen.arrayType(spelled) {
+            var count = 1
+            for part in dimensions.split(omittingEmpty: true, where: { $0 == '[' || $0 == ']' }) {
+                count = count &* ((try? Int.parse(part)) ?? 0)
+            }
+
+            var element = Bindgen.layout(Bindgen.strip(elementSpelling), context, depth + 1)
+            element.size = element.size &* count
+            return element
+        }
+
+        let windows = NativeTarget.host.platform == .Windows
+        let size = match spelled {
+            case "char", "signed char", "unsigned char", "_Bool", "bool", "int8_t", "uint8_t"                                                                                   => 1
+            case "short", "unsigned short", "short int", "unsigned short int", "int16_t", "uint16_t"                                                                            => 2
+            case "int", "unsigned", "unsigned int", "signed", "signed int", "int32_t", "uint32_t", "wchar_t"                                                                    => windows && spelled == "wchar_t" ? 2 : 4
+            case "long", "unsigned long", "long int", "unsigned long int"                                                                                                       => windows ? 4 : 8
+            case "long long", "unsigned long long", "long long int", "unsigned long long int", "int64_t", "uint64_t", "size_t", "ssize_t", "uintptr_t", "intptr_t", "ptrdiff_t" => 8
+            default                                                                                                                                                             => 0
+        }
+
+        if size > 0 {
+            return CLayout(size: size, align: size, scalars: "int")
+        }
+
+        if spelled == "float" {
+            return CLayout(size: 4, align: 4, scalars: "f32")
+        }
+
+        if spelled == "double" {
+            return CLayout(size: 8, align: 8, scalars: "f64")
+        }
+
+        if spelled.hasPrefix("enum ") {
+            return CLayout(size: 4, align: 4, scalars: "int")
+        }
+
+        if let nested = context.recordBySpelling[spelled] {
+            return Bindgen.recordLayout(nested, context, depth + 1)
+        }
+
+        for (_, record) in context.records {
+            if "\(ClangJson.string(record, "tagUsed") ?? "") \(ClangJson.string(record, "name") ?? "")" == spelled {
+                return Bindgen.recordLayout(record, context, depth + 1)
+            }
+        }
+
+        if let typedef = context.typedefs[spelled] {
+            if let declared = Bindgen.taggedId(typedef) {
+                if let record = context.records[declared] {
+                    return Bindgen.recordLayout(record, context, depth + 1)
+                }
+
+                if context.enums[declared] != none || context.enumIds.contains(declared) {
+                    return CLayout(size: 4, align: 4, scalars: "int")
+                }
+            }
+
+            let underlying = Bindgen.underlying(typedef)
+            if Bindgen.strip(underlying) != spelled {
+                return Bindgen.layout(Bindgen.strip(underlying), context, depth + 1)
+            }
+        }
+
+        return CLayout(size: 0, align: 1, scalars: "int")
+    }
+
+    /// A struct's or union's layout as C makes it: fields in order, each at its alignment; a union's members over each other.
+    static fn recordLayout(_ record: ClangNode, _ context: BindgenContext, _ depth: Int) -> CLayout {
+        let isUnion = ClangJson.string(record, "tagUsed") == "union"
+        if let laidOut = context.ownLayouts[ClangJson.id(record)], laidOut.attribute != none {
+            return CLayout(size: laidOut.size, align: laidOut.align, scalars: "mixed")
+        }
+
+        let fields = Bindgen.fields(record)
+        var size = 0
+        var align = 1
+        var scalars: String? = none
+        var f = 0
+        while f < fields.count {
+            if Bindgen.isBitfield(fields[f]) {
+                var run: ClangNode[>..] = []
+                var b = f
+                while b < fields.count && Bindgen.isBitfield(fields[b]) {
+                    run.append(fields[b])
+                    b += 1
+                }
+
+                f += run.count
+                for (unit, _) in Bindgen.bitUnits(run, context) {
+                    let bytes = ((try? Int.parse(unit.slice(from: 1, to: unit.utf8Count))) ?? 8) / 8
+                    size = (size + bytes - 1) / bytes * bytes + bytes
+                    align = align.max(other: bytes)
+                }
+
+                scalars = scalars == none || scalars == "int" ? "int" : "mixed"
+                continue
+            }
+
+            let layout = Bindgen.layout(Bindgen.strip(Bindgen.qualType(fields[f])), context, depth + 1)
+            scalars = scalars == none || scalars == layout.scalars ? layout.scalars : "mixed"
+            align = align.max(other: layout.align)
+            size = isUnion ? size.max(other: layout.size) : (size + layout.align - 1) / layout.align * layout.align + layout.size
+            f += 1
+        }
+
+        return CLayout(size: (size + align - 1) / align * align, align: align, scalars: scalars ?? "int")
+    }
+
+    /// A C type's spelling without the qualifiers that do not change how it
+    /// is passed, nor the calling conventions that x86-64 and arm64 do not
+    /// have: Windows' headers' '__stdcall' (Vulkan's 'VKAPI_CALL', JNI's
+    /// 'JNICALL'), which clang spells after the function's type.
+    static fn strip(_ given: String) -> String {
+        var spelled = given
+        for convention in [" __attribute__((stdcall))", " __attribute__((cdecl))", " __attribute__((fastcall))", " __attribute__((thiscall))"] {
+            spelled = spelled.replacing(convention, with: "")
+        }
+
+        for qualifier in ["const ", "volatile ", "restrict ", "__restrict ", "_Nullable ", "_Nonnull ", "_Null_unspecified "] {
+            spelled = spelled.replacing(qualifier, with: "")
+        }
+
+        for qualifier in ["const", "volatile", "restrict", "__restrict", "_Nullable", "_Nonnull", "_Null_unspecified"] {
+            spelled = spelled.replacing("*" + qualifier, with: "*")
+        }
+
+        return spelled.replacing(" const", with: "").trimmed()
+    }
+
+    /// The C library's types of a width every platform agrees on: their Sable type, or none.
+    static fn fixedWidth(_ spelled: String) -> String? {
+        return match spelled {
+            case "int8_t"                           => "I8"
+            case "uint8_t"                          => "U8"
+            case "int16_t"                          => "I16"
+            case "uint16_t"                         => "U16"
+            case "int32_t"                          => "I32"
+            case "uint32_t"                         => "U32"
+            case "int64_t"                          => "I64"
+            case "uint64_t"                         => "U64"
+            case "size_t", "uintptr_t"              => "CSize"
+            case "ssize_t", "ptrdiff_t", "intptr_t" => "CSignedSize"
+            case "wchar_t"                          => "CWChar"
+            default                                 => none
+        }
+    }
+
+    /// C's own types: their Sable type, "" for one Sable lacks, none for one that is not built in.
+    static fn builtin(_ spelled: String) -> String? {
+        return match spelled {
+            case "void"                                                                   => "void"
+            case "_Bool", "bool"                                                          => "Bool"
+            case "char"                                                                   => "CChar"
+            case "signed char"                                                            => "CSignedChar"
+            case "unsigned char"                                                          => "CUnsignedChar"
+            case "short", "short int", "signed short", "signed short int"                 => "CShort"
+            case "unsigned short", "unsigned short int"                                   => "CUnsignedShort"
+            case "int", "signed", "signed int"                                            => "CInt"
+            case "unsigned", "unsigned int"                                               => "CUnsignedInt"
+            case "long", "long int", "signed long", "signed long int"                     => "CLong"
+            case "unsigned long", "unsigned long int"                                     => "CUnsignedLong"
+            case "long long", "long long int", "signed long long", "signed long long int" => "CLongLong"
+            case "unsigned long long", "unsigned long long int"                           => "CUnsignedLongLong"
+            case "float"                                                                  => "CFloat"
+            case "double"                                                                 => "CDouble"
+            case "long double", "__int128", "unsigned __int128", "_Float16", "__fp16"     => ""
+            default                                                                       => none
+        }
+    }
+
+    /// The value a field of the type starts as: zero, null, none.
+    static fn zero(_ given: String, _ context: BindgenContext) -> String {
+        if given.hasSuffix("]") {
+            let openAt = given.lastIndex(of: "[")!.utf8Offset
+            let count = (try? Int.parse(given.slice(from: openAt + 1, to: given.utf8Count - 1))) ?? 0
+            let element = Bindgen.zero(given.slice(from: 0, to: openAt), context)
+            var parts: String[>..] = []
+            for _ in 0..<count {
+                parts.append(element)
+            }
+
+            return "[" + parts.joined(separator: ", ") + "]"
+        }
+
+        if given.hasPrefix("RawPtr<") || given.hasPrefix("CFunction<") {
+            return "\(given).null"
+        }
+
+        // An alias of a number starts as the number does.
+        let type = Bindgen.scalar(given, context)
+        if type == "Bool" {
+            return "false"
+        }
+
+        if type == "CFloat" || type == "CDouble" || type == "F32" || type == "F64" {
+            return "0.0"
+        }
+
+        if let kind = context.kinds[type] {
+            return match kind {
+                case .Flags  => "[]"
+                case .Enum   => "\(type)(rawValue: 0)"
+                case .Handle => "\(type).null"
+                default      => "\(type)()"
+            }
+        }
+
+        if let named = context.named[type] {
+            return named.pointer ? "\(type).null" : "[]"
+        }
+
+        return "0"
+    }
+
+    /// An Objective-C type: an object of a class or protocol the headers
+    /// declare is a struct of its pointer, of its name; another object, a
+    /// class or a selector a pointer. None for what is not Objective-C's.
+    static fn objcType(_ given: String, _ context: BindgenContext) -> Mapped? {
+        if context.objcClasses.isEmpty && context.objcProtocols.isEmpty {
+            return none
+        }
+
+        let spelled = given.replacing("__kindof ", with: "").trimmed()
+        if spelled == "id" || spelled == "Class" || spelled == "SEL" || spelled == "instancetype" {
+            return Mapped.of("RawPtr<Opaque>").withPointer()
+        }
+
+        if spelled.contains(character: '^') {
+            return Mapped.no("a block (\(spelled))")
+        }
+
+        // 'id<P>', and 'C *' or 'C<P> *'.
+        if spelled.hasPrefix("id<") && spelled.hasSuffix(">") {
+            let protocols = Bindgen.splitParameters(spelled.slice(from: 3, to: spelled.utf8Count - 1))
+            return Mapped.of(protocols.count == 1 && context.objcBound.contains(protocols[0]) ? Bindgen.identifier(protocols[0]) : "RawPtr<Opaque>").withPointer()
+        }
+
+        if spelled.hasSuffix("*") {
+            let pointee = spelled.slice(from: 0, to: spelled.utf8Count - 1).trimmed()
+            if !pointee.contains(character: '*') {
+                var name = pointee
+                if let angle = pointee.firstIndex(of: "<") {
+                    name = pointee.slice(from: 0, to: angle.utf8Offset).trimmed()
+                }
+
+                if context.objcClasses[name] != none {
+                    return Mapped.of(context.objcBound.contains(name) ? Bindgen.identifier(name) : "RawPtr<Opaque>").withPointer()
+                }
+            }
+        }
+
+        return none
+    }
+}

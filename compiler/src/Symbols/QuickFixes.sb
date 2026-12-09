@@ -1,0 +1,177 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/QuickFixes.cs: the edits that fix some of the
+// compiler's own errors, carried on the diagnostic (SableDiagnostic.fixes)
+// as an editor's quick fixes ('sable fix' takes only a program that
+// compiles): 'try' where a call can throw, the cases a match leaves out,
+// and a stub for each requirement a type is missing. A stub's or a case's
+// body is 'unreachable()', which compiles whatever the type and traps if it
+// runs: the fix makes the code compile and leaves the writing to the
+// programmer.
+//
+// Spans are in bytes here, as every span of the port's is.
+
+import Compiler.Syntax
+import Sable.Syntax
+
+struct QuickFixes {
+    static var placeholder: String => "unreachable()"
+
+    /// The diagnostic, with a fix of edits in its own file.
+    static fn withFix(_ diagnostic: SableDiagnostic, _ title: String, _ changes: TextChange[>..]) -> SableDiagnostic {
+        return diagnostic.withFixes([DiagnosticFix(title, changes)])
+    }
+
+    /// 'try' before an expression that can throw.
+    static fn missingTry(_ diagnostic: SableDiagnostic, _ expression: TextSpan) -> SableDiagnostic {
+        return QuickFixes.withFix(diagnostic, "Add 'try'", [TextChange(TextSpan(start: expression.start, length: 0), "try ")])
+    }
+
+    /// A case for each pattern a match does not cover — or 'default', for
+    /// cases a union may gain — after its last arm.
+    static fn missingArms(_ diagnostic: SableDiagnostic, _ written: MatchExpressionSyntax, _ missing: String[>..], _ laterCases: Bool) -> SableDiagnostic {
+        if written.closeBraceToken.isMissing {
+            return diagnostic
+        }
+
+        var last: SyntaxNode? = none
+        for arm in written.arms {
+            if MatchArmSyntax.cast(arm) == none {
+                return diagnostic
+            }
+
+            last = arm
+        }
+
+        var indent: String
+        var at: Int
+        if let arm = last, let first = arm.firstToken {
+            indent = QuickFixes.indentOf(first)
+            at = arm.span.end
+        } else {
+            indent = QuickFixes.indentOf(written.closeBraceToken) + "    "
+            at = written.openBraceToken.span.end
+        }
+
+        var arms: String[>..] = []
+        for each in missing {
+            arms.append("case \(each) => \(QuickFixes.placeholder)")
+        }
+
+        if laterCases {
+            arms.append("default => \(QuickFixes.placeholder)")
+        }
+
+        if arms.isEmpty {
+            return diagnostic
+        }
+
+        var text = ""
+        for arm in arms {
+            text += "\n" + indent + arm
+        }
+
+        var title = "Add the missing cases"
+        if arms.count == 1 {
+            title = laterCases ? "Add 'default'" : "Add 'case \(missing[0])'"
+        }
+
+        return QuickFixes.withFix(diagnostic, title, [TextChange(TextSpan(start: at, length: 0), text)])
+    }
+
+    /// A stub of a protocol's requirement, at the end of the body of the
+    /// type that lacks it.
+    static fn stub(_ diagnostic: SableDiagnostic, _ type: NamedTypeSymbol, _ requirement: Symbol) -> SableDiagnostic {
+        guard !type.declarations.isEmpty, let close = QuickFixes.closeBraceOf(type.declarations[0]), !close.isMissing, !requirement.declarations.isEmpty else {
+            return diagnostic
+        }
+
+        let indent = QuickFixes.indentOf(close)
+        var stub: String? = none
+        if let function = FunctionDeclarationSyntax.cast(requirement.declarations[0]), function.body == none, function.expressionBody == none {
+            stub = "\(QuickFixes.signature(function)) {\n\(indent)        \(QuickFixes.placeholder)\n\(indent)    }"
+        } else if let field = requirement as? FieldSymbol, !(field.isComputed ? field.hasSetter : field.isMutable) {
+            stub = "var \(field.name): \(field.type.toDisplayString()) => \(QuickFixes.placeholder)"
+        }
+
+        guard let written = stub else {
+            return diagnostic
+        }
+
+        return QuickFixes.withFix(diagnostic, "Add a stub of '\(requirement.name)'", [TextChange(TextSpan(start: close.span.start, length: 0), "    \(written)\n\(indent)")])
+    }
+
+    /// A requirement's declaration as one line, without its attributes, doc
+    /// comment or modifiers a witness would not repeat.
+    static fn signature(_ function: FunctionDeclarationSyntax) -> String {
+        var from = function.fnKeyword.span.start
+        for modifier in function.modifiers {
+            if (modifier.kind == SableKind.StaticKeyword.raw || modifier.kind == SableKind.MutatingKeyword.raw) && modifier.span.start < from {
+                from = modifier.span.start
+            }
+        }
+
+        let node = function.node
+        let bytes = node.root.fullText.utf8Bytes()
+        var lines: String[>..] = []
+        var start = from
+        var i = from
+        while i <= node.span.end {
+            if i == node.span.end || bytes[i] == 0x0A || bytes[i] == 0x0D {
+                if i > start {
+                    lines.append(String.fromUtf8Lossy(bytes[start..<i]).trimmed())
+                }
+
+                start = i + 1
+            }
+
+            i += 1
+        }
+
+        return lines.joined(separator: " ")
+    }
+
+    static fn closeBraceOf(_ declaration: SyntaxNode) -> SyntaxToken? {
+        if let type = StructDeclarationSyntax.cast(declaration) {
+            return type.closeBraceToken
+        }
+
+        if let type = ClassDeclarationSyntax.cast(declaration) {
+            return type.closeBraceToken
+        }
+
+        if let type = ActorDeclarationSyntax.cast(declaration) {
+            return type.closeBraceToken
+        }
+
+        if let type = UnionDeclarationSyntax.cast(declaration) {
+            return type.closeBraceToken
+        }
+
+        if let type = EnumDeclarationSyntax.cast(declaration) {
+            return type.closeBraceToken
+        }
+
+        return none
+    }
+
+    /// The whitespace that starts the line a token is on.
+    static fn indentOf(_ token: SyntaxToken) -> String {
+        guard let node = token.parent else {
+            return ""
+        }
+
+        let bytes = node.root.fullText.utf8Bytes()
+        var start = token.span.start
+        while start > 0 && bytes[start - 1] != 0x0A && bytes[start - 1] != 0x0D {
+            start -= 1
+        }
+
+        var end = start
+        while end < bytes.count && (bytes[end] == 0x20 || bytes[end] == 0x09) {
+            end += 1
+        }
+
+        return String.fromUtf8Lossy(bytes[start..<end])
+    }
+}

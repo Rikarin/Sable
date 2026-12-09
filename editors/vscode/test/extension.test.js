@@ -595,30 +595,28 @@ test("every snippet and grammar the manifest names exists", () => {
 });
 
 /**
- * The compiler's repository, with a Release build of the driver built at
+ * The compiler's repository, with a release build of the compiler built at
  * `built` and its sources last changed at `changed` (seconds since the
- * epoch). A file under obj/, a build's own, is newer than both.
+ * epoch). A file under target/, a build's own, is newer than both.
  */
 function repository(built, changed) {
-  const sources = ["src/Sable.Driver/Sable.Driver.csproj", "src/Sable.Driver/Program.cs", "lib/Sable.Core/Int.sb"];
+  const sources = ["compiler/package.sb", "compiler/src/main.sb", "lib/Sable.Core/Int.sb"];
   const root = tree({
-    [sources[0]]: "<Project />\n",
+    [sources[0]]: "package {}\n",
     [sources[1]]: "// the driver\n",
     [sources[2]]: "module Sable.Core\n",
-    "src/Sable.Driver/obj/Generated.cs": "// a build's output\n",
+    "compiler/target/dev/Generated.sb": "// a build's output\n",
   });
-  const binary = path.join(root, "src", "Sable.Driver", "bin", "Release", "net11.0", "sable");
+  const binary = path.join(root, "compiler", "target", "release", "sable");
   fs.mkdirSync(path.dirname(binary), { recursive: true });
   fs.writeFileSync(binary, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "sable 0.5.0 (e3f0703fee57)"; fi\n');
   fs.chmodSync(binary, 0o755);
-  fs.writeFileSync(path.join(path.dirname(binary), "sable.dll"), "");
   for (const file of sources) {
     fs.utimesSync(path.join(root, file), changed, changed);
   }
 
-  fs.utimesSync(path.join(root, "src/Sable.Driver/obj/Generated.cs"), changed + 1000, changed + 1000);
+  fs.utimesSync(path.join(root, "compiler/target/dev/Generated.sb"), changed + 1000, changed + 1000);
   fs.utimesSync(binary, built, built);
-  fs.utimesSync(path.join(path.dirname(binary), "sable.dll"), built, built);
   return { root, binary };
 }
 
@@ -661,16 +659,19 @@ test("a stale sable from elsewhere is not offered a rebuild of the repository's"
   assert.deepEqual(recorded.messages.find((m) => m.level === "warning")?.choices, ["Open Settings", "Not Now"]);
 });
 
-test("rebuilding the server builds the driver in the repository, then starts the server again", { skip: !posix && "needs shell scripts" }, async () => {
+test("rebuilding the server builds the compiler in the repository with its own build, then starts the server again", { skip: !posix && "needs shell scripts" }, async () => {
   const { root, binary } = repository(1_600_000_000, 1_700_000_000);
 
-  // A dotnet that records what it was asked, and builds by touching the output.
-  const tools = fs.mkdtempSync(path.join(os.tmpdir(), "sable-dotnet-"));
+  // A stand-in sable that says its version, and records what else it was
+  // asked and builds by touching the output; it is run from a copy, as the
+  // build replaces it.
+  const tools = fs.mkdtempSync(path.join(os.tmpdir(), "sable-build-"));
   const log = path.join(tools, "args");
-  fs.writeFileSync(path.join(tools, "dotnet"), `#!/bin/sh\necho "$PWD $*" > "${log}"\ntouch "${path.join(path.dirname(binary), "sable.dll")}"\necho "Build succeeded."\n`);
-  fs.chmodSync(path.join(tools, "dotnet"), 0o755);
-  const saved = process.env.PATH;
-  process.env.PATH = `${tools}${path.delimiter}${saved}`;
+  fs.writeFileSync(
+    binary,
+    `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "sable 0.5.0 (e3f0703fee57)"; exit 0; fi\necho "$PWD $*" > "${log}"\ntouch "${binary}"\necho "Finished."\n`,
+  );
+  fs.utimesSync(binary, 1_600_000_000, 1_600_000_000);
   try {
     const { modules, recorded } = load({
       folders: [root],
@@ -682,7 +683,7 @@ test("rebuilding the server builds the driver in the repository, then starts the
     assert.ok(recorded.executed.some((e) => e.id === "sable.rebuildServer"), "the warning's Rebuild runs the command");
 
     assert.equal(await recorded.commands.get("sable.rebuildServer")(), true);
-    assert.equal(fs.readFileSync(log, "utf8").trim(), `${root} build src/Sable.Driver -c Release -m:2`);
+    assert.equal(fs.readFileSync(log, "utf8").trim(), `${path.join(root, "compiler")} build --release`);
     assert.equal(recorded.clients.length, 2, "a new server");
     assert.ok(!recorded.clients[0].isRunning() && recorded.clients[1].isRunning());
 
@@ -690,7 +691,7 @@ test("rebuilding the server builds the driver in the repository, then starts the
     await modules.client.whenChecked();
     assert.equal(recorded.messages.filter((m) => m.level === "warning").length, 1);
   } finally {
-    process.env.PATH = saved;
+    fs.rmSync(tools, { recursive: true, force: true });
   }
 });
 

@@ -1,0 +1,1338 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/LlvmEmitter.cs, lines 6952-8230: the second half of
+// FunctionEmitter.Builtin, from 'string_buffer_make' to the end of its
+// second 'switch (builtin.Name)', then the 'cmp_' builtins and the throw for
+// a builtin with no lowering. 'builtin' (FunctionEmitterBuiltins.sb) calls
+// 'builtinMore' for any builtin its own cases do not take.
+//
+// The C#'s switch has cases with 'when' guards, whose failure falls to a
+// later case: here each case is an 'if' in the C#'s order, which returns
+// when it has written the builtin. The cases are split, in order, into
+// helpers that say whether they wrote it, so that no one method is the
+// whole 1,250 lines. The C#'s local function 'Result()' is the 'result'
+// closure the caller gives.
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Text
+
+extension FunctionEmitter {
+    fn builtinMore(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) {
+        if builtinStrings(builtin, operands, result) {
+            return
+        }
+
+        if builtinSystem(builtin, operands, result) {
+            return
+        }
+
+        if builtinArrays(builtin, operands, result) {
+            return
+        }
+
+        if builtinSlices(builtin, operands, result) {
+            return
+        }
+
+        let name = builtin.name
+        match name {
+            case "convert_Int_F64" => {
+                line("\(result()) = sitofp i64 \(operands[0]) to double")
+                return
+            }
+
+            case "convert_F64_Int" => {
+                // Out of range (or NaN) has no Int; fptosi would give poison.
+                let low = fresh()
+                let high = fresh()
+                let inside = fresh()
+                let outside = fresh()
+                line("\(low) = fcmp oge double \(operands[0]), -9.2233720368547758e18")
+                line("\(high) = fcmp olt double \(operands[0]), 9.2233720368547758e18")
+                line("\(inside) = and i1 \(low), \(high)")
+                line("\(outside) = xor i1 \(inside), true")
+                trapIf(outside, "F64 does not fit in Int")
+                line("\(result()) = fptosi double \(operands[0]) to i64")
+                return
+            }
+
+            case "print_Int" => {
+                line("call void @sable_print_int(i64 \(operands[0]))")
+                return
+            }
+
+            case "print_F64" => {
+                line("call void @sable_print_f64(double \(operands[0]))")
+                return
+            }
+
+            case "print_Bool" => {
+                line("call void @sable_print_bool(i1 zeroext \(operands[0]))")
+                return
+            }
+
+            case "print_Char" => {
+                line("call void @sable_print_char(i32 \(operands[0]))")
+                return
+            }
+
+            default => { }
+        }
+
+        if name.hasPrefix("cmp_") {
+            // The relation between 'cmp_' and the last '_', which has none of its own.
+            let parts = name.split(separator: '_')
+            let relation = String(parts[1])
+            let operandType = String(parts[parts.count - 1])
+
+            var instruction = "icmp"
+            var predicate = ""
+            var type = ""
+            if operandType == "F64" {
+                instruction = "fcmp"
+                predicate = match relation {
+                    case "eq" => "oeq"
+                    case "ne" => "une"
+                    case "lt" => "olt"
+                    case "le" => "ole"
+                    case "gt" => "ogt"
+                    default   => "oge"
+                }
+
+                type = "double"
+            } else {
+                predicate = match relation {
+                    case "eq" => "eq"
+                    case "ne" => "ne"
+                    case "lt" => "slt"
+                    case "le" => "sle"
+                    case "gt" => "sgt"
+                    default   => "sge"
+                }
+
+                type = match operandType {
+                    case "Bool" => "i1"
+                    case "Char" => "i32"
+                    default     => "i64"
+                }
+            }
+
+            line("\(result()) = \(instruction) \(predicate) \(type) \(operands[0]), \(operands[1])")
+            return
+        }
+
+        fatalError("no LLVM lowering for builtin \"\(name)\"")
+    }
+
+    /// The C#'s cases from 'string_buffer_make' to 'io_write_error': string
+    /// buffers, a string's bytes, and searching bytes.
+    fn builtinStrings(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) -> Bool {
+        let name = builtin.name
+        match name {
+            case "string_buffer_make", "string_buffer_grow" => {
+                let made = fresh()
+                let arguments = name == "string_buffer_make" ? "i64 \(operands[0])" : "ptr \(rawAddress(operands[0])), i64 \(operands[1]), i64 \(operands[2])"
+                line("\(made) = call ptr @sable_\(name)(\(arguments))")
+                line("\(result()) = ptrtoint ptr \(made) to i64")
+            }
+
+            case "string_buffer_copy" => {
+                let bytes = fresh()
+                let from = fresh()
+                line("\(bytes) = getelementptr inbounds %SableStringHeader, ptr \(operands[1]), i64 1")
+                line("\(from) = getelementptr inbounds i8, ptr \(bytes), i64 \(operands[2])")
+                line("call void @llvm.memmove.p0.p0.i64(ptr \(rawAddress(operands[0])), ptr \(from), i64 \(operands[3]), i1 false)")
+            }
+
+            case "string_buffer_valid" => line("\(result()) = call zeroext i1 @sable_string_buffer_valid(ptr \(rawAddress(operands[0])), i64 \(operands[1]))")
+
+            case "string_buffer_take" => line("\(result()) = call ptr @sable_string_buffer_take(ptr \(rawAddress(operands[0])), i64 \(operands[1]), i64 \(operands[2]))")
+
+            // The first bytes of five words as a string, in one call that
+            // makes nothing else.
+            case "string_from_ascii_words" => line("\(result()) = call ptr @sable_string_from_ascii_words(i64 \(operands[0]), i64 \(operands[1]), i64 \(operands[2]), i64 \(operands[3]), i64 \(operands[4]), i64 \(operands[5]))")
+
+            case "string_index_before" => {
+                siteForRuntime()
+                line("\(result()) = call i64 @sable_\(name)(ptr \(operands[0]), i64 \(operands[1]))")
+            }
+
+            case "string_utf8_slice" => {
+                siteForRuntime()
+                line("\(result()) = call ptr @sable_string_utf8_slice(ptr \(operands[0]), i64 \(operands[1]), i64 \(operands[2]))")
+            }
+
+            case "string_utf8_find", "string_utf8_find_last" => line("\(result()) = call i64 @sable_\(name)(ptr \(operands[0]), ptr \(operands[1]), i64 \(operands[2]))")
+
+            // A byte searched for in a slice of bytes, or counted.
+            case "bytes_find", "bytes_count" => {
+                let type = builtin.operands[0].type as! SliceType
+                let buffer = slicePart(operands[0], type, 0)
+                let start = slicePart(operands[0], type, 1)
+                let count = slicePart(operands[0], type, 2)
+                line("\(result()) = call i64 @sable_\(name)(ptr \(buffer), i64 \(start), i64 \(count), i8 \(operands[1]))")
+            }
+
+            case "bytes_find_any" => {
+                let type = builtin.operands[0].type as! SliceType
+                let buffer = slicePart(operands[0], type, 0)
+                let start = slicePart(operands[0], type, 1)
+                let count = slicePart(operands[0], type, 2)
+                let setType = builtin.operands[1].type as! SliceType
+                let setBuffer = slicePart(operands[1], setType, 0)
+                let setStart = slicePart(operands[1], setType, 1)
+                let setCount = slicePart(operands[1], setType, 2)
+                line("\(result()) = call i64 @sable_bytes_find_any(ptr \(buffer), i64 \(start), i64 \(count), ptr \(setBuffer), i64 \(setStart), i64 \(setCount))")
+            }
+
+            // A slice of bytes, to the runtime as its buffer, start and count.
+            case "utf8_validate", "string_from_utf8_unchecked" => {
+                let type = builtin.operands[0].type as! SliceType
+                let buffer = slicePart(operands[0], type, 0)
+                let start = slicePart(operands[0], type, 1)
+                let count = slicePart(operands[0], type, 2)
+                let called = name == "utf8_validate" ? "i64 @sable_utf8_validate" : "ptr @sable_string_from_utf8_unchecked"
+                line("\(result()) = call \(called)(ptr \(buffer), i64 \(start), i64 \(count))")
+            }
+
+            case "io_write", "io_write_error" => line("call void @sable_\(name)(ptr \(operands[0]))")
+
+            default => return false
+        }
+
+        return true
+    }
+
+    /// The C#'s cases from 'trap' to 'min_F64': traps, the debugger, files,
+    /// the file system, time, processes, the environment, strings from and to
+    /// numbers, and integers' and floats' absolute values and extremes.
+    fn builtinSystem(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) -> Bool {
+        let name = builtin.name
+        match name {
+            case "trap" => line("call void @sable_trap_with(ptr \(operands[0]), ptr \(operands[1]))")
+
+            case "backtrace_capture" => line("\(result()) = call ptr @sable_backtrace_capture()")
+
+            case "trap_uncaught" => line("call void @sable_trap_uncaught(ptr \(operands[0]), ptr \(operands[1]))")
+
+            // A closure to the runtime as its code and context, two
+            // pointers, as C takes them on every target; and back the
+            // same way, through a slot, rather than as a struct C returns.
+            case "trap_hook_set" => {
+                let code = fresh()
+                let context = fresh()
+                line("\(code) = extractvalue { ptr, ptr } \(operands[0]), 0")
+                line("\(context) = extractvalue { ptr, ptr } \(operands[0]), 1")
+                line("call void @sable_trap_hook_set(ptr \(code), ptr \(context))")
+            }
+
+            case "trap_hook_take" => {
+                let code = fresh()
+                let context = fresh()
+                let slot = fresh()
+                entryAllocas.append("  \(slot) = alloca { ptr, ptr }, align 8\n")
+                line("\(code) = extractvalue { ptr, ptr } \(operands[0]), 0")
+                line("\(context) = extractvalue { ptr, ptr } \(operands[0]), 1")
+                line("call void @sable_trap_hook_take(ptr \(slot), ptr \(code), ptr \(context))")
+                line("\(result()) = load { ptr, ptr }, ptr \(slot)")
+            }
+
+            case "trap_expected" => line("call void @sable_trap_expected()")
+
+            case "panic_catch" => {
+                let code = fresh()
+                let context = fresh()
+                line("\(code) = extractvalue { ptr, ptr } \(operands[0]), 0")
+                line("\(context) = extractvalue { ptr, ptr } \(operands[0]), 1")
+                line("\(result()) = call ptr @sable_panic_catch(ptr \(code), ptr \(context))")
+            }
+
+            case "watchdog" => line("call void @sable_watchdog(i64 \(operands[0]), i64 \(operands[1]), ptr \(operands[2]))")
+
+            case "debugger_attached" => line("\(result()) = call zeroext i1 @sable_debugger_attached()")
+
+            // The trap instruction a debugger stops at, in the caller's
+            // own code, so that it stops on the line that asked — when
+            // one is attached: with none, a trap instruction would end
+            // the program, as Debugger.break() does not.
+            case "debugger_break" => {
+                let attached = fresh()
+                line("\(attached) = call zeroext i1 @sable_debugger_attached()")
+                if emitter.target.family == NativePlatform.Wasi {
+                    return true
+                }
+
+                let stop = newLabel("debugtrap")
+                let go = newLabel("debugged")
+                line("br i1 \(attached), label %\(stop), label %\(go)")
+                extra.append(stop)
+                extra.append(":\n")
+                extra.append("  call void @llvm.debugtrap()")
+                extra.append(dbg)
+                extra.append("\n")
+                extra.append("  br label %\(go)\n")
+                continueAt(go)
+            }
+
+            case "io_read_line", "io_succeeded", "io_argument_count" => {
+                let type = name == "io_read_line" ? "ptr" : name == "io_succeeded" ? "zeroext i1" : "i64"
+                line("\(result()) = call \(type) @sable_\(name)()")
+            }
+
+            case "io_read_file", "io_list_directory", "io_environment" => line("\(result()) = call ptr @sable_\(name)(ptr \(operands[0]))")
+
+            case "io_file_exists", "io_is_directory", "io_remove_file", "io_make_directory" => line("\(result()) = call zeroext i1 @sable_\(name)(ptr \(operands[0]))")
+
+            case "io_write_file" => line("\(result()) = call zeroext i1 @sable_io_write_file(ptr \(operands[0]), ptr \(operands[1]), i1 zeroext \(operands[2]))")
+
+            // Files by handle (runtime/io.c).
+            case "file_error", "file_error_code" => line("\(result()) = call i64 @sable_\(name)()")
+
+            case "file_open" => line("\(result()) = call i64 @sable_file_open(ptr \(operands[0]), i64 \(operands[1]), i64 \(operands[2]))")
+
+            case "file_read" => line("\(result()) = call ptr @sable_file_read(i64 \(operands[0]), i64 \(operands[1]), i64 \(operands[2]), ptr \(emitter.arrayMetadata(ArrayType(SilType.u8))))")
+
+            case "file_write" => {
+                let type = builtin.operands[1].type as! SliceType
+                let buffer = slicePart(operands[1], type, 0)
+                let start = slicePart(operands[1], type, 1)
+                let count = slicePart(operands[1], type, 2)
+                line("\(result()) = call i64 @sable_file_write(i64 \(operands[0]), ptr \(buffer), i64 \(start), i64 \(count), i64 \(operands[2]))")
+            }
+
+            case "file_seek" => line("\(result()) = call i64 @sable_file_seek(i64 \(operands[0]), i64 \(operands[1]), i64 \(operands[2]))")
+
+            case "file_sync", "file_close" => line("\(result()) = call zeroext i1 @sable_\(name)(i64 \(operands[0]))")
+
+            case "file_set_length" => line("\(result()) = call zeroext i1 @sable_file_set_length(i64 \(operands[0]), i64 \(operands[1]))")
+
+            case "file_metadata" => line("\(result()) = call ptr @sable_file_metadata(i64 \(operands[0]), ptr \(emitter.arrayMetadata(ArrayType(SilType.int))))")
+
+            case "file_flush_standard" => line("call void @sable_file_flush_standard(i64 \(operands[0]))")
+
+            case "file_standard" => line("\(result()) = call i64 @sable_file_standard(i64 \(operands[0]))")
+
+            case "file_map" => line("\(result()) = call ptr @sable_file_map(i64 \(operands[0]), i64 \(operands[1]), i64 \(operands[2]))")
+
+            case "file_map_store" => {
+                let type = builtin.operands[2].type as! SliceType
+                let buffer = slicePart(operands[2], type, 0)
+                let start = slicePart(operands[2], type, 1)
+                let count = slicePart(operands[2], type, 2)
+                line("\(result()) = call zeroext i1 @sable_file_map_store(ptr \(operands[0]), i64 \(operands[1]), ptr \(buffer), i64 \(start), i64 \(count))")
+            }
+
+            case "file_map_flush" => line("\(result()) = call zeroext i1 @sable_file_map_flush(ptr \(operands[0]), i64 \(operands[1]), i64 \(operands[2]))")
+
+            case "file_map_advise" => line("call void @sable_file_map_advise(ptr \(operands[0]), i64 \(operands[1]))")
+
+            case "file_canonical" => line("\(result()) = call ptr @sable_file_canonical(ptr \(operands[0]))")
+
+            case "file_copy" => line("\(result()) = call zeroext i1 @sable_file_copy(ptr \(operands[0]), ptr \(operands[1]), i1 zeroext \(operands[2]))")
+
+            // The file system by path (runtime/fs.c), and watching it (runtime/watch.c).
+            case "fs_metadata" => line("\(result()) = call ptr @sable_fs_metadata(ptr \(operands[0]), i1 zeroext \(operands[1]), ptr \(emitter.arrayMetadata(ArrayType(SilType.int))))")
+
+            case "fs_set_permissions", "fs_make_directory" => line("\(result()) = call zeroext i1 @sable_\(name)(ptr \(operands[0]), i64 \(operands[1]))")
+
+            case "fs_set_time" => line("\(result()) = call zeroext i1 @sable_fs_set_time(ptr \(operands[0]), i64 \(operands[1]), i64 \(operands[2]), i64 \(operands[3]))")
+
+            case "fs_remove" => line("\(result()) = call zeroext i1 @sable_fs_remove(ptr \(operands[0]), i1 zeroext \(operands[1]))")
+
+            case "fs_remove_tree" => line("\(result()) = call zeroext i1 @sable_fs_remove_tree(ptr \(operands[0]))")
+
+            case "fs_rename" => line("\(result()) = call zeroext i1 @sable_fs_rename(ptr \(operands[0]), ptr \(operands[1]), i1 zeroext \(operands[2]))")
+
+            case "fs_link" => line("\(result()) = call zeroext i1 @sable_fs_link(ptr \(operands[0]), ptr \(operands[1]), i64 \(operands[2]))")
+
+            case "fs_read_link" => line("\(result()) = call ptr @sable_fs_read_link(ptr \(operands[0]), ptr \(emitter.arrayMetadata(ArrayType(SilType.u8))))")
+
+            case "fs_open_directory" => line("\(result()) = call i64 @sable_fs_open_directory(ptr \(operands[0]))")
+
+            case "fs_watch" => line("\(result()) = call i64 @sable_fs_watch(ptr \(operands[0]), i1 zeroext \(operands[1]))")
+
+            case "fs_watch_event" => line("\(result()) = call i64 @sable_fs_watch_event(i64 \(operands[0]))")
+
+            case "fs_next_entry", "fs_watch_take" => line("\(result()) = call ptr @sable_\(name)(i64 \(operands[0]), ptr \(emitter.arrayMetadata(ArrayType(SilType.u8))))")
+
+            case "fs_close_directory", "fs_unwatch" => line("call void @sable_\(name)(i64 \(operands[0]))")
+
+            case "time_monotonic", "time_suspending", "time_wall_clock" => line("\(result()) = call i64 @sable_\(name)()")
+
+            case "process_run" => line("\(result()) = call ptr @sable_process_run(ptr \(operands[0]), ptr \(operands[1]), ptr \(operands[2]))")
+
+            case "process_spawn" => line("\(result()) = call i64 @sable_process_spawn(ptr \(operands[0]), ptr \(operands[1]), ptr \(operands[2]), i64 \(operands[3]), ptr \(operands[4]), ptr \(operands[5]))")
+
+            case "process_pipe", "process_signal" => line("\(result()) = call i64 @sable_\(name)(i64 \(operands[0]), i64 \(operands[1]))")
+
+            case "process_exit_code" => line("\(result()) = call i64 @sable_process_exit_code(i64 \(operands[0]), i1 zeroext \(operands[1]))")
+
+            case "process_child_id", "process_exit_event", "signal_watch", "signal_event", "signal_take", "terminal_size", "terminal_mode", "terminal_read" => line("\(result()) = call i64 @sable_\(name)(i64 \(operands[0]))")
+
+            case "process_ended", "signal_raise", "terminal_is", "terminal_styles" => line("\(result()) = call zeroext i1 @sable_\(name)(i64 \(operands[0]))")
+
+            case "process_release", "process_exit", "signal_unwatch", "terminal_show" => line("call void @sable_\(name)(i64 \(operands[0]))")
+
+            case "pty_open" => line("\(result()) = call i64 @sable_pty_open()")
+
+            case "pty_name" => line("\(result()) = call ptr @sable_pty_name(i64 \(operands[0]))")
+
+            case "pty_call" => line("\(result()) = call i64 @sable_pty_call(i64 \(operands[0]), i64 \(operands[1]), i64 \(operands[2]))")
+
+            case "pty_attach" => line("\(result()) = call zeroext i1 @sable_pty_attach(ptr \(operands[0]), i1 zeroext \(operands[1]))")
+
+            case "process_abort" => line("call void @sable_process_abort()")
+
+            case "process_status", "process_status_signal", "process_error", "process_error_code", "process_id", "memory_allocations" => line("\(result()) = call i64 @sable_\(name)()")
+
+            case "process_error_output", "process_current_directory", "process_executable_path" => line("\(result()) = call ptr @sable_\(name)()")
+
+            case "process_service" => line("\(result()) = call i64 @sable_process_service(i64 \(operands[0]))")
+
+            case "process_notify" => line("\(result()) = call i64 @sable_process_notify(ptr \(operands[0]), ptr \(operands[1]))")
+
+            case "process_change_directory" => line("\(result()) = call zeroext i1 @sable_process_change_directory(ptr \(operands[0]))")
+
+            case "time_sleep" => line("call void @sable_time_sleep(i64 \(operands[0]))")
+
+            case "io_argument_bytes" => {
+                siteForRuntime()
+                line("\(result()) = call ptr @sable_io_argument_bytes(i64 \(operands[0]), ptr \(emitter.arrayMetadata(ArrayType(SilType.u8))))")
+            }
+
+            case "env_set" => line("\(result()) = call zeroext i1 @sable_env_set(ptr \(operands[0]), ptr \(operands[1]))")
+
+            case "env_remove" => line("\(result()) = call zeroext i1 @sable_env_remove(ptr \(operands[0]))")
+
+            case "env_bytes" => line("\(result()) = call ptr @sable_env_bytes(ptr \(emitter.arrayMetadata(ArrayType(SilType.u8))))")
+
+            case "env_all" => line("\(result()) = call ptr @sable_env_all()")
+
+            case "system_text", "heap_report" => line("\(result()) = call ptr @sable_\(name)(i64 \(operands[0]))")
+
+            case "system_number", "memory_statistic", "measurement" => line("\(result()) = call i64 @sable_\(name)(i64 \(operands[0]))")
+
+            case "memory_counting" => line("call void @sable_memory_counting(i1 zeroext \(operands[0]))")
+
+            case "diagnostics_event" => line("call void @sable_diagnostics_event(ptr \(operands[0]))")
+
+            case "io_argument" => {
+                siteForRuntime()
+                line("\(result()) = call ptr @sable_io_argument(i64 \(operands[0]))")
+            }
+
+            case "string_trimmed" => line("\(result()) = call ptr @sable_string_trimmed(ptr \(operands[0]))")
+
+            case "string_split" => line("\(result()) = call ptr @sable_string_split(ptr \(operands[0]), i32 \(operands[1]))")
+
+            case "string_from_Char" => line("\(result()) = call ptr @sable_string_from_char(i32 \(operands[0]))")
+
+            case "string_from_Int" => line("\(result()) = call ptr @sable_string_from_int(i64 \(operands[0]))")
+
+            case "string_from_F64" => line("\(result()) = call ptr @sable_string_from_f64(double \(operands[0]))")
+
+            case "string_from_Bool" => line("\(result()) = call ptr @sable_string_from_bool(i1 zeroext \(operands[0]))")
+
+            case "string_to_Int", "string_to_F64", "string_to_F32" => {
+                let (target, function) = match name {
+                    case "string_to_Int" => ("i64", "sable_string_to_int")
+                    case "string_to_F32" => ("float", "sable_string_to_f32")
+                    default              => ("double", "sable_string_to_f64")
+                }
+
+                let slot = scratch(target)
+                let ok = fresh()
+                let value = fresh()
+                let partial = fresh()
+                line("store \(target) zeroinitializer, ptr \(slot)")
+                // A float is read from a range of the string's bytes.
+                let range = name == "string_to_Int" ? "" : ", i64 \(operands[1]), i64 \(operands[2])"
+                line("\(ok) = call zeroext i1 @\(function)(ptr \(operands[0])\(range), ptr \(slot))")
+                line("\(value) = load \(target), ptr \(slot)")
+                line("\(partial) = insertvalue { i1, \(target) } poison, i1 \(ok), 0")
+                line("\(result()) = insertvalue { i1, \(target) } \(partial), \(target) \(value), 1")
+            }
+
+            case "char_to_Int" => line("\(result()) = sext i32 \(operands[0]) to i64")
+
+            case "char_from_Int" => {
+                let slot = scratch("i32")
+                let ok = fresh()
+                let value = fresh()
+                let partial = fresh()
+                line("\(ok) = call zeroext i1 @sable_char_from_int(i64 \(operands[0]), ptr \(slot))")
+                line("\(value) = load i32, ptr \(slot)")
+                line("\(partial) = insertvalue { i1, i32 } poison, i1 \(ok), 0")
+                line("\(result()) = insertvalue { i1, i32 } \(partial), i32 \(value), 1")
+            }
+
+            case "char_is_digit" => line("\(result()) = call zeroext i1 @sable_\(name)(i32 \(operands[0]))")
+
+            case "abs_Int" => {
+                let isMin = fresh()
+                line("\(isMin) = icmp eq i64 \(operands[0]), -9223372036854775808")
+                trapIf(isMin, "integer overflow")
+                let negated = fresh()
+                let negative = fresh()
+                line("\(negated) = sub i64 0, \(operands[0])")
+                line("\(negative) = icmp slt i64 \(operands[0]), 0")
+                line("\(result()) = select i1 \(negative), i64 \(negated), i64 \(operands[0])")
+            }
+
+            case "min_Int", "max_Int" => {
+                let less = fresh()
+                line("\(less) = icmp slt i64 \(operands[0]), \(operands[1])")
+                let (whenLess, otherwise) = name == "min_Int" ? (operands[0], operands[1]) : (operands[1], operands[0])
+                line("\(result()) = select i1 \(less), i64 \(whenLess), i64 \(otherwise)")
+            }
+
+            case "abs_F64" => line("\(result()) = call double @llvm.fabs.f64(double \(operands[0]))")
+
+            case "min_F64", "max_F64" => line("\(result()) = call double @llvm.\(name == "min_F64" ? "minnum" : "maxnum").f64(double \(operands[0]), double \(operands[1]))")
+
+            default => return false
+        }
+
+        return true
+    }
+
+    /// The C#'s cases from 'array_empty' to 'array_remove_last': arrays,
+    /// in the frame, viewed by a slice or on the heap. A case with a 'when'
+    /// is an 'if' with its guard, so that one whose guard fails goes on to
+    /// the next, as the C#'s switch does.
+    fn builtinArrays(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) -> Bool {
+        let name = builtin.name
+
+        // The empty array is no buffer; the empty slice, no buffer and no elements.
+        if name == "array_empty" {
+            names[builtin] = builtin.type is SliceType ? "zeroinitializer" : "null"
+            return true
+        }
+
+        if name == "no_context" {
+            names[builtin] = "null"
+            return true
+        }
+
+        // An array of constants: the immortal one in read-only memory.
+        if name == "array_literal" && SilBuiltins.isConstantArray(builtin) {
+            var texts: String[>..] = []
+            var all = true
+            for operand in builtin.operands {
+                if let text = constantText(operand) {
+                    texts.append(text)
+                } else {
+                    all = false
+                }
+            }
+
+            if all {
+                names[builtin] = emitter.arrayConstant(builtin.type as! ArrayType, texts)
+                return true
+            }
+        }
+
+        // One nothing reads the header of (StackHeaders.FindArrays): its elements alone.
+        if name == "array_literal_stack" && frameArrays.arrays.contains(builtin) {
+            let element = (builtin.type as! ArrayType).element
+            var memory: String
+
+            // One lent to a function that only counts and reads it:
+            // of its header, what that function reads, and the
+            // capacity, as the runtime's would be; nothing counted.
+            if frameArrays.lent.contains(builtin) {
+                let lent = scratch(lentArrayType(builtin), align: LlvmEmitter.heapAlign)
+                let countField = fresh()
+                let capacityField = fresh()
+                let elementsField = fresh()
+                memory = fresh()
+                line("\(memory) = getelementptr inbounds \(lentArrayType(builtin)), ptr \(lent), i32 0, i32 1")
+                line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(lent), i32 0, i32 1")
+                line("store i64 \(operands.count), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
+                line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(lent), i32 0, i32 2")
+                line("store i64 \(frameCapacity(builtin)), ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)")
+                line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(lent), i32 0, i32 3")
+                line("store ptr \(memory), ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
+                names[builtin] = lent
+            } else if frameArrays.appended[builtin] != none {
+                // Appended to: its count before its elements and their room.
+                let countedArray = scratch(countedArrayType(builtin), align: LlvmEmitter.heapAlign)
+                line("store i64 \(operands.count), ptr \(countedArray), !tbaa \(LlvmEmitter.tbaaHeader)")
+                memory = fresh()
+                line("\(memory) = getelementptr inbounds \(countedArrayType(builtin)), ptr \(countedArray), i32 0, i32 1")
+                names[builtin] = countedArray
+            } else {
+                memory = scratch("[\(operands.count) x \(LlvmEmitter.type(element))]", align: LlvmEmitter.heapAlign)
+                names[builtin] = memory
+            }
+
+            for i in 0..<operands.count {
+                let at = fresh()
+                line("\(at) = getelementptr inbounds [\(operands.count) x \(LlvmEmitter.type(element))], ptr \(memory), i64 0, i64 \(i)")
+                line("store \(LlvmEmitter.type(element)) \(operands[i]), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
+            }
+
+            return true
+        }
+
+        if name == "array_count" {
+            if let inFrame = frameArray(builtin.operands[0]) {
+                names[builtin] = frameCount(inFrame, operands[0])
+                return true
+            }
+        }
+
+        // Appended to where it is: the room for it was left when it was
+        // made, one element for each append, none in a loop.
+        if name == "array_append" {
+            if let appended = frameArray(builtin.operands[0]) {
+                let element = (appended.type as! ArrayType).element
+                let array = fresh()
+                line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+                let count = frameCount(appended, array)
+                let elements = frameElements(appended, array)
+                let at = fresh()
+                line("\(at) = \(elementAt(element, elements, count))")
+                storeElement(element, operands[1], at)
+                let grown = fresh()
+                line("\(grown) = add nuw nsw i64 \(count), 1")
+                line("store i64 \(grown), ptr \(frameCountAddress(appended, array)), !tbaa \(LlvmEmitter.tbaaHeader)")
+                return true
+            }
+        }
+
+        if name == "array_get" || name == "array_get_borrowed" {
+            if let frameRead = frameArray(builtin.operands[0]) {
+                let element = frameElement(frameRead, operands[0], operands[1], !builtin.inBounds)
+                let value = result()
+                line("\(value) = load \(LlvmEmitter.type(builtin.type)), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(builtin.type)))\(noAlias(builtin))")
+                if name == "array_get" {
+                    own(true, builtin.type, value)
+                }
+
+                return true
+            }
+        }
+
+        // The only reference to elements that never move: written where they are.
+        if name == "array_set" || name == "array_set_unique" {
+            if let frameWritten = frameArray(builtin.operands[0]) {
+                let elementType = LlvmEmitter.type((frameWritten.type as! ArrayType).element)
+                let element = frameSlotElement(frameWritten, operands[0], operands[1], !builtin.inBounds)
+                let scope = builtin.aliasScope > 0 ? ", !alias.scope \(emitter.aliasScopeList(function, builtin.aliasScope))" : ""
+                let replaced = (frameWritten.type as! ArrayType).element
+                if replaced.isTrivial {
+                    line("store \(elementType) \(operands[2]), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))\(scope)")
+                    return true
+                }
+
+                // Nothing else can see the elements: the new one needs no sharing, the old one is released.
+                let old = fresh()
+                line("\(old) = load \(elementType), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))")
+                line("store \(elementType) \(operands[2]), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))\(scope)")
+                own(false, replaced, old)
+                return true
+            }
+        }
+
+        if name == "array_element_addr" || name == "array_element_addr_unique" {
+            if let frameAddressed = frameArray(builtin.operands[0]) {
+                names[builtin] = frameSlotElement(frameAddressed, operands[0], operands[1], !builtin.inBounds)
+                return true
+            }
+        }
+
+        if name == "array_make_unique" && frameArray(builtin.operands[0]) != none {
+            return true
+        }
+
+        // An array literal that does not escape its frame: made there,
+        // header and elements, each element stored where it goes.
+        // Room is left for the appends it is proved to have
+        // (StackHeaders.Room): its capacity is theirs too, so that
+        // they append where it is and nothing moves to the heap.
+        if name == "array_literal_stack" && !LlvmEmitter.held((builtin.type as! ArrayType).element) {
+            let arrayType = builtin.type as! ArrayType
+            let room = StackHeaders.room(builtin, LlvmEmitter.size(arrayType.element))
+            let layout = "{ [48 x i8], [\(operands.count + room) x \(LlvmEmitter.type(arrayType.element))] }"
+            let memory = scratch(layout, align: LlvmEmitter.heapAlign)
+            let made = result()
+            line("\(made) = call ptr @sable_stack_array(ptr \(memory), ptr \(emitter.arrayMetadata(arrayType)), i64 \(operands.count))")
+            if room > 0 {
+                let capacity = fresh()
+                line("\(capacity) = getelementptr inbounds %SableArrayHeader, ptr \(made), i32 0, i32 2")
+                line("store i64 \(operands.count + room), ptr \(capacity), !tbaa \(LlvmEmitter.tbaaHeader)")
+            }
+
+            for i in 0..<operands.count {
+                let element = fresh()
+                line("\(element) = getelementptr inbounds \(layout), ptr \(memory), i32 0, i32 1, i64 \(i)")
+                line("store \(LlvmEmitter.type(arrayType.element)) \(operands[i]), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(arrayType.element)))")
+            }
+
+            return true
+        }
+
+        // Elements that are not all literals: appended, one by one;
+        // an opaque type's always, its size known only at run time.
+        if name == "array_literal" || name == "array_literal_stack" {
+            let arrayType = builtin.type as! ArrayType
+            let slot = scratch("ptr")
+            line("store ptr null, ptr \(slot)")
+            for i in 0..<operands.count {
+                let element = appendSlot(slot, arrayType)
+                storeElement(arrayType.element, operands[i], element)
+            }
+
+            line("\(result()) = load ptr, ptr \(slot)")
+            return true
+        }
+
+        // The array header is { object header (16), count, capacity, elements }:
+        // the count and the elements are read in place, not through a
+        // call. A slice's count is its own.
+        if name == "array_count" {
+            if let counted = builtin.operands[0].type as? SliceType {
+                names[builtin] = slicePart(operands[0], counted, 2)
+            } else {
+                names[builtin] = count(operands[0])
+            }
+
+            return true
+        }
+
+        if name == "array_get" || name == "array_get_borrowed" {
+            var element: String
+            if let viewed = builtin.operands[0].type as? SliceType {
+                element = sliceElement(operands[0], operands[1], viewed, check: !builtin.inBounds)
+            } else {
+                element = inlineElement(operands[0], operands[1], (builtin.operands[0].type as! ArrayType).element, check: !builtin.inBounds)
+            }
+
+            // An opaque element: borrowed where it is, or copied into a buffer of its own.
+            let opaqueElement = builtin.type
+            if LlvmEmitter.held(opaqueElement) {
+                if name == "array_get_borrowed" {
+                    names[builtin] = element
+                } else {
+                    let buffer = opaqueBuffer(opaqueElement)
+                    names[builtin] = buffer
+                    opaqueWitness(opaqueElement, LlvmEmitter.copyWitness, [buffer, element])
+                }
+
+                return true
+            }
+
+            let value = result()
+            line("\(value) = load \(LlvmEmitter.type(builtin.type)), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(builtin.type)))\(noAlias(builtin))")
+            if name == "array_get" {
+                own(true, builtin.type, value)
+            }
+
+            return true
+        }
+
+        // Set once, in place: shared first if the buffer is, as a store into it would be.
+        if name == "array_init_once" {
+            let elementType = (builtin.operands[0].type as! ArrayType).element
+            let at = inlineElement(operands[0], operands[1], elementType)
+            if !elementType.isTrivial {
+                shareInto(operands[0], { self.share(elementType, operands[2]) }, true)
+            }
+
+            storeElement(elementType, operands[2], at)
+            return true
+        }
+
+        if name == "array_append" {
+            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
+            let place: (String) -> () = { at in
+                self.shareIntoArray(operands[0], arrayType.element, operands[1])
+                self.storeElement(arrayType.element, operands[1], at)
+            }
+
+            // The buffer shared on the runtime's path, once the element
+            // is there: sharing a buffer walks its elements.
+            if let share = shareAfterSlowPath(builtin.operands[0]) {
+                _ = appendSlot(operands[0], arrayType, place, share)
+                return true
+            }
+
+            place(appendSlot(operands[0], arrayType))
+            return true
+        }
+
+        let pointedSlice: SliceType? = builtin.operands.isEmpty ? none : (builtin.operands[0].type as? AddressType)?.pointee as? SliceType
+
+        // A slice made the only reference to its buffer: the runtime
+        // copies its run alone when the buffer is shared.
+        if name == "array_make_unique" {
+            if let unique = pointedSlice {
+                line("call void @sable_slice_make_unique(ptr \(operands[0]), ptr \(arrayMetadataOf(ArrayType(unique.element))))")
+                return true
+            }
+        }
+
+        // Unique already — the loop's 'array_make_unique' made it so —
+        // the element written where it is, its index checked against
+        // the slice's count, as an array's is: no call per element.
+        if name == "array_set_unique" {
+            if let unique = pointedSlice {
+                let elementType = LlvmEmitter.type(unique.element)
+                let slice = fresh()
+                line("\(slice) = load \(LlvmEmitter.type(unique)), ptr \(operands[0])")
+                let element = sliceElement(slice, operands[1], unique, check: !builtin.inBounds)
+                shareIntoArray(operands[0], unique.element, operands[2])
+                if LlvmEmitter.held(unique.element) {
+                    opaqueWitness(unique.element, LlvmEmitter.assignWithTakeWitness, [element, operands[2]])
+                    return true
+                }
+
+                let old = fresh()
+                line("\(old) = load \(elementType), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))")
+                line("store \(elementType) \(operands[2]), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))")
+                own(false, unique.element, old)
+                return true
+            }
+        }
+
+        if name == "array_set" || name == "array_set_unique" {
+            if let written = pointedSlice {
+                let elementType = LlvmEmitter.type(written.element)
+                let element = sliceMutableElement(operands[0], operands[1], written)
+                shareIntoArray(operands[0], written.element, operands[2])
+                if LlvmEmitter.held(written.element) {
+                    opaqueWitness(written.element, LlvmEmitter.assignWithTakeWitness, [element, operands[2]])
+                    return true
+                }
+
+                let old = fresh()
+                line("\(old) = load \(elementType), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))")
+                line("store \(elementType) \(operands[2]), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))")
+                own(false, written.element, old)
+                return true
+            }
+        }
+
+        // Unique already, the element's address is where it is.
+        if name == "array_element_addr_unique" {
+            if let addressedUnique = pointedSlice {
+                let slice = fresh()
+                line("\(slice) = load \(LlvmEmitter.type(addressedUnique)), ptr \(operands[0])")
+                names[builtin] = sliceElement(slice, operands[1], addressedUnique, check: !builtin.inBounds)
+                return true
+            }
+
+            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
+            let array = fresh()
+            line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+            names[builtin] = inlineElement(array, operands[1], arrayType.element, check: !builtin.inBounds)
+            return true
+        }
+
+        if name == "array_element_addr" {
+            if let addressed = pointedSlice {
+                names[builtin] = sliceMutableElement(operands[0], operands[1], addressed)
+                return true
+            }
+        }
+
+        if name == "array_make_unique" {
+            makeUnique(operands[0], (builtin.operands[0].type as! AddressType).pointee as! ArrayType)
+            return true
+        }
+
+        // Unique already: the element written where it is, its index checked.
+        if name == "array_set_unique" {
+            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
+            let elementType = LlvmEmitter.type(arrayType.element)
+            let array = fresh()
+            line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+            let element = inlineElement(array, operands[1], arrayType.element, check: !builtin.inBounds)
+            shareIntoArray(operands[0], arrayType.element, operands[2])
+            let replacedUnique = arrayType.element
+            if LlvmEmitter.held(replacedUnique) {
+                opaqueWitness(replacedUnique, LlvmEmitter.assignWithTakeWitness, [element, operands[2]])
+                return true
+            }
+
+            let old = fresh()
+            let scope = builtin.aliasScope > 0 ? ", !alias.scope \(emitter.aliasScopeList(function, builtin.aliasScope))" : ""
+            line("\(old) = load \(elementType), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))\(scope)")
+            line("store \(elementType) \(operands[2]), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))\(scope)")
+            own(false, arrayType.element, old)
+            return true
+        }
+
+        if name == "array_set" {
+            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
+            let elementType = LlvmEmitter.type(arrayType.element)
+            var element: String
+            let address = builtin.operands[0]
+            if sole.contains(where: { FunctionEmitter.sameAddress($0, address) }) {
+                // The only reference to its buffer still: the index checked, and the write in place.
+                let array = fresh()
+                line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+                element = inlineElement(array, operands[1], arrayType.element)
+            } else {
+                element = mutableElement(operands[0], operands[1], arrayType, share: shareAfterSlowPath(address))
+                sole.append(address)
+            }
+
+            // What is replaced is destroyed, which may run a deinit that shares any array.
+            if !arrayType.element.isTrivial {
+                sole.removeAll()
+            }
+
+            shareIntoArray(operands[0], arrayType.element, operands[2])
+            let replaced = arrayType.element
+            if LlvmEmitter.held(replaced) {
+                opaqueWitness(replaced, LlvmEmitter.assignWithTakeWitness, [element, operands[2]])
+                return true
+            }
+
+            let old = fresh()
+            line("\(old) = load \(elementType), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))")
+            line("store \(elementType) \(operands[2]), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))")
+            own(false, arrayType.element, old)
+            return true
+        }
+
+        if name == "array_element_addr" {
+            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
+            names[builtin] = mutableElement(operands[0], operands[1], arrayType)
+            return true
+        }
+
+        if name == "array_capacity" {
+            line("\(result()) = call i64 @sable_array_capacity(ptr \(operands[0]))")
+            return true
+        }
+
+        // A type known to compare by its bits by the runtime's vector
+        // loop; one known not to, -1, with no call; an opaque one as
+        // its metadata says.
+        if name == "array_mismatch" {
+            let element = ArrayType.elementOf(builtin.operands[0].type)!
+            let opaque = LlvmEmitter.held(element)
+            if !opaque && !SilBuiltins.comparesByBits(element) {
+                names[builtin] = "-1"
+                return true
+            }
+
+            // An array is its buffer, all of it.
+            let run: (Int) -> String = { operand in
+                let type = builtin.operands[operand].type
+                if let sliceType = type as? SliceType {
+                    return "ptr \(self.slicePart(operands[operand], sliceType, 0)), i64 \(self.slicePart(operands[operand], sliceType, 1)), i64 \(self.slicePart(operands[operand], sliceType, 2))"
+                }
+
+                if let fixed = type as? FixedArrayType {
+                    return self.fixedRun(operands[operand], fixed)
+                }
+
+                return "ptr \(operands[operand]), i64 0, i64 \(self.count(operands[operand]))"
+            }
+
+            let runs = "\(run(0)), \(run(1))"
+            if opaque {
+                line("\(result()) = call i64 @sable_opaque_mismatch(\(runs), ptr \(opaqueMetadata(element)))")
+            } else {
+                line("\(result()) = call i64 @sable_array_mismatch(\(runs), i64 \(LlvmEmitter.size(element)))")
+            }
+
+            return true
+        }
+
+        // An array is its buffer, all of it: the same one, or the same part of one.
+        // An inline array shares its elements with nothing.
+        if name == "array_shares" && builtin.operands.contains(where: { $0.type is FixedArrayType }) {
+            names[builtin] = "false"
+            return true
+        }
+
+        if name == "array_shares" {
+            let buffer: (Int) -> String = { operand in
+                if let type = builtin.operands[operand].type as? SliceType {
+                    return self.slicePart(operands[operand], type, 0)
+                }
+
+                return operands[operand]
+            }
+
+            let span: (Int) -> String[>..] = { operand in
+                if let type = builtin.operands[operand].type as? SliceType {
+                    return [self.slicePart(operands[operand], type, 1), self.slicePart(operands[operand], type, 2)]
+                }
+
+                return ["0", self.count(operands[operand])]
+            }
+
+            var same = fresh()
+            line("\(same) = icmp eq ptr \(buffer(0)), \(buffer(1))")
+            let ones = span(0)
+            let others = span(1)
+            for i in 0..<ones.count {
+                let part = fresh()
+                let both = fresh()
+                line("\(part) = icmp eq i64 \(ones[i]), \(others[i])")
+                line("\(both) = and i1 \(same), \(part)")
+                same = both
+            }
+
+            line("\(result()) = and i1 \(same), true")
+            return true
+        }
+
+        if name == "array_rotate" {
+            let pointee = (builtin.operands[0].type as! AddressType).pointee
+            let element = (pointee as? SliceType)?.element ?? (pointee as! ArrayType).element
+            let called = pointee is SliceType ? "sable_slice_rotate" : "sable_array_rotate"
+            siteForRuntime()
+            line("call void @\(called)(ptr \(operands[0]), ptr \(arrayMetadataOf(ArrayType(element))), i64 \(operands[1]), i64 \(operands[2]), i64 \(operands[3]))")
+            return true
+        }
+
+        // A slice's elements stored over [from, to) of the array or
+        // the slice at the address: the runtime checks the counts,
+        // and stores nothing when the slice is still that range's view.
+        if name == "array_store_slice" {
+            let pointee = (builtin.operands[0].type as! AddressType).pointee
+            let element = (pointee as? SliceType)?.element ?? (pointee as! ArrayType).element
+            let called = pointee is SliceType ? "sable_slice_store_slice" : "sable_array_store_slice"
+            let source = builtin.operands[3].type as! SliceType
+            let (buffer, start, count) = (slicePart(operands[3], source, 0), slicePart(operands[3], source, 1), slicePart(operands[3], source, 2))
+            siteForRuntime()
+            line("call void @\(called)(ptr \(operands[0]), ptr \(arrayMetadataOf(ArrayType(element))), i64 \(operands[1]), i64 \(operands[2]), ptr \(buffer), i64 \(start), i64 \(count))")
+            return true
+        }
+
+        // 'f(&xs[1..<3])': the array made unique and lent as the
+        // range's view, the buffer's one reference the view's for
+        // the call (sable_array_lend_range); and given back after.
+        if name == "array_lend_range" {
+            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
+            siteForRuntime()
+            line("call void @sable_array_lend_range(ptr \(operands[0]), ptr \(arrayMetadataOf(arrayType)), i64 \(operands[1]), i64 \(operands[2]))")
+            let lent = fresh()
+            let length = fresh()
+            line("\(lent) = load ptr, ptr \(operands[0])")
+            line("\(length) = sub i64 \(operands[2]), \(operands[1])")
+            names[builtin] = makeSlice(builtin.type as! SliceType, lent, operands[1], length)
+            return true
+        }
+
+        if name == "array_return_range" {
+            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
+            let source = builtin.operands[3].type as! SliceType
+            let (buffer, start, count) = (slicePart(operands[3], source, 0), slicePart(operands[3], source, 1), slicePart(operands[3], source, 2))
+            siteForRuntime()
+            line("call void @sable_array_return_range(ptr \(operands[0]), ptr \(arrayMetadataOf(arrayType)), i64 \(operands[1]), i64 \(operands[2]), ptr \(buffer), i64 \(start), i64 \(count))")
+            return true
+        }
+
+        // 'f(&slice[1..<3])': the same, of a slice in a place
+        // (sable_slice_lend_range), the lenders before it kept in
+        // the slot at operand 3 for the return.
+        if name == "slice_lend_range" {
+            let sliceType = (builtin.operands[0].type as! AddressType).pointee as! SliceType
+            siteForRuntime()
+            line("call void @sable_slice_lend_range(ptr \(operands[0]), ptr \(arrayMetadataOf(ArrayType(sliceType.element))), i64 \(operands[1]), i64 \(operands[2]), ptr \(operands[3]))")
+            let whole = fresh()
+            let start = fresh()
+            let length = fresh()
+            line("\(whole) = load \(LlvmEmitter.type(sliceType)), ptr \(operands[0])")
+            let buffer = slicePart(whole, sliceType, 0)
+            line("\(start) = add i64 \(slicePart(whole, sliceType, 1)), \(operands[1])")
+            line("\(length) = sub i64 \(operands[2]), \(operands[1])")
+            names[builtin] = makeSlice(builtin.type as! SliceType, buffer, start, length)
+            return true
+        }
+
+        if name == "slice_return_range" {
+            let sliceType = (builtin.operands[0].type as! AddressType).pointee as! SliceType
+            let source = builtin.operands[4].type as! SliceType
+            let (buffer, start, count) = (slicePart(operands[4], source, 0), slicePart(operands[4], source, 1), slicePart(operands[4], source, 2))
+            siteForRuntime()
+            line("call void @sable_slice_return_range(ptr \(operands[0]), ptr \(arrayMetadataOf(ArrayType(sliceType.element))), i64 \(operands[1]), i64 \(operands[2]), i64 \(operands[3]), ptr \(buffer), i64 \(start), i64 \(count))")
+            return true
+        }
+
+        if name == "array_truncate" {
+            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
+            line("call void @sable_array_truncate(ptr \(operands[0]), ptr \(arrayMetadataOf(arrayType)), i64 \(operands[1]))")
+            return true
+        }
+
+        // The element, borrowed, handed over where it is: in a slot
+        // of the frame's own for a value, its buffer for an opaque one.
+        if name == "array_append_all" {
+            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
+            let source = builtin.operands[1].type as! SliceType
+            let (buffer, start, count) = (slicePart(operands[1], source, 0), slicePart(operands[1], source, 1), slicePart(operands[1], source, 2))
+            line("call void @sable_array_append_all(ptr \(operands[0]), ptr \(arrayMetadataOf(arrayType)), ptr \(buffer), i64 \(start), i64 \(count))")
+            return true
+        }
+
+        if name == "array_append_repeating" {
+            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
+            var value = operands[1]
+            if !LlvmEmitter.held(arrayType.element) {
+                value = fresh()
+                entryAllocas.append("  \(value) = alloca \(LlvmEmitter.type(arrayType.element)), align 16\n")
+                line("store \(LlvmEmitter.type(arrayType.element)) \(operands[1]), ptr \(value)")
+            }
+
+            siteForRuntime()
+            line("call void @sable_array_append_repeating(ptr \(operands[0]), ptr \(arrayMetadataOf(arrayType)), ptr \(value), i64 \(operands[2]))")
+            return true
+        }
+
+        if name == "array_append_holes" {
+            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
+            siteForRuntime()
+            line("call void @sable_array_append_holes(ptr \(operands[0]), ptr \(arrayMetadataOf(arrayType)), i64 \(operands[1]))")
+            return true
+        }
+
+        // Where a trivial element was is left as it is: nothing
+        // destroys one, and no one reads a hole.
+        if name == "array_take" {
+            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
+            let element = mutableElement(operands[0], operands[1], arrayType, share: shareAfterSlowPath(builtin.operands[0]))
+            let taken = arrayType.element
+            if LlvmEmitter.held(taken) {
+                let buffer = opaqueBuffer(taken)
+                names[builtin] = buffer
+                opaqueMove(taken, buffer, element)
+                line("call void @llvm.memset.p0.i64(ptr \(element), i8 0, i64 \(opaqueSize(taken)), i1 false)")
+                return true
+            }
+
+            line("\(result()) = load \(LlvmEmitter.type(taken)), ptr \(element)")
+            if !taken.isTrivial {
+                line("store \(LlvmEmitter.type(taken)) zeroinitializer, ptr \(element)")
+            }
+
+            return true
+        }
+
+        if name == "array_append_utf8" {
+            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
+            line("call void @sable_array_append_utf8(ptr \(operands[0]), ptr \(arrayMetadataOf(arrayType)), ptr \(operands[1]), i64 \(operands[2]), i64 \(operands[3]))")
+            return true
+        }
+
+        if name == "array_reserve" {
+            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
+            line("call void @sable_array_reserve(ptr \(operands[0]), ptr \(arrayMetadataOf(arrayType)), i64 \(operands[1]))")
+            return true
+        }
+
+        if name == "array_remove_last" {
+            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
+            let element = lastSlot(operands[0], arrayType, share: shareAfterSlowPath(builtin.operands[0]))
+            let removed = arrayType.element
+            if LlvmEmitter.held(removed) {
+                let buffer = opaqueBuffer(removed)
+                names[builtin] = buffer
+                opaqueMove(removed, buffer, element)
+                return true
+            }
+
+            line("\(result()) = load \(LlvmEmitter.type(arrayType.element)), ptr \(element)")
+            return true
+        }
+
+        return false
+    }
+
+    /// The C#'s cases from 'region_create' to 'array_clear': regions, and
+    /// slices made of arrays and arrays of slices.
+    fn builtinSlices(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) -> Bool {
+        let name = builtin.name
+        if name == "region_create" {
+            line("\(result()) = call ptr @sable_region_create()")
+            return true
+        }
+
+        if name == "region_reset" || name == "region_push" || name == "region_pop" {
+            line("call void @sable_\(name)(ptr \(operands[0]))")
+            return true
+        }
+
+        // Room in the region for the value, and how to destroy it when the region goes.
+        if name == "region_alloc" {
+            let type = (builtin.type as! AddressType).pointee
+            let size = "ptrtoint (ptr getelementptr (\(LlvmEmitter.type(type)), ptr null, i32 1) to i64)"
+            line("\(result()) = call ptr @sable_region_alloc(ptr \(operands[0]), i64 \(size), ptr \(emitter.elementDestroyer(type)))")
+            return true
+        }
+
+        // The whole of an array, viewed: its buffer retained, or borrowed from
+        // the array, from 0 for its count.
+        if name == "slice_of" || name == "slice_of_borrowed" {
+            let count = count(operands[0])
+            if name == "slice_of" {
+                retainBuffer(operands[0])
+            }
+
+            names[builtin] = makeSlice(builtin.type as! SliceType, operands[0], "0", count)
+            return true
+        }
+
+        // A slice as an array again: its buffer, retained, when it is the
+        // whole of it, else a copy of its run (the runtime decides).
+        if name == "array_of_slice" && builtin.operands[0].type is ArrayType {
+            retainBuffer(operands[0])
+            names[builtin] = operands[0]
+            return true
+        }
+
+        // The array moved into a view of the whole of it: its buffer
+        // neither retained nor released.
+        if name == "slice_of_take" {
+            names[builtin] = makeSlice(builtin.type as! SliceType, operands[0], "0", count(operands[0]))
+            return true
+        }
+
+        // The view moved back: its buffer as it is while it is the
+        // whole of it, which it is unless the call replaced it; else
+        // a copy of its run, and the view let go. A buffer of another
+        // type, which a reinterpreted view may hold, is the runtime's
+        // to tell: the whole of it only where its elements are as large.
+        if name == "array_of_slice_take" {
+            let slice = builtin.operands[0].type as! SliceType
+            let (buffer, start, count) = (slicePart(operands[0], slice, 0), slicePart(operands[0], slice, 1), slicePart(operands[0], slice, 2))
+            let fromStart = fresh()
+            let same = fresh()
+            let whole = fresh()
+            line("\(fromStart) = icmp eq i64 \(start), 0")
+            line("\(same) = icmp eq i64 \(count), \(self.count(buffer))")
+            line("\(whole) = and i1 \(fromStart), \(same)")
+            let kept = newLabel("whole")
+            let typed = newLabel("typed")
+            let copied = newLabel("part")
+            let done = newLabel("array")
+            let metadata = arrayMetadataOf(ArrayType(slice.element))
+            let check = newLabel("type")
+            line("br i1 \(whole), label %\(typed), label %\(copied)")
+            continueAt(typed)
+            let empty = fresh()
+            line("\(empty) = icmp eq ptr \(buffer), null")
+            line("br i1 \(empty), label %\(kept), label %\(check)")
+            continueAt(check)
+            let kind = fresh()
+            let own = fresh()
+            line("\(kind) = load ptr, ptr \(buffer)")
+            line("\(own) = icmp eq ptr \(kind), \(metadata)")
+            line("br i1 \(own), label %\(kept), label %\(copied)")
+            continueAt(kept)
+            line("br label %\(done)")
+            continueAt(copied)
+            let copy = fresh()
+            line("\(copy) = call ptr @sable_array_of_slice(ptr \(buffer), i64 \(start), i64 \(count), ptr \(metadata))")
+            line("call void @sable.release(ptr \(buffer))")
+            line("br label %\(done)")
+            continueAt(done)
+            line("\(result()) = phi ptr [ \(buffer), %\(kept) ], [ \(copy), %\(copied) ]")
+            return true
+        }
+
+        if name == "array_of_slice" {
+            let slice = builtin.operands[0].type as! SliceType
+            let (buffer, start, count) = (slicePart(operands[0], slice, 0), slicePart(operands[0], slice, 1), slicePart(operands[0], slice, 2))
+            line("\(result()) = call ptr @sable_array_of_slice(ptr \(buffer), i64 \(start), i64 \(count), ptr \(arrayMetadataOf(ArrayType(slice.element))))")
+            return true
+        }
+
+        // Elements [from, to) of an array or a slice: a view of the same
+        // buffer, retained (or, borrowed, not), the range checked
+        // against the count. An empty range holds no buffer.
+        if name == "array_slice" || name == "array_slice_borrowed" {
+            let slice = builtin.type as! SliceType
+            var buffer: String
+            var start: String
+            var count: String
+            if builtin.operands[0].type is SliceType {
+                buffer = slicePart(operands[0], slice, 0)
+                start = slicePart(operands[0], slice, 1)
+                count = slicePart(operands[0], slice, 2)
+            } else {
+                buffer = operands[0]
+                start = "0"
+                count = self.count(operands[0])
+            }
+
+            let (from, to) = (operands[1], operands[2])
+            let negative = fresh()
+            let past = fresh()
+            let reversed = fresh()
+            let either = fresh()
+            let outside = fresh()
+            line("\(negative) = icmp slt i64 \(from), 0")
+            line("\(past) = icmp sgt i64 \(to), \(count)")
+            line("\(reversed) = icmp sgt i64 \(from), \(to)")
+            line("\(either) = or i1 \(negative), \(past)")
+            line("\(outside) = or i1 \(either), \(reversed)")
+            trapIf(outside, "array slice out of range")
+
+            let length = fresh()
+            let empty = fresh()
+            let held = fresh()
+            let first = fresh()
+            line("\(length) = sub i64 \(to), \(from)")
+            line("\(empty) = icmp eq i64 \(length), 0")
+            line("\(held) = select i1 \(empty), ptr null, ptr \(buffer)")
+            if name == "array_slice" {
+                retainBuffer(held)
+            }
+
+            line("\(first) = add i64 \(start), \(from)")
+            names[builtin] = makeSlice(slice, held, first, length)
+            return true
+        }
+
+        // A slice's bytes as another plain type's slice: the same
+        // buffer, retained, the run's bytes measured in the other
+        // stride — a whole number of it, from a multiple of it, or a trap.
+        if name == "slice_reinterpret" {
+            let from = builtin.operands[0].type as! SliceType
+            let to = builtin.type as! SliceType
+            let (buffer, start, count) = (slicePart(operands[0], from, 0), slicePart(operands[0], from, 1), slicePart(operands[0], from, 2))
+            let (fromStride, toStride) = (operands[1], operands[2])
+            let firstByte = fresh()
+            let byteCount = fresh()
+            let startRest = fresh()
+            let countRest = fresh()
+            let misplaced = fresh()
+            let ragged = fresh()
+            line("\(firstByte) = mul i64 \(start), \(fromStride)")
+            line("\(byteCount) = mul i64 \(count), \(fromStride)")
+            line("\(countRest) = urem i64 \(byteCount), \(toStride)")
+            line("\(ragged) = icmp ne i64 \(countRest), 0")
+            trapIf(ragged, "a slice reinterpreted as a type its bytes are not a whole number of")
+            line("\(startRest) = urem i64 \(firstByte), \(toStride)")
+            line("\(misplaced) = icmp ne i64 \(startRest), 0")
+            trapIf(misplaced, "a slice reinterpreted as a type it does not start at a multiple of the stride of")
+            let first = fresh()
+            let length = fresh()
+            line("\(first) = udiv i64 \(firstByte), \(toStride)")
+            line("\(length) = udiv i64 \(byteCount), \(toStride)")
+            retainBuffer(buffer)
+            names[builtin] = makeSlice(to, buffer, first, length)
+            return true
+        }
+
+        if name == "array_clear" {
+            let old = fresh()
+            line("\(old) = load ptr, ptr \(operands[0])")
+            line("store ptr null, ptr \(operands[0])")
+            line("call void @sable.release(ptr \(old))")
+            return true
+        }
+
+        return false
+    }
+}

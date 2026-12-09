@@ -1,0 +1,404 @@
+module Compiler.SIL
+
+// src/Sable.SIL/LendInlineArrays.cs.
+//
+// The C#'s ConditionalWeakTable keyed by module, which keeps the escape
+// summaries per module for the pass, is a list of modules and their
+// summaries. Its HashSet of (block, ended) pairs is two sets of blocks, one
+// for each. Its own InLoop is PromoteToStack.inLoop, which is the same.
+
+import Sable.Collections
+
+/// An inline array ('T[k]', 'T[..k]', #304) viewed as a slice for uses that
+/// keep nothing lends itself: the slice is a view of the array's own
+/// storage, nothing copied (docs/02 §2.5). Lowering writes every such view
+/// as a copy — 'slice_of' or 'array_slice' of the array, its elements
+/// copied into a buffer of their own, and 'fixed_lend_mut_copy' for the
+/// place a mutating member of 'Element[:]' changes — which is always right;
+/// this pass makes one a lend where it proves the lend is.
+///
+/// What holds the view. The view, and every value that comes to hold it — a
+/// copy, a slot it is stored in and what is loaded from that, a slice of
+/// it, an argument a branch hands it to — may be used only where none of
+/// them can outlive the function: given to a call that keeps nothing of
+/// that argument (the escape summary PromoteToStack computes, to a fixed
+/// point over the module), read by a builtin that keeps nothing, destroyed.
+/// Anything else — a store into memory that is not a local slot, a return,
+/// a capture, a value made of it, 'toArray()' of it — and the view stays a
+/// copy.
+///
+/// A read ('fixed_lend', 'fixed_lend_slice', a guaranteed value, never
+/// destroyed) also needs what it views to live, unchanged, through every
+/// use of every holder: a parameter, a borrow that ends after them, a value
+/// that is consumed after them (BorrowHeld's keepers). Its header's count
+/// starts at two, so that a write through any holder copies the run first,
+/// as a write to a shared buffer does: the array lent is never changed.
+///
+/// A change. The place a mutating member changes is under an access for
+/// the call, so nothing else reaches it while the view is lent
+/// ('fixed_lend_mut', its count one): a write through the view changes the
+/// array where it is, and 'fixed_restore' has nothing to do but for what
+/// the callee put in the view's place.
+public final class LendInlineArrays: SilPass {
+    var cached: (silModule: SilModule, summaries: Dictionary<String, Bool[>..]>)[>..] = []
+
+    public init() { }
+
+    public var name: String => "lend-inline-arrays"
+
+    public fn run(_ function: SilFunction) {
+        guard let silModule = function.owningModule, !function.type.isAsync else {
+            return
+        }
+
+        if !function.blocks.contains(where: { b in
+            b.instructions.contains(where: { i in
+                if let view = i as? BuiltinInst {
+                    return LendInlineArrays.viewed(view) != none
+                }
+
+                return false
+            })
+        }) {
+            return
+        }
+
+        let summaries = summariesOf(silModule)
+        let switches = BlockSwitches(function)
+        for block in function.blocks {
+            var i = 0
+            while i < block.instructions.count {
+                guard let view = block.instructions[i] as? BuiltinInst, LendInlineArrays.viewed(view) != none else {
+                    i += 1
+                    continue
+                }
+
+                let uses = Uses(function)
+                let change = view.name == "fixed_lend_mut_copy"
+                guard let used = LendInlineArrays.holders(view, uses, summaries, change) else {
+                    i += 1
+                    continue
+                }
+
+                if change {
+                    view.rename("fixed_lend_mut")
+                    LendInlineArrays.uniqueWrites(view, uses)
+                    i += 1
+                    continue
+                }
+
+                guard let keepers = LendInlineArrays.keepers(view.operands[0], function, switches), LendInlineArrays.alive(view, used, keepers) else {
+                    i += 1
+                    continue
+                }
+
+                // A guaranteed value now: never destroyed, and copied where it was consumed.
+                view.rename(view.name == "slice_of" ? "fixed_lend" : "fixed_lend_slice")
+                for user in uses.of(view) {
+                    if let destroy = user as? DestroyValueInst {
+                        SilEdit.remove(destroy.block!, destroy)
+                    } else if Uses.consumes(user, view) {
+                        let userBlock = user.block!
+                        let copy = SilEdit.placed(CopyValueInst(view), userBlock, user.location)
+                        userBlock.instructions.insert(copy, at: SilEdit.indexOf(userBlock.instructions, user))
+                        var k = 0
+                        while k < user.operands.count {
+                            if user.operands[k] === view {
+                                user.setOperand(k, copy)
+                            }
+
+                            k += 1
+                        }
+                    }
+                }
+
+                i = SilEdit.indexOf(block.instructions, view) + 1
+            }
+        }
+    }
+
+    /// The escape summaries of the module, made once for this pass.
+    fn summariesOf(_ silModule: SilModule) -> Dictionary<String, Bool[>..]> {
+        for known in cached {
+            if known.silModule === silModule {
+                return known.summaries
+            }
+        }
+
+        let summaries = PromoteToStack.summarise(silModule)
+        cached.append((silModule: silModule, summaries: summaries))
+        return summaries
+    }
+
+    /// A view lent to change is the only reference to its header while
+    /// nothing copies it: written through its slot in place, inline, as a
+    /// slice made unique is ('array_set_unique'), with no call.
+    static fn uniqueWrites(_ view: BuiltinInst, _ uses: Uses) {
+        let viewUses = uses.of(view)
+        guard viewUses.count == 1, let store = viewUses[0] as? StoreInst, let slot = store.address as? AllocStackInst else {
+            return
+        }
+
+        if uses.of(slot).contains(where: { u in
+            if let load = u as? LoadInst {
+                return load.kind == .Copy
+            }
+
+            return u is CopyValueInst || u is ApplyInst || u is TryApplyInst
+        }) {
+            return
+        }
+
+        for user in uses.of(slot) {
+            if let write = user as? BuiltinInst, write.name == "array_set" || write.name == "array_element_addr", write.operands[0] === slot {
+                write.rename(write.name + "_unique")
+            }
+        }
+    }
+
+    /// What keeps what a read views alive (BorrowHeld.keepers). A field's
+    /// inline array of trivial elements read whole — through 'self', an
+    /// inout struct or a class reference, as the other arguments of a call
+    /// that changes a field are (#356) — is loaded into storage of its own,
+    /// which nothing ends and nothing else can reach: a write to the field,
+    /// by the callee or anyone, is to the field, not to it, so it needs no
+    /// keeper.
+    static fn keepers(_ array: SilValue, _ function: SilFunction, _ switches: BlockSwitches) -> SilValue[>..]? {
+        if array is LoadInst && array.type.isTrivial {
+            return []
+        }
+
+        return BorrowHeld.keepers(array, function, switches)
+    }
+
+    /// The inline array a view is of: its value's type, or its place's.
+    static fn viewed(_ view: BuiltinInst) -> FixedArrayType? {
+        if (view.name == "slice_of" || view.name == "array_slice") && view.operands.count > 0 {
+            return view.operands[0].type as? FixedArrayType
+        }
+
+        if view.name == "fixed_lend_mut_copy" {
+            if let place = view.operands[0].type as? AddressType {
+                return place.pointee as? FixedArrayType
+            }
+
+            return none
+        }
+
+        return none
+    }
+
+    /// Whether a call may keep the value it is given: a callee not known here, or one whose summary says so.
+    static fn keptBy(_ call: SilInstruction, _ value: SilValue, _ summaries: Dictionary<String, Bool[>..]>) -> Bool {
+        if let apply = call as? ApplyInst {
+            return apply.callee === value || PromoteToStack.argumentEscapes(apply.callee, apply.arguments, value, summaries)
+        }
+
+        if let apply = call as? TryApplyInst {
+            return apply.callee === value || PromoteToStack.argumentEscapes(apply.callee, apply.arguments, value, summaries)
+        }
+
+        return true
+    }
+
+    /// A slot's slice builtin that reads it where it is, or — for a place's
+    /// view, with 'change' — changes it there.
+    static fn inPlace(_ name: String, _ change: Bool) -> Bool {
+        match name {
+            case "array_count", "array_get", "array_get_borrowed", "array_make_unique" => return true
+            case "array_set", "array_set_unique", "array_element_addr", "array_element_addr_unique", "array_rotate", "array_store_slice", "bytes_secure_zero", "bytes_random",
+                "bytes_from_raw" => return change
+            default => {
+                return change && (name.hasPrefix("bytes_store_") || (SimdBuiltins.isSimd(name) && PromoteToStack.storesSimd(name)))
+            }
+        }
+    }
+
+    /// Every instruction that uses a value holding the view, when none of
+    /// them lets it outlive the function; none when one may. With 'change',
+    /// the view is a place's, which the builtins of a slice's place may
+    /// change where it is.
+    static fn holders(_ view: BuiltinInst, _ uses: Uses, _ summaries: Dictionary<String, Bool[>..]>, _ change: Bool) -> Set<SilInstruction>? {
+        var used = Set<SilInstruction>()
+        var seen = Set<SilValue>()
+        _ = seen.insert(view)
+        var held: SilValue[>..] = [view]
+        var pending: SilValue[>..] = [view]
+        fn hold(_ value: SilValue) {
+            if seen.insert(value) {
+                held.append(value)
+                pending.append(value)
+            }
+        }
+
+        while !pending.isEmpty {
+            let holder = pending.removeLast()
+            for user in uses.of(holder) {
+                _ = used.insert(user)
+                if user is DestroyValueInst || user is EndBorrowInst || user is DestroyAddrInst || user is DeallocStackInst {
+                    continue
+                }
+
+                if user is CopyValueInst || user is LoadBorrowInst {
+                    hold(user)
+                    continue
+                }
+
+                if user is LoadInst && holder is AllocStackInst {
+                    hold(user)
+                    continue
+                }
+
+                // Into a local slot, which then holds it; over what a slot held, nothing of it.
+                if let store = user as? StoreInst {
+                    if store.value === holder {
+                        guard let slot = store.address as? AllocStackInst else {
+                            return none
+                        }
+
+                        hold(slot)
+                        continue
+                    }
+
+                    if holder is AllocStackInst {
+                        continue
+                    }
+
+                    return none
+                }
+
+                if (user is ApplyInst || user is TryApplyInst) && !LendInlineArrays.keptBy(user, holder, summaries) {
+                    continue
+                }
+
+                if let branch = user as? BranchInst {
+                    var k = 0
+                    while k < branch.operands.count {
+                        if branch.operands[k] === holder {
+                            hold(branch.target.arguments[k])
+                        }
+
+                        k += 1
+                    }
+
+                    continue
+                }
+
+                guard let builtin = user as? BuiltinInst else {
+                    return none
+                }
+
+                if builtin.name == "fixed_restore" && change {
+                    continue
+                }
+
+                // Seen as unspecialised code's slice of its type parameter's values (#297): the same view.
+                if (builtin.name == "opaque_borrow_as" || builtin.name == "opaque_cast") && builtin.operands[0] === holder {
+                    hold(builtin)
+                    continue
+                }
+
+                // A slice of it, its bytes seen as another type's, or an element borrowed from it, holds it too.
+                if (builtin.name == "array_slice" || builtin.name == "array_get_borrowed" || builtin.name == "slice_reinterpret") && builtin.operands[0] === holder && !builtin.type.isTrivial {
+                    hold(builtin)
+                    continue
+                }
+
+                // A slot's slice changed where it is (a place's view alone may be).
+                if holder is AllocStackInst && builtin.operands[0] === holder && LendInlineArrays.onlyFirst(builtin, holder) && LendInlineArrays.inPlace(builtin.name, change) {
+                    if builtin.name == "array_get_borrowed" && !builtin.type.isTrivial {
+                        hold(builtin)
+                    }
+
+                    continue
+                }
+
+                if !Uses.consumes(builtin, holder) && !(holder is AllocStackInst) && PromoteToStack.borrowsOnly(builtin, holder) {
+                    continue
+                }
+
+                return none
+            }
+        }
+
+        // In a loop, a header made each time round is the same storage: no
+        // holder may carry one round to the next.
+        if !change && PromoteToStack.inLoop(view.block!) && held.contains(where: { h in h is SilArgument || h is AllocStackInst }) {
+            return none
+        }
+
+        return used
+    }
+
+    /// True when no operand of the builtin but its first is the holder.
+    static fn onlyFirst(_ builtin: BuiltinInst, _ holder: SilValue) -> Bool {
+        var k = 1
+        while k < builtin.operands.count {
+            if builtin.operands[k] === holder {
+                return false
+            }
+
+            k += 1
+        }
+
+        return true
+    }
+
+    /// Whether what the view is of lives through every use of what holds
+    /// it: along every path from the view, none of those uses comes after
+    /// one of its keepers ends — a borrow's end, a consuming use.
+    static fn alive(_ view: BuiltinInst, _ used: Set<SilInstruction>, _ keepers: SilValue[>..]) -> Bool {
+        fn ends(_ instruction: SilInstruction) -> Bool {
+            return keepers.contains(where: { keeper in
+                if let end = instruction as? EndBorrowInst {
+                    return end.borrowed === keeper
+                }
+
+                return SilEdit.holds(instruction.operands, keeper) && Uses.consumes(instruction, keeper)
+            })
+        }
+
+        // Each block, with whether a keeper has ended on the way into it.
+        var seenLive = Set<SilBlock>()
+        var seenEnded = Set<SilBlock>()
+        let viewBlock = view.block!
+        var pending: (block: SilBlock, start: Int, ended: Bool)[>..] = [(block: viewBlock, start: SilEdit.indexOf(viewBlock.instructions, view) + 1, ended: false)]
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            var ended = next.ended
+            var through = true
+            var i = next.start
+            while i < next.block.instructions.count {
+                let instruction = next.block.instructions[i]
+                // Back round to the view: a new one, which is checked as this is.
+                if instruction === view {
+                    through = false
+                    break
+                }
+
+                if ended && used.contains(instruction) {
+                    return false
+                }
+
+                if ends(instruction) {
+                    ended = true
+                }
+
+                i += 1
+            }
+
+            if !through {
+                continue
+            }
+
+            for successor in next.block.successors {
+                let added = ended ? seenEnded.insert(successor) : seenLive.insert(successor)
+                if added {
+                    pending.append((block: successor, start: 0, ended: ended))
+                }
+            }
+        }
+
+        return true
+    }
+}

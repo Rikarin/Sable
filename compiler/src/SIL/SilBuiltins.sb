@@ -1,0 +1,2298 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilModel.cs, its last part: SilBuiltins, the operations
+// 'builtin' may name and their signatures; and src/Sable.SIL/FloatFunctions.cs,
+// libm's functions as builtins, whose signatures the table holds.
+
+import Sable.Collections
+
+/// The operations 'builtin' may name: arithmetic, comparison and logic on
+/// the scalar types, the string and character operations the runtime
+/// provides, and the array operations. Integer arithmetic traps on
+/// overflow, as the language's safety promises; floating-point does not.
+///
+/// A builtin borrows its operands, except those its signature says it
+/// consumes — the element 'array_append' stores — and gives an owned
+/// result. The array operations work for any element type, so their
+/// signatures are worked out from the operands.
+public struct SilBuiltins {
+    /// What a builtin takes and gives.
+    public struct Signature {
+        public let operands: SilType[>..]
+        public let result: SilType
+
+        /// The operands the builtin takes ownership of.
+        public var consumed: Int[>..] = []
+
+        public init(_ operands: SilType[>..], _ result: SilType, consumed: Int[>..] = []) {
+            self.operands = operands
+            self.result = result
+            self.consumed = consumed
+        }
+    }
+
+    /// An 'array_literal' of numbers, Bools, Chars and strings, and of
+    /// structs and tuples of them, every one written as a literal: natively
+    /// a constant in read-only memory, made once and never counted (#265).
+    public static fn isConstantArray(_ literal: BuiltinInst) -> Bool {
+        guard literal.name == "array_literal", let array = literal.type as? ArrayType else {
+            return false
+        }
+
+        return SilBuiltins.isConstantElement(array.element) && literal.operands.allSatisfy({ SilBuiltins.isConstant($0) })
+    }
+
+    /// A type whose values a constant array may hold: one known all
+    /// through, with nothing to run when it goes.
+    public static fn isConstantElement(_ type: SilType) -> Bool {
+        if let structType = type as? StructType {
+            if structType.deinitFunction == none && !structType.isNoncopyable {
+                return structType.fields.count > 0 && structType.fields.allSatisfy({ SilBuiltins.isConstantElement($0.type) })
+            }
+        } else if let tuple = type as? TupleType {
+            return tuple.elements.count > 0 && tuple.elements.allSatisfy({ SilBuiltins.isConstantElement($0) })
+        }
+
+        return type == SilType.int || type == SilType.bool || type == SilType.char || type == SilType.f64 || type == SilType.f32 || type == SilType.string
+            || SilType.integerInfo(type) != none
+    }
+
+    static fn isConstant(_ value: SilValue) -> Bool {
+        if value is IntegerLiteralInst || value is FloatLiteralInst || value is StringLiteralInst {
+            return true
+        }
+
+        if value is StructInst || value is TupleInst {
+            return (value as! SilInstruction).operands.allSatisfy({ SilBuiltins.isConstant($0) })
+        }
+
+        return false
+    }
+
+    /// The library's calls into the runtime that are C functions and no
+    /// more: '@builtin("ipc_lock")' calls 'sable_ipc_lock', as it is, with
+    /// the operands it is given. Each is its result's kind, a colon, and
+    /// its parameters' — 'i' an 'int64_t' (an Int), 'w' an 'int32_t' (an
+    /// I32), 'b' a 'bool', 'p' a pointer (an Int, the address) and 'v'
+    /// nothing. Natively each is the call (LlvmEmitter); interpreted, what
+    /// the interpreter can do of it (SilInterpreter.Runtime.cs). In the
+    /// C#'s order, which its table is built in.
+    static let runtimeCallKinds: (name: String, kinds: String)[>..] = [
+        // Sable.Interop: descriptors and handles owned, closures given to C,
+        // libraries opened by path.
+        (name: "fd_close", kinds: "b:w"),
+        (name: "fd_duplicate", kinds: "w:w"),
+        (name: "handle_close", kinds: "b:p"),
+        (name: "handle_duplicate", kinds: "p:p"),
+        (name: "callback_begin", kinds: "i:ib"),
+        (name: "callback_end", kinds: "v:i"),
+        (name: "library_open", kinds: "p:pw"),
+        (name: "library_symbol", kinds: "b:ppp"),
+        (name: "library_close", kinds: "v:p"),
+        (name: "library_error", kinds: "p:"),
+        // Sable.Interop: plugins (#243), and the image a callable type is of.
+        (name: "plugin_load", kinds: "i:p"),
+        (name: "plugin_unload", kinds: "i:i"),
+        (name: "plugin_error", kinds: "p:"),
+        (name: "callable_image", kinds: "i:i"),
+        (name: "hot_apply", kinds: "i:p"),
+        // Sable.Core: an array over memory C owns, and its end.
+        (name: "array_foreign", kinds: "v:iiiiiii"),
+        (name: "array_foreign_end", kinds: "v:i"),
+        // Sable.Math.Tensors: a tensor lent as a DLPack capsule.
+        (name: "dlpack_export", kinds: "i:iiiiiiib"),
+        (name: "dlpack_delete", kinds: "v:ib"),
+        // Sable.IO and Sable.IO.Ipc: pipes, FIFOs, local sockets, shared
+        // memory, named semaphores and lock files; Sable.IO.Ports: serial ports.
+        (name: "ipc_pipe", kinds: "b:ip"),
+        (name: "ipc_handle_close", kinds: "v:i"),
+        (name: "ipc_fifo_make", kinds: "b:pii"),
+        (name: "ipc_fifo_open", kinds: "i:pib"),
+        (name: "ipc_directory", kinds: "i:bpi"),
+        (name: "ipc_local_listen", kinds: "i:piipib"),
+        (name: "ipc_local_share", kinds: "b:pipi"),
+        (name: "ipc_local_accept", kinds: "i:i"),
+        (name: "ipc_local_writer", kinds: "i:i"),
+        (name: "ipc_local_connect", kinds: "i:pii"),
+        (name: "ipc_local_peer", kinds: "i:ib"),
+        (name: "ipc_shared_open", kinds: "i:piibp"),
+        (name: "ipc_shared_remove", kinds: "b:pi"),
+        (name: "ipc_semaphore_open", kinds: "i:piib"),
+        (name: "ipc_semaphore_try", kinds: "i:i"),
+        (name: "ipc_semaphore_release", kinds: "b:ii"),
+        (name: "ipc_semaphore_close", kinds: "v:i"),
+        (name: "ipc_semaphore_remove", kinds: "b:pi"),
+        (name: "ipc_lock", kinds: "i:pi"),
+        (name: "ipc_serial_open", kinds: "b:piiiiiip"),
+        (name: "ipc_serial_configure", kinds: "i:iiiiii"),
+        (name: "ipc_serial_lines", kinds: "i:i"),
+        (name: "ipc_serial_set_line", kinds: "i:iib"),
+        (name: "ipc_serial_break", kinds: "i:ib"),
+        (name: "ipc_serial_discard", kinds: "i:ibb"),
+        (name: "ipc_serial_queued", kinds: "i:ib"),
+        (name: "ipc_serial_names", kinds: "i:pi"),
+        // Sable.Audio: the system's default output.
+        (name: "audio_output_open", kinds: "i:iii"),
+        (name: "audio_last_status", kinds: "i:"),
+        (name: "audio_output_write", kinds: "v:ipi"),
+        (name: "audio_output_queued", kinds: "i:i"),
+        (name: "audio_output_played", kinds: "i:i"),
+        (name: "audio_output_drain", kinds: "v:i"),
+        (name: "audio_output_close", kinds: "v:i"),
+        (name: "audio_input_open", kinds: "i:iii"),
+        (name: "audio_input_read", kinds: "i:ipi"),
+        (name: "audio_input_available", kinds: "i:i"),
+        (name: "audio_input_dropped", kinds: "i:i"),
+        (name: "audio_input_wait", kinds: "b:ii"),
+        (name: "audio_running", kinds: "b:i"),
+        // Sable.Net: raw sockets and ICMP, the system's ping, changes to its
+        // interfaces, its connections and its protocols' counters.
+        (name: "net_raw", kinds: "i:iib"),
+        (name: "net_icmp_error", kinds: "i:ippi"),
+        (name: "net_ping", kinds: "b:iiiiiibpip"),
+        (name: "net_changes_open", kinds: "i:"),
+        (name: "net_changes_event", kinds: "i:i"),
+        (name: "net_changes_drain", kinds: "v:i"),
+        (name: "net_changes_close", kinds: "v:i"),
+        (name: "net_connections", kinds: "i:i"),
+        (name: "net_connection", kinds: "i:ii"),
+        (name: "net_counters", kinds: "b:ip"),
+        // '#available' where the build's minimum does not settle it: whether
+        // the system running the program is at least major.minor.patch.
+        (name: "os_version_at_least", kinds: "b:iii"),
+        // Sable.Concurrency's TaskStatistics, and Sable.Diagnostics': a watch
+        // of the heap opened or closed, and whether a tool is tracing the
+        // program's events.
+        (name: "task_statistic", kinds: "i:i"),
+        (name: "heap_watch", kinds: "v:i"),
+        (name: "diagnostics_tracing", kinds: "b:"),
+    ]
+
+    /// The kinds of a runtime call's result and parameters
+    /// (runtimeCallKinds), or none for a builtin that is not one.
+    public static fn runtimeCall(_ name: String) -> (result: Char, parameters: String)? {
+        for call in SilBuiltins.runtimeCallKinds {
+            if call.name == name {
+                return (result: call.kinds.at(0), parameters: call.kinds.slice(from: 2, to: call.kinds.count))
+            }
+        }
+
+        return none
+    }
+
+    /// The runtime calls, by name.
+    public static var runtimeCalls: String[>..] {
+        get {
+            var names: String[>..] = []
+            for call in SilBuiltins.runtimeCallKinds {
+                names.append(call.name)
+            }
+
+            return names
+        }
+    }
+
+    static fn runtimeCallType(_ kind: Char) -> SilType {
+        match kind {
+            case 'v' => return SilType.unit
+            case 'b' => return SilType.bool
+            case 'w' => return SilType.i32
+            default  => return SilType.int
+        }
+    }
+
+    static let table: Dictionary<String, Signature> = SilBuiltins.build()
+
+    /// The names whose signature depends on the element type of the array
+    /// they work on. Those that read elements, or write one in place, work
+    /// on a slice ('[T:]') as on an array; those that change the count work
+    /// on an array alone.
+    public static let arrayOperations: String[>..] = [
+        "array_empty", "array_count", "array_get", "array_get_borrowed", "array_get_in_bounds", "array_append", "array_set_unique", "array_element_addr", "array_element_addr_unique",
+        "array_make_unique", "array_set", "array_remove_last", "array_clear", "array_truncate", "array_slice", "array_slice_borrowed", "slice_of", "slice_of_borrowed", "array_of_slice",
+        "slice_of_take", "array_of_slice_take", "array_capacity", "array_reserve", "array_rotate", "array_store_slice", "array_lend_range", "array_return_range", "slice_lend_range",
+        "slice_return_range", "array_append_utf8", "array_append_repeating", "array_append_holes", "array_take", "array_append_all", "array_mismatch", "array_shares", "array_init_once",
+        "region_alloc", "fixed_repeating", "fixed_lend", "fixed_lend_slice", "fixed_lend_mut", "fixed_lend_mut_copy", "fixed_restore",
+    ]
+
+    /// The prefix of the wrapping forms of integer arithmetic
+    /// ('wrapping_add_Int'), which never trap: see WrappingArithmetic.
+    public static let wrappingPrefix: String = "wrapping_"
+
+    /// Whether two values of the type are equal exactly when their bits
+    /// are: no float is (NaN, and zero's two signs).
+    public static fn comparesByBits(_ type: SilType) -> Bool => SilType.integerInfo(type) != none || type == SilType.bool || type == SilType.char
+
+    /// What 'blackBox(value)' lowers to: an address the optimiser knows
+    /// nothing of the use of (SilGen's BlackBox).
+    public static let blackBox: String = "black_box"
+
+    /// A builtin with fixed operand types, by name.
+    public static fn find(_ name: String) -> Signature? => SilBuiltins.table[name]
+
+    static fn ints(_ count: Int) -> SilType[>..] => SilType[>..](repeating: SilType.int, count: count)
+
+    static fn range(_ count: Int) -> Int[>..] {
+        var all: Int[>..] = []
+        for i in 0..<count {
+            all.append(i)
+        }
+
+        return all
+    }
+
+    static fn isInt(_ type: SilType) -> Bool => type == SilType.int
+
+    /// The signature of a builtin applied to operands of these types, or
+    /// none when it does not apply. 'array_empty' takes nothing, so its
+    /// element type comes from the result it is declared to give.
+    public static fn resolve(_ name: String, _ operands: SilType[>..], _ result: SilType? = none) -> Signature? {
+        if let fixedSignature = SilBuiltins.table[name] {
+            return fixedSignature
+        }
+
+        if SimdBuiltins.isSimd(name) {
+            return SimdBuiltins.resolve(name, operands, result)
+        }
+
+        let count = operands.count
+
+        // A slice's bytes seen as another plain type's (Array+Views.sb): the
+        // same buffer, retained for the view, the run's start and count
+        // measured in the second stride, which the first's bytes must be a
+        // whole number of, from a multiple of it, or it traps. The element
+        // is the view's own, which only the result says.
+        if name == "slice_reinterpret" {
+            if count == 3 && operands[0] is SliceType && SilBuiltins.isInt(operands[1]) && SilBuiltins.isInt(operands[2]), let view = result as? SliceType {
+                return Signature([operands[0], SilType.int, SilType.int], view)
+            }
+
+            return none
+        }
+
+        // The empty array, slice or bounded inline array ('T[..k]' holding none).
+        if name == "array_empty" {
+            if count == 0, let empty = result {
+                if empty is ArrayType || empty is SliceType {
+                    return Signature([], empty)
+                }
+
+                if let inline = empty as? FixedArrayType, inline.isBounded {
+                    return Signature([], empty)
+                }
+            }
+
+            return none
+        }
+
+        // '[0, 7, 14]': an array of its elements, each a literal of the
+        // element type — natively a constant, never counted, which copy on
+        // write copies before it is changed (#265). An inline one holds them
+        // where it is: a fixed one exactly its count, a bounded one up to it.
+        if name == "array_literal" || name == "array_literal_stack" {
+            if let literal = result as? ArrayType, count > 0, operands.allSatisfy({ $0 == literal.element }) {
+                return Signature(operands, literal, consumed: SilBuiltins.range(count))
+            }
+
+            if let inline = result as? FixedArrayType, name == "array_literal", (inline.isBounded ? count <= inline.count : count == inline.count), operands.allSatisfy({ $0 == inline.element }) {
+                return Signature(operands, inline, consumed: SilBuiltins.range(count))
+            }
+
+            return none
+        }
+
+        // 'T[k](repeating: v)': k copies of the element, borrowed.
+        if name == "fixed_repeating" {
+            if let repeated = result as? FixedArrayType, !repeated.isBounded, count == 1, operands[0] == repeated.element {
+                return Signature([operands[0]], repeated)
+            }
+
+            return none
+        }
+
+        // An inline array lent whole as a slice for as long as the slice is
+        // used — the slice a view of its storage, nothing copied — where
+        // nothing can keep the slice longer: what 'slice_of' and
+        // 'array_slice' of one become where LendInlineArrays proves it
+        // (docs/02 §2.5). 'fixed_lend' views a value, borrowed for the
+        // slice's life; 'fixed_lend_slice' the range [from, to) of one.
+        if name == "fixed_lend" {
+            if count == 1, let lent = operands[0] as? FixedArrayType {
+                return Signature([lent], SliceType(lent.element))
+            }
+
+            return none
+        }
+
+        if name == "fixed_lend_slice" {
+            if count == 3, let lentRange = operands[0] as? FixedArrayType, SilBuiltins.isInt(operands[1]), SilBuiltins.isInt(operands[2]) {
+                return Signature([lentRange, SilType.int, SilType.int], SliceType(lentRange.element))
+            }
+
+            return none
+        }
+
+        // The array at an address lent whole for a mutating member of
+        // 'Element[:]' to change in place (docs/02's "lends itself whole"),
+        // and the slice given back after the call: 'fixed_restore' stores
+        // its elements over the array's when the callee replaced the view —
+        // a slice of the same count, or a trap — and is nothing when it did
+        // not. 'fixed_lend_mut' views the storage itself where
+        // LendInlineArrays proves the slice goes nowhere; otherwise
+        // ('fixed_lend_mut_copy', the default) its elements are copied out.
+        // Given positions [from, to) after the place — 'f(&xs[1..<3])' —
+        // each is of that range alone, checked against the count (#355).
+        if name == "fixed_lend_mut" || name == "fixed_lend_mut_copy" {
+            if let place = SilBuiltins.fixedAt(operands, 0) {
+                if count == 1 {
+                    return Signature([operands[0]], SliceType(place.element))
+                }
+
+                if count == 3 && SilBuiltins.isInt(operands[1]) && SilBuiltins.isInt(operands[2]) {
+                    return Signature([operands[0], SilType.int, SilType.int], SliceType(place.element))
+                }
+            }
+
+            return none
+        }
+
+        if name == "fixed_restore" {
+            if let restored = SilBuiltins.fixedAt(operands, 0) {
+                if count == 2, let back = operands[1] as? SliceType, back.element == restored.element {
+                    return Signature([operands[0], back], SilType.unit, consumed: [1])
+                }
+
+                if count == 4, SilBuiltins.isInt(operands[1]), SilBuiltins.isInt(operands[2]), let backRange = operands[3] as? SliceType, backRange.element == restored.element {
+                    return Signature([operands[0], SilType.int, SilType.int, backRange], SilType.unit, consumed: [3])
+                }
+            }
+
+            return none
+        }
+
+        if name.hasPrefix("inline_") {
+            return SilBuiltins.inlineSignature(name, operands, result)
+        }
+
+        // Tasks: spawned, given a body and the task object (which the runtime
+        // then holds), a priority (-1: inherited) and whether detached;
+        // waited for, yielded to, given a cancellation handler and its context.
+        let functionThenClass = count >= 2 && operands[0] is FunctionType && operands[1] is ClassType
+        match name {
+            case "task_spawn" => {
+                if count == 4 && functionThenClass && SilBuiltins.isInt(operands[2]) && operands[3] == SilType.bool {
+                    return Signature(operands, SilType.int, consumed: [1])
+                }
+            }
+            case "task_handler_push" => {
+                if count == 2 && functionThenClass {
+                    return Signature(operands, SilType.unit, consumed: [1])
+                }
+            }
+            // Work run on the blocking pool while the task waits: a function
+            // and the object it is given, borrowed.
+            case "task_blocking" => {
+                if count == 2 && functionThenClass {
+                    return Signature(operands, SilType.unit)
+                }
+            }
+            // A thread, or a loop several share, given its work; a value of a
+            // thread's or a task's given what destroys it: a function and the
+            // object it is given, which the runtime then holds, and integers.
+            case "thread_start", "thread_loop" => {
+                if count == 3 && functionThenClass && SilBuiltins.isInt(operands[2]) {
+                    return Signature(operands, SilType.unit, consumed: [1])
+                }
+            }
+            case "thread_local_set", "task_local_push" => {
+                if count == 4 && functionThenClass && SilBuiltins.isInt(operands[2]) && SilBuiltins.isInt(operands[3]) {
+                    return Signature(operands, SilType.unit, consumed: [1])
+                }
+            }
+            case "task_wait", "task_release", "task_cancel" => {
+                if count == 1 && SilBuiltins.isInt(operands[0]) {
+                    return Signature([SilType.int], SilType.unit)
+                }
+            }
+            // Off the run queue for at least this many nanoseconds, while the other tasks run.
+            case "task_sleep" => {
+                if count == 1 && SilBuiltins.isInt(operands[0]) {
+                    return Signature([SilType.int], SilType.unit)
+                }
+            }
+            case "task_yield", "task_drain" => {
+                if count == 0 {
+                    return Signature([], SilType.unit)
+                }
+            }
+            // The context a closure made with none is called with: what a
+            // call of its code made directly passes (Simplify's DirectCalls).
+            case "no_context" => {
+                if count == 0 {
+                    return Signature([], SilType.object)
+                }
+            }
+            // A call site's callee counted, in a build that profiles its
+            // calls (CallProfile.cs): the site's number, and the function or
+            // closure.
+            case "profile_count" => {
+                if count == 2 && SilBuiltins.isInt(operands[0]) && (operands[1] is FunctionType || operands[1] is ThickFunctionType) {
+                    return Signature(operands, SilType.unit)
+                }
+            }
+            // Whether a function value, or a closure's code, is the function:
+            // the test of a guess a profile made (CallProfile.cs).
+            case "function_is" => {
+                if count == 2 && (operands[0] is FunctionType || operands[0] is ThickFunctionType) && operands[1] is FunctionType {
+                    return Signature(operands, SilType.bool)
+                }
+            }
+            // A closure's context, copied: what its code is called with when
+            // it is called directly; or borrowed for as long as the closure
+            // is: what a copy of a function made for a closure it is given
+            // calls its code with (SpecialiseClosures).
+            case "closure_context", "closure_context_borrowed" => {
+                if count == 1 && operands[0] is ThickFunctionType {
+                    return Signature(operands, SilType.object)
+                }
+            }
+            default => {
+                // A block ran, for 'sable test --coverage' (Coverage.cs): its counter's number.
+                if name == Coverage.builtin && count == 1 && SilBuiltins.isInt(operands[0]) {
+                    return Signature([SilType.int], SilType.unit)
+                }
+            }
+        }
+
+        // Strings joined end to end in one allocation: an interpolation, or 'a + b + c'.
+        if name == "string_concat_many" {
+            if count >= 2 && operands.allSatisfy({ $0 == SilType.string }) {
+                return Signature(operands, SilType.string)
+            }
+
+            return none
+        }
+
+        if let metadata = SilBuiltins.metadataSignature(name, operands, result) {
+            return metadata
+        }
+
+        // Whether the object the address holds is referred to from there
+        // alone, and may be changed in place: an existential's box, before
+        // a write through it (copy on write). Or of a struct that holds the
+        // object and nothing else: a '@builtin' of the library's, on a value
+        // that copies on write. An array's buffer too, alone or as such a
+        // struct's one field, which an empty array has none of: unique.
+        if name == "ref_is_unique" {
+            if count == 1, let address = operands[0] as? AddressType {
+                let pointee = address.pointee
+                var unique = pointee is ClassType || pointee is ArrayType || pointee == SilType.regionType
+                if let holder = pointee as? StructType, holder.fields.count == 1 {
+                    unique = holder.fields[0].type is ClassType || holder.fields[0].type is ArrayType
+                }
+
+                if unique {
+                    return Signature([operands[0]], SilType.bool)
+                }
+            }
+
+            return none
+        }
+
+        // A value crossing from one task to another — a task's result, an
+        // actor call's argument or result: every object it holds shared,
+        // counted atomically from then on (runtime/tasks.c's sable_share).
+        if name == "share" {
+            return count == 1 ? Signature([operands[0]], SilType.unit) : none
+        }
+
+        // A value about to be put in an object, or an array's or a box's in
+        // the slot at an address, or what the storage inside it holds now:
+        // shared if the object is. And into a global: if threads were
+        // started (ShareStores). What a box holds is of the type its
+        // metadata says.
+        if name == "share_into_at" && count == 3 && operands[0] is AddressType && operands[1] is AddressType && operands[2] == SilType.metadata {
+            return Signature(operands, SilType.unit)
+        }
+
+        if name == "share_into" || name == "share_into_at" {
+            if count == 2 && (operands[0] is ClassType || operands[0] is AddressType) && (name == "share_into" || operands[1] is AddressType) {
+                return Signature([operands[0], operands[1]], SilType.unit)
+            }
+
+            return none
+        }
+
+        if name == "share_global" || name == "share_global_at" {
+            if count == 1 && (name == "share_global" || operands[0] is AddressType) {
+                return Signature([operands[0]], SilType.unit)
+            }
+
+            return none
+        }
+
+        // An object whose initialiser threw, on its way out: it was never
+        // made, so no deinit of its runs when it goes, though the fields
+        // set so far are destroyed as ever.
+        if name == "object_unmade" {
+            return count == 1 && operands[0] is ClassType ? Signature([operands[0]], SilType.unit) : none
+        }
+
+        // A value at a raw address: copied out (raw_load, its alignment the
+        // type's; raw_load_unaligned, any), moved out, leaving the memory
+        // uninitialised (raw_take), or moved in, to memory that holds none
+        // (raw_init). What type is the declaration's: the result, or the
+        // value given.
+        if name == "raw_load" || name == "raw_load_unaligned" || name == "raw_take" {
+            if count == 1 && SilBuiltins.isInt(operands[0]), let loaded = result, loaded != SilType.unit {
+                return Signature([SilType.int], loaded)
+            }
+
+            return none
+        }
+
+        if name == "raw_init" || name == "raw_init_unaligned" {
+            return count == 2 && SilBuiltins.isInt(operands[0]) ? Signature([SilType.int, operands[1]], SilType.unit, consumed: [1]) : none
+        }
+
+        // An address, as an integer: an actor's executor, as a hop names it.
+        if name == "address_to_int" {
+            return count == 1 && operands[0] is AddressType ? Signature([operands[0]], SilType.int) : none
+        }
+
+        // Where a value's storage is, or an array's elements (made the only
+        // reference to them), or a slice's, for C; and the end of what is
+        // done there, after which the storage may hold anything. What a
+        // function's C entry is at (SilGen.Foreign.cs).
+        if name == "address_begin" || name == "address_end" {
+            return count == 1 && operands[0] is AddressType ? Signature([operands[0]], name == "address_end" ? SilType.unit : SilType.int) : none
+        }
+
+        if name == "array_address" {
+            if count == 1, let address = operands[0] as? AddressType, address.pointee is SliceType {
+                return Signature([operands[0]], SilType.int)
+            }
+
+            return none
+        }
+
+        if name == "slice_address" || name == "slice_end" {
+            return count == 1 && operands[0] is SliceType ? Signature([operands[0]], name == "slice_end" ? SilType.unit : SilType.int) : none
+        }
+
+        // A value's ownership ended with nothing released: what it is of is
+        // another's to release (SilGen.Foreign.cs).
+        if name == "forget" {
+            return count == 1 ? Signature([operands[0]], SilType.unit, consumed: [0]) : none
+        }
+
+        // An enum's payload, borrowed out of it by a 'switch_enum', made the
+        // caller's own as the enum it was in ends with nothing released: a
+        // move-only value moved out of an optional (#344).
+        if name == "enum_take_payload" {
+            return count == 2 && operands[1] is EnumType ? Signature([operands[0], operands[1]], operands[0], consumed: [1]) : none
+        }
+
+        if name == "c_address" {
+            return count == 1 && operands[0] is FunctionType ? Signature([operands[0]], SilType.int) : none
+        }
+
+        // 'blackBox(value)': a slot the optimiser must assume is read and
+        // written, for a benchmark's work to be kept.
+        if name == SilBuiltins.blackBox {
+            return count == 1 && operands[0] is AddressType ? Signature([operands[0]], SilType.unit) : none
+        }
+
+        // '@immortal static let': every object the value holds made
+        // immortal — never counted, never released, and no leak.
+        if name == "make_immortal" {
+            return count == 1 ? Signature([operands[0]], SilType.unit) : none
+        }
+
+        // 'ObjectIdentity(object)': where the object is, as an Int (#578).
+        if name == "object_address" {
+            return count == 1 && operands[0] is ClassType ? Signature([operands[0]], SilType.int) : none
+        }
+
+        // 'a === b': whether two references are to the one object.
+        if name == "ref_identical" {
+            return count == 2 && operands[0] is ClassType && operands[1] is ClassType ? Signature([operands[0], operands[1]], SilType.bool) : none
+        }
+
+        // 'x is Named', 'x is A & B': whether the object's class, or a
+        // superclass, conforms to each protocol named — the conformance
+        // registry (docs/06 §6.2). 'x is Dog': whether the object is of the
+        // class named, or a subclass of it.
+        if name.hasPrefix("class_conforms:") || name.hasPrefix("class_is:") {
+            return count == 1 && operands[0] is ClassType ? Signature([operands[0]], SilType.bool) : none
+        }
+
+        // The dynamic exclusivity markers (docs/02 §2.3): an access to
+        // storage begins, read or modify, and ends — a conflict with one in
+        // progress traps.
+        if SharedStorage.isMarker(name) {
+            return count == 1 && operands[0] is AddressType ? Signature([operands[0]], SilType.unit) : none
+        }
+
+        // Room for a value in a region: its address, which the caller initialises.
+        if name == "region_alloc" {
+            if count == 1 && operands[0] == SilType.regionType, let room = result as? AddressType {
+                return Signature([SilType.regionType], room)
+            }
+
+            return none
+        }
+
+        return SilBuiltins.arraySignature(name, operands)
+    }
+
+    /// The inline array at an address that is the operand: what the
+    /// 'fixed_lend_mut' family is given.
+    static fn fixedAt(_ operands: SilType[>..], _ index: Int) -> FixedArrayType? {
+        if index < operands.count, let address = operands[index] as? AddressType {
+            return address.pointee as? FixedArrayType
+        }
+
+        return none
+    }
+
+    /// An array's or a slice's element; with 'arrayOnly', an array's.
+    static fn element(_ operands: SilType[>..], _ index: Int, _ address: Bool, arrayOnly: Bool = false) -> SilType? {
+        if index >= operands.count {
+            return none
+        }
+
+        var type: SilType? = operands[index]
+        if address {
+            type = (operands[index] as? AddressType)?.pointee
+        }
+
+        if arrayOnly {
+            return (type as? ArrayType)?.element
+        }
+
+        return ArrayType.elementOf(type)
+    }
+
+    /// An array that grows within room of its own: a growable one, or a
+    /// bounded inline one ('T[..k]'), whose bound is checked first.
+    static fn growing(_ operands: SilType[>..], _ address: Bool) -> SilType? {
+        if operands.isEmpty {
+            return none
+        }
+
+        var type: SilType? = operands[0]
+        if address {
+            type = (operands[0] as? AddressType)?.pointee
+        }
+
+        if let array = type as? ArrayType {
+            return array.element
+        }
+
+        if let bounded = type as? FixedArrayType, bounded.isBounded {
+            return bounded.element
+        }
+
+        return none
+    }
+
+    /// The array operations: the last switch of the C#'s Resolve.
+    static fn arraySignature(_ name: String, _ operands: SilType[>..]) -> Signature? {
+        let count = operands.count
+        match name {
+            case "array_count" => {
+                if SilBuiltins.element(operands, 0, false) != none {
+                    return Signature([operands[0]], SilType.int)
+                }
+            }
+
+            // A borrowed read leaves the element where it is: no copy, for
+            // as long as the array it is in is alive and unchanged. In
+            // bounds: an 'array_get' whose index its caller has checked
+            // (SilGen's ApplyBuiltin makes it one, marked so), for the
+            // library alone.
+            case "array_get", "array_get_borrowed", "array_get_in_bounds" => {
+                if let element = SilBuiltins.element(operands, 0, false) {
+                    return Signature([operands[0], SilType.int], element)
+                }
+            }
+
+            case "array_append" => {
+                if let element = SilBuiltins.growing(operands, true) {
+                    return Signature([operands[0], element], SilType.unit, consumed: [1])
+                }
+            }
+
+            // In place, on an array already made the only reference to its buffer.
+            case "array_set", "array_set_unique" => {
+                if let element = SilBuiltins.element(operands, 0, true) {
+                    return Signature([operands[0], SilType.int, element], SilType.unit, consumed: [2])
+                }
+            }
+
+            // An element that holds none set once, in place, in a buffer its
+            // holder alone writes (OnceSlots): the buffer neither copied nor
+            // made unique, the value shared as the buffer is.
+            case "array_init_once" => {
+                if let element = SilBuiltins.element(operands, 0, false) {
+                    return Signature([operands[0], SilType.int, element], SilType.unit, consumed: [2])
+                }
+            }
+
+            case "array_make_unique" => {
+                if SilBuiltins.element(operands, 0, true) != none {
+                    return Signature([operands[0]], SilType.unit)
+                }
+            }
+
+            // Where an element is, to pass inout ('bump(&values[0])'): the
+            // array made the only reference to its buffer, the index
+            // checked. Good until the array next changes, which the access
+            // to it, for the length of the call, rules out.
+            case "array_element_addr", "array_element_addr_unique" => {
+                if let element = SilBuiltins.element(operands, 0, true) {
+                    return Signature([operands[0], SilType.int], SilType.address(element))
+                }
+            }
+
+            case "array_remove_last" => {
+                if let element = SilBuiltins.growing(operands, true) {
+                    return Signature([operands[0]], element)
+                }
+            }
+
+            case "array_clear" => {
+                if SilBuiltins.growing(operands, true) != none {
+                    return Signature([operands[0]], SilType.unit)
+                }
+            }
+
+            // How many elements the buffer has room for, before an append
+            // must grow it; an inline array's bound.
+            case "array_capacity" => {
+                if SilBuiltins.growing(operands, false) != none || count == 1 && operands[0] is FixedArrayType {
+                    return Signature([operands[0]], SilType.int)
+                }
+            }
+
+            // Room for at least so many elements in all, the array made the
+            // only reference to its buffer.
+            case "array_reserve" => {
+                if SilBuiltins.element(operands, 0, true, arrayOnly: true) != none {
+                    return Signature([operands[0], SilType.int], SilType.unit)
+                }
+            }
+
+            // The first so many elements kept and the rest destroyed, the
+            // buffer and its room kept: the array made the only reference to it.
+            case "array_truncate" => {
+                if SilBuiltins.growing(operands, true) != none {
+                    return Signature([operands[0], SilType.int], SilType.unit)
+                }
+            }
+
+            // So many copies of the element, borrowed, added at the end at
+            // once: a negative count traps.
+            case "array_append_repeating" => {
+                if let repeated = SilBuiltins.element(operands, 0, true, arrayOnly: true) {
+                    return Signature([operands[0], repeated, SilType.int], SilType.unit)
+                }
+            }
+
+            // So many holes added at the end at once: elements that are not
+            // there, which destroying or copying the array passes over as it
+            // does an object's field not set yet. One is written as any
+            // element is, and read by no one before. A negative count traps.
+            case "array_append_holes" => {
+                if SilBuiltins.element(operands, 0, true, arrayOnly: true) != none {
+                    return Signature([operands[0], SilType.int], SilType.unit)
+                }
+            }
+
+            // An element moved out, a hole left where it was.
+            case "array_take" => {
+                if let taken = SilBuiltins.element(operands, 0, true, arrayOnly: true) {
+                    return Signature([operands[0], SilType.int], taken)
+                }
+            }
+
+            // A slice's elements copied to the end at once.
+            case "array_append_all" => {
+                if let appended = SilBuiltins.element(operands, 0, true, arrayOnly: true) {
+                    return Signature([operands[0], SliceType(appended)], SilType.unit)
+                }
+            }
+
+            // A string's UTF-8 bytes added at the end of a byte array at once.
+            case "array_append_utf8" => {
+                if let bytes = SilBuiltins.element(operands, 0, true, arrayOnly: true), bytes == SilType.u8, count == 4, operands[1] == SilType.string {
+                    return Signature([operands[0], SilType.string, SilType.int, SilType.int], SilType.unit)
+                }
+            }
+
+            // Where two arrays, or slices, first differ, or the shorter's
+            // count where they do not, when the element's '==' compares its
+            // bits (an integer's, a Bool's, a Char's): the bytes compared, a
+            // vector at a time. -1 for any other element, which only its
+            // '==' compares.
+            case "array_mismatch" => {
+                if let compared = SilBuiltins.element(operands, 0, false), count == 2, SilBuiltins.element(operands, 1, false) == compared {
+                    return Signature([operands[0], operands[1]], SilType.int)
+                }
+            }
+
+            // Whether two arrays, or slices, are the same elements of one buffer.
+            case "array_shares" => {
+                if let shared = SilBuiltins.element(operands, 0, false), count == 2, SilBuiltins.element(operands, 1, false) == shared {
+                    return Signature([operands[0], operands[1]], SilType.bool)
+                }
+            }
+
+            // The elements [from, to) of an array or a slice rotated left by
+            // the third operand, in place: moved, not copied, so no element
+            // is retained or released. The range is checked, as a slice's.
+            case "array_rotate" => {
+                if SilBuiltins.element(operands, 0, true) != none {
+                    return Signature([operands[0], SilType.int, SilType.int, SilType.int], SilType.unit)
+                }
+            }
+
+            // The elements of a slice stored over [from, to) of an array or
+            // a slice, where it is: as many as the range has, or a trap. A
+            // slice that is still the view of that range is the elements
+            // already there, and is not stored. What 'f(&xs[1..<3])' writes
+            // back, and 'xs[1..<3] = s' of an array that does not grow.
+            case "array_store_slice" => {
+                if let element = SilBuiltins.element(operands, 0, true) {
+                    return Signature([operands[0], SilType.int, SilType.int, SliceType(element)], SilType.unit)
+                }
+            }
+
+            // 'f(&xs[1..<3])': the array, made the only reference to its
+            // buffer, lent as a view of [from, to) — the range checked —
+            // whose reference to the buffer is the array's own for the
+            // call, so that a write through it changes the array where it
+            // is; and the slice the call gives back, the array's reference
+            // again while it is still the view, else stored over the range,
+            // of its count or a trap, and let go.
+            case "array_lend_range" => {
+                if let element = SilBuiltins.element(operands, 0, true, arrayOnly: true) {
+                    return Signature([operands[0], SilType.int, SilType.int], SliceType(element))
+                }
+            }
+
+            case "array_return_range" => {
+                if let element = SilBuiltins.element(operands, 0, true, arrayOnly: true) {
+                    return Signature([operands[0], SilType.int, SilType.int, SliceType(element)], SilType.unit, consumed: [3])
+                }
+            }
+
+            // 'f(&slice[1..<3])': the same, of a slice in a place — the
+            // slice made the only reference to its buffer, and lent — the
+            // lenders the buffer had before kept in the Int slot of the last
+            // operand, which the return is given.
+            case "slice_lend_range" => {
+                if count > 0, let address = operands[0] as? AddressType, let lentSlice = address.pointee as? SliceType {
+                    return Signature([operands[0], SilType.int, SilType.int, SilType.address(SilType.int)], lentSlice)
+                }
+            }
+
+            case "slice_return_range" => {
+                if count > 0, let address = operands[0] as? AddressType, let returnedSlice = address.pointee as? SliceType {
+                    return Signature([operands[0], SilType.int, SilType.int, SilType.int, returnedSlice], SilType.unit, consumed: [4])
+                }
+            }
+
+            // Elements [from, to) of an array or a slice, as a slice: a view
+            // that shares the buffer, the range checked against the count.
+            // 'array_slice_borrowed' is the same, borrowed from what it is
+            // of rather than holding its buffer.
+            case "array_slice", "array_slice_borrowed" => {
+                if let element = SilBuiltins.element(operands, 0, false) {
+                    return Signature([operands[0], SilType.int, SilType.int], SliceType(element))
+                }
+            }
+
+            // The whole of an array, as a slice: 'sum(xs)' of a
+            // 'sum(_: Int[:])'. 'slice_of_borrowed' is the same, borrowed
+            // from the array rather than holding its buffer. Of an inline
+            // array, the default is its elements copied out into a buffer
+            // the slice is the whole of; where nothing keeps the slice,
+            // LendInlineArrays makes it a lend instead.
+            case "slice_of", "slice_of_borrowed" => {
+                var element = SilBuiltins.element(operands, 0, false, arrayOnly: true)
+                if element == none && count > 0, let inline = operands[0] as? FixedArrayType {
+                    element = inline.element
+                }
+
+                if let viewed = element {
+                    return Signature([operands[0]], SliceType(viewed))
+                }
+            }
+
+            // A slice as an array again: its buffer, when the slice is the
+            // whole of it, else a copy of its run. What a mutating member of
+            // 'Element[:]' hands back to the array it was called on, and
+            // 'toArray()'; an array, as a member of 'Element[:]' sees one, is
+            // the whole of its buffer.
+            case "array_of_slice" => {
+                if let element = SilBuiltins.element(operands, 0, false) {
+                    return Signature([operands[0]], ArrayType(element))
+                }
+            }
+
+            // An array, made the only reference to its buffer, moved into a
+            // view of the whole of it, and the view moved back: what an
+            // array's place passed to a mutating member of 'Element[:]' is
+            // for the call, the buffer neither retained nor released. Back,
+            // a view no longer the whole of its buffer is copied out.
+            case "slice_of_take" => {
+                if let element = SilBuiltins.element(operands, 0, false, arrayOnly: true) {
+                    return Signature([operands[0]], SliceType(element), consumed: [0])
+                }
+            }
+
+            case "array_of_slice_take" => {
+                if count == 1, let slice = operands[0] as? SliceType {
+                    return Signature([operands[0]], ArrayType(slice.element), consumed: [0])
+                }
+            }
+
+            default => return none
+        }
+
+        return none
+    }
+
+    public static var names: String[>..] {
+        get {
+            var all: String[>..] = []
+            for (key, _) in SilBuiltins.table {
+                all.append(key)
+            }
+
+            for name in SilBuiltins.arrayOperations {
+                all.append(name)
+            }
+
+            let more: String[>..] = [
+                "access_begin_read", "access_begin_modify", "access_end", "access_check_read", "access_check_modify", "task_spawn", "task_wait", "task_release", "task_cancel",
+                "task_yield", "task_sleep", "task_drain", "task_handler_push", "task_blocking", "thread_start", "thread_loop", "thread_local_set", "task_local_push", "no_context",
+                "profile_count", "function_is", "closure_context", "closure_context_borrowed", "object_unmade", Coverage.builtin,
+            ]
+            for name in more {
+                all.append(name)
+            }
+
+            return all
+        }
+    }
+
+    /// True of a builtin that runs code of the program's — a loop's work, a
+    /// thread-local's deinit — or waits for another thread that has: what
+    /// that code changes is anything it could reach.
+    public static fn runsWork(_ name: String) -> Bool {
+        match name {
+            case "thread_start", "thread_loop", "thread_join", "thread_park", "thread_block_wait", "thread_local_set", "thread_local_free", "task_local_push", "task_local_pop" => return true
+            default                                                                                                                                                             => return false
+        }
+    }
+
+    static fn pointee(_ type: SilType?) -> SilType? => (type as? InlinePointerType)?.pointee
+
+    static fn isInline(_ type: SilType?) -> Bool {
+        if let structType = type as? StructType {
+            return structType.isInline
+        }
+
+        return false
+    }
+
+    /// The element of an inline array, as a pointer to one: a struct's
+    /// view, or a scalar's place.
+    static fn elementPointer(_ array: SilType?) -> SilType? {
+        if let inlineArray = SilBuiltins.pointee(array) as? InlineArrayType {
+            return InlinePointerType(inlineArray.element)
+        }
+
+        return none
+    }
+
+    /// Whether two types, either of which may be missing, are equal: the
+    /// C#'s '==' of two SilType?s.
+    static fn same(_ a: SilType?, _ b: SilType?) -> Bool {
+        if let x = a, let y = b {
+            return x == y
+        }
+
+        return a == none && b == none
+    }
+
+    /// The inline-layout operations (docs/02 §2.5). Blocks are counted and
+    /// copied on write; everything inside one is reached through a pointer
+    /// — 'inline_base' to read, 'inline_unique' to write — and those that
+    /// change its size take the address it is held at.
+    static fn inlineSignature(_ name: String, _ operands: SilType[>..], _ result: SilType?) -> Signature? {
+        fn operand(_ i: Int) -> SilType? {
+            return i < operands.count ? operands[i] : none
+        }
+
+        let rootSlot = (operand(0) as? AddressType)?.pointee
+        let bytes = ArrayType(SilType.u8)
+
+        let fieldPrefix = "inline_field."
+        if name.hasPrefix(fieldPrefix) {
+            if let field = name.slice(from: fieldPrefix.count, to: name.count).toInt(), field >= 0 {
+                if let owner = SilBuiltins.pointee(operand(0)) as? StructType, owner.isInline, field < owner.fields.count {
+                    return Signature([operands[0]], InlinePointerType(owner.fields[field].type))
+                }
+
+                return none
+            }
+        }
+
+        match name {
+            case "inline_new", "inline_new_stack" => {
+                if operands.isEmpty && SilBuiltins.isInline(result) {
+                    return Signature([], result!)
+                }
+            }
+            case "inline_base" => {
+                if SilBuiltins.isInline(operand(0)) {
+                    return Signature([operands[0]], InlinePointerType(operands[0]))
+                }
+            }
+            case "inline_unique" => {
+                if SilBuiltins.isInline(rootSlot) {
+                    return Signature([operands[0]], InlinePointerType(rootSlot!))
+                }
+            }
+            case "inline_copy" => {
+                if SilBuiltins.isInline(SilBuiltins.pointee(operand(0))) {
+                    return Signature([operands[0]], SilBuiltins.pointee(operands[0])!)
+                }
+            }
+            case "inline_load" => {
+                if InlineLayout.scalar(SilBuiltins.pointee(operand(0)) ?? SilType.unit) != none {
+                    return Signature([operands[0]], SilBuiltins.pointee(operands[0])!)
+                }
+            }
+            case "inline_store" => {
+                if operands.count == 2 && SilBuiltins.same(SilBuiltins.pointee(operand(0)), operand(1)) && InlineLayout.scalar(operands[1]) != none {
+                    return Signature([operands[0], operands[1]], SilType.unit)
+                }
+            }
+            case "inline_count" => {
+                if SilBuiltins.pointee(operand(0)) is InlineArrayType {
+                    return Signature([operands[0]], SilType.int)
+                }
+            }
+            case "inline_first" => {
+                if let first = SilBuiltins.elementPointer(operand(0)) {
+                    return Signature([operands[0]], first)
+                }
+            }
+            case "inline_next" => {
+                if let element = SilBuiltins.elementPointer(operand(0)), SilBuiltins.same(operand(1), element) {
+                    return Signature([operands[0], element], element)
+                }
+            }
+            case "inline_at" => {
+                if let element = SilBuiltins.elementPointer(operand(0)), SilBuiltins.same(operand(1), SilType.int) {
+                    return Signature([operands[0], SilType.int], element)
+                }
+            }
+            case "inline_append" => {
+                if SilBuiltins.isInline(rootSlot), let array = SilBuiltins.pointee(operand(1)) as? InlineArrayType,
+                    SilBuiltins.same(operand(2), array.element) || SilBuiltins.same(operand(2), InlinePointerType(array.element)) {
+                    return Signature([operands[0], operands[1], operands[2]], SilType.unit)
+                }
+            }
+            case "inline_assign_string" => {
+                if SilBuiltins.isInline(rootSlot), let array = SilBuiltins.pointee(operand(1)) as? InlineArrayType, array.element == SilType.u8, SilBuiltins.same(operand(2), SilType.string) {
+                    return Signature([operands[0], operands[1], SilType.string], SilType.unit)
+                }
+            }
+            case "inline_assign" => {
+                if SilBuiltins.isInline(rootSlot), let nested = SilBuiltins.pointee(operand(1)) as? StructType, nested.isInline,
+                    SilBuiltins.same(operand(2), nested) || SilBuiltins.same(operand(2), operands[1]) {
+                    return Signature([operands[0], operands[1], operands[2]], SilType.unit)
+                }
+            }
+            case "inline_ref_get" => {
+                if let reference = SilBuiltins.pointee(operand(0)) as? RelativeReferenceType {
+                    return Signature([operands[0]], InlinePointerType(reference.target))
+                }
+            }
+            case "inline_is_null" => {
+                if operand(0) is InlinePointerType {
+                    return Signature([operands[0]], SilType.bool)
+                }
+            }
+            case "inline_ref_set" => {
+                if SilBuiltins.isInline(rootSlot), let reference = SilBuiltins.pointee(operand(1)) as? RelativeReferenceType, SilBuiltins.same(operand(2), InlinePointerType(reference.target)) {
+                    return Signature([operands[0], operands[1], operands[2]], SilType.unit)
+                }
+            }
+            case "inline_ref_clear" => {
+                if SilBuiltins.pointee(operand(0)) is RelativeReferenceType {
+                    return Signature([operands[0]], SilType.unit)
+                }
+            }
+            case "inline_to_string" => {
+                if let array = SilBuiltins.pointee(operand(0)) as? InlineArrayType, array.element == SilType.u8 {
+                    return Signature([operands[0]], SilType.string)
+                }
+            }
+            case "inline_bytes" => {
+                if SilBuiltins.isInline(SilBuiltins.pointee(operand(0))) {
+                    return Signature([operands[0]], bytes)
+                }
+            }
+            case "inline_from" => {
+                if SilBuiltins.same(operand(0), bytes) && SilBuiltins.isInline(result) {
+                    return Signature([bytes], result!)
+                }
+            }
+            case "inline_invalid" => {
+                if SilBuiltins.isInline(operand(0)) {
+                    return Signature([operands[0]], SilType.string)
+                }
+            }
+            default => return none
+        }
+
+        return none
+    }
+
+    /// The numeric protocols' builtins (bit counts, rotations, overflow
+    /// reported or saturated, the floats' IEEE operations, their bits):
+    /// pure, as none traps or has an effect.
+    public static fn isNumericIntrinsic(_ name: String) -> Bool {
+        var separator = -1
+        var i = 0
+        for c in name {
+            if c == '_' {
+                separator = i
+            }
+
+            i += 1
+        }
+
+        if separator <= 0 {
+            return false
+        }
+
+        let suffix = name.slice(from: separator + 1, to: name.count)
+        return SilType.numbers.contains(where: { $0.description == suffix }) && SilBuiltins.numericIntrinsics.contains(name.slice(from: 0, to: separator))
+    }
+
+    static let numericIntrinsics: String[>..] = [
+        "count_leading_zeros", "count_trailing_zeros", "count_ones", "byte_swap", "bit_reverse", "rotate_left", "rotate_right",
+        "add_overflow", "sub_overflow", "mul_overflow", "add_saturating", "sub_saturating", "mul_high",
+        "sqrt", "floor", "ceil", "trunc", "next_up", "round", "round_even", "copysign", "minimum", "maximum", "remainder", "fma",
+        "scale", "exponent",
+    ]
+
+    /// The builtins over type metadata and witness tables (docs/06 §6.2):
+    /// what a type's metadata says, its value witnesses applied to a value —
+    /// a copy, a move, an assignment, a destruction, each through the table
+    /// as unspecialised code will call them — and the conformance
+    /// registry's lookups.
+    static fn metadataSignature(_ name: String, _ operands: SilType[>..], _ result: SilType?) -> Signature? {
+        let metadata = SilType.metadata
+        let count = operands.count
+        fn isMetadata(_ i: Int) -> Bool {
+            return i < count && operands[i] == metadata
+        }
+
+        match name {
+            case "metadata_kind", "metadata_size", "metadata_alignment", "metadata_stride", "metadata_flags", "metadata_field_count", "metadata_argument_count" => {
+                if count == 1 && isMetadata(0) {
+                    return Signature([metadata], SilType.int)
+                }
+            }
+            case "metadata_name" => {
+                if count == 1 && isMetadata(0) {
+                    return Signature([metadata], SilType.string)
+                }
+            }
+            case "metadata_field_name" => {
+                if count == 2 && isMetadata(0) && operands[1] == SilType.int {
+                    return Signature([metadata, SilType.int], SilType.string)
+                }
+            }
+            case "metadata_field_offset" => {
+                if count == 2 && isMetadata(0) && operands[1] == SilType.int {
+                    return Signature([metadata, SilType.int], SilType.int)
+                }
+            }
+            case "metadata_field_type", "metadata_argument" => {
+                if count == 2 && isMetadata(0) && operands[1] == SilType.int {
+                    return Signature([metadata, SilType.int], metadata)
+                }
+            }
+            case "callable_members" => {
+                if count == 1 && operands[0] == SilType.int, let members = result as? ArrayType {
+                    return Signature([SilType.int], members)
+                }
+            }
+            case "metadata_equal" => {
+                if count == 2 && isMetadata(0) && isMetadata(1) {
+                    return Signature([metadata, metadata], SilType.bool)
+                }
+            }
+            case "value_witness_copy" => {
+                if count == 2 && isMetadata(0) {
+                    return Signature([metadata, operands[1]], operands[1])
+                }
+            }
+            case "value_witness_take" => {
+                if count == 2 && isMetadata(0) {
+                    return Signature([metadata, operands[1]], operands[1], consumed: [1])
+                }
+            }
+            case "value_witness_assign" => {
+                if count == 3 && isMetadata(0), let target = operands[1] as? AddressType, target.pointee == operands[2] {
+                    return Signature([metadata, target, operands[2]], SilType.unit)
+                }
+            }
+            case "value_witness_destroy" => {
+                if count == 2 && isMetadata(0) {
+                    return Signature([metadata, operands[1]], SilType.unit, consumed: [1])
+                }
+            }
+            case "box_metadata", "object_metadata" => {
+                if count == 1 && operands[0] is ClassType {
+                    return Signature([operands[0]], metadata)
+                }
+            }
+            case "witness_table_exists" => {
+                if count == 1 && operands[0] == SilType.witnessTable {
+                    return Signature([SilType.witnessTable], SilType.bool)
+                }
+            }
+
+            // What an existential's box holds, where it holds it (#299): the
+            // value, borrowed, as the opaque value a witness is given; and,
+            // for a witness that changes it, its address, the box first made
+            // the existential's own — copied, if another existential shares it.
+            case "box_project" => {
+                if count == 2 && operands[0] is ClassType && isMetadata(1), let projected = result as? OpaqueType {
+                    return Signature([operands[0], metadata], projected)
+                }
+            }
+            case "box_project_unique" => {
+                if count == 2 && isMetadata(1), let slot = operands[0] as? AddressType, slot.pointee is ClassType, let projected = result as? AddressType, projected.pointee is OpaqueType {
+                    return Signature([slot, metadata], projected)
+                }
+            }
+
+            // Unspecialised code's values (#297): an address seen as holding
+            // a type parameter's value or the type it is; a borrowed value's
+            // own storage, seen as the type it is; its dynamic type, given
+            // its metadata; and it written out, by its type's describer.
+            case "opaque_cast" => {
+                if count == 1, let from = operands[0] as? AddressType, let to = result as? AddressType, SilType.mentionsOpaque(from) || SilType.mentionsOpaque(to) {
+                    return Signature([from], to)
+                }
+            }
+            case "opaque_address" => {
+                if count == 1 && SilType.isIndirect(operands[0]), let address = result as? AddressType {
+                    return Signature([operands[0]], address)
+                }
+            }
+            // A value whose type names an opaque type seen as the same type
+            // naming another, or a type known here: the same bits, borrowed
+            // or handed over.
+            case "opaque_borrow_as" => {
+                if count == 1, let viewed = result, viewed != operands[0], SilType.sameErasingOpaque(operands[0], viewed, opaqueOnly: true) {
+                    return Signature([operands[0]], viewed)
+                }
+            }
+            case "opaque_take_as" => {
+                if count == 1, let taken = result, taken != operands[0], SilType.sameErasingOpaque(operands[0], taken, opaqueOnly: true) {
+                    return Signature([operands[0]], taken, consumed: [0])
+                }
+            }
+            // A value only its metadata knows, which is of the type: a copy of it.
+            case "opaque_copy_as" => {
+                if count == 1 && operands[0] is OpaqueType, let known = result, !SilType.mentionsOpaque(known) {
+                    return Signature([operands[0]], known)
+                }
+            }
+            case "metadata_array", "metadata_slice" => {
+                if count == 1 && isMetadata(0) {
+                    return Signature([metadata], metadata)
+                }
+            }
+            case "opaque_type" => {
+                if count == 2 && operands[0] is OpaqueType && isMetadata(1) {
+                    return Signature([operands[0], metadata], metadata)
+                }
+            }
+            case "generic_describe", "generic_debug_describe" => {
+                if count == 2 && operands[0] is OpaqueType && isMetadata(1) {
+                    return Signature([operands[0], metadata], SilType.string)
+                }
+            }
+            // An error of one, boxed as 'any Error' by its type's eraser: taken.
+            case "opaque_erase_error" => {
+                if count == 1 && operands[0] is OpaqueType, let boxed = result as? ClassType {
+                    return Signature([operands[0]], boxed, consumed: [0])
+                }
+            }
+            // An error of a type only its metadata knows put in a union of
+            // it and others, where that goes; and which case a union holds.
+            case "union_inject" => {
+                if count == 2 && operands[0] is OpaqueType, let into = operands[1] as? AddressType, into.pointee is OpaqueType {
+                    return Signature([operands[0], operands[1]], SilType.unit, consumed: [0])
+                }
+            }
+            case "union_case_metadata" => {
+                if count == 2 && operands[0] is OpaqueType && isMetadata(1) {
+                    return Signature([operands[0], metadata], metadata)
+                }
+            }
+            case "union_case_payload" => {
+                if count == 2 && operands[0] is OpaqueType && isMetadata(1), let payload = result, payload == operands[0] {
+                    return Signature([operands[0], metadata], payload)
+                }
+            }
+            // A call that opens a Type (#297 stage 6): a buffer its metadata
+            // sizes for a result of it; that result, boxed by its type's
+            // boxer, the buffer let go; and the buffer let go unwritten.
+            case "opaque_alloc" => {
+                if count == 1 && isMetadata(0), let buffer = result as? AddressType {
+                    return Signature([metadata], buffer)
+                }
+            }
+            case "opaque_box" => {
+                if count == 2 && operands[0] is AddressType && isMetadata(1), let box = result as? ClassType {
+                    return Signature([operands[0], metadata], box)
+                }
+            }
+            // 'e as? T' of a type only its metadata knows: what the box holds
+            // copied to the address, if it is one.
+            case "existential_cast" => {
+                if count == 3 && operands[0] is ClassType && isMetadata(1) && operands[2] is AddressType {
+                    return Signature([operands[0], metadata, operands[2]], SilType.bool)
+                }
+            }
+            case "opaque_free" => {
+                if count == 1 && operands[0] is AddressType {
+                    return Signature([operands[0]], SilType.unit)
+                }
+            }
+            default => {
+                if name.hasPrefix("object_metadata_as:") && count == 1 && operands[0] is ClassType {
+                    return Signature([operands[0]], metadata)
+                }
+            }
+        }
+
+        // A requirement's witness in the generic calling convention, and an
+        // associated type's metadata.
+        if name.hasPrefix("witness_generic:") {
+            if count == 1 && operands[0] == SilType.witnessTable, let witness = result as? FunctionType {
+                return Signature([SilType.witnessTable], witness)
+            }
+
+            return none
+        }
+
+        // An opaque type's metadata, as the function finds it where it
+        // starts: an associated type's.
+        if name.hasPrefix("opaque_metadata:") {
+            return count == 0 ? Signature([], metadata) : none
+        }
+
+        if name.hasPrefix("witness_associated:") {
+            return count == 1 && operands[0] == SilType.witnessTable ? Signature([SilType.witnessTable], metadata) : none
+        }
+
+        if name.hasPrefix("witness_table:") || name.hasPrefix("witness_table_known:") || name.hasPrefix("witness_table_required:") {
+            return count == 1 && isMetadata(0) ? Signature([metadata], SilType.witnessTable) : none
+        }
+
+        // The table of a protocol a table's protocol refines, the index-th it names.
+        if name.hasPrefix("witness_base:") {
+            return count == 1 && operands[0] == SilType.witnessTable ? Signature([SilType.witnessTable], SilType.witnessTable) : none
+        }
+
+        return none
+    }
+
+    static fn build() -> Dictionary<String, Signature> {
+        var table: Dictionary<String, Signature> = [:]
+        let int = SilType.int
+        let bool = SilType.bool
+        let string = SilType.string
+        let unit = SilType.unit
+        let char = SilType.char
+        let metadata = SilType.metadata
+        let u8 = SilType.u8
+        let bytes: SilType = SliceType(SilType.u8)
+        let byteArray: SilType = ArrayType(SilType.u8)
+        let strings: SilType = ArrayType(SilType.string)
+        let intArray: SilType = ArrayType(SilType.int)
+        let intSlice: SilType = SliceType(SilType.int)
+
+        fn binary(_ op: String, _ operand: SilType, _ result: SilType) {
+            table["\(op)_\(operand.description)"] = Signature([operand, operand], result)
+        }
+
+        fn unary(_ op: String, _ operand: SilType) {
+            table["\(op)_\(operand.description)"] = Signature([operand], operand)
+        }
+
+        fn add(_ name: String, _ result: SilType, _ operands: SilType[>..]) {
+            table[name] = Signature(operands, result)
+        }
+
+        for integer in SilType.integers {
+            for op in ["add", "sub", "mul", "div", "rem", "and", "or", "xor", "shl", "shr", "min", "max"] {
+                binary(op, integer, integer)
+            }
+
+            unary("neg", integer)
+            unary("not", integer)
+            let signed = SilType.integerInfo(integer)!.signed
+            if signed {
+                unary("abs", integer)
+            }
+
+            // What overflow-checks = false makes of the operations that trap
+            // on overflow: each keeps the low bits of the exact result.
+            for op in ["add", "sub", "mul"] {
+                binary(SilBuiltins.wrappingPrefix + op, integer, integer)
+            }
+
+            unary(SilBuiltins.wrappingPrefix + "neg", integer)
+            if signed {
+                unary(SilBuiltins.wrappingPrefix + "abs", integer)
+            }
+        }
+
+        // What the numeric protocols (lib/Sable.Core, FixedWidthInteger) are
+        // made of: the bit operations, and arithmetic that reports or
+        // saturates on overflow rather than trapping. Natively each is an
+        // LLVM intrinsic, or a few instructions; none traps.
+        for integer in SilType.integers {
+            let name = integer.description
+
+            // Counts of bits: as an Int, whatever the width. A zero has as
+            // many leading and trailing zeros as the type has bits.
+            for op in ["count_leading_zeros", "count_trailing_zeros", "count_ones"] {
+                add("\(op)_\(name)", int, [integer])
+            }
+
+            unary("byte_swap", integer)
+            unary("bit_reverse", integer)
+
+            // By any number of places: the count is taken modulo the width.
+            add("rotate_left_\(name)", integer, [integer, int])
+            add("rotate_right_\(name)", integer, [integer, int])
+
+            // The result's low bits, and whether the exact result did not fit.
+            for op in ["add", "sub", "mul"] {
+                add("\(op)_overflow_\(name)", SilType.tuple([integer, bool]), [integer, integer])
+            }
+
+            // Clamped to the type's bounds.
+            binary("add_saturating", integer, integer)
+            binary("sub_saturating", integer, integer)
+
+            // The high half of the product at twice the width: the low half
+            // is the wrapping product.
+            binary("mul_high", integer, integer)
+        }
+
+        // The floats' IEEE 754 operations: each correctly rounded, as the
+        // hardware or LLVM's intrinsic computes it.
+        for real in SilType.floats {
+            let name = real.description
+            for op in ["sqrt", "floor", "ceil", "trunc", "next_up"] {
+                unary(op, real)
+            }
+
+            // To the nearest integer: a half away from zero, or to even.
+            unary("round", real)
+            unary("round_even", real)
+
+            // The magnitude of the first with the sign of the second; the
+            // smaller and the larger, a NaN either side giving NaN and -0
+            // below +0 (IEEE 754-2019 minimum and maximum); and the
+            // remainder of the division rounded to the nearest, ties to even.
+            for op in ["copysign", "minimum", "maximum", "remainder"] {
+                binary(op, real, real)
+            }
+
+            add("fma_\(name)", real, [real, real, real])
+
+            // x × 2ⁿ, rounded once; and, for a finite non-zero x, the n with
+            // x = m × 2ⁿ and 1 <= |m| < 2 — Int.min for a zero, and Int.max
+            // for an infinity or NaN, as C's 'ilogb' says.
+            add("scale_\(name)", real, [real, int])
+            add("exponent_\(name)", int, [real])
+        }
+
+        for real in SilType.floats {
+            // 'rem' is C's fmod (LLVM's frem): exact, with the sign of the dividend.
+            for op in ["add", "sub", "mul", "div", "rem", "min", "max"] {
+                binary(op, real, real)
+            }
+
+            unary("neg", real)
+            unary("abs", real)
+        }
+
+        for op in ["and", "or", "xor"] {
+            binary(op, bool, bool)
+        }
+
+        // Signed arithmetic whose overflow is checked later (VersionLoops):
+        // given the operands, the iteration and the first iteration that
+        // overflowed so far (Int.max for none), that first iteration. The
+        // result is the operation's wrapping form. overflowed_: given the
+        // operands and the bits of the operations so far, those or'ed with
+        // this one's, which say it overflowed (a sum's or a difference's
+        // sign, a product's bits at all): a running 'or' in the operands'
+        // own width, where only whether one did is wanted.
+        for integer in SilType.integers {
+            let info = SilType.integerInfo(integer)!
+            if info.bits > 64 || !info.signed {
+                continue
+            }
+
+            for op in ["add", "sub", "mul"] {
+                add("overflow_at_\(op)_\(integer.description)", int, [integer, integer, int, int])
+                add("overflowed_\(op)_\(integer.description)", integer, [integer, integer, integer])
+            }
+        }
+
+        var equatable = SilType.numbers
+        equatable.append(bool)
+        equatable.append(char)
+        equatable.append(string)
+        for type in equatable {
+            binary("cmp_eq", type, bool)
+            binary("cmp_ne", type, bool)
+        }
+
+        var ordered = SilType.numbers
+        ordered.append(char)
+        for type in ordered {
+            for op in ["cmp_lt", "cmp_le", "cmp_gt", "cmp_ge"] {
+                binary(op, type, bool)
+            }
+        }
+
+        var printable = SilType.numbers
+        printable.append(string)
+        printable.append(bool)
+        printable.append(char)
+        for type in printable {
+            table["print_\(type.description)"] = Signature([type], unit)
+        }
+
+        // Between any two numeric types: trapping when the value does not fit.
+        for from in SilType.numbers {
+            for to in SilType.numbers {
+                if from != to {
+                    table["convert_\(from.description)_\(to.description)"] = Signature([from], to)
+
+                    // 'unchecked as': an integer wraps, a float saturates.
+                    table["wrap_\(from.description)_\(to.description)"] = Signature([from], to)
+                }
+            }
+        }
+
+        // A number to its own type, which a builtin family converting
+        // through U128 or F64 meets in U128 or F64 itself: the value.
+        for number in SilType.numbers {
+            table["wrap_\(number.description)_\(number.description)"] = Signature([number], number)
+            table["convert_\(number.description)_\(number.description)"] = Signature([number], number)
+        }
+
+        unary("not", bool)
+
+        // Strings. A string is indexed by Unicode scalar: 'count' scalars,
+        // 'at' one of them, 'slice' a run of them.
+        add("string_concat", string, [string, string])
+        add("string_count", int, [string])
+        add("string_at", char, [string, int])
+        add("string_slice", string, [string, int, int])
+        add("string_contains", bool, [string, char])
+        add("string_index_of", int, [string, char])
+
+        // Walking a string's scalars from a cursor, a byte offset the
+        // iterator keeps good, so these do not check it.
+        add("string_cursor_end", int, [string])
+        add("string_cursor_scalar", char, [string, int])
+        add("string_cursor_next", int, [string, int])
+        add("string_cursor_previous", int, [string, int])
+
+        // A String.Index is a byte offset too, but one a program holds, so
+        // these trap on one out of range or inside a scalar's bytes.
+        add("string_utf8_count", int, [string])
+        add("string_utf8_at", u8, [string, int])
+        add("string_utf8_load_U64", SilType.u64, [string, int])
+        add("string_utf8_last_U64", SilType.u64, [string])
+        add("string_index_scalar", char, [string, int])
+        add("string_index_after", int, [string, int])
+        add("string_index_before", int, [string, int])
+        add("string_utf8_slice", string, [string, int, int])
+
+        // Where a part next occurs at or after a byte offset, or last ends
+        // at or before one: a byte offset, or -1.
+        add("string_utf8_find", int, [string, string, int])
+        add("string_utf8_find_last", int, [string, string, int])
+
+        // A Substring's reads: a string's bytes from one offset up to
+        // another, which the library has checked are scalar boundaries
+        // inside it, counted, compared, searched and hashed where they lie.
+        add("string_count_range", int, [string, int, int])
+        add("string_compare_range", int, [string, int, int, string, int, int])
+        add("string_utf8_find_any", int, [string, int, int, string])
+        add("string_utf8_find_range", int, [string, int, int, string, int, int])
+        add("string_utf8_find_last_range", int, [string, int, int, string, int, int])
+        add("string_hash_range", int, [string, int, int, int])
+
+        // Bytes as text: where the first ill-formed UTF-8 starts (-1 for
+        // none), and bytes known to be well-formed made a string.
+        add("utf8_validate", int, [bytes])
+        add("bytes_find", int, [bytes, u8])
+        add("bytes_find_any", int, [bytes, bytes])
+        add("bytes_count", int, [bytes, u8])
+        add("string_from_utf8_unchecked", string, [bytes])
+        // A string being written (StringBuffer), by the address of its
+        // bytes: made with room for so many, moved to more room, given a run
+        // of a text's bytes, and taken as the string of the first so many,
+        // which are so many scalars, or -1 for them to be counted.
+        add("string_buffer_make", int, [int])
+        add("string_buffer_grow", int, [int, int, int])
+        add("string_buffer_copy", unit, [int, string, int, int])
+        add("string_buffer_valid", bool, [int, int])
+        add("string_buffer_take", string, [int, int, int])
+        // The first 'n' bytes of five words, each little-endian, which are
+        // ASCII and at most forty: short text made in registers.
+        add("string_from_ascii_words", string, [SilType.u64, SilType.u64, SilType.u64, SilType.u64, SilType.u64, int])
+        add("string_trimmed", string, [string])
+        add("string_split", strings, [string, char])
+        // A string's bytes hashed under a key (folded multiplies), and the
+        // key every Hasher starts from: random per process unless fixed by
+        // SABLE_DETERMINISTIC_HASHING=1.
+        add("string_hash", int, [string, int])
+        add("hash_seed", int, [])
+        // 64 bits from the operating system's random source, fresh at each call.
+        add("random_bits", int, [])
+        // Sable.Crypto's: a slice of bytes, or so many bytes at an address,
+        // filled from that source, or set to zero whether or not anything
+        // reads them after; and whole blocks of a hash (the algorithm, its
+        // state's address, the bytes) worked into its state by the
+        // processor's own instructions, or false when it has none.
+        add("bytes_random", unit, [SilType.address(bytes)])
+        add("bytes_secure_zero", unit, [SilType.address(bytes)])
+        add("raw_random", unit, [int, int])
+        add("raw_secure_zero", unit, [int, int])
+        // The value, through a register the optimiser cannot see into: a
+        // mask made from a secret bit stays a mask, and no branch is made of it.
+        add("value_barrier", SilType.u64, [SilType.u64])
+        // The condition, unchanged, said to be false almost always: the code
+        // it guards is laid out, and its registers allocated, out of the way.
+        add("unlikely", bool, [bool])
+        // Blocks of Base64 or Hex (where they go, the codec, the source), by
+        // the processor's own instructions: how much of the source was done.
+        add("codec_bytes_bytes", int, [SilType.address(bytes), int, bytes, int])
+        add("codec_string_bytes", int, [SilType.address(bytes), int, string, int, int, int])
+        add("utf8_to_utf16", int, [SilType.address(SliceType(SilType.u16)), bytes, int])
+        add("utf16_to_utf8", int, [SilType.address(bytes), SliceType(SilType.u16), int])
+        add("codec_bytes_raw", int, [int, bytes, int, int])
+        add("crypto_blocks", bool, [int, int, bytes])
+        add("crypto_blocks_raw", bool, [int, int, int, int])
+        add("crypto_cipher", bool, [SilType.address(bytes), int, int, int, bytes, bytes])
+        add("crypto_cipher_in_place", bool, [SilType.address(bytes), int, int, int, bytes])
+        add("crypto_cipher_raw", bool, [int, int, int, int, int, int])
+        // Sable.Crypto.X509's: the system's trusted certificates, in a block
+        // at an address, or 0; and the block freed.
+        add("trust_load", int, [])
+        add("trust_free", unit, [int])
+        // The rest of the library's calls into the runtime, each its C
+        // function of the same name after 'sable_' (runtimeCall).
+        for call in SilBuiltins.runtimeCallKinds {
+            var parameters: SilType[>..] = []
+            for (i, kind) in call.kinds.enumerated() {
+                if i >= 2 {
+                    parameters.append(SilBuiltins.runtimeCallType(kind))
+                }
+            }
+
+            table[call.name] = Signature(parameters, SilBuiltins.runtimeCallType(call.kinds.at(0)))
+        }
+
+        // Sable.IO.Hashing's CRCs by carry-less multiplication and the CRC
+        // instructions, where the processor has them: whether it has, and of
+        // a kind, from a state, the state after the bytes at an address.
+        add("crc_available", bool, [])
+        // The size of the vector registers the function is compiled for: 16,
+        // and in a '@vectorised' function's builds for AVX2 and AVX-512, 32
+        // and 64 (LlvmEmitter.Vectorised.cs).
+        add("vector_bytes", int, [])
+        add("crc_update", int, [int, int, int, int])
+        // Sable.Math's kernels over arrays of floats, where the processor
+        // has more than the target's baseline: whether it has, a reduction
+        // of one slice or two by its number (the sum, dot product or
+        // cosine), and an elementwise operation on two to the first elements
+        // of a third.
+        add("vector_available", bool, [])
+        for real in [SilType.f32, SilType.f64] {
+            let reals: SilType = SliceType(real)
+            add("vector_reduce_\(real.description)", real, [int, reals, reals])
+            add("vector_map_\(real.description)", unit, [SilType.address(reals), int, reals, reals])
+        }
+
+        add("string_join", string, [strings, string])
+        add("string_compare", int, [string, string])
+        // Where a part next occurs in a text, at or after a scalar position:
+        // a scalar index, or -1.
+        add("string_find", int, [string, string, int])
+        add("string_from_Char", string, [char])
+        for number in SilType.numbers {
+            add("string_from_\(number.description)", string, [number])
+        }
+
+        add("string_from_Bool", string, [bool])
+        add("select_Int", int, [bool, int, int])
+
+        // Parsing gives whether it worked, and the value when it did.
+        add("string_to_Int", SilType.tuple([bool, int]), [string])
+        // A float is read from a range of the string's bytes: a Substring's.
+        add("string_to_F64", SilType.tuple([bool, SilType.f64]), [string, int, int])
+        add("string_to_F32", SilType.tuple([bool, SilType.f32]), [string, int, int])
+
+        // The runtime's calls (Sable.IO's floor). Those that can fail give a
+        // value either way; 'io_succeeded' then says whether the last one did.
+        add("io_write", unit, [string])
+        add("io_write_error", unit, [string])
+
+        // Stopping the program with a message and the place it was stopped
+        // from, both made as it runs (fatalError, precondition); and the
+        // frames of the calls that led here, a line each.
+        add("trap", unit, [string, string])
+        add("backtrace_capture", strings, [])
+        // An error main threw, stopped at as a trap is, but with status 1.
+        add("trap_uncaught", unit, [string, string])
+        // The panic hook (Panic.setHook): a closure given a trap's message,
+        // place and frames, which the runtime holds; set, or taken out with
+        // the default given back in its place when there is none.
+        let trapHook: SilType = ThickFunctionType(FunctionType([string, string, strings], unit))
+        add("trap_hook_set", unit, [trapHook])
+        add("trap_hook_take", trapHook, [trapHook])
+        // Task.catchingPanic: the closure run, and a trap in it caught — none
+        // if there was none, its message, place and frames if there was.
+        let caught: SilType = ThickFunctionType(FunctionType([], unit))
+        add("panic_catch", strings, [caught])
+        // That a trap is expected from now on: no crash for the system to report.
+        add("trap_expected", unit, [])
+        // Whether a debugger is attached; and stopping for it, if one is.
+        add("debugger_attached", bool, [])
+        add("debugger_break", unit, [])
+        // A time limit on the program, kept by a thread of its own
+        // (runtime/watchdog.c): nanoseconds (0 for none), how much longer it
+        // has once the message is written.
+        add("watchdog", unit, [int, int, string])
+        add("io_read_line", string, [])
+        add("io_read_file", string, [string])
+        add("io_write_file", bool, [string, string, bool])
+        add("io_file_exists", bool, [string])
+        add("io_is_directory", bool, [string])
+        add("io_remove_file", bool, [string])
+        add("io_make_directory", bool, [string])
+        add("io_list_directory", strings, [string])
+        add("io_environment", string, [string])
+        add("io_argument_count", int, [])
+        add("io_argument", string, [int])
+        add("io_argument_bytes", byteArray, [int])
+        add("env_set", bool, [string, string])
+        add("env_remove", bool, [string])
+        add("env_all", strings, [])
+        add("env_bytes", byteArray, [])
+        add("system_text", string, [int])
+        add("system_number", int, [int])
+        add("memory_statistic", int, [int])
+        add("memory_counting", unit, [bool])
+        add("heap_report", string, [int])
+        add("diagnostics_event", unit, [string])
+        add("measurement", int, [int])
+        add("io_succeeded", bool, [])
+        // Files by handle (runtime/io.c, "File handles"): a call that fails
+        // gives -1, nothing or false, and 'file_error' says why by IoError's
+        // kinds, 'file_error_code' by the system's own code.
+        add("file_error", int, [])
+        add("file_error_code", int, [])
+        add("file_open", int, [string, int, int])
+        add("file_read", byteArray, [int, int, int])
+        add("file_write", int, [int, bytes, int])
+        add("file_seek", int, [int, int, int])
+        add("file_sync", bool, [int])
+        add("file_set_length", bool, [int, int])
+        add("file_metadata", intArray, [int])
+        add("file_close", bool, [int])
+        add("file_standard", int, [int])
+        add("file_flush_standard", unit, [int])
+        add("file_copy", bool, [string, string, bool])
+        add("file_canonical", string, [string])
+        add("file_map", byteArray, [int, int, int])
+        add("file_map_store", bool, [byteArray, int, bytes])
+        add("file_map_flush", bool, [byteArray, int, int])
+        add("file_map_advise", unit, [byteArray, int])
+
+        // The file system by path (runtime/fs.c), failing as a file handle's
+        // calls do; and files watched as they change (runtime/watch.c): a
+        // watch, what to wait for ('task_io_wait') when none is to be taken.
+        add("fs_metadata", intArray, [string, bool])
+        add("fs_set_permissions", bool, [string, int])
+        add("fs_set_time", bool, [string, int, int, int])
+        add("fs_make_directory", bool, [string, int])
+        add("fs_remove", bool, [string, bool])
+        add("fs_remove_tree", bool, [string])
+        add("fs_rename", bool, [string, string, bool])
+        add("fs_link", bool, [string, string, int])
+        add("fs_read_link", byteArray, [string])
+        add("fs_open_directory", int, [string])
+        add("fs_next_entry", byteArray, [int])
+        add("fs_close_directory", unit, [int])
+        add("fs_watch", int, [string, bool])
+        add("fs_watch_event", int, [int])
+        add("fs_watch_take", byteArray, [int])
+        add("fs_unwatch", unit, [int])
+        add("time_monotonic", int, [])
+        add("time_suspending", int, [])
+        add("time_wall_clock", int, [])
+        add("time_sleep", unit, [int])
+
+        // Sockets (runtime/net.c), by handle, every one nonblocking: a call
+        // that would block says so ('net_status' 1, failed 2) and the
+        // library waits for the socket ('task_io_wait': a place a task
+        // suspends, AsyncLowering) before calling again.
+        add("net_status", int, [])
+        add("net_error", int, [])
+        add("net_error_code", int, [])
+        add("net_address", int, [int])
+        add("net_path", string, [])
+        add("net_accept", int, [int])
+        add("net_connected", bool, [int])
+        add("net_read", byteArray, [int, int])
+        add("net_write", int, [int, bytes])
+        // Bytes read from a socket into a slice, made the only reference to its run first.
+        add("bytes_net_read", int, [SilType.address(bytes), int])
+        add("net_receive", byteArray, [int, int])
+        // A datagram received into a slice, made the only reference to its run first.
+        add("bytes_net_receive", int, [SilType.address(bytes), int])
+        // Datagrams received into a slice, each into a slot of so many
+        // bytes, made the only reference to its run first: how many.
+        add("bytes_net_receive_many", int, [SilType.address(bytes), int, int])
+        add("net_name", bool, [int, bool])
+        add("net_set_option", bool, [int, int, int])
+        add("net_option", int, [int, int])
+        add("net_membership", bool, [int, bool, int, int, int, int])
+        add("net_shutdown", unit, [int, bool])
+        // A file's bytes sent by the system (sendfile), and a listening
+        // socket the process was given.
+        add("net_send_file", int, [int, int, int, int])
+        add("net_adopt", int, [int])
+        add("net_close", unit, [int])
+
+        // An address is its family (4, 6; 1, a Unix domain socket's), its
+        // halves, its scope, its port and its path.
+        add("net_listen", int, [int, int, int, int, int, string, int, int])
+        add("net_connect", int, [int, int, int, int, int, string])
+        add("net_datagram", int, [int, int, int, int, int, string, int])
+        add("net_connect_datagram", bool, [int, int, int, int, int, int, string])
+        add("net_send", int, [int, bytes, int, int, int, int, int, string, int])
+        // Datagrams of the sizes, back to back in the bytes, sent in one call
+        // where the system can: how many went.
+        add("net_send_many", int, [int, bytes, intSlice, int, int, int, int, int, string])
+        // Of the datagrams 'bytes_net_receive_many' received, the one of the
+        // index made the last call's: its count, or -1.
+        add("net_received", int, [int])
+
+        // Names looked up, and the machine's interfaces.
+        add("net_resolve", int, [string, int])
+        add("net_resolve_event", int, [int])
+        add("net_resolved", int, [int])
+        add("net_resolved_take", unit, [int, int])
+        add("net_resolve_end", unit, [int])
+        add("net_interfaces", int, [bool])
+        add("net_interface_name", string, [int])
+        add("net_interface", int, [int, int])
+        add("net_interface_index", int, [string])
+        add("task_io_wait", unit, [int, bool])
+
+        // Tasks (runtime/tasks.c): whether the running one is cancelled, its
+        // priority; and groups, by handle — made, given a child just
+        // spawned, waited on for a child to finish (a place a task suspends,
+        // AsyncLowering), the finished child taken, and freed.
+        add("task_is_cancelled", bool, [])
+        add("task_priority", int, [])
+        add("task_handler_pop", unit, [])
+
+        // Actors (runtime/tasks.c): where the running task runs — an actor
+        // object's identity, 1 for the main actor, 0 for anywhere — and a
+        // hop there, a place the task may suspend (AsyncLowering). Wait
+        // lists, by handle: made, freed, every task in one woken, and the
+        // running task parked in one until then.
+        add("task_actor_current", int, [])
+
+        // The next task the running thread spawns starts cancelled: a
+        // cancelled group's child, before any thread can run it.
+        add("task_spawn_cancelled", unit, [])
+
+        // A wait for a child with a limit (withTimeout): begun; whether the
+        // child has ended; and, the child's, that it has.
+        add("task_timed_begin", unit, [])
+        add("task_timed_woken", bool, [])
+        add("task_timed_end", unit, [])
+        add("task_hop", unit, [int])
+        add("task_waitlist_new", int, [])
+        add("task_waitlist_free", unit, [int])
+        add("task_waitlist_wake", unit, [int])
+        add("task_waitlist_wake_one", unit, [int])
+        add("task_waitlist_grant", unit, [int])
+        add("task_park", unit, [int])
+
+        // A wait list's ticket — how many times it has been woken — and a
+        // park that a wake since the ticket (-1: none), or the running
+        // task's cancellation, ends or prevents (WaitList.parkCancellably).
+        add("task_waitlist_ticket", int, [int])
+        add("task_park_cancellable", unit, [int, int])
+        add("task_group_new", int, [])
+        add("task_group_add", unit, [int, int])
+        add("task_group_wait", unit, [int])
+        add("task_group_take", int, [int])
+        add("task_group_free", unit, [int])
+        add("process_run", string, [string, strings, string])
+        add("process_status", int, [])
+        add("process_status_signal", int, [])
+        add("process_error_output", string, [])
+        add("process_error", int, [])
+        add("process_error_code", int, [])
+        add("process_spawn", int, [string, strings, strings, int, string, strings])
+        add("process_pipe", int, [int, int])
+        add("process_child_id", int, [int])
+        add("process_ended", bool, [int])
+        add("process_exit_code", int, [int, bool])
+        add("process_exit_event", int, [int])
+        add("process_signal", int, [int, int])
+        add("process_release", unit, [int])
+        add("process_exit", unit, [int])
+        add("process_abort", unit, [])
+        add("signal_watch", int, [int])
+        add("signal_event", int, [int])
+        add("signal_take", int, [int])
+        add("signal_unwatch", unit, [int])
+        add("signal_raise", bool, [int])
+        add("terminal_is", bool, [int])
+        add("terminal_styles", bool, [int])
+        add("terminal_size", int, [int])
+        add("terminal_mode", int, [int])
+        add("terminal_show", unit, [int])
+        add("terminal_read", int, [int])
+        add("pty_open", int, [])
+        add("pty_name", string, [int])
+        add("pty_call", int, [int, int, int])
+        add("pty_attach", bool, [string, bool])
+        add("process_current_directory", string, [])
+        add("process_change_directory", bool, [string])
+        add("process_id", int, [])
+        add("process_notify", int, [string, string])
+        add("process_service", int, [int])
+        add("memory_allocations", int, [])
+        add("process_executable_path", string, [])
+
+        // What a type's metadata says (docs/06 §6.2): metadataSignature has
+        // the rest of the metadata builtins.
+        for question in ["metadata_kind", "metadata_size", "metadata_alignment", "metadata_stride", "metadata_flags", "metadata_field_count", "metadata_argument_count"] {
+            add(question, int, [metadata])
+        }
+
+        add("metadata_name", string, [metadata])
+        add("metadata_field_name", string, [metadata, int])
+        add("metadata_field_offset", int, [metadata, int])
+        add("metadata_field_type", metadata, [metadata, int])
+        add("metadata_argument", metadata, [metadata, int])
+        add("metadata_equal", bool, [metadata, metadata])
+        add("metadata_hash", SilType.u64, [metadata])
+        add("callable_type_count", int, [])
+        add("callable_type", metadata, [int])
+        add("metadata_is_subtype", bool, [metadata, metadata])
+
+        add("region_create", SilType.regionType, [])
+
+        // Raw memory (RawPtr, NativeMemory): addresses as Ints. Room of so
+        // many bytes at an alignment, freed again; bytes moved, as memmove
+        // does, and filled with one byte. What a value of a type does at an
+        // address is the generic raw_load, raw_take and raw_init's (resolve).
+        add("raw_alloc", int, [int, int])
+        add("raw_free", unit, [int])
+        add("raw_copy", unit, [int, int, int])
+        add("raw_fill", unit, [int, u8, int])
+        // A slice of bytes copied to an address, and a run of one (from an
+        // index, so many, in its bounds) from an address; and so many added
+        // at an array's end.
+        add("raw_from_bytes", unit, [int, bytes])
+        add("array_append_raw", unit, [SilType.address(byteArray), int, int])
+        add("bytes_from_raw", unit, [SilType.address(bytes), int, int, int])
+
+        // Atomics (Atomic<Value>): each on the value at a raw address, with
+        // a memory ordering as an Int — 0 relaxed, 1 acquire, 2 release, 3
+        // acquire-release, 4 sequentially consistent — which code
+        // generation switches on, and which is folded once it is a
+        // constant. Every integer up to 64 bits, and Bool; a
+        // read-modify-write gives the value it found, and a compare-exchange
+        // that and whether it stored.
+        for atomic in SilType.atomicTypes {
+            let name = atomic.description
+            add("atomic_load_\(name)", atomic, [int, int])
+            add("atomic_store_\(name)", unit, [int, atomic, int])
+            add("atomic_exchange_\(name)", atomic, [int, atomic, int])
+            add("atomic_compare_exchange_\(name)", SilType.tuple([atomic, bool]), [int, atomic, atomic, int])
+            add("atomic_compare_exchange_weak_\(name)", SilType.tuple([atomic, bool]), [int, atomic, atomic, int])
+            let operations: String[>..] = atomic == bool ? ["and", "or", "xor"] : ["add", "sub", "and", "or", "xor", "min", "max"]
+            for op in operations {
+                add("atomic_\(op)_\(name)", atomic, [int, atomic, int])
+            }
+        }
+
+        add("atomic_fence", unit, [int])
+
+        // Locks (Mutex, Condition and what is built on them), by handle. A
+        // thread that waits blocks. A condition's wait takes the mutex held,
+        // and a time of the monotonic clock to stop at, or a negative one
+        // for none.
+        add("lock_new", int, [])
+        add("lock_free", unit, [int])
+        add("lock_acquire", unit, [int])
+        add("lock_acquire_later", unit, [int])
+        add("lock_try_acquire", bool, [int])
+        add("lock_release", unit, [int])
+        // A reader/writer lock: what reading it gives, its end takes.
+        add("rwlock_new", int, [])
+        add("rwlock_free", unit, [int])
+        add("rwlock_read", int, [int])
+        add("rwlock_read_done", unit, [int, int])
+        add("rwlock_write", unit, [int])
+        add("rwlock_write_done", unit, [int])
+        add("condition_new", int, [])
+        add("condition_free", unit, [int])
+        add("condition_wait", unit, [int, int, int])
+        add("condition_signal", unit, [int])
+        add("condition_broadcast", unit, [int])
+        // Epochs (runtime/epochs.c): the calling thread pinned for one
+        // operation of a lock-free collection, and unpinned; a block of raw
+        // memory it unlinked retired, freed once no pinned thread can reach it.
+        add("epoch_pin", unit, [])
+        add("epoch_unpin", unit, [])
+        add("epoch_retire", unit, [int])
+        // The global epoch, moved on first if every pinned thread has pinned in it.
+        add("epoch_advance", int, [])
+
+        // Threads (runtime/parallel.c), by handle — made with a name, a
+        // stack's size and a priority, named, joined, parked — blocking on a
+        // task; thread-locals and task-locals, by key: where a value is, 0
+        // for none. What runs a closure is below (runsWork).
+        add("thread_new", int, [string, int, int])
+        add("thread_release", unit, [int])
+        add("thread_current", int, [])
+        add("thread_id", int, [int])
+        add("thread_index", int, [])
+        add("thread_name", string, [int])
+        add("thread_join", bool, [int, int])
+        add("thread_ended", bool, [int])
+        add("thread_park", bool, [int])
+        add("thread_unpark", unit, [int])
+        add("thread_yield", unit, [])
+        add("thread_workers", int, [])
+        // Where threads run (runtime/topology.c): the machine's processors,
+        // the calling thread's priority and processors, and the pool's
+        // placement.
+        add("thread_topology", intArray, [])
+        add("thread_priority_set", bool, [int])
+        add("thread_priority_get", int, [])
+        add("thread_affinity_set", bool, [intArray])
+        add("thread_affinity_get", intArray, [])
+        add("thread_pool_place", bool, [int, int, intArray])
+        add("thread_loop_more", unit, [])
+        add("thread_block_new", int, [])
+        add("thread_block_done", unit, [int])
+        add("thread_block_wait", unit, [int])
+        add("thread_local_key", int, [])
+        add("thread_local_free", unit, [int])
+        add("thread_local_find", int, [int])
+        add("task_local_key", int, [])
+        add("task_local_pop", unit, [])
+        add("task_local_find", int, [int])
+
+        // Emptying a region, all of it or back to a mark: what a
+        // 'region frame = pool' block took.
+        add("region_reset", unit, [SilType.regionType])
+        add("region_push", unit, [SilType.regionType])
+        add("region_pop", unit, [SilType.regionType])
+        add("char_to_Int", int, [char])
+        add("char_from_Int", SilType.tuple([bool, char]), [int])
+        add("char_is_digit", bool, [char])
+
+        // sin, exp, pow, …: libm's, for F64 and F32.
+        for signature in FloatFunctions.signatures() {
+            table[signature.name] = signature.signature
+        }
+
+        // An integer read from, or written to, bytes at an offset, in the
+        // platform's order (little-endian everywhere): one range check and
+        // one unaligned load or store, rather than a byte at a time. A read
+        // is of any slice of bytes; a write, of a slice in its place (any
+        // array is viewed as one for a mutating slice member), made the only
+        // reference to its run first.
+        for unsigned in [SilType.u16, SilType.u32, SilType.u64] {
+            let name = unsigned.description
+            add("bytes_load_\(name)", unsigned, [bytes, int])
+            add("bytes_load_array_\(name)", unsigned, [byteArray, int])
+            add("bytes_store_\(name)", unit, [SilType.address(bytes), int, unsigned])
+            add("bytes_store_unique_\(name)", unit, [SilType.address(bytes), int, unsigned])
+            // The same, of an array of bytes in its place (HoistUniqueness).
+            add("bytes_store_array_\(name)", unit, [SilType.address(byteArray), int, unsigned])
+            add("bytes_store_array_unique_\(name)", unit, [SilType.address(byteArray), int, unsigned])
+        }
+
+        // A float's bits as the unsigned integer of its width, and back: the
+        // same bits, not the same number (a NaN's payload is kept).
+        let widths: (real: SilType, bits: SilType)[>..] = [
+            (real: SilType.f64, bits: SilType.u64), (real: SilType.f32, bits: SilType.u32), (real: SilType.f16, bits: SilType.u16), (real: SilType.bf16, bits: SilType.u16),
+        ]
+        for pair in widths {
+            add("bitcast_\(pair.real.description)_\(pair.bits.description)", pair.bits, [pair.real])
+            add("bitcast_\(pair.bits.description)_\(pair.real.description)", pair.real, [pair.bits])
+        }
+
+        return table
+    }
+}
+
+/// The elementary functions of a float — 'sin', 'exp', 'pow', … — as
+/// builtins: 'math_sin_F64', 'math_pow_F32'.
+///
+/// Each is C's function of the same name in the platform's libm ('sinf'
+/// for an F32), computed at the precision of its type. Native code calls it
+/// by its C name, at every optimisation level, as a call LLVM may not fold
+/// or rewrite (LLVM folds a constant call with its own arithmetic, an F32
+/// one in F64, which can be an ulp from libm's). The interpreter calls the
+/// same libm (see Libm), so a program, its constants and the REPL agree to
+/// the bit.
+///
+/// None traps and none has an effect: a domain error gives NaN, an overflow
+/// an infinity, as C's do. So each is pure for dead-code removal and
+/// sharing; a constant the compiler evaluates is the interpreter's call of
+/// libm.
+public struct FloatFunctions {
+    public static let namePrefix: String = "math_"
+
+    /// A function: its name in Sable and in C (the F64 one; the F32 one adds
+    /// 'f') and how many operands it takes.
+    public struct Function {
+        public let name: String
+        public let c: String
+        public let arity: Int
+
+        public init(_ name: String, _ c: String, _ arity: Int) {
+            self.name = name
+            self.c = c
+            self.arity = arity
+        }
+    }
+
+    public static let all: Function[>..] = [
+        Function("cbrt", "cbrt", 1),
+        Function("sin", "sin", 1),
+        Function("cos", "cos", 1),
+        Function("tan", "tan", 1),
+        Function("asin", "asin", 1),
+        Function("acos", "acos", 1),
+        Function("atan", "atan", 1),
+        Function("atan2", "atan2", 2),
+        Function("sinh", "sinh", 1),
+        Function("cosh", "cosh", 1),
+        Function("tanh", "tanh", 1),
+        Function("asinh", "asinh", 1),
+        Function("acosh", "acosh", 1),
+        Function("atanh", "atanh", 1),
+        Function("exp", "exp", 1),
+        Function("exp2", "exp2", 1),
+        Function("expm1", "expm1", 1),
+        Function("log", "log", 1),
+        Function("log2", "log2", 1),
+        Function("log10", "log10", 1),
+        Function("log1p", "log1p", 1),
+        Function("pow", "pow", 2),
+        Function("hypot", "hypot", 2),
+        Function("gamma", "tgamma", 1),
+        Function("logGamma", "lgamma", 1),
+        Function("erf", "erf", 1),
+        Function("erfc", "erfc", 1),
+    ]
+
+    /// The float types the functions are for: those libm has them for.
+    public static var types: SilType[>..] => [SilType.f64, SilType.f32]
+
+    /// The builtin's name for a function of a type: 'math_sin_F64'.
+    public static fn builtinName(_ function: Function, _ type: SilType) -> String => "\(FloatFunctions.namePrefix)\(function.name)_\(type.description)"
+
+    /// The C function a builtin calls, for its type: 'sin', 'sinf'.
+    public static fn cName(_ function: Function, _ type: SilType) -> String => type == SilType.f32 ? function.c + "f" : function.c
+
+    /// The function and type a builtin's name names, or none for any other builtin.
+    public static fn find(_ name: String) -> (function: Function, type: SilType)? {
+        if !name.hasPrefix(FloatFunctions.namePrefix) {
+            return none
+        }
+
+        var separator = -1
+        var i = 0
+        for c in name {
+            if c == '_' {
+                separator = i
+            }
+
+            i += 1
+        }
+
+        if separator <= FloatFunctions.namePrefix.count {
+            return none
+        }
+
+        let named = name.slice(from: FloatFunctions.namePrefix.count, to: separator)
+        let typeName = name.slice(from: separator + 1, to: name.count)
+        guard let function = FloatFunctions.all.first(where: { $0.name == named }) else {
+            return none
+        }
+
+        guard let type = FloatFunctions.types.first(where: { $0.description == typeName }) else {
+            return none
+        }
+
+        return (function: function, type: type)
+    }
+
+    /// Every function's builtin, for SilBuiltins' table.
+    static fn signatures() -> (name: String, signature: SilBuiltins.Signature)[>..] {
+        var all: (name: String, signature: SilBuiltins.Signature)[>..] = []
+        for function in FloatFunctions.all {
+            for type in FloatFunctions.types {
+                all.append((name: FloatFunctions.builtinName(function, type), signature: SilBuiltins.Signature(SilType[>..](repeating: type, count: function.arity), type)))
+            }
+        }
+
+        return all
+    }
+}

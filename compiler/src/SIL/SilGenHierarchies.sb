@@ -1,0 +1,414 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Hierarchies.cs, whole: generic classes in a
+// hierarchy, compiled once (#297 stage 4): one with a superclass, or that a
+// subclass may override. A method a generic class declares takes its slot
+// in the vtable in the convention it is compiled once in — its class's type
+// parameters opaque, their metadata and tables after its own parameters —
+// as Swift gives a vtable's entry the abstraction pattern of the
+// declaration that introduces it. What overrides it, with other type
+// parameters or none, is in the slot as a thunk that converts (slotThunk),
+// so that a call through the slot is the same whatever class the object is
+// of, and the class made at run time for arguments known only there has
+// the one vtable.
+//
+// In an unoptimised build that compiles generics once; an optimised one
+// keeps a hierarchy's methods in their instances' types, as it keeps the
+// functions a generic type stores, for devirtualisation to see through.
+//
+// The C#'s 'Generics' and 'AmbientOptimised' (SilGen.Unspecialised.cs:83)
+// are 'SilGen.genericsMode' and 'SilGen.ambientOptimised'. Its 'using'
+// scopes (Opaque, AssociatedContext) are ended with 'dispose()'. A slot
+// thunk's name hashes its method and slot with SHA-256, as the C#'s does.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Crypto
+import Sable.Syntax
+
+extension SilGen {
+    static var hierarchiesOnce: Bool => SilGen.genericsMode == .Unspecialised && !SilGen.ambientOptimised.value
+
+    /// Whether what a class inherits, if anything, can be laid out at run
+    /// time too.
+    static fn hasPlainSuperclass(_ definition: NamedTypeSymbol) -> Bool {
+        guard let superclass = SilGen.superclassOf(definition) else {
+            return true
+        }
+
+        if !SilGen.hierarchiesOnce || superclass.originalDefinition.isNoncopyable {
+            return false
+        }
+
+        if superclass.isConstructed {
+            return SilGen.isPlainGenericClass(superclass.originalDefinition)
+                && superclass.typeArguments.allSatisfy({ a in
+                    !SilGen.mentions(a, definition.typeParameters) || SilGen.isHeld(a, definition.typeParameters) && !(a is MetatypeTypeSymbol)
+                })
+        }
+
+        return superclass.originalDefinition.typeParameters.isEmpty && SilGen.hasPlainSuperclass(superclass)
+    }
+
+    /// The class a type is, or one it inherits from, declared as 'owner':
+    /// with its type arguments there.
+    static fn instanceOf(_ type: NamedTypeSymbol, _ owner: NamedTypeSymbol) -> NamedTypeSymbol? {
+        var at: NamedTypeSymbol? = type
+        while let current = at {
+            if current.originalDefinition === owner.originalDefinition {
+                return current
+            }
+
+            if let superclass = SilGen.superclassOf(current.originalDefinition) {
+                at = TypeSubstitution.forType(current).apply(superclass) as? NamedTypeSymbol
+            } else {
+                at = none
+            }
+        }
+
+        return none
+    }
+
+    /// The method, or the accessor, whose declaration introduces the slot
+    /// this one takes: itself, unless it overrides another.
+    fn slotRoot(_ method: FunctionSymbol) -> FunctionSymbol {
+        if let known = slotRoots[method] {
+            return known
+        }
+
+        var root = ConformanceChecker.rootOverridden(method) ?? method
+        if method.functionKind == .Accessor, let property = method.containingSymbol as? FieldSymbol, let owner = SilGen.owner(method) {
+            var at = SilGen.superclassOf(owner.originalDefinition)
+            while let current = at {
+                var inherited: FieldSymbol? = none
+                for member in current.originalDefinition.members(named: property.name) {
+                    if let field = member as? FieldSymbol, !field.isStatic, field.isComputed {
+                        inherited = field
+                        break
+                    }
+                }
+
+                if let field = inherited, let accessor = method.name == "get" ? getterOf(field) : setterOf(field) {
+                    root = accessor
+                }
+
+                at = SilGen.superclassOf(current.originalDefinition)
+            }
+        }
+
+        slotRoots[method] = root
+        return root
+    }
+
+    /// What a dynamic call of a method is a call of, where its slot is not
+    /// in the convention the method itself has: the method that introduces
+    /// the slot, when either is a generic class's. None for any other.
+    fn dynamicRoot(_ method: FunctionSymbol) -> FunctionSymbol? {
+        if !SilGen.hierarchiesOnce {
+            return none
+        }
+
+        let root = slotRoot(method)
+        return root !== method && (SilGen.isGeneric(root) || SilGen.isGeneric(method)) ? root : none
+    }
+
+    /// Whether a slot's entries are in the convention its generic class's
+    /// method is compiled once in.
+    fn isSlotOnce(_ root: FunctionSymbol) -> Bool => SilGen.hierarchiesOnce && SilGen.isGeneric(root) && root.typeParameters.isEmpty && unspecialisedShape(root) != none
+
+    /// Whether an object of a generic class can be made where its type
+    /// arguments are known only at run time: every slot of its vtable is
+    /// one that any of its instances fills alike.
+    fn hasSlotsOnce(_ definition: NamedTypeSymbol) -> Bool {
+        var at: NamedTypeSymbol? = definition
+        while let current = at {
+            if !isInherited(current) && SilGen.superclassOf(current) == none && current === definition {
+                return true
+            }
+
+            for method in virtualMembers(current) {
+                if !method.typeParameters.isEmpty {
+                    continue
+                }
+
+                if SilGen.isGeneric(method) && unspecialisedShape(method) == none {
+                    return false
+                }
+
+                let root = slotRoot(method)
+                if SilGen.isGeneric(root) && !isSlotOnce(root) {
+                    return false
+                }
+            }
+
+            at = SilGen.superclassOf(current)?.originalDefinition
+        }
+
+        return true
+    }
+
+    /// What stands in a slot of a class no object is made of at run time,
+    /// as its method is not compiled once.
+    fn missingSlot(_ type: ClassType) -> String {
+        let name = "$slot$missing$\(SilGen.sanitise(type.name))"
+        if silModule.find(name) == none {
+            let function = SilFunction(name, FunctionType([type], SilType.unit))
+            let entry = function.addBlock()
+            _ = entry.addArgument(type)
+            _ = entry.append(CondFailInst(entry.append(IntegerLiteralInst(SilType.bool, 1)), "a method of '\(TypeMetadata.displayName(type))' that is copied for each type"))
+            _ = entry.append(UnreachableInst())
+            _ = silModule.add(function)
+        }
+
+        return name
+    }
+
+    fn virtualMembers(_ definition: NamedTypeSymbol) -> FunctionSymbol[>..] {
+        var all: FunctionSymbol[>..] = []
+        for member in definition.members {
+            if let function = member as? FunctionSymbol {
+                all.append(function)
+            }
+        }
+
+        for member in definition.members {
+            if let field = member as? FieldSymbol, !field.isStatic, field.isComputed {
+                if let getter = getterOf(field) {
+                    all.append(getter)
+                }
+
+                if let setter = setterOf(field) {
+                    all.append(setter)
+                }
+            }
+        }
+
+        return all.filter({ SilGen.isVirtual($0) && self.names[$0] != none })
+    }
+
+    /// The entry a class has for a method of its own in a build whose
+    /// generic slots are compiled once: the method itself, where it is what
+    /// introduces the slot, or a thunk in the slot's convention. None for a
+    /// slot filled as any other, with the method's instance.
+    fn slotEntry(_ type: ClassType, _ symbol: NamedTypeSymbol, _ method: FunctionSymbol) -> String? {
+        if !SilGen.hierarchiesOnce || !method.typeParameters.isEmpty || method.declarations.isEmpty {
+            return none
+        }
+
+        let at = method.declarations[0]
+        let root = slotRoot(method)
+        let opaque = SilType.mentionsOpaque(type)
+        if !isSlotOnce(root) && !opaque {
+            return none
+        }
+
+        var slot: FunctionType
+        if SilGen.isGeneric(root) {
+            guard isSlotOnce(root), let rootInstance = unspecialisedInstance(root, unspecialisedShape(root)!, at) else {
+                return none
+            }
+
+            if root === method {
+                return rootInstance.name
+            }
+
+            slot = rootInstance.type
+        } else if let rootName = names[root], let declared = silModule.find(rootName)?.type ?? signatureOf(root, at, TypeSubstitution.empty) {
+            if root === method {
+                return rootName
+            }
+
+            slot = declared
+        } else {
+            return none
+        }
+
+        // What it converts to: the method compiled once, or the one for this class.
+        let rootShape = SilGen.isGeneric(root) ? unspecialisedShape(root)! : none
+        if !SilGen.isGeneric(method) {
+            guard let own = names[method], let plain = silModule.find(own)?.type ?? signatureOf(method, at, TypeSubstitution.empty) else {
+                return none
+            }
+
+            return slotThunk(own, plain, slot, rootShape, none, at)
+        }
+
+        if let shape = unspecialisedShape(method), let once = unspecialisedInstance(method, shape, at) {
+            // It reads its type arguments from the object's class, and may write values of them out.
+            if !opaque && symbol.isConstructed {
+                for argument in symbol.typeArguments {
+                    if let described = lower(argument), !SilType.mentionsOpaque(described) {
+                        describer(argument, described, at, debug: true)
+                    }
+                }
+            }
+
+            return slotThunk(once.name, once.type, slot, rootShape, shape, at)
+        }
+
+        if !opaque, let instance = instance(method, TypeSubstitution.forType(symbol), at) {
+            return slotThunk(instance.name, instance.type, slot, rootShape, none, at)
+        }
+
+        return none
+    }
+
+    /// A method in the convention of the slot it takes: given what a call
+    /// through the slot passes, it converts each argument, the result and
+    /// the error as a reabstraction thunk does, with the object as the
+    /// class the method is of, and gives a method compiled once the
+    /// metadata of its own class's type arguments, read from the object's.
+    fn slotThunk(_ method: String, _ source: FunctionType, _ slot: FunctionType, _ rootShape: GenericShape?, _ shape: GenericShape?, _ at: SyntaxNode) -> String? {
+        let digest = "\(HashAlgorithm.Sha256.digest(of: "\(method) in \(slot.description)".utf8Bytes()))"
+        var hash = ""
+        var taken = 0
+        for c in digest {
+            if taken == 16 {
+                break
+            }
+
+            hash += "\(c)"
+            taken += 1
+        }
+
+        let name = "$slot$\(hash)"
+        if silModule.find(name) != none {
+            return name
+        }
+
+        if let given = shape {
+            for (_, each) in given.requirements {
+                openedProtocol(each, false, false, at)
+            }
+        }
+
+        let hiddenTarget = rootShape.map({ $0.parameters.count + $0.requirements.count }) ?? 0
+        let hiddenSource = shape.map({ $0.parameters.count + $0.requirements.count }) ?? 0
+        let own = { (of: FunctionType, hidden: Int) -> FunctionType in
+            var parameters: SilType[>..] = []
+            var i = 1
+            while i < of.parameters.count - hidden {
+                parameters.append(of.parameters[i])
+                i += 1
+            }
+
+            return FunctionType(parameters, of.result, thrown: of.thrown, isAsync: of.isAsync)
+        }
+
+        return SilGen.makeConversion(silModule, own(source, hiddenSource), own(slot, hiddenTarget), name, slot, hiddenTarget, { (entry: SilBlock, receiver: SilValue) -> (function: SilValue, before: SilValue[>..], after: SilValue[>..])? in
+            // Through its own class's instance of the superclass the slot is of, then down to it.
+            let wanted = source.parameters[0] as! ClassType
+            var seen: SilValue = receiver
+            if receiver.type != wanted {
+                var ancestor: ClassType? = wanted
+                while let candidate = ancestor, candidate != receiver.type, !SilType.sameErasingOpaque(candidate, receiver.type, opaqueOnly: true) {
+                    ancestor = candidate.superclass
+                }
+
+                guard let found = ancestor else {
+                    return none
+                }
+
+                if found != seen.type {
+                    seen = entry.append(BuiltinInst("opaque_borrow_as", found, [seen]))
+                }
+
+                if found != wanted {
+                    seen = entry.append(UncheckedRefCastInst(seen, wanted))
+                }
+            }
+
+            var hidden: SilValue[>..] = []
+            if let given = shape, let made = self.unspecialised[method], let owner = SilGen.owner(made.symbol) {
+                let metadata = entry.append(BuiltinInst("object_metadata_as:\(SilGen.qualifiedName(owner))", SilType.metadata, [seen]))
+                hidden = SilGen.templateArguments(entry, metadata, given)
+            }
+
+            return (function: entry.append(FunctionRefInst(method, source)), before: [seen], after: hidden)
+        })
+    }
+
+    /// The function that gives the metadata of the superclass a generic
+    /// class has from the metadata of an instance of it made at run time: a
+    /// template's accessor, which reads the type arguments there. None for
+    /// a class with none.
+    fn superclassAccessor(_ definition: NamedTypeSymbol) {
+        let qualified = SilGen.qualifiedName(definition)
+        guard let superclass = SilGen.superclassOf(definition), silModule.superclassAccessors[qualified] == none else {
+            return
+        }
+
+        let stem = "$template$superclass$\(SilGen.sanitise(qualified))"
+        silModule.superclassAccessors[qualified] = stem
+        let shape = GenericShape(definition.typeParameters, [])
+        let opaqueScope = enterOpaque(shape)
+        let context = enterAssociatedContext(definition)
+        defer {
+            leaveAssociatedContext(context)
+            leaveOpaque(opaqueScope)
+        }
+
+        guard let lowered = lower(superclass) else {
+            _ = silModule.superclassAccessors.remove(qualified)
+            return
+        }
+
+        var parameters: SilType[>..] = []
+        for _ in shape.parameters {
+            parameters.append(SilType.metadata)
+        }
+
+        let body = SilFunction(stem + "$body", FunctionType(parameters, SilType.metadata))
+        for parameter in shape.parameters {
+            body.parameterNames.append("$metadata.\(SilGen.parameterName(parameter))")
+        }
+
+        let block = body.addBlock()
+        for parameter in body.type.parameters {
+            _ = block.addArgument(parameter)
+        }
+
+        _ = block.append(ReturnInst(block.append(MetadataInst(lowered))))
+        associatedRecipes(body, definition, shape)
+        _ = silModule.add(body)
+        let accessor = SilFunction(stem, FunctionType([SilType.metadata], SilType.metadata))
+        accessor.parameterNames.append("$metadata.Self")
+        let entry = accessor.addBlock()
+        let arguments = SilGen.templateArguments(entry, entry.addArgument(SilType.metadata), shape)
+        _ = entry.append(ReturnInst(entry.append(ApplyInst(entry.append(FunctionRefInst(body.name, body.type)), SilType.metadata, arguments))))
+        _ = silModule.add(accessor)
+    }
+
+    /// A method called through its slot, as a function of the type it has
+    /// where the receiver's type is known: what a bound method value calls
+    /// when the slot's convention is another.
+    fn dispatchShim(_ method: FunctionSymbol, _ name: String, _ type: FunctionType, _ substitution: TypeSubstitution) -> String {
+        let shim = "\(name)$dispatch"
+        // The C#'s SourceOf (SilGen.Unspecialised.cs:2761): the text of the
+        // file the declaration is in, and the file's name.
+        if silModule.find(shim) == none && !method.declarations.isEmpty, let tree = compilation.treeOf(method.declarations[0]) {
+            let syntax = method.declarations[0]
+            let source = textOf(tree)
+            let function = SilFunction(shim, type)
+            function.sourceFile = tree.path
+            var arguments: BoundExpression[>..] = []
+            for parameter in method.parameters {
+                arguments.append(BoundParameterAccess(syntax, parameter))
+            }
+
+            let call = BoundCall(syntax, BoundSelfAccess(syntax, SilGen.selfType(method, substitution), isMutable: false), method, arguments, type: method.returnType)
+            call.substitution = substitution
+            var statements: BoundStatement[>..] = [BoundReturn(syntax, call)]
+            if method.returnType.equals(core.void) {
+                statements = [BoundExpressionStatement(syntax, call), BoundReturn(syntax, none)]
+            }
+
+            FunctionLowering(self, method, function, source, substitution).lower(BoundBlock(syntax, [], statements))
+            function.removeUnreachableBlocks()
+            _ = silModule.add(function)
+        }
+
+        return shim
+    }
+}

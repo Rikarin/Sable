@@ -1,0 +1,274 @@
+module Main
+
+// src/Sable.LanguageServer/Folders.cs: the workspace folders, read from
+// disk with their packages, kept as the editor adds and removes them; and
+// the client's side of it: its settings, the files it watches, the
+// progress it shows.
+//
+// Not ported, as not needed: the warm-up compilation (the C#'s first
+// compilation is slower for the JIT; this one's is not).
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+extension LanguageServer {
+    /// The folders the client opened with: every workspace folder, or else the root.
+    static fn foldersOf(_ parameters: JsonValue?) -> String[>..] {
+        var found: String[>..] = []
+        let folders = Lsp.items(Lsp.get(parameters, "workspaceFolders"))
+        if !folders.isEmpty {
+            for folder in folders {
+                if let uri = Lsp.string(folder, "uri"), let path = LspWorkspace.pathOf(uri) {
+                    found.append(LspWorkspace.fullPath(path))
+                }
+            }
+
+            return found
+        }
+
+        var root: String? = Lsp.string(parameters, "rootPath")
+        if let rootUri = Lsp.string(parameters, "rootUri") {
+            root = LspWorkspace.pathOf(rootUri)
+        }
+
+        if let path = root {
+            found.append(LspWorkspace.fullPath(path))
+        }
+
+        return found
+    }
+
+    /// Reads what the client can do and is set to, from 'initialize'.
+    fn readClient(_ parameters: JsonValue?) {
+        let client = Lsp.get(parameters, "capabilities")
+        pull = Lsp.isObject(Lsp.get(Lsp.get(client, "textDocument"), "diagnostic"))
+        refresh = Lsp.bool(Lsp.get(Lsp.get(client, "workspace"), "diagnostics"), "refreshSupport")
+        progress = Lsp.bool(Lsp.get(client, "window"), "workDoneProgress")
+        registerWatchers = Lsp.bool(Lsp.get(Lsp.get(client, "workspace"), "didChangeWatchedFiles"), "dynamicRegistration")
+        snippets = Lsp.bool(Lsp.get(Lsp.get(Lsp.get(client, "textDocument"), "completion"), "completionItem"), "snippetSupport")
+        if let options = Lsp.get(parameters, "initializationOptions") {
+            readSettings(options)
+        }
+    }
+
+    /// The server's settings, as 'initializationOptions' or the 'sable'
+    /// section of 'workspace/didChangeConfiguration' give them; a setting
+    /// not given keeps its value.
+    fn readSettings(_ settings: JsonValue) {
+        if let workspace = Lsp.get(Lsp.get(settings, "diagnostics"), "workspace"), let on = asBool(workspace) {
+            diagnoseClosed = on
+        }
+
+        if let hints = LanguageServer.enabled(settings, "inlayHints") {
+            inlayHints = hints
+        }
+
+        if let on = LanguageServer.enabled(settings, "lints") {
+            lints = on
+        }
+    }
+
+    /// A setting written '{ "enable": b }', or as 'b' alone.
+    static fn enabled(_ settings: JsonValue, _ name: String) -> Bool? {
+        guard let value = Lsp.get(settings, name) else {
+            return none
+        }
+
+        if let on = asBool(value) {
+            return on
+        }
+
+        if Lsp.isObject(value), let section = Lsp.get(value, "enable") {
+            return asBool(section)
+        }
+
+        return none
+    }
+
+    /// 'initialized': the client is ready for the server's requests. It is
+    /// asked to watch the files that change what is compiled, when it lets
+    /// the server say so.
+    fn clientInitialized() {
+        clientReady = true
+        if registerWatchers {
+            _ = sendRequest("client/registerCapability", object([member("registrations", array([object([
+                member("id", text("sable-watched-files")),
+                member("method", text("workspace/didChangeWatchedFiles")),
+                member("registerOptions", object([member("watchers", array([
+                    object([member("globPattern", text("**/*.sb"))]),
+                    object([member("globPattern", text("**/sable.toml"))]),
+                    object([member("globPattern", text("**/sable.lock"))]),
+                ]))])),
+            ])]))]))
+        }
+    }
+
+    /// The packages under every folder, as the driver reads them. A folder
+    /// inside another is read with it, so a package is counted once. A
+    /// failure is logged, and leaves that folder's files loose.
+    fn readProjects(_ given: String[>..]) -> ProjectLayout {
+        var projects: LanguageProject[>..] = []
+        var seen = Set<String>()
+        for folder in given {
+            if !Directory.exists(folder) {
+                continue
+            }
+
+            do {
+                try Task.catchingPanic({ () -> Void in
+                    for project in LanguageProjects.of(folder, { self.log($0) }) {
+                        if !seen.insert(LspWorkspace.fullPath(project.directory)) {
+                            continue
+                        }
+
+                        self.log("package \(project.name) in \(project.directory): features [\(project.features.joined(separator: ", "))], \(project.dependencies.count) dependency file(s)")
+                        projects.append(project)
+                    }
+                })
+            } catch {
+                log("cannot read the packages under \(folder): \(error.message)")
+            }
+        }
+
+        return projects.isEmpty ? ProjectLayout.empty : ProjectLayout(projects)
+    }
+
+    /// Reads the packages of every folder again, then the source files of
+    /// 'added': the packages first, since each file is parsed with its
+    /// package's features. Reported as progress where the client shows it
+    /// and is ready for it (with 'report'). Diagnostics are then due at
+    /// once. Reading that panics is logged, as the C# logs a load that
+    /// throws (Folders.cs 193).
+    fn load(_ added: String[>..], report: Bool = true) {
+        let started = Runtime.monotonicNanoseconds()
+        var token: String? = none
+        if report && progress && clientReady {
+            token = beginProgress(added.isEmpty ? "Reading the packages" : "Loading the workspace")
+        }
+
+        var count = 0
+        var failed = false
+        do {
+            try Task.catchingPanic({ () -> Void in
+                self.workspace.setLayout(self.readProjects(self.folders))
+                var wanted: (path: String, options: Compiler.Syntax.ParseOptions)[>..] = []
+                var seen = Set<String>()
+                for folder in added {
+                    if !Directory.exists(folder) {
+                        continue
+                    }
+
+                    for found in LspWorkspace.sourceFilesUnder(folder) {
+                        let path = LspWorkspace.fullPath(found)
+                        if !seen.insert(path) {
+                            continue
+                        }
+
+                        wanted.append((path: path, options: self.workspace.optionsFor(path)))
+                    }
+                }
+
+                // Read and parsed on several threads at once, as the C#'s
+                // are (AsParallel): a ParsedFile is Sendable, its SourceFile
+                // made here.
+                let parsed = wanted.parallel.map { (file: (path: String, options: Compiler.Syntax.ParseOptions)) -> ParsedFile in
+                    return ParsedFile.parse(Library.source(file.path), file.options)
+                }
+
+                var files: (path: String, file: SourceFile)[>..] = []
+                for (i, file) in wanted.enumerated() {
+                    files.append((path: file.path, file: LspWorkspace.fileOf(file.path, parsed[i])))
+                }
+
+                self.workspace.addFromDisk(files)
+                count = files.count
+            })
+
+            let names = TextBuilder()
+            for (i, folder) in added.enumerated() {
+                if i > 0 {
+                    names.append(", ")
+                }
+
+                names.append(folder)
+            }
+
+            log("loaded \(count) file(s) from \(names.build()) in \((Runtime.monotonicNanoseconds() - started) / 1000000) ms")
+        } catch {
+            failed = true
+            log("loading failed: \(error.description(backtrace: true))")
+        }
+
+        if let known = token {
+            notify("$/progress", object([member("token", text(known)), member("value", object([member("kind", text("end")), member("message", text(failed ? "failed" : "\(count) file(s)"))]))]))
+        }
+
+        loaded = true
+        changed()
+    }
+
+    /// Work done progress, once the client has made the token: its token,
+    /// or none when the client refused or did not answer within ten
+    /// seconds. What arrives meanwhile is handled after the loading.
+    fn beginProgress(_ title: String) -> String? {
+        requests += 1
+        let token = "sable-progress-\(requests)"
+        let id = sendRequest("window/workDoneProgress/create", object([member("token", text(token))]))
+        guard let answer = answerTo(id, within: 10000000000), Lsp.get(answer, "error") == none else {
+            return none
+        }
+
+        notify("$/progress", object([
+            member("token", text(token)), member("value", object([member("kind", text("begin")), member("title", text(title)), member("cancellable", boolean(false))])),
+        ]))
+        return token
+    }
+
+    /// 'workspace/didChangeWorkspaceFolders': the files of a folder removed
+    /// are forgotten — unless open, or in a folder still there — and those
+    /// of a folder added are read.
+    fn changeFolders(_ parameters: JsonValue?) {
+        let change = Lsp.get(parameters, "event")
+        let removed = LanguageServer.pathsOf(Lsp.get(change, "removed"))
+        var added: String[>..] = []
+        for folder in LanguageServer.pathsOf(Lsp.get(change, "added")) {
+            if !folders.contains(folder) {
+                added.append(folder)
+            }
+        }
+
+        var kept: String[>..] = []
+        for folder in folders {
+            if !removed.contains(folder) {
+                kept.append(folder)
+            }
+        }
+
+        kept.append(contentsOf: added)
+        folders = kept
+        for folder in removed {
+            workspace.forget(folder, folders)
+        }
+
+        load(added)
+        changed()
+    }
+
+    static fn pathsOf(_ folders: JsonValue?) -> String[>..] {
+        var paths: String[>..] = []
+        for folder in Lsp.items(folders) {
+            if let uri = Lsp.string(folder, "uri"), let path = LspWorkspace.pathOf(uri) {
+                paths.append(LspWorkspace.fullPath(path))
+            }
+        }
+
+        return paths
+    }
+}

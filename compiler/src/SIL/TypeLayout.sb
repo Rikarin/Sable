@@ -1,0 +1,534 @@
+module Compiler.SIL
+
+// src/Sable.SIL/TypeLayout.cs.
+//
+// The C# keeps each aggregate's layout in a ConditionalWeakTable, by the
+// type object; with no weak table (docs/selfhost.md, gap 4) nor hashing by
+// identity (gap 3), the layouts are kept by the type's serial, for as long
+// as the compiler runs, under a Mutex, as any thread may ask. Worked out
+// each time it is asked for, a nested type's layout costs time exponential
+// in its depth. The pointer width is a [ThreadStatic] in the C#, each
+// thread's own: a ThreadLocal here, read only once some thread has asked
+// for one other than 8, so that a native target's lowering, which asks for
+// it everywhere, pays one relaxed load.
+//
+
+import Sable.Collections
+import Sable.Concurrency
+
+/// Where a value of each SIL type is in memory: its size, its alignment, its
+/// stride and where its parts are. The code generator lays values out by
+/// it, and type metadata (TypeMetadata) reports it, so that a native
+/// program and the interpreter give the same numbers.
+///
+/// Most aggregates are laid out as C lays out a struct: each part at the
+/// next offset its alignment allows, the whole rounded up to the largest
+/// alignment. '@packed' and '@align(n)' (SYNTAX.md §22) change the rule: a
+/// packed struct's parts follow one another with no padding, and an
+/// over-aligned one starts at a multiple of its alignment wherever it is
+/// held. Such an aggregate, or one holding one, is 'explicit': the code
+/// generator writes its padding out, since LLVM's literal structs cannot
+/// say it.
+///
+/// An enum is laid out in the least room its cases allow. An optional
+/// reference — one case holding a class reference or a string, one holding
+/// nothing — is the reference itself, null for none. One case holding a
+/// Bool or a Char and the rest nothing is that scalar, each other case one
+/// of the values it never takes (its niche): 'Bool?' is a byte with none 2,
+/// 'Char?' four bytes with none U+110000. Anything else is a tag — a byte,
+/// unless there are more than 256 cases — and room for the largest payload,
+/// in units of the most aligned one, after the tag.
+public struct TypeLayout {
+    /// How an aggregate is laid out: for each part, its offset in bytes; its
+    /// size, a multiple of its alignment; its alignment; and whether it needs
+    /// its padding written out: packed, over-aligned, or holding such a part.
+    public struct Aggregate {
+        public let offsets: Int[>..]
+        public let size: Int
+        public let align: Int
+        public let isExplicit: Bool
+
+        public init(_ offsets: Int[>..], _ size: Int, _ align: Int, _ isExplicit: Bool) {
+            self.offsets = offsets
+            self.size = size
+            self.align = align
+            self.isExplicit = isExplicit
+        }
+    }
+
+    /// A scalar with values to spare, holding an enum: the case with the
+    /// payload, the payload, its size, and the first value no payload takes.
+    public struct NicheLayout {
+        public let someIndex: Int
+        public let payload: SilType
+        public let bytes: Int
+        public let spare: Int
+
+        public init(_ someIndex: Int, _ payload: SilType, _ bytes: Int, _ spare: Int) {
+            self.someIndex = someIndex
+            self.payload = payload
+            self.bytes = bytes
+            self.spare = spare
+        }
+
+        /// The value a case without a payload is: the spare values, in case order.
+        public fn valueOf(_ type: EnumType, _ caseIndex: Int) -> Int {
+            var empty = 0
+            var i = 0
+            while i < caseIndex && i < type.cases.count {
+                if type.cases[i].payload == none {
+                    empty += 1
+                }
+
+                i += 1
+            }
+
+            return spare + empty
+        }
+    }
+
+    /// Each thread's pointer width, 0 for the default (the C#'s
+    /// [ThreadStatic] _pointerBytes); and whether any thread has set one
+    /// other than 8, before which no thread's is read.
+    static let pointerBytesSet: ThreadLocal<Int> = ThreadLocal { 0 }
+    static let pointerBytesNarrowed: Atomic<Bool> = Atomic(false)
+
+    /// The bytes of a pointer on the target being compiled for: 4 on WebAssembly, 8 elsewhere (and in the interpreter).
+    public static var pointerBytes: Int {
+        get {
+            if !TypeLayout.pointerBytesNarrowed.load(ordering: .Relaxed) {
+                return 8
+            }
+
+            let set = TypeLayout.pointerBytesSet.value
+            return set == 0 ? 8 : set
+        }
+        set {
+            if newValue != 8 && newValue != 0 {
+                TypeLayout.pointerBytesNarrowed.store(true)
+            }
+
+            if TypeLayout.pointerBytesNarrowed.load(ordering: .Relaxed) {
+                TypeLayout.pointerBytesSet.value = newValue
+            }
+        }
+    }
+
+    /// The bytes of the header every counted object starts with (docs/06 §6.2): its metadata, its count, its flags.
+    public static var objectHeaderSize: Int => TypeLayout.pointerBytes + 8
+
+    /// How the runtime aligns every block it allocates.
+    public static let heapAlign: Int = 16
+
+    /// Bytes a value of the type occupies, as it is stored.
+    public static fn size(_ type: SilType) -> Int {
+        if type == SilType.bool {
+            return 1
+        }
+
+        if type == SilType.int || type == SilType.f64 {
+            return 8
+        }
+
+        if type == SilType.f32 {
+            return 4
+        }
+
+        if type == SilType.f16 || type == SilType.bf16 {
+            return 2
+        }
+
+        if let info = SilType.integerInfo(type) {
+            return info.bits / 8
+        }
+
+        if type == SilType.char {
+            return 4
+        }
+
+        if type == SilType.string || type == SilType.metadata || type == SilType.witnessTable {
+            return TypeLayout.pointerBytes
+        }
+
+        if type is AddressType || type is FunctionType || type is ClassType || type is ArrayType {
+            return TypeLayout.pointerBytes
+        }
+
+        if let structType = type as? StructType, structType.isInline {
+            return TypeLayout.pointerBytes
+        }
+
+        if type is InlinePointerType {
+            return TypeLayout.pointerBytes
+        }
+
+        if type == SilType.object || type == SilType.regionType {
+            return TypeLayout.pointerBytes
+        }
+
+        if type is OpaqueType {
+            return TypeLayout.pointerBytes
+        }
+
+        if type is ThickFunctionType {
+            return 2 * TypeLayout.pointerBytes
+        }
+
+        if type is WeakStorageType || type is UnownedStorageType {
+            return TypeLayout.pointerBytes
+        }
+
+        if let enumType = type as? EnumType {
+            if TypeLayout.isNullable(enumType) {
+                return TypeLayout.pointerBytes
+            }
+
+            if let niche = TypeLayout.niche(enumType) {
+                return niche.bytes
+            }
+
+            return TypeLayout.taggedSize(enumType)
+        }
+
+        if let structType = type as? StructType {
+            return TypeLayout.of(structType).size
+        }
+
+        if let tuple = type as? TupleType {
+            return TypeLayout.of(tuple).size
+        }
+
+        if let slice = type as? SliceType {
+            return TypeLayout.size(slice.parts)
+        }
+
+        if let vector = type as? VectorType {
+            return TypeLayout.roundUp(TypeLayout.vectorBytes(vector), TypeLayout.align(vector))
+        }
+
+        if let fixedArray = type as? FixedArrayType {
+            return TypeLayout.roundUp(TypeLayout.elementsOffset(fixedArray) + TypeLayout.stride(fixedArray.element) * fixedArray.count, TypeLayout.align(fixedArray))
+        }
+
+        return 0
+    }
+
+    /// Where an inline array's elements start: at its start for a fixed one,
+    /// after its count — an Int — aligned for them, for a bounded one.
+    public static fn elementsOffset(_ type: FixedArrayType) -> Int => type.isBounded ? TypeLayout.roundUp(8, TypeLayout.align(type.element)) : 0
+
+    /// The bytes an inline array of the element and count takes: what the
+    /// cap on one is checked against (maximumInlineBytes).
+    public static fn inlineBytes(_ element: SilType, _ count: Int, _ bounded: Bool) -> Int =>
+        (bounded ? TypeLayout.roundUp(8, TypeLayout.align(element)) : 0) + TypeLayout.stride(element) * count
+
+    /// The most bytes an inline array, 'T[k]' or 'T[..k]', may take: its
+    /// value lives in a frame, a field or a payload, copied as a whole and
+    /// held on the stack (a thread's may be as small as 256 KiB, docs/06), so
+    /// a larger one is a compile-time error that names the heap's kinds.
+    public static let maximumInlineBytes: Int = 64 * 1024
+
+    /// The bytes a vector's lanes take, side by side: a Bool lane is a bit.
+    /// LLVM stores '<N x T>' in that many, aligned to the power of two at or
+    /// above it — its natural alignment, which every target Sable has leaves
+    /// as it is — and rounds its size up to that.
+    static fn vectorBytes(_ vector: VectorType) -> Int => (vector.count * (vector.element == SilType.bool ? 1 : TypeLayout.size(vector.element) * 8) + 7) / 8
+
+    public static fn align(_ type: SilType) -> Int {
+        if type == SilType.bool {
+            return 1
+        }
+
+        if type == SilType.char {
+            return 4
+        }
+
+        if type == SilType.f32 {
+            return 4
+        }
+
+        if type == SilType.f16 || type == SilType.bf16 {
+            return 2
+        }
+
+        if let info = SilType.integerInfo(type) {
+            return info.bits / 8
+        }
+
+        if type == SilType.int || type == SilType.f64 {
+            return 8
+        }
+
+        if type == SilType.unit {
+            return 1
+        }
+
+        if let structType = type as? StructType {
+            if structType.isInline {
+                return TypeLayout.pointerBytes
+            }
+
+            return TypeLayout.of(structType).align
+        }
+
+        if let tuple = type as? TupleType {
+            return TypeLayout.of(tuple).align
+        }
+
+        if let enumType = type as? EnumType {
+            if TypeLayout.isNullable(enumType) {
+                return TypeLayout.pointerBytes
+            }
+
+            if let niche = TypeLayout.niche(enumType) {
+                return niche.bytes
+            }
+
+            return (TypeLayout.area(enumType).unit).max(other: TypeLayout.tagBytes(enumType))
+        }
+
+        if let vector = type as? VectorType {
+            return TypeLayout.vectorBytes(vector).nextPowerOfTwo()
+        }
+
+        if let fixedArray = type as? FixedArrayType {
+            if fixedArray.isBounded {
+                return (8).max(other: TypeLayout.align(fixedArray.element))
+            }
+
+            return TypeLayout.align(fixedArray.element)
+        }
+
+        return TypeLayout.pointerBytes
+    }
+
+    /// The distance from one value of the type to the next in an array: its
+    /// size rounded up to its alignment (0 for a type with no bytes, as an
+    /// array of them has none).
+    public static fn stride(_ type: SilType) -> Int => TypeLayout.roundUp(TypeLayout.size(type), TypeLayout.align(type))
+
+    /// The alignment a part is laid out with when its aggregate is written as
+    /// LLVM lays a literal struct out: a byte for an explicit one, whose
+    /// padding is written out and which LLVM therefore thinks unaligned.
+    public static fn writtenAlign(_ type: SilType) -> Int {
+        if let structType = type as? StructType, !structType.isInline {
+            return TypeLayout.of(structType).isExplicit ? 1 : TypeLayout.align(type)
+        }
+
+        if let tuple = type as? TupleType {
+            return TypeLayout.of(tuple).isExplicit ? 1 : TypeLayout.align(type)
+        }
+
+        return TypeLayout.align(type)
+    }
+
+    /// What a struct is laid out as: its fields, after a hidden live byte for one with a deinit.
+    public static fn structParts(_ type: StructType) -> SilType[>..] {
+        var parts: SilType[>..] = []
+        if type.deinitFunction != none {
+            parts.append(SilType.bool)
+        }
+
+        for field in type.fields {
+            parts.append(field.type)
+        }
+
+        return parts
+    }
+
+    /// Where a struct's field is among its parts: one further along when there is a live byte.
+    public static fn partIndex(_ type: StructType, _ field: Int) -> Int => type.deinitFunction == none ? field : field + 1
+
+    /// A struct's layout: its parts, a live byte first for one with a deinit.
+    public static fn of(_ type: StructType) -> Aggregate {
+        if let known = TypeLayout.aggregates.withLock({ $0[type.serial] }) {
+            return known
+        }
+
+        let laidOut = TypeLayout.layOut(TypeLayout.structParts(type), type.isPacked, type.alignment)
+        return TypeLayout.kept(TypeLayout.aggregates, type.serial, laidOut)
+    }
+
+    public static fn of(_ type: TupleType) -> Aggregate {
+        if let known = TypeLayout.aggregates.withLock({ $0[type.serial] }) {
+            return known
+        }
+
+        let laidOut = TypeLayout.layOut(type.elements, false, 0)
+        return TypeLayout.kept(TypeLayout.aggregates, type.serial, laidOut)
+    }
+
+    /// The layouts of structs and tuples, and of objects, by their types'
+    /// serials: any thread lowering or emitting asks (the C#'s
+    /// ConditionalWeakTable). Laid out outside the lock, as a part's layout
+    /// is asked for on the way; of two threads that lay one out at once,
+    /// the first kept is what both give.
+    static let aggregates: Mutex<Dictionary<Int, Aggregate>> = Mutex([:])
+    static let objects: Mutex<Dictionary<Int, Aggregate>> = Mutex([:])
+
+    /// The layout kept for the serial: this one, unless another thread kept
+    /// one first.
+    static fn kept(_ table: Mutex<Dictionary<Int, Aggregate>>, _ serial: Int, _ laidOut: Aggregate) -> Aggregate {
+        return table.withLock({ layouts in
+            if let known = layouts[serial] {
+                return known
+            }
+
+            layouts[serial] = laidOut
+            return laidOut
+        })
+    }
+
+    /// The parts of an object as laid out: the header — its type, its count, its flags — then its fields.
+    public static fn objectParts(_ type: ClassType) -> SilType[>..] {
+        var parts: SilType[>..] = [SilType.object, SilType.u32, SilType.u32]
+        for field in type.fields {
+            parts.append(field.type)
+        }
+
+        return parts
+    }
+
+    /// An object's layout: the header, then the fields (whose offsets are from index 3 on).
+    public static fn object(_ type: ClassType) -> Aggregate {
+        if let known = TypeLayout.objects.withLock({ $0[type.serial] }) {
+            return known
+        }
+
+        let laidOut = TypeLayout.layOut(TypeLayout.objectParts(type), false, 0)
+        return TypeLayout.kept(TypeLayout.objects, type.serial, laidOut)
+    }
+
+    /// Where a field of an object is, from its start, the header's bytes among them.
+    public static fn fieldOffset(_ type: ClassType, _ field: Int) -> Int => TypeLayout.object(type).offsets[field + 3]
+
+    /// The bytes an object made in the frame with no header leaves out
+    /// (StackHeaders): the header's, as far as a multiple of the heap's
+    /// alignment, so that every field stays as aligned as on the heap — all
+    /// 16 of a 64-bit target's header; of wasm32's 12, 16 when the first
+    /// field is at 16, and otherwise none.
+    public static fn headerlessDropped(_ type: ClassType) -> Int {
+        let layout = TypeLayout.object(type)
+        let first = type.fields.count > 0 ? layout.offsets[3] : layout.size
+        return first / TypeLayout.heapAlign * TypeLayout.heapAlign
+    }
+
+    /// Where a field of a struct is, from its start.
+    public static fn fieldOffset(_ type: StructType, _ field: Int) -> Int => TypeLayout.of(type).offsets[TypeLayout.partIndex(type, field)]
+
+    public static fn layOut(_ parts: SilType[>..], _ packed: Bool, _ alignment: Int) -> Aggregate {
+        var natural = 1
+        if parts.count > 0 {
+            natural = TypeLayout.align(parts[0])
+            for part in parts {
+                natural = (natural).max(other: TypeLayout.align(part))
+            }
+        }
+
+        let align = packed ? (1).max(other: alignment) : (natural).max(other: alignment)
+        var offsets: Int[>..] = []
+        let explicitly = packed || alignment > natural || !parts.allSatisfy({ p in TypeLayout.writtenAlign(p) == TypeLayout.align(p) })
+        var end = 0
+        for part in parts {
+            let at = packed ? end : TypeLayout.roundUp(end, TypeLayout.align(part))
+            offsets.append(at)
+            end = at + TypeLayout.size(part)
+        }
+
+        return Aggregate(offsets, TypeLayout.roundUp(end, align), align, explicitly)
+    }
+
+    public static fn roundUp(_ offset: Int, _ align: Int) -> Int => (offset + align - 1) / align * align
+
+    public static fn isNullable(_ type: EnumType) -> Bool {
+        if type.cases.count != 2 {
+            return false
+        }
+
+        let filled = TypeLayout.someCase(type)
+        if type.cases[1 - filled].payload != none {
+            return false
+        }
+
+        guard let payload = type.cases[filled].payload else {
+            return false
+        }
+
+        return payload is ClassType || payload == SilType.string
+    }
+
+    public static fn someCase(_ type: EnumType) -> Int => type.cases[0].payload == none ? 1 : 0
+
+    public static fn niche(_ type: EnumType) -> NicheLayout? {
+        var payloads: (payload: SilType, index: Int)[>..] = []
+        for (i, c) in type.cases.enumerated() {
+            if let payload = c.payload {
+                payloads.append((payload: payload, index: i))
+            }
+        }
+
+        if payloads.count != 1 || !payloads[0].payload.isTrivial {
+            return none
+        }
+
+        let payload = payloads[0].payload
+        let withPayload = payloads[0].index
+        let empty = type.cases.count - 1
+        if payload == SilType.bool && empty <= 254 {
+            return NicheLayout(withPayload, payload, 1, 2)
+        }
+
+        if payload == SilType.char && empty <= 0x7FFFFFFF - 0x110000 {
+            return NicheLayout(withPayload, payload, 4, 0x110000)
+        }
+
+        return none
+    }
+
+    /// A tagged enum's tag: a byte, or four for more than 256 cases.
+    public static fn tagBytes(_ type: EnumType) -> Int => type.cases.count <= 256 ? 1 : 4
+
+    /// A tagged enum's payload area: so many units of the most aligned payload's alignment, room for the largest.
+    public static fn area(_ type: EnumType) -> (count: Int, unit: Int) {
+        var payloads: SilType[>..] = []
+        for c in type.cases {
+            if let payload = c.payload {
+                payloads.append(payload)
+            }
+        }
+
+        var size = 0
+        for payload in payloads {
+            size = (size).max(other: TypeLayout.size(payload))
+        }
+
+        if size == 0 {
+            return (count: 0, unit: 1)
+        }
+
+        var unit = TypeLayout.align(payloads[0])
+        for payload in payloads {
+            unit = (unit).max(other: TypeLayout.align(payload))
+        }
+
+        return (count: (size + unit - 1) / unit, unit: unit)
+    }
+
+    /// Where a tagged enum's payload area starts: after the tag, aligned for the area.
+    public static fn areaOffset(_ type: EnumType) -> Int {
+        let unit = TypeLayout.area(type).unit
+        return (TypeLayout.tagBytes(type) + unit - 1) / unit * unit
+    }
+
+    /// Where a case's payload is in a value of the enum: at the start when
+    /// the enum is the payload itself (a nullable reference, a niche), else
+    /// after the tag.
+    public static fn payloadOffset(_ type: EnumType) -> Int => TypeLayout.isNullable(type) || TypeLayout.niche(type) != none ? 0 : TypeLayout.areaOffset(type)
+
+    public static fn taggedSize(_ type: EnumType) -> Int {
+        let area = TypeLayout.area(type)
+        let align = (area.unit).max(other: TypeLayout.tagBytes(type))
+        let end = area.count == 0 ? TypeLayout.tagBytes(type) : TypeLayout.areaOffset(type) + area.count * area.unit
+        return (end + align - 1) / align * align
+    }
+}

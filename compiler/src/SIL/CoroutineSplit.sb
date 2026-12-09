@@ -1,0 +1,223 @@
+module Compiler.SIL
+
+// src/Sable.SIL/CoroutineSplit.cs.
+
+import Sable.Collections
+
+/// The coroutine split's mechanics, shared by the two kinds of function
+/// that stop part-way and are resumed later: generators, which stop at each
+/// 'yield' (SilGenGenerators.sb), and async functions, which stop where
+/// their task waits (AsyncLowering).
+///
+/// Either is one function — its resume function — whose state lives in a
+/// frame rather than in the machine's: every slot the body makes is a
+/// field of the frame, the frame records the state to resume at, and the
+/// entry branches on that state to where the body stopped. What else the
+/// body holds when it stops must be in the frame too: a generator's
+/// lowering refuses anything else ('liveIn' says what that is), and the
+/// async split moves it there.
+struct CoroutineSplit {
+    /// Makes each slot a field of the frame: 'fields' gives each its
+    /// field's address. An address not yet in a block takes the slot's
+    /// place; one already placed — in the entry, before every state —
+    /// replaces it. Every use of the slot then uses the field, and the
+    /// slot's 'dealloc_stack's go: the frame holds it.
+    static fn slotsToFields(_ function: SilFunction, _ fields: Dictionary<AllocStackInst, SilInstruction>) {
+        if fields.isEmpty {
+            return
+        }
+
+        for (slot, field) in fields {
+            guard let block = slot.block else {
+                continue
+            }
+
+            guard let index = block.instructions.firstIndex(where: { $0 === slot }) else {
+                continue
+            }
+
+            if field.location == none {
+                field.location = slot.location
+            }
+
+            if field.block == none {
+                field.block = block
+                block.instructions[index] = field
+            } else {
+                _ = block.instructions.remove(at: index)
+            }
+        }
+
+        for block in function.blocks {
+            var kept: SilInstruction[>..] = []
+            for instruction in block.instructions {
+                if let dealloc = instruction as? DeallocStackInst, let slot = dealloc.address as? AllocStackInst, fields[slot] != none {
+                    continue
+                }
+
+                kept.append(instruction)
+            }
+
+            block.instructions = kept
+
+            for instruction in block.instructions {
+                for i in 0..<instruction.operands.count {
+                    if let slot = instruction.operands[i] as? AllocStackInst, let field = fields[slot] {
+                        instruction.setOperand(i, field)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Branches from 'block' on the state: to each target for its state,
+    /// counted from 'first'. The block left — for any other state — is
+    /// returned, for the caller to end.
+    static fn dispatch(_ function: SilFunction, _ block: SilBlock, _ state: SilValue, _ targets: SilBlock[>..], _ first: Int, _ location: SilLocation? = none) -> SilBlock {
+        var from = block
+        for k in 0..<targets.count {
+            let value = from.append(IntegerLiteralInst(SilType.int, first + k))
+            value.location = location
+            let isState = from.append(BuiltinInst("cmp_eq_Int", SilType.bool, [state, value]))
+            isState.location = location
+            let otherwise = function.addBlock()
+            let branch = from.append(CondBranchInst(isState, targets[k], [], otherwise, []))
+            branch.location = location
+            from = otherwise
+        }
+
+        return from
+    }
+
+    /// For each block, the values it uses that are made before it — in
+    /// another block, or as its arguments — on some path to it: what is
+    /// live into it. A value the entry makes is there in every state.
+    static fn liveIn(_ function: SilFunction) -> Dictionary<SilBlock, Set<SilValue>> {
+        var defined: Dictionary<SilBlock, Set<SilValue>> = [:]
+        var used: Dictionary<SilBlock, Set<SilValue>> = [:]
+        for block in function.blocks {
+            var defs = Set<SilValue>()
+            var uses = Set<SilValue>()
+            for instruction in block.instructions {
+                for operand in instruction.operands {
+                    if !defs.contains(operand) && (operand is SilInstruction || operand is SilArgument) {
+                        _ = uses.insert(operand)
+                    }
+                }
+
+                _ = defs.insert(instruction)
+            }
+
+            // A block's own arguments are made as it is entered: they are
+            // live into it only in that its predecessors send them.
+            for argument in block.arguments {
+                _ = uses.remove(argument)
+                _ = defs.insert(argument)
+            }
+
+            defined[block] = defs
+            used[block] = uses
+        }
+
+        var live: Dictionary<SilBlock, Set<SilValue>> = [:]
+        for block in function.blocks {
+            live[block] = used[block] ?? Set<SilValue>()
+        }
+
+        var changed = true
+        while changed {
+            changed = false
+            var i = function.blocks.count - 1
+            while i >= 0 {
+                let block = function.blocks[i]
+                for successor in block.successors {
+                    for value in live[successor] ?? Set<SilValue>() {
+                        if !(defined[block]?.contains(value) ?? false) {
+                            var mine = live[block] ?? Set<SilValue>()
+                            if mine.insert(value) {
+                                live[block] = mine
+                                changed = true
+                            }
+                        }
+                    }
+                }
+
+                i -= 1
+            }
+        }
+
+        return live
+    }
+
+    /// 'liveIn', each block's values in the order the C#'s HashSet
+    /// enumerates them (NetHashSet): what AsyncLowering keeps in the frame,
+    /// and in what order, follows it.
+    static fn liveInOrdered(_ function: SilFunction) -> Dictionary<SilBlock, NetHashSet> {
+        var defined: Dictionary<SilBlock, Set<SilValue>> = [:]
+        var used: Dictionary<SilBlock, NetHashSet> = [:]
+        for block in function.blocks {
+            var defs = Set<SilValue>()
+            let uses = NetHashSet()
+            for instruction in block.instructions {
+                for operand in instruction.operands {
+                    if !defs.contains(operand) && (operand is SilInstruction || operand is SilArgument) {
+                        _ = uses.add(operand)
+                    }
+                }
+
+                _ = defs.insert(instruction)
+            }
+
+            // A block's own arguments are made as it is entered: they are
+            // live into it only in that its predecessors send them.
+            var arguments: SilValue[>..] = []
+            for argument in block.arguments {
+                arguments.append(argument)
+                _ = defs.insert(argument)
+            }
+
+            uses.exceptWith(arguments)
+            defined[block] = defs
+            used[block] = uses
+        }
+
+        var live: Dictionary<SilBlock, NetHashSet> = [:]
+        for block in function.blocks {
+            live[block] = NetHashSet(copying: used[block]!)
+        }
+
+        var changed = true
+        while changed {
+            changed = false
+            var i = function.blocks.count - 1
+            while i >= 0 {
+                let block = function.blocks[i]
+                let mine = live[block]!
+                for successor in block.successors {
+                    for value in live[successor]!.values {
+                        if !(defined[block]!.contains(value)) && mine.add(value) {
+                            changed = true
+                        }
+                    }
+                }
+
+                i -= 1
+            }
+        }
+
+        return live
+    }
+
+    /// True for a value the entry block makes: one there in every state.
+    static fn madeByEntry(_ value: SilValue, _ entry: SilBlock) -> Bool {
+        if let argument = value as? SilArgument {
+            return argument.block === entry
+        }
+
+        if let instruction = value as? SilInstruction {
+            return instruction.block === entry
+        }
+
+        return false
+    }
+}

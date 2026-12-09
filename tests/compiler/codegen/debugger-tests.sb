@@ -1,0 +1,81 @@
+//@ steps
+//@ requires: lldb os:windows
+//@ env: SABLE_WORKERS=0
+//=== debugger-break-stops-on-the-line-that-asked
+// docs/04 §2.5: a program built with -g, driven through the real lldb, with
+// no plugin. Debugger.break() under lldb: the program sees it is attached,
+// and stops on the line that asked, in its own frame, not the runtime's.
+//
+// Windows only: there lldb reads the PDB and names a scalar by the C type
+// CodeView describes it as (Int is long long), so the text is Windows' own.
+// A program run there has a console of its own: what it prints is written
+// to a file, read after; a breakpoint instruction ends the batch's commands
+// as a crash does, so the program is let finish (-k). Run with no input: an
+// lldb left a terminal's can wait on it after a stop.
+sable build -g brk.sb -o brk | -
+$ lldb --batch -o 'settings set frame-format "frame #${frame.index}: ${function.name-with-args} at ${line.file.basename}:${line.number}\n"' -o "process launch -o printed.txt" -k continue -- brk | grep frame #[0-9]+: .* at brk\.sb:
+$ cmd /c type printed.txt
+//--- brk.sb
+module Brk
+import Sable.Diagnostics
+
+@main
+fn main() {
+    print("attached \(Debugger.isAttached)")
+    Debugger.break()
+    print("after")
+}
+//=== lldb-shows-frames-locals-and-types
+// The frames, where it stopped with its arguments and its caller; the
+// locals, with Sable's names for their types (but scalars, C's on Windows);
+// and not mistaken for Swift (no line may say 'Swift compiler').
+sable build -g debug.sb -o debug | -
+$ lldb --batch -o 'settings set frame-format "frame #${frame.index}: ${function.name-with-args} at ${line.file.basename}:${line.number}\n"' -o "breakpoint set --file debug.sb --line 13" -o "process launch -o printed.txt" -o bt -o "frame variable" -o up -o "frame variable" -o kill -- debug | grep frame #[0-9]+: .* at debug\.sb:|^\(.*\) [a-z]+ = |Swift compiler
+//--- debug.sb
+module Debug
+
+struct Point {
+    var x: Int
+    var y: Int
+}
+
+fn gcd(_ a: Int, _ b: Int) -> Int {
+    var x = a
+    var y = b
+    while y != 0 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    return x
+}
+
+@main
+fn main() {
+    let p = Point(x: 1071, y: 462)
+    let ratio: F64 = 2.5
+    let flag = true
+    print(gcd(p.x, p.y))
+}
+//=== lldb-shows-the-locals-of-an-async-function
+// An async function that has been suspended and resumed keeps its
+// parameters and locals in its frame, on its task's slab: lldb shows them
+// there, by their names, after the await as before it.
+sable build -g asyncdebug.sb -o asyncdebug | -
+$ lldb --batch -o "breakpoint set --file asyncdebug.sb --line 8" -o "process launch -o printed.txt" -o "frame variable" -o kill -- asyncdebug | grep ^\(.*\) [a-z]+ =
+//--- asyncdebug.sb
+module AsyncDebug
+
+fn slow(_ n: Int) async -> Int {
+    let base = n * 2
+    await Task.yield()
+    try? await Task.sleep(nanoseconds: 1_000_000)
+    let total = base + 1
+    return total
+}
+
+@main
+fn main() async {
+    let task = Task.spawn { await slow(20) }
+    print(await task.value)
+}

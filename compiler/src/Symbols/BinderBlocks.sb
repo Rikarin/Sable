@@ -1,0 +1,127 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Binder.cs: 'switch' and 'fallthrough', and the blocks
+// that say something about themselves: 'unsafe', 'comptime', and a
+// 'region' that names an allocator (BindSwitch, BindFallthrough,
+// BindScopedBlock); and where an 'unsafe fn' may be used (CheckUnsafeUse).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension Binder {
+    /// Binds 'switch', which dispatches on a value and binds nothing.
+    fn bindSwitch(_ statement: SwitchStatementSyntax) -> BoundStatement {
+        let subject = bindExpression(statement.expression)
+        var cases: BoundSwitchCase[>..] = []
+        let total = statement.cases.count
+        for clause in statement.cases {
+            var values: BoundExpression[>..] = []
+            for value in clause.values {
+                values.append(convert(bindExpression(value, expectedType: subject.type), subject.type, value.node))
+            }
+
+            pushScope()
+            switchCases.append(cases.count + 1 < total)
+            var statements: BoundStatement[>..] = []
+            for inner in clause.statements {
+                statements.append(bindStatement(inner))
+            }
+
+            _ = switchCases.removeLast()
+            popScope()
+
+            cases.append(BoundSwitchCase(clause.node, values, statements))
+        }
+
+        let result = BoundSwitch(statement.node, subject, cases)
+        record(statement.node, result)
+        return result
+    }
+
+    /// 'fallthrough' goes on into the next case, so there has to be one.
+    fn bindFallthrough(_ statement: FallthroughStatementSyntax) -> BoundStatement {
+        if switchCases.isEmpty || !switchCases[switchCases.count - 1] {
+            let message = switchCases.isEmpty ? "'fallthrough' is only allowed in a switch case" : "'fallthrough' in the last case of a switch has no case to go on to"
+            error(.ERR_FallthroughOutOfPlace, statement.node.span, message)
+        }
+
+        let result = BoundFallthrough(statement.node)
+        record(statement.node, result)
+        return result
+    }
+
+    /// Binds a block that says something about itself: 'unsafe',
+    /// 'comptime', or a 'region' that names an allocator.
+    ///
+    /// What those words mean to code generation is Phase 3's business. What
+    /// they mean here is a scope, so the body is checked like any other.
+    fn bindScopedBlock(_ statement: StatementSyntax, _ kind: ScopeKind, _ name: SyntaxToken?, _ sourceSyntax: ExpressionSyntax?, _ bodySyntax: BlockSyntax) -> BoundStatement {
+        var source: BoundExpression? = none
+        if let written = sourceSyntax {
+            source = bindExpression(written)
+        }
+
+        pushScope()
+
+        var local: LocalSymbol? = none
+        if let token = name, token.text.count > 0 {
+            var regionType: TypeSymbol = kind == .Region ? core.regionType : core.void
+            if let given = source {
+                regionType = given.type
+            }
+
+            let declared = LocalSymbol(token.text, containingSymbol, statement.node, false)
+            let resolved = regionType
+            declared.typeResolver = { resolved }
+            declare(declared.name, declared)
+            local = declared
+        }
+
+        if kind == .Unsafe {
+            unsafeDepth += 1
+        }
+
+        let body = bindBlock(bodySyntax)
+        if kind == .Unsafe {
+            unsafeDepth -= 1
+        }
+
+        popScope()
+
+        let result = BoundScopedBlock(statement.node, kind, local, source, body)
+        record(statement.node, result)
+        return result
+    }
+
+    /// An 'unsafe fn' is used only where its caller vouches for the promise
+    /// it asks: inside an 'unsafe' block, or in the body of another 'unsafe
+    /// fn', a closure's in either included (S3470). Taken as a value, it
+    /// could be called anywhere, so taking it is held to the same.
+    fn checkUnsafeUse(_ function: FunctionSymbol, _ at: SyntaxNode, _ use: String) {
+        if !function.isUnsafe || unsafeDepth > 0 {
+            return
+        }
+
+        var container: Symbol? = containingSymbol
+        while let here = container {
+            if let enclosing = here as? FunctionSymbol, enclosing.isUnsafe {
+                return
+            }
+
+            container = here.containingSymbol
+        }
+
+        var what = "'\(function.name)' is an 'unsafe fn'"
+        if function.functionKind == .Initializer {
+            var owner: Symbol? = function.containingSymbol
+            if let extended = owner as? ExtensionSymbol {
+                owner = extended.extendedType
+            }
+
+            what = "'\(owner?.name ?? "").init' is an 'unsafe init'"
+        }
+
+        error(.ERR_UnsafeCallOutsideUnsafe, at.span, "\(what), safe only when its caller keeps the promise it documents; \(use) inside an 'unsafe' block, or in another 'unsafe fn'")
+    }
+}

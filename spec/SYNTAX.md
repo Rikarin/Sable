@@ -2324,6 +2324,29 @@ parameters or locals. `Platform.os`, `Platform.arch` and
 an optimised one; never both. A package's profile may choose with
 `debug-assertions` (docs/05 §5.2.11), whatever its `opt-level`.
 
+### 21.1 Embedded files
+
+```sable
+let license = #embed("LICENSE.txt")              // String
+let templates = #embed(directory: "templates", matching: "**/*.html")
+for page in templates {                           // [(path: String, text: String)]
+    print("\(page.path): \(page.text.count) bytes")
+}
+```
+
+`#embed` puts files into the program as it is compiled: a file's text is a
+`String` literal, and a directory's files, those whose path in it the
+`matching:` glob takes (every file without one), are an array of
+`(path: String, text: String)` literals in the ordinal order of their paths,
+each path relative to the directory and written with `/`. In the glob, `*` is
+any run of characters but `/`, `?` one of them, and `**/` any number of
+directories. Paths are relative to the directory of the file that embeds them,
+and named by string literals. A file that is not there or is not UTF-8, and a
+file that is not on disk itself (one made in memory, or the standard library's,
+which comes inside the compiler), are S3690. An embedded file is part of the
+build: changing it builds the files that embed it again. A global's type may be
+left out when its value is an `#embed`, as for any literal.
+
 ---
 
 ## 22. Attributes

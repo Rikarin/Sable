@@ -1,0 +1,1489 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Compilation.Attributes.cs: the attributes spec/SYNTAX.md
+// §22 lists, and the compiler's own: each known by name, and allowed only
+// where it means something. An attribute nothing knows is an error, as one
+// written in the wrong place is: an attribute that is silently ignored is
+// worse than none.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+/// What an attribute may be written on, as bits (the C#'s [Flags] enum).
+struct AttributeTargets {
+    static let nothing: Int = 0
+    static let function: Int = 1 << 0
+    static let structure: Int = 1 << 1
+    static let classType: Int = 1 << 2
+    static let actorType: Int = 1 << 3
+    static let proto: Int = 1 << 4
+    static let unionType: Int = 1 << 5
+    static let enumeration: Int = 1 << 6
+    static let ext: Int = 1 << 7
+    static let initializer: Int = 1 << 8
+    static let deinitializer: Int = 1 << 9
+    static let subscripts: Int = 1 << 10
+    static let operatorDeclaration: Int = 1 << 11
+    static let field: Int = 1 << 12
+    static let accessor: Int = 1 << 13
+    static let constant: Int = 1 << 14
+    static let aliasDeclaration: Int = 1 << 15
+    static let associatedType: Int = 1 << 16
+    static let unionCase: Int = 1 << 17
+    static let enumCase: Int = 1 << 18
+    static let parameter: Int = 1 << 19
+    static let genericParameter: Int = 1 << 20
+    static let unit: Int = 1 << 21
+
+    static let type: Int = structure | classType | actorType | proto | unionType | enumeration
+    static let callable: Int = function | initializer | deinitializer | subscripts | operatorDeclaration | accessor
+    static let anything: Int = ~nothing
+}
+
+extension Compilation {
+    /// '@logMessage' (src/Sable.Symbols/Binder.LogMessage.cs LogMessageAttribute).
+    static var logMessageAttribute: String => "logMessage"
+
+    /// Every attribute there is, with where it may go and how that place is
+    /// described (the C#'s KnownAttributes).
+    static fn knownAttribute(_ name: String) -> (Int, String)? {
+        let declarations = AttributeTargets.anything & ~AttributeTargets.unit
+        return match name {
+            case "inline"        => (AttributeTargets.callable, "a function")
+            case "inlinable"     => (AttributeTargets.callable, "a function")
+            case "vectorised"    => (AttributeTargets.callable, "a function")
+            case "reassociate"   => (AttributeTargets.callable, "a function")
+            case "inline_layout" => (AttributeTargets.structure | AttributeTargets.unionType, "a struct or a union")
+            case "noncopy"       => (AttributeTargets.structure | AttributeTargets.unionType, "a struct or a union")
+            case "reflectable"   => (AttributeTargets.type, "a type")
+            case "immutable"     => (AttributeTargets.classType, "a class")
+            case "immortal"      => (AttributeTargets.field, "a 'static let'")
+            case "flags"         => (AttributeTargets.enumeration, "an enum")
+            case "escaping"      => (AttributeTargets.parameter, "a closure parameter")
+            case "Sendable"      => (AttributeTargets.parameter, "a closure parameter")
+            case "autoclosure"   => (AttributeTargets.parameter, "a parameter")
+            case "polymorphic"   => (AttributeTargets.callable, "a generic function")
+            case "deprecated"    => (declarations, "a declaration")
+            case "available"     => (declarations, "a declaration")
+            case "extern"        => (AttributeTargets.function, "a function")
+            case "export"        => (AttributeTargets.function | AttributeTargets.field, "a function or a variable")
+            case "packed"        => (AttributeTargets.structure, "a struct")
+            case "align"         => (AttributeTargets.structure, "a struct")
+            case "test"          => (AttributeTargets.function, "a function")
+            case "suite"         => (AttributeTargets.structure | AttributeTargets.classType, "a struct or a class")
+            case "bench"         => (AttributeTargets.function, "a function")
+            case "fuzz"          => (AttributeTargets.function, "a function")
+            case "main"          => (AttributeTargets.function, "a function")
+            case "discardable"   => (AttributeTargets.callable, "a function")
+            case "MainActor"     => (declarations, "a declaration")
+            case "frozen"        => (AttributeTargets.unionType, "a union")
+            case "derive"        => (AttributeTargets.type, "a type")
+            case "serialize"     => (AttributeTargets.type | AttributeTargets.field | AttributeTargets.unionCase | AttributeTargets.enumCase, "a type, a property or a case")
+            case "bits"          => (AttributeTargets.field, "a property of a struct that derives BitPackable")
+            case "indirect"      => (AttributeTargets.unionType | AttributeTargets.unionCase, "a union or a union case")
+            case "generator"     => (AttributeTargets.function, "a function in a package's generators/ directory (docs/08)")
+            case "logMessage"    => (AttributeTargets.function, "a function written without a body")
+            case "sensitive"     => (AttributeTargets.field | AttributeTargets.parameter, "a property or a parameter")
+
+            // The compiler's own: lint levels, and Sable.Core's ties to the
+            // runtime, which are checked where they are read.
+            case "allow"   => (AttributeTargets.anything, "a declaration")
+            case "warn"    => (AttributeTargets.anything, "a declaration")
+            case "builtin" => (AttributeTargets.anything, "a declaration")
+            default        => none
+        }
+    }
+
+    /// The node a node is in, past the list nodes that hold a slot's items:
+    /// what the C#'s Parent is.
+    static fn syntaxParent(_ node: SyntaxNode) -> SyntaxNode? {
+        var at = node.parent
+        while let parent = at, parent.isList {
+            at = parent.parent
+        }
+
+        return at
+    }
+
+    /// What a declaration is, as an attribute's place: none for a node no
+    /// attribute is written on.
+    static fn attributeTargetOf(_ written: SyntaxNode?) -> (Int, String)? {
+        guard let node = written else {
+            return none
+        }
+
+        if FunctionDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.function, "a function")
+        }
+
+        if StructDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.structure, "a struct")
+        }
+
+        if ClassDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.classType, "a class")
+        }
+
+        if ActorDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.actorType, "an actor")
+        }
+
+        if ProtocolDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.proto, "a protocol")
+        }
+
+        if UnionDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.unionType, "a union")
+        }
+
+        if EnumDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.enumeration, "an enum")
+        }
+
+        if ExtensionDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.ext, "an extension")
+        }
+
+        if InitDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.initializer, "an initialiser")
+        }
+
+        if DeinitDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.deinitializer, "a deinitialiser")
+        }
+
+        if SubscriptDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.subscripts, "a subscript")
+        }
+
+        if OperatorDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.operatorDeclaration, "an operator")
+        }
+
+        if FieldDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.field, "a property")
+        }
+
+        if AccessorSyntax.cast(node) != none {
+            return (AttributeTargets.accessor, "an accessor")
+        }
+
+        if ConstDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.constant, "a constant")
+        }
+
+        if AliasDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.aliasDeclaration, "an alias")
+        }
+
+        if AssociatedTypeDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.associatedType, "an associated type")
+        }
+
+        if UnionCaseDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.unionCase, "a union case")
+        }
+
+        if EnumCaseDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.enumCase, "an enum case")
+        }
+
+        if ParameterSyntax.cast(node) != none {
+            return (AttributeTargets.parameter, "a parameter")
+        }
+
+        if GenericParameterSyntax.cast(node) != none {
+            return (AttributeTargets.genericParameter, "a type parameter")
+        }
+
+        if ModuleDeclarationSyntax.cast(node) != none {
+            return (AttributeTargets.unit, "a module declaration")
+        }
+
+        if AttributedTypeSyntax.cast(node) != none {
+            if let parent = Compilation.syntaxParent(node) {
+                // 'f(_ k: @escaping () -> Int)': the parameter's, written on its type.
+                if ParameterSyntax.cast(parent) != none {
+                    return (AttributeTargets.parameter, "a parameter")
+                }
+
+                // '(@escaping () -> Int) -> ()', '{ (k: @escaping () -> Int) in … }':
+                // a function type's or a closure's parameter, which says only that.
+                if ClosureParameterSyntax.cast(parent) != none {
+                    return (AttributeTargets.parameter, "a function type's parameter")
+                }
+
+                if TupleTypeElementSyntax.cast(parent) != none,
+                    let tuple = Compilation.syntaxParent(parent), TupleTypeSyntax.cast(tuple) != none,
+                    let function = Compilation.syntaxParent(tuple), FunctionTypeSyntax.cast(function) != none {
+                    return (AttributeTargets.parameter, "a function type's parameter")
+                }
+            }
+
+            return (AttributeTargets.nothing, "a type")
+        }
+
+        return none
+    }
+
+    /// The attributes a declaration may have more than one of: each names
+    /// lints or protocols of its own. (A second '@builtin', '@extern' or
+    /// '@export' is reported where it is read.)
+    static fn isRepeatableAttribute(_ name: String) -> Bool {
+        return name == "allow" || name == "warn" || name == "derive" || name == "builtin" || name == "extern" || name == "export"
+    }
+
+    /// An attribute's name as written: 'inline' for '@inline(always)'.
+    static fn attributeName(_ attribute: AttributeSyntax) -> String {
+        return attribute.name.node.text.trimmed()
+    }
+
+    /// The attributes written on a declaration.
+    static fn attributesOf(_ declaration: SyntaxNode) -> AttributeSyntax[>..] {
+        var found: AttributeSyntax[>..] = []
+        for child in declaration.childNodes {
+            if child.isList {
+                for item in child.childNodes {
+                    if let attribute = AttributeSyntax.cast(item) {
+                        found.append(attribute)
+                    }
+                }
+            } else if let attribute = AttributeSyntax.cast(child) {
+                found.append(attribute)
+            }
+        }
+
+        return found
+    }
+
+    /// The type declared in a body that an attribute is written on, or on a
+    /// member of: the declaration statement reached before any body. None
+    /// for an attribute at file scope, or on a statement or local function.
+    static fn localTypeDeclaration(_ attribute: AttributeSyntax) -> SyntaxNode? {
+        var at = attribute.node.parent
+        while let node = at {
+            if BlockSyntax.cast(node) != none {
+                return none
+            }
+
+            if let statement = DeclarationStatementSyntax.cast(node) {
+                if FunctionDeclarationSyntax.cast(statement.declaration.node) != none {
+                    return none
+                }
+
+                return statement.declaration.node
+            }
+
+            at = node.parent
+        }
+
+        return none
+    }
+
+    /// The program's own attributes on a type a body declares, and on its
+    /// members, checked now that the body's types are declared (the binder
+    /// forces this as it hoists them).
+    fn checkLocalTypeAttributes(_ declaration: SyntaxNode, _ tree: SourceFile) {
+        for node in declaration.descendantNodesAndSelf() {
+            guard let attribute = AttributeSyntax.cast(node) else {
+                continue
+            }
+
+            let name = Compilation.attributeName(attribute)
+            if name.isEmpty || Compilation.knownAttribute(name) != none {
+                continue
+            }
+
+            guard let local = Compilation.localTypeDeclaration(attribute), local == declaration else {
+                continue
+            }
+
+            if Compilation.isGeneratorAttribute(tree, attribute, name).0 {
+                continue
+            }
+
+            typeBinder.deferLate([unowned self] { self.checkUserAttribute(tree, attribute, name) })
+        }
+    }
+
+    /// Checks every attribute in a file: that it is one there is, written
+    /// where it applies, and with the arguments it takes.
+    fn checkAttributes(_ tree: SourceFile) {
+        for node in tree.root.descendantNodes() {
+            guard let attribute = AttributeSyntax.cast(node) else {
+                continue
+            }
+
+            let name = Compilation.attributeName(attribute)
+            if name.isEmpty {
+                continue
+            }
+
+            guard let known = Compilation.knownAttribute(name) else {
+                let generator = Compilation.isGeneratorAttribute(tree, attribute, name)
+                if generator.0 {
+                    if let problem = generator.1 {
+                        reportDeclaration(.ERR_AttributeDoesNotApply, attribute.node.span, problem)
+                    }
+
+                    continue
+                }
+
+                // A struct conforming to Attribute, once every type is
+                // declared and its conformances known. One on a type declared
+                // in a body is checked when its body declares it, since the
+                // attribute's own type may be declared there too.
+                if Compilation.localTypeDeclaration(attribute) == none {
+                    typeBinder.deferLate([unowned self] { self.checkUserAttribute(tree, attribute, name) })
+                }
+
+                continue
+            }
+
+            let parent = Compilation.syntaxParent(attribute.node)
+            guard let (target, noun) = Compilation.attributeTargetOf(parent) else {
+                continue
+            }
+
+            // '@immortal' is for a 'static let' alone.
+            var applies = (known.0 & target) != 0
+            if applies && name == "immortal", let written = parent, let field = FieldDeclarationSyntax.cast(written) {
+                if field.letOrVarKeyword?.kind != SableKind.LetKeyword.raw || !Symbol.hasModifier(field.modifiers, .StaticKeyword) {
+                    applies = false
+                }
+            }
+
+            // Of a function type's parameter, or a closure's, only '@escaping' is said.
+            if applies && name != "escaping", let written = parent, AttributedTypeSyntax.cast(written) != none, let up = Compilation.syntaxParent(written),
+                TupleTypeElementSyntax.cast(up) != none || ClosureParameterSyntax.cast(up) != none {
+                reportDeclaration(.ERR_AttributeDoesNotApply, attribute.node.span, "'@\(name)' applies to \(known.1), not to a function type's parameter")
+                continue
+            }
+
+            if !applies {
+                reportDeclaration(.ERR_AttributeDoesNotApply, attribute.node.span, "'@\(name)' applies to \(known.1), not to \(noun)")
+                continue
+            }
+
+            // A generator is run by the program the compiler makes of a
+            // package's generators/ directory (docs/08 §8.1); a function
+            // anywhere else would be compiled and never run.
+            if name == "generator" && !Compilation.isInGeneratorsDirectory(tree.path) {
+                reportDeclaration(
+                    .ERR_AttributeDoesNotApply,
+                    attribute.node.span,
+                    "'@generator' applies to \(known.1), and '\(tree.path)' is not in one: nothing would run it"
+                )
+                continue
+            }
+
+            // Said once is said: a second would contradict the first, or repeat it.
+            if !Compilation.isRepeatableAttribute(name), let written = parent {
+                var twice = false
+                for sibling in Compilation.attributesOf(written) {
+                    if sibling.node == attribute.node {
+                        break
+                    }
+
+                    if Compilation.attributeName(sibling) == name {
+                        twice = true
+                    }
+                }
+
+                if twice {
+                    reportDeclaration(.ERR_DuplicateAttribute, attribute.node.span, "'@\(name)' is written twice on one declaration")
+                    continue
+                }
+            }
+
+            // A '@builtin' that names no builtin has the body each use is
+            // lowered to, which SilGen writes for Sable.Core's and
+            // Sable.Interop's alone; anywhere else there is none, and the
+            // declaration would be empty.
+            if name == Compilation.builtinAttribute && attribute.argumentList == none && !Compilation.isCompilerWritten(tree.moduleName) {
+                reportDeclaration(
+                    .ERR_BuiltinOutsideCore,
+                    attribute.node.span,
+                    "only Sable.Core and Sable.Interop may declare a '@builtin' that names no builtin: its body is the compiler's, written for each type or call it is used with"
+                )
+                continue
+            }
+
+            checkAttributeArguments(attribute, name)
+
+            let onParameter = Compilation.parameterOf(attribute) != none
+            if (name == "escaping" || name == "Sendable") && onParameter {
+                typeBinder.deferLate([unowned self] { self.checkEscaping(attribute, name) })
+            }
+
+            if name == "autoclosure" && onParameter {
+                typeBinder.deferLate([unowned self] { self.checkAutoclosure(attribute) })
+            }
+
+            if name == "main", let written = parent, let mainFunction = FunctionDeclarationSyntax.cast(written) {
+                typeBinder.deferLate([unowned self] { self.checkMain(mainFunction, attribute) })
+            }
+
+            if name == "immutable", let written = parent, let immutableClass = ClassDeclarationSyntax.cast(written) {
+                typeBinder.deferLate([unowned self] { self.checkImmutable(immutableClass) })
+            }
+
+            if name == "polymorphic", let written = parent, let polymorphicFunction = FunctionDeclarationSyntax.cast(written) {
+                typeBinder.deferLate([unowned self] { self.checkPolymorphic(polymorphicFunction, attribute) })
+            }
+        }
+    }
+
+    /// The parameter an attribute is written on, or on the type of.
+    static fn parameterOf(_ attribute: AttributeSyntax) -> ParameterSyntax? {
+        guard let parent = Compilation.syntaxParent(attribute.node) else {
+            return none
+        }
+
+        if let parameter = ParameterSyntax.cast(parent) {
+            return parameter
+        }
+
+        if AttributedTypeSyntax.cast(parent) != none, let up = Compilation.syntaxParent(parent) {
+            return ParameterSyntax.cast(up)
+        }
+
+        return none
+    }
+
+    /// '@escaping' says a closure parameter may outlive the call (SYNTAX.md
+    /// §22), and '@Sendable' that a closure passed to it runs alongside the
+    /// caller, in a task of its own (SYNTAX.md §19); on a parameter of any
+    /// other type either says nothing, so it is not written there.
+    fn checkEscaping(_ attribute: AttributeSyntax, _ name: String) {
+        guard let parameter = attributedParameter(attribute) else {
+            return
+        }
+
+        let type = parameter.type
+        if type.isError {
+            return
+        }
+
+        var held = type
+        if let optional = type as? OptionalTypeSymbol {
+            held = optional.underlyingType
+        }
+
+        var isClosure = held is FunctionTypeSymbol
+        if !isClosure && name == "Sendable", let typeParameter = held as? TypeParameterSymbol {
+            isClosure = typeParameter.constraints.contains(where: { Compilation.isCSignatureProtocol($0) })
+        }
+
+        if !isClosure {
+            reportDeclaration(
+                .ERR_AttributeDoesNotApply,
+                attribute.node.span,
+                "'@\(name)' applies to a closure parameter, and '\(parameter.name)' is of type '\(type.toDisplayString())'"
+            )
+        }
+    }
+
+    /// The names a function with an '@autoclosure' parameter is called by:
+    /// its own, or an initialiser's type's and 'init'. A call by one of them
+    /// binds its arguments as a question first (Binder), as which are
+    /// closures depends on the overload; any other call binds them once.
+    var autoclosureCallees: Set<String> {
+        get {
+            if let known = autoclosureCalleesKnown {
+                return known
+            }
+
+            let found = findAutoclosureCallees()
+            autoclosureCalleesKnown = found
+            return found
+        }
+    }
+
+    fn mayTakeAutoclosure(_ name: String) -> Bool {
+        return autoclosureCallees.contains(name)
+    }
+
+    fn findAutoclosureCallees() -> Set<String> {
+        var names = Set<String>()
+        for name in interfaceLibrary?.autoclosureCallees ?? [] {
+            names.insert(name)
+        }
+
+        for tree in syntaxTrees {
+            if isFromInterface(tree) || !tree.text.contains("autoclosure") {
+                continue
+            }
+
+            for node in tree.root.descendantNodes() {
+                guard let parameter = ParameterSyntax.cast(node) else {
+                    continue
+                }
+
+                var attributes: AttributeSyntax[>..] = []
+                for attribute in parameter.attributes {
+                    attributes.append(attribute)
+                }
+
+                if let attributed = AttributedTypeSyntax.cast(parameter.type.node) {
+                    for attribute in attributed.attributes {
+                        attributes.append(attribute)
+                    }
+                }
+
+                if !attributes.contains(where: { Compilation.attributeName($0) == "autoclosure" }) {
+                    continue
+                }
+
+                var owner = parameter.node.parent
+                while let at = owner {
+                    if let function = FunctionDeclarationSyntax.cast(at) {
+                        names.insert(function.identifier.text)
+                        break
+                    }
+
+                    if InitDeclarationSyntax.cast(at) != none {
+                        names.insert("init")
+                        var type = at.parent
+                        while let up = type {
+                            if let typeName = Compilation.declaredTypeName(up) {
+                                names.insert(typeName)
+                                break
+                            }
+
+                            type = up.parent
+                        }
+
+                        break
+                    }
+
+                    owner = at.parent
+                }
+            }
+        }
+
+        return names
+    }
+
+    static fn declaredTypeName(_ node: SyntaxNode) -> String? {
+        if let s = StructDeclarationSyntax.cast(node) {
+            return s.identifier.text
+        }
+
+        if let c = ClassDeclarationSyntax.cast(node) {
+            return c.identifier.text
+        }
+
+        if let a = ActorDeclarationSyntax.cast(node) {
+            return a.identifier.text
+        }
+
+        if let u = UnionDeclarationSyntax.cast(node) {
+            return u.identifier.text
+        }
+
+        if let e = EnumDeclarationSyntax.cast(node) {
+            return e.identifier.text
+        }
+
+        if let x = ExtensionDeclarationSyntax.cast(node) {
+            return x.type.node.text.trimmed()
+        }
+
+        return none
+    }
+
+    /// The parameter an attribute is written on, or on the type of.
+    fn attributedParameter(_ attribute: AttributeSyntax) -> ParameterSymbol? {
+        guard let syntax = Compilation.parameterOf(attribute) else {
+            return none
+        }
+
+        var owner = syntax.node.parent
+        while let at = owner, getDeclaredSymbol(at) == none {
+            owner = at.parent
+        }
+
+        guard let at = owner, let function = getDeclaredSymbol(at) as? FunctionSymbol else {
+            return none
+        }
+
+        for parameter in function.parameters {
+            if parameter.declaringSyntax.contains(where: { $0 == syntax.node }) {
+                return parameter
+            }
+        }
+
+        return none
+    }
+
+    /// What 'ParameterModifier.ToString().ToLowerInvariant()' says.
+    static fn lowercased(_ modifier: ParameterModifier) -> String {
+        return match modifier {
+            case .None      => "none"
+            case .InOut     => "inout"
+            case .Out       => "out"
+            case .Consuming => "consuming"
+            case .In        => "in"
+        }
+    }
+
+    /// '@autoclosure' makes the argument written at a call the body of a
+    /// closure taking nothing (SYNTAX.md §5): the parameter is a '() -> T',
+    /// and the argument a 'T'. One argument is one closure, so not a
+    /// variadic parameter's; and a closure made at the call is a value, not
+    /// the caller's storage, so not 'inout', 'out' or 'consuming' (S3515).
+    fn checkAutoclosure(_ attribute: AttributeSyntax) {
+        guard let parameter = attributedParameter(attribute) else {
+            return
+        }
+
+        let type = parameter.type
+        if type.isError {
+            return
+        }
+
+        var why: String? = none
+        if parameter.isVariadic {
+            why = "'\(parameter.name)' cannot be variadic: each argument would be a closure of its own"
+        } else if let function = type as? FunctionTypeSymbol {
+            if !function.parameterTypes.isEmpty {
+                why = "'\(parameter.name)' takes nothing, and '\(type.toDisplayString())' takes \(function.parameterTypes.count == 1 ? "a parameter" : "parameters")"
+            } else if function.isAsync {
+                why = "'\(parameter.name)' cannot be 'async': the callee works the argument out where it asks for it, without waiting"
+            } else if parameter.modifier != .None {
+                why = "'\(parameter.name)' is the closure made at the call, not the caller's storage, and cannot be '\(Compilation.lowercased(parameter.modifier))'"
+            }
+        } else {
+            why = "'\(parameter.name)' is of type '() -> \(type.toDisplayString())', not '\(type.toDisplayString())'"
+        }
+
+        if let refusal = why {
+            reportDeclaration(.ERR_InvalidAutoclosure, attribute.node.span, "'@autoclosure' wraps the argument in a closure that takes nothing, so \(refusal)")
+        }
+    }
+
+    /// '@main' marks where a program starts: a function of the module,
+    /// called with nothing, whose result (none, or an 'Int') is the
+    /// process's exit status. One per module.
+    fn checkMain(_ declaration: FunctionDeclarationSyntax, _ attribute: AttributeSyntax) {
+        let refuse = { (why: String) in
+            self.reportDeclaration(.ERR_InvalidEntryPoint, attribute.node.span, "'@main' marks where the program starts, so \(why)")
+        }
+
+        if let parent = Compilation.syntaxParent(declaration.node), CompilationUnitSyntax.cast(parent) != none {
+            // A function of the module.
+        } else {
+            refuse("'\(declaration.identifier.text)' is a function of the module, not a method or a local function")
+            return
+        }
+
+        guard let function = getDeclaredSymbol(declaration.node) as? FunctionSymbol else {
+            return
+        }
+
+        if !function.typeParameters.isEmpty {
+            refuse("'\(function.name)' is not generic: nothing would say what its type parameters are")
+            return
+        }
+
+        if !function.parameters.isEmpty {
+            refuse("'\(function.name)' takes no parameters: the program's arguments are 'Environment.arguments()'")
+            return
+        }
+
+        let result = function.returnType
+        if !result.isError && !result.equals(core.void) && !result.equals(core.int) {
+            refuse("'\(function.name)' returns nothing, or an 'Int' that is the exit status, not '\(result.toDisplayString())'")
+            return
+        }
+
+        let unitName = function.containingSymbol?.name ?? ""
+        if let first = mains[unitName], first.node != declaration.node {
+            refuse("a module has one, and '\(first.identifier.text)' is it")
+            return
+        }
+
+        mains[unitName] = declaration
+    }
+
+    /// A user-defined attribute (SYNTAX.md §22): a struct conforming to
+    /// Sable.Core's 'Attribute', named as the attribute is, whose arguments
+    /// are an initialiser's, and constants. Any other name is no attribute
+    /// (S3092).
+    fn checkUserAttribute(_ tree: SourceFile, _ attribute: AttributeSyntax, _ name: String) {
+        let scope = getFileScope(tree)
+        guard let type = userAttributeType(attribute, scope) else {
+            // A rule of a type that derives Validatable is looked up, and
+            // reported if there is none, with that type's other rules.
+            if Compilation.isValidationRule(attribute) {
+                return
+            }
+
+            var message = "there is no attribute '@\(name)'"
+            if let other = attributeType(attribute, scope) as? NamedTypeSymbol, core.attribute != none {
+                message = "'\(other.toDisplayString())' is not an attribute: an attribute of the program's own is a struct conforming to 'Attribute'"
+            }
+
+            reportDeclaration(.ERR_UnknownAttribute, attribute.name.node.span, message)
+            return
+        }
+
+        if type.isGenericDefinition {
+            reportDeclaration(.ERR_MalformedAttribute, attribute.node.span, "'@\(name)' is generic, and an attribute's type is not")
+            return
+        }
+
+        let binder = Binder(self, scope, attributeContext(attribute) ?? scope.moduleSymbol)
+        let value = binder.bindAttribute(attribute, type)
+        for diagnostic in binder.diagnostics {
+            declarationDiagnostics.append((diagnostic, none))
+        }
+
+        if value.hasError {
+            return
+        }
+
+        // What reflection gives back is made again each time it is asked
+        // for, so it can be nothing but constants.
+        if let call = value as? BoundCall, let variable = Compilation.firstNonConstant(call.arguments) {
+            reportDeclaration(.ERR_AttributeArgumentNotConstant, variable.syntax.span, "an argument of '@\(name)' is a constant — a literal, a case, or an array or tuple of them — and this is not")
+            return
+        }
+
+        userAttributes[attribute.node] = (type: type, value: value)
+    }
+
+    /// The first of the arguments that is not a constant: a literal, a
+    /// type, a case, or an array or tuple of them, through the conversions
+    /// that change nothing of that.
+    static fn firstNonConstant(_ arguments: BoundExpression[>..]) -> BoundExpression? {
+        for argument in arguments {
+            var bad: BoundExpression? = argument
+            if argument is BoundLiteral || argument is BoundMetatype {
+                bad = none
+            } else if let conversion = argument as? BoundConversion {
+                let kind = conversion.conversionKind
+                if kind == .Identity || kind == .LiteralTyping || kind == .OptionalWrap || kind == .UnionInjection || kind == .Existential {
+                    bad = Compilation.firstNonConstant([conversion.operand])
+                }
+            } else if let unary = argument as? BoundUnaryOperator, unary.method == none {
+                bad = Compilation.firstNonConstant([unary.operand])
+            } else if let binary = argument as? BoundBinaryOperator, binary.method == none {
+                bad = Compilation.firstNonConstant([binary.left, binary.right])
+            } else if let array = argument as? BoundArray {
+                bad = Compilation.firstNonConstant(array.elements)
+            } else if let tuple = argument as? BoundTuple {
+                bad = Compilation.firstNonConstant(tuple.elements)
+            } else if let construction = argument as? BoundUnionCaseConstruction {
+                bad = Compilation.firstNonConstant(construction.arguments)
+            }
+
+            if let found = bad {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    /// What an attribute's name names, if it is a type.
+    fn attributeType(_ attribute: AttributeSyntax, _ scope: FileScope) -> Symbol? {
+        guard let simple = SimpleNameTypeSyntax.cast(attribute.name.node), simple.typeArgumentList == none else {
+            return none
+        }
+
+        let context: Symbol = attributeContext(attribute) ?? scope.moduleSymbol
+        return typeBinder.lookup(simple.identifier.text, context, scope, simple.node.span, report: false)
+    }
+
+    /// The struct conforming to 'Attribute' an attribute names, if one.
+    fn userAttributeType(_ attribute: AttributeSyntax, _ scope: FileScope) -> NamedTypeSymbol? {
+        guard let type = attributeType(attribute, scope) as? NamedTypeSymbol, type.typeKind == .Struct, let proto = core.attribute else {
+            return none
+        }
+
+        return type.baseTypes.contains(where: { $0.equals(proto) }) ? type : none
+    }
+
+    /// The declaration an attribute is written on, as a symbol, if it is one.
+    fn attributeContext(_ attribute: AttributeSyntax) -> Symbol? {
+        var at = attribute.node.parent
+        while let node = at {
+            if let symbol = getDeclaredSymbol(node) {
+                return symbol is FunctionSymbol || symbol is NamedTypeSymbol ? symbol : symbol.containingSymbol
+            }
+
+            at = node.parent
+        }
+
+        return none
+    }
+
+    /// The attributes the library modules' own generators answer to and
+    /// read on members: what 'lib/<Module>/generators/' says, which the
+    /// driver has (and a test holds to this).
+    static fn libraryGeneratorAttributes() -> (String, String[>..], String[>..])[>..] {
+        return [
+            ("Sable.DependencyInjection", ["injectable", "container", "interceptable"], ["keyed", "inject", "include", "singleton", "scoped", "transient"]),
+            ("Sable.Diagnostics", ["events"], ["event"]),
+            ("Sable.Localization", ["localizable"], []),
+            ("Sable.Serialize.Protobuf", ["protobuf"], []),
+            ("Sable.Syntax", ["syntax"], ["base", "body", "category", "kinds", "text", "tokens", "trivia"]),
+            ("Sable.Testing", ["mockable"], []),
+            ("Sable.Web", ["controller"], ["allowAnonymous", "apiVersion", "authorize", "body", "consumes", "delete", "filter", "get", "header", "patch", "post", "produces", "put", "query", "route", "service"]),
+        ]
+    }
+
+    /// Where a declaration is: at the top level, or in a type or an
+    /// extension that is, in turn.
+    static fn placed(_ written: SyntaxNode?) -> Bool {
+        guard let container = written else {
+            return false
+        }
+
+        if CompilationUnitSyntax.cast(container) != none {
+            return true
+        }
+
+        if ExtensionDeclarationSyntax.cast(container) != none {
+            if let parent = Compilation.syntaxParent(container), CompilationUnitSyntax.cast(parent) != none {
+                return true
+            }
+
+            return false
+        }
+
+        if StructDeclarationSyntax.cast(container) != none || ClassDeclarationSyntax.cast(container) != none || ActorDeclarationSyntax.cast(container) != none
+            || UnionDeclarationSyntax.cast(container) != none || EnumDeclarationSyntax.cast(container) != none {
+            return Compilation.placed(Compilation.syntaxParent(container))
+        }
+
+        return false
+    }
+
+    /// An attribute a source generator the file's package can see answers
+    /// to, or reads on members (docs/08), and if so, in 'problem', why it
+    /// does not apply where it is written. A generator is given types, at
+    /// the top level of a file or in another type, functions at the top
+    /// level, and methods of types and extensions; and it reads attributes
+    /// on their fields, cases, initialisers, methods and parameters. A
+    /// library module's generators are seen by the files that import the
+    /// module.
+    static fn isGeneratorAttribute(_ tree: SourceFile, _ attribute: AttributeSyntax, _ name: String) -> (Bool, String?) {
+        let types = AttributeTargets.type
+        let members = AttributeTargets.field | AttributeTargets.unionCase | AttributeTargets.enumCase | AttributeTargets.parameter | AttributeTargets.initializer | AttributeTargets.function
+        let parent = Compilation.syntaxParent(attribute.node)
+        let targetOf = Compilation.attributeTargetOf(parent)
+        let target = targetOf?.0 ?? AttributeTargets.nothing
+        let noun = targetOf?.1 ?? "this"
+
+        var grandparent: SyntaxNode? = none
+        if let written = parent {
+            grandparent = Compilation.syntaxParent(written)
+        }
+
+        let onDeclaration = ((target & types) != 0 || target == AttributeTargets.function) && Compilation.placed(grandparent)
+        let onMember = (target & members) != 0
+
+        // The package's own generators' and its dependencies', which the
+        // driver gives in the file's options, then the library's.
+        var isType = tree.options.generatorAttributes.contains(name)
+        var isMember = tree.options.generatorMemberAttributes.contains(name)
+        if let unit = CompilationUnitSyntax.cast(tree.root) {
+            for generator in Compilation.libraryGeneratorAttributes() {
+                if !unit.imports.contains(where: { $0.name.node.text.trimmed() == generator.0 }) {
+                    continue
+                }
+
+                if generator.1.contains(name) {
+                    isType = true
+                }
+
+                if generator.2.contains(name) {
+                    isMember = true
+                }
+            }
+        }
+
+        if isType && onDeclaration || isMember && onMember {
+            return (true, none)
+        }
+
+        if isType {
+            return (true, "'@\(name)' starts a source generator, which is given a type, a function or a method, not \(noun)")
+        }
+
+        if isMember {
+            return (true, "'@\(name)' is read by a source generator on a field, a case, an initialiser, a method or a parameter, not on \(noun)")
+        }
+
+        return (false, none)
+    }
+
+    /// An '@immutable' class is deeply immutable: every stored property a
+    /// 'let', and of a type that cannot change either: a value, or another
+    /// '@immutable' class.
+    fn checkImmutable(_ declaration: ClassDeclarationSyntax) {
+        guard let type = getDeclaredSymbol(declaration.node) as? NamedTypeSymbol else {
+            return
+        }
+
+        for member in type.members {
+            guard let field = member as? FieldSymbol else {
+                continue
+            }
+
+            if field.isStatic || field.isComputed || field.declaringSyntax.isEmpty {
+                continue
+            }
+
+            let written = field.declaringSyntax[0]
+            if field.isMutable {
+                reportDeclaration(
+                    .ERR_NotDeeplyImmutable,
+                    written.span,
+                    "'\(type.name)' is '@immutable', so '\(field.name)' cannot be a 'var'; declare it with 'let'"
+                )
+                continue
+            }
+
+            // Through an optional or an array, to the objects it holds.
+            var fieldType = field.type
+            while true {
+                if let optional = fieldType as? OptionalTypeSymbol {
+                    fieldType = optional.underlyingType
+                } else if let array = fieldType as? ArrayTypeSymbol {
+                    fieldType = array.elementType
+                } else {
+                    break
+                }
+            }
+
+            // An actor's state changes, but only on the actor, which every
+            // task waits for: holding one is as safe as holding a value.
+            guard let held = fieldType as? NamedTypeSymbol, held.typeKind == .Class else {
+                continue
+            }
+
+            let heldSyntax = held.originalDefinition.declaringSyntax
+            if !heldSyntax.isEmpty && Compilation.attributesOf(heldSyntax[0]).contains(where: { Compilation.attributeName($0) == "immutable" }) {
+                continue
+            }
+
+            reportDeclaration(
+                .ERR_NotDeeplyImmutable,
+                written.span,
+                "'\(type.name)' is '@immutable', so '\(field.name)' cannot hold '\(held.toDisplayString())', "
+                + "an object that can change; make that class '@immutable' too"
+            )
+        }
+    }
+
+    /// The most a struct may be aligned to: what every block the runtime
+    /// allocates is aligned to.
+    static var maximumAlignment: U64 => 16
+
+    /// The value of an attribute's one argument when it is an integer
+    /// literal that fits 64 bits (the C#'s 'Token.Value: ulong').
+    static fn integerArgument(_ attribute: AttributeSyntax) -> U64? {
+        guard let list = attribute.argumentList, list.arguments.count == 1 else {
+            return none
+        }
+
+        return Compilation.integerLiteral(list.arguments[0].expression.node)
+    }
+
+    /// An integer literal's value, when it fits 64 bits.
+    static fn integerLiteral(_ node: SyntaxNode) -> U64? {
+        guard let literal = LiteralExpressionSyntax.cast(node), let value = literal.token.green.value else {
+            return none
+        }
+
+        match value {
+            case .Integer(let n) => return n <= U128(U64.max) ? U64(n) : none
+            default              => return none
+        }
+    }
+
+    /// A string literal's value.
+    static fn stringLiteral(_ node: SyntaxNode) -> String? {
+        guard let literal = LiteralExpressionSyntax.cast(node), let value = literal.token.green.value else {
+            return none
+        }
+
+        match value {
+            case .Text(let text) => return text
+            default              => return none
+        }
+    }
+
+    /// The alignment an '@align(n)' among a type's attributes gives it, when
+    /// n is one it may have; otherwise 0.
+    fn alignmentOf(_ attributes: SyntaxList<AttributeSyntax>) -> I32 {
+        for attribute in attributes {
+            if Compilation.attributeName(attribute) == "align", let alignment = Compilation.integerArgument(attribute),
+                alignment > 0 && alignment <= Compilation.maximumAlignment && (alignment & (alignment - 1)) == 0 {
+                return I32(alignment)
+            }
+        }
+
+        return 0
+    }
+
+    /// A '@polymorphic' function is compiled once, each type parameter
+    /// standing for 'any' of its constraints: a value of it is passed boxed,
+    /// with the witness table of its type's conformance. That needs a
+    /// signature a box can be passed through and taken back out of, and
+    /// constraints a box can meet (S3512).
+    fn checkPolymorphic(_ declaration: FunctionDeclarationSyntax, _ attribute: AttributeSyntax) {
+        guard let function = getDeclaredSymbol(declaration.node) as? FunctionSymbol else {
+            return
+        }
+
+        let refuse = { (why: String) in
+            self.reportDeclaration(
+                .ERR_NotPolymorphic,
+                attribute.node.span,
+                "'@polymorphic' compiles '\(function.name)' once, each type parameter a box with its witness table, and \(why)"
+            )
+        }
+
+        if function.typeParameters.isEmpty {
+            refuse("it has no type parameters")
+            return
+        }
+
+        var outer = function.containingSymbol
+        while let at = outer {
+            if at is FunctionSymbol {
+                refuse("a local function is compiled with the one around it")
+                return
+            }
+
+            if let generic = at as? NamedTypeSymbol, !generic.typeParameters.isEmpty {
+                refuse("'\(generic.name)' around it is generic, and compiled for each type itself")
+                return
+            }
+
+            outer = at.containingSymbol
+        }
+
+        let mentionsAny = { (type: TypeSymbol) -> Bool in
+            function.typeParameters.contains(where: { TypeSubstitution.mentions(type, $0) })
+        }
+
+        for parameter in function.typeParameters {
+            for constraint in parameter.constraints {
+                guard let proto = constraint as? NamedTypeSymbol, proto.typeKind == .Protocol else {
+                    refuse("'\(parameter.name): \(constraint.toDisplayString())' is not a protocol, which a box can meet")
+                    return
+                }
+
+                if let requirement = Compilation.selfBound(proto) {
+                    refuse("'\(proto.toDisplayString())' \(requirement), which a box of an unknown type cannot meet")
+                    return
+                }
+            }
+        }
+
+        for parameter in function.parameters {
+            let isTypeParameter = parameter.type is TypeParameterSymbol
+            if isTypeParameter && parameter.modifier != .None && parameter.modifier != .In {
+                refuse("'\(parameter.name)' is '\(Compilation.lowercased(parameter.modifier))', and a box passed so could not be given back as the caller's value")
+                return
+            }
+
+            if !isTypeParameter && mentionsAny(parameter.type) {
+                refuse("'\(parameter.name): \(parameter.type.toDisplayString())' holds a type parameter inside it, which would need each part boxed; write it as a type parameter, or one that mentions none")
+                return
+            }
+        }
+
+        if !(function.returnType is TypeParameterSymbol) && mentionsAny(function.returnType) {
+            refuse("its result '\(function.returnType.toDisplayString())' holds a type parameter inside it; write it as a type parameter, or one that mentions none")
+            return
+        }
+
+        if let thrown = function.thrownType, mentionsAny(thrown) {
+            refuse("what it throws, '\(thrown.toDisplayString())', mentions a type parameter")
+        }
+    }
+
+    /// What of a protocol, or one it refines, a value in a box cannot do: an
+    /// associated type, or a requirement that mentions Self; or none.
+    static fn selfBound(_ proto: NamedTypeSymbol) -> String? {
+        var seen = Set<NamedTypeSymbol>()
+        var pending: NamedTypeSymbol[>..] = [proto.originalDefinition]
+        while !pending.isEmpty {
+            let current = pending.removeLast()
+            if seen.contains(current) {
+                continue
+            }
+
+            seen.insert(current)
+            if !current.associatedTypes.isEmpty {
+                return "has an associated type, '\(current.associatedTypes[0].name)'"
+            }
+
+            if let selfParameter = current.selfTypeParameter {
+                for member in current.members {
+                    guard let function = member as? FunctionSymbol else {
+                        continue
+                    }
+
+                    if function.parameters.contains(where: { TypeSubstitution.mentions($0.type, selfParameter) }) || TypeSubstitution.mentions(function.returnType, selfParameter) {
+                        return "requires '\(function.name)', which mentions Self"
+                    }
+                }
+            }
+
+            for refined in current.baseTypes {
+                if let named = refined as? NamedTypeSymbol, named.typeKind == .Protocol {
+                    pending.append(named.originalDefinition)
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// Whether a file is part of a package's generator program: under a
+    /// 'generators/' directory, but not its 'tests/', whose cases are
+    /// compiled as the package's other files are.
+    static fn isInGeneratorsDirectory(_ fileName: String) -> Bool {
+        var parts: String[>..] = []
+        var part = ""
+        for c in fileName {
+            if c == '/' || c == '\\' {
+                parts.append(part)
+                part = ""
+            } else {
+                part += "\(c)"
+            }
+        }
+
+        parts.append(part)
+        if parts.count < 2 {
+            return false
+        }
+
+        // Array.LastIndexOf(parts, "generators", parts.Length - 2).
+        var at = parts.count - 2
+        while at >= 0 {
+            if parts[at] == "generators" {
+                return parts[at + 1] != "tests"
+            }
+
+            at -= 1
+        }
+
+        return false
+    }
+
+    /// A string literal, as '@deprecated' and '@logMessage' take one.
+    static fn isString(_ expression: ExpressionSyntax) -> Bool {
+        guard let literal = LiteralExpressionSyntax.cast(expression.node) else {
+            return false
+        }
+
+        let kind = literal.token.kind
+        return kind == SableKind.StringLiteralToken.raw || kind == SableKind.RawStringLiteralToken.raw
+    }
+
+    /// The arguments of the attributes whose meaning depends on them, which
+    /// are read later.
+    fn checkAttributeArguments(_ attribute: AttributeSyntax, _ name: String) {
+        var arguments: ArgumentSyntax[>..] = []
+        if let list = attribute.argumentList {
+            for argument in list.arguments {
+                arguments.append(argument)
+            }
+        }
+
+        let span = attribute.node.span
+        let hasList = attribute.argumentList != none
+        if name == "bits" && arguments.isEmpty {
+            reportDeclaration(.ERR_MalformedAttribute, span, "'@bits' takes the precision the property is packed in: '@bits(.Ranged(0...100))'")
+            return
+        }
+
+        if name == "bits" && !Compilation.isOnBitPackableField(attribute) {
+            reportDeclaration(.ERR_AttributeDoesNotApply, span, "'@bits' applies to a property of a struct that derives BitPackable: '@derive(BitPackable)' on the struct")
+            return
+        }
+
+        if name == "deprecated" && (arguments.count > 1 || arguments.count == 1 && (!Compilation.isString(arguments[0].expression) || arguments[0].nameToken != none)) {
+            reportDeclaration(.ERR_MalformedAttribute, span, "'@deprecated' takes at most a message, as a string: '@deprecated(\"use X\")'")
+            return
+        }
+
+        if name == "available" {
+            if let error = Availability.of(attribute.argumentList).1 {
+                reportDeclaration(.ERR_MalformedAttribute, span, "'@" + error)
+            }
+
+            return
+        }
+
+        // A parameter's value is logged only by a '@logMessage' function's body.
+        if name == "sensitive", let parameter = Compilation.parameterOf(attribute), let list = Compilation.syntaxParent(parameter.node),
+            let function = Compilation.syntaxParent(list) {
+            var logs = false
+            if FunctionDeclarationSyntax.cast(function) != none {
+                logs = Compilation.attributesOf(function).contains(where: { Compilation.attributeName($0) == Compilation.logMessageAttribute })
+            }
+
+            if !logs {
+                reportDeclaration(.ERR_AttributeDoesNotApply, span, "'@sensitive' on a parameter says how a '@logMessage' function logs it, and this function is not one")
+                return
+            }
+        }
+
+        if name == "logMessage" && !(arguments.count == 2 && arguments[0].nameToken == none && arguments[1].nameToken == none && Compilation.isString(arguments[1].expression)) {
+            reportDeclaration(.ERR_MalformedAttribute, span, "'@logMessage' takes a level and a template, as a string: '@logMessage(.Info, \"Order {id} shipped\")'")
+            return
+        }
+
+        if name == "inline" {
+            var well = false
+            if arguments.count == 1, let identifier = IdentifierNameSyntax.cast(arguments[0].expression.node) {
+                well = identifier.identifier.text == "always" || identifier.identifier.text == "never"
+            }
+
+            if !well {
+                reportDeclaration(.ERR_MalformedAttribute, span, "'@inline' takes 'always' or 'never': '@inline(always)'")
+                return
+            }
+        }
+
+        if name == "align" {
+            var alignment: U64? = none
+            if arguments.count == 1 {
+                alignment = Compilation.integerLiteral(arguments[0].expression.node)
+            }
+
+            guard let value = alignment, value != 0 && (value & (value - 1)) == 0 else {
+                reportDeclaration(.ERR_MalformedAttribute, span, "'@align' takes a power of two: '@align(16)'")
+                return
+            }
+
+            // The runtime's blocks are aligned to 16 bytes, so a value in an
+            // object or an array could be no more aligned than that.
+            if value > Compilation.maximumAlignment {
+                let most = Compilation.maximumAlignment
+                reportDeclaration(
+                    .ERR_AlignTooLarge,
+                    span,
+                    "'@align(\(value))' is more than \(most): objects and arrays are aligned to \(most) bytes, so a value in one could not be aligned to \(value)"
+                )
+                return
+            }
+        }
+
+        if name == "reflectable" && hasList && !asksCallable(attribute) {
+            reportDeclaration(.ERR_MalformedAttribute, span, "'@reflectable' takes nothing, or 'callable': '@reflectable(callable)'")
+            return
+        }
+
+        if hasList && Compilation.takesNoArguments(name) {
+            reportDeclaration(.ERR_MalformedAttribute, span, "'@\(name)' takes no arguments")
+        }
+    }
+
+    static fn takesNoArguments(_ name: String) -> Bool {
+        return match name {
+            case "packed", "discardable", "frozen", "immutable", "immortal", "polymorphic", "noncopy", "escaping", "Sendable", "flags", "MainActor",
+                "inline_layout", "indirect", "main", "inlinable", "vectorised", "reassociate", "sensitive" => true
+            default => false
+        }
+    }
+
+    /// The program's own attributes written on a declaration, each its
+    /// struct and the value its arguments make, in the order written.
+    public fn userAttributesOf(_ symbol: Symbol) -> (type: NamedTypeSymbol, value: BoundExpression)[>..] {
+        var definition = symbol
+        if let named = symbol as? NamedTypeSymbol {
+            definition = named.originalDefinition
+        }
+
+        // A library taken from its interface has none (LibrarySymbols).
+        if isTakenFromInterface(definition) {
+            return []
+        }
+
+        guard let declaration = definition.declarations.first else {
+            return []
+        }
+
+        var found: (type: NamedTypeSymbol, value: BoundExpression)[>..] = []
+        for attribute in Compilation.attributesOf(declaration) {
+            if let value = userAttributes[attribute.node] {
+                found.append(value)
+            }
+        }
+
+        return found
+    }
+
+    /// ConformanceChecker.resolveAssociated, worked out once for as long as
+    /// no type's members or base types change. A member looked up through a
+    /// protocol asks it of every associated type the protocol and those it
+    /// refines have, for each lookup, and one a conformer does not name is
+    /// inferred from its witnesses: binding Sable.Core's bodies asked it
+    /// some sixteen thousand times of fewer than two hundred pairs.
+    ///
+    /// The C# keeps the answers in the compilation; here the conformer's
+    /// definition keeps them (NamedTypeSymbol.associatedKnown), which
+    /// ConformanceChecker.resolveAssociated reads as well.
+    fn resolveAssociated(_ conformer: NamedTypeSymbol, _ associated: TypeParameterSymbol) -> TypeSymbol? {
+        if let known = conformer.knownAssociated(associated) {
+            return known.bound
+        }
+
+        let version = NamedTypeSymbol.declarationVersion
+        let bound = ConformanceChecker.resolveAssociated(conformer, associated, cached: false)
+        conformer.knowAssociated(associated, bound, version)
+        return bound
+    }
+
+    /// The type a conformer gives an associated type of a protocol it
+    /// conforms to: what its witness table lists.
+    public fn associatedTypeOf(_ conformer: NamedTypeSymbol, _ associated: TypeParameterSymbol) -> TypeSymbol? =>
+        resolveAssociated(conformer, associated)
+
+    /// A use of a declaration, as '@deprecated' and '@available' have it: a
+    /// deprecated one is warned of, unless the use is in it or in something
+    /// deprecated too. One available only on other platforms than the one
+    /// being built for is an error (S3096), and so is one available only
+    /// from a later version of the system than the build is for (S3668) —
+    /// unless the use is in code that is itself only for those platforms or
+    /// versions, or checked by 'if #available'. 'at' is where the use is,
+    /// for the '#available' checks around it.
+    fn reportUse(_ diagnostics: Compiler.Syntax.DiagnosticBag, _ used: Symbol, _ span: TextSpan, _ context: Symbol?, _ scope: FileScope?, _ at: SyntaxNode? = none) {
+        let (deprecation, availability) = attributeFactsOf(used)
+        if deprecation == none && availability == none {
+            return
+        }
+
+        let definition = Compilation.definitionOf(used)
+        var options = self.options
+        if let fileScope = scope {
+            options = fileScope.tree.options
+        }
+
+        let target = options.targetOs
+        var inDeprecated = false
+        var availableHere = false
+        var known: OsVersion? = none
+        var here = context
+        while let symbol = here {
+            if symbol === definition {
+                return
+            }
+
+            // Code that is itself only for some of the platforms may use
+            // what is available on all of those; code only for a later
+            // version, what that version has.
+            let (ownDeprecation, ownAvailability) = attributeFactsOf(symbol)
+            if ownDeprecation != none {
+                inDeprecated = true
+            }
+
+            if let needed = availability, let own = ownAvailability, !own.others, own.platforms.allSatisfy({ needed.isOn($0.0) }) {
+                availableHere = true
+            }
+
+            if let own = ownAvailability {
+                known = Availability.max(known, own.versionOn(target))
+            }
+
+            here = symbol.containingSymbol
+        }
+
+        if let message = deprecation, !inDeprecated {
+            let why = message.isEmpty ? "" : ": \(message)"
+            diagnostics.add(SableDiagnostic.warning(.WRN_Deprecated, span, "'\(used.name)' is deprecated\(why)"))
+        }
+
+        guard let available = availability else {
+            return
+        }
+
+        if !available.isOn(target) && !availableHere {
+            var platforms: String[>..] = []
+            for platform in available.platforms {
+                platforms.append(platform.0)
+            }
+
+            diagnostics.add(SableDiagnostic.error(
+                .ERR_NotAvailable,
+                span,
+                "'\(used.name)' is available only on \(platforms.joined(separator: " and ")), and this builds for \(target)"
+            ))
+            return
+        }
+
+        if let oldestNeeded = available.versionOn(target) {
+            let guaranteed = Availability.max(Availability.max(known, options.minimumOsVersion), Availability.checked(at, target))
+            var short = true
+            if let counted = guaranteed {
+                short = counted < oldestNeeded
+            }
+
+            if short {
+                let shown = OsVersions.display(oldestNeeded)
+                var minimum = ""
+                if let oldest = options.minimumOsVersion {
+                    minimum = OsVersions.display(oldest)
+                }
+
+                diagnostics.add(SableDiagnostic.error(
+                    .ERR_AvailableFromLaterVersion,
+                    span,
+                    "'\(used.name)' is available on \(target) from \(shown), and this builds for \(target) \(minimum) and later: check with 'if #available(\(target): \"\(shown)\", *)', or mark what uses it '@available(\(target): \"\(shown)\", *)'"
+                ))
+            }
+        }
+    }
+
+    /// A named type's generic definition; any other symbol itself.
+    static fn definitionOf(_ symbol: Symbol) -> Symbol {
+        if let named = symbol as? NamedTypeSymbol {
+            return named.originalDefinition
+        }
+
+        return symbol
+    }
+
+    /// What '@deprecated' and '@available' say of a declaration: the message
+    /// it is deprecated with ("" for none), and the platforms and versions it
+    /// is available on — none for each it does not say.
+    fn attributeFactsOf(_ symbol: Symbol) -> (String?, Availability?) {
+        let definition = Compilation.definitionOf(symbol)
+        if let known = attributeFacts[definition] {
+            return known
+        }
+
+        var deprecation: String? = none
+        var availability: Availability? = none
+        if (definition.hasAttribute("deprecated") || definition.hasAttribute("available")) && !definition.declaringSyntax.isEmpty {
+            for attribute in Compilation.attributesOf(definition.declaringSyntax[0]) {
+                let name = Compilation.attributeName(attribute)
+                if name == "deprecated" {
+                    deprecation = ""
+                    if let list = attribute.argumentList, list.arguments.count == 1, let message = Compilation.stringLiteral(list.arguments[0].expression.node) {
+                        deprecation = message
+                    }
+                } else if name == "available" {
+                    availability = Availability.of(attribute.argumentList).0
+                }
+            }
+        }
+
+        attributeFacts[definition] = (deprecation, availability)
+        return (deprecation, availability)
+    }
+}

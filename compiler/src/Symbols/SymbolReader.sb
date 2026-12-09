@@ -1,0 +1,937 @@
+module Compiler.Symbols
+
+// The reading half of src/Sable.Symbols/SymbolInterface.cs (SymbolReader,
+// Read): a symbol section, as SymbolWriter.writeBinary writes it, read
+// back as symbols with no syntax. And the bytes a BinaryReader and a
+// BinaryWriter read and write, which the library's symbols' files are
+// made of (LibrarySymbols).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Text
+
+/// Bytes that are not a symbol section, or a library's symbols, this
+/// compiler can read (InvalidDataException).
+public struct SymbolsUnreadable: Error {
+    public let message: String
+
+    public init(_ message: String) {
+        self.message = message
+    }
+
+    public fn description() -> String {
+        return message
+    }
+}
+
+/// Values as .NET's BinaryReader reads them: a bool a byte, an int four
+/// bytes and a long eight, little-endian; a string its UTF-8 bytes after
+/// their count, seven bits a byte, as is a 7-bit encoded int.
+public final class BinaryInput {
+    let bytes: U8[>..]
+    public var at: Int
+    public let end: Int
+
+    public init(_ bytes: U8[>..], _ at: Int = 0, end: Int? = none) {
+        self.bytes = bytes
+        self.at = at
+        self.end = end ?? bytes.count
+    }
+
+    public var atEnd: Bool => at == end
+
+    public fn byte() throws(SymbolsUnreadable) -> Int {
+        if at >= end {
+            throw SymbolsUnreadable("the bytes end too soon")
+        }
+
+        let value = Int(bytes[at])
+        at += 1
+        return value
+    }
+
+    public fn bool() throws(SymbolsUnreadable) -> Bool {
+        return try byte() != 0
+    }
+
+    /// An Int32.
+    public fn int() throws(SymbolsUnreadable) -> Int {
+        if at + 4 > end {
+            throw SymbolsUnreadable("the bytes end too soon")
+        }
+
+        let value = Int(bytes[at]) | Int(bytes[at + 1]) << 8 | Int(bytes[at + 2]) << 16 | Int(bytes[at + 3]) << 24
+        at += 4
+        return value >= 0x80000000 ? value - 0x100000000 : value
+    }
+
+    /// An Int64.
+    public fn long() throws(SymbolsUnreadable) -> I64 {
+        if at + 8 > end {
+            throw SymbolsUnreadable("the bytes end too soon")
+        }
+
+        var value: U64 = 0
+        for k in 0..<8 {
+            value |= U64(bytes[at + k]) << U64(8 * k)
+        }
+
+        at += 8
+        return I64.truncating(value)
+    }
+
+    /// Read7BitEncodedInt.
+    public fn compact() throws(SymbolsUnreadable) -> Int {
+        var value = 0
+        var shift = 0
+        while true {
+            if shift > 28 {
+                throw SymbolsUnreadable("a 7-bit encoded int is too long")
+            }
+
+            let b = try byte()
+            value |= (b & 0x7F) << shift
+            shift += 7
+            if (b & 0x80) == 0 {
+                break
+            }
+        }
+
+        return value >= 0x80000000 ? value - 0x100000000 : value
+    }
+
+    public fn string() throws(SymbolsUnreadable) -> String {
+        let length = try compact()
+        if length < 0 || at + length > end {
+            throw SymbolsUnreadable("a string runs past the end")
+        }
+
+        let text = String.fromUtf8Lossy(bytes[at..<(at + length)])
+        at += length
+        return text
+    }
+
+    /// ReadBytes(count): what is there of them.
+    public fn take(_ count: Int) throws(SymbolsUnreadable) -> U8[>..] {
+        if count < 0 || at + count > end {
+            throw SymbolsUnreadable("a length past the end")
+        }
+
+        var taken: U8[>..] = []
+        taken.reserveCapacity(count)
+        for k in at..<(at + count) {
+            taken.append(bytes[k])
+        }
+
+        at += count
+        return taken
+    }
+}
+
+/// Values as .NET's BinaryWriter writes them (BinaryInput's).
+public final class BinaryOutput {
+    public var bytes: U8[>..] = []
+
+    public init() { }
+
+    public fn byte(_ value: Int) {
+        bytes.append(U8.truncating(value))
+    }
+
+    public fn bool(_ value: Bool) {
+        bytes.append(value ? 1 : 0)
+    }
+
+    /// An Int32.
+    public fn int(_ value: Int) {
+        var rest = value
+        for _ in 0..<4 {
+            bytes.append(U8.truncating(rest & 0xFF))
+            rest = rest >> 8
+        }
+    }
+
+    /// Write7BitEncodedInt.
+    public fn compact(_ value: Int) {
+        var rest = value & 0xFFFFFFFF
+        while rest >= 0x80 {
+            bytes.append(U8.truncating((rest & 0x7F) | 0x80))
+            rest = rest >> 7
+        }
+
+        bytes.append(U8.truncating(rest))
+    }
+
+    public fn string(_ value: String) {
+        let utf8 = value.utf8Bytes()
+        compact(utf8.count)
+        bytes.append(contentsOf: utf8)
+    }
+
+    public fn append(_ more: U8[>..]) {
+        bytes.append(contentsOf: more)
+    }
+}
+
+/// SymbolInterface.SymbolReader: the modules a symbol section holds, as
+/// symbols with no syntax. A type of another unit is found among
+/// 'dependencies', the modules of the units this one was compiled against,
+/// read first.
+public final class SymbolReader {
+    let input: BinaryInput
+    let dependencies: ModuleSymbol[>..]
+    var table: Symbol[>..] = []
+    var owned: Dictionary<Symbol, Symbol[>..]> = [:]
+    var depth: Int = 0
+
+    init(_ bytes: U8[>..], _ dependencies: ModuleSymbol[>..]) {
+        input = BinaryInput(bytes)
+        self.dependencies = dependencies
+    }
+
+    /// The modules written in 'bytes', and the declarations read, in the
+    /// order they were written.
+    public static fn read(_ bytes: U8[>..], _ dependencies: ModuleSymbol[>..]) throws(SymbolsUnreadable) -> (modules: ModuleSymbol[>..], table: Symbol[>..]) {
+        let reader = SymbolReader(bytes, dependencies)
+        let modules = try reader.readAll()
+        return (modules: modules, table: reader.table)
+    }
+
+    fn readAll() throws(SymbolsUnreadable) -> ModuleSymbol[>..] {
+        if try input.int() != SymbolWriter.version {
+            throw SymbolsUnreadable("the symbol section is of another version")
+        }
+
+        let count = try input.int()
+        if count < 0 || count > input.end {
+            throw SymbolsUnreadable("the symbol table's length is wrong")
+        }
+
+        table.reserveCapacity(count)
+        for i in 0..<count {
+            table.append(try readHeader(i))
+        }
+
+        for symbol in table {
+            try readBody(symbol)
+        }
+
+        if !input.atEnd {
+            throw SymbolsUnreadable("the symbol section has bytes after its end")
+        }
+
+        // Each symbol's lists, in the order they were declared.
+        var modules: ModuleSymbol[>..] = []
+        for symbol in table {
+            if let type = symbol as? NamedTypeSymbol {
+                var parameters: TypeParameterSymbol[>..] = []
+                for parameter in ownedOf(type) {
+                    if let typeParameter = parameter as? TypeParameterSymbol {
+                        parameters.append(typeParameter)
+                    }
+                }
+
+                type.typeParameters = parameters
+            } else if let function = symbol as? FunctionSymbol {
+                var typeParameters: TypeParameterSymbol[>..] = []
+                var parameters: ParameterSymbol[>..] = []
+                for owned in ownedOf(function) {
+                    if let typeParameter = owned as? TypeParameterSymbol {
+                        typeParameters.append(typeParameter)
+                    } else if let parameter = owned as? ParameterSymbol {
+                        parameters.append(parameter)
+                    }
+                }
+
+                function.typeParameters = typeParameters
+                function.parameters = parameters
+            } else if let unionCase = symbol as? UnionCaseSymbol {
+                var payload: ParameterSymbol[>..] = []
+                for owned in ownedOf(unionCase) {
+                    if let parameter = owned as? ParameterSymbol {
+                        payload.append(parameter)
+                    }
+                }
+
+                unionCase.payload = payload
+            } else if let aliasDeclared = symbol as? AliasSymbol {
+                var parameters: TypeParameterSymbol[>..] = []
+                for owned in ownedOf(aliasDeclared) {
+                    if let typeParameter = owned as? TypeParameterSymbol {
+                        parameters.append(typeParameter)
+                    }
+                }
+
+                aliasDeclared.typeParameters = parameters
+            } else if let unit = symbol as? ModuleSymbol {
+                modules.append(unit)
+            }
+        }
+
+        return modules
+    }
+
+    fn ownedOf(_ owner: Symbol) -> Symbol[>..] {
+        return owned[owner] ?? []
+    }
+
+    fn own(_ owner: Symbol, _ symbol: Symbol) {
+        owned[owner, default: []].append(symbol)
+    }
+
+    fn at(_ id: Int) throws(SymbolsUnreadable) -> Symbol {
+        if id < 0 || id >= table.count {
+            throw SymbolsUnreadable("no declaration \(id) is read yet")
+        }
+
+        return table[id]
+    }
+
+    fn atOrNone(_ id: Int) throws(SymbolsUnreadable) -> Symbol? {
+        return id < 0 ? none : try at(id)
+    }
+
+    fn need(_ container: Symbol?) throws(SymbolsUnreadable) -> Symbol {
+        guard let found = container else {
+            throw SymbolsUnreadable("a declaration that needs a container has none")
+        }
+
+        return found
+    }
+
+    fn optionalString() throws(SymbolsUnreadable) -> String? {
+        return try input.bool() ? try input.string() : none
+    }
+
+    static fn has(_ flags: Int, _ bit: Int) -> Bool {
+        return (flags & (1 << bit)) != 0
+    }
+
+    fn readHeader(_ index: Int) throws(SymbolsUnreadable) -> Symbol {
+        let entry = try input.byte()
+        let name = try input.string()
+        let containerId = try input.int()
+        if containerId >= index {
+            throw SymbolsUnreadable("a declaration is inside one after it")
+        }
+
+        let container = try atOrNone(containerId)
+        let accessibility = U8(try input.byte()) as Accessibility
+        let synthesized = try input.bool()
+        let isNonisolatedRead = try input.bool()
+        let attributeCount = try input.int()
+        if attributeCount < 0 || attributeCount > input.end {
+            throw SymbolsUnreadable("an attribute list's length is wrong")
+        }
+
+        var attributes: SymbolAttribute[>..] = []
+        for _ in 0..<attributeCount {
+            let attributeName = try input.string()
+            let list = try optionalString()
+            let fromExtension = try input.bool()
+            attributes.append(SymbolAttribute(attributeName, list, fromExtension: fromExtension))
+        }
+
+        var symbol: Symbol
+        if entry == Int(Entry.Module as U8) {
+            symbol = ModuleSymbol(name)
+        } else if entry == Int(Entry.Type as U8) {
+            let listed = try input.bool()
+            let kind = U8(try input.byte()) as TypeKind
+            let variableSize = try input.bool()
+            let flags = try input.int()
+            let type = NamedTypeSymbol(name, kind, container, none, accessibility, isVariableSize: variableSize)
+            type.isOpen = SymbolReader.has(flags, 0)
+            type.isNoncopyable = SymbolReader.has(flags, 1)
+            type.isInlineLayout = SymbolReader.has(flags, 2)
+            type.isPacked = SymbolReader.has(flags, 3)
+            type.isReflectable = SymbolReader.has(flags, 4)
+            type.isFlags = SymbolReader.has(flags, 5)
+            type.isSealed = SymbolReader.has(flags, 6)
+            type.isFinal = SymbolReader.has(flags, 7)
+            type.isAbstract = SymbolReader.has(flags, 8)
+            type.alignment = I32(try input.int())
+            if listed {
+                try SymbolReader.addMember(container, type)
+            }
+
+            symbol = type
+        } else if entry == Int(Entry.TypeParameter as U8) {
+            let ordinal = try input.int()
+            let role = try input.byte()
+            let owner = try need(container)
+            let parameter = TypeParameterSymbol(name, owner, none, ordinal)
+            parameter.variance = U8(try input.byte()) as VarianceKind
+            parameter.allowsNoncopyable = try input.bool()
+            if role == Int(Role.SelfParameter as U8), let type = owner as? NamedTypeSymbol {
+                type.selfTypeParameter = parameter
+            } else if role == Int(Role.Associated as U8), let type = owner as? NamedTypeSymbol {
+                var associated = type.associatedTypes
+                associated.append(parameter)
+                type.associatedTypes = associated
+            } else {
+                own(owner, parameter)
+            }
+
+            symbol = parameter
+        } else if entry == Int(Entry.Function as U8) {
+            let kind = U8(try input.byte()) as FunctionKind
+            let fixity = U8(try input.byte()) as OperatorFixity
+            let flags = try input.int()
+            let function = FunctionSymbol(name, try need(container), none, accessibility, kind)
+            function.fixity = fixity
+            function.isStatic = SymbolReader.has(flags, 0)
+            function.isAsync = SymbolReader.has(flags, 1)
+            function.isMutating = SymbolReader.has(flags, 2)
+            function.isPolymorphic = SymbolReader.has(flags, 3)
+            function.isOverride = SymbolReader.has(flags, 4)
+            function.isOpen = SymbolReader.has(flags, 5)
+            function.isFinal = SymbolReader.has(flags, 6)
+            function.isConst = SymbolReader.has(flags, 7)
+            function.isUnsafe = SymbolReader.has(flags, 8)
+            function.isRethrows = SymbolReader.has(flags, 9)
+            function.isAbstract = SymbolReader.has(flags, 10)
+            function.hasBody = SymbolReader.has(flags, 11)
+            function.foreignName = try optionalString()
+            function.exportName = try optionalString()
+            function.builtin = try optionalString()
+            try SymbolReader.addMember(container, function)
+            symbol = function
+        } else if entry == Int(Entry.Parameter as U8) {
+            let label = try optionalString()
+            let ordinal = try input.int()
+            let modifier = U8(try input.byte()) as ParameterModifier
+            let flags = try input.int()
+            let owner = try need(container)
+            let parameter = ParameterSymbol(name, label, owner, none, ordinal)
+            parameter.modifier = modifier
+            parameter.hasDefaultValue = SymbolReader.has(flags, 0)
+            parameter.isVariadic = SymbolReader.has(flags, 1)
+            parameter.isEscaping = SymbolReader.has(flags, 2)
+            parameter.isAutoclosure = SymbolReader.has(flags, 3)
+            parameter.isSendable = SymbolReader.has(flags, 4)
+            own(owner, parameter)
+            symbol = parameter
+        } else if entry == Int(Entry.Field as U8) {
+            let flags = try input.int()
+            let setter = try input.byte()
+            let field = FieldSymbol(name, try need(container), none, accessibility, SymbolReader.has(flags, 0))
+            field.isAsyncGetter = SymbolReader.has(flags, 1)
+            field.isStatic = SymbolReader.has(flags, 2)
+            field.isLazy = SymbolReader.has(flags, 3)
+            field.isImmortal = SymbolReader.has(flags, 4)
+            field.isOverride = SymbolReader.has(flags, 5)
+            field.isFinal = SymbolReader.has(flags, 6)
+            field.isComputed = SymbolReader.has(flags, 7)
+            field.hasSetter = SymbolReader.has(flags, 8)
+            field.isAbstract = SymbolReader.has(flags, 9)
+            field.hasInitializer = SymbolReader.has(flags, 10)
+            field.setterAccessibility = setter == 255 ? none : U8(setter) as Accessibility
+            field.referenceKind = U8(try input.byte()) as ReferenceKind
+            field.exportName = try optionalString()
+            field.builtin = try optionalString()
+            field.isConstant = SymbolReader.has(flags, 11)
+            if field.isConstant {
+                let known = try input.bool()
+                let value = try input.long()
+                field.knownValue = known ? value : none
+            }
+
+            try SymbolReader.addMember(container, field)
+            symbol = field
+        } else if entry == Int(Entry.Alias as U8) {
+            let owner = try need(container)
+            let aliasDeclared = AliasSymbol(name, owner, none, accessibility)
+            if try input.bool() {
+                try SymbolReader.addMember(container, aliasDeclared)
+            } else {
+                // An extension's name for a type parameter of what it extends.
+                own(owner, aliasDeclared)
+            }
+
+            symbol = aliasDeclared
+        } else if entry == Int(Entry.UnionCase as U8) {
+            guard let type = container as? NamedTypeSymbol else {
+                throw SymbolsUnreadable("a union case outside a type")
+            }
+
+            let unionCase = UnionCaseSymbol(name, type, none)
+            try SymbolReader.addMember(container, unionCase)
+            symbol = unionCase
+        } else if entry == Int(Entry.EnumCase as U8) {
+            guard let type = container as? NamedTypeSymbol else {
+                throw SymbolsUnreadable("an enum case outside a type")
+            }
+
+            let enumCase = EnumCaseSymbol(name, type, none)
+            enumCase.hasExplicitValue = try input.bool()
+            enumCase.rawValue = try input.long()
+            try SymbolReader.addMember(container, enumCase)
+            symbol = enumCase
+        } else if entry == Int(Entry.Extension as U8) {
+            let declaringName = try optionalString()
+            guard let extended = try readType() as? NamedTypeSymbol else {
+                throw SymbolsUnreadable("an extension of no type")
+            }
+
+            let declaring = declaringName.map { self.findModule($0, index) }
+            let ext = ExtensionSymbol(extended, none, declaringModule: declaring)
+            if try input.bool() {
+                extended.extensions.append(ext)
+            }
+
+            symbol = ext
+        } else {
+            throw SymbolsUnreadable("no declaration of kind \(entry)")
+        }
+
+        symbol.isSynthesized = synthesized
+        symbol.isNonisolated = isNonisolatedRead
+        symbol.attributes = attributes
+        return symbol
+    }
+
+    /// A member, added to what it is declared in: an extension's to the
+    /// type it extends.
+    static fn addMember(_ container: Symbol?, _ member: Symbol) throws(SymbolsUnreadable) {
+        if let unit = container as? ModuleSymbol {
+            unit.addMember(member)
+        } else if let type = container as? NamedTypeSymbol {
+            type.addMember(member)
+        } else if let ext = container as? ExtensionSymbol {
+            ext.extendedType.addMember(member)
+        } else {
+            throw SymbolsUnreadable("'\(member.name)' is declared in nothing that has members")
+        }
+    }
+
+    fn findModule(_ name: String, _ before: Int) -> ModuleSymbol {
+        for i in 0..<before {
+            if let unit = table[i] as? ModuleSymbol, unit.name == name {
+                return unit
+            }
+        }
+
+        for unit in dependencies {
+            if unit.name == name {
+                return unit
+            }
+        }
+
+        return ModuleSymbol(name)
+    }
+
+    fn readBody(_ symbol: Symbol) throws(SymbolsUnreadable) {
+        if let type = symbol as? NamedTypeSymbol {
+            type.extendedArray = try readType() as? ArrayTypeSymbol
+            type.extendedOptional = try readType() as? OptionalTypeSymbol
+            type.baseTypes = try readTypes()
+            let (same, conformance) = try readRequirements()
+            type.sameTypeRequirements = same
+            type.conformanceRequirements = conformance
+            var conformers: NamedTypeSymbol[>..] = []
+            for conformer in try readTypes() {
+                guard let named = conformer as? NamedTypeSymbol else {
+                    throw SymbolsUnreadable("an array conformer is not a named type")
+                }
+
+                conformers.append(named)
+            }
+
+            type.arrayConformers = conformers
+            var derived: NamedTypeSymbol[>..] = []
+            for conformance in try readTypes() {
+                guard let named = conformance as? NamedTypeSymbol else {
+                    throw SymbolsUnreadable("a derived conformance is not a named type")
+                }
+
+                derived.append(named)
+            }
+
+            type.derivedConformances = derived
+            let optional = try count()
+            var conformances: ExtensionSymbol[>..] = []
+            for _ in 0..<optional {
+                guard let ext = try at(try input.int()) as? ExtensionSymbol else {
+                    throw SymbolsUnreadable("an optional conformance is not an extension")
+                }
+
+                conformances.append(ext)
+            }
+
+            type.optionalConformances = conformances
+            let predicates = try count()
+            var read: ValuePredicate[>..] = []
+            for _ in 0..<predicates {
+                let text = try input.string()
+                read.append(ValuePredicate(text, try readNode()))
+            }
+
+            type.valuePredicates = read
+        } else if let parameter = symbol as? TypeParameterSymbol {
+            let constraints = try readTypes()
+            parameter.constraintsResolver = { constraints }
+            let defaultType = try readType()
+            parameter.defaultTypeResolver = { defaultType }
+            parameter.valueType = try readType()
+        } else if let function = symbol as? FunctionSymbol {
+            guard let result = try readType() else {
+                throw SymbolsUnreadable("a function with no return type")
+            }
+
+            let thrown = try readType()
+            let rethrown = try readType()
+            function.returnTypeResolver = { result }
+            function.thrownTypeResolver = { thrown }
+            function.rethrownAlsoResolver = { rethrown }
+            function.hiddenResultType = try readType()
+            let explicitProtocol = try readType()
+            function.explicitProtocolResolver = { explicitProtocol }
+            let (same, conformance) = try readRequirements()
+            function.sameTypeRequirements = same
+            function.conformanceRequirements = conformance
+        } else if let parameter = symbol as? ParameterSymbol {
+            guard let type = try readType() else {
+                throw SymbolsUnreadable("a parameter with no type")
+            }
+
+            parameter.typeResolver = { type }
+        } else if let field = symbol as? FieldSymbol {
+            guard let type = try readType() else {
+                throw SymbolsUnreadable("a field with no type")
+            }
+
+            field.typeResolver = { type }
+            field.hiddenType = try readType()
+            field.backingField = try atOrNone(try input.int()) as? FieldSymbol
+            field.backedProperty = try atOrNone(try input.int()) as? FieldSymbol
+        } else if let aliasDeclared = symbol as? AliasSymbol {
+            guard let type = try readType() else {
+                throw SymbolsUnreadable("an alias of no type")
+            }
+
+            aliasDeclared.typeResolver = { type }
+        } else if let ext = symbol as? ExtensionSymbol {
+            ext.conformances = try readTypes()
+            let (same, conformance) = try readRequirements()
+            ext.sameTypeRequirements = same
+            ext.conformanceRequirements = conformance
+            var aliases: AliasSymbol[>..] = []
+            for owned in ownedOf(ext) {
+                if let aliasDeclared = owned as? AliasSymbol {
+                    aliases.append(aliasDeclared)
+                }
+            }
+
+            ext.typeParameterAliases = aliases
+        }
+    }
+
+    fn readNode() throws(SymbolsUnreadable) -> ValuePredicateNode {
+        let kind = try input.byte()
+        if kind == 0 {
+            return .Number(try input.long())
+        }
+
+        if kind == 1 {
+            return .Truth(try input.bool())
+        }
+
+        if kind == 2 {
+            return .Parameter(try input.string())
+        }
+
+        if kind == 3 {
+            let op = try input.string()
+            return .Unary(op, try readNode())
+        }
+
+        if kind == 4 {
+            let op = try input.string()
+            let left = try readNode()
+            return .Binary(op, left, try readNode())
+        }
+
+        throw SymbolsUnreadable("no predicate part of kind \(kind)")
+    }
+
+    fn count() throws(SymbolsUnreadable) -> Int {
+        let value = try input.int()
+        if value < 0 || value > input.end {
+            throw SymbolsUnreadable("a list's length is wrong")
+        }
+
+        return value
+    }
+
+    fn readRequirements() throws(SymbolsUnreadable) -> (SameTypeRequirement[>..], ConformanceRequirement[>..]) {
+        let same = try count()
+        var sameTypes: SameTypeRequirement[>..] = []
+        for _ in 0..<same {
+            let left: TypeSymbol = try readType() ?? ErrorTypeSymbol.instance
+            let right: TypeSymbol = try readType() ?? ErrorTypeSymbol.instance
+            sameTypes.append(SameTypeRequirement(left, right))
+        }
+
+        let conformance = try count()
+        var conformances: ConformanceRequirement[>..] = []
+        for _ in 0..<conformance {
+            let subject: TypeSymbol = try readType() ?? ErrorTypeSymbol.instance
+            let constraint: TypeSymbol = try readType() ?? ErrorTypeSymbol.instance
+            conformances.append(ConformanceRequirement(subject, constraint))
+        }
+
+        return (sameTypes, conformances)
+    }
+
+    fn readTypes() throws(SymbolsUnreadable) -> TypeSymbol[>..] {
+        let n = try count()
+        var types: TypeSymbol[>..] = []
+        for _ in 0..<n {
+            guard let type = try readType() else {
+                throw SymbolsUnreadable("a list of types holds none")
+            }
+
+            types.append(type)
+        }
+
+        return types
+    }
+
+    fn readType() throws(SymbolsUnreadable) -> TypeSymbol? {
+        depth += 1
+        if depth > 512 {
+            depth -= 1
+            throw SymbolsUnreadable("a type nested past any a program writes")
+        }
+
+        do {
+            let type = try readTypeAt()
+            depth -= 1
+            return type
+        } catch {
+            depth -= 1
+            throw error
+        }
+    }
+
+    fn readTypeAt() throws(SymbolsUnreadable) -> TypeSymbol? {
+        let tag = try input.byte()
+        if tag == Int(Tag.None as U8) {
+            return none
+        }
+
+        if tag == Int(Tag.Named as U8) {
+            guard let definition = try at(try input.int()) as? NamedTypeSymbol else {
+                throw SymbolsUnreadable("a named type that is not a type")
+            }
+
+            return definition.construct(try readTypes())
+        }
+
+        if tag == Int(Tag.ExternalNamed as U8) {
+            let definition = try readExternal()
+            return definition.construct(try readTypes())
+        }
+
+        if tag == Int(Tag.TypeParameter as U8) {
+            guard let parameter = try at(try input.int()) as? TypeParameterSymbol else {
+                throw SymbolsUnreadable("a type parameter that is not one")
+            }
+
+            return parameter
+        }
+
+        if tag == Int(Tag.ExternalTypeParameter as U8) {
+            let owner = try readExternal()
+            let parameterName = try input.string()
+            for parameter in owner.typeParameters {
+                if parameter.name == parameterName {
+                    return parameter
+                }
+            }
+
+            for parameter in owner.associatedTypes {
+                if parameter.name == parameterName {
+                    return parameter
+                }
+            }
+
+            if let selfParameter = owner.selfTypeParameter, selfParameter.name == parameterName {
+                return selfParameter
+            }
+
+            throw SymbolsUnreadable("'\(owner.name)' has no type parameter '\(parameterName)'")
+        }
+
+        if tag == Int(Tag.Array as U8) {
+            guard let element = try readType() else {
+                throw SymbolsUnreadable("an array of nothing")
+            }
+
+            let kind = U8(try input.byte()) as ArrayKind
+            let capacity = try input.int()
+            let parameter = try readType() as? TypeParameterSymbol
+            return ArrayTypeSymbol(element, kind, capacity: capacity < 0 ? none : I32(capacity), capacityParameter: parameter)
+        }
+
+        if tag == Int(Tag.Optional as U8) {
+            guard let underlying = try readType() else {
+                throw SymbolsUnreadable("an optional of nothing")
+            }
+
+            return OptionalTypeSymbol(underlying, isImplicitlyUnwrapped: try input.bool())
+        }
+
+        if tag == Int(Tag.Reference as U8) {
+            guard let referenced = try readType() else {
+                throw SymbolsUnreadable("a reference to nothing")
+            }
+
+            let width = try optionalString()
+            let pool = try optionalString()
+            return ReferenceTypeSymbol(referenced, relativeWidth: width, pool: pool)
+        }
+
+        if tag == Int(Tag.Tuple as U8) {
+            let elements = try readTypes()
+            var names: String?[>..] = []
+            for _ in 0..<elements.count {
+                names.append(try optionalString())
+            }
+
+            return TupleTypeSymbol(elements, names)
+        }
+
+        if tag == Int(Tag.Function as U8) {
+            let parameters = try readTypes()
+            guard let result = try readType() else {
+                throw SymbolsUnreadable("a function type with no result")
+            }
+
+            let isAsync = try input.bool()
+            let thrown = try readType()
+            let isRethrowsRead = try input.bool()
+            let inOutCount = try count()
+            var inOut: Bool[>..] = []
+            for _ in 0..<inOutCount {
+                inOut.append(try input.bool())
+            }
+
+            let escapingCount = try count()
+            var escaping: Bool[>..] = []
+            for _ in 0..<escapingCount {
+                escaping.append(try input.bool())
+            }
+
+            let function = FunctionTypeSymbol(parameters, result, isAsync: isAsync, thrownType: thrown)
+            function.isRethrows = isRethrowsRead
+            function.inOutParameters = inOut
+            function.escapingParameters = escaping
+            return function
+        }
+
+        if tag == Int(Tag.StructuralUnion as U8) {
+            return StructuralUnionTypeSymbol(try readTypes())
+        }
+
+        if tag == Int(Tag.Existential as U8) {
+            guard let constraint = try readType() else {
+                throw SymbolsUnreadable("an existential of nothing")
+            }
+
+            return ExistentialTypeSymbol(constraint)
+        }
+
+        if tag == Int(Tag.Opaque as U8) {
+            guard let constraint = try readType() else {
+                throw SymbolsUnreadable("an opaque type of nothing")
+            }
+
+            let origin = try atOrNone(try input.int())
+            return OpaqueTypeSymbol(constraint, origin: origin, arguments: try readTypes())
+        }
+
+        if tag == Int(Tag.Metatype as U8) {
+            guard let instance = try readType() else {
+                throw SymbolsUnreadable("a metatype of nothing")
+            }
+
+            return MetatypeTypeSymbol(instance)
+        }
+
+        if tag == Int(Tag.Error as U8) {
+            return ErrorTypeSymbol(try input.string())
+        }
+
+        if tag == Int(Tag.Value as U8) {
+            return ValueTypeArgumentSymbol(try input.long())
+        }
+
+        if tag == Int(Tag.Composition as U8) {
+            return CompositionTypeSymbol(try readTypes())
+        }
+
+        if tag == Int(Tag.DependentMember as U8) {
+            guard let baseType = try readType() else {
+                throw SymbolsUnreadable("a member type of nothing")
+            }
+
+            guard let associated = try readType() as? TypeParameterSymbol else {
+                throw SymbolsUnreadable("a member type that names no associated type")
+            }
+
+            return DependentMemberTypeSymbol(baseType, associated)
+        }
+
+        if tag == Int(Tag.RecursiveUnion as U8) {
+            guard let aliasDeclared = try at(try input.int()) as? AliasSymbol else {
+                throw SymbolsUnreadable("a recursive union of no alias")
+            }
+
+            return RecursiveUnionTypeSymbol(aliasDeclared)
+        }
+
+        throw SymbolsUnreadable("no type of kind \(tag)")
+    }
+
+    fn readExternal() throws(SymbolsUnreadable) -> NamedTypeSymbol {
+        let moduleName = try input.string()
+        let path = try input.string()
+        var found: ModuleSymbol? = none
+        for unit in dependencies {
+            if unit.name == moduleName {
+                found = unit
+                break
+            }
+        }
+
+        guard let unit = found else {
+            throw SymbolsUnreadable("the module '\(moduleName)' this unit was compiled against is not given (for '\(path)')")
+        }
+
+        var atSymbol: Symbol? = unit
+        for part in path.split(separator: '.') {
+            var members: Symbol[>..] = []
+            if let m = atSymbol as? ModuleSymbol {
+                members = m.members(named: part)
+            } else if let t = atSymbol as? NamedTypeSymbol {
+                members = t.members(named: part)
+            }
+
+            atSymbol = none
+            for member in members {
+                if member is NamedTypeSymbol {
+                    atSymbol = member
+                    break
+                }
+            }
+        }
+
+        guard let type = atSymbol as? NamedTypeSymbol else {
+            throw SymbolsUnreadable("'\(moduleName)' declares no type '\(path)'")
+        }
+
+        return type
+    }
+}

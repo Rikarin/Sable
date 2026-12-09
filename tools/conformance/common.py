@@ -1,24 +1,19 @@
 """What the suites' scripts share: building the Sable program that answers
 for the library, and asking it."""
 
-import os
 import pathlib
 import subprocess
 import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tools"))
+import sable_executable  # noqa: E402
 
 
 def sable():
-    """The command that runs this repository's compiler, or $SABLE."""
-    if "SABLE" in os.environ:
-        return os.environ["SABLE"].split()
-    for configuration in ("Release", "Debug"):
-        driver = ROOT / "src/Sable.Driver/bin" / configuration / "net11.0/sable.dll"
-        if driver.exists():
-            return ["dotnet", str(driver)]
-    sys.exit("build Sable.slnx first, or set SABLE")
+    """The command that runs this repository's compiler (tools/sable_executable.py)."""
+    return [sable_executable.sable(None)]
 
 
 def build(program):

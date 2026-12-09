@@ -1,0 +1,241 @@
+module Main
+
+// src/Sable.Driver/Packages/Installer.cs: 'sable install', a registry
+// package's binaries, built with the release profile and copied to
+// '$SABLE_HOME/bin', as 'cargo install' does. The package is built in a
+// directory of its own, which is removed afterwards, so the cache keeps
+// only sources. What is installed is recorded in
+// '$SABLE_HOME/installed.json'.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+
+/// A package 'sable install' put in place: its version, and the binaries
+/// it installed.
+struct InstalledPackage {
+    let name: String
+    let version: SemVersion
+    let binaries: String[>..]
+}
+
+struct Installer {
+    static fn binDirectory() -> String => Path.join(PackageEnvironment.home, "bin")
+
+    static fn recordPath() -> String => Path.join(PackageEnvironment.home, "installed.json")
+
+    /// Installs 'specification' ('name' or 'name@requirement') from
+    /// 'registry': only the binary 'bin' when given, else all of them;
+    /// with 'force', replacing binaries of the same names.
+    static fn install(_ registry: any PackageRegistry, _ specification: String, _ bin: String?, _ force: Bool) throws(PackageError) -> InstalledPackage {
+        let (name, requirementText) = PackageOperations.splitSpecification(specification)
+        if !Manifest.isValidPackageName(name) {
+            throw PackageError("'\(name)' is not a package name")
+        }
+
+        var requirement: VersionReq? = none
+        if let text = requirementText {
+            let (parsed, error) = VersionReq.parse(text)
+            guard let found = parsed else {
+                throw PackageError("'\(text)': \(error)")
+            }
+
+            requirement = found
+        }
+
+        if !registry.isAvailable {
+            throw PackageError("cannot install \(name): \(registry.whyUnavailable)")
+        }
+
+        let all = try registry.entries(name)
+        var chosen: IndexEntry? = none
+        for entry in all {
+            if entry.yanked {
+                continue
+            }
+
+            let fits = requirement != none ? requirement!.matches(entry.version) : !entry.version.isPrerelease
+            if !fits {
+                continue
+            }
+
+            if let best = chosen, best.version.compare(entry.version) >= 0 {
+                continue
+            }
+
+            chosen = entry
+        }
+
+        guard let entry = chosen else {
+            throw PackageError(all.isEmpty ? "the registry has no package called '\(name)'" : "no version of \(name) matches '\(requirement?.text ?? "a release")'")
+        }
+
+        GlobalOptions.status("  Installing \(name) v\(entry.version.description)")
+        let files = try Registry.unpack(try registry.download(entry))
+        guard let made = try? Temp.directory(startingWith: "sable-install-") else {
+            throw PackageError("cannot make a temporary directory")
+        }
+
+        let work = "\(made.path)"
+        defer {
+            _ = try? Directory.remove(work, recursive: true)
+        }
+
+        let source = Path.join(work, LocalPackage.binaryName(name))
+        for (path, bytes) in files {
+            let file = Path.join(source, path)
+            do {
+                try Directory.create(Path.directory(file), recursive: true)
+                try File.writeBytes(file, bytes)
+            } catch {
+                throw PackageError("\(file): \(error)")
+            }
+        }
+
+        let workspace = try Workspace.load(source)
+        let member = workspace.members[0]
+        if member.bins.isEmpty {
+            throw PackageError("\(name) v\(entry.version.description) has no binaries to install; it is a library")
+        }
+
+        // Its dependencies come from the registry it came from.
+        var request = BuildRequest()
+        request.profile = "release"
+        request.packageName = member.name
+        request.bin = bin
+        let given = PackageEnvironment.registryGiven
+        PackageEnvironment.registryGiven = registry.location
+        defer {
+            PackageEnvironment.registryGiven = given
+        }
+
+        guard let built = try PackageBuilder.build(workspace, request) else {
+            throw PackageError("could not build \(name) v\(entry.version.description)")
+        }
+
+        let target = Installer.binDirectory()
+        _ = try? Directory.create(target, recursive: true)
+        let record = try Installer.load()
+        for binary in built {
+            let fileName = Path.fileName(binary.path)
+            let destination = Path.join(target, fileName)
+            let owner = record.first(where: { $0.binaries.contains(fileName) })
+            if File.exists(destination) && !force && owner?.name != name {
+                throw PackageError("\(destination) exists already\(owner == none ? "" : ", installed by \(owner!.name)"); pass --force to replace it")
+            }
+        }
+
+        var installed: String[>..] = []
+        for binary in built {
+            let fileName = Path.fileName(binary.path)
+            let destination = Path.join(target, fileName)
+            do {
+                try File.copy(from: binary.path, to: destination, overwrite: true)
+            } catch {
+                throw PackageError("\(destination): \(error)")
+            }
+
+            installed.append(fileName)
+            GlobalOptions.status("   Installed \(destination)")
+        }
+
+        let pkg = InstalledPackage(name: name, version: entry.version, binaries: installed)
+        var kept: InstalledPackage[>..] = []
+        for other in record {
+            if other.name != name {
+                kept.append(other)
+            }
+        }
+
+        kept.append(pkg)
+        try Installer.save(kept)
+        let searched = Environment.variable("PATH") ?? ""
+        let separator: Char = Library.hostOs() == "windows" ? ';' : ':'
+        let wanted = BuildScripts.withoutTrailingSeparator(target)
+        var onPath = false
+        for entry in SemVersion.splitAll(searched, separator) {
+            if BuildScripts.withoutTrailingSeparator(entry) == wanted {
+                onPath = true
+            }
+        }
+
+        if !onPath {
+            Lines.writeError("note: \(target) is not on PATH; add it to run what was installed by name\(Platform.newline)")
+        }
+
+        return pkg
+    }
+
+    /// Removes what 'install' installed for 'name'.
+    static fn uninstall(_ name: String) throws(PackageError) -> InstalledPackage {
+        let record = try Installer.load()
+        guard let pkg = record.first(where: { $0.name == name }) else {
+            throw PackageError("\(name) is not installed")
+        }
+
+        for binary in pkg.binaries {
+            let path = Path.join(Installer.binDirectory(), binary)
+            if File.exists(path) {
+                do {
+                    try File.remove(path)
+                } catch {
+                    throw PackageError("\(path): \(error)")
+                }
+            }
+
+            GlobalOptions.status("    Removing \(path)")
+        }
+
+        var kept: InstalledPackage[>..] = []
+        for other in record {
+            if other.name != name {
+                kept.append(other)
+            }
+        }
+
+        try Installer.save(kept)
+        return pkg
+    }
+
+    /// What is installed, in the record's order.
+    static fn load() throws(PackageError) -> InstalledPackage[>..] {
+        let path = Installer.recordPath()
+        if !File.exists(path) {
+            return []
+        }
+
+        let (parsed, _) = RegistryJson.parse((try? File.read(path)) ?? "")
+        guard let root = parsed, ClangJson.isObject(root) else {
+            throw PackageError("\(path) is damaged")
+        }
+
+        var packages: InstalledPackage[>..] = []
+        for (name, value) in ClangJson.members(root) {
+            guard let text = ClangJson.string(value, "version"), let version = SemVersion.parse(text).0, let binaries = RegistryJson.stringsOf(ClangJson.get(value, "binaries")) else {
+                throw PackageError("\(path) is damaged")
+            }
+
+            packages.append(InstalledPackage(name: name, version: version, binaries: binaries))
+        }
+
+        return packages
+    }
+
+    /// Writes the record, by name in ordinal order.
+    static fn save(_ given: InstalledPackage[>..]) throws(PackageError) {
+        var packages = given
+        packages.sort(by: { $0.name < $1.name })
+        var members: (String, ClangNode)[>..] = []
+        for pkg in packages {
+            members.append((pkg.name, RegistryJson.object([("version", RegistryJson.string(pkg.version.description)), ("binaries", RegistryJson.strings(pkg.binaries))])))
+        }
+
+        let path = Installer.recordPath()
+        do {
+            try Directory.create(PackageEnvironment.home, recursive: true)
+            try File.write(path, RegistryJson.indented(RegistryJson.object(members)) + "\n")
+        } catch {
+            throw PackageError("\(path): \(error)")
+        }
+    }
+}

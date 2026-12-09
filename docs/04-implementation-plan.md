@@ -1,5 +1,9 @@
 # 4. Implementation Plan
 
+> The plan was carried out by the C# compiler, deleted after 0.10.0 (#496).
+> The paths and test classes below are the C# compiler's, at tag v0.9.3;
+> the compiler is now `compiler/`, in Sable (docs/selfhost.md).
+
 Seven phases. Roughly 30 months to a self-hosted 1.0 with 2–4 engineers, or
 proportionally longer solo. Each phase ends in a **shippable artifact** and a
 **go/no-go decision** — the plan is designed so that stopping after any phase
@@ -2968,7 +2972,7 @@ with the most files already bound — with each edited member bound again
 speculatively and the rest of its file moved by the edits (a body cannot
 change what anything outside it means); any other edit waits for a
 compilation of exactly the current text.
-`tools/Sable.LspBench` writes a 205,180-line project (180 files, nine modules
+`tools/lsp-bench.py` writes a 205,180-line project (180 files, nine modules
 importing one another), starts `sable lsp` as a process, and types statements
 into function bodies a key at a time (40–120 ms apart), asking for completion
 after each and pausing so the server rebuilds in the background (two dozen rebuilds
@@ -3147,14 +3151,10 @@ loaded in any test.
   files, with `sable lint`'s options), compiling and linting again after
   each round until nothing is left, putting the files back if a round ever
   broke the program; `--check` says what it would do. The language server
-  offers each lint's fix as its preferred quick fix. **Plugins**: a .NET
-  assembly whose public `Lint` subclasses are lints, loaded beside the
-  compiler by `[lints] plugins = ["path.dll"]` or `sable lint --plugin`;
-  their lints report as S3397, take levels and `@allow` like built-in
-  ones, and one that throws is reported (S3398) while the rest run. Not
-  yet: plugins written in Sable (they would need the semantic model exposed
-  to Sable code), and `_ = f()` (SYNTAX.md's discard) does not parse, so
-  the fix writes `_ =`.
+  offers each lint's fix as its preferred quick fix. Plugins (.NET
+  assemblies of lints, S3397 and S3398) were removed with the C# compiler
+  (#496): the lints are built in. Not yet: `_ = f()` (SYNTAX.md's discard)
+  does not parse, so the fix writes `_ =`.
 
 ### Debugging, as implemented
 
@@ -3651,7 +3651,7 @@ a deployment.
   graph above; an edit to an interface still rebuilds every unit, 5.8 s)
 - [x] LSP responds to completion in < 50 ms at p95 on a 200k-line project —
       p95 5.2–9.4 ms on 205k lines, typing into function bodies while the
-      server rebuilds in the background (`tools/Sable.LspBench`)
+      server rebuilds in the background (`tools/lsp-bench.py`)
 - [ ] A third party publishes a package without talking to the team — the
       tooling is there (`sable new`, `login`, `publish`, a signed network
       registry and its server, `explain`, `doc`), and a test runs the whole

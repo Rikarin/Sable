@@ -1,0 +1,170 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//=== reads-and-writes-agree-at-every-width-and-offset
+module Test
+
+@main
+fn main() {
+    var bytes: U8[>..] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 9]
+    print(bytes.readU16(at: 0, endian: .Little))
+    print(bytes.readU16(at: 7, endian: .Big))
+    print(bytes.slice(from: 3, to: 5).readU16(at: 0, endian: .Big))
+    print(bytes.readU32(at: 1, endian: .Little))
+    print(bytes.readU32(at: 5, endian: .Big))
+    print(bytes.readU64(at: 0, endian: .Little))
+    print(bytes.readU64(at: 1, endian: .Big))
+    bytes.writeU64(0xF8F9_FAFB_FCFD_FEFF, at: 1, endian: .Little)
+    var text = ""
+    for b in bytes {
+        text = text + "\(b) "
+    }
+    print(text.trimmed())
+    bytes.writeU16(0xFFFE, at: 0, endian: .Big)
+    bytes.writeU32(0xFEFF_FFFF, at: 2, endian: .Big)
+    print(bytes.readI16(at: 0, endian: .Big))
+    print(bytes.readI32(at: 2, endian: .Big))
+    print(bytes.readI64(at: 1, endian: .Big))
+}
+//=== read-past-the-end-traps
+module Test
+
+@main
+fn main() {
+let b: U8[>..] = [1, 2, 3]
+print(b.readU32(at: 0, endian: .Little))
+}
+//=== read-at-a-negative-offset-traps
+module Test
+
+@main
+fn main() {
+let b: U8[>..] = [1, 2, 3, 4]
+print(b.readU16(at: -1, endian: .Little))
+}
+//=== read-at-the-largest-offset-traps
+module Test
+
+@main
+fn main() {
+let b: U8[>..] = [1, 2, 3, 4]
+print(b.readU16(at: 9223372036854775807, endian: .Little))
+}
+//=== read-past-a-slices-end-traps
+module Test
+
+@main
+fn main() {
+let b: U8[>..] = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+print(b.slice(from: 2, to: 9).readU64(at: 0, endian: .Little))
+}
+//=== write-past-the-end-traps
+module Test
+
+@main
+fn main() {
+var b: U8[>..] = [1, 2, 3]
+b.writeU32(7, at: 0, endian: .Big)
+}
+//=== write-at-a-negative-offset-traps
+module Test
+
+@main
+fn main() {
+var b: U8[>..] = [1, 2, 3]
+b.writeU16(7, at: -1, endian: .Big)
+}
+//=== write-at-an-offset-that-overflows-traps
+module Test
+
+@main
+fn main() {
+var b: U8[>..] = []
+b.writeU64(7, at: 9223372036854775806, endian: .Big)
+}
+//=== bytes-appended-repeating-agree-both-ways
+module Test
+
+@main
+fn main() {
+    var bytes: U8[>..] = []
+    bytes.append(repeating: 7, count: 3)
+    print("\(bytes.count) \(bytes[0]) \(bytes[2])")
+    var grown: U8[>..] = [1, 2]
+    let shared = grown
+    grown.append(repeating: 9, count: 3)
+    grown.append(repeating: 0, count: 2)
+    grown.append(repeating: 5, count: 0)
+    var text = ""
+    for b in grown {
+        text = text + "\(b) "
+    }
+    print(text.trimmed())
+    print("\(shared[0]) \(shared[1])")
+    var roomy: U8[>..] = []
+    roomy.reserveCapacity(64)
+    roomy.append(repeating: 1, count: 20)
+    print("\(roomy.count) \(roomy.reduce(0) { $0 + Int($1) })")
+}
+//=== appending-a-negative-number-of-bytes-traps
+module Test
+
+@main
+fn main() {
+var b: U8[>..] = []
+b.append(repeating: 0, count: -1)
+}
+//=== binary-to-text-encodings-agree-both-ways
+module Test
+import Sable.Text
+@main
+fn main() {
+    let foobar = "foobar".utf8Bytes()
+    print("\(Base64.encode(foobar)) \(Base32.encode(foobar)) \(Hex.encode(foobar))")
+    var bytes: U8[>..] = []
+    var same = true
+    var count = 0
+    while count <= 40 {
+        let text = Base64.encode(bytes, alphabet: .UrlSafe, padding: count % 2 == 0)
+        same = same && (try! Base64.decode(text, alphabet: .UrlSafe)) == bytes
+        same = same && (try! Base32.decode(Base32.encode(bytes))) == bytes
+        same = same && (try! Hex.decode(Hex.encode(bytes))) == bytes
+        bytes.append(U8(count * 37 % 256))
+        count += 1
+    }
+    print("\(count) \(same)")
+}
+//=== a-write-to-a-grow-only-array-in-place-agrees
+// Made the only reference to its buffer once, then a write is one store: no
+// retain, no copy-on-write call per write. No line may match sable_retain or
+// sable_slice_mutable_element.
+module Test
+@inline(never)
+fn put(_ bytes: inout U8[>..], _ value: U64, _ other: U32) {
+    bytes.writeU64(value, at: 0, endian: .Little)
+    bytes.writeU32(other, at: 8, endian: .Big)
+}
+@main
+fn main() {
+    var bytes: U8[>..] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    let shared = bytes
+    put(&bytes, 9, 7)
+    print("\(bytes.readU16(at: 0, endian: .Little)) \(bytes[11]) \(shared[0])")
+}
+//=== a-read-is-one-unaligned-load-and-a-write-one-store
+//@ run: dump ir
+//@ view: grep load i32, ptr %\S+, align 1|store i64 %\S+, ptr %\S+, align 1|@llvm\.bswap\.i32\(
+//@ check: clean
+module Test
+
+@main
+fn main() {
+    var bytes: U8[>..] = [1, 2, 3, 4, 5, 6, 7, 8]
+    print(bytes.readU32(at: Runtime.argumentCount(), endian: .Big))
+    bytes.writeU64(9, at: 0, endian: .Little)
+    print(bytes.readU16(at: 0, endian: .Little))
+}
+//=== a-write-to-a-grow-only-array-is-one-store-in-place
+//@ source: a-write-to-a-grow-only-array-in-place-agrees
+//@ run: dump ir -O --function Test.put
+//@ view: grep store i(64|32) %\S+, ptr %\S+, align 1|@sable_retain\(|@sable_slice_mutable_element\(|@sable_array_make_unique\(

@@ -1,0 +1,533 @@
+//@ run: run
+//=== a-waiting-task-escalates-the-task-it-awaits
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+module Test
+
+@main
+fn main() async {
+    let b = Task.spawn(priority: .background) { print("background at \(Task.currentPriority.rawValue)") }
+    let l = Task.spawn(priority: .low) { print("low") }
+    let h = Task.spawn(priority: .high) {
+        await b.value
+        print("high")
+    }
+    await h.value
+    await l.value
+}
+//=== an-actor-counts-every-call-of-many-tasks
+//@ agree: interpret --steps 50000000
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+actor Counter {
+    var count = 0
+    var seen: [String: Int] = [:]
+
+    fn bump(_ name: String) -> Int {
+        count += 1
+        seen[name] = (seen[name] ?? 0) + 1
+        return count
+    }
+
+    fn names() -> Int {
+        return seen.count
+    }
+}
+@main
+fn main() async {
+    let counter = Counter()
+    var tasks: Task<Int>[>..] = []
+    for i in 0..<16 {
+        tasks.append(Task.spawn {
+            var last = 0
+            for _ in 0..<1000 {
+                last = await counter.bump("task \(i)")
+            }
+            return last
+        })
+    }
+    var most = 0
+    for task in tasks {
+        let last = await task.value
+        if last > most {
+            most = last
+        }
+    }
+    print(await counter.count)
+    print(most)
+    print(await counter.names())
+}
+//=== an-actor-lets-other-calls-in-while-one-waits
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+actor Account {
+    var balance = 0
+    let changed = WaitList()
+
+    fn deposit(_ amount: Int) {
+        balance += amount
+        changed.wakeAll()
+    }
+
+    fn withdrawWhenThere(_ amount: Int) async -> Int {
+        while balance < amount {
+            await changed.park()
+        }
+        balance -= amount
+        return balance
+    }
+}
+@main
+fn main() async {
+    let account = Account()
+    let waiting = Task.spawn { await account.withdrawWhenThere(50) }
+    for _ in 0..<10 {
+        await account.deposit(10)
+    }
+    let left = await waiting.value
+    print(left >= 0 && left + 50 == 100)
+}
+//=== an-actor-meets-an-async-requirement-by-hopping
+//@ agree: interpret --steps 50000000
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+protocol Counting {
+    fn bump(_ by: Int) async -> Int
+    fn total() async -> Int
+}
+
+actor Counter: Counting {
+    var count = 0
+
+    fn bump(_ by: Int) -> Int {
+        let before = count
+        count = before + by
+        return count
+    }
+
+    fn total() async -> Int {
+        await Task.yield()
+        return count
+    }
+}
+
+fn viaGeneric<C: Counting>(_ c: C) async -> Int {
+    var last = 0
+    for _ in 0..<1000 {
+        last = await c.bump(1)
+    }
+    return last
+}
+
+fn viaExistential(_ c: any Counting) async -> Int {
+    var last = 0
+    for _ in 0..<1000 {
+        last = await c.bump(1)
+    }
+    return last
+}
+@main
+fn main() async {
+    let counter = Counter()
+    await withTaskGroup(of: Int.self) { group in
+        for _ in 0..<8 {
+            group.spawn { await viaGeneric(counter) }
+            group.spawn { await viaExistential(counter) }
+        }
+    }
+    print(await counter.total())
+    let counting: any Counting = counter
+    print(await counting.total())
+}
+//=== an-actors-state-written-from-its-spawned-closures-loses-nothing
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+actor Counter {
+    var count = 0
+
+    fn run() async -> Int {
+        var tasks: Task<Void>[>..] = []
+        for _ in 0..<16 {
+            tasks.append(Task.spawn {
+                for _ in 0..<1000 {
+                    count += 1
+                    await Task.yield()
+                }
+            })
+        }
+        for task in tasks {
+            await task.value
+        }
+        return count
+    }
+}
+@main
+fn main() async {
+    print(await Counter().run())
+}
+//=== an-injected-task-is-not-starved-by-a-busy-worker-1
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=1
+module Test
+actor Table {
+    var ball = 0
+    let turned = WaitList()
+
+    fn play(_ player: Int, _ stop: Atomic<Bool>) async {
+        while !stop.load() {
+            while ball % 2 != player && !stop.load() {
+                await turned.park()
+            }
+            ball += 1
+            turned.wakeAll()
+        }
+    }
+}
+@main
+fn main() async {
+    let stop = Atomic<Bool>(false)
+    let table = Table()
+    let a = Task.spawn { await table.play(0, stop) }
+    let b = Task.spawn { await table.play(1, stop) }
+    try? await Task.sleep(nanoseconds: 5_000_000)
+    let end = Task.spawn { stop.store(true) }
+    await end.value
+    await a.value
+    await b.value
+    print("done")
+}
+//=== an-injected-task-is-not-starved-by-a-busy-worker-2
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=2
+module Test
+actor Table {
+    var ball = 0
+    let turned = WaitList()
+
+    fn play(_ player: Int, _ stop: Atomic<Bool>) async {
+        while !stop.load() {
+            while ball % 2 != player && !stop.load() {
+                await turned.park()
+            }
+            ball += 1
+            turned.wakeAll()
+        }
+    }
+}
+@main
+fn main() async {
+    let stop = Atomic<Bool>(false)
+    let table = Table()
+    let a = Task.spawn { await table.play(0, stop) }
+    let b = Task.spawn { await table.play(1, stop) }
+    try? await Task.sleep(nanoseconds: 5_000_000)
+    let end = Task.spawn { stop.store(true) }
+    await end.value
+    await a.value
+    await b.value
+    print("done")
+}
+//=== channels-carry-every-value-between-many-tasks
+//@ agree: interpret --steps 50000000
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Concurrency
+@main
+fn main() async {
+    let work = Channel<Int>()
+    let done = Channel<Int>()
+    var receivers: Task<Int>[>..] = []
+    for _ in 0..<4 {
+        receivers.append(Task.spawn {
+            var total = 0
+            for await value in work {
+                total += value
+            }
+            await done.send(total)
+            return 0
+        })
+    }
+    var senders: Task<Int>[>..] = []
+    for s in 0..<4 {
+        senders.append(Task.spawn {
+            for i in 0..<200 {
+                await work.send(s * 200 + i)
+            }
+            return 0
+        })
+    }
+    for sender in senders {
+        let _ = await sender.value
+    }
+    await work.close()
+    for receiver in receivers {
+        let _ = await receiver.value
+    }
+    var total = 0
+    var parts = 0
+    while let part = await done.tryReceive() {
+        total += part
+        parts += 1
+    }
+    print(total)
+    print(parts)
+}
+//=== main-actor-code-runs-one-call-at-a-time
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+@MainActor
+class Screen {
+    var lines: String[>..] = []
+
+    fn show(_ line: String) -> Int {
+        lines.append(line)
+        return lines.count
+    }
+}
+
+@MainActor
+fn render(_ screen: Screen, _ text: String) -> Int {
+    return screen.show(text)
+}
+@main
+fn main() async {
+    let screen = Screen()
+    var tasks: Task<Int>[>..] = []
+    for i in 0..<8 {
+        tasks.append(Task.spawn {
+            var last = 0
+            for j in 0..<100 {
+                last = await render(screen, "task \(i) line \(j)")
+            }
+            return last
+        })
+    }
+    var most = 0
+    for task in tasks {
+        let last = await task.value
+        if last > most {
+            most = last
+        }
+    }
+    print(most)
+    print(screen.lines.count)
+}
+//=== many-tasks-on-the-pool-leave-nothing
+//@ stderr: grep -o sable: allocations \d+, retains \d+, releases \d+|sable: tasks \d+|fatal error: .*|at [\w.-]+\.sb:\d+:\d+
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_STATS=1
+module Test
+
+@main
+fn main() async {
+    var tasks: Task<Int>[>..] = []
+    for i in 0..<100_000 {
+        tasks.append(Task.spawn { i % 7 })
+    }
+    var total = 0
+    for task in tasks {
+        total += await task.value
+    }
+    print(total)
+}
+//=== objects-shared-between-tasks-are-counted-right
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Concurrency
+
+@immutable
+class Node {
+    let value: Int
+    let next: Node?
+    init(_ value: Int, _ next: Node?) {
+        self.value = value
+        self.next = next
+    }
+}
+
+fn sum(_ node: Node?) -> Int {
+    var total = 0
+    var at = node
+    while let n = at {
+        total += n.value
+        at = n.next
+    }
+    return total
+}
+@main
+fn main() async {
+    var list: Node? = none
+    for i in 0..<100 {
+        list = Node(i % 2, list)
+    }
+    let shared = list
+    let results = Channel<Node>()
+    var tasks: Task<Int>[>..] = []
+    for t in 0..<64 {
+        tasks.append(Task.spawn {
+            var total = 0
+            for _ in 0..<2 {
+                let copy = shared
+                total += sum(copy)
+            }
+            await results.send(Node(t, shared))
+            return total
+        })
+    }
+    var total = 0
+    for task in tasks {
+        total += await task.value
+    }
+    var received = 0
+    while let node = await results.tryReceive() {
+        received += 1
+        let _ = sum(node)
+    }
+    print(total)
+    print(received)
+}
+//=== priorities-order-the-run-queue
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+module Test
+
+@main
+fn main() async {
+    let b = Task.spawn(priority: .background) { print("background") }
+    let l = Task.spawn(priority: .low) { print("low") }
+    let m = Task.spawn { print("medium") }
+    let h = Task.spawn(priority: .high) { print("high") }
+    await h.value
+    await m.value
+    await l.value
+    await b.value
+}
+//=== tasks-spawned-inside-an-actor-call-into-it
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+actor Tally {
+    var n = 0
+
+    fn bump() {
+        n += 1
+    }
+
+    fn fanOut() async -> Int {
+        var tasks: Task<Int>[>..] = []
+        for _ in 0..<20 {
+            tasks.append(Task.spawn {
+                for _ in 0..<100 {
+                    await self.bump()
+                }
+                return 0
+            })
+        }
+        for task in tasks {
+            let _ = await task.value
+        }
+        return n
+    }
+}
+@main
+fn main() async {
+    let tally = Tally()
+    print(await tally.fanOut())
+}
+//=== waiting-for-an-actor-escalates-its-holder
+//@ stderr: grep -o sable: allocations \d+, retains \d+, releases \d+|sable: tasks \d+|fatal error: .*|at [\w.-]+\.sb:\d+:\d+
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_STATS=1
+module Test
+fn spin(_ seed: Int, _ rounds: Int) -> Int {
+    var x = seed
+    for _ in 0..<rounds {
+        x = (x * 1103515245 + 12345) % 2147483648
+    }
+    return x
+}
+actor Busy {
+    var calls = 0
+
+    fn work(_ rounds: Int) -> Int {
+        calls += 1
+        return spin(calls, rounds)
+    }
+}
+@main
+fn main() async {
+    let busy = Busy()
+    var low: Task<Int>[>..] = []
+    for _ in 0..<32 {
+        low.append(Task.spawn(priority: .background) { await busy.work(200_000) })
+    }
+    let high = Task.spawn(priority: .high) { await busy.work(10) }
+    var total = await high.value
+    for task in low {
+        total = (total + await task.value) % 1000003
+    }
+    print(total >= 0)
+}
+//=== what-once-slots-keep-is-shared-only-with-them--sil
+//@ run: dump sil -O0
+//@ view: grep -o builtin "array_init_once"
+module Test
+@immutable
+final class Tree {
+    let depth: Int
+    let kids: OnceSlots<Tree>
+
+    init(_ depth: Int) {
+        self.depth = depth
+        self.kids = OnceSlots<Tree>(count: depth > 0 ? 2 : 0)
+    }
+
+    fn kid(_ i: Int) -> Tree {
+        return kids.getOrInit(i) { Tree(depth - 1) }
+    }
+
+    fn size() -> Int {
+        var total = 1
+        for i in 0..<kids.count {
+            total += kid(i).size()
+        }
+        return total
+    }
+}
+@main
+fn main() async {
+let tree = Tree(6)
+let before = tree.kid(0).size()
+var tasks: Task<Int>[>..] = []
+for _ in 0..<16 {
+    tasks.append(Task.spawn { tree.size() })
+}
+var total = 0
+for task in tasks {
+    total += await task.value
+}
+print("\(before) \(total)")
+}
+//=== a-trap-in-a-task-shows-the-tasks-that-led-to-it
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_BACKTRACE=1 SABLE_WORKERS=0
+//@ stderr: grep -o (?m)fatal error: .*|at [\w.-]+\.sb:\d+:\d+|^async backtrace:$|^ +\d+ {2}sable\.[^ +\n]+(?:, at await \d+)?$|^ +\d+ {2}\(the task's body\)$|^ {2}in the task that spawned it, waiting:$
+module Test
+fn fail(_ values: Int[>..]) async -> Int {
+    await Task.yield()
+    return values[5]
+}
+
+fn child() async -> Int {
+    let n = await fail([1, 2])
+    return n
+}
+
+fn parent() async -> Int {
+    let task = Task.spawn { await child() }
+    return await task.value
+}
+@main
+fn main() async {
+    print(await parent())
+}

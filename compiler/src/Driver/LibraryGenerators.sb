@@ -1,0 +1,217 @@
+module Main
+
+// src/Sable.Driver/Generators/LibraryGenerators.cs: the standard library's
+// own source generators (docs/08 §8.1), the files under
+// 'lib/<Module>/generators/', which run for every package with a file that
+// imports the module, and for files in no package.
+//
+// The C# carries them as resources (Library.Generators, Library.cs:38);
+// the port with '#embed', as it carries the rest of the library
+// ('Library.files').
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Syntax
+import Sable.Text
+
+struct LibraryGenerators {
+    static let loaded: OnceCell<(moduleName: String, generatorSet: GeneratorSet)[>..]> = OnceCell()
+
+    /// The generators, by the module they are part of: made once, by
+    /// whichever thread asks first.
+    static var all: (moduleName: String, generatorSet: GeneratorSet)[>..] {
+        get {
+            return LibraryGenerators.loaded.getOrInit {
+                var sets: (moduleName: String, generatorSet: GeneratorSet)[>..] = []
+                for (moduleName, files) in LibraryGenerators.files() {
+                    sets.append((moduleName: moduleName, generatorSet: GeneratorSet.ofLibrary(moduleName, files)))
+                }
+
+                return sets
+            }
+        }
+    }
+
+    /// The library's generator files, 'lib/<Module>/generators/*.sb', by
+    /// module in ordinal order, each module's in ordinal order.
+    static fn files() -> (String, (name: String, text: String)[>..])[>..] {
+        var modules: (String, (name: String, text: String)[>..])[>..] = []
+        for embedded in Library.files {
+            let parts = embedded.path.split(separator: '/')
+            if parts.count != 3 || parts[1] != "generators" {
+                continue
+            }
+
+            let moduleName: String = parts[0]
+            let file = (name: "lib/" + embedded.path, text: embedded.text)
+            if !modules.isEmpty && modules[modules.count - 1].0 == moduleName {
+                modules[modules.count - 1].1.append(file)
+            } else {
+                modules.append((moduleName, [file]))
+            }
+        }
+
+        return modules
+    }
+
+    /// The generators the files can see: those of the modules they import.
+    static fn visibleTo(_ files: SourceFile[>..]) -> GeneratorSet[>..] {
+        var imported = Set<String>()
+        for file in files {
+            for name in LibraryGenerators.imports(file) {
+                imported.insert(name)
+            }
+        }
+
+        var visible: GeneratorSet[>..] = []
+        for g in LibraryGenerators.all {
+            if imported.contains(g.moduleName) {
+                visible.append(g.generatorSet)
+            }
+        }
+
+        return visible
+    }
+
+    /// Whether a file's text may import a module with generators: what is asked before anything is parsed.
+    static fn mayImport(_ text: String) -> Bool => LibraryGenerators.all.contains(where: { text.contains($0.moduleName) })
+
+    static fn imports(_ tree: SourceFile) -> String[>..] {
+        guard LibraryGenerators.mayImport(tree.text), let unit = CompilationUnitSyntax.cast(tree.root) else {
+            return []
+        }
+
+        var names: String[>..] = []
+        for importing in unit.imports {
+            names.append(importing.name.node.text.trimmed())
+        }
+
+        return names
+    }
+
+    /// The program, with what the library's generators write for its files that are in no package; and what they reported, formatted.
+    static fn expand(_ program: SourceFile[>..]) -> (program: SourceFile[>..], errors: String[>..], warnings: String[>..]) {
+        let (files, trees, diagnostics) = LibraryGenerators.run(program)
+        if files.isEmpty && diagnostics.isEmpty {
+            return (program: program, errors: [], warnings: [])
+        }
+
+        var expanded = program
+        expanded.append(contentsOf: trees)
+        return (program: expanded, errors: LibraryGenerators.formatted(diagnostics, .Error), warnings: LibraryGenerators.formatted(diagnostics, .Warning))
+    }
+
+    static fn formatted(_ diagnostics: PlacedDiagnostic[>..], _ severity: Severity) -> String[>..] {
+        var texts: String[>..] = []
+        for (diagnostic, tree) in diagnostics {
+            if diagnostic.severity == severity {
+                let text = LibraryGenerators.format(diagnostic, tree)
+                if !texts.contains(text) {
+                    texts.append(text)
+                }
+            }
+        }
+
+        return texts
+    }
+
+    /// A diagnostic as Diagnostic.Format writes it (src/Sable.Syntax/Diagnostics.cs:397):
+    /// its level, code and message, then its line with a caret under it.
+    /// The text is UTF-8 and spans are in bytes, where the C#'s are in
+    /// UTF-16 units: its columns and the caret's width count those. Its
+    /// lines are SourceLines'.
+    static fn format(_ diagnostic: SableDiagnostic, _ tree: SourceFile) -> String {
+        let lines = SourceLines(tree.text)
+        let bytes = tree.text.utf8Bytes()
+        let start = diagnostic.span.start < bytes.count ? diagnostic.span.start : bytes.count
+        let line = lines.linePosition(start).line
+        let lineText = lines.lineText(line)
+        let lineStart = lines.lineStart(line - 1)
+        let lineEnd = lineStart + lineText.utf8Count
+        let spanEnd = start + diagnostic.span.length < bytes.count ? start + diagnostic.span.length : bytes.count
+        let column = LibraryGenerators.utf16Count(bytes, lineStart, start) + 1
+        let gutter = "\(line)"
+        let pad = LibraryGenerators.repeated(" ", gutter.utf8Count)
+        let caretPad = LibraryGenerators.repeated(" ", column - 1 > 0 ? column - 1 : 0)
+        let room = LibraryGenerators.utf16Count(bytes, lineStart, lineEnd) - column + 1
+        let length = LibraryGenerators.utf16Count(bytes, start, spanEnd)
+        let width = length < room ? length : room
+        let caret = LibraryGenerators.repeated("^", width > 1 ? width : 1)
+        let level = diagnostic.severity == .Error ? "error" : diagnostic.severity == .Warning ? "warning" : "info"
+        return "\(level)[\(diagnostic.id)]: \(diagnostic.message)\n\(pad)--> \(tree.path):\(line):\(column)\n\(pad) |\n\(gutter) | \(lineText)\n\(pad) | \(caretPad)\(caret)"
+    }
+
+    /// How many UTF-16 units the UTF-8 bytes from 'start' to 'end' are:
+    /// one for each scalar, two for one past U+FFFF.
+    static fn utf16Count(_ bytes: U8[>..], _ start: Int, _ end: Int) -> Int {
+        var count = 0
+        var k = start
+        while k < end {
+            let byte = bytes[k]
+            if (byte & 0xC0) != 0x80 {
+                count += byte >= 0xF0 ? 2 : 1
+            }
+
+            k += 1
+        }
+
+        return count
+    }
+
+    /// The text 'count' times over.
+    static fn repeated(_ text: String, _ count: Int) -> String {
+        let built = TextBuilder()
+        for _ in 0..<count {
+            built.append(text)
+        }
+
+        return built.build()
+    }
+
+    /// The same for the editor's files that are in no package: the trees
+    /// written, and what was reported, by the tree it is about.
+    static fn forEditor(_ program: SourceFile[>..]) -> (trees: SourceFile[>..], diagnostics: PlacedDiagnostic[>..]) {
+        let (_, trees, diagnostics) = LibraryGenerators.run(program)
+        return (trees: trees, diagnostics: diagnostics)
+    }
+
+    /// What the library's generators write for a program's files that are in no package.
+    static fn run(_ program: SourceFile[>..]) -> (files: GeneratedFile[>..], trees: SourceFile[>..], diagnostics: PlacedDiagnostic[>..]) {
+        var loose: SourceFile[>..] = []
+        for file in program {
+            if file.packageName == none {
+                loose.append(file)
+            }
+        }
+
+        if loose.isEmpty || loose.contains(where: { LibraryGenerators.isGenerated($0.path) }) {
+            return (files: [], trees: [], diagnostics: [])
+        }
+
+        let visible = LibraryGenerators.visibleTo(loose)
+        if visible.isEmpty {
+            return (files: [], trees: [], diagnostics: [])
+        }
+
+        // Files of different modules are one program, and one package here:
+        // a doc example's file has the name and module of another.
+        let result = SourceGenerators.run(GenerationInput("", visible, loose))
+        var trees: SourceFile[>..] = []
+        for file in result.files {
+            trees.append(SourceFile(LibraryGenerators.nameOf(file), ParsedFile.parse(file.text, file.origin.options)))
+        }
+
+        return (files: result.files, trees: trees, diagnostics: result.diagnostics)
+    }
+
+    static let generatedPrefix: String = "generated/"
+
+    /// What diagnostics call a file written for one in no package.
+    static fn nameOf(_ file: GeneratedFile) -> String => "\(LibraryGenerators.generatedPrefix)\(file.generator)/\(file.fileName)"
+
+    static fn isGenerated(_ name: String) -> Bool => name.hasPrefix(LibraryGenerators.generatedPrefix)
+}

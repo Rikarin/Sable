@@ -1,0 +1,666 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//=== overlapping-accesses-in-one-call-are-rejected
+//@ run: check
+//@ view: claims
+module Test
+struct Pair {
+    var a: Int
+    var b: Int
+    mutating fn absorb(_ n: inout Int) {
+        a = a + n
+        n = 0
+    }
+}
+
+class Box {
+    var value: Int
+    var pair: Pair
+    init(_ v: Int) {
+        self.value = v
+        self.pair = Pair { a: v, b: v }
+    }
+}
+
+fn bump(_ x: inout Int, _ y: inout Int) {
+    x = x + 1
+    y = y + 2
+}
+
+fn copy(_ from: Int&, _ to: inout Int) {
+    to = from
+}
+
+fn both(_ one: Box, _ two: Box) {
+    bump(&one.value, &two.value)
+}
+
+fn withWrite(_ x: inout Int, _ body: () -> Void) {
+    body()
+    x = x + 1
+}
+
+fn row1() {
+    var p = Pair { a: 1, b: 2 }
+    bump(&p.a, &p.a)   //! S3062 overlapping accesses to 'p.a'
+}
+
+fn row2() {
+    var p = Pair { a: 1, b: 2 }
+    var q = p
+    bump(&q.a, &q.a)   //! S3062 overlapping accesses to 'q.a'
+}
+
+fn row3() {
+    var values = [1, 2, 3]
+    bump(&values[0], &values[1])   //! S3062 overlapping accesses to 'values[…]'
+}
+
+fn row4() {
+    var n = 1
+    copy(n, &n)   //! S3062 argument 1 ('from') reads it by reference, and argument 2 ('to') is inout
+}
+
+fn row5() {
+    var p = Pair { a: 1, b: 2 }
+    p.absorb(&p.a)   //! S3062 the call to the mutating 'absorb' changes it
+}
+
+fn row6() {
+    let box = Box(1)
+    bump(&box.value, &box.value)   //! S3062 overlapping accesses to 'box.value'
+}
+
+fn row7() {
+    var m = 10
+    withWrite(&m) { m = 99 }   //! S3062 argument 1 ('x') is inout, and argument 2 is a closure that changes it
+}
+
+fn row8() {
+    var m = 10
+    withWrite(&m) { print(m) }   //! S3062 argument 1 ('x') is inout, and argument 2 is a closure that reads it
+}
+
+fn row9() {
+    var p = Pair { a: 1, b: 2 }
+    withWrite(&p.a) { p = Pair { a: 0, b: 0 } }   //! S3062 overlapping accesses to 'p'
+}
+
+@main
+fn main() { }
+//=== a-closure-changing-self-overlaps-the-calls-other-accesses-to-it
+//@ run: check
+//@ view: claims
+module Test
+struct Pair {
+    var a: Int
+    var b: Int
+    mutating fn absorb(_ n: inout Int) {
+        a = a + n
+        n = 0
+    }
+}
+
+class Box {
+    var value: Int
+    var pair: Pair
+    init(_ v: Int) {
+        self.value = v
+        self.pair = Pair { a: v, b: v }
+    }
+}
+
+fn bump(_ x: inout Int, _ y: inout Int) {
+    x = x + 1
+    y = y + 2
+}
+
+fn copy(_ from: Int&, _ to: inout Int) {
+    to = from
+}
+
+fn both(_ one: Box, _ two: Box) {
+    bump(&one.value, &two.value)
+}
+
+fn withWrite(_ x: inout Int, _ body: () -> Void) {
+    body()
+    x = x + 1
+}
+struct Inner {
+    var x: Int
+
+    mutating fn with(_ f: () -> Void) {
+        x += 1
+        f()
+    }
+}
+
+struct Outer {
+    var n: Int
+    var count: Int
+    var inner: Inner
+
+    mutating fn reset() {
+        n = 0
+    }
+
+    mutating fn with(_ f: () -> Void) {
+        f()
+    }
+
+    mutating fn probe1() {
+        withWrite(&n) { n += 1 }   //! S3062 overlapping accesses to 'self
+    }
+
+    mutating fn probe2() {
+        withWrite(&n) { reset() }   //! S3062 overlapping accesses to 'self
+    }
+
+    mutating fn probe3() {
+        inner.with { inner.x = 2 }   //! S3062 overlapping accesses to 'self
+    }
+
+    mutating fn probe4() {
+        with { inner.x = 1 }   //! S3062 overlapping accesses to 'self
+    }
+}
+@main
+fn main() {
+
+}
+//=== a-closure-changing-self-beside-other-storage-is-fine
+module Test
+struct Pair {
+    var a: Int
+    var b: Int
+    mutating fn absorb(_ n: inout Int) {
+        a = a + n
+        n = 0
+    }
+}
+
+class Box {
+    var value: Int
+    var pair: Pair
+    init(_ v: Int) {
+        self.value = v
+        self.pair = Pair { a: v, b: v }
+    }
+}
+
+fn bump(_ x: inout Int, _ y: inout Int) {
+    x = x + 1
+    y = y + 2
+}
+
+fn copy(_ from: Int&, _ to: inout Int) {
+    to = from
+}
+
+fn both(_ one: Box, _ two: Box) {
+    bump(&one.value, &two.value)
+}
+
+fn withWrite(_ x: inout Int, _ body: () -> Void) {
+    body()
+    x = x + 1
+}
+
+struct Outer {
+    var n: Int
+    var count: Int
+
+    mutating fn probe(_ other: inout Int) {
+        withWrite(&other) { n += 1 }
+        withWrite(&count) { n += 1 }
+        n -= 1
+        withWrite(&other) { count = n }
+    }
+}
+@main
+fn main() {
+    var o = Outer { n: 1, count: 0 }
+    var m = 0
+    o.probe(&m)
+    print("\(o.n + o.count - 1) \(m)")
+}
+//=== distinct-storage-is-fine
+module Test
+struct Pair {
+    var a: Int
+    var b: Int
+    mutating fn absorb(_ n: inout Int) {
+        a = a + n
+        n = 0
+    }
+}
+
+class Box {
+    var value: Int
+    var pair: Pair
+    init(_ v: Int) {
+        self.value = v
+        self.pair = Pair { a: v, b: v }
+    }
+}
+
+fn bump(_ x: inout Int, _ y: inout Int) {
+    x = x + 1
+    y = y + 2
+}
+
+fn copy(_ from: Int&, _ to: inout Int) {
+    to = from
+}
+
+fn both(_ one: Box, _ two: Box) {
+    bump(&one.value, &two.value)
+}
+
+fn withWrite(_ x: inout Int, _ body: () -> Void) {
+    body()
+    x = x + 1
+}
+@main
+fn main() {
+    var p = Pair { a: 1, b: 2 }
+    bump(&p.a, &p.b)
+    var n = 3
+    p.absorb(&n)
+    copy(p.a, &p.b)
+    var q = Pair { a: 0, b: 0 }
+    bump(&p.b, &q.b)
+    print("\(p.a) \(p.b - 2) \(p.b + q.b - 1)")
+    let one = Box(3)
+    let two = Box(3)
+    both(one, two)
+    copy(one.value, &two.pair.a)
+    print("\(one.value) \(two.pair.a) \(two.value - 1)")
+    var m = 1
+    var k = 1
+    withWrite(&m) { k = k + 1 }
+    print("\(m) \(k)")
+}
+//=== two-references-to-one-object-trap-as-the-program-runs
+//@ run: run --exclusivity=checked
+//@ agree: interpret
+module Test
+struct Pair {
+    var a: Int
+    var b: Int
+    mutating fn absorb(_ n: inout Int) {
+        a = a + n
+        n = 0
+    }
+}
+
+class Box {
+    var value: Int
+    var pair: Pair
+    init(_ v: Int) {
+        self.value = v
+        self.pair = Pair { a: v, b: v }
+    }
+}
+
+fn bump(_ x: inout Int, _ y: inout Int) {
+    x = x + 1
+    y = y + 2
+}
+
+fn copy(_ from: Int&, _ to: inout Int) {
+    to = from
+}
+
+fn both(_ one: Box, _ two: Box) {
+    bump(&one.value, &two.value)
+}
+
+fn withWrite(_ x: inout Int, _ body: () -> Void) {
+    body()
+    x = x + 1
+}
+@main
+fn main() {
+    let box = Box(1)
+    both(box, Box(2))
+    print(box.value)
+    both(box, box)
+    print("unreachable")
+}
+//=== a-global-passed-inout-and-touched-inside-traps
+//@ run: run --exclusivity=checked
+//@ agree: interpret
+module Test
+
+var counter = 0
+
+fn bump(_ x: inout Int) {
+    counter += 1
+    x += 1
+}
+
+fn add(_ x: inout Int, _ y: Int) {
+    x += y
+}
+
+fn withWrite(_ x: inout Int, _ body: () -> Void) {
+    body()
+    x = x + 1
+}
+
+class Box {
+    var value = 0
+    var items: Int[>..] = [1, 2, 3]
+}
+
+fn grow(_ x: inout Int, _ box: Box) {
+    box.items.append(x)
+    x = 0
+}
+@main
+fn main() {
+    var other = 0
+    bump(&other)
+    print(counter)
+    bump(&counter)
+    print("unreachable")
+}
+//=== a-read-of-a-field-during-a-change-to-it-traps
+//@ run: run --exclusivity=checked
+//@ agree: interpret
+module Test
+
+var counter = 0
+
+fn bump(_ x: inout Int) {
+    counter += 1
+    x += 1
+}
+
+fn add(_ x: inout Int, _ y: Int) {
+    x += y
+}
+
+fn withWrite(_ x: inout Int, _ body: () -> Void) {
+    body()
+    x = x + 1
+}
+
+class Box {
+    var value = 0
+    var items: Int[>..] = [1, 2, 3]
+}
+
+fn grow(_ x: inout Int, _ box: Box) {
+    box.items.append(x)
+    x = 0
+}
+@main
+fn main() {
+    let box = Box()
+    let peek = { print(box.value) }
+    peek()
+    withWrite(&box.value, peek)
+    print("unreachable")
+}
+//=== a-captured-variable-changed-during-an-access-traps
+//@ run: run --exclusivity=checked
+//@ agree: interpret
+module Test
+
+var counter = 0
+
+fn bump(_ x: inout Int) {
+    counter += 1
+    x += 1
+}
+
+fn add(_ x: inout Int, _ y: Int) {
+    x += y
+}
+
+fn withWrite(_ x: inout Int, _ body: () -> Void) {
+    body()
+    x = x + 1
+}
+
+class Box {
+    var value = 0
+    var items: Int[>..] = [1, 2, 3]
+}
+
+fn grow(_ x: inout Int, _ box: Box) {
+    box.items.append(x)
+    x = 0
+}
+@main
+fn main() {
+    var n = 0
+    let inc = { n += 1 }
+    inc()
+    print(n)
+    withWrite(&n, inc)
+    print("unreachable")
+}
+//=== arguments-are-read-before-the-access-and-elements-pass-inout
+module Test
+
+var counter = 0
+
+fn bump(_ x: inout Int) {
+    counter += 1
+    x += 1
+}
+
+fn add(_ x: inout Int, _ y: Int) {
+    x += y
+}
+
+fn withWrite(_ x: inout Int, _ body: () -> Void) {
+    body()
+    x = x + 1
+}
+
+class Box {
+    var value = 0
+    var items: Int[>..] = [1, 2, 3]
+}
+
+fn grow(_ x: inout Int, _ box: Box) {
+    box.items.append(x)
+    x = 0
+}
+@main
+fn main() {
+    let box = Box()
+    add(&box.value, box.value + 1)
+    print(box.value)
+    var local = [1, 2]
+    add(&local[0], 5)
+    print(local[0])
+    add(&box.items[0], 10)
+    print(box.items[0])
+    add(&box.items[2], box.items.count - 2)
+    print(box.items[2])
+}
+//=== an-array-cannot-change-while-an-element-is-lent
+//@ run: run --exclusivity=checked
+//@ agree: interpret
+module Test
+
+var counter = 0
+
+fn bump(_ x: inout Int) {
+    counter += 1
+    x += 1
+}
+
+fn add(_ x: inout Int, _ y: Int) {
+    x += y
+}
+
+fn withWrite(_ x: inout Int, _ body: () -> Void) {
+    body()
+    x = x + 1
+}
+
+class Box {
+    var value = 0
+    var items: Int[>..] = [1, 2, 3]
+}
+
+fn grow(_ x: inout Int, _ box: Box) {
+    box.items.append(x)
+    x = 0
+}
+@main
+fn main() {
+    let box = Box()
+    grow(&box.items[0], box)
+    print("unreachable")
+}
+//=== two-ranges-of-one-array-in-one-call-are-rejected
+//@ run: check
+//@ view: claims
+module Test
+class Rows {
+    var items: Int[>..] = [1, 2, 3, 4]
+}
+
+fn swapRuns(_ a: inout Int[:], _ b: inout Int[:]) {
+    let first = a[0]
+    a[0] = b[0]
+    b[0] = first
+}
+
+fn runs(_ one: Rows, _ two: Rows) {
+    swapRuns(&one.items[0..<2], &two.items[2...])
+}
+
+fn row1() {
+    var values: Int[>..] = [1, 2, 3]
+    swapRuns(&values[0..<2], &values[1..<3])   //! S3062 overlapping accesses to 'values[…]'
+}
+
+fn row2() {
+    var values: Int[>..] = [1, 2, 3, 4]
+    swapRuns(&values[0..<2], &values[^2...])   //! S3062 overlapping accesses to 'values[…]'
+}
+
+fn row3() {
+    var values: Int[4] = [1, 2, 3, 4]
+    swapRuns(&values[0..<2], &values[2...])   //! S3062 overlapping accesses to 'values[…]'
+}
+
+fn row4() {
+    var values: Int[..4] = [1, 2, 3]
+    swapRuns(&values[0..<2], &values[1..<3])   //! S3062 overlapping accesses to 'values[…]'
+}
+
+@main
+fn main() { }
+//=== two-ranges-of-one-objects-array-trap-as-the-program-runs
+//@ run: run --exclusivity=checked
+//@ agree: interpret
+module Test
+class Rows {
+    var items: Int[>..] = [1, 2, 3, 4]
+}
+
+fn swapRuns(_ a: inout Int[:], _ b: inout Int[:]) {
+    let first = a[0]
+    a[0] = b[0]
+    b[0] = first
+}
+
+fn runs(_ one: Rows, _ two: Rows) {
+    swapRuns(&one.items[0..<2], &two.items[2...])
+}
+@main
+fn main() {
+    let rows = Rows()
+    runs(rows, Rows())
+    print("\(rows.items)")
+    runs(rows, rows)
+    print("unreachable")
+}
+//=== two-ranges-of-one-objects-inline-array-trap-as-the-program-runs
+//@ run: run --exclusivity=checked
+//@ agree: interpret
+module Test
+class Cells {
+    var items: Int[4] = [1, 2, 3, 4]
+}
+
+fn swapRuns(_ a: inout Int[:], _ b: inout Int[:]) {
+    let first = a[0]
+    a[0] = b[0]
+    b[0] = first
+}
+
+fn runs(_ one: Cells, _ two: Cells) {
+    swapRuns(&one.items[0..<2], &two.items[2...])
+}
+@main
+fn main() {
+    let cells = Cells()
+    runs(cells, Cells())
+    print("\(cells.items.toArray())")
+    runs(cells, cells)
+    print("unreachable")
+}
+//=== a-checked-build-finds-the-threads-accesses-once-a-function
+//@ run: dump ir --target x86_64-unknown-linux-gnu
+//@ view: grep ^define|call void @sable_access_begin\(|call ptr @sable_access_state_here\(\)|@sable_access_count
+//@ check: clean
+// One target, whose IR is the same on every host: Windows' puts a function
+// shared by units in a comdat.
+// A checked build keeps the checks; each function finds the thread's
+// accesses once, where it starts (at most one sable_access_state_here under
+// each define), and gives the runtime the trap's place, rather than reaching
+// a thread-local at every access. No line may match @sable_access_count.
+module Test
+struct Pair {
+    var a: Int
+    var b: Int
+    mutating fn absorb(_ n: inout Int) {
+        a = a + n
+        n = 0
+    }
+}
+
+class Box {
+    var value: Int
+    var pair: Pair
+    init(_ v: Int) {
+        self.value = v
+        self.pair = Pair { a: v, b: v }
+    }
+}
+
+fn bump(_ x: inout Int, _ y: inout Int) {
+    x = x + 1
+    y = y + 2
+}
+
+fn copy(_ from: Int&, _ to: inout Int) {
+    to = from
+}
+
+fn both(_ one: Box, _ two: Box) {
+    bump(&one.value, &two.value)
+}
+
+fn withWrite(_ x: inout Int, _ body: () -> Void) {
+    body()
+    x = x + 1
+}
+@main
+fn main() {
+    let box = Box(1)
+    both(box, box)
+    print(box.value)
+}

@@ -57,7 +57,7 @@ The tables:
   record is the first code point of a run (5 digits) and the category (1
   digit, its place in CATEGORIES); a run lasts until the next one starts.
 - <property>Table (White_Space, Alphabetic, Uppercase, Lowercase,
-  Case_Ignorable): where the property turns on and off, alternately, from
+  Case_Ignorable, XID_Start, XID_Continue): where the property turns on and off, alternately, from
   off below the first. A record is a code point (5 digits); a scalar has the
   property when the number of records at or below it is odd.
 - upperCase, lowerCase, foldingCase: the simple (one scalar to one) case
@@ -161,14 +161,9 @@ call; its tables are written into it, between the comments that say so, so
 that it is of the same Unicode version. So are the line-break benchmark's
 port's (benchmarks/library/text-linebreaks/text-linebreaks.cs).
 
-The compiler's lexer (C#, run with invariant globalization, so without
-.NET's normalization) has its own: src/Sable.Syntax/Generated/
-UnicodeTables.g.cs, what spec/lexical.md section 3 needs to read an
-identifier. XID_Start and XID_Continue (DerivedCoreProperties.txt) are
-sorted ranges; NFC is Canonical_Combining_Class as ranges of one class, the
-full canonical decompositions (keys, where each starts in a pool, the pool)
-and the primary composites (the pair as first << 21 | second, sorted, and
-the composite), all constant spans the C# compiler puts in read-only data.
+The compiler reads identifiers (spec/lexical.md section 3) with
+Char.isXidStart and isXidContinue (xidStartTable and xidContinueTable above)
+and NFC from Sable.Text.
 """
 
 import os
@@ -180,7 +175,6 @@ TEXT_OUTPUT = "lib/Sable.Text/UnicodeTextTables.sb"
 DIGITS = "".join(chr(0x30 + i) for i in range(32))  # '0'..'O'
 OUTPUT = "lib/Sable.Core/UnicodeTables.sb"
 ARABIC_OUTPUT = "lib/Sable.Drawing/ArabicFallbackTables.sb"
-SYNTAX_OUTPUT = "src/Sable.Syntax/Generated/UnicodeTables.g.cs"
 VERTICAL_OUTPUT = "lib/Sable.Drawing/VerticalOrientationTable.sb"
 
 # The order Char.generalCategory's GeneralCategory cases are in.
@@ -967,81 +961,6 @@ def arabic_fallback_tables(ucd):
     print(f"wrote {ARABIC_OUTPUT}: {os.path.getsize(ARABIC_OUTPUT)} bytes")
 
 
-def ranges(members):
-    """Sorted inclusive [first, last] runs of a set of code points."""
-    runs = []
-    for code in sorted(members):
-        if runs and runs[-1][1] == code - 1:
-            runs[-1][1] = code
-        else:
-            runs.append([code, code])
-    return runs
-
-
-def cs_span(name, type, values, comment, per_line=8):
-    lines = [", ".join(values[i:i + per_line]) for i in range(0, len(values), per_line)]
-    body = ",\n".join("        " + line for line in lines)
-    return (f"    /// <summary>{comment}</summary>\n"
-            f"    internal static ReadOnlySpan<{type}> {name} => [\n{body},\n    ];\n")
-
-
-def syntax_tables(ucd):
-    rows = unicode_data(ucd)
-    exclusions = property_set(ucd, "DerivedNormalizationProps.txt", "Full_Composition_Exclusion")
-    full_canonical, _, compositions = decompositions(rows, exclusions)
-    parts = []
-    for name, prop in [("XidStart", "XID_Start"), ("XidContinue", "XID_Continue")]:
-        runs = ranges(property_set(ucd, "DerivedCoreProperties.txt", prop))
-        parts.append(cs_span(name, "int", [f"0x{v:X}" for r in runs for v in r],
-                             f"{prop}: sorted inclusive ranges, first and last."))
-    classes = []
-    for code in sorted(rows):
-        ccc = int(rows[code][3])
-        if ccc == 0:
-            continue
-        if classes and classes[-1][1] == code - 1 and classes[-1][2] == ccc:
-            classes[-1][1] = code
-        else:
-            classes.append([code, code, ccc])
-    parts.append(cs_span("CombiningClasses", "int", [f"0x{v:X}" if i % 3 < 2 else str(v)
-                                                     for r in classes for i, v in enumerate(r)],
-                         "Canonical_Combining_Class other than 0: sorted ranges, first, last and the class.",
-                         per_line=9))
-    keys, starts, pool = [], [], []
-    for code in sorted(full_canonical):
-        keys.append(code)
-        starts.append(len(pool))
-        pool.extend(full_canonical[code])
-    starts.append(len(pool))
-    assert len(pool) < 1 << 16
-    parts.append(cs_span("DecompositionKeys", "int", [f"0x{v:X}" for v in keys],
-                         "The scalars with a canonical decomposition, Hangul syllables aside, sorted."))
-    parts.append(cs_span("DecompositionStarts", "ushort", [str(v) for v in starts],
-                         "Where each key's full canonical decomposition starts in the pool, and the pool's end.",
-                         per_line=16))
-    parts.append(cs_span("DecompositionPool", "int", [f"0x{v:X}" for v in pool],
-                         "The full canonical decompositions, one after another."))
-    pairs = sorted((a << 21 | b, c) for a, b, c in compositions)
-    parts.append(cs_span("CompositionPairs", "long", [f"0x{k:X}" for k, _ in pairs],
-                         "The primary composites' pairs, first << 21 | second, sorted, Hangul aside."))
-    parts.append(cs_span("Composites", "int", [f"0x{c:X}" for _, c in pairs],
-                         "The composite of each pair."))
-    header = (
-        "// <auto-generated>\n"
-        "// Generated by tools/unicode-tables.py from the Unicode Character Database\n"
-        f"// {UCD_VERSION}; do not edit. To regenerate, see that script.\n"
-        "// </auto-generated>\n\n"
-        "namespace Sable.Syntax;\n\n"
-        "/// <summary>What spec/lexical.md section 3 needs of Unicode to read an identifier.</summary>\n"
-        "static partial class UnicodeTables {\n"
-        "    /// <summary>The version of Unicode the tables are from.</summary>\n"
-        f'    internal const string Version = "{UCD_VERSION}";\n\n'
-    )
-    with open(SYNTAX_OUTPUT, "w", encoding="utf-8", newline="\n") as f:
-        f.write(header + "\n".join(parts) + "}\n")
-    print(f"wrote {SYNTAX_OUTPUT}: {os.path.getsize(SYNTAX_OUTPUT)} bytes")
-
-
 def vertical_orientation_table(ucd):
     """Where Vertical_Orientation U turns on and off."""
     points = toggles(property_set(ucd, "VerticalOrientation.txt", "U"))
@@ -1080,6 +999,8 @@ def main():
         ("uppercaseTable", "DerivedCoreProperties.txt", "Uppercase"),
         ("lowercaseTable", "DerivedCoreProperties.txt", "Lowercase"),
         ("caseIgnorableTable", "DerivedCoreProperties.txt", "Case_Ignorable"),
+        ("xidStartTable", "DerivedCoreProperties.txt", "XID_Start"),
+        ("xidContinueTable", "DerivedCoreProperties.txt", "XID_Continue"),
     ]:
         points = toggles(property_set(ucd, file, prop))
         parts.append(table(name, [digits(p, 5) for p in points], 5,
@@ -1125,7 +1046,6 @@ def main():
     print(f"wrote {OUTPUT}: {size} bytes")
     text_tables(ucd)
     arabic_fallback_tables(ucd)
-    syntax_tables(ucd)
     vertical_orientation_table(ucd)
 
 

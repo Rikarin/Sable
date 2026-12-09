@@ -1,0 +1,258 @@
+module Main
+
+// src/Sable.Driver/Commands/ExplainCommand.cs and DiagnosticDocs.cs: 'sable
+// explain <S1234>', the long-form documentation of a diagnostic (docs/05
+// §5.1), one Markdown file a code under docs/diagnostics/, carried inside
+// the compiler with '#embed' as the C# carries them as resources.
+
+import Compiler.Syntax
+import Sable.Text
+
+/// The diagnostics' pages, each by its file's name.
+let diagnosticPages: (path: String, text: String)[>..] = #embed(directory: "../../../docs/diagnostics", matching: "*.md")
+
+/// DiagnosticDocs: the pages of the diagnostics, for 'sable explain'. Each
+/// has a title line, an explanation, and usually an erroneous example and
+/// its fix, as '```sable' blocks under '## Example' and '## Fix'.
+struct DiagnosticDocs {
+    static let pageList: OnceCell<(code: String, text: String)[>..]> = OnceCell()
+
+    /// The pages by code, in ordinal order of their codes: listed once, by
+    /// whichever thread asks first (the C#'s Lazy).
+    static var pages: (code: String, text: String)[>..] => DiagnosticDocs.pageList.getOrInit({ DiagnosticDocs.listPages() })
+
+    static fn listPages() -> (code: String, text: String)[>..] {
+        var found: (code: String, text: String)[>..] = []
+        for page in diagnosticPages {
+            var name = page.path
+            if let (_, after) = name.splitLastOnce("/") {
+                name = after
+            }
+
+            if let (_, after) = name.splitLastOnce("\\") {
+                name = after
+            }
+
+            if name.hasSuffix(".md") {
+                name = name.slice(from: 0, to: name.count - 3)
+            }
+
+            found.append((code: name, text: page.text))
+        }
+
+        found.sort(by: { a, b in a.code < b.code })
+        return found
+    }
+
+    /// The codes that have a page, in order.
+    static var codes: String[>..] => DiagnosticDocs.pages.map({ $0.code })
+
+    /// The page for a code, such as 'S3004', if it has one.
+    static fn page(_ code: String) -> String? {
+        for page in DiagnosticDocs.pages {
+            if page.code == code {
+                return page.text
+            }
+        }
+
+        return none
+    }
+
+    /// Reads what a user typed as a code: 'S3004', 's3004', '3004' or
+    /// 'E3004' all mean 'S3004'.
+    static fn normalise(_ text: String) -> String? {
+        var digits = text.trimmed()
+        for c in digits {
+            if c.isLetter {
+                digits = digits.slice(from: 1, to: digits.count)
+            }
+
+            break
+        }
+
+        if digits.isEmpty || digits.count > 4 {
+            return none
+        }
+
+        var number = 0
+        for c in digits {
+            if !(c >= '0' && c <= '9') {
+                return none
+            }
+
+            number = number * 10 + Int(c.codePoint - 0x30)
+        }
+
+        let written = "\(number)"
+        var padded = ""
+        for _ in written.utf8Count..<4 {
+            padded += "0"
+        }
+
+        return "S" + padded + written
+    }
+
+    /// The compiler's own name for a code, if it is one the compiler has.
+    static fn known(_ code: String) -> String? {
+        let bytes = code.utf8Bytes()
+        if bytes.count != 5 {
+            return none
+        }
+
+        var number = 0
+        for i in 1..<5 {
+            if bytes[i] < 0x30 || bytes[i] > 0x39 {
+                return none
+            }
+
+            number = number * 10 + Int(bytes[i] - 0x30)
+        }
+
+        guard let found = ErrorCode.of(U16(number)) else {
+            return none
+        }
+
+        return "\(found)"
+    }
+
+    /// A page's first line, without its '#' and code: the diagnostic in a
+    /// few words.
+    static fn title(_ page: String) -> String {
+        let trimmed = page.trimmedStart()
+        var line = trimmed
+        if let (first, _) = trimmed.splitOnce("\n") {
+            line = first
+        }
+
+        line = line.trimmedStart(where: { c in c == '#' || c == ' ' }).trimmed()
+        if let (_, after) = line.splitOnce(":") {
+            return after.trimmed()
+        }
+
+        return line
+    }
+
+    /// The line that ends a report of diagnostics, pointing at 'sable
+    /// explain' for the codes in it that have a page; none when none has
+    /// one. 'reported' are the diagnostics as printed, each starting
+    /// 'error[S1234]' or 'warning[S1234]'.
+    static fn hint(_ reported: String[:]) -> String? {
+        var codes: String[>..] = []
+        for text in reported {
+            for line in text.split(separator: '\n') {
+                var rest = line
+                if rest.hasPrefix("error[") {
+                    rest = rest.slice(from: 6, to: rest.count)
+                } else if rest.hasPrefix("warning[") {
+                    rest = rest.slice(from: 8, to: rest.count)
+                } else {
+                    continue
+                }
+
+                let bytes = rest.utf8Bytes()
+                if bytes.count < 6 || bytes[0] != 0x53 || bytes[5] != 0x5D {
+                    continue
+                }
+
+                var digits = true
+                for i in 1..<5 {
+                    if bytes[i] < 0x30 || bytes[i] > 0x39 {
+                        digits = false
+                    }
+                }
+
+                let code = String.fromUtf8Lossy(bytes[0..<5])
+                if digits && !codes.contains(code) && DiagnosticDocs.page(code) != none {
+                    codes.append(code)
+                }
+            }
+        }
+
+        codes.sort()
+        if codes.isEmpty {
+            return none
+        }
+
+        if codes.count == 1 {
+            return "note: 'sable explain \(codes[0])' says more about this diagnostic"
+        }
+
+        return "note: 'sable explain <code>' says more about \(codes.joined(separator: ", "))"
+    }
+
+    /// The hint and an empty line after it, on standard error, when there
+    /// is one (WriteHint).
+    static fn writeHint(_ reported: String[:]) {
+        if let line = DiagnosticDocs.hint(reported) {
+            // TextWriter.WriteLine: this machine's line ends.
+            Lines.writeError(line + Platform.newline + Platform.newline)
+        }
+    }
+}
+
+struct ExplainCommand {
+    static fn run(_ arguments: String[:]) -> Int {
+        if arguments.count != 1 {
+            return ToolCommands.badUsage("explain")
+        }
+
+        if arguments[0] == "--list" {
+            for page in DiagnosticDocs.pages {
+                Lines.out("\(page.code)  \(DiagnosticDocs.title(page.text))")
+            }
+
+            return 0
+        }
+
+        guard let code = DiagnosticDocs.normalise(arguments[0]) else {
+            Lines.error("sable explain: '\(arguments[0])' is not a diagnostic code; codes look like S3004")
+            return 2
+        }
+
+        if let page = DiagnosticDocs.page(code) {
+            Lines.write(page)
+            return 0
+        }
+
+        if let known = DiagnosticDocs.known(code) {
+            Lines.error("sable explain: \(code) (\(known)) has no long-form documentation yet; its message says what it found")
+            return 1
+        }
+
+        Lines.error("sable explain: the compiler has no diagnostic \(code)\(ExplainCommand.nearby(code))")
+        Lines.error("codes run S0001-S0999 lexical, S1000-S1999 syntax, S2000-S2999 names, S3000-S3999 types,")
+        Lines.error("S6000-S6999 patterns and flow, S7000-S7999 code generation; 'sable explain --list' lists them")
+        return 1
+    }
+
+    /// The documented codes closest to a mistyped one, as a hint.
+    static fn nearby(_ code: String) -> String {
+        var near: String[>..] = []
+        for documented in DiagnosticDocs.codes {
+            if near.count < 3 && ExplainCommand.distance(documented, code) == 1 {
+                near.append(documented)
+            }
+        }
+
+        return near.isEmpty ? "" : "; did you mean \(near.joined(separator: " or "))?"
+    }
+
+    /// How many places two codes of one length differ in; Int.max for two
+    /// lengths.
+    static fn distance(_ a: String, _ b: String) -> Int {
+        let x = a.utf8Bytes()
+        let y = b.utf8Bytes()
+        if x.count != y.count {
+            return Int.max
+        }
+
+        var count = 0
+        for i in 0..<x.count {
+            if x[i] != y[i] {
+                count += 1
+            }
+        }
+
+        return count
+    }
+}

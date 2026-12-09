@@ -1,0 +1,1670 @@
+module Main
+
+// src/Sable.Driver/CppBindgen.cs: 'sable bindgen --cpp' (spec §24, docs/05
+// §5.1), a Sable module for a subset of what C++ headers declare, and the
+// C++ shim that lets it be called through C's ABI. The headers are read by
+// clang ('-ast-dump=json'), as a C header is. A class is a Sable 'final
+// class' holding the C++ object's address: its constructors are 'init's,
+// its destructor the 'deinit', its public methods and static methods the
+// class's, its public bases 'as' conversions. A C++ exception never
+// crosses: each shim function catches what it throws.
+//
+// What the C# keys by a ClassInfo's or EnumInfo's reference is keyed by
+// its qualified name here, which is the key of the table it is in.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+import Sable.Process
+import Sable.Text
+
+/// What CppBindgen writes: the Sable module, and the C++ shim it calls.
+struct CppBindings {
+    let sable: String
+    let shim: String
+}
+
+final class CppClassInfo {
+    let qualified: String
+    let name: String
+    let scope: String
+    let node: ClangNode
+    let file: String?
+    var isPublic: Bool = true
+    var sableName: String = ""
+    var bound: Bool = false
+
+    init(_ qualified: String, _ name: String, _ scope: String, _ node: ClangNode, _ file: String?, _ isPublic: Bool) {
+        self.qualified = qualified
+        self.name = name
+        self.scope = scope
+        self.node = node
+        self.file = file
+        self.isPublic = isPublic
+    }
+}
+
+final class CppEnumInfo {
+    let qualified: String
+    let name: String
+    let node: ClangNode
+    let file: String?
+    var sableName: String = ""
+    var underlying: String = "int"
+    var bound: Bool = false
+
+    init(_ qualified: String, _ name: String, _ node: ClangNode, _ file: String?) {
+        self.qualified = qualified
+        self.name = name
+        self.node = node
+        self.file = file
+    }
+}
+
+struct CppFunctionInfo {
+    let qualified: String
+    let scope: String
+    let node: ClangNode
+    let file: String?
+}
+
+enum CppForm {
+    Value,
+    Reference,
+    Pointer,
+}
+
+/// A vector's element: its C++ spelling, and Sable's.
+struct CppElement {
+    let arithmetic: String
+    let sable: String
+}
+
+/// A C++ type as it crosses: 'reason' when it cannot (CppBindgen.CType).
+struct CppType {
+    var reason: String? = none
+    var isVoid: Bool = false
+
+    /// A number or Bool: its C++ spelling, and Sable's.
+    var arithmetic: String? = none
+    var sable: String? = none
+    var enumInfo: CppEnumInfo? = none
+    var classInfo: CppClassInfo? = none
+    var form: CppForm = .Value
+    var isString: Bool = false
+    var isCString: Bool = false
+
+    /// A 'std::vector' of this number.
+    var element: CppElement? = none
+
+    static fn no(_ reason: String) -> CppType => CppType(reason: reason)
+}
+
+enum CppCall {
+    Constructor,
+    Method,
+    Static,
+    Free,
+}
+
+/// One shim function and the Sable that calls it.
+struct CppCallable {
+    let call: CppCall
+    let target: String
+    let sableName: String
+    let parameters: (String, CppType)[>..]
+    let result: CppType
+    let noExcept: Bool
+    let owner: CppClassInfo?
+}
+
+struct CppBindgen {
+    /// The C++ compiler: 'CXX', or 'clang++'.
+    static var compilerPath: String {
+        get {
+            if let cxx = Environment.variable("CXX"), !cxx.isEmpty {
+                return cxx
+            }
+
+            return "clang++"
+        }
+    }
+
+    /// The bindings of the headers, as the module: files, or names to find
+    /// on the include path ('Jolt/Jolt.h'), included in this order; what to
+    /// bind, by qualified name (a namespace is all of it; none: what the
+    /// headers themselves declare); where the shim will be written, so that
+    /// it includes the headers from there.
+    static fn generate(_ headers: String[>..], _ moduleName: String, _ bind: String[>..], _ shimPath: String?, _ clangArguments: String[>..]) throws(BindgenError) -> CppBindings {
+        var includes: (String, String, String?)[>..] = []
+        let shimDirectory = Path.directory(NativeBuild.fullPath(shimPath ?? "shim.cpp"))
+        for header in headers {
+            if File.exists(header) {
+                let full = NativeBuild.fullPath(header)
+                // From the shim where it is beside it or under it; else where it is.
+                var spelled = full
+                if let relative = Path.relative(full, to: shimDirectory), !relative.hasPrefix(".."), !Path.isAbsolute(relative) {
+                    spelled = relative
+                }
+
+                includes.append(("\"\(spelled.replacing("\\", with: "/"))\"", "\"\(full.replacing("\\", with: "/"))\"", full))
+            } else if header.contains(character: '/') || header.contains(character: '.') {
+                includes.append(("<\(header)>", "<\(header)>", none))
+            } else {
+                throw BindgenError("no such file '\(header)'")
+            }
+        }
+
+        let exceptions = !clangArguments.contains("-fno-exceptions")
+        var parsed: String[>..] = []
+        for include in includes {
+            parsed.append(include.1)
+        }
+
+        let json = try CppBindgen.dump(parsed, bind, clangArguments)
+        let model = CppModel(moduleName, exceptions)
+        model.index(json)
+        var files: String[>..] = []
+        for include in includes {
+            files.append(include.2 ?? include.0.trimmed(where: { $0 == '<' || $0 == '>' }))
+        }
+
+        model.select(bind, files)
+        var shims: String[>..] = []
+        for include in includes {
+            shims.append(include.0)
+        }
+
+        return model.emit(shims, headers)
+    }
+
+    static fn dump(_ includes: String[>..], _ bind: String[>..], _ clangArguments: String[>..]) throws(BindgenError) -> ClangNode[>..] {
+        guard let directory = try? Temp.directory(startingWith: "sable-bindgen-") else {
+            throw BindgenError("could not make a directory to read the headers in")
+        }
+
+        defer {
+            _ = try? directory.remove()
+        }
+
+        let unit = Path.join("\(directory.path)", "bindgen.cpp")
+        var text = ""
+        for include in includes {
+            text += "#include \(include)\n"
+        }
+
+        if (try? File.write(unit, text)) == none {
+            throw BindgenError("could not write '\(unit)'")
+        }
+
+        var arguments: String[>..] = ["-x", "c++", "-fsyntax-only", "-Xclang", "-skip-function-bodies", "-Xclang", "-ast-dump=json"]
+        if !clangArguments.contains(where: { $0.hasPrefix("-std=") }) {
+            arguments.append("-std=c++17")
+        }
+
+        // Only the namespace bound is dumped, not the C++ library's.
+        var tops: String[>..] = []
+        for b in bind {
+            let top = "\(b.split("::")[0])"
+            if !tops.contains(top) {
+                tops.append(top)
+            }
+        }
+
+        if tops.count == 1 && !tops[0].isEmpty {
+            arguments.append(contentsOf: ["-Xclang", "-ast-dump-filter=\(tops[0])"])
+        }
+
+        arguments.append(contentsOf: clangArguments)
+        arguments.append(unit)
+
+        // An older clang (Ubuntu 24.04's, Xcode 16's) has no
+        // -skip-function-bodies: its dump has the bodies too, which say
+        // nothing that is bound.
+        var dumped = try CppBindgen.dumpWith(arguments)
+        if dumped.0 != 0 && dumped.2.contains("-skip-function-bodies") {
+            if let skip = arguments.firstIndex(of: "-skip-function-bodies") {
+                _ = arguments.remove(at: skip)
+                _ = arguments.remove(at: skip - 1)
+            }
+
+            dumped = try CppBindgen.dumpWith(arguments)
+        }
+
+        let (exitCode, output, errors) = dumped
+
+        if exitCode != 0 {
+            throw BindgenError("clang could not read the headers:\n\(errors.trimmedEnd())")
+        }
+
+        // A dump filtered by name is one JSON value for each declaration it matched.
+        var values: ClangNode[>..] = []
+        for value in ClangJson.parseAll(output) {
+            if ClangJson.isObject(value) {
+                values.append(value)
+            }
+        }
+
+        return values
+    }
+
+    /// clang run with the arguments: how it exited, the dump it wrote, and what it said.
+    static fn dumpWith(_ arguments: String[>..]) throws(BindgenError) -> (Int, String, String) {
+        let program = CppBindgen.compilerPath
+        NativeBuild.logCommand(program, arguments)
+        do {
+            let done = try Process.run(program, arguments)
+            return (done.status.code ?? -1, done.output, done.errors)
+        } catch {
+            throw BindgenError("cannot run '\(program)', which reads the headers; set CXX to a clang++")
+        }
+    }
+
+    /// A method's name as Sable spells one: 'GetPosition' is 'getPosition'.
+    static fn lower(_ name: String) -> String {
+        var upper = 0
+        while upper < name.utf8Count && name.utf8[upper] >= 0x41 && name.utf8[upper] <= 0x5A {
+            upper += 1
+        }
+
+        // 'ID' is 'id', 'IDName' is 'idName', 'Get' is 'get'.
+        let cut = upper <= 1 || upper == name.utf8Count ? upper : upper - 1
+        return Bindgen.identifier(name.slice(from: 0, to: cut).lowercased() + name.slice(from: cut, to: name.utf8Count))
+    }
+
+    /// Each character that is no word's ('\W') made '_'.
+    static fn wordsOnly(_ text: String) -> String {
+        var made = ""
+        for c in text {
+            made += c.isAlphanumeric || c == '_' ? String.fromChar(character: c) : "_"
+        }
+
+        return made
+    }
+}
+
+final class CppModel {
+    let moduleName: String
+    let exceptions: Bool
+    var classes: [String: CppClassInfo] = [:]
+    var templates: [String: ClangNode] = [:]
+    var enums: [String: CppEnumInfo] = [:]
+    var aliasesById: [String: (ClangNode, String)] = [:]
+    var aliasesByName: [String: (ClangNode, String)] = [:]
+    var functions: CppFunctionInfo[>..] = []
+
+    /// The 'operator|'s declared: an enum one is for is a set of flags.
+    var ors: CppFunctionInfo[>..] = []
+    var namespaces: Set<String> = Set<String>()
+    var file: String? = none
+    let symbolPrefix: String
+    let shim = TextBuilder()
+    var skipped: String[>..] = []
+    var symbols: Set<String> = Set<String>()
+
+    init(_ moduleName: String, _ exceptions: Bool) {
+        self.moduleName = moduleName
+        self.exceptions = exceptions
+        symbolPrefix = "sb_" + CppBindgen.wordsOnly(moduleName)
+    }
+
+    fn index(_ values: ClangNode[>..]) {
+        for value in values {
+            file = none
+            walk(value, "", true)
+        }
+    }
+
+    /// Where clang last said a location is: it names a file only where it changes.
+    fn track(_ location: ClangNode?) {
+        guard let place = location, ClangJson.isObject(place) else {
+            return
+        }
+
+        for part in ["spellingLoc", "expansionLoc", "begin", "end"] {
+            track(ClangJson.get(place, part))
+        }
+
+        if let named = ClangJson.string(place, "file") {
+            file = named
+        }
+    }
+
+    fn walk(_ node: ClangNode, _ scope: String, _ visible: Bool) {
+        track(ClangJson.get(node, "loc"))
+        let at = file
+        track(ClangJson.get(node, "range"))
+        let kind = ClangJson.kind(node)
+        let name = ClangJson.string(node, "name")
+        var qualified: String? = none
+        if let given = name, !given.isEmpty {
+            qualified = scope.isEmpty ? given : scope + "::" + given
+        }
+
+        if kind == "NamespaceDecl", let q = qualified {
+            _ = namespaces.insert(q)
+            walkInner(node, q, visible)
+            return
+        }
+
+        if kind == "LinkageSpecDecl" || kind == "TranslationUnitDecl" {
+            walkInner(node, scope, visible)
+            return
+        }
+
+        let tag = ClangJson.string(node, "tagUsed")
+        if kind == "CXXRecordDecl", let q = qualified, ClangJson.has(node, "completeDefinition"), !ClangJson.has(node, "isImplicit"), tag == "class" || tag == "struct" {
+            if classes[q] == none {
+                classes[q] = CppClassInfo(q, name!, scope, node, at, visible)
+            }
+
+            var access = tag == "struct"
+            for member in ClangJson.objects(node, "inner") {
+                if ClangJson.kind(member) == "AccessSpecDecl" {
+                    access = ClangJson.string(member, "access") == "public"
+                }
+
+                walk(member, q, visible && access)
+            }
+
+            return
+        }
+
+        if kind == "ClassTemplateDecl", let q = qualified {
+            // A template is not bound; what its pattern declares says whether a class derived from it is counted.
+            for n in ClangJson.objects(node, "inner") {
+                if ClangJson.kind(n) == "CXXRecordDecl" && ClangJson.has(n, "completeDefinition") {
+                    if templates[q] == none {
+                        templates[q] = n
+                    }
+
+                    break
+                }
+            }
+
+            skip(node)
+            return
+        }
+
+        if kind == "EnumDecl", let q = qualified, ClangJson.has(node, "inner") {
+            if enums[q] == none {
+                enums[q] = CppEnumInfo(q, name!, node, at)
+            }
+
+            skip(node)
+            return
+        }
+
+        if kind == "TypedefDecl" || kind == "TypeAliasDecl", let q = qualified, let type = ClangJson.get(node, "type"), ClangJson.isObject(type) {
+            aliasesById[ClangJson.id(node)] = (type, scope)
+            if aliasesByName[q] == none {
+                aliasesByName[q] = (type, scope)
+            }
+
+            skip(node)
+            return
+        }
+
+        if kind == "FunctionDecl", let q = qualified, visible {
+            functions.append(CppFunctionInfo(qualified: q, scope: scope, node: node, file: at))
+            if name == "operator|" {
+                ors.append(CppFunctionInfo(qualified: q, scope: scope, node: node, file: at))
+            }
+
+            skip(node)
+            return
+        }
+
+        skip(node)
+    }
+
+    fn walkInner(_ node: ClangNode, _ scope: String, _ visible: Bool) {
+        for member in ClangJson.objects(node, "inner") {
+            walk(member, scope, visible)
+        }
+    }
+
+    /// A declaration's parts, read only for where their locations say the file is.
+    fn skip(_ node: ClangNode) {
+        for (key, value) in ClangJson.members(node) {
+            if key == "loc" || key == "range" {
+                continue
+            }
+
+            skipValue(value)
+        }
+    }
+
+    fn skipValue(_ value: ClangNode) {
+        if ClangJson.isObject(value) {
+            if ClangJson.has(value, "kind") {
+                track(ClangJson.get(value, "loc"))
+                track(ClangJson.get(value, "range"))
+                skip(value)
+            }
+        } else if ClangJson.isArray(value) {
+            for item in ClangJson.items(value) {
+                skipValue(item)
+            }
+        }
+    }
+
+    fn chosen(_ qualified: String, _ at: String?, _ bind: String[>..], _ files: String[>..]) -> Bool {
+        if bind.isEmpty {
+            guard let place = at else {
+                return false
+            }
+
+            let full = NativeBuild.fullPath(place)
+            let slashed = place.replacing("\\", with: "/")
+            return files.contains(where: { full == $0 || slashed.hasSuffix("/" + $0) })
+        }
+
+        return bind.contains(where: { qualified == $0 || (qualified.hasPrefix($0 + "::") && namespaces.contains($0)) })
+    }
+
+    fn select(_ bind: String[>..], _ files: String[>..]) {
+        for (_, info) in classes {
+            info.bound = info.isPublic && chosen(info.qualified, info.file, bind, files)
+        }
+
+        for (_, info) in enums {
+            info.bound = chosen(info.qualified, info.file, bind, files)
+        }
+
+        var kept: CppFunctionInfo[>..] = []
+        for f in functions {
+            if chosen(f.qualified, f.file, bind, files) {
+                kept.append(f)
+            }
+        }
+
+        functions = kept
+
+        // Sable's names: the C++ one, or with what encloses it where two would be the same.
+        var counts: [String: Int] = [:]
+        for (_, info) in classes {
+            if info.bound {
+                counts[info.name] = (counts[info.name] ?? 0) + 1
+            }
+        }
+
+        for (_, info) in enums {
+            if info.bound {
+                counts[info.name] = (counts[info.name] ?? 0) + 1
+            }
+        }
+
+        for (_, info) in classes {
+            if info.bound {
+                info.sableName = Bindgen.identifier(counts[info.name] == 1 ? info.name : info.qualified.replacing("::", with: "_"))
+            }
+        }
+
+        for (_, info) in enums {
+            if info.bound {
+                info.sableName = Bindgen.identifier(counts[info.name] == 1 ? info.name : info.qualified.replacing("::", with: "_"))
+            }
+        }
+    }
+
+    // -- Types --------------------------------------------------------
+
+    static var stdString: Regex => try! Regex(#"^std::(?:__\w+::)?(?:string|basic_string<char(?:,\s*std::(?:__\w+::)?char_traits<char>,\s*std::(?:__\w+::)?allocator<char>\s*)?>)$"#)
+
+    static var stdVector: Regex => try! Regex(#"^std::(?:__\w+::)?vector<([^<>,]+?)(?:,\s*std::(?:__\w+::)?allocator<\1>\s*)?>$"#, options: .Backtracking)
+
+    static fn stripQualifiers(_ given: String) -> String {
+        var spelled = given.trimmed()
+        for word in ["const ", "volatile ", "struct ", "class ", "enum "] {
+            while spelled.hasPrefix(word) {
+                spelled = spelled.slice(from: word.utf8Count, to: spelled.utf8Count).trimmed()
+            }
+        }
+
+        for word in [" const", " volatile"] {
+            while spelled.hasSuffix(word) {
+                spelled = spelled.slice(from: 0, to: spelled.utf8Count - word.utf8Count).trimmed()
+            }
+        }
+
+        return spelled
+    }
+
+    fn type(_ type: ClangNode, _ scope: String) -> CppType {
+        if let aliasId = ClangJson.string(type, "typeAliasDeclId"), !ClangJson.has(type, "desugaredQualType"), let (aliasedType, aliasedScope) = aliasesById[aliasId] {
+            let direct = self.type(aliasedType, aliasedScope)
+            if direct.reason == none {
+                return direct
+            }
+        }
+
+        return spelling(ClangJson.string(type, "desugaredQualType") ?? ClangJson.string(type, "qualType") ?? "", scope, 0)
+    }
+
+    fn spelling(_ given: String, _ scope: String, _ depth: Int) -> CppType {
+        if depth > 16 {
+            return CppType.no("'\(given)', an alias that never ends")
+        }
+
+        var spelled = given.trimmed()
+        var form = CppForm.Value
+        if spelled.hasSuffix("&&") {
+            return CppType.no("'\(spelled)', which is moved from")
+        }
+
+        if spelled.hasSuffix("&") {
+            form = .Reference
+            spelled = spelled.slice(from: 0, to: spelled.utf8Count - 1)
+        } else if spelled.hasSuffix("*") {
+            form = .Pointer
+            spelled = spelled.slice(from: 0, to: spelled.utf8Count - 1)
+        }
+
+        let named = CppModel.stripQualifiers(spelled)
+        if named.hasSuffix("*") || named.hasSuffix("&") || named.contains(character: '(') || named.contains(character: '[') {
+            return CppType.no("'\(spelled.trimmed())\(form == .Pointer ? " *" : " &")', which Sable has no type for")
+        }
+
+        let isConst = spelled.contains("const")
+        if named == "char" && form == .Pointer && isConst {
+            return CppType(isCString: true)
+        }
+
+        if named == "void" {
+            return form == .Value ? CppType(isVoid: true) : CppType.no("'void *', an address of nothing known")
+        }
+
+        if let sable = CppModel.arithmetic(named) {
+            return form == .Value || (form == .Reference && isConst)
+                ? CppType(arithmetic: CppModel.canonical(named), sable: sable)
+                : CppType.no("a pointer or reference to a number ('\(spelled.trimmed())')")
+        }
+
+        if CppModel.stdString.isMatch(named) {
+            return form == .Pointer ? CppType.no("a pointer to a std::string") : CppType(form: form, isString: true)
+        }
+
+        if let vector = CppModel.stdVector.captures(in: named) {
+            let element = spelling(vector[1].map { "\($0)" } ?? "", scope, depth + 1)
+            if element.arithmetic == none || element.sable == "Bool" || form == .Pointer {
+                return CppType.no("'\(named)', a vector of what is not a number")
+            }
+
+            return CppType(form: form, element: CppElement(arithmetic: element.arithmetic!, sable: element.sable!))
+        }
+
+        if named.contains(character: '<') {
+            return CppType.no("'\(named)', a template")
+        }
+
+        if let info = CppModel.lookup(classes, named, scope) {
+            return info.bound ? CppType(classInfo: info, form: form) : CppType.no("'\(info.qualified)', which is not bound")
+        }
+
+        if let enumInfo = CppModel.lookup(enums, named, scope) {
+            if form != .Value && !(form == .Reference && isConst) {
+                return CppType.no("a pointer or reference to an enum ('\(named)')")
+            }
+
+            return enumInfo.bound ? CppType(enumInfo: enumInfo) : CppType.no("'\(enumInfo.qualified)', which is not bound")
+        }
+
+        if let (aliased, aliasScope) = CppModel.lookup(aliasesByName, named, scope) {
+            let inner = ClangJson.string(aliased, "desugaredQualType") ?? ClangJson.string(aliased, "qualType") ?? ""
+            let suffix = form == .Reference ? " &" : form == .Pointer ? " *" : ""
+            let constness = isConst ? "const " : ""
+            return spelling(constness + inner + suffix, aliasScope, depth + 1)
+        }
+
+        return CppType.no("'\(named)', which these headers do not define")
+    }
+
+    /// A name as C++ finds it from the scope: in it, then in what encloses it.
+    static fn lookup<T>(_ table: [String: T], _ name: String, _ scope: String) -> T? {
+        if name.hasPrefix("::") {
+            return table[name.slice(from: 2, to: name.utf8Count)]
+        }
+
+        var at = scope
+        while true {
+            if let found = table[at.isEmpty ? name : at + "::" + name] {
+                return found
+            }
+
+            if at.isEmpty {
+                return none
+            }
+
+            if let cut = at.lastRange(of: "::") {
+                at = at.slice(from: 0, to: cut.lowerBound.utf8Offset)
+            } else {
+                at = ""
+            }
+        }
+    }
+
+    static fn canonical(_ spelled: String) -> String {
+        return match spelled {
+            case "signed", "signed int"                                      => "int"
+            case "unsigned"                                                  => "unsigned int"
+            case "short int", "signed short", "signed short int"             => "short"
+            case "unsigned short int"                                        => "unsigned short"
+            case "long int", "signed long", "signed long int"                => "long"
+            case "unsigned long int"                                         => "unsigned long"
+            case "long long int", "signed long long", "signed long long int" => "long long"
+            case "unsigned long long int"                                    => "unsigned long long"
+            case "_Bool"                                                     => "bool"
+            default                                                          => spelled
+        }
+    }
+
+    static fn arithmetic(_ spelled: String) -> String? {
+        return match CppModel.canonical(spelled) {
+            case "bool"               => "Bool"
+            case "char"               => "CChar"
+            case "signed char"        => "CSignedChar"
+            case "unsigned char"      => "CUnsignedChar"
+            case "short"              => "CShort"
+            case "unsigned short"     => "CUnsignedShort"
+            case "int"                => "CInt"
+            case "unsigned int"       => "CUnsignedInt"
+            case "long"               => "CLong"
+            case "unsigned long"      => "CUnsignedLong"
+            case "long long"          => "CLongLong"
+            case "unsigned long long" => "CUnsignedLongLong"
+            case "float"              => "F32"
+            case "double"             => "F64"
+            case "int8_t"             => "I8"
+            case "uint8_t"            => "U8"
+            case "int16_t"            => "I16"
+            case "uint16_t"           => "U16"
+            case "int32_t"            => "I32"
+            case "uint32_t"           => "U32"
+            case "int64_t"            => "I64"
+            case "uint64_t"           => "U64"
+            case "size_t"             => "CSize"
+            default                   => none
+        }
+    }
+
+    /// The Sable integer an enum is, by the width and sign of its C++ one.
+    static fn enumBase(_ spelled: String) -> String {
+        return match CppModel.canonical(spelled) {
+            case "bool", "unsigned char", "uint8_t"                          => "U8"
+            case "signed char", "char", "int8_t"                             => "I8"
+            case "short", "int16_t"                                          => "I16"
+            case "unsigned short", "uint16_t"                                => "U16"
+            case "unsigned int", "uint32_t"                                  => "U32"
+            case "long", "long long", "int64_t"                              => "I64"
+            case "unsigned long", "unsigned long long", "uint64_t", "size_t" => "U64"
+            default                                                          => "I32"
+        }
+    }
+
+    /// The Sable type standing for a type the compiler may make the same as another (CInt is I32).
+    static fn same(_ sable: String) -> String {
+        return match sable {
+            case "CInt"              => "I32"
+            case "CUnsignedInt"      => "U32"
+            case "CShort"            => "I16"
+            case "CUnsignedShort"    => "U16"
+            case "CSignedChar"       => "I8"
+            case "CUnsignedChar"     => "U8"
+            case "CLongLong"         => "I64"
+            case "CUnsignedLongLong" => "U64"
+            default                  => sable
+        }
+    }
+
+    // -- What a class is --------------------------------------------
+
+    /// A base's spelling, without its qualifiers.
+    static fn baseSpelling(_ b: ClangNode) -> String {
+        let type = ClangJson.get(b, "type")
+        return CppModel.stripQualifiers(ClangJson.string(type, "desugaredQualType") ?? ClangJson.string(type, "qualType") ?? "")
+    }
+
+    fn baseNodes(_ node: ClangNode, _ scope: String) -> ClangNode[>..] {
+        var found: ClangNode[>..] = []
+        for b in ClangJson.objects(node, "bases") {
+            let spelled = CppModel.baseSpelling(b)
+            if let info = CppModel.lookup(classes, spelled, scope) {
+                found.append(info.node)
+            } else if let angle = spelled.firstIndex(of: "<"), angle.utf8Offset > 0, let pattern = CppModel.lookup(templates, spelled.slice(from: 0, to: angle.utf8Offset), scope) {
+                found.append(pattern)
+            }
+        }
+
+        return found
+    }
+
+    fn publicBases(_ info: CppClassInfo) -> CppClassInfo[>..] {
+        var found: CppClassInfo[>..] = []
+        visitBases(info, &found)
+        return found
+    }
+
+    fn visitBases(_ at: CppClassInfo, _ found: inout CppClassInfo[>..]) {
+        for b in ClangJson.objects(at.node, "bases") {
+            if ClangJson.string(b, "access") != "public" {
+                continue
+            }
+
+            if let based = CppModel.lookup(classes, CppModel.baseSpelling(b), at.scope), !found.contains(where: { $0.qualified == based.qualified }) {
+                found.append(based)
+                visitBases(based, &found)
+            }
+        }
+    }
+
+    fn declares(_ node: ClangNode, _ scope: String, _ method: String, depth: Int = 0) -> Bool {
+        if depth >= 32 {
+            return false
+        }
+
+        for m in ClangJson.objects(node, "inner") {
+            if ClangJson.kind(m) == "CXXMethodDecl" && ClangJson.string(m, "name") == method && !ClangJson.objects(m, "inner").contains(where: { ClangJson.kind($0) == "ParmVarDecl" }) {
+                return true
+            }
+        }
+
+        for b in baseNodes(node, scope) {
+            if declares(b, scope, method, depth: depth + 1) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether the class is counted intrusively, as Jolt's RefTarget is: AddRef and Release.
+    fn counted(_ info: CppClassInfo) -> Bool => declares(info.node, info.scope, "AddRef") && declares(info.node, info.scope, "Release")
+
+    /// The pure virtual methods it is left with, by name.
+    fn pure(_ node: ClangNode, _ scope: String, depth: Int = 0) -> Set<String> {
+        var found = Set<String>()
+        if depth > 32 {
+            return found
+        }
+
+        for b in baseNodes(node, scope) {
+            for name in pure(b, scope, depth: depth + 1) {
+                _ = found.insert(name)
+            }
+        }
+
+        for method in ClangJson.objects(node, "inner") {
+            guard ClangJson.kind(method) == "CXXMethodDecl", let name = ClangJson.string(method, "name") else {
+                continue
+            }
+
+            if ClangJson.has(method, "pure") {
+                _ = found.insert(name)
+            } else {
+                _ = found.remove(name)
+            }
+        }
+
+        return found
+    }
+
+    // -- Emitting ---------------------------------------------------
+
+    fn symbol(_ name: String) -> String {
+        let symbol = "\(symbolPrefix)_\(CppBindgen.wordsOnly(name))"
+        var unique = symbol
+        var i = 2
+        while !symbols.insert(unique) {
+            unique = symbol + "_\(i)"
+            i += 1
+        }
+
+        return unique
+    }
+
+    fn emit(_ includes: String[>..], _ headers: String[>..]) -> CppBindings {
+        let sable = TextBuilder()
+        let externs = TextBuilder()
+        var names: String[>..] = []
+        for header in headers {
+            names.append(Path.fileName(header))
+        }
+
+        sable.append("// Generated by `sable bindgen --cpp` from \(names.joined(separator: ", ")): what C++ declares there that Sable can call,\n")
+        sable.append("// through the C++ shim generated with it. Regenerate rather than edit.\n")
+        sable.append("module \(moduleName)\n\nimport Sable.Interop\n")
+
+        shim.append("// Generated by `sable bindgen --cpp` for the Sable module \(moduleName): C's ABI for what it binds.\n")
+        shim.append("// Regenerate rather than edit; compile it with the flags the library was built with.\n")
+        for system in ["cstddef", "cstdlib", "cstring", "exception", "new", "string", "vector"] {
+            shim.append("#include <\(system)>\n")
+        }
+
+        for include in includes {
+            shim.append("#include \(include)\n")
+        }
+
+        shim.append("""
+
+            // What gives Sable a string or an array: malloc's, which \(symbolPrefix)_free gives back.
+            extern "C" struct \(symbolPrefix)_buffer { void *data; size_t count; };
+
+            namespace {
+            template <class T> void *sbPointer(const T *p) { return const_cast<T *>(p); }
+            template <class T> void *sbRetained(const T *p) {
+                if (p) { const_cast<T *>(p)->AddRef(); }
+                return const_cast<T *>(p);
+            }
+            \(symbolPrefix)_buffer sbBuffer(const std::string &text) {
+                \(symbolPrefix)_buffer buffer{std::malloc(text.size() + 1), text.size()};
+                std::memcpy(buffer.data, text.data(), text.size());
+                return buffer;
+            }
+            template <class T> \(symbolPrefix)_buffer sbBuffer(const std::vector<T> &values) {
+                \(symbolPrefix)_buffer buffer{std::malloc(values.size() * sizeof(T) + 1), values.size()};
+                if (!values.empty()) { std::memcpy(buffer.data, values.data(), values.size() * sizeof(T)); }
+                return buffer;
+            }
+            char *sbMessage(const char *text) {
+                size_t length = std::strlen(text);
+                char *copy = static_cast<char *>(std::malloc(length + 1));
+                std::memcpy(copy, text, length + 1);
+                return copy;
+            }
+            }
+
+            extern "C" void \(symbolPrefix)_free(void *p) { std::free(p); }
+
+            """)
+
+        // The module's own helpers.
+        externs.append("""
+
+            // What the shim gives a string or an array in, and how it is given back.
+            struct CppBuffer {
+                var data: RawPtr<U8>
+                var count: CSize
+            }
+
+            @extern("c", "\(symbolPrefix)_free")
+            unsafe fn cppFree(_ p: RawPtr<U8>)
+
+            fn cppString(_ buffer: CppBuffer) -> String {
+                var bytes: U8[>..] = []
+                var i = 0
+                unsafe {
+                    while i < Int(buffer.count) {
+                        bytes.append(buffer.data.load(at: i))
+                        i += 1
+                    }
+                    cppFree(buffer.data)
+                }
+                return String.fromUtf8Lossy(bytes)
+            }
+
+            fn cppArray<T>(_ buffer: CppBuffer, _ type: T.Type) -> T[>..] {
+                var values: T[>..] = []
+                var i = 0
+                unsafe {
+                    let start = buffer.data.cast(to: T.self)
+                    while i < Int(buffer.count) {
+                        values.append(start.load(at: i))
+                        i += 1
+                    }
+                    cppFree(buffer.data)
+                }
+                return values
+            }
+
+            """)
+        if exceptions {
+            externs.append("""
+
+                // A call that may throw in C++: what it threw, as a CppError.
+                fn cppCall<R>(_ body: (RawPtr<RawPtr<CChar>>) -> R) throws(CppError) -> R {
+                    var error = RawPtr<CChar>.null
+                    let result = Memory.withPointer(to: &error) { (place: RawPtr<RawPtr<CChar>>) -> R in body(place) }
+                    if !error.isNull {
+                        var message = ""
+                        unsafe {
+                            message = CStr.viewing(error).string
+                            cppFree(error.cast(to: U8.self))
+                        }
+                        throw CppError(message: message)
+                    }
+                    return result
+                }
+
+                """)
+        }
+
+        // Enums.
+        var enumNames: String[>..] = []
+        for (qualified, info) in enums {
+            if info.bound {
+                enumNames.append(qualified)
+            }
+        }
+
+        enumNames.sort()
+        for qualified in enumNames {
+            let info = enums[qualified]!
+            var underlying = "int"
+            if let fixedType = ClangJson.get(info.node, "fixedUnderlyingType"), ClangJson.isObject(fixedType) {
+                underlying = ClangJson.string(fixedType, "desugaredQualType") ?? ClangJson.string(fixedType, "qualType") ?? ""
+            }
+
+            info.underlying = CppModel.canonical(CppModel.stripQualifiers(underlying))
+            if CppModel.arithmetic(info.underlying) == none {
+                info.underlying = "int"
+            }
+
+            let cases = TextBuilder()
+            var seen = Set<Int>()
+            var next = 0
+            for constant in ClangJson.objects(info.node, "inner") {
+                if ClangJson.kind(constant) != "EnumConstantDecl" {
+                    continue
+                }
+
+                let value = CppModel.findValue(constant) ?? next
+                next = value &+ 1
+                if !seen.insert(value) {
+                    skipped.append("\(info.qualified)::\(ClangJson.string(constant, "name") ?? ""): its value is another case's")
+                    continue
+                }
+
+                cases.append("    \(Bindgen.identifier(ClangJson.string(constant, "name") ?? "")) = \(value)\n")
+            }
+
+            // One C++ gives an operator| is a set of flags, any of which may be given together.
+            var flags = false
+            for o in ors {
+                for p in ClangJson.objects(o.node, "inner") {
+                    if ClangJson.kind(p) == "ParmVarDecl" {
+                        if let parameterType = ClangJson.get(p, "type"), type(parameterType, o.scope).enumInfo?.qualified == info.qualified {
+                            flags = true
+                        }
+
+                        break
+                    }
+                }
+            }
+
+            sable.append("\n/// C++'s `\(info.qualified)`.\n\(flags ? "@flags\n" : "@derive(Equatable, Hashable, Debug)\n")public enum \(info.sableName): \(CppModel.enumBase(info.underlying)) {\n\(cases.build())}\n")
+        }
+
+        // Classes.
+        var classNames: String[>..] = []
+        for (qualified, info) in classes {
+            if info.bound {
+                classNames.append(qualified)
+            }
+        }
+
+        classNames.sort()
+        for qualified in classNames {
+            sable.append(emitClass(classes[qualified]!, externs))
+        }
+
+        // Free functions.
+        let free = TextBuilder()
+        var signatures = Set<String>()
+        for function in functions {
+            let name = ClangJson.string(function.node, "name") ?? ""
+            if ClangJson.string(function.node, "storageClass") == "static" || name.hasPrefix("operator") || ClangJson.has(function.node, "variadic") || ClangJson.has(function.node, "explicitlyDeleted") {
+                continue
+            }
+
+            for callable in overloads(.Free, function.qualified, CppBindgen.lower(name), function.node, function.scope, none) {
+                free.append(emitCallable(callable, &signatures, externs, ""))
+            }
+        }
+
+        sable.append(free.build())
+        sable.append(externs.build())
+        if !skipped.isEmpty {
+            sable.append("\n// Not bound: what C++ declares that this does not cross.\n")
+            for line in skipped {
+                sable.append("//   \(line)\n")
+            }
+        }
+
+        return CppBindings(sable: sable.build(), shim: shim.build())
+    }
+
+    static fn findValue(_ node: ClangNode) -> Int? {
+        for inner in ClangJson.objects(node, "inner") {
+            if let text = ClangJson.string(inner, "value"), let value = CppModel.parseSigned(text) {
+                return value
+            }
+
+            if let found = CppModel.findValue(inner) {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    /// An integer as .NET's long.TryParse(AllowLeadingSign) reads it.
+    static fn parseSigned(_ text: String) -> Int? {
+        let b = text.utf8Bytes()
+        if b.isEmpty {
+            return none
+        }
+
+        var at = 0
+        if b[0] == 0x2D || b[0] == 0x2B {
+            at = 1
+        }
+
+        if at >= b.count {
+            return none
+        }
+
+        for k in at..<b.count {
+            if b[k] < 0x30 || b[k] > 0x39 {
+                return none
+            }
+        }
+
+        return try? Int.parse(text)
+    }
+
+    /// A function and, for each parameter with a default, the overload that leaves it out.
+    fn overloads(_ call: CppCall, _ target: String, _ sableName: String, _ node: ClangNode, _ scope: String, _ owner: CppClassInfo?) -> CppCallable[>..] {
+        var parameters: (String, CppType, Bool)[>..] = []
+        var index = 0
+        for parameter in ClangJson.objects(node, "inner") {
+            if ClangJson.kind(parameter) != "ParmVarDecl" {
+                continue
+            }
+
+            let parameterType = type(ClangJson.get(parameter, "type") ?? CppModel.emptyNode, scope)
+            let given = ClangJson.string(parameter, "name") ?? ""
+            let name = given.isEmpty ? "p\(index)" : given
+            if let reason = parameterType.reason {
+                // One with a default is left to it: what comes before is still a call.
+                if ClangJson.has(parameter, "init") {
+                    skipped.append("\(target): its parameter '\(name)' is \(reason), so it is bound only with its default")
+                    break
+                }
+
+                skipped.append("\(target): its parameter '\(name)' is \(reason)")
+                return []
+            }
+
+            parameters.append((name, parameterType, ClangJson.has(parameter, "init")))
+            index += 1
+        }
+
+        var result = CppType(isVoid: true)
+        let functionType = ClangJson.string(ClangJson.get(node, "type"), "qualType") ?? ""
+        if call != .Constructor {
+            let returned = CppModel.resultSpelling(functionType)
+            // The declared result, through its alias where clang names one.
+            result = returned.map { spelling($0, scope, 0) } ?? CppType.no("a function")
+            if result.reason != none, let desugared = ClangJson.string(ClangJson.get(node, "type"), "desugaredQualType"), let plain = CppModel.resultSpelling(desugared) {
+                result = spelling(plain, scope, 0)
+            }
+
+            if let reason = result.reason {
+                skipped.append("\(target): it returns \(reason)")
+                return []
+            }
+        }
+
+        let noexcept = functionType.contains("noexcept")
+        var first = -1
+        for i in 0..<parameters.count {
+            if parameters[i].2 {
+                first = i
+                break
+            }
+        }
+
+        var made: CppCallable[>..] = []
+        var count = first < 0 ? parameters.count : first
+        while count <= parameters.count {
+            var taken: (String, CppType)[>..] = []
+            for i in 0..<count {
+                taken.append((parameters[i].0, parameters[i].1))
+            }
+
+            made.append(CppCallable(call: call, target: target, sableName: sableName, parameters: taken, result: result, noExcept: noexcept, owner: owner))
+            count += 1
+        }
+
+        return made
+    }
+
+    static var emptyNode: ClangNode => ClangJson.parse("{}")!
+
+    /// What a function type returns, by clang's spelling of it: 'const Vec3 &(int) const'.
+    static fn resultSpelling(_ functionType: String) -> String? {
+        var depth = 0
+        for i in 0..<functionType.utf8Count {
+            let c = functionType.utf8[i]
+            if c == 0x3C {
+                depth += 1
+            } else if c == 0x3E {
+                depth -= 1
+            } else if c == 0x28 && depth == 0 {
+                let result = functionType.slice(from: 0, to: i).trimmed()
+                return result.isEmpty ? none : result
+            }
+        }
+
+        return none
+    }
+
+    fn emitClass(_ info: CppClassInfo, _ externs: TextBuilder) -> String {
+        let name = info.sableName
+        let q = info.qualified
+        let isCounted = counted(info)
+        let isAbstract = !pure(info.node, info.scope).isEmpty
+        let body = TextBuilder()
+        body.append("""
+
+            /// C++'s `\(q)`, by the address of the object.\(isCounted ? " It is counted: this holds one count of it." : "")
+            public final class \(name) {
+                /// The C++ object's address.
+                public let handle: RawPtr<Opaque>
+                let owned: Bool
+
+                init(handle: RawPtr<Opaque>, owned: Bool) {
+                    self.handle = handle
+                    self.owned = owned
+                }
+
+                static fn wrapping(_ handle: RawPtr<Opaque>, _ owned: Bool) -> \(name)? {
+                    if handle.isNull {
+                        return none
+                    }
+                    return \(name)(handle: handle, owned: owned)
+                }
+
+            """)
+
+        // How the object goes: deleted, or its count given back.
+        let members = ClangJson.objects(info.node, "inner")
+        var access = ClangJson.string(info.node, "tagUsed") == "struct"
+        var visible: ClangNode[>..] = []
+        var visibleIds = Set<String>()
+        for member in members {
+            if ClangJson.kind(member) == "AccessSpecDecl" {
+                access = ClangJson.string(member, "access") == "public"
+            } else if access && !ClangJson.has(member, "isImplicit") {
+                visible.append(member)
+                _ = visibleIds.insert(ClangJson.id(member))
+            }
+        }
+
+        var destructor: ClangNode? = none
+        for m in members {
+            if ClangJson.kind(m) == "CXXDestructorDecl" && !ClangJson.has(m, "isImplicit") {
+                destructor = m
+                break
+            }
+        }
+
+        var deletable = true
+        if let found = destructor {
+            deletable = visibleIds.contains(ClangJson.id(found)) && !ClangJson.has(found, "explicitlyDeleted")
+        }
+
+        if isCounted || deletable {
+            let symbol = self.symbol(q + "_destroy")
+            shim.append("\nextern \"C\" void \(symbol)(void *self) { \(isCounted ? "static_cast<\(q) *>(self)->Release();" : "delete static_cast<\(q) *>(self);") }\n")
+            externs.append("\n@extern(\"c\", \"\(symbol)\")\nunsafe fn \(symbol)(_ self_: RawPtr<Opaque>)\n")
+            body.append("\n    deinit {\n        if owned {\n            unsafe {\n                \(symbol)(handle)\n            }\n        }\n    }\n")
+        }
+
+        var signatures = Set<String>()
+        var constructors: ClangNode[>..] = []
+        for m in visible {
+            if ClangJson.kind(m) == "CXXConstructorDecl" && !ClangJson.has(m, "explicitlyDeleted") {
+                constructors.append(m)
+            }
+        }
+
+        if isAbstract {
+            if !constructors.isEmpty {
+                skipped.append("\(q)'s constructors: it is abstract")
+            }
+        } else {
+            for constructor in constructors {
+                var parameters: ClangNode[>..] = []
+                for p in ClangJson.objects(constructor, "inner") {
+                    if ClangJson.kind(p) == "ParmVarDecl" {
+                        parameters.append(p)
+                    }
+                }
+
+                // A copy or a move is what Sable's references are for.
+                if parameters.count == 1 {
+                    let only = type(ClangJson.get(parameters[0], "type") ?? CppModel.emptyNode, q)
+                    if let same = only.classInfo, only.form != .Pointer, same.qualified == info.qualified {
+                        continue
+                    }
+                }
+
+                for callable in overloads(.Constructor, q, "init", constructor, q, info) {
+                    body.append(emitCallable(callable, &signatures, externs, "    "))
+                }
+            }
+
+            let declaresOne = members.contains(where: { ClangJson.kind($0) == "CXXConstructorDecl" && !ClangJson.has($0, "isImplicit") })
+            if !declaresOne && ClangJson.has(ClangJson.get(ClangJson.get(info.node, "definitionData"), "defaultCtor"), "exists") {
+                body.append(emitCallable(CppCallable(call: .Constructor, target: q, sableName: "init", parameters: [], result: CppType(isVoid: true), noExcept: false, owner: info), &signatures, externs, "    "))
+            }
+        }
+
+        for method in visible {
+            if ClangJson.kind(method) != "CXXMethodDecl" {
+                continue
+            }
+
+            let methodName = ClangJson.string(method, "name") ?? ""
+            // A count is the Sable object's to keep: AddRef and Release are not for its callers.
+            if methodName.hasPrefix("operator") || ClangJson.has(method, "explicitlyDeleted") || ClangJson.has(method, "variadic") || (isCounted && (methodName == "AddRef" || methodName == "Release")) {
+                continue
+            }
+
+            let isStatic = ClangJson.string(method, "storageClass") == "static"
+            let lowered = CppBindgen.lower(methodName)
+            let sableName = lowered == "handle" || lowered == "owned" || lowered == "wrapping" ? lowered + "_" : lowered
+            for callable in overloads(isStatic ? .Static : .Method, "\(q)::\(methodName)", sableName, method, q, info) {
+                body.append(emitCallable(callable, &signatures, externs, "    "))
+            }
+        }
+
+        // Static data: read and written through functions.
+        for variable in visible {
+            if ClangJson.kind(variable) != "VarDecl" || ClangJson.string(variable, "storageClass") != "static" {
+                continue
+            }
+
+            let variableName = ClangJson.string(variable, "name") ?? ""
+            var variableType = type(ClangJson.get(variable, "type") ?? CppModel.emptyNode, q)
+            if variableType.reason != none || variableType.isString || variableType.element != none || variableType.isCString {
+                skipped.append("\(q)::\(variableName): it is \(variableType.reason ?? "a string or array, which is copied")")
+                continue
+            }
+
+            // An object is the library's: it is named where it is, not copied, nor assigned to.
+            if variableType.classInfo != none && variableType.form == .Value {
+                variableType.form = .Reference
+            }
+
+            let readSymbol = symbol("\(q)_get_\(variableName)")
+            let (cResult, sableC) = cResultOf(variableType)
+            shim.append("\nextern \"C\" \(cResult) \(readSymbol)() { return \(returnConversion(variableType, "\(q)::\(variableName)")); }\n")
+            externs.append("\n@extern(\"c\", \"\(readSymbol)\")\nfn \(readSymbol)() -> \(sableC)\n")
+            body.append("\n    /// `\(q)::\(variableName)`.\n    public static fn \(CppBindgen.lower(variableName))() -> \(CppModel.sableType(variableType)) {\n        unsafe {\n            return \(sableResult(variableType, "\(readSymbol)()"))\n        }\n    }\n")
+
+            let qualType = ClangJson.string(ClangJson.get(variable, "type"), "qualType") ?? ""
+            if (qualType.hasPrefix("const ") && variableType.form != .Pointer) || variableType.form == .Reference {
+                continue
+            }
+
+            let writeSymbol = symbol("\(q)_set_\(variableName)")
+            let (cParameter, sableParameter) = CppModel.cParameters(variableType, "value")[0]
+            shim.append("\nextern \"C\" void \(writeSymbol)(\(cParameter)) { \(q)::\(variableName) = \(CppModel.argument(variableType, "value")); }\n")
+            externs.append("\n@extern(\"c\", \"\(writeSymbol)\")\nunsafe fn \(writeSymbol)(\(sableParameter))\n")
+            let firstEnd = Bindgen.scalarEnd(variableName, 0)
+            let setter = "set" + variableName.slice(from: 0, to: firstEnd).uppercased() + variableName.slice(from: firstEnd, to: variableName.utf8Count)
+            body.append("\n    /// `\(q)::\(variableName) = value`.\n    public static fn \(Bindgen.identifier(setter))(_ value: \(CppModel.sableType(variableType))) {\n        unsafe {\n            \(writeSymbol)(\(CppModel.sableArgument(variableType, "value")))\n        }\n    }\n")
+        }
+
+        // A base, by the same object: what a function taking the base is given.
+        for based in publicBases(info) {
+            if !based.bound {
+                continue
+            }
+
+            let symbol = self.symbol("\(q)_as_\(based.qualified)")
+            let countedBase = counted(based)
+            shim.append("\nextern \"C\" void *\(symbol)(void *self) { return \(countedBase ? "sbRetained" : "sbPointer")(static_cast<\(based.qualified) *>(static_cast<\(q) *>(self))); }\n")
+            externs.append("\n@extern(\"c\", \"\(symbol)\")\nunsafe fn \(symbol)(_ self_: RawPtr<Opaque>) -> RawPtr<Opaque>\n")
+            body.append("\n    /// This object as its base `\(based.qualified)`\(countedBase ? "" : ", for as long as this is here").\n    public var as\(based.sableName): \(based.sableName) {\n        get {\n            unsafe {\n                return \(based.sableName)(handle: \(symbol)(handle), owned: \(countedBase ? "true" : "false"))\n            }\n        }\n    }\n")
+        }
+
+        body.append("}\n")
+        return body.build()
+    }
+
+    // -- One function -----------------------------------------------
+
+    static fn cParameters(_ type: CppType, _ name: String) -> (String, String)[>..] {
+        if let arithmetic = type.arithmetic {
+            return [("\(arithmetic) \(name)", "_ \(name): \(type.sable ?? "")")]
+        }
+
+        if let info = type.enumInfo {
+            return [("\(info.underlying) \(name)", "_ \(name): \(CppModel.enumBase(info.underlying))")]
+        }
+
+        if type.classInfo != none {
+            return [("void *\(name)", "_ \(name): RawPtr<Opaque>")]
+        }
+
+        if type.isCString {
+            return [("const char *\(name)", "_ \(name): RawPtr<CChar>")]
+        }
+
+        if type.isString {
+            return [("const char *\(name)", "_ \(name): RawPtr<CChar>"), ("size_t \(name)Count", "_ \(name)Count: CSize")]
+        }
+
+        let element = type.element!
+        return [("const \(element.arithmetic) *\(name)", "_ \(name): RawPtr<\(element.sable)>"), ("size_t \(name)Count", "_ \(name)Count: CSize")]
+    }
+
+    /// The C++ argument the shim makes of what C gave it.
+    static fn argument(_ type: CppType, _ name: String) -> String {
+        if type.arithmetic != none || type.isCString {
+            return name
+        }
+
+        if let info = type.enumInfo {
+            return "static_cast<\(info.qualified)>(\(name))"
+        }
+
+        if let c = type.classInfo {
+            return type.form == .Pointer ? "static_cast<\(c.qualified) *>(\(name))" : "*static_cast<\(c.qualified) *>(\(name))"
+        }
+
+        if type.isString {
+            return "std::string(\(name), \(name)Count)"
+        }
+
+        return "std::vector<\(type.element!.arithmetic)>(\(name), \(name) + \(name)Count)"
+    }
+
+    fn cResultOf(_ type: CppType) -> (String, String) {
+        if type.isVoid {
+            return ("void", "()")
+        }
+
+        if let arithmetic = type.arithmetic {
+            return (arithmetic, type.sable ?? "")
+        }
+
+        if let info = type.enumInfo {
+            return (info.underlying, CppModel.enumBase(info.underlying))
+        }
+
+        if type.classInfo != none {
+            return ("void *", "RawPtr<Opaque>")
+        }
+
+        return ("\(symbolPrefix)_buffer", "CppBuffer")
+    }
+
+    /// What the shim returns of what C++ gave.
+    fn returnConversion(_ type: CppType, _ call: String) -> String {
+        if type.arithmetic != none || type.isVoid {
+            return call
+        }
+
+        if let info = type.enumInfo {
+            return "static_cast<\(info.underlying)>(\(call))"
+        }
+
+        if let c = type.classInfo {
+            let isCounted = counted(c)
+            return match type.form {
+                case .Value     => isCounted ? "sbRetained(new \(c.qualified)(\(call)))" : "static_cast<void *>(new \(c.qualified)(\(call)))"
+                case .Reference => isCounted ? "sbRetained(&(\(call)))" : "sbPointer(&(\(call)))"
+                case .Pointer   => isCounted ? "sbRetained(\(call))" : "sbPointer(\(call))"
+            }
+        }
+
+        if type.isCString {
+            return "sbBuffer(std::string(\(call)))"
+        }
+
+        return "sbBuffer(\(call))"
+    }
+
+    static fn sableType(_ type: CppType) -> String {
+        if type.isVoid {
+            return "()"
+        }
+
+        if type.arithmetic != none {
+            return type.sable ?? ""
+        }
+
+        if let info = type.enumInfo {
+            return info.sableName
+        }
+
+        if let c = type.classInfo {
+            return type.form == .Pointer ? c.sableName + "?" : c.sableName
+        }
+
+        if type.isString || type.isCString {
+            return "String"
+        }
+
+        return "\(type.element!.sable)[>..]"
+    }
+
+    static fn sableParameterType(_ type: CppType) -> String {
+        if let element = type.element {
+            return "\(element.sable)[:]"
+        }
+
+        return CppModel.sableType(type)
+    }
+
+    /// What a Sable parameter is passed to the shim as, once 'with' blocks have given its pointer.
+    static fn sableArgument(_ type: CppType, _ name: String) -> String {
+        if type.arithmetic != none {
+            return name
+        }
+
+        if let info = type.enumInfo {
+            return "\(name) as \(CppModel.enumBase(info.underlying))"
+        }
+
+        if type.classInfo != none {
+            return type.form == .Pointer ? "\(name)?.handle ?? RawPtr<Opaque>.null" : "\(name).handle"
+        }
+
+        if type.isCString {
+            return "\(name)C.pointer"
+        }
+
+        if type.isString {
+            return "\(name)C.pointer, CSize(\(name).utf8Count)"
+        }
+
+        return "\(name)P, CSize(\(name).count)"
+    }
+
+    fn sableResult(_ type: CppType, _ raw: String) -> String {
+        if type.isVoid || type.arithmetic != none {
+            return raw
+        }
+
+        if let info = type.enumInfo {
+            return "(\(raw) as \(info.sableName))"
+        }
+
+        if let c = type.classInfo {
+            let owned = type.form == .Value || counted(c) ? "true" : "false"
+            return type.form == .Pointer ? "\(c.sableName).wrapping(\(raw), \(owned))" : "\(c.sableName)(handle: \(raw), owned: \(owned))"
+        }
+
+        if type.isString || type.isCString {
+            return "cppString(\(raw))"
+        }
+
+        return "cppArray(\(raw), \(type.element!.sable).self)"
+    }
+
+    fn emitCallable(_ callable: CppCallable, _ signatures: inout Set<String>, _ externs: TextBuilder, _ indent: String) -> String {
+        var parameters: (String, CppType)[>..] = []
+        for (given, parameterType) in callable.parameters {
+            let n = Bindgen.identifier(given)
+            parameters.append((n == "handle" || n == "owned" || n == "self" ? n + "_" : n, parameterType))
+        }
+
+        // Two C++ overloads Sable would see as one: the first is bound.
+        var same: String[>..] = []
+        var shown: String[>..] = []
+        for (_, parameterType) in parameters {
+            same.append(CppModel.same(CppModel.sableParameterType(parameterType)))
+            shown.append(CppModel.sableParameterType(parameterType))
+        }
+
+        let signature = "\(callable.call == .Static ? "static " : "")\(callable.sableName)(\(same.joined(separator: ",")))"
+        if !signatures.insert(signature) {
+            skipped.append("\(callable.target)(\(shown.joined(separator: ", "))): Sable would see it as another overload")
+            return ""
+        }
+
+        let mayThrow = exceptions && !callable.noExcept
+        let symbol = self.symbol(callable.target + (callable.call == .Constructor ? "_new" : ""))
+        var cParameters: String[>..] = []
+        var sableParameters: String[>..] = []
+        if callable.call == .Method {
+            cParameters.append("void *self")
+            sableParameters.append("_ self_: RawPtr<Opaque>")
+        }
+
+        for (name, parameterType) in parameters {
+            for (c, s) in CppModel.cParameters(parameterType, name) {
+                cParameters.append(c)
+                sableParameters.append(s)
+            }
+        }
+
+        if mayThrow {
+            cParameters.append("char **sbError")
+            sableParameters.append("_ error: RawPtr<RawPtr<CChar>>")
+        }
+
+        var argumentList: String[>..] = []
+        for (name, parameterType) in parameters {
+            argumentList.append(CppModel.argument(parameterType, name))
+        }
+
+        let arguments = argumentList.joined(separator: ", ")
+        let owner = callable.owner?.qualified ?? ""
+        var call = "\(callable.target)(\(arguments))"
+        if callable.call == .Constructor {
+            call = "new \(owner)(\(arguments))"
+        } else if callable.call == .Method {
+            var member = callable.target
+            if let cut = callable.target.lastRange(of: "::") {
+                member = callable.target.slice(from: cut.lowerBound.utf8Offset + 2, to: callable.target.utf8Count)
+            }
+
+            call = "static_cast<\(owner) *>(self)->\(member)(\(arguments))"
+        }
+
+        let result = callable.call == .Constructor ? CppType(classInfo: callable.owner, form: .Pointer) : callable.result
+        let (cResult, sableC) = cResultOf(result)
+        let statement = callable.call == .Constructor
+            ? "return \(counted(callable.owner!) ? "sbRetained" : "static_cast<void *>")(\(call));"
+            : result.isVoid ? "\(call);" : "return \(returnConversion(result, call));"
+        shim.append("\nextern \"C\" \(cResult) \(symbol)(\(cParameters.joined(separator: ", "))) {\n")
+        if mayThrow {
+            shim.append("    try {\n        \(statement)\n    } catch (const std::exception &e) {\n        *sbError = sbMessage(e.what());\n    } catch (...) {\n        *sbError = sbMessage(\"a C++ exception that is not a std::exception\");\n    }\n")
+            if !result.isVoid {
+                shim.append("    return {};\n")
+            }
+        } else {
+            shim.append("    \(statement)\n")
+        }
+
+        shim.append("}\n")
+
+        let isUnsafe = sableParameters.contains(where: { $0.contains("RawPtr") })
+        externs.append("\n@extern(\"c\", \"\(symbol)\")\n\(isUnsafe ? "unsafe " : "")fn \(symbol)(\(sableParameters.joined(separator: ", ")))\(result.isVoid ? "" : " -> \(sableC)")\n")
+
+        // The Sable side: the call, inside what lends its strings' and arrays' pointers.
+        var callArguments: String[>..] = []
+        if callable.call == .Method {
+            callArguments.append("handle")
+        }
+
+        for (name, parameterType) in parameters {
+            callArguments.append(CppModel.sableArgument(parameterType, name))
+        }
+
+        if mayThrow {
+            callArguments.append("cppError")
+        }
+
+        let raw = "\(symbol)(\(callArguments.joined(separator: ", ")))"
+        var lends: (String, CppType)[>..] = []
+        for (name, parameterType) in parameters {
+            if parameterType.isString || parameterType.isCString || parameterType.element != none {
+                lends.append((name, parameterType))
+            }
+        }
+
+        let resultType: String? = callable.call == .Constructor ? none : CppModel.sableType(result)
+        let declared = callable.call == .Constructor ? "public init" : callable.call == .Static ? "public static fn \(callable.sableName)" : "public fn \(callable.sableName)"
+        var parameterList: String[>..] = []
+        for (name, parameterType) in parameters {
+            parameterList.append("_ \(name): \(CppModel.sableParameterType(parameterType))")
+        }
+
+        let text = TextBuilder()
+        text.append("\n\(indent)/// `\(callable.target)`.\n")
+        let returns = resultType == none || resultType == "()" ? "" : " -> \(resultType!)"
+        text.append("\(indent)\(declared)(\(parameterList.joined(separator: ", ")))\(mayThrow ? " throws(CppError)" : "")\(returns) {\n")
+
+        // The innermost: the call, in an unsafe block, returning what C gave.
+        var inner = result.isVoid ? "unsafe {\n    \(raw)\n}" : "unsafe {\n    return \(raw)\n}"
+        var l = lends.count - 1
+        while l >= 0 {
+            let (name, lentType) = lends[l]
+            let lent = lentType.element != none ? "\(name)P" : "\(name)C"
+            let lentSable = lentType.element.map { "RawPtr<\($0.sable)>" } ?? "CStr"
+            let with = lentType.element != none ? "withPointer" : "withCString"
+            inner = "\(result.isVoid ? "" : "return ")\(name).\(with) { (\(lent): \(lentSable)) -> \(sableC) in\n\(CppModel.indented(inner, "    "))\n}"
+            l -= 1
+        }
+
+        var produced = ""
+        if mayThrow {
+            produced = "try cppCall { (cppError: RawPtr<RawPtr<CChar>>) -> \(sableC) in\n\(CppModel.indented(inner, "    "))\n}"
+        } else if !lends.isEmpty {
+            produced = inner.hasPrefix("return ") ? inner.slice(from: 7, to: inner.utf8Count) : inner
+        }
+
+        var lines = ""
+        if callable.call == .Constructor {
+            lines = produced.isEmpty ? "unsafe {\n    handle = \(raw)\n}\nowned = true" : "handle = \(produced)\nowned = true"
+        } else if produced.isEmpty {
+            lines = result.isVoid ? "unsafe {\n    \(raw)\n}" : "unsafe {\n    return \(sableResult(result, raw))\n}"
+        } else if result.isVoid {
+            lines = produced
+        } else {
+            lines = "let raw = \(produced)\nreturn \(sableResult(result, "raw"))"
+        }
+
+        text.append(CppModel.indented(lines, indent + "    "))
+        text.append("\n")
+        text.append("\(indent)}\n")
+        return text.build()
+    }
+
+    static fn indented(_ text: String, _ by: String) -> String {
+        var lines: String[>..] = []
+        for line in text.split(separator: '\n') {
+            lines.append(line.isEmpty ? line : by + line)
+        }
+
+        return lines.joined(separator: "\n")
+    }
+}

@@ -1,0 +1,714 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Binder.cs, effects: 'throws' and 'async' (700-1290):
+// the effects state saved around a body (SaveEffects, RestoreEffects),
+// what a throwing or waiting call marks (MarkThrows, MarkAsync), what a
+// 'rethrows' body may let out (FitsRethrownAlso, RethrownBy,
+// PassesOwnParameter, the rethrow sources), whether an error fits what the
+// function declares (CheckErrorFits, ConvertsFrom), 'try' (BindTry,
+// BindCatchBody, BindCatchValue), 'do' and its catches (BindDo,
+// CheckUncaught); 'throw' (BindThrow, BindThrowExpression, BindThrowCore,
+// 1485-1539); and from src/Sable.Symbols/Binder.Generators.cs, 'defer'
+// and 'yield' (BindDefer, BindYield, BindYieldInPlace).
+
+import Compiler.Syntax
+import Sable.Syntax
+
+/// What a body's effects are, saved around anything with its own (the C#'s
+/// Effects record).
+struct Effects {
+    let thrown: TypeSymbol?
+    let rethrowing: Bool
+    let isAsync: Bool
+    let tryDepth: Int
+    let awaitDepth: Int
+    let catchDepth: Int
+    let threw: Bool
+}
+
+extension SemanticModel {
+    /// The name of a subscript's 'modify''s hidden last parameter: what the
+    /// caller does with the value where it is.
+    static var yieldParameterName: String => "$yield"
+
+    /// Whether an accessor function is a subscript's 'modify'.
+    public static fn isModify(_ accessor: FunctionSymbol) -> Bool {
+        guard accessor.functionKind == .Accessor, let owner = accessor.containingSymbol as? FunctionSymbol else {
+            return false
+        }
+
+        return accessor.name == SyntaxFacts.modifyAccessorName && owner.functionKind == .Subscript
+    }
+
+    /// A 'modify' that yields the value in place, to its hidden last
+    /// parameter.
+    public static fn isYieldingModify(_ accessor: FunctionSymbol) -> Bool {
+        guard SemanticModel.isModify(accessor), let last = accessor.parameters.last else {
+            return false
+        }
+
+        return last.name == SemanticModel.yieldParameterName
+    }
+}
+
+extension Binder {
+    // -----------------------------------------------------------------------
+    // Effects: 'throws' and 'async'
+    // -----------------------------------------------------------------------
+
+    fn saveEffects() -> Effects {
+        return Effects(thrown: declaredThrows, rethrowing: rethrowing, isAsync: inAsyncContext, tryDepth: tryDepth, awaitDepth: awaitDepth, catchDepth: catchDepth, threw: threwInTry)
+    }
+
+    fn restoreEffects(_ saved: Effects) {
+        declaredThrows = saved.thrown
+        rethrowing = saved.rethrowing
+        inAsyncContext = saved.isAsync
+        tryDepth = saved.tryDepth
+        awaitDepth = saved.awaitDepth
+        catchDepth = saved.catchDepth
+        threwInTry = saved.threw
+    }
+
+    /// Records that the expression being bound can throw, and complains if
+    /// nothing marked it. The mark is lexical, as in Swift: 'try' covers
+    /// everything in the expression it is written on.
+    fn markThrows(_ span: TextSpan, _ what: String, _ given: TypeSymbol, viaParameter: Bool = false) {
+        // What the requirements in force make Never cannot throw: a loop
+        // over S, where S.Failure == Never, needs no 'try'.
+        if throwsNothing(given) {
+            return
+        }
+
+        // Said as what it is: over S, an 'S.Iter.Failure' is the S.Failure it
+        // must be.
+        let thrown = conversions.equivalence.canonical(given)
+
+        // 'rethrows(E)' lets E out too, from wherever it comes.
+        var fromParameter = viaParameter
+        if rethrowing && !fromParameter && fitsRethrownAlso(thrown) {
+            fromParameter = true
+        }
+
+        // In a 'rethrows' function the error has to come from one of the
+        // closures the caller handed over.
+        if rethrowing && !fromParameter && catchDepth == 0 {
+            error(.ERR_RethrowsThrowsItsOwn, span, "\(what) throws on its own, and a 'rethrows' function may only throw what one of its own closure parameters throws")
+
+            // The 'try' around it was not pointless, whatever else is wrong.
+            if tryDepth > 0 {
+                threwInTry = true
+            }
+
+            return
+        }
+
+        // One 'do' body may call several throwing functions. When they do not
+        // agree, what reaches the catches is the union of them.
+        thrownInBody = TypeBinder.errorUnion(thrownInBody, thrown)
+        threwOwnError = threwOwnError || !fromParameter
+
+        if tryDepth > 0 {
+            threwInTry = true
+            return
+        }
+
+        // A loop's 'next()' is marked by 'for try', which goes after 'for'.
+        if let loop = iterating {
+            let at = loop.awaitKeyword.map({ $0.span.start }) ?? loop.pattern.node.span.start
+            diagnosticBag.add(QuickFixes.missingTry(
+                SableDiagnostic.error(.ERR_MustUseTry, loop.sequence.node.span, "'\(loop.sequence.node.text.trimmed())' can throw '\(thrown.toDisplayString())' as it is gone through, so the loop needs 'for try'"),
+                TextSpan(start: at, length: 0)
+            ))
+            return
+        }
+
+        diagnosticBag.add(QuickFixes.missingTry(SableDiagnostic.error(.ERR_MustUseTry, span, "\(what) can throw, so the expression needs 'try'"), span))
+    }
+
+    /// True for an error type that has no values once the requirements in
+    /// force are read: Never.
+    fn throwsNothing(_ thrown: TypeSymbol) -> Bool {
+        if thrown.equals(core.never) {
+            return true
+        }
+
+        let canonical = conversions.equivalence.canonical(thrown)
+        if canonical.equals(core.never) {
+            return true
+        }
+
+        guard let structural = canonical as? StructuralUnionTypeSymbol else {
+            return false
+        }
+
+        for each in structural.cases {
+            if !conversions.equivalence.canonical(each).equals(core.never) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// True when what is thrown is all the enclosing 'rethrows(E)'
+    /// function's E — or nothing — so it may leave it.
+    fn fitsRethrownAlso(_ thrown: TypeSymbol) -> Bool {
+        guard let function = enclosingFunction(), let also = function.rethrownAlso else {
+            return false
+        }
+
+        let allowed = conversions.equivalence.canonical(also)
+        var allowedCases: TypeSymbol[>..] = [allowed]
+        if let allowedUnion = allowed as? StructuralUnionTypeSymbol {
+            allowedCases = allowedUnion.cases
+        }
+
+        let canonical = conversions.equivalence.canonical(thrown)
+        var cases: TypeSymbol[>..] = [canonical]
+        if let structural = canonical as? StructuralUnionTypeSymbol {
+            cases = structural.cases
+        }
+
+        for each in cases {
+            let one = conversions.equivalence.canonical(each)
+            if one.equals(core.never) {
+                continue
+            }
+
+            if !allowedCases.contains(where: { $0.equals(one) }) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// What a call to a 'rethrows' function actually throws: whatever the
+    /// throwing closures among its arguments throw, and nothing when none
+    /// of them do.
+    static fn rethrownBy(_ arguments: BoundExpression[>..]) -> TypeSymbol? {
+        var types: TypeSymbol[>..] = []
+        for argument in arguments {
+            types.append(argument.type)
+        }
+
+        return TypeBinder.rethrownType(types)
+    }
+
+    /// True when one of the throwing arguments is a parameter of the
+    /// function being bound, which is what lets one 'rethrows' function
+    /// pass its closure on to another.
+    fn passesOwnParameter(_ arguments: BoundExpression[>..]) -> Bool {
+        for argument in arguments {
+            if let function = argument.type as? FunctionTypeSymbol, function.thrownType != none, isRethrowSource(argument) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether an expression is one of the throwing closures a 'rethrows'
+    /// body is allowed to throw through: its own parameters, and the
+    /// locals that hold one.
+    fn isRethrowSource(_ expression: BoundExpression) -> Bool {
+        if let conversion = expression as? BoundConversion {
+            return isRethrowSource(conversion.operand)
+        }
+
+        if let access = expression as? BoundParameterAccess {
+            return rethrowSources.contains(where: { $0 === access.parameter })
+        }
+
+        if let access = expression as? BoundLocalAccess {
+            return rethrowSources.contains(where: { $0 === access.local })
+        }
+
+        return false
+    }
+
+    /// Notes that a name now holds a closure the body may rethrow from,
+    /// when the value it was given was one.
+    fn trackRethrowSource(_ name: Symbol, _ value: BoundExpression?) {
+        guard rethrowing, let given = value else {
+            return
+        }
+
+        // A binding that can be reassigned may end up holding any closure at
+        // all by the time it is called, so only one that cannot counts.
+        if !Binder.isStableBinding(name) {
+            return
+        }
+
+        if isRethrowSource(given) && !rethrowSources.contains(where: { $0 === name }) {
+            rethrowSources.append(name)
+        }
+    }
+
+    /// Seeds the sources with the parameters of a 'rethrows' function:
+    /// every one whose type is a throwing function, behind an optional or
+    /// not.
+    fn seedRethrowSources(_ function: FunctionSymbol) {
+        if !function.isRethrows {
+            return
+        }
+
+        for parameter in function.parameters {
+            var type = parameter.type
+            if let optional = type as? OptionalTypeSymbol {
+                type = optional.underlyingType
+            }
+
+            if let closure = type as? FunctionTypeSymbol, closure.thrownType != none, Binder.isStableBinding(parameter), !rethrowSources.contains(where: { $0 === parameter }) {
+                rethrowSources.append(parameter)
+            }
+        }
+    }
+
+    /// Records that the expression being bound suspends.
+    fn markAsync(_ span: TextSpan, _ what: String) {
+        if !inAsyncContext {
+            error(.ERR_AwaitOutsideAsync, span, "\(what) is async, and this is not an async context")
+            return
+        }
+
+        if awaitDepth == 0 {
+            error(.ERR_MustUseAwait, span, "\(what) is async, so the expression needs 'await'")
+        }
+    }
+
+    /// True when an error thrown here has somewhere to go.
+    fn canThrowHere() -> Bool {
+        return catchDepth > 0 || declaredThrows != none
+    }
+
+    /// Checks that an error leaving the function fits what it declares to
+    /// throw: as it is, or through a 'From' conformance (docs/03 §3.6).
+    /// Inside a 'do' the error goes to the catches instead, and bare
+    /// 'throws' erases every error to 'any Error', so neither is checked.
+    fn checkErrorFits(_ thrown: TypeSymbol, _ span: TextSpan, _ what: String) {
+        guard catchDepth == 0, let declared = declaredThrows, !declared.isError, !declared.equals(core.anyError) else {
+            return
+        }
+
+        var cases: TypeSymbol[>..] = [thrown]
+        if let structural = thrown as? StructuralUnionTypeSymbol {
+            cases = structural.cases
+        }
+
+        for each in cases {
+            if each.isError || each.equals(core.never) || conversions.classify(each, declared, false) != none || convertsFrom(declared, each) {
+                continue
+            }
+
+            let target = declared.toDisplayString()
+            let source = each.toDisplayString()
+            error(.ERR_ErrorTypeDoesNotFit, span, "\(what) throws '\(source)', and this function throws '\(target)'; add 'extension \(target): From<\(source)>', or catch it")
+            return
+        }
+    }
+
+    /// True when 'target' declares 'From<source>'.
+    fn convertsFrom(_ target: TypeSymbol, _ source: TypeSymbol) -> Bool {
+        guard let named = target as? NamedTypeSymbol else {
+            return false
+        }
+
+        for base in named.originalDefinition.baseTypes {
+            if let conformance = base as? NamedTypeSymbol, conformance.isConstructed, conformance.originalDefinition === core.from, conformance.typeArguments[0].equals(source) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // -----------------------------------------------------------------------
+    // 'try'
+    // -----------------------------------------------------------------------
+
+    fn bindTry(_ syntax: TryExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        let node = syntax.node
+        var kind: TryKind = syntax.catchBody == none ? .Propagate : .Fallback
+        let mark = syntax.questionOrBangToken?.kind
+        if mark == SableKind.QuestionToken.raw {
+            kind = .Optional
+        } else if mark == SableKind.BangToken.raw {
+            kind = .Force
+        }
+
+        // 'try? e' is an optional, so the operand is not the context's type.
+        let inner = kind == .Optional ? none : expectedType
+
+        let outerThrew = threwInTry
+        let outerThrown = thrownInBody
+        threwInTry = false
+        thrownInBody = none
+        tryDepth += 1
+
+        let value = bindExpression(syntax.expression, expectedType: inner)
+
+        tryDepth -= 1
+        let threw = threwInTry
+        let operandThrown = thrownInBody
+        threwInTry = outerThrew || (threw && tryDepth > 0)
+
+        // What this body can throw is what can actually leave it. 'try?',
+        // 'try!' and 'try e catch { }' all settle the error here, so only a
+        // plain 'try' adds to it.
+        thrownInBody = kind == .Propagate ? TypeBinder.errorUnion(outerThrown, operandThrown) : outerThrown
+
+        if !threw && !value.hasError {
+            diagnosticBag.add(SableDiagnostic.warning(.WRN_NothingThrowsHere, syntax.tryKeyword.span, "nothing in this expression can throw"))
+        }
+
+        if kind == .Optional {
+            let result = BoundTry(node, OptionalTypeSymbol(value.type), value, kind, none)
+            record(node, result)
+            return result
+        }
+
+        if kind == .Force {
+            let result = BoundTry(node, value.type, value, kind, none)
+            record(node, result)
+            return result
+        }
+
+        if kind == .Fallback {
+            let caught = bindCatchBody(syntax.catchBody!, value.type, operandThrown ?? declaredThrows)
+            let result = BoundTry(node, value.type, value, kind, caught.1)
+            result.errorLocal = catchError
+            result.fallbackBody = caught.0
+            record(node, result)
+            return result
+        }
+
+        if threw && !canThrowHere() {
+            error(.ERR_ThrowsNotDeclared, node.span, "this error has nowhere to go: declare 'throws', catch it, or use 'try?'")
+        } else if let thrown = operandThrown {
+            checkErrorFits(thrown, node.span, "this expression")
+        }
+
+        let result = BoundTry(node, value.type, value, kind, none)
+        record(node, result)
+        return result
+    }
+
+    /// Binds the value an inline 'catch' supplies, with the 'error' it
+    /// binds implicitly (SYNTAX.md §18).
+    fn bindCatchBody(_ body: SyntaxNode, _ expected: TypeSymbol, _ thrown: TypeSymbol?) -> (BoundBlock?, BoundExpression) {
+        pushScope()
+
+        var given: TypeSymbol = core.anyError
+        if let known = thrown {
+            given = known
+        }
+
+        let errorType = given
+        let caught = LocalSymbol("error", containingSymbol, body, false)
+        caught.typeResolver = { errorType }
+        declare("error", caught)
+        catchError = caught
+
+        let result = bindCatchValue(body, expected)
+        popScope()
+        return result
+    }
+
+    fn bindCatchValue(_ body: SyntaxNode, _ expected: TypeSymbol) -> (BoundBlock?, BoundExpression) {
+        if let expression = ExpressionSyntax.cast(body) {
+            return (none, convert(bindExpression(expression, expectedType: expected), expected, expression.node))
+        }
+
+        guard let block = BlockSyntax.cast(body) else {
+            return (none, BoundError(body))
+        }
+
+        // The block's value is what its last expression statement produces,
+        // which is how the spec writes it. The statements before it run
+        // first, so they are kept as the catch's body.
+        let saved = saveEffects()
+        catchDepth += 1
+
+        pushScope()
+        var statements: BoundStatement[>..] = []
+        var value: BoundExpression? = none
+        let count = block.statements.count
+        for (i, statement) in block.statements.enumerated() {
+            if i == count - 1, let last = ExpressionStatementSyntax.cast(statement.node) {
+                value = convert(bindExpression(last.expression, expectedType: expected), expected, last.expression.node)
+                continue
+            }
+
+            statements.append(bindStatement(statement))
+        }
+
+        var declared: LocalSymbol[>..] = []
+        for symbol in locals[locals.count - 1].symbols {
+            if let local = symbol as? LocalSymbol {
+                declared.append(local)
+            }
+        }
+
+        popScope()
+        restoreEffects(saved)
+
+        let prelude = BoundBlock(block.node, declared, statements)
+        if let found = value {
+            return (prelude, found)
+        }
+
+        error(.ERR_CannotInferType, block.node.span, "this 'catch' has to end in a value of type '\(expected.toDisplayString())'")
+        return (prelude, BoundError(block.node))
+    }
+
+    // -----------------------------------------------------------------------
+    // 'do'
+    // -----------------------------------------------------------------------
+
+    fn bindDo(_ statement: DoStatementSyntax) -> BoundStatement {
+        let saved = saveEffects()
+        let savedThrown = thrownInBody
+        let savedOwn = threwOwnError
+        if statement.catches.count > 0 {
+            catchDepth += 1
+        }
+
+        thrownInBody = none
+        threwOwnError = false
+
+        let body = bindBlock(statement.body)
+
+        // The catches match what the body can actually throw; failing that,
+        // what the enclosing function declares; failing that, anything.
+        let thrownByBody = thrownInBody
+        let threwOwn = threwOwnError
+        var errorType: TypeSymbol = core.anyError
+        if let known = thrownByBody {
+            errorType = known
+        } else if let declared = declaredThrows {
+            errorType = declared
+        }
+
+        restoreEffects(saved)
+        thrownInBody = savedThrown
+        threwOwnError = savedOwn
+        var catches: BoundCatch[>..] = []
+
+        for clause in statement.catches {
+            pushScope()
+
+            var pattern: BoundPattern? = none
+            if let written = clause.pattern {
+                pattern = bindPattern(written, errorType)
+            }
+
+            // A bare 'catch' binds the error as 'error', per SYNTAX.md §18.
+            var errorLocal: LocalSymbol? = none
+            if pattern == none {
+                let caught = LocalSymbol("error", containingSymbol, clause.node, false)
+                let resolved = errorType
+                caught.typeResolver = { resolved }
+                declare("error", caught)
+                errorLocal = caught
+            }
+
+            var guardExpression: BoundExpression? = none
+            if let clauseWhere = clause.whereClause {
+                guardExpression = convert(bindExpression(clauseWhere.condition, expectedType: core.bool), core.bool, clauseWhere.condition.node)
+            }
+
+            let clauseBody = bindBlock(clause.body)
+            popScope()
+
+            catches.append(BoundCatch(clause.node, pattern, guardExpression, clauseBody, errorLocal))
+        }
+
+        if let thrown = thrownByBody, statement.catches.count > 0 {
+            checkUncaught(statement, catches, thrown, threwOwn)
+        }
+
+        let result = BoundDo(statement.node, body, catches)
+        record(statement.node, result)
+        return result
+    }
+
+    /// Checks where an error goes when the catches of a 'do' do not take
+    /// every error its body throws: what they miss leaves the 'do', as in
+    /// Swift, and has to have somewhere to go like any other throw.
+    fn checkUncaught(_ statement: DoStatementSyntax, _ catches: BoundCatch[>..], _ thrown: TypeSymbol, _ threwOwn: Bool) {
+        if thrown.isError {
+            return
+        }
+
+        let checker = Exhaustiveness(core)
+        var rows: LoweredPattern[>..] = []
+        for clause in catches {
+            if clause.guardExpression != none {
+                continue
+            }
+
+            guard let pattern = clause.pattern else {
+                return
+            }
+
+            rows.append(checker.lower(pattern))
+        }
+
+        let missing = checker.missing(rows, thrown)
+        if missing.isEmpty || checker.gaveUp || checker.hasErrors {
+            return
+        }
+
+        // A wildcard as the witness means no unguarded catch matched anything
+        // in particular, which reads better said plainly.
+        var witness: String
+        if missing.count == 1 && missing[0] == "_" {
+            witness = "every error"
+        } else if missing.count == 1 {
+            witness = "'\(missing[0])'"
+        } else {
+            var shown: String[>..] = []
+            for each in missing {
+                if shown.count == 3 {
+                    break
+                }
+
+                shown.append(each)
+            }
+
+            witness = "'\(shown.joined(separator: "', '"))'" + (missing.count > 3 ? " and more" : "")
+        }
+
+        let span = statement.doKeyword.span
+
+        // What escapes is part of what this body throws, for an enclosing
+        // 'do' to match and a closure's type to claim.
+        thrownInBody = TypeBinder.errorUnion(thrownInBody, thrown)
+        threwOwnError = threwOwnError || threwOwn
+
+        if rethrowing && catchDepth == 0 {
+            if threwOwn {
+                error(.ERR_RethrowsThrowsItsOwn, span, "the catches do not cover \(witness), so that error leaves this 'do', and a 'rethrows' function may only throw what one of its own closure parameters throws")
+            }
+
+            return
+        }
+
+        if !canThrowHere() {
+            error(.ERR_ThrowsNotDeclared, span, "the catches do not cover \(witness), so that error has nowhere to go: add a catch for it, or declare 'throws'")
+            return
+        }
+
+        checkErrorFits(thrown, span, "this 'do', whose catches do not cover \(witness),")
+    }
+
+    // -----------------------------------------------------------------------
+    // 'throw'
+    // -----------------------------------------------------------------------
+
+    fn bindThrow(_ statement: ThrowStatementSyntax) -> BoundStatement {
+        let result = bindThrowCore(statement.node, statement.throwKeyword, statement.expression)
+        record(statement.node, result)
+        return result
+    }
+
+    /// 'throw e' where a value is wanted — a match arm, the right of '??' —
+    /// leaves as the statement does, so it gives no value: its type is
+    /// Never, which fits any type wanted there.
+    fn bindThrowExpression(_ syntax: ThrowExpressionSyntax) -> BoundExpression {
+        return BoundThrowExpression(syntax.node, core.never, bindThrowCore(syntax.node, syntax.throwKeyword, syntax.expression))
+    }
+
+    fn bindThrowCore(_ statement: SyntaxNode, _ throwKeyword: SyntaxToken, _ expression: ExpressionSyntax) -> BoundThrow {
+        let value = bindExpression(expression, expectedType: declaredThrows)
+        thrownInBody = TypeBinder.errorUnion(thrownInBody, value.type)
+        threwOwnError = true
+
+        let rethrownAlso = rethrowing && !value.hasError && fitsRethrownAlso(value.type)
+        if !value.hasError && canThrowHere() && !(rethrowing && catchDepth == 0) {
+            checkErrorFits(value.type, expression.node.span, "this")
+        }
+
+        if rethrowing && catchDepth == 0 && !rethrownAlso {
+            error(.ERR_RethrowsThrowsItsOwn, throwKeyword.span, "a 'rethrows' function may only throw what one of its own closure parameters throws")
+        } else if !canThrowHere() {
+            error(.ERR_ThrowsNotDeclared, throwKeyword.span, "this function does not declare 'throws', so it cannot throw")
+        }
+
+        return BoundThrow(statement, value)
+    }
+
+    // -----------------------------------------------------------------------
+    // 'defer' and 'yield'
+    // -----------------------------------------------------------------------
+
+    fn bindDefer(_ statement: DeferStatementSyntax) -> BoundStatement {
+        deferDepth += 1
+        let body = bindStatement(StatementSyntax.cast(statement.body.node)!)
+        deferDepth -= 1
+
+        let result = BoundDefer(statement.node, body)
+        record(statement.node, result)
+        return result
+    }
+
+    /// A generator's 'yield' gives its next element; a 'modify''s gives the
+    /// value in place.
+    fn bindYield(_ statement: YieldStatementSyntax) -> BoundStatement {
+        let node = statement.node
+        if generator == none, let modify = containingSymbol as? FunctionSymbol, SemanticModel.isYieldingModify(modify) {
+            return bindYieldInPlace(statement, modify)
+        }
+
+        guard let generating = generator else {
+            let message = notGenerator ?? "'yield' gives a generator's next element, and is written only in the body of one: a function, method, computed property or closure whose result is 'some Sequence<T>' or 'some Iterator<T>'"
+            error(.ERR_YieldOutsideGenerator, statement.yieldKeyword.span, message)
+            let result = BoundYield(node, bindExpression(statement.expression))
+            record(node, result)
+            return result
+        }
+
+        if deferDepth > 0 {
+            error(.ERR_YieldInDefer, statement.yieldKeyword.span, "a 'defer' body runs as its scope is left — when the generator finishes, or its iterator is dropped — and cannot give an element then")
+        }
+
+        let element = generating.bodyElement
+        let value = convert(bindExpression(statement.expression, expectedType: element), element, statement.expression.node)
+        let result = BoundYield(node, value)
+        record(node, result)
+        return result
+    }
+
+    /// 'yield &value' in a subscript's 'modify': the caller changes the
+    /// value where it is, then the body goes on. It is a call of what the
+    /// caller does, the modify's hidden last parameter, given the place.
+    fn bindYieldInPlace(_ statement: YieldStatementSyntax, _ modify: FunctionSymbol) -> BoundStatement {
+        let node = statement.node
+        let yielded = modify.parameters[modify.parameters.count - 1]
+        let valueType = (yielded.type as! FunctionTypeSymbol).parameterTypes[0]
+        let written = Binder.unparenthesised(statement.expression)
+        guard let passed = PrefixUnaryExpressionSyntax.cast(written.node), passed.operatorToken.kind == SableKind.AmpersandToken.raw else {
+            error(.ERR_InvalidModifyAccessor, statement.expression.node.span, "a 'modify' yields where the value is, for the caller to change: 'yield &value'")
+            let result = BoundYield(node, bindExpression(statement.expression))
+            record(node, result)
+            return result
+        }
+
+        let spine = Binder.spine(passed.operand)
+        Binder.addAll(&inoutSpine, spine)
+        let place = bindExpression(passed.operand, expectedType: valueType)
+        Binder.removeAll(&inoutSpine, spine)
+
+        checkWritableArgument(place, keyword: "inout")
+        if !place.hasError && !place.type.equals(valueType) {
+            error(.ERR_InvalidModifyAccessor, passed.operand.node.span, "a 'modify' yields a '\(valueType.toDisplayString())' where it is, to change, not '\(place.type.toDisplayString())'")
+        }
+
+        let call = BoundIndirectCall(node, core.void, BoundParameterAccess(node, yielded), [place])
+        let result = BoundExpressionStatement(node, call)
+        record(node, result)
+        return result
+    }
+}

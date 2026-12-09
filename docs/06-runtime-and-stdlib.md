@@ -203,7 +203,7 @@ accessors.
 
 - **Layout**: size, alignment and stride as the value is stored —
   natively LLVM's own numbers for the type the code uses, in the
-  interpreter `TypeLayout`'s (src/Sable.SIL/TypeLayout.cs), which the code
+  interpreter `TypeLayout`'s (compiler/src/SIL/TypeLayout.sb), which the code
   generator lays values out by; a test holds the two to agree for every kind.
   A class's are a reference's; its instance's are its object metadata's.
 - **Value witnesses**: copy, take (a move: every Sable value moves by its
@@ -277,7 +277,7 @@ against a type known only at run time (`sable_metadata_is_subtype`): the
 same type, a superclass by the chain `superclass_of` walks, or each protocol
 an existential's metadata names — read from its name, `any M.A & M.B`, as
 protocols are known by name across images — by `sable_type_conformance`.
-The interpreter models the same records (src/Sable.SIL/TypeMetadata.cs), so
+The interpreter models the same records (compiler/src/SIL/TypeMetadata.sb), so
 a program interpreted answers as the native one does.
 
 The runtime's profiles are §6.1's. The allocator's size classes reach 1 KB:
@@ -479,7 +479,7 @@ so it is held indirectly, and nothing is allocated on the heap for it.
 - The SIL inliner leaves unspecialised code alone: its opaque values are
   sized by its own metadata parameters. But an optimised build (`-O2`,
   `-O3`, `-Os`) first specialises it where the types are known (#297
-  stage 5, `Specialise` in src/Sable.SIL/Specialise.cs): a call passing
+  stage 5, `Specialise` in compiler/src/SIL/Specialise.sb): a call passing
   constant metadata and tables calls a copy of the function made for those
   types (`M.pick$specialised$Int`), with each opaque type the type it is,
   its views of a value the value, its metadata constants, a requirement
@@ -625,7 +625,7 @@ from an object's class and calls it (`$template$deinit$…`,
 `sable_register_generic_deinit`), which a class made at run time runs before
 its fields go. A class
 in a **hierarchy** — with a superclass, or one a program inherits from
-(src/Sable.SIL/SilGen.Hierarchies.cs) — is too: its superclass is made from
+(compiler/src/SIL/SilGenHierarchies.sb) — is too: its superclass is made from
 its own type arguments (`sil_superclass`, an accessor the class's shape
 names), and its vtable's slots are in the convention of the class that
 declares the method, so that a call through the base, whatever it knows of
@@ -764,7 +764,7 @@ tables a program makes, so a call that opens a Type makes, for every type
 of the program that conforms to `T`'s protocols, its table with its generic
 entries, its boxer when the result is erased, and its describer when the
 callee writes a value out; an instance of a generic type made at run time
-has its declaration's **template** tables (src/Sable.SIL/SilGen.Templates.cs),
+has its declaration's **template** tables (compiler/src/SIL/SilGenTemplates.sb),
 one per conformance for every instance, registered by the generic type's name
 as the image starts (`sable_register_template`): each entry reads the type arguments from `Self`'s metadata
 (`metadata_argument`), finds the tables the conformance requires of them in
@@ -822,7 +822,7 @@ instance whose arguments that says (`Sql<Order>`, for `Sql<T>: Repo<T>`).
 
 **A generic type without its type arguments** is a value too: `Stack.self` is
 a `GenericType` — its name, how many type arguments it takes, and a function
-that makes its metadata from theirs (src/Sable.SIL/SilGen.GenericTypes.cs) as
+that makes its metadata from theirs (compiler/src/SIL/SilGenGenericTypes.sb) as
 `Stack<T>.self` does in code compiled once, after asking whether each meets
 its constraints. The type arguments of a type are its metadata's, those of
 an existential of a generic protocol's instance too.
@@ -862,7 +862,7 @@ given where a conformance is required (`xs.map` of a `T[>..]`) has the
 template table of the extension that conforms it ("Arrays, slices and
 optionals", above); so has a structural union of errors, known by `|`, whose
 entries ask which case a value holds and call the case's own. **`Task<T>`** is one class whatever its
-result (src/Sable.SIL/SilGen.Tasks.cs): its body writes the result where the
+result (compiler/src/SIL/SilGenTasks.sb): its body writes the result where the
 task object keeps it, as its metadata lays it out.
 
 **What is compiled for each type in both modes, and why.** These are
@@ -981,7 +981,7 @@ each time they are described.
 
 `@reflectable(callable)` conforms a type to `Callable`, whose three
 requirements the compiler writes as it writes a derived member
-(src/Sable.Symbols/DerivedBodies.Callable.cs): one describes each of the
+(compiler/src/Symbols/DerivedBodiesCallable.sb): one describes each of the
 type's public initialisers, methods and operators (`CallableMember`: name,
 signature, parameter and result `Type`s), one calls the member of an index,
 and one the members whose call waits — the async ones, an actor's and the
@@ -1073,7 +1073,7 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
   (`sable_plugin_lookup`); each runtime variable it reads is read where the
   program's is, and the few a constant record points at (a string literal's
   metadata, the trivial types' value witnesses) are copied as it starts
-  (src/Sable.CodeGen/LlvmEmitter.Plugins.cs). So one allocator, one
+  (compiler/src/CodeGen/LlvmEmitterPlugins.sb). So one allocator, one
   executor and one set of registries serve both, and a value made on either
   side is freed on the other. Its types are its own: the program knows them
   by name, as it knows any image's (§6.2), and a plugin's globals — those of
@@ -1104,7 +1104,7 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
   registered, which its objects may need to be copied or destroyed, until an
   unload finds none. A rebuilt plugin is loaded again by its path,
   and its types are new ones.
-- *Measured* (Windows x64, `-O2` program, tests/Sable.CodeGen.Tests/PluginTests.cs):
+- *Measured* (Windows x64, `-O2` program, the C# compiler's PluginTests, at v0.9.3):
   a plugin of one class (216,064 bytes) or one struct (134,144) is mostly
   its copy of the standard library's code it uses. The program that loads
   them is 92,160 bytes built plainly and 507,904 with `--plugin-host`: the
@@ -2288,7 +2288,7 @@ its lanes);
 a wider vector is split across several. `SIMDMask<N>` is N Bools,
 `<N x i1>`, what comparisons give and `select` chooses by.
 
-Its members are the SIMD builtins (`simd_…`, `src/Sable.SIL/Simd.cs`),
+Its members are the SIMD builtins (`simd_…`, `compiler/src/SIL/Simd.sb`),
 whose signatures follow the vectors they are given and are checked where
 each is used. A lane-wise one is the scalar builtin of its name in every
 lane — `simd_add` on `@simd(I32, 4)` is `add_I32` four times — and means
@@ -2355,7 +2355,7 @@ several starts, at every position:
 
 Sable code is compiled for the processor's baseline (SSE2, NEON), and a
 function marked `@vectorised` for AVX2 and for AVX-512 (F, VL, BW and DQ) as
-well (`src/Sable.CodeGen/LlvmEmitter.Vectorised.cs`): its name is then a
+well (`compiler/src/CodeGen/LlvmEmitterVectorised.sb`): its name is then a
 function that calls the widest one this processor can run, which the runtime
 has asked it once (`sable_processor_known`). Array searches, sums and
 extremes are, a bit set's count, `softmax`, Adler-32, and XXH3's and XXH128's
@@ -2944,8 +2944,10 @@ in every program that uses a zone, and go stale with the compiler. So on
 Windows `find` reads `TZDIR`, then a `zoneinfo` directory beside the
 executable (a program that wants IANA zones ships one, as Python's
 `tzdata` and Go's `time/tzdata` do), and without either has UTC and fixed
-offsets only; `system()` is `TZ`'s zone, else UTC. ICU is where to go
-when that is not enough.
+offsets only. `system()` is `TZ`'s zone, else the rule Windows' clocks
+keep this year (`GetDynamicTimeZoneInformation`), as a POSIX rule that is
+also its id, `<+01>-1<+02>-2,M3.5.0/2,M10.5.0/3`: the right offsets now,
+not the zone's history. ICU is where to go when that is not enough.
 
 **Patterns.** `format(pattern:)` is .NET's custom and standard date and
 time format strings, in the invariant culture, and

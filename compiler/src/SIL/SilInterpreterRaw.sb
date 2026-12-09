@@ -1,0 +1,1015 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilInterpreter.Raw.cs. The C#'s SortedList of blocks is
+// 'rawStarts', the starts in order, beside 'rawBlocks', the blocks by start;
+// its SortedDictionary of values in a block is a Dictionary, nothing reading
+// it in order. The record Loan is a class, and 'loan with { Block = … }' a
+// new one. A run of bytes the C# takes as a span is the array and where in
+// it the run starts. The state is the class's (SilInterpreter.sb): 'rawBlocks',
+// 'rawStarts', 'rawNext', 'loans', 'epochDepth', 'retired', 'blocksRetired',
+// 'blocksReclaimed', 'epoch', 'locks', 'readers' and 'nextLock'.
+
+import Sable.Collections
+import Sable.Math
+import Sable.Text
+
+/// A block of raw memory: where it starts, its bytes, which have been
+/// written, and the values in it by offset.
+final class RawBlock {
+    let start: Int
+    var bytes: U8[>..]
+    var written: Bool[>..]
+    var values: Dictionary<Int, (type: SilType, value: AnyValue)> = [:]
+    var freed: Bool = false
+
+    init(_ start: Int, _ size: Int) {
+        self.start = start
+        self.bytes = U8[>..](repeating: 0, count: size)
+        self.written = Bool[>..](repeating: false, count: size)
+    }
+
+    /// Whether every byte of a run has been written.
+    fn allWritten(_ at: Int, _ count: Int) -> Bool {
+        for i in at..<at + count {
+            if !written[i] {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    fn fillWritten(_ at: Int, _ count: Int, _ value: Bool) {
+        for i in at..<at + count {
+            written[i] = value
+        }
+    }
+
+    fn copyIn(_ given: U8[>..], _ at: Int) {
+        for i in 0..<given.count {
+            bytes[at + i] = given[i]
+        }
+    }
+}
+
+/// A value's storage, or an array's elements, lent by address: they are in
+/// a block of raw memory until the loan ends, and then put back. The latest
+/// lent is the first to end: a loan lasts as long as a call.
+final class Loan {
+    let block: RawBlock?
+    let element: SilType
+    let array: HeapArray?
+    let start: Int
+    let count: Int
+    let place: StorageReference?
+    let writes: Bool
+
+    init(_ block: RawBlock?, _ element: SilType, _ array: HeapArray?, _ start: Int, _ count: Int, _ place: StorageReference?, _ writes: Bool) {
+        self.block = block
+        self.element = element
+        self.array = array
+        self.start = start
+        self.count = count
+        self.place = place
+        self.writes = writes
+    }
+}
+
+/// Raw memory ('RawPtr', 'NativeMemory'), interpreted: blocks at made-up
+/// addresses, each its bytes and the values put in it. A scalar — an
+/// integer, a float, a Bool, a Char — is written as its bytes, little
+/// endian, as natively, so memory filled one way may be read another; any
+/// other value is kept as itself at its offset, and read back only as the
+/// type it was put there as. What natively would be undefined is a trap
+/// here: an address in no block, a block freed twice, a read of bytes no one
+/// wrote, a misaligned access.
+extension SilInterpreter {
+    static var lockRoom: Int => 24
+
+    /// A block added at its start, the starts kept in order (the C#'s
+    /// SortedList.Add).
+    fn addRawBlock(_ start: Int, _ block: RawBlock) {
+        let index = blockAt(start)
+        rawStarts.insert(start, at: index + 1)
+        rawBlocks[start] = block
+    }
+
+    fn removeRawBlock(_ start: Int) -> RawBlock? {
+        guard let block = rawBlocks.remove(start) else {
+            return none
+        }
+
+        let index = blockAt(start)
+        _ = rawStarts.remove(at: index)
+        return block
+    }
+
+    fn lend(_ builtin: BuiltinInst, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        var loan: Loan
+        if builtin.name == "address_begin" {
+            let place = SilInterpreter.reference(operands[0])
+            loan = Loan(none, try concrete((builtin.operands[0].type as! AddressType).pointee), none, 0, 1, place, true)
+        } else {
+            let writes = builtin.name == "array_address"
+            var lent = operands[0]
+            if writes {
+                lent = try SilInterpreter.reference(operands[0]).peek()
+            }
+
+            let run = try SilInterpreter.elementsOf(lent)
+            var buffer = run.buffer
+            var start = run.start
+            if run.count > 0 && writes {
+                let (array, first) = try writable(builtin.operands[0], SilInterpreter.reference(operands[0]), 0)
+                buffer = array
+                start = first
+            }
+
+            let type = writes ? (builtin.operands[0].type as! AddressType).pointee : builtin.operands[0].type
+            let element = type is SliceType ? (type as! SliceType).element : (type as! ArrayType).element
+            loan = Loan(none, try concrete(element), buffer, start, run.count, none, writes)
+        }
+
+        if loan.count == 0 {
+            loans.append(loan)
+            return 0
+        }
+
+        let stride = TypeLayout.stride(loan.element) > 1 ? TypeLayout.stride(loan.element) : 1
+        let at = (rawNext + 15) / 16 * 16
+        rawNext = at + stride * loan.count + 16
+        let block = RawBlock(at, stride * loan.count)
+        addRawBlock(at, block)
+        for i in 0..<loan.count {
+            // A hole, an element taken out, is nothing in memory either.
+            var held: AnyValue = none
+            if let place = loan.place {
+                held = try place.peek()
+            } else {
+                held = loan.array!.elements[loan.start + i]
+            }
+
+            if let value = held {
+                if let bytes = try SilInterpreter.encode(loan.element, value) {
+                    block.copyIn(bytes, i * stride)
+                    block.fillWritten(i * stride, bytes.count, true)
+                } else {
+                    block.values[i * stride] = (type: loan.element, value: value)
+                }
+            }
+        }
+
+        loans.append(Loan(block, loan.element, loan.array, loan.start, loan.count, loan.place, loan.writes))
+        return at
+    }
+
+    /// A block holding a value it does not own, as a field does: its
+    /// address, for a place that has none of its own here. Freed, it lets go
+    /// of nothing.
+    fn mirror(_ type: SilType, _ value: AnyValue) throws(SilTrap) -> Int {
+        let element = try concrete(type)
+        let at = (rawNext + 15) / 16 * 16
+        let size = TypeLayout.stride(element) > 1 ? TypeLayout.stride(element) : 1
+        rawNext = at + size + 16
+        let block = RawBlock(at, size)
+        addRawBlock(at, block)
+        if let given = value {
+            if let bytes = try SilInterpreter.encode(element, given) {
+                block.copyIn(bytes, 0)
+                block.fillWritten(0, bytes.count, true)
+            } else {
+                block.values[0] = (type: element, value: given)
+            }
+        }
+
+        return at
+    }
+
+    fn endLoan() throws(SilTrap) {
+        if loans.isEmpty {
+            return
+        }
+
+        let loan = loans.removeLast()
+        guard let block = loan.block else {
+            return
+        }
+
+        let stride = TypeLayout.stride(loan.element) > 1 ? TypeLayout.stride(loan.element) : 1
+        if loan.writes {
+            for i in 0..<loan.count {
+                var value: AnyValue = none
+                if SilInterpreter.isRawScalar(loan.element) {
+                    if block.written[i * stride] {
+                        value = try SilInterpreter.decode(loan.element, block.bytes, i * stride)
+                    }
+                } else if let held = block.values[i * stride] {
+                    value = held.value
+                }
+
+                if let place = loan.place {
+                    try place.set(value)
+                } else {
+                    loan.array!.elements[loan.start + i] = value
+                }
+            }
+        }
+
+        block.freed = true
+        block.values = [:]
+    }
+
+    fn rawBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        match builtin.name {
+            case "raw_alloc" => {
+                let size = SilInterpreter.integer(operands[0])
+                let alignment = SilInterpreter.integer(operands[1])
+                if size < 0 || size > 2147483647 {
+                    throw SilTrap("cannot allocate \(size) bytes")
+                }
+
+                if alignment <= 0 || (alignment & (alignment - 1)) != 0 {
+                    throw SilTrap("alignment \(alignment) is not a power of two")
+                }
+
+                let start = (rawNext + alignment - 1) / alignment * alignment
+                rawNext = start + (size > 1 ? size : 1) + 16
+                addRawBlock(start, RawBlock(start, size))
+                return start
+            }
+
+            case "raw_free" => {
+                let address = SilInterpreter.integer(operands[0])
+                if address == 0 {
+                    return none
+                }
+
+                try freeRaw(address)
+                return none
+            }
+
+            case "raw_copy" => {
+                let to = SilInterpreter.integer(operands[0])
+                let from = SilInterpreter.integer(operands[1])
+                let count = SilInterpreter.integer(operands[2])
+                if count < 0 {
+                    throw SilTrap("copying \(count) bytes")
+                }
+
+                if count == 0 {
+                    return none
+                }
+
+                let (source, sourceAt) = try rawRange(from, count)
+                let (target, targetAt) = try rawRange(to, count)
+                var moved: (offset: Int, held: (type: SilType, value: AnyValue))[>..] = []
+                for (offset, held) in source.values {
+                    if offset >= sourceAt && offset + TypeLayout.size(held.type) <= sourceAt + count {
+                        moved.append((offset: offset, held: held))
+                    }
+                }
+
+                var bytes: U8[>..] = []
+                var written: Bool[>..] = []
+                for i in sourceAt..<sourceAt + count {
+                    bytes.append(source.bytes[i])
+                    written.append(source.written[i])
+                }
+
+                SilInterpreter.forget(target, targetAt, count)
+                for i in 0..<count {
+                    target.bytes[targetAt + i] = bytes[i]
+                    target.written[targetAt + i] = written[i]
+                }
+
+                for m in moved {
+                    target.values[m.offset - sourceAt + targetAt] = m.held
+                }
+
+                return none
+            }
+
+            case "raw_fill" => {
+                let to = SilInterpreter.integer(operands[0])
+                let value = SilInterpreter.integer(operands[1])
+                let count = SilInterpreter.integer(operands[2])
+                if count < 0 {
+                    throw SilTrap("filling \(count) bytes")
+                }
+
+                if count == 0 {
+                    return none
+                }
+
+                let (block, at) = try rawRange(to, count)
+                SilInterpreter.forget(block, at, count)
+                for i in at..<at + count {
+                    block.bytes[i] = U8.truncating(value)
+                }
+
+                block.fillWritten(at, count, true)
+                return none
+            }
+
+            case "raw_from_bytes" => {
+                let run = try SilInterpreter.elementsOf(operands[1])
+                if run.count > 0 {
+                    let (block, at) = try rawRange(SilInterpreter.integer(operands[0]), run.count)
+                    SilInterpreter.forget(block, at, run.count)
+                    for i in 0..<run.count {
+                        block.bytes[at + i] = U8.truncating(SilInterpreter.integer(run.buffer!.elements[run.start + i]))
+                    }
+
+                    block.fillWritten(at, run.count, true)
+                }
+
+                return none
+            }
+
+            case "array_append_raw" => {
+                let from = SilInterpreter.integer(operands[1])
+                let count = SilInterpreter.integer(operands[2])
+                if count < 0 {
+                    throw SilTrap("cannot append a negative number of elements")
+                }
+
+                if count > 0 {
+                    let (block, at) = try rawRange(from, count)
+                    if !block.allWritten(at, count) {
+                        throw SilTrap("reading bytes at 0x\(SilInterpreter.hex(from)) that no one wrote")
+                    }
+
+                    let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
+                    array.ensureCapacity(array.elements.count + count)
+                    for i in at..<at + count {
+                        array.add(Int.truncating(block.bytes[i]))
+                    }
+                }
+
+                return none
+            }
+
+            case "bytes_from_raw" => {
+                let index = SilInterpreter.integer(operands[1])
+                let from = SilInterpreter.integer(operands[2])
+                let count = SilInterpreter.integer(operands[3])
+                if count > 0 {
+                    let (block, at) = try rawRange(from, count)
+                    if !block.allWritten(at, count) {
+                        throw SilTrap("reading bytes at 0x\(SilInterpreter.hex(from)) that no one wrote")
+                    }
+
+                    let (array, last) = try writable(builtin.operands[0], SilInterpreter.reference(operands[0]), index + count - 1)
+                    let first = last - count + 1
+                    for i in 0..<count {
+                        array.elements[first + i] = Int.truncating(block.bytes[at + i])
+                    }
+                }
+
+                return none
+            }
+
+            case "raw_random", "raw_secure_zero" => {
+                let to = SilInterpreter.integer(operands[0])
+                let count = SilInterpreter.integer(operands[1])
+                if count > 0 {
+                    let (block, at) = try rawRange(to, count)
+                    SilInterpreter.forget(block, at, count)
+                    // From the system's secure source, as the C#'s
+                    // cryptographic generator (SilInterpreter.Raw.cs:263):
+                    // the library's default generator is that.
+                    for i in at..<at + count {
+                        block.bytes[i] = builtin.name == "raw_random" ? U8.random(in: 0...255) : 0
+                    }
+
+                    block.fillWritten(at, count, true)
+                }
+
+                return none
+            }
+
+            case "raw_init", "raw_init_unaligned" => {
+                let type = try concrete(builtin.operands[1].type)
+                let size = TypeLayout.size(type)
+                let (block, at) = try rawAccess(SilInterpreter.integer(operands[0]), type, size, builtin.name == "raw_init")
+                SilInterpreter.forget(block, at, size)
+                if let bytes = try SilInterpreter.encode(type, operands[1]) {
+                    block.copyIn(bytes, at)
+                    block.fillWritten(at, size, true)
+                } else {
+                    block.values[at] = (type: type, value: operands[1])
+                }
+
+                return none
+            }
+
+            case "raw_load", "raw_load_unaligned", "raw_take" => {
+                let type = try concrete(builtin.type)
+                let size = TypeLayout.size(type)
+                let address = SilInterpreter.integer(operands[0])
+                let (block, at) = try rawAccess(address, type, size, builtin.name != "raw_load_unaligned")
+                if SilInterpreter.isRawScalar(type) {
+                    if !block.allWritten(at, size) {
+                        throw SilTrap("reading a \(type.description) at 0x\(SilInterpreter.hex(address)), where nothing was written")
+                    }
+
+                    return try SilInterpreter.decode(type, block.bytes, at)
+                }
+
+                guard let held = block.values[at], held.type == type else {
+                    throw SilTrap("reading a \(type.description) at 0x\(SilInterpreter.hex(address)), which holds none")
+                }
+
+                if builtin.name == "raw_take" {
+                    _ = block.values.remove(at)
+                } else {
+                    try retain(type, held.value)
+                }
+
+                return held.value
+            }
+
+            default => { }
+        }
+
+        return none
+    }
+
+    /// An address as the C#'s '{address:x}' writes it: lower-case hex.
+    static fn hex(_ value: Int) -> String {
+        let digits: Char[>..] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+        var bits = U64.truncating(value)
+        if bits == 0 {
+            return "0"
+        }
+
+        var reversed: Char[>..] = []
+        while bits != 0 {
+            reversed.append(digits[Int.truncating(bits & 15)])
+            bits >>= 4
+        }
+
+        let text = TextBuilder()
+        var i = reversed.count - 1
+        while i >= 0 {
+            text.append(String.fromChar(character: reversed[i]))
+            i -= 1
+        }
+
+        return text.build()
+    }
+
+    /// A string being written: a block of raw memory until it is taken as
+    /// the string, and gone after.
+    fn stringBufferBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        if builtin.name == "string_buffer_make" {
+            return makeStringBuffer(SilInterpreter.integer(operands[0]))
+        }
+
+        if builtin.name == "string_buffer_copy" {
+            let count = SilInterpreter.integer(operands[3])
+            if count > 0 {
+                let (block, at) = try rawRange(SilInterpreter.integer(operands[0]), count)
+                let utf8 = (try text(operands[1])).utf8
+                let from = SilInterpreter.integer(operands[2])
+                for i in 0..<count {
+                    block.bytes[at + i] = utf8[from + i]
+                }
+
+                block.fillWritten(at, count, true)
+            }
+
+            return none
+        }
+
+        let address = SilInterpreter.integer(operands[0])
+        if builtin.name == "string_buffer_valid" {
+            let used = SilInterpreter.integer(operands[1])
+            var bytes: U8[>..] = []
+            let held = rawBlocks[address]!
+            for i in 0..<used {
+                bytes.append(held.bytes[i])
+            }
+
+            return SilInterpreter.firstInvalidUtf8(bytes) < 0
+        }
+
+        guard let buffer = removeRawBlock(address) else {
+            throw SilTrap("a string buffer used after it was finished")
+        }
+
+        let used = SilInterpreter.integer(operands[1])
+        if builtin.name == "string_buffer_grow" {
+            let moved = makeStringBuffer(SilInterpreter.integer(operands[2]))
+            let target = rawBlocks[moved]!
+            for i in 0..<used {
+                target.bytes[i] = buffer.bytes[i]
+                target.written[i] = buffer.written[i]
+            }
+
+            return moved
+        }
+
+        if !buffer.allWritten(0, used) {
+            throw SilTrap("a string buffer finished with bytes no one wrote")
+        }
+
+        var bytes: U8[>..] = []
+        for i in 0..<used {
+            bytes.append(buffer.bytes[i])
+        }
+
+        return allocate(HeapString(String.fromUtf8Lossy(bytes)))
+    }
+
+    /// The C#'s local function 'Make' of StringBufferBuiltin.
+    fn makeStringBuffer(_ size: Int) -> Int {
+        let start = (rawNext + 15) / 16 * 16
+        rawNext = start + (size > 1 ? size : 1) + 16
+        addRawBlock(start, RawBlock(start, size))
+        return start
+    }
+
+    /// An atomic operation on the value at an address: one thread runs every
+    /// task here, so each is the plain read, write or both it is made of, and
+    /// every ordering is as strong as sequential consistency. Arithmetic
+    /// wraps, as LLVM's atomicrmw does.
+    fn atomicBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        if builtin.name == "atomic_fence" {
+            return none
+        }
+
+        let name = builtin.name
+        let separator = SilInterpreter.lastIndexOf('_', name)
+        let op = name.slice(from: "atomic_".count, to: separator)
+        let typeName = name.slice(from: separator + 1, to: name.count)
+        var found: SilType? = none
+        for t in SilType.atomicTypes {
+            if t.description == typeName {
+                found = t
+                break
+            }
+        }
+
+        let type = found!
+        let size = TypeLayout.size(type)
+        let address = SilInterpreter.integer(operands[0])
+        let (block, at) = try rawAccess(address, type, size, true)
+
+        match op {
+            case "load" => return try atomicRead(block, at, type, size, address)
+            case "store" => {
+                try atomicWrite(block, at, type, size, operands[1])
+                return none
+            }
+
+            case "exchange" => {
+                let old = try atomicRead(block, at, type, size, address)
+                try atomicWrite(block, at, type, size, operands[1])
+                return old
+            }
+
+            case "compare_exchange", "compare_exchange_weak" => {
+                let old = try atomicRead(block, at, type, size, address)
+                var equal: Bool
+                if type == SilType.bool {
+                    equal = SilInterpreter.flag(old) == SilInterpreter.flag(operands[1])
+                } else {
+                    equal = (try SilInterpreter.big(old)) == (try SilInterpreter.big(operands[1]))
+                }
+
+                if equal {
+                    try atomicWrite(block, at, type, size, operands[2])
+                }
+
+                let pair: AnyValue[>..] = [old, equal]
+                return pair
+            }
+
+            default => { }
+        }
+
+        let current = try atomicRead(block, at, type, size, address)
+        if type == SilType.bool {
+            let a = SilInterpreter.flag(current)
+            let b = SilInterpreter.flag(operands[1])
+            try atomicWrite(block, at, type, size, op == "and" ? a && b : op == "or" ? a || b : a != b)
+            return current
+        }
+
+        let (bits, signed) = SilType.integerInfo(type)!
+        let x = try SilInterpreter.big(current)
+        let y = try SilInterpreter.big(operands[1])
+        let mask = (BigInt(1) << bits) - BigInt(1)
+        var result: BigInt
+        match op {
+            case "add" => result = x + y
+            case "sub" => result = x - y
+            case "and" => result = (x & mask) & (y & mask)
+            case "or"  => result = (x & mask) | (y & mask)
+            case "xor" => result = (x & mask) ^ (y & mask)
+            case "min" => result = x < y ? x : y
+            default    => result = x < y ? y : x
+        }
+
+        try atomicWrite(block, at, type, size, SilInterpreter.narrowBig(SilInterpreter.wrapped(result, bits, signed), type))
+        return current
+    }
+
+    /// The C#'s local function 'Read' of AtomicBuiltin.
+    fn atomicRead(_ block: RawBlock, _ at: Int, _ type: SilType, _ size: Int, _ address: Int) throws(SilTrap) -> AnyValue {
+        if !block.allWritten(at, size) {
+            throw SilTrap("an atomic \(type.description) at 0x\(SilInterpreter.hex(address)), where nothing was written")
+        }
+
+        return try SilInterpreter.decode(type, block.bytes, at)
+    }
+
+    /// The C#'s local function 'Write' of AtomicBuiltin.
+    fn atomicWrite(_ block: RawBlock, _ at: Int, _ type: SilType, _ size: Int, _ value: AnyValue) throws(SilTrap) {
+        block.copyIn((try SilInterpreter.encode(type, value))!, at)
+        block.fillWritten(at, size, true)
+    }
+
+    /// An epoch, interpreted: one thread runs every task, so a block retired
+    /// while it is pinned is freed as it unpins, when no pinned thread can
+    /// reach it, as natively a while later.
+    fn epochBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        match builtin.name {
+            case "epoch_pin" => {
+                epochDepth += 1
+                return none
+            }
+
+            case "epoch_unpin" => {
+                if epochDepth == 0 {
+                    throw SilTrap("unpinning a thread that is not pinned")
+                }
+
+                epochDepth -= 1
+                if epochDepth == 0 {
+                    for block in retired {
+                        try freeRaw(block)
+                        blocksReclaimed += 1
+                    }
+
+                    retired = []
+                }
+
+                return none
+            }
+
+            case "epoch_retire" => {
+                blocksRetired += 1
+                if epochDepth == 0 {
+                    try freeRaw(SilInterpreter.integer(operands[0]))
+                    blocksReclaimed += 1
+                } else {
+                    retired.append(SilInterpreter.integer(operands[0]))
+                }
+
+                return none
+            }
+
+            case "epoch_advance" => {
+                // No thread but this one can be pinned: unpinned, it moves on.
+                if epochDepth == 0 {
+                    epoch += 1
+                }
+
+                return epoch
+            }
+
+            default => fatalError("unknown builtin \(builtin.name)")
+        }
+    }
+
+    fn freeRaw(_ address: Int) throws(SilTrap) {
+        guard let block = rawBlocks[address] else {
+            throw SilTrap("freeing 0x\(SilInterpreter.hex(address)), which no allocation starts at")
+        }
+
+        if block.freed {
+            throw SilTrap("freeing 0x\(SilInterpreter.hex(address)) twice")
+        }
+
+        block.freed = true
+        block.values = [:]
+    }
+
+    /// A lock or a condition, interpreted: one thread runs every task here,
+    /// so a lock already held would never be released, and a wait without a
+    /// time would never be signalled — each a trap that says so, as a
+    /// deadlock natively would hang. A wait with a time is a sleep until
+    /// then.
+    fn lockBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        let lockRoom = SilInterpreter.lockRoom
+        match builtin.name {
+            case "lock_new" => {
+                // The room before it is memory (Runtime.lockRoom).
+                let start = (rawNext + 15) / 16 * 16
+                rawNext = start + lockRoom + 24
+                addRawBlock(start, RawBlock(start, lockRoom))
+                locks[start + lockRoom] = false
+                return start + lockRoom
+            }
+
+            case "lock_free" => {
+                let handle = SilInterpreter.integer(operands[0])
+                _ = locks.remove(handle)
+                let block = rawBlocks[handle - lockRoom]!
+                block.freed = true
+                block.values = [:]
+                return none
+            }
+
+            case "rwlock_new", "condition_new" => {
+                let handle = nextLock
+                nextLock += 1
+                locks[handle] = false
+                return handle
+            }
+
+            case "condition_free" => {
+                _ = locks.remove(SilInterpreter.integer(operands[0]))
+                return none
+            }
+
+            case "lock_acquire", "lock_acquire_later" => {
+                let handle = SilInterpreter.integer(operands[0])
+                if locks[handle]! {
+                    throw SilTrap("a lock is taken that is held already: with one thread running every task, it would never be released")
+                }
+
+                locks[handle] = true
+                return none
+            }
+
+            case "lock_try_acquire" => {
+                let handle = SilInterpreter.integer(operands[0])
+                if locks[handle]! {
+                    return false
+                }
+
+                locks[handle] = true
+                return true
+            }
+
+            case "lock_release" => {
+                locks[SilInterpreter.integer(operands[0])] = false
+                return none
+            }
+
+            case "rwlock_free" => {
+                let handle = SilInterpreter.integer(operands[0])
+                _ = locks.remove(handle)
+                _ = readers.remove(handle)
+                return none
+            }
+
+            case "rwlock_read" => {
+                let handle = SilInterpreter.integer(operands[0])
+                if locks[handle]! {
+                    throw SilTrap("a lock is taken to read that is held to write: with one thread running every task, it would never be released")
+                }
+
+                readers[handle] = (readers[handle] ?? 0) + 1
+                return 0
+            }
+
+            case "rwlock_read_done" => {
+                let handle = SilInterpreter.integer(operands[0])
+                readers[handle] = readers[handle]! - 1
+                return none
+            }
+
+            case "rwlock_write" => {
+                let handle = SilInterpreter.integer(operands[0])
+                if locks[handle]! || (readers[handle] ?? 0) > 0 {
+                    throw SilTrap("a lock is taken to write that is held already: with one thread running every task, it would never be released")
+                }
+
+                locks[handle] = true
+                return none
+            }
+
+            case "rwlock_write_done" => {
+                locks[SilInterpreter.integer(operands[0])] = false
+                return none
+            }
+
+            case "condition_wait" => {
+                let until = SilInterpreter.integer(operands[2])
+                if until < 0 {
+                    throw SilTrap("a condition is waited on with no time to stop at: with one thread running every task, no other would signal it")
+                }
+
+                return none
+            }
+
+            default => return none
+        }
+    }
+
+    /// The block a run of bytes is in, and where in it the run starts:
+    /// trapping where the run is not all in one live block.
+    fn rawRange(_ address: Int, _ count: Int) throws(SilTrap) -> (RawBlock, Int) {
+        let index = blockAt(address)
+        if index < 0 {
+            throw SilTrap(address == 0 ? "a null pointer used" : "0x\(SilInterpreter.hex(address)) is in no allocation")
+        }
+
+        let block = rawBlocks[rawStarts[index]]!
+        if block.freed {
+            throw SilTrap("0x\(SilInterpreter.hex(address)) used after it was freed")
+        }
+
+        let at = address - block.start
+        if at + count > block.bytes.count {
+            throw SilTrap("\(count) bytes at 0x\(SilInterpreter.hex(address)) run past the end of its allocation of \(block.bytes.count)")
+        }
+
+        return (block, at)
+    }
+
+    fn rawAccess(_ address: Int, _ type: SilType, _ size: Int, _ aligned: Bool) throws(SilTrap) -> (RawBlock, Int) {
+        if aligned && address % TypeLayout.align(type) != 0 {
+            throw SilTrap("a \(type.description) at 0x\(SilInterpreter.hex(address)), which is not aligned to \(TypeLayout.align(type))")
+        }
+
+        return try rawRange(address, size)
+    }
+
+    /// The index of the last block starting at or before the address, or -1.
+    fn blockAt(_ address: Int) -> Int {
+        var low = 0
+        var high = rawStarts.count - 1
+        var found = -1
+        while low <= high {
+            let middle = (low + high) / 2
+            if rawStarts[middle] <= address {
+                found = middle
+                low = middle + 1
+            } else {
+                high = middle - 1
+            }
+        }
+
+        return found
+    }
+
+    /// The values a run of bytes overlaps, forgotten: overwritten, as
+    /// natively, without being destroyed.
+    static fn forget(_ block: RawBlock, _ at: Int, _ count: Int) {
+        var gone: Int[>..] = []
+        for (offset, held) in block.values {
+            let size = TypeLayout.size(held.type)
+            if offset < at + count && offset + (size > 1 ? size : 1) > at {
+                gone.append(offset)
+            }
+        }
+
+        for offset in gone {
+            _ = block.values.remove(offset)
+        }
+
+        block.fillWritten(at, count, false)
+    }
+
+    static fn isRawScalar(_ type: SilType) -> Bool =>
+        SilType.integerInfo(type) != none || type == SilType.f64 || type == SilType.f32 || type == SilType.f16
+        || type == SilType.bf16 || type == SilType.bool || type == SilType.char || SilInterpreter.isRawVector(type)
+
+    /// A vector of numbers whose lanes lie one after another with nothing
+    /// between or after: its bytes are theirs, so it is read from bytes and
+    /// written as them, as natively (a hash's or a codec's stripe of input).
+    static fn isRawVector(_ type: SilType) -> Bool {
+        guard let vector = type as? VectorType else {
+            return false
+        }
+
+        return vector.element != SilType.bool && SilInterpreter.isRawScalar(vector.element)
+            && TypeLayout.size(type) == vector.count * TypeLayout.size(vector.element)
+    }
+
+    /// The low bytes of a number, little endian.
+    static fn littleEndian(_ bits: U64, _ count: Int) -> U8[>..] {
+        var bytes: U8[>..] = []
+        for i in 0..<count {
+            bytes.append(U8.truncating(bits >> U64(8 * i)))
+        }
+
+        return bytes
+    }
+
+    /// A scalar's bytes, little endian, as natively; none for any other value.
+    static fn encode(_ type: SilType, _ value: AnyValue) throws(SilTrap) -> U8[>..]? {
+        if SilInterpreter.isRawVector(type), let vector = type as? VectorType, let simd = value as? SimdValue {
+            var bytes: U8[>..] = []
+            for i in 0..<vector.count {
+                bytes.append(contentsOf: (try SilInterpreter.encode(vector.element, simd.lanes[i]))!)
+            }
+
+            return bytes
+        }
+
+        if let (bits, _) = SilType.integerInfo(type) {
+            var unsigned = SilInterpreter.wrapped(try SilInterpreter.big(value), bits, false)
+            var bytes: U8[>..] = []
+            let byte = BigInt(0xFF)
+            for _ in 0..<bits / 8 {
+                bytes.append(U8.truncating((unsigned & byte).wideBitPattern))
+                unsigned = unsigned >> 8
+            }
+
+            return bytes
+        }
+
+        if type == SilType.f64, let real = value as? F64 {
+            return SilInterpreter.littleEndian(real.bits, 8)
+        }
+
+        if type == SilType.f32, let real = value as? F32 {
+            return SilInterpreter.littleEndian(U64.truncating(real.bits), 4)
+        }
+
+        if type == SilType.f16, let real = value as? F16 {
+            return SilInterpreter.littleEndian(U64.truncating(real.bits), 2)
+        }
+
+        if type == SilType.bf16, let real = value as? BF16 {
+            return SilInterpreter.littleEndian(U64.truncating(real.bits), 2)
+        }
+
+        if type == SilType.bool, let flag = value as? Bool {
+            return [flag ? 1 : 0]
+        }
+
+        if type == SilType.char, let character = value as? Char {
+            return SilInterpreter.littleEndian(U64.truncating(character.codePoint), 4)
+        }
+
+        return none
+    }
+
+    /// The number the bytes from 'at' are, little endian.
+    static fn bitsAt(_ bytes: U8[>..], _ at: Int, _ count: Int) -> U64 {
+        var bits: U64 = 0
+        for i in 0..<count {
+            bits |= U64.truncating(bytes[at + i]) << U64(8 * i)
+        }
+
+        return bits
+    }
+
+    /// A scalar read from its bytes, those from 'at' on.
+    static fn decode(_ type: SilType, _ bytes: U8[>..], _ at: Int) throws(SilTrap) -> AnyValue {
+        if let vector = type as? VectorType {
+            let size = TypeLayout.size(vector.element)
+            var lanes: AnyValue[>..] = []
+            for i in 0..<vector.count {
+                lanes.append(try SilInterpreter.decode(vector.element, bytes, at + i * size))
+            }
+
+            return SimdValue(lanes)
+        }
+
+        if let (bits, signed) = SilType.integerInfo(type) {
+            var unsigned = BigInt(0)
+            var i = bits / 8 - 1
+            while i >= 0 {
+                unsigned = (unsigned << 8) | BigInt(Int.truncating(bytes[at + i]))
+                i -= 1
+            }
+
+            return SilInterpreter.narrowBig(SilInterpreter.wrapped(unsigned, bits, signed), type)
+        }
+
+        if type == SilType.f64 {
+            return F64.fromBits(SilInterpreter.bitsAt(bytes, at, 8))
+        }
+
+        if type == SilType.f32 {
+            return F32.fromBits(U32.truncating(SilInterpreter.bitsAt(bytes, at, 4)))
+        }
+
+        if type == SilType.f16 {
+            return F16.fromBits(U16.truncating(SilInterpreter.bitsAt(bytes, at, 2)))
+        }
+
+        if type == SilType.bf16 {
+            return BF16.fromBits(U16.truncating(SilInterpreter.bitsAt(bytes, at, 2)))
+        }
+
+        if type == SilType.bool {
+            return bytes[at] != 0
+        }
+
+        let code = Int.truncating(I32.truncating(SilInterpreter.bitsAt(bytes, at, 4)))
+        guard let character = Char.fromCodePoint(value: code) else {
+            throw SilTrap("0x\(SilInterpreter.hex(code)) is no character")
+        }
+
+        return character
+    }
+}

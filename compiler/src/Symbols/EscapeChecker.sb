@@ -1,0 +1,354 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/EscapeChecker.cs: what may not outlive a call, does not
+// (SYNTAX.md §17, docs/02 §2.3): a closure parameter not marked
+// '@escaping', and an 'out' or 'ref' parameter, which is the caller's
+// storage.
+//
+// A closure parameter without '@escaping' may only be called, or passed on
+// to another parameter that does not escape. Returned, stored, assigned to a
+// variable or captured by a closure that may escape, it could be called
+// after the call that lent it has ended — and whatever it captured with it.
+//
+// A closure escapes unless it is written straight into a call, as the
+// argument of a closure parameter that does not escape; one that escapes
+// may not capture a closure parameter that does not. A local function is
+// taken to escape, since it can be called from anywhere in the body. No
+// closure may capture an 'out' or 'ref' parameter: its captures are kept in
+// an object. An 'inout' one is captured by copy-in, copy-out: the closures
+// share a box holding its value, written back to the caller's storage as
+// the call ends.
+//
+// The C#'s identity sets of nodes and symbols are lists searched with '==='.
+
+import Compiler.Syntax
+import Sable.Syntax
+
+/// The function, or a closure or local function inside it, with whether it
+/// escapes.
+struct EscapeFrame {
+    let owner: Symbol
+    let escapes: Bool
+}
+
+public struct EscapeChecker {
+    public static fn check(_ body: BoundNode, _ function: FunctionSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        let walker = EscapeWalker(diagnostics)
+        walker.frames.append(EscapeFrame(owner: function, escapes: false))
+        walker.visit(body)
+    }
+
+    /// A closure parameter that is not '@escaping': of a function, a closure
+    /// ('k in', or '$0').
+    static fn isNonEscapingClosure(_ parameter: ParameterSymbol) -> Bool {
+        return !parameter.isEscaping && !parameter.isCallersStorage && parameter.type is FunctionTypeSymbol && (parameter.isDeclared || parameter.name.hasPrefix("$"))
+    }
+
+    static fn isByAddress(_ parameter: ParameterSymbol) -> Bool {
+        return parameter.isCallersStorage
+    }
+
+    /// A closure, through the conversions that adapt it to the parameter it
+    /// is passed to.
+    static fn unwrapped(_ expression: BoundExpression) -> BoundExpression {
+        if let conversion = expression as? BoundConversion, conversion.type is FunctionTypeSymbol {
+            return EscapeChecker.unwrapped(conversion.operand)
+        }
+
+        return expression
+    }
+}
+
+final class EscapeWalker {
+    let diagnostics: Compiler.Syntax.DiagnosticBag
+
+    /// The function, then each closure or local function inside it,
+    /// innermost last, with whether it escapes.
+    var frames: EscapeFrame[>..] = []
+
+    /// Uses of a closure that does not escape that keep it so: calling it,
+    /// passing it to a parameter that does not escape, and naming it with a
+    /// 'let'.
+    var allowed: BoundExpression[>..] = []
+
+    /// Closures written straight into a call, for a parameter that does not
+    /// escape.
+    var contained: BoundClosure[>..] = []
+
+    /// 'let k = g', for a 'g' that does not escape: 'k' does not either.
+    var nonEscapingLocals: LocalSymbol[>..] = []
+
+    var reported: Symbol[>..] = []
+
+    var reportedSelf: Symbol[>..] = []
+
+    init(_ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        self.diagnostics = diagnostics
+    }
+
+    /// Notes an argument for a parameter that does not escape.
+    fn passed(_ argument: BoundExpression) {
+        let passedOn = EscapeChecker.unwrapped(argument)
+        if let closure = passedOn as? BoundClosure {
+            contained.append(closure)
+        } else {
+            allowed.append(passedOn)
+        }
+    }
+
+    fn visit(_ node: BoundNode) {
+        if let call = node as? BoundCall {
+            // A mutating method called on self, or on a part of it.
+            if call.function.isMutating {
+                var changes = false
+                if let receiver = call.receiver {
+                    changes = changesSelf(receiver)
+                } else {
+                    changes = isInstanceMemberOfSelf(call.function)
+                }
+
+                if changes {
+                    selfChanged(call)
+                }
+            }
+
+            var i = 0
+            while i < call.arguments.count && i < call.function.parameters.count {
+                let parameter = call.function.parameters[i]
+                if parameter.modifier == .InOut || parameter.modifier == .Out {
+                    selfWritten(call.arguments[i])
+                }
+
+                if !parameter.isVariadic && !parameter.isEscaping && parameter.type is FunctionTypeSymbol && parameter.isDeclared {
+                    passed(call.arguments[i])
+                }
+
+                i += 1
+            }
+        } else if let indirect = node as? BoundIndirectCall {
+            // A closure called: what its type says of each parameter, as a
+            // declared function's does.
+            let callee = indirect.callee
+            allowed.append(EscapeChecker.unwrapped(callee))
+            if let called = callee.type as? FunctionTypeSymbol {
+                for i in 0..<indirect.arguments.count {
+                    if called.isInOut(i) {
+                        selfWritten(indirect.arguments[i])
+                    } else if !called.isEscaping(i) && i < called.parameterTypes.count && called.parameterTypes[i] is FunctionTypeSymbol {
+                        passed(indirect.arguments[i])
+                    }
+                }
+            }
+        } else if let firstRead = node as? BoundFieldAccess, firstRead.field.isLazy, changesSelf(firstRead) {
+            // A lazy property's first read stores it.
+            selfChanged(firstRead)
+        } else if let declaration = node as? BoundLocalDeclaration, !declaration.local.isMutable, !declaration.local.isAsyncLet, let initializer = declaration.initializer, nonEscaping(EscapeChecker.unwrapped(initializer)) != none {
+            allowed.append(EscapeChecker.unwrapped(initializer))
+            nonEscapingLocals.append(declaration.local)
+        } else if let closure = node as? BoundClosure {
+            nested(closure, closure.symbol, !contained.contains(where: { $0 === closure }))
+            return
+        } else if let local = node as? BoundLocalFunction {
+            nested(local, local.symbol, true)
+            return
+        } else if let access = node as? BoundParameterAccess, access.parameter.modifier != .InOut, EscapeChecker.isByAddress(access.parameter) {
+            // An inout parameter may be captured: it is copied in to a box
+            // the closures share, and back out when the call ends. An 'out'
+            // parameter has nothing to copy in, and a 'T&' one is the
+            // caller's storage itself, which a copy would not be.
+            captured(access, access.parameter)
+        } else if let expression = node as? BoundExpression, expression is BoundParameterAccess || expression is BoundLocalAccess, let symbol = nonEscaping(expression) {
+            use(expression, symbol)
+        } else if let assignment = node as? BoundAssignment, changesSelf(assignment.target) {
+            // A mutating member's self, changed from a closure inside it:
+            // only one that does not escape, which runs during the call if it
+            // runs at all, reaches the caller's value.
+            selfChanged(assignment.target)
+        }
+
+        for child in node.children {
+            visit(child)
+        }
+    }
+
+    fn nested(_ node: BoundNode, _ owner: Symbol, _ escapes: Bool) {
+        frames.append(EscapeFrame(owner: owner, escapes: escapes))
+        if let function = owner as? FunctionSymbol, !anyEscapesAfter(0) {
+            function.isContainedClosure = true
+        }
+
+        for child in node.children {
+            visit(child)
+        }
+
+        _ = frames.removeLast()
+    }
+
+    /// Whether any frame after the one at 'index' escapes.
+    fn anyEscapesAfter(_ index: Int) -> Bool {
+        var i = index + 1
+        while i < frames.count {
+            if frames[i].escapes {
+                return true
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+
+    /// The closure parameter, or the 'let' naming one, that an expression
+    /// reads and that may not escape.
+    fn nonEscaping(_ expression: BoundExpression) -> Symbol? {
+        if let access = expression as? BoundParameterAccess, EscapeChecker.isNonEscapingClosure(access.parameter) {
+            return access.parameter
+        }
+
+        if let access = expression as? BoundLocalAccess, nonEscapingLocals.contains(where: { $0 === access.local }) {
+            return access.local
+        }
+
+        return none
+    }
+
+    /// The frame a symbol is declared in, or -1.
+    fn ownerOf(_ symbol: Symbol) -> Int {
+        var container = symbol.containingSymbol
+        while let here = container {
+            var frame = frames.count - 1
+            while frame >= 0 {
+                if frames[frame].owner === here {
+                    return frame
+                }
+
+                frame -= 1
+            }
+
+            container = here.containingSymbol
+        }
+
+        return -1
+    }
+
+    /// A closure's captures live in its context, an object, which nothing
+    /// stops from outliving the call — so none may hold the caller's storage.
+    fn captured(_ access: BoundParameterAccess, _ parameter: ParameterSymbol) {
+        let owner = ownerOf(parameter)
+        if owner < 0 || owner == frames.count - 1 || reported.contains(where: { $0 === parameter }) {
+            return
+        }
+
+        reported.append(parameter)
+        var kind = "a reference"
+        if parameter.modifier == .InOut {
+            kind = "inout"
+        } else if parameter.modifier == .Out {
+            kind = "out"
+        } else if parameter.modifier == .Consuming {
+            kind = "consuming"
+        } else if parameter.modifier == .In {
+            kind = "in"
+        }
+
+        diagnostics.error(.ERR_Escapes, access.syntax.span, "'\(parameter.name)' is \(kind), the caller's storage for the length of the call, so a closure cannot capture it; copy it into a local for the closure, and assign the local back to '\(parameter.name)' after if the closure changes it")
+    }
+
+    /// True for a place inside a value's self that a mutating member may
+    /// change, inside a closure.
+    fn changesSelf(_ start: BoundExpression) -> Bool {
+        if frames.count < 2 {
+            return false
+        }
+
+        var place = start
+        while true {
+            if let conversion = place as? BoundConversion {
+                place = conversion.operand
+            } else if let access = place as? BoundFieldAccess, let receiver = access.receiver, !access.field.isStatic {
+                if receiver.type.isReferenceType {
+                    return false
+                }
+
+                place = receiver
+            } else if let element = place as? BoundTupleElementAccess {
+                place = element.receiver
+            } else if let index = place as? BoundIndexAccess {
+                if index.receiver.type.isReferenceType {
+                    return false
+                }
+
+                place = index.receiver
+            } else if let selfAccess = place as? BoundSelfAccess, selfAccess.isMutable {
+                return !selfAccess.type.isReferenceType
+            } else {
+                return false
+            }
+        }
+    }
+
+    /// An argument a call may write: 'bump(&n)'.
+    fn selfWritten(_ argument: BoundExpression) {
+        var place = argument
+        if let unary = argument as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+            place = unary.operand
+        }
+
+        if changesSelf(place) {
+            selfChanged(place)
+        }
+    }
+
+    /// A mutating method called with no receiver written, on the value self
+    /// is.
+    fn isInstanceMemberOfSelf(_ function: FunctionSymbol) -> Bool {
+        guard frames.count >= 2, !function.isStatic else {
+            return false
+        }
+
+        guard function.containingSymbol is NamedTypeSymbol || function.containingSymbol is ExtensionSymbol else {
+            return false
+        }
+
+        guard let outer = frames[0].owner as? FunctionSymbol else {
+            return false
+        }
+
+        return outer.isMutating
+    }
+
+    fn selfChanged(_ at: BoundNode) {
+        if let owner = frames[0].owner as? FunctionSymbol, owner.isMutating, !anyEscapesAfter(0) {
+            owner.selfChangedInClosure = true
+            return
+        }
+
+        let innermost = frames[frames.count - 1].owner
+        if reportedSelf.contains(where: { $0 === innermost }) {
+            return
+        }
+
+        reportedSelf.append(innermost)
+        diagnostics.error(.ERR_Escapes, at.syntax.span, "a closure that may outlive the call cannot change 'self': the mutating member's 'self' is the caller's value only for the length of the call; pass the closure straight to a parameter that is not '@escaping', or change a copy of 'self' and assign it back")
+    }
+
+    fn use(_ access: BoundExpression, _ symbol: Symbol) {
+        let owner = ownerOf(symbol)
+        if owner < 0 {
+            return
+        }
+
+        // Captured by a closure between where it is declared and here that
+        // may escape.
+        if anyEscapesAfter(owner) {
+            let fix = symbol is ParameterSymbol ? "mark '\(symbol.name)' '@escaping'" : "mark the parameter it names '@escaping'"
+            diagnostics.error(.ERR_Escapes, access.syntax.span, "'\(symbol.name)' is a closure that is not @escaping, so a closure that may outlive the call cannot capture it; \(fix)")
+            return
+        }
+
+        if !allowed.contains(where: { $0 === access }) {
+            let fix = symbol is ParameterSymbol ? "mark it '@escaping' to store or return it" : "mark the parameter it names '@escaping' to store or return it"
+            diagnostics.error(.ERR_Escapes, access.syntax.span, "'\(symbol.name)' is a closure that is not @escaping, so it can only be called, or passed to a parameter that is not @escaping either; \(fix)")
+        }
+    }
+}

@@ -1,0 +1,755 @@
+module Compiler.SIL
+
+// src/Sable.SIL/TypeMetadata.cs: MetadataKind, MetadataFlags, WitnessKind,
+// MetadataField, a type's metadata as the interpreter models it, what kind
+// of metadata a type has and the tests it is made of, a type's display name
+// (TypeMetadata.cs:318), and SilWitnessTable.
+//
+// The C#'s [Flags] enum MetadataFlags is a struct of Int constants here, and
+// a metadata's Flags an Int. Its caches, ConditionalWeakTables by the
+// pointer width, are dictionaries by type.
+//
+// Renamed from the C#, for a keyword: SilWitnessTable's Protocol is
+// 'protocolName', as are the Protocol members of its lists.
+
+import Sable.Collections
+import Sable.Concurrency
+
+/// What a type's metadata says it is: the runtime's 'SABLE_KIND_*'.
+public enum MetadataKind {
+    Class
+    Struct
+    Enum
+    Union
+    Optional
+    Tuple
+    Function
+    Array
+    Slice
+    Existential
+
+    /// A type as a value: 'Type', and every 'T.Type'.
+    Metatype
+
+    /// A number, a Bool, a Char, '()'.
+    Scalar
+
+    String
+
+    /// A weak or unowned reference, as a field holds it.
+    Reference
+
+    /// What the runtime holds without describing: a closure's context, a
+    /// region, a view of inline bytes.
+    Opaque
+
+    /// 'T[k]' or 'T[..k]': elements held where the value is (#304). Its
+    /// argument is its element; its size says how many fit.
+    InlineArray
+
+    /// The runtime's number for the kind: the C#'s enum value.
+    public var value: Int {
+        get {
+            match self {
+                case .Class       => return 1
+                case .Struct      => return 2
+                case .Enum        => return 3
+                case .Union       => return 4
+                case .Optional    => return 5
+                case .Tuple       => return 6
+                case .Function    => return 7
+                case .Array       => return 8
+                case .Slice       => return 9
+                case .Existential => return 10
+                case .Metatype    => return 11
+                case .Scalar      => return 12
+                case .String      => return 13
+                case .Reference   => return 14
+                case .Opaque      => return 15
+                case .InlineArray => return 16
+            }
+        }
+    }
+
+    /// The kind's name, as the C#'s ToString writes it.
+    public var name: String {
+        get {
+            match self {
+                case .Class       => return "Class"
+                case .Struct      => return "Struct"
+                case .Enum        => return "Enum"
+                case .Union       => return "Union"
+                case .Optional    => return "Optional"
+                case .Tuple       => return "Tuple"
+                case .Function    => return "Function"
+                case .Array       => return "Array"
+                case .Slice       => return "Slice"
+                case .Existential => return "Existential"
+                case .Metatype    => return "Metatype"
+                case .Scalar      => return "Scalar"
+                case .String      => return "String"
+                case .Reference   => return "Reference"
+                case .Opaque      => return "Opaque"
+                case .InlineArray => return "InlineArray"
+            }
+        }
+    }
+}
+
+/// What a type's metadata says of its values: the runtime's
+/// 'SABLE_TYPE_*' flags.
+public struct MetadataFlags {
+    public static let empty: Int = 0
+
+    /// Copied by copying its bits, destroyed by doing nothing.
+    public static let trivial: Int = 1
+
+    /// Move-only: its witnesses copy nothing (their copy slots are null).
+    public static let noncopyable: Int = 2
+
+    /// Destroying one runs a 'deinit'.
+    public static let hasDeinit: Int = 4
+
+    /// The metadata carries field descriptors (SilModule.fieldDescriptors).
+    public static let fields: Int = 8
+
+    /// Its field descriptors name their fields' types' metadata.
+    public static let fieldTypes: Int = 16
+
+    /// One counted reference, never null — an object, a string: an optional
+    /// of it is the reference, null for none, as unspecialised code lays one
+    /// out at run time (#297) as TypeLayout does.
+    public static let nullablePayload: Int = 32
+
+    /// A Bool: an enum of it and cases without payloads takes its spare
+    /// values, 2 on.
+    public static let boolNiche: Int = 64
+
+    /// A structural union, 'A | B', whose arguments are its cases' types, in
+    /// the order of their names.
+    public static let structuralUnion: Int = 256
+
+    /// A Char: an enum of it and cases without payloads takes the values
+    /// past U+10FFFF.
+    public static let charNiche: Int = 128
+}
+
+/// How a type's values are copied and destroyed, as its value-witness table
+/// does it.
+public enum WitnessKind {
+    /// The runtime's table for trivial values: copies the bits.
+    Bits
+
+    /// The runtime's table for one counted reference, possibly null:
+    /// retains and releases it.
+    Reference
+
+    /// A table the compiler writes for the type: copies and destroys each
+    /// reference it holds.
+    Emitted
+}
+
+/// One field descriptor (docs/06 §6.2, 'SableField'): a stored field of a
+/// struct, a class or a tuple, or a case of an enum with where its payload
+/// is.
+///
+/// 'name': the field's name; a tuple's element's index; a case's name.
+/// 'typeName': its type as Sable writes it; empty for a case with no
+/// payload. 'offset': where it is from the start of the value — of an
+/// object, for a class, the header's bytes among them. 'kind': what it
+/// holds, 'SABLE_FIELD_*', 0 data, 1 strong, 2 aggregate, 3 weak or
+/// unowned. 'type': its type, whose metadata the descriptor points at; none
+/// for a case with no payload.
+public final class MetadataField {
+    public let name: String
+    public let typeName: String
+    public let offset: Int
+    public let kind: Int
+    public let type: SilType?
+
+    public init(_ name: String, _ typeName: String, _ offset: Int, _ kind: Int, _ type: SilType?) {
+        self.name = name
+        self.typeName = typeName
+        self.offset = offset
+        self.kind = kind
+        self.type = type
+    }
+}
+
+/// A type's metadata (docs/06 §6.2), as the code generator writes it and the
+/// interpreter models it: what kind of type it is, its layout, how its
+/// values are copied and destroyed, its fields, its type arguments and its
+/// name. Both build it here, so they agree.
+///
+/// Natively, a type's metadata is a constant, 'SableTypeMetadata', one per
+/// type in the program: 'linkonce_odr' in a COMDAT when the program is
+/// built in units, so that the linker keeps one and its address is the
+/// type's identity. It is emitted for the types the program asks about
+/// ('metadata $T'), the classes it makes, and the types an existential's box
+/// holds, with their conformance records (SilModule.conformancesOf) and what
+/// those reach.
+///
+/// A generic type's instance carries its type arguments: today each is
+/// emitted for every instance the program uses, and the arguments are what
+/// metadata instantiated at run time will be cached by.
+public final class TypeMetadata {
+    public let type: SilType
+    public let kind: MetadataKind
+    public let name: String
+    public let size: Int
+    public let alignment: Int
+    public let stride: Int
+    public let flags: Int
+    public let witnesses: WitnessKind
+
+    /// Every field descriptor the type has, whether or not its metadata
+    /// carries them (fieldsIn).
+    public let allFields: MetadataField[>..]
+
+    /// Its type arguments: a generic type's; an optional's wrapped type, an
+    /// array's or a slice's element, a tuple's elements, a function's
+    /// parameters and then its result, a weak or unowned reference's
+    /// referent, an existential's box's root class.
+    public let arguments: SilType[>..]
+
+    init(_ type: SilType, _ kind: MetadataKind, _ name: String, _ size: Int, _ alignment: Int, _ stride: Int, _ flags: Int, _ witnesses: WitnessKind,
+        _ allFields: MetadataField[>..], _ arguments: SilType[>..]) {
+        self.type = type
+        self.kind = kind
+        self.name = name
+        self.size = size
+        self.alignment = alignment
+        self.stride = stride
+        self.flags = flags
+        self.witnesses = witnesses
+        self.allFields = allFields
+        self.arguments = arguments
+    }
+
+    /// The field descriptors the type's metadata carries in this module: a
+    /// class's always, every type's when the module asks.
+    public fn fieldsIn(_ silModule: SilModule?) -> MetadataField[>..] {
+        if silModule?.fieldDescriptors == true || kind == .Class {
+            return allFields
+        }
+
+        return []
+    }
+
+    /// The flags of the type's metadata in this module: whether it carries
+    /// field descriptors, and their types.
+    public fn flagsIn(_ silModule: SilModule?) -> Int {
+        var result = flags
+        if !fieldsIn(silModule).isEmpty {
+            result |= MetadataFlags.fields
+        }
+
+        if silModule?.fieldDescriptors == true {
+            result |= MetadataFlags.fieldTypes
+        }
+
+        return result
+    }
+
+    // By the pointer width a layout depends on: a program for WebAssembly
+    // may be compiled beside a native one. Any thread may ask (the C#'s
+    // ConditionalWeakTables): a type is described outside the lock, as its
+    // parts are asked for on the way, and of two threads that describe one
+    // at once, the first kept is what both give.
+    static let cache: Mutex<Dictionary<SilType, TypeMetadata>> = Mutex([:])
+    static let cache32: Mutex<Dictionary<SilType, TypeMetadata>> = Mutex([:])
+
+    /// The type's metadata, described for the target being compiled for
+    /// (TypeLayout.pointerBytes).
+    public static fn of(_ type: SilType) -> TypeMetadata {
+        let table = TypeLayout.pointerBytes == 4 ? TypeMetadata.cache32 : TypeMetadata.cache
+        if let found = table.withLock({ $0[type] }) {
+            return found
+        }
+
+        let made = TypeMetadata.describe(type)
+        return table.withLock({ described in
+            if let found = described[type] {
+                return found
+            }
+
+            described[type] = made
+            return made
+        })
+    }
+
+    static fn describe(_ type: SilType) -> TypeMetadata {
+        // A '@flags' enum: laid out, copied and kept as its integer, but
+        // named, and so told apart, as itself.
+        if let flagsEnum = type as? FlagsType {
+            let raw = TypeMetadata.of(flagsEnum.raw)
+            return TypeMetadata(type, raw.kind, flagsEnum.name, raw.size, raw.alignment, raw.stride, raw.flags, raw.witnesses, raw.allFields, raw.arguments)
+        }
+
+        let kind = TypeMetadata.kindOf(type)
+        var noncopyable = false
+        if let nominal = type as? NominalType {
+            noncopyable = nominal.isNoncopyable
+        }
+
+        var deinits = false
+        if let structType = type as? StructType {
+            deinits = structType.deinitFunction != none
+        } else if let classType = type as? ClassType {
+            deinits = TypeMetadata.deinits(classType)
+        }
+
+        var flags = MetadataFlags.empty
+        if SilType.isBitwise(type) && !noncopyable {
+            flags |= MetadataFlags.trivial
+        }
+
+        if noncopyable {
+            flags |= MetadataFlags.noncopyable
+        }
+
+        if deinits {
+            flags |= MetadataFlags.hasDeinit
+        }
+
+        if TypeMetadata.isStructuralUnion(type) {
+            flags |= MetadataFlags.structuralUnion
+        }
+
+        if type is ClassType || type == SilType.string {
+            flags |= MetadataFlags.nullablePayload
+        }
+
+        if type == SilType.bool {
+            flags |= MetadataFlags.boolNiche
+        }
+
+        if type == SilType.char {
+            flags |= MetadataFlags.charNiche
+        }
+
+        return TypeMetadata(type, kind, TypeMetadata.displayName(type), TypeLayout.size(type), TypeLayout.align(type), TypeLayout.stride(type), flags,
+            TypeMetadata.witnessesOf(type), TypeMetadata.fieldsOf(type), TypeMetadata.argumentsOf(type))
+    }
+
+    static fn deinits(_ type: ClassType) -> Bool {
+        var level: ClassType? = type
+        while let at = level {
+            if at.deinitFunction != none {
+                return true
+            }
+
+            level = at.superclass
+        }
+
+        return false
+    }
+
+    /// True for what 'any P' lowers to: the box, the metadata, and a witness
+    /// table per protocol.
+    public static fn isExistential(_ type: SilType) -> Bool {
+        if let structType = type as? StructType {
+            return structType.name.hasPrefix("any$")
+        }
+
+        return false
+    }
+
+    /// True for an optional: 'Optional$…', some and none.
+    public static fn isOptional(_ type: SilType) -> Bool {
+        guard let enumType = type as? EnumType, enumType.name.hasPrefix("Optional$"), enumType.cases.count == 2 else {
+            return false
+        }
+
+        return enumType.cases[0].name == "Some" && enumType.cases[1].name == "None" && enumType.cases[1].payload == none
+    }
+
+    /// True for a structural union, 'A | B' (SilGen.LowerUnion).
+    public static fn isStructuralUnion(_ type: SilType) -> Bool {
+        if let enumType = type as? EnumType {
+            return enumType.isUnion && enumType.name.hasPrefix("Union$")
+        }
+
+        return false
+    }
+
+    public static fn kindOf(_ type: SilType) -> MetadataKind {
+        if type == SilType.string {
+            return .String
+        }
+
+        if type == SilType.metadata {
+            return .Metatype
+        }
+
+        // '()', however it was made: the empty tuple is SilType.unit, and
+        // both name one metadata, 'sable.type.()'.
+        if type == SilType.unit {
+            return .Scalar
+        }
+
+        if type == SilType.object || type == SilType.regionType || type == SilType.witnessTable {
+            return .Opaque
+        }
+
+        if type is OpaqueType {
+            return .Opaque
+        }
+
+        if type is ScalarType {
+            return .Scalar
+        }
+
+        if type is ClassType {
+            return .Class
+        }
+
+        if type is StructType {
+            return TypeMetadata.isExistential(type) ? .Existential : .Struct
+        }
+
+        if let enumType = type as? EnumType {
+            if TypeMetadata.isOptional(type) {
+                return .Optional
+            }
+
+            return enumType.isUnion ? .Union : .Enum
+        }
+
+        if type is TupleType {
+            return .Tuple
+        }
+
+        if type is FunctionType || type is ThickFunctionType {
+            return .Function
+        }
+
+        if type is ArrayType {
+            return .Array
+        }
+
+        if type is SliceType {
+            return .Slice
+        }
+
+        if type is FixedArrayType {
+            return .InlineArray
+        }
+
+        if type is WeakStorageType || type is UnownedStorageType {
+            return .Reference
+        }
+
+        return .Opaque
+    }
+
+    /// How a value of the type is copied and destroyed: as bits; as one
+    /// counted reference — a class's, a string's, an array's, a region's, an
+    /// inline struct's buffer, an optional reference; or by a table of the
+    /// type's own.
+    public static fn witnessesOf(_ type: SilType) -> WitnessKind {
+        var noncopyable = false
+        if let nominal = type as? NominalType {
+            noncopyable = nominal.isNoncopyable
+        }
+
+        if SilType.isBitwise(type) && !noncopyable {
+            return .Bits
+        }
+
+        if type is ScalarType || type is ClassType || type is ArrayType {
+            return .Reference
+        }
+
+        if let structType = type as? StructType, structType.isInline {
+            return .Reference
+        }
+
+        if let nullable = type as? EnumType, TypeLayout.isNullable(nullable) {
+            return .Reference
+        }
+
+        return .Emitted
+    }
+
+    static fn fieldsOf(_ type: SilType) -> MetadataField[>..] {
+        var fields: MetadataField[>..] = []
+        if let structType = type as? StructType {
+            if !structType.isInline {
+                for i in 0..<structType.fields.count {
+                    fields.append(TypeMetadata.field(structType.fields[i].name, structType.fields[i].type, TypeLayout.fieldOffset(structType, i)))
+                }
+            }
+        } else if let classType = type as? ClassType {
+            for i in 0..<classType.fields.count {
+                fields.append(TypeMetadata.field(classType.fields[i].name, classType.fields[i].type, TypeLayout.fieldOffset(classType, i)))
+            }
+        } else if let tuple = type as? TupleType {
+            let layout = TypeLayout.of(tuple)
+            for i in 0..<tuple.elements.count {
+                fields.append(TypeMetadata.field("\(i)", tuple.elements[i], layout.offsets[i]))
+            }
+        } else if let enumType = type as? EnumType {
+            // A case: its name, and its payload where every case's is.
+            let offset = TypeLayout.payloadOffset(enumType)
+            for (name, payload) in enumType.cases {
+                if let given = payload {
+                    fields.append(TypeMetadata.field(name, given, offset))
+                } else {
+                    fields.append(MetadataField(name, "", offset, 0, none))
+                }
+            }
+        }
+
+        return fields
+    }
+
+    static fn field(_ name: String, _ type: SilType, _ offset: Int) -> MetadataField => MetadataField(name, TypeMetadata.displayName(type), offset, TypeMetadata.fieldKind(type), type)
+
+    static fn argumentsOf(_ type: SilType) -> SilType[>..] {
+        if let generic = type as? NominalType, !generic.typeArguments.isEmpty {
+            return generic.typeArguments
+        }
+
+        if let enumType = type as? EnumType {
+            if TypeMetadata.isOptional(enumType), let wrapped = enumType.cases[0].payload {
+                return [wrapped]
+            }
+
+            if TypeMetadata.isStructuralUnion(enumType) {
+                var cases: SilType[>..] = []
+                for c in enumType.cases {
+                    cases.append(c.payload!)
+                }
+
+                return cases
+            }
+        }
+
+        if let array = type as? ArrayType {
+            return [array.element]
+        }
+
+        if let slice = type as? SliceType {
+            return [slice.element]
+        }
+
+        if let fixedArray = type as? FixedArrayType {
+            return [fixedArray.element]
+        }
+
+        if let tuple = type as? TupleType {
+            return tuple.elements
+        }
+
+        if let function = type as? FunctionType {
+            var all = function.parameters
+            all.append(function.result)
+            return all
+        }
+
+        if let thick = type as? ThickFunctionType {
+            var all = thick.signature.parameters
+            all.append(thick.signature.result)
+            return all
+        }
+
+        if let weakType = type as? WeakStorageType {
+            return [weakType.referent]
+        }
+
+        if let unownedType = type as? UnownedStorageType {
+            return [unownedType.referent]
+        }
+
+        return []
+    }
+
+    /// What a field holds, as the runtime's 'SABLE_FIELD_*' says: what the
+    /// leak report follows.
+    public static fn fieldKind(_ type: SilType) -> Int {
+        // An unsafe unowned reference is an address the leak report does
+        // not follow.
+        if let unownedType = type as? UnownedStorageType, unownedType.isUnsafe {
+            return 0
+        }
+
+        if type is WeakStorageType || type is UnownedStorageType {
+            return 3
+        }
+
+        if type is ClassType || type is ArrayType {
+            return 1
+        }
+
+        if let enumType = type as? EnumType, TypeLayout.isNullable(enumType) {
+            return 1
+        }
+
+        if type == SilType.string || type == SilType.object {
+            return 1
+        }
+
+        if type.isTrivial {
+            return 0
+        }
+
+        return 2
+    }
+
+    /// The wrapped type, for an optional.
+    public static fn optionalPayload(_ type: EnumType) -> SilType? {
+        if !type.name.hasPrefix("Optional$") || type.cases.count != 2 {
+            return none
+        }
+
+        if type.cases[0].name == "Some", let payload = type.cases[0].payload, type.cases[1].name == "None", type.cases[1].payload == none {
+            return payload
+        }
+
+        return none
+    }
+
+    /// A type's name as Sable writes it, as the debugger shows it:
+    /// 'Zoo.Animal?', 'Sable.Collections.Deque<String>' (TypeMetadata.cs:318).
+    public static fn displayName(_ type: SilType) -> String {
+        if let array = type as? ArrayType {
+            return "[\(TypeMetadata.displayName(array.element))]"
+        }
+
+        if let slice = type as? SliceType {
+            return "[\(TypeMetadata.displayName(slice.element)):]"
+        }
+
+        if let fixedArray = type as? FixedArrayType {
+            return fixedArray.isBounded ? "\(TypeMetadata.displayName(fixedArray.element))[..\(fixedArray.count)]" : "\(TypeMetadata.displayName(fixedArray.element))[\(fixedArray.count)]"
+        }
+
+        if let enumType = type as? EnumType, let payload = TypeMetadata.optionalPayload(enumType) {
+            return TypeMetadata.displayName(payload) + "?"
+        }
+
+        if let structType = type as? StructType, structType.name.hasPrefix("any$") {
+            if let existential = structType.displayName {
+                return existential
+            }
+
+            return "any " + String(structType.name[String.Index(utf8Offset: 4)...]).replacing("$and$", with: " & ")
+        }
+
+        if let tuple = type as? TupleType {
+            var parts: String[>..] = []
+            for element in tuple.elements {
+                parts.append(TypeMetadata.displayName(element))
+            }
+
+            return "(\(parts.joined(separator: ", ")))"
+        }
+
+        if let thick = type as? ThickFunctionType {
+            return TypeMetadata.functionName(thick.signature)
+        }
+
+        if let function = type as? FunctionType {
+            return TypeMetadata.functionName(function)
+        }
+
+        if let address = type as? AddressType {
+            return "inout " + TypeMetadata.displayName(address.pointee)
+        }
+
+        if let weakType = type as? WeakStorageType {
+            return "weak " + TypeMetadata.displayName(weakType.optional)
+        }
+
+        if let unownedType = type as? UnownedStorageType {
+            return unownedType.isUnsafe ? "unowned(unsafe) " + TypeMetadata.displayName(unownedType.value) : "unowned " + TypeMetadata.displayName(unownedType.referent)
+        }
+
+        if let nominal = type as? NominalType, let written = nominal.displayName {
+            return written
+        }
+
+        if type == SilType.metadata {
+            return "Type"
+        }
+
+        return type.description
+    }
+
+    static fn functionName(_ function: FunctionType) -> String {
+        var parameters: String[>..] = []
+        for parameter in function.parameters {
+            parameters.append(TypeMetadata.displayName(parameter))
+        }
+
+        var throwsText = ""
+        if let thrown = function.thrown {
+            throwsText = " throws(\(TypeMetadata.displayName(thrown)))"
+        }
+
+        return "(\(parameters.joined(separator: ", ")))\(throwsText) -> \(TypeMetadata.displayName(function.result))"
+    }
+}
+
+/// A conformance's witness table (docs/06 §6.2, #299): one entry per
+/// requirement the protocol itself declares, in declaration order, each the
+/// function that meets it for the conforming type in the generic calling
+/// convention — what unspecialised code and a call through an existential
+/// both call; then the tables of the protocols it refines, and the type's
+/// associated types with what each must conform to.
+///
+/// Natively a constant the conformer's metadata's conformance record points
+/// at, so that 'sable_conformance' finds it from any value's metadata:
+/// 'e as? any Q' and 'e is any Q' are lookups in that registry. An
+/// existential holds a pointer to it for each of its protocols.
+public final class SilWitnessTable {
+    /// The conforming type.
+    public let conformer: SilType
+
+    /// The protocol, by the name its descriptor has: 'M.Shape'.
+    public let protocolName: String
+
+    /// A generic type's table for every instance of it made at run time
+    /// (SilGen.Templates.cs): its conformer is the instance with the type's
+    /// own parameters opaque, and its entries read the type arguments from
+    /// Self's metadata. Registered by the type's name. Set as it is made
+    /// (the C#'s init).
+    public var isTemplate: Bool = false
+
+    /// A template's functions that give each associated type's metadata
+    /// from Self's, in the order of 'associatedTypes': an instance made at
+    /// run time has a table of its own, with them asked. Empty when it has
+    /// no associated type and refines no protocol that has.
+    public var accessors: String[>..] = []
+
+    /// Each requirement the protocol itself declares, in declaration order,
+    /// with its witness in the generic calling convention (#297, #299):
+    /// 'self' (its storage's address, for one that changes it) unless it is
+    /// static, its parameters, where a result of 'Self' goes, then 'Self''s
+    /// metadata. A value of 'Self' is an OpaqueType, borrowed where its
+    /// caller holds it. None where no witness is made: a requirement that
+    /// convention cannot pass.
+    public var entries: (requirement: String, function: String?, type: FunctionType?)[>..] = []
+
+    /// The protocols the protocol refines directly, in the order it names
+    /// them (#297): natively the conformer's table for each follows, so
+    /// that unspecialised code given this table reaches a refined
+    /// protocol's ('witness_base:i') without asking the registry. Made in an
+    /// unspecialised build.
+    public var bases: String[>..] = []
+
+    /// Each associated type the protocol has, by name, as the conformance binds it.
+    public var associatedTypes: (name: String, type: SilType)[>..] = []
+
+    /// What each associated type must conform to, by its index among
+    /// 'associatedTypes' and the protocol's name: found in the registry
+    /// from the associated type's metadata.
+    public var associatedConformances: (associatedType: Int, protocolName: String)[>..] = []
+
+    public init(_ conformer: SilType, _ protocolName: String, isTemplate: Bool = false) {
+        self.conformer = conformer
+        self.protocolName = protocolName
+        self.isTemplate = isTemplate
+    }
+}

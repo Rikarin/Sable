@@ -1,0 +1,841 @@
+//@ run: run
+//=== a-backtrace-holds-the-frames-natively-1
+//@ run: interpret --steps 10000000
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+@main
+fn main() {
+    print(Runtime.backtraceFrames().count > 0)
+}
+//=== a-backtrace-holds-the-frames-natively-2
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+@main
+fn main() {
+    print(Runtime.backtraceFrames().count > 0)
+}
+//=== a-caught-panics-leak-is-reported-as-such
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Diagnostics
+
+@main
+fn main() {
+    do {
+        _ = try Task.catchingPanic { () -> Int in fatalError("gave up at \(blackBox(3))") }
+    } catch {
+        print("caught")
+    }
+}
+//=== a-function-that-gives-never-ends-the-branch-it-is-in
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+fn sign(_ n: Int) -> Int {
+    if n > 0 { return 1 }
+    if n < 0 { return -1 }
+    stop("no sign for \(n)")
+}
+
+fn stop(_ why: String) -> Never {
+    fatalError(why)
+}
+@main
+fn main() {
+    print(sign(5))
+    print(sign(-5))
+    let fallback: Int = 3 > 2 ? 2 : stop("unreached")
+    print(fallback)
+    print(sign(0))
+}
+//=== a-guard-helper-reports-the-line-of-the-check
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+fn second(_ values: Int[>..], _ i: Int) -> Int {
+    precondition(index: i, inBounds: values.count)
+    return values[i]
+}
+@main
+fn main() {
+    print(second([1, 2], 4))
+}
+//=== a-hook-can-call-the-one-it-replaced
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Diagnostics
+
+@main
+fn main() {
+    let previous = Panic.takeHook()
+    Panic.setHook { info in
+        print("first: \(info.message)")
+        previous(info)
+    }
+    fatalError("the end")
+}
+//=== a-hook-never-used-is-let-go-of
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Diagnostics
+
+class Note {
+    var text = "note"
+}
+
+@main
+fn main() {
+    let note = Note()
+    Panic.setHook { info in print(note.text) }
+    Panic.setHook { info in print(note.text + "!") }
+    print("done")
+}
+//=== a-panic-caught-leaves-the-next-call-fine
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_LEAKS=0
+module Test
+import Sable.Diagnostics
+
+@main
+fn main() {
+    let answer = try! Task.catchingPanic { 6 * 7 }
+    print(answer)
+    do {
+        _ = try Task.catchingPanic { () -> Int in fatalError("gave up") }
+        print("not caught")
+    } catch {
+        print("caught: \(error.message) at \(error.site)")
+    }
+    print(try! Task.catchingPanic { "fine again" })
+    var total = 0
+    for i in 0..<1000 {
+        do {
+            total += try Task.catchingPanic { () -> Int in
+                precondition(i % 2 == 1, "even")
+                return i
+            }
+        } catch {
+            total += 1
+        }
+    }
+    print(total)
+}
+//=== a-panic-hook-says-a-trap-in-place-of-the-report
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Diagnostics
+
+@main
+fn main() {
+    let name = "mine"
+    Panic.setHook { info in
+        print("\(name): \(info.message) at \(info.file) line \(info.line) column \(info.column)")
+    }
+    print("before")
+    fatalError("the end")
+}
+//=== a-panic-in-another-task-is-not-caught
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_LEAKS=0
+module Test
+import Sable.Diagnostics
+
+fn fail() async -> Int {
+    fatalError("in the task")
+}
+
+@main
+fn main() async {
+    let task = try! Task.catchingPanic { Task.spawn { await fail() } }
+    print(await task.value)
+}
+//=== a-panic-is-caught-in-an-actors-method
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_LEAKS=0
+module Test
+import Sable.Diagnostics
+
+actor Supervisor {
+    var failures = 0
+
+    fn run(_ n: Int) -> Int {
+        do {
+            return try Task.catchingPanic { () -> Int in
+                precondition(n > 0, "n is \(n)")
+                return n * 2
+            }
+        } catch {
+            failures += 1
+            print("caught: \(error.message)")
+            return -1
+        }
+    }
+}
+
+@main
+fn main() async {
+    let supervisor = Supervisor()
+    print(await supervisor.run(4))
+    print(await supervisor.run(-1))
+    let task = Task.spawn { await supervisor.run(5) }
+    print(await task.value)
+    print(await supervisor.failures)
+}
+//=== a-place-as-a-default-is-the-callers-place
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+fn here(file: String = #file, line: Int = #line, column: Int = #column, function: String = #function) -> String {
+    return "\(file):\(line):\(column) in \(function)"
+}
+
+fn named(_ label: String = "named") -> String { return label }
+@main
+fn main() {
+    print(here())
+    print(here())
+    print(named())
+}
+//=== a-place-as-a-default-in-a-globals-initialiser-is-its-own-files
+//@ run: run -q
+//@ no-file
+// A global of another file than the first's: its initialiser's '#file',
+// '#line' and '#column' are its own file's, the column in UTF-16 units.
+//--- sable.toml
+[package]
+name = "places"
+version = "0.1.0"
+
+[[bin]]
+name = "places"
+path = "src/main.sb"
+//--- src/main.sb
+module Test
+
+let greeting = "hello"
+
+@main
+fn main() {
+    print(greeting)
+    print("\(Button.key.file):\(Button.key.line):\(Button.key.column)")
+}
+//--- src/Button.sb
+module Test
+
+public class Button {
+    // A line between.
+    // Another.
+    public static let /* é😀 */ key = Key()
+}
+//--- src/Key.sb
+module Test
+
+public class Key {
+    public let file: String
+    public let line: Int
+    public let column: Int
+
+    public init(file: String = #file, line: Int = #line, column: Int = #column) {
+        self.file = file
+        self.line = line
+        self.column = column
+    }
+}
+//=== a-precondition-that-fails-says-so
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+@main
+fn main() {
+    let n = -3
+    precondition(n > 0, "n is positive")
+}
+//=== a-precondition-that-holds-does-nothing
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+@main
+fn main() {
+    precondition(1 < 2)
+    print("ok")
+}
+//=== a-trap-in-the-hook-falls-back-to-the-default-report
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Diagnostics
+
+@main
+fn main() {
+    Panic.setHook { info in
+        print("in the hook")
+        fatalError("again")
+    }
+    fatalError("first")
+}
+//=== an-error-caught-in-main-is-not-reported
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+union Bad: Error {
+    Oops(Int)
+
+    fn description() -> String { return "it went bad" }
+}
+
+fn go(_ n: Int) throws {
+    if n > 2 {
+        throw Bad.Oops(n)
+    }
+}
+
+@main
+fn main() throws {
+    do {
+        try go(9)
+    } catch {
+        print("caught")
+    }
+    print("end")
+}
+//=== an-error-that-leaves-an-async-main-is-reported-as-uncaught
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+union Bad: Error {
+    Oops(Int)
+
+    fn description() -> String { return "it went bad" }
+}
+
+fn go(_ n: Int) throws {
+    if n > 2 {
+        throw Bad.Oops(n)
+    }
+}
+
+fn later(_ n: Int) async throws -> Int {
+    await Task.yield()
+    try go(n)
+    return n
+}
+
+@main
+fn main() async throws {
+    print(try await later(1))
+    let n = try await later(4)
+    print(n)
+}
+//=== an-error-that-leaves-main-is-reported-as-uncaught
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+union Bad: Error {
+    Oops(Int)
+
+    fn description() -> String { return "it went bad" }
+}
+
+fn go(_ n: Int) throws {
+    if n > 2 {
+        throw Bad.Oops(n)
+    }
+}
+
+@main
+fn main() throws {
+    try go(1)
+    print("before")
+    try go(5)
+    print("unreached")
+}
+//=== an-error-thrown-in-main-itself-is-reported-where-it-is-thrown
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+struct Code {
+    var value: Int
+}
+
+@main
+fn main() throws(Code) {
+    print("start")
+    throw Code(value: 7)
+}
+//=== an-uncaught-error-goes-through-the-hook-and-ends-with-status-one
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Diagnostics
+union Bad: Error {
+    Oops(Int)
+
+    fn description() -> String { return "it went bad" }
+}
+
+fn go(_ n: Int) throws {
+    if n > 2 {
+        throw Bad.Oops(n)
+    }
+}
+
+@main
+fn main() throws {
+    Panic.setHook { info in print("hook: \(info.message) at \(info.site)") }
+    try go(3)
+}
+//=== every-kind-of-panic-is-caught-1
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_LEAKS=0
+module Test
+import Sable.Diagnostics
+fn risky() -> Int {
+    return blackBox(Int.max) + 1
+}
+
+@main
+fn main() {
+    do {
+        print(try Task.catchingPanic { risky() })
+    } catch {
+        print("caught: \(error.message)")
+    }
+    print("after")
+}
+//=== every-kind-of-panic-is-caught-2
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_LEAKS=0
+module Test
+import Sable.Diagnostics
+fn risky() -> Int {
+    let values = [1, 2]
+    return values[blackBox(5)]
+}
+
+@main
+fn main() {
+    do {
+        print(try Task.catchingPanic { risky() })
+    } catch {
+        print("caught: \(error.message)")
+    }
+    print("after")
+}
+//=== every-kind-of-panic-is-caught-3
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_LEAKS=0
+module Test
+import Sable.Diagnostics
+fn risky() -> Int {
+    let maybe: Int? = blackBox(none)
+    return maybe!
+}
+
+@main
+fn main() {
+    do {
+        print(try Task.catchingPanic { risky() })
+    } catch {
+        print("caught: \(error.message)")
+    }
+    print("after")
+}
+//=== every-kind-of-panic-is-caught-4
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_LEAKS=0
+module Test
+import Sable.Diagnostics
+fn risky() -> Int {
+    precondition(index: 3, inBounds: 2)
+    return 0
+}
+
+@main
+fn main() {
+    do {
+        print(try Task.catchingPanic { risky() })
+    } catch {
+        print("caught: \(error.message)")
+    }
+    print("after")
+}
+//=== every-kind-of-panic-is-caught-5
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_LEAKS=0
+module Test
+import Sable.Diagnostics
+fn risky() -> Int {
+    let text = "abc"
+    let byte = text.utf8[blackBox(9)]
+    return byte == 0 ? 1 : 2
+}
+
+@main
+fn main() {
+    do {
+        print(try Task.catchingPanic { risky() })
+    } catch {
+        print("caught: \(error.message)")
+    }
+    print("after")
+}
+//=== every-kind-of-trap-goes-through-the-hook-1
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Diagnostics
+
+@main
+fn main() {
+    Panic.setHook { info in print("hook: \(info.message)") }
+    let values = [1, 2]
+    print(values[blackBox(5)])
+}
+//=== every-kind-of-trap-goes-through-the-hook-2
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Diagnostics
+
+@main
+fn main() {
+    Panic.setHook { info in print("hook: \(info.message)") }
+    let maybe: Int? = blackBox(none)
+    print(maybe!)
+}
+//=== every-kind-of-trap-goes-through-the-hook-3
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Diagnostics
+
+@main
+fn main() {
+    Panic.setHook { info in print("hook: \(info.message)") }
+    print(blackBox(Int.max) + 1)
+}
+//=== every-kind-of-trap-goes-through-the-hook-4
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Diagnostics
+
+@main
+fn main() {
+    Panic.setHook { info in print("hook: \(info.message)") }
+    precondition(index: 3, inBounds: 2)
+}
+//=== fatal-error-says-why-and-where-it-was-called
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+@main
+fn main() {
+    print("before")
+    fatalError("the end")
+}
+//=== sable-backtrace-chooses-which-frames-a-trap-shows-1
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_BACKTRACE=0
+module Test
+
+@main
+fn main() {
+    fatalError("stop")
+}
+//=== sable-backtrace-chooses-which-frames-a-trap-shows-2
+//@ run: run -O0
+//@ stderr: grep -o fatal error: .*|at [\w.-]+\.sb:\d+:\d+|backtrace:|fatalError|sable_trap_with
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_BACKTRACE=1
+module Test
+
+@main
+fn main() {
+    fatalError("stop")
+}
+//=== sable-backtrace-chooses-which-frames-a-trap-shows-3
+//@ run: run -O0
+//@ stderr: grep -o fatal error: .*|at [\w.-]+\.sb:\d+:\d+|backtrace:|fatalError|sable_trap_with
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_BACKTRACE=full
+module Test
+
+@main
+fn main() {
+    fatalError("stop")
+}
+//=== taking-the-hook-leaves-the-default-report
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Diagnostics
+
+@main
+fn main() {
+    Panic.setHook { info in print("not this") }
+    let _ = Panic.takeHook()
+    fatalError("the end")
+}
+//=== the-accesses-of-the-calls-dropped-end
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_LEAKS=0
+module Test
+import Sable.Diagnostics
+var counter = 0
+
+fn bump(_ value: inout Int) {
+    value += 1
+    fatalError("in the middle")
+}
+@main
+fn main() {
+    do {
+        try Task.catchingPanic { bump(&counter) }
+    } catch {
+        print("caught: \(error.message)")
+    }
+    counter += 10
+    print(counter)
+}
+//=== the-innermost-catch-takes-the-panic-and-no-hook-runs
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_LEAKS=0
+module Test
+import Sable.Diagnostics
+
+@main
+fn main() {
+    Panic.setHook { info in print("hook: \(info.message)") }
+    let outer = try! Task.catchingPanic { () -> String in
+        do {
+            return try Task.catchingPanic { () -> String in fatalError("inner") }
+        } catch {
+            return "inner caught: \(error.message)"
+        }
+    }
+    print(outer)
+    fatalError("the end")
+}
+//=== todo-and-unimplemented-say-which-they-are-1
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+@main
+fn main() {
+    todo("parsing")
+}
+//=== todo-and-unimplemented-say-which-they-are-2
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+@main
+fn main() {
+    unimplemented()
+}
+//=== traps-on-several-threads-at-once-run-the-hook-once-1
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Diagnostics
+
+fn fail(_ i: Int) async -> Int {
+    var total = 0
+    for k in 0..<10_000 {
+        total = total + k % 7
+    }
+    precondition(total < 0, "task \(i)")
+    return total
+}
+
+@main
+fn main() async {
+    let label = "hook"
+    Panic.setHook { info in
+        print("\(label): \(info.message.hasPrefix("precondition failed: task"))")
+    }
+    var tasks: Task<Int>[>..] = []
+    for i in 0..<16 {
+        tasks.append(Task.spawn { await fail(i) })
+    }
+    for task in tasks {
+        print(await task.value)
+    }
+}
+//=== traps-on-several-threads-at-once-run-the-hook-once-2
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Diagnostics
+
+fn fail(_ i: Int) async -> Int {
+    var total = 0
+    for k in 0..<10_000 {
+        total = total + k % 7
+    }
+    precondition(total < 0, "task \(i)")
+    return total
+}
+
+@main
+fn main() async {
+    let label = "hook"
+    Panic.setHook { info in
+        print("\(label): \(info.message.hasPrefix("precondition failed: task"))")
+    }
+    var tasks: Task<Int>[>..] = []
+    for i in 0..<16 {
+        tasks.append(Task.spawn { await fail(i) })
+    }
+    for task in tasks {
+        print(await task.value)
+    }
+}
+//=== traps-on-several-threads-at-once-run-the-hook-once-3
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Diagnostics
+
+fn fail(_ i: Int) async -> Int {
+    var total = 0
+    for k in 0..<10_000 {
+        total = total + k % 7
+    }
+    precondition(total < 0, "task \(i)")
+    return total
+}
+
+@main
+fn main() async {
+    let label = "hook"
+    Panic.setHook { info in
+        print("\(label): \(info.message.hasPrefix("precondition failed: task"))")
+    }
+    var tasks: Task<Int>[>..] = []
+    for i in 0..<16 {
+        tasks.append(Task.spawn { await fail(i) })
+    }
+    for task in tasks {
+        print(await task.value)
+    }
+}
+//=== with-no-debugger-break-does-nothing
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Diagnostics
+
+@main
+fn main() {
+    print(Debugger.isAttached)
+    Debugger.break()
+    print("after")
+}
+//=== a-throwing-main-is-called-by-the-type-it-has
+//@ run: build --emit llvm-ir -O0
+//@ view: grep -o call \{ i1, [^\n]* \} @"sable\.Test\.main"\(\)|call void @"sable\.Test\.main"\(\)
+module Test
+
+struct Code {
+    var value: Int
+    var detail: String
+}
+
+fn go(_ n: Int) throws(Code) {
+    if n > 3 { throw Code(value: n, detail: "big") }
+}
+
+@main
+fn main() throws(Code) {
+    try go(1)
+}
+//=== a-throwing-mains-result-is-the-exit-status
+//@ run: build --emit llvm-ir -O0
+//@ view: grep -o %p = call \{ i1, i64, [^\n]* \} @"sable\.Test\.main"\(\)\n {2}%r = extractvalue \{ i1, i64, [^\n]* \} %p, 1\n
+module Test
+
+struct Code {
+    var value: Int
+}
+
+fn go(_ n: Int) throws(Code) -> Int {
+    if n > 3 { throw Code(value: n) }
+    return n
+}
+
+@main
+fn main() throws(Code) -> Int {
+    return try go(1)
+}
+//=== a-debug-build-names-each-frame-by-its-line
+//@ run: run -g
+//@ skip: the backtrace on standard error has addresses and per-system frame names; needs a view of standard error (see panic-tests.notmoved)
+// not moved
+//=== a-backtrace-names-a-frame-by-its-name-where-its-symbol-is-shortened
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_BACKTRACE=1
+//@ stderr: grep -o fatal error: .*|sable\.Test\.Element\.witness \+ |sable\.Test\.pair|~
+module Test
+
+struct Element {
+    let n: Int
+    fn witness() -> Int {
+        precondition(n < 3, "small")
+        return n
+    }
+}
+
+fn pair<A, B>(_ a: A, _ b: B, _ e: Element) -> Int {
+    return e.witness()
+}
+
+@main
+fn main() {
+    print(pair(Element { n: 1 }, Element { n: 1 }, Element { n: 1 }))
+    print(pair(Element { n: 1 }, Element { n: 1 }, Element { n: 5 }))
+}

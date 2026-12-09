@@ -1,0 +1,392 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Lints/MoreLints.cs: the lints of shadowed locals,
+// self-assignment, unused private declarations and constant arithmetic.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// 'shadowed_local': a 'let' or 'var' in an inner block that hides a local
+/// of the same name from a block around it.
+///
+/// Declaring the name again in the same block ('let x = x + 1' after 'let
+/// x') is a deliberate rebinding, and 'if let x = x' a deliberate
+/// unwrapping; neither is reported. A parameter hidden is
+/// 'shadowed_parameter''s.
+final class ShadowedLocalLint: Lint {
+    init() { }
+
+    public override var name: String => "shadowed_local"
+    public override var code: ErrorCode => .LNT_ShadowedLocal
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "a local in an inner block that hides a local of the same name from a block around it"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            var declared: (local: LocalSymbol, origin: LocalOrigin)[>..] = []
+            for each in BodyFacts.of(context, body.body).declared {
+                if !each.local.declarations.isEmpty && !BodyFacts.ignored(each.local.name) {
+                    declared.append(each)
+                }
+            }
+
+            for (inner, innerOrigin) in declared {
+                if innerOrigin != .Declaration && innerOrigin != .Destructuring {
+                    continue
+                }
+
+                let at = inner.declarations[0]
+                let innerBlock = ShadowedLocalLint.blockOf(at)
+                for (outer, outerOrigin) in declared {
+                    if outer === inner || outer.name != inner.name {
+                        continue
+                    }
+
+                    guard let scope = ShadowedLocalLint.scopeOf(outer, outerOrigin) else {
+                        continue
+                    }
+
+                    // In scope where the inner one is declared, and from a
+                    // block outside the inner one's.
+                    var visible = scope.span.contains(at.span.start)
+                    if outerOrigin != .Loop {
+                        visible = visible && outer.declarations[0].span.start < at.span.start
+                    }
+
+                    var sameBlock = false
+                    if let block = innerBlock {
+                        sameBlock = block == scope
+                    }
+
+                    if visible && !sameBlock {
+                        context.report(at, "'\(inner.name)' hides the local of that name declared on line \(ShadowedLocalLint.lineOf(context, outer.declarations[0])); give one of them another name")
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    /// The line a node starts on, from 1.
+    static fn lineOf(_ context: LintContext, _ node: SyntaxNode) -> Int {
+        return SourceLines(context.tree.tree.text.text).linePosition(node.span.start).line
+    }
+
+    /// The block a declaration is a statement of.
+    static fn blockOf(_ node: SyntaxNode) -> SyntaxNode? {
+        for around in BodyFacts.ancestorsAndSelf(node.parent) {
+            if BlockSyntax.cast(around) != none {
+                return around
+            }
+        }
+
+        return none
+    }
+
+    /// Where a local can be named: the rest of its block for a 'let' or
+    /// 'var', the loop's body for a loop variable, a name of a 'for (a, b)
+    /// in' loop's pattern among them. None for a binding of a condition or a
+    /// pattern, whose reach is not a block of its own here.
+    static fn scopeOf(_ local: LocalSymbol, _ origin: LocalOrigin) -> SyntaxNode? {
+        if origin == .Destructuring, let loop = ShadowedLocalLint.loopOf(local.declarations[0]) {
+            return loop.body.node
+        }
+
+        return match origin {
+            case .Declaration, .Destructuring => ShadowedLocalLint.blockOf(local.declarations[0])
+            case .Loop                        => ShadowedLocalLint.loopBodyOf(local.declarations[0])
+            default                           => none
+        }
+    }
+
+    /// The 'for' loop whose pattern a name is declared in: 'for (a, b) in'
+    /// takes its element apart for each turn.
+    static fn loopOf(_ node: SyntaxNode) -> ForStatementSyntax? {
+        for around in BodyFacts.ancestorsAndSelf(node) {
+            if let loop = ForStatementSyntax.cast(around) {
+                return loop.pattern.node.span.contains(node.span.start) ? loop : none
+            }
+        }
+
+        return none
+    }
+
+    static fn loopBodyOf(_ node: SyntaxNode) -> SyntaxNode? {
+        for around in BodyFacts.ancestorsAndSelf(node) {
+            if let loop = ForStatementSyntax.cast(around) {
+                return loop.body.node
+            }
+        }
+
+        return none
+    }
+}
+
+/// 'self_assignment': 'x = x', which changes nothing.
+final class SelfAssignmentLint: Lint {
+    init() { }
+
+    public override var name: String => "self_assignment"
+    public override var code: ErrorCode => .LNT_SelfAssignment
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "a place assigned its own value, as 'x = x' or 'self.count = self.count'"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            SelfAssignmentLint.walk(context, body.body)
+        }
+    }
+
+    static fn walk(_ context: LintContext, _ node: BoundNode) {
+        if let statement = node as? BoundExpressionStatement, let assignment = statement.expression as? BoundAssignment,
+            SelfAssignmentLint.samePlace(assignment.target, assignment.value) {
+            let place = assignment.target.syntax.text.trimmed()
+            let message = "'\(place)' is assigned its own value, which changes nothing; was another value meant?"
+            if let lines = context.wholeLinesOf(statement.syntax) {
+                context.report(assignment.syntax, message, LintContext.fix("Remove the assignment", [TextChange(lines, "")]))
+            } else {
+                context.report(assignment.syntax, message)
+            }
+        }
+
+        for child in node.children {
+            SelfAssignmentLint.walk(context, child)
+        }
+    }
+
+    /// Whether two expressions name the same stored place: the same local or
+    /// parameter, or the same stored field of the same place. A computed
+    /// property is not one — its getter and setter may do anything — and
+    /// neither is an element, whose index may differ.
+    static fn samePlace(_ target: BoundExpression, _ given: BoundExpression) -> Bool {
+        var value = given
+        while let conversion = value as? BoundConversion, conversion.conversionKind == .Identity {
+            value = conversion.operand
+        }
+
+        if let a = target as? BoundLocalAccess {
+            if let b = value as? BoundLocalAccess {
+                return a.local === b.local
+            }
+
+            return false
+        }
+
+        if let a = target as? BoundParameterAccess {
+            if let b = value as? BoundParameterAccess {
+                return a.parameter === b.parameter
+            }
+
+            return false
+        }
+
+        if target is BoundSelfAccess {
+            return value is BoundSelfAccess
+        }
+
+        if let a = target as? BoundFieldAccess {
+            guard let b = value as? BoundFieldAccess else {
+                return false
+            }
+
+            if a.field.isComputed || !SelfAssignmentLint.sameField(a.field, b.field) {
+                return false
+            }
+
+            if a.receiver == none && b.receiver == none {
+                return true
+            }
+
+            if let x = a.receiver, let y = b.receiver {
+                return SelfAssignmentLint.samePlace(x, y)
+            }
+
+            return false
+        }
+
+        return false
+    }
+
+    /// The same field: one symbol, or the same declaration seen through one
+    /// generic type's arguments twice.
+    static fn sameField(_ a: FieldSymbol, _ b: FieldSymbol) -> Bool {
+        if a === b {
+            return true
+        }
+
+        let x = a.declarations
+        let y = b.declarations
+        return a.name == b.name && !x.isEmpty && !y.isEmpty && x[0] == y[0]
+    }
+}
+
+/// 'unused_private': a 'private' function or type nothing outside its own
+/// declaration names.
+///
+/// 'private' reaches the declaration around it and its extensions in the
+/// module, so every file but the core library's is searched. A function
+/// only its own body calls — recursion and nothing else — is unused too. A
+/// function whose signature something else dictates (an override, a
+/// protocol's requirement, 'main') or that the harness or another language
+/// calls ('@test', '@bench', '@export') is never reported; nor are
+/// operators, initialisers and accessors, which are used without being
+/// named.
+final class UnusedPrivateLint: Lint {
+    init() { }
+
+    public override var name: String => "unused_private"
+    public override var code: ErrorCode => .LNT_UnusedPrivate
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "a private function or type that nothing outside its own declaration uses"
+
+    static fn calledFromOutside(_ attribute: String) -> Bool {
+        return attribute == "test" || attribute == "suite" || attribute == "bench" || attribute == "fuzz" || attribute == "export" || attribute == "extern"
+    }
+
+    public override fn check(_ context: LintContext) {
+        var trees: SourceFile[>..] = []
+        for tree in context.compilation.syntaxTrees {
+            if !Lints.isCoreLibrary(tree) && CompilationUnitSyntax.cast(tree.root) != none {
+                trees.append(tree)
+            }
+        }
+
+        var inactive: Set<String>? = none
+        for declaration in context.tree.root.descendantNodes() {
+            if DeclarationSyntax.cast(declaration) == none {
+                continue
+            }
+
+            if let parent = Compilation.syntaxParent(declaration), DeclarationStatementSyntax.cast(parent) != none {
+                continue
+            }
+
+            guard let symbol = context.compilation.getDeclaredSymbol(declaration), symbol.declaredAccessibility == .Private else {
+                continue
+            }
+
+            var what: String? = none
+            if let function = symbol as? FunctionSymbol {
+                if function.functionKind == .Ordinary && !function.isOverride && !UnusedParameterLint.signatureIsDictated(function) {
+                    what = "function"
+                }
+            } else if let type = symbol as? NamedTypeSymbol, type.typeKind != .Error {
+                what = "type"
+            }
+
+            guard let kind = what else {
+                continue
+            }
+
+            if BodyFacts.ignored(symbol.name) || Compilation.attributesOf(declaration).contains(where: { UnusedPrivateLint.calledFromOutside(Compilation.attributeName($0)) }) {
+                continue
+            }
+
+            // An '#if' branch not compiled may use it.
+            if inactive == none {
+                var names = Set<String>()
+                for tree in trees {
+                    for name in BodyFacts.namesInInactiveCode(tree.root) {
+                        names.insert(name)
+                    }
+                }
+
+                inactive = names
+            }
+
+            if inactive!.contains(symbol.name) {
+                continue
+            }
+
+            var used = false
+            for tree in trees {
+                if UnusedPrivateLint.usedIn(context.compilation.getSemanticModel(tree), tree == context.tree, symbol, declaration) {
+                    used = true
+                    break
+                }
+            }
+
+            if !used {
+                context.report(UnusedPrivateLint.nameOf(declaration, symbol.name), "the private \(kind) '\(symbol.name)' is never used")
+            }
+        }
+    }
+
+    /// Whether a file names the symbol anywhere outside its own declaration.
+    static fn usedIn(_ model: SemanticModel, _ declaredHere: Bool, _ symbol: Symbol, _ declaration: SyntaxNode) -> Bool {
+        for span in model.findReferences(symbol) {
+            if !declaredHere || !declaration.span.contains(span.start) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The name in a declaration, which is what is reported; the
+    /// declaration when it is not found.
+    static fn nameOf(_ declaration: SyntaxNode, _ name: String) -> SyntaxNode {
+        if let token = BodyFacts.nameToken(declaration, name), let parent = token.parent, parent.span.start == token.span.start && parent.span.length == token.span.length {
+            return parent
+        }
+
+        return declaration
+    }
+}
+
+/// 'constant_arithmetic': integer arithmetic in a function whose operands
+/// are all written out, and that overflows its type or divides by zero — a
+/// trap whenever it runs; and division by a zero written out.
+///
+/// A 'const''s initialiser is already worked out by the compiler, and its
+/// overflow is the error S3201; this is the same arithmetic in a body,
+/// which the compiler leaves to run.
+final class ConstantArithmeticLint: Lint {
+    init() { }
+
+    public override var name: String => "constant_arithmetic"
+    public override var code: ErrorCode => .LNT_ConstantArithmetic
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "integer arithmetic on constants that overflows or divides by zero, and so traps whenever it runs"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            ConstantArithmeticLint.walk(context, body.body)
+        }
+    }
+
+    static fn walk(_ context: LintContext, _ node: BoundNode) {
+        let core = context.compilation.core
+        var arithmetic: BoundExpression? = none
+        if let binary = node as? BoundBinaryOperator, binary.method == none {
+            arithmetic = binary
+        } else if let unary = node as? BoundUnaryOperator, unary.operatorKind == .Negate {
+            arithmetic = unary
+        }
+
+        if let expression = arithmetic, core.isInteger(expression.type) {
+            var folding = ConstantFolding(core)
+            if folding.of(expression) != none {
+                // All constant, and in range: nothing in it traps.
+                return
+            }
+
+            if !folding.diagnostics.isEmpty {
+                context.report(node.syntax, "\(folding.diagnostics[0].message), so it traps whenever it runs")
+                return
+            }
+
+            if let division = node as? BoundBinaryOperator, division.operatorKind == .Divide || division.operatorKind == .Remainder {
+                var right = ConstantFolding(core)
+                if let divisor = right.of(division.right), divisor.isZero {
+                    context.report(node.syntax, "'\(node.syntax.text.trimmed())' divides by zero, so it traps whenever it runs")
+                }
+            }
+        }
+
+        for child in node.children {
+            ConstantArithmeticLint.walk(context, child)
+        }
+    }
+}

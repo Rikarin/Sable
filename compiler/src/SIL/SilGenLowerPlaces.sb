@@ -1,0 +1,1408 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.cs, lines 9383-10437, of FunctionLowering: places
+// worked out through a subscript's 'modify' (_modifying, _placed, PlaceOf,
+// ModifiedPlace) or read out and written back (SubscriptForWriteBack);
+// literals; interpolation and the holes' text; optionals wrapped and
+// unwrapped; operators the program declares; and casts — of an
+// existential, an 'any Error', a metatype, an object.
+//
+// A place's borrows, a List the C# hands down and adds to, are an inout
+// array here. A C# 'params' list is a variadic parameter.
+//
+// The literal's value, the C#'s object (an int, a long, a ulong, an
+// Int128, a UInt128, a double, a bool, a Rune, a string), is a
+// LiteralValue; an integer of it is a sign and a magnitude
+// (LiteralInteger), not a BigInteger, as no literal is wider than 128 bits.
+//
+// Calls into the rest of FunctionLowering and SilGen are written as the C#
+// has them: 'address', 'expression', 'emit', 'missing'... The C#'s
+// 'DebugFormat' (SilGen.Unspecialised.cs:3384) is 'SilGen.debugFormat'.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// An integer literal's value, of whichever width the lexer and binder gave
+/// it: its sign and its magnitude.
+struct LiteralInteger {
+    let negative: Bool
+    let magnitude: U128
+
+    init(_ negative: Bool, _ magnitude: U128) {
+        self.negative = negative && magnitude != 0
+        self.magnitude = magnitude
+    }
+
+    /// The value as the C# writes it: '-5', '18446744073709551615'.
+    var text: String => negative ? "-\(magnitude)" : "\(magnitude)"
+}
+
+extension FunctionLowering {
+    /// A value evaluated as any is, inside a place but not part of where it
+    /// is: no subscript in it is referred into.
+    fn unmodifying<T>(_ evaluate: () -> T) -> T {
+        let outer = modifying
+        modifying = 0
+        defer {
+            modifying = outer
+        }
+
+        return evaluate()
+    }
+
+    /// Where a place is, for a use that evaluates 'others' while it is
+    /// held: through a subscript's 'modify' when nothing evaluated after the
+    /// reference is made — those, and the indices along the place — can
+    /// reach what it refers into.
+    fn placeOf(_ place: BoundExpression, _ borrows: inout SilValue[>..], _ others: BoundExpression[>..]) -> SilValue? {
+        let through = modifies(place, others)
+        modifying += through ? 1 : 0
+        defer {
+            modifying -= through ? 1 : 0
+        }
+
+        return address(place, &borrows)
+    }
+
+    /// Whether a place is reached through a subscript's 'modify', and
+    /// nothing evaluated while the reference it gives is held — the
+    /// 'others', and the indices along the place outside the first
+    /// 'modify' — can reach what it refers into.
+    fn modifies(_ place: BoundExpression, _ others: BoundExpression[>..]) -> Bool {
+        if !throughModify(place) {
+            return false
+        }
+
+        // The indices of the place's parts, outermost first, up to the
+        // innermost 'modify', whose own are evaluated before it gives anything.
+        var after: BoundExpression[>..] = []
+        var outer: BoundExpression[>..] = []
+        var at = place
+        while true {
+            if let index = at as? BoundIndexAccess {
+                if let indexer = index.subscriptFunction, asArrayIndexing(index) == none, generator.subscriptModify(subscriptWitness(indexer, index.receiver)) != none {
+                    after.append(contentsOf: outer)
+                }
+
+                outer.append(contentsOf: index.indices)
+                at = index.receiver
+                continue
+            }
+
+            if let fieldAccess = at as? BoundFieldAccess, let receiver = fieldAccess.receiver {
+                at = receiver
+                continue
+            }
+
+            if let element = at as? BoundTupleElementAccess {
+                at = element.receiver
+                continue
+            }
+
+            if let conversion = at as? BoundConversion {
+                at = conversion.operand
+                continue
+            }
+
+            break
+        }
+
+        var reached = others
+        reached.append(contentsOf: after)
+        return leavesAlone(place, reached)
+    }
+
+    /// Where a subscript's 'modify' keeps the value: the call, given the
+    /// receiver where it is, gives a reference into it, which the caller
+    /// changes in place. The receiver's own access — an object's field, a
+    /// box — is held in 'borrows' until the caller is done with the place,
+    /// as an array element's is.
+    fn modifiedPlace(_ subscripted: BoundIndexAccess, _ modify: FunctionSymbol, _ borrows: inout SilValue[>..]) -> SilValue? {
+        let receiver = subscripted.receiver
+        let kind = sub(receiver.type).typeKind
+        let isPlaced = !(receiver is BoundSelfAccess) && kind != .Class && kind != .Actor
+        if isPlaced {
+            guard let receiverAddress = address(receiver, &borrows) else {
+                return none
+            }
+
+            placed[receiver] = receiverAddress
+        }
+
+        let call = BoundCall(subscripted.syntax, receiver, modify, subscripted.indices, type: ReferenceTypeSymbol(subscripted.type))
+        call.substitution = subscripted.substitution
+
+        // The indices are evaluated as any arguments are: a place in them is not this one's.
+        defer {
+            if isPlaced {
+                _ = placed.remove(receiver)
+            }
+        }
+
+        return unmodifying({ self.expression(call) })
+    }
+
+    /// Whether evaluating 'others', after a place in 'place''s root is
+    /// referred to and before it is used, cannot reach the root. A local no
+    /// closure captured, or an inout parameter, is reached only by its name,
+    /// so anything that does not name it leaves it alone; anything else —
+    /// self, an object's field, a global — any code may reach, so only
+    /// literals and plain reads of locals and parameters do.
+    fn leavesAlone(_ place: BoundExpression, _ others: BoundExpression[>..]) -> Bool {
+        var root = FunctionLowering.rootOf(place)
+        if let local = root as? LocalSymbol {
+            var captured = false
+            if let info = closure, info.captures[CaptureKey.Of(local)] != none {
+                captured = true
+            }
+
+            if boxed.contains(local) || captured {
+                root = none
+            }
+        }
+
+        guard let named = root else {
+            return others.allSatisfy({ FunctionLowering.leavesAlone($0) })
+        }
+
+        return others.allSatisfy({ !FunctionLowering.names($0, named) })
+    }
+
+    /// A literal, or a plain read of a local or a parameter (LeavesAlone).
+    static fn leavesAlone(_ expression: BoundExpression) -> Bool {
+        if expression is BoundLiteral || expression is BoundLocalAccess || expression is BoundParameterAccess {
+            return true
+        }
+
+        if let conversion = expression as? BoundConversion,
+            conversion.conversionKind == .Identity || conversion.conversionKind == .LiteralTyping || conversion.conversionKind == .OptionalWrap {
+            return FunctionLowering.leavesAlone(conversion.operand)
+        }
+
+        return false
+    }
+
+    /// Whether a node names a local or a parameter (LeavesAlone).
+    static fn names(_ node: BoundNode, _ root: Symbol) -> Bool {
+        if let access = node as? BoundLocalAccess {
+            return access.local === root
+        }
+
+        if let access = node as? BoundParameterAccess {
+            return access.parameter === root
+        }
+
+        return node.children.contains(where: { FunctionLowering.names($0, root) })
+    }
+
+    /// The local or parameter a place is part of; none for self's, an
+    /// object's or a global's (LeavesAlone).
+    static fn rootOf(_ expression: BoundExpression) -> Symbol? {
+        if let access = expression as? BoundLocalAccess {
+            return access.local
+        }
+
+        if let access = expression as? BoundParameterAccess {
+            return access.parameter.modifier == .InOut ? access.parameter : none
+        }
+
+        if let fieldAccess = expression as? BoundFieldAccess, let receiver = fieldAccess.receiver, !receiver.type.isReferenceType {
+            return FunctionLowering.rootOf(receiver)
+        }
+
+        if let index = expression as? BoundIndexAccess, !index.receiver.type.isReferenceType {
+            return FunctionLowering.rootOf(index.receiver)
+        }
+
+        if let element = expression as? BoundTupleElementAccess {
+            return FunctionLowering.rootOf(element.receiver)
+        }
+
+        if let conversion = expression as? BoundConversion, conversion.conversionKind == .Identity {
+            return FunctionLowering.rootOf(conversion.operand)
+        }
+
+        if let unwrap = expression as? BoundConversion, unwrap.isForceUnwrap {
+            return FunctionLowering.rootOf(unwrap.operand)
+        }
+
+        return none
+    }
+
+    /// Whether a place is part of what a subscript with a 'modify' gives.
+    fn throughModify(_ place: BoundExpression) -> Bool {
+        if standIn(place) != none {
+            return false
+        }
+
+        if let subscripted = place as? BoundIndexAccess, let indexer = subscripted.subscriptFunction, asArrayIndexing(subscripted) == none,
+            generator.subscriptModify(subscriptWitness(indexer, subscripted.receiver)) != none {
+            return true
+        }
+
+        if let fieldAccess = place as? BoundFieldAccess, let receiver = fieldAccess.receiver {
+            return throughModify(receiver)
+        }
+
+        if let index = place as? BoundIndexAccess {
+            return throughModify(index.receiver)
+        }
+
+        if let element = place as? BoundTupleElementAccess {
+            return throughModify(element.receiver)
+        }
+
+        if let conversion = place as? BoundConversion, conversion.conversionKind == .Identity {
+            return throughModify(conversion.operand)
+        }
+
+        if let unwrap = place as? BoundConversion, unwrap.isForceUnwrap {
+            return throughModify(unwrap.operand)
+        }
+
+        return false
+    }
+
+    /// What a subscript gives has no address to change part of it at, as a
+    /// computed property's has not: it is read, by the getter, into a slot
+    /// of its own, which is changed instead, and handed to the setter once
+    /// the caller ends 'borrows'. The indices are worked out once, for both.
+    fn subscriptForWriteBack(_ subscripted: BoundIndexAccess, _ setter: FunctionSymbol, _ borrows: inout SilValue[>..]) -> SilValue? {
+        var indices: BoundExpression[>..] = []
+        var indexSlots: SilValue[>..] = []
+        for index in subscripted.indices {
+            guard let value = expression(index) else {
+                return none
+            }
+
+            let indexSlot = newSlot(value.type, "$index")
+            _ = emit(StoreInst(owned(value), indexSlot, .Init))
+            indexSlots.append(indexSlot)
+            let indexLocal = LocalSymbol("$index", core.unit, none, true)
+            slots[indexLocal] = indexSlot
+            indices.append(BoundLocalAccess(index.syntax, indexLocal, narrowed: index.type))
+        }
+
+        let read = BoundIndexAccess(subscripted.syntax, subscripted.type, subscripted.receiver, indices)
+        read.subscriptFunction = subscripted.subscriptFunction
+        read.substitution = subscripted.substitution
+        guard let currentValue = expression(read) else {
+            return none
+        }
+
+        let slot = newSlot(currentValue.type, "$subscript")
+        _ = emit(StoreInst(owned(currentValue), slot, .Init))
+        let temporary = LocalSymbol("$subscript", core.unit, none, true)
+        slots[temporary] = slot
+
+        let taken = BoundUnaryOperator(subscripted.syntax, subscripted.type, .Move, BoundLocalAccess(subscripted.syntax, temporary, narrowed: subscripted.type))
+        var setterArguments = indices
+        setterArguments.append(taken)
+        let setterCall = BoundCall(subscripted.syntax, subscripted.receiver, setter, setterArguments)
+        setterCall.substitution = subscripted.substitution
+        // The indices are copied into the read and the setter's call, so
+        // their slots are emptied once it is made: a loop fills them again.
+        let emptied = indexSlots
+        borrows.append(WriteBack({
+            _ = self.expression(setterCall)
+            for indexSlot in emptied {
+                _ = self.emit(DestroyAddrInst(indexSlot))
+            }
+        }))
+
+        return slot
+    }
+
+    fn literal(_ literal: BoundLiteral, _ type: TypeSymbol) -> SilValue? {
+        // 'none': the optional with nothing in it.
+        if literal.value == none, let optional = lowerType(type) as? EnumType {
+            let noneIndex = optional.caseIndex("None")
+            if noneIndex >= 0 {
+                return emit(EnumInst(optional, noneIndex, none))
+            }
+        }
+
+        // A plain enum's case is bound as a literal naming it; a '@flags'
+        // enum's is the integer it is.
+        if let flagName = FunctionLowering.literalText(literal.value), let flags = sub(type) as? NamedTypeSymbol, flags.typeKind == .Enum, flags.isFlags {
+            if let flagsType = lowerType(flags), let flag = FunctionLowering.enumCase(flags, flagName) {
+                return emit(IntegerLiteralInst(flagsType, Int(flag.rawValue)))
+            }
+
+            return missing(literal, "the flag '\(flagName)'")
+        }
+
+        if let caseName = FunctionLowering.literalText(literal.value), let named = type as? NamedTypeSymbol, named.typeKind == .Enum {
+            if let enumType = lowerType(type) as? EnumType {
+                let index = enumType.caseIndex(caseName)
+                if index >= 0 {
+                    return emit(EnumInst(enumType, index, none))
+                }
+            }
+
+            return missing(literal, "the enum case '\(caseName)'")
+        }
+
+        guard let silType = lowerType(type) else {
+            return missing(literal, "a literal of type '\(type.toDisplayString())'")
+        }
+
+        return literalValue(literal.value, false, silType, literal.syntax)
+    }
+
+    /// The text a literal holds: a string's, or the name of an enum's case.
+    static fn literalText(_ value: LiteralValue?) -> String? {
+        if let given = value, case .Token(let token) = given, case .Text(let text) = token {
+            return text
+        }
+
+        return none
+    }
+
+    /// An enum's case of a name (the C#'s GetMembers(name).OfType<EnumCaseSymbol>().FirstOrDefault()).
+    static fn enumCase(_ type: NamedTypeSymbol, _ name: String) -> EnumCaseSymbol? {
+        for member in type.members(named: name) {
+            if let enumCase = member as? EnumCaseSymbol {
+                return enumCase
+            }
+        }
+
+        return none
+    }
+
+    /// A type's first function of a name (the C#'s GetMembers(name).OfType<FunctionSymbol>().FirstOrDefault()).
+    static fn firstFunction(_ type: NamedTypeSymbol?, _ name: String) -> FunctionSymbol? {
+        guard let owner = type else {
+            return none
+        }
+
+        for member in owner.members(named: name) {
+            if let function = member as? FunctionSymbol {
+                return function
+            }
+        }
+
+        return none
+    }
+
+    fn literalValue(_ value: LiteralValue?, _ negative: Bool, _ type: SilType, _ at: SyntaxNode) -> SilValue? {
+        if type == SilType.string, let text = FunctionLowering.literalText(value) {
+            return emit(StringLiteralInst(text))
+        }
+
+        if type == SilType.bool, let given = value, case .Token(let token) = given, case .Boolean(let flag) = token {
+            return emit(IntegerLiteralInst(SilType.bool, flag ? 1 : 0))
+        }
+
+        if type == SilType.char, let given = value, case .Token(let token) = given, case .Character(let scalar) = token {
+            return emit(IntegerLiteralInst(SilType.char, Int(scalar.codePoint)))
+        }
+
+        if type == SilType.int, let whole = FunctionLowering.integerOf(value) {
+            let number = LiteralInteger(whole.negative != negative, whole.magnitude)
+            let fits = number.negative ? number.magnitude <= U128(1) << 63 : number.magnitude <= U128(Int.max)
+            if !fits {
+                fail(at, "the integer '\(whole.text)', which does not fit in Int")
+                return none
+            }
+
+            let bits = number.negative ? 0 &- I128(number.magnitude) : I128(number.magnitude)
+            return emit(IntegerLiteralInst(SilType.int, Int(bits)))
+        }
+
+        if let info = SilType.integerInfo(type), let integer = FunctionLowering.integerOf(value) {
+            let number = LiteralInteger(integer.negative != negative, integer.magnitude)
+            var fits = false
+            if number.negative {
+                fits = info.signed && number.magnitude <= U128(1) << (info.bits - 1)
+            } else if info.signed {
+                fits = number.magnitude <= (U128(1) << (info.bits - 1)) - 1
+            } else {
+                fits = info.bits >= 128 || number.magnitude <= (U128(1) << info.bits) - 1
+            }
+
+            if !fits {
+                fail(at, "the integer '\(negative ? "-" : "")\(integer.text)', which does not fit in \(type.description)")
+                return none
+            }
+
+            // The bits, read as signed: an unsigned value past the signed
+            // range is kept as the negative number with the same bits.
+            let bitsValue = number.negative ? 0 &- I128.truncating(number.magnitude) : I128.truncating(number.magnitude)
+            return emit(IntegerLiteralInst(type, wide: bitsValue))
+        }
+
+        if SilType.isFloat(type) {
+            var real: F64? = none
+            if let given = value, case .Token(let token) = given, case .Float(let float) = token {
+                real = float
+            } else if let exact = FunctionLowering.integerOf(value) {
+                real = exact.negative ? -F64(exact.magnitude) : F64(exact.magnitude)
+            }
+
+            if let found = real {
+                return emit(FloatLiteralInst(negative ? -found : found, type))
+            }
+        }
+
+        fail(at, "the literal '\(FunctionLowering.describe(at))' of type \(type.description)")
+        return none
+    }
+
+    /// An integer literal's value, of whichever width the lexer and binder
+    /// gave it; none for anything else.
+    static fn integerOf(_ value: LiteralValue?) -> LiteralInteger? {
+        guard let given = value else {
+            return none
+        }
+
+        match given {
+            case .Int64(let n)  => return LiteralInteger(n < 0, n < 0 ? U128(0 &- I128(n)) : U128(n))
+            case .Int128(let n) => return LiteralInteger(n < 0, n < 0 ? U128.truncating(0 &- n) : U128(n))
+            case .Token(let token) => {
+                if case .Integer(let n) = token {
+                    return LiteralInteger(false, n)
+                }
+
+                return none
+            }
+            default => return none
+        }
+    }
+
+    /// True for a TextWriter's 'write(_:)' given an interpolation, on a
+    /// writer named by a variable, a parameter or self — read again for each
+    /// piece with nothing else done on the way. A TextWriter's contract is
+    /// that writing text in pieces writes it as writing it whole would.
+    fn writesInPieces(_ call: BoundCall, _ interpolated: BoundInterpolatedString) -> Bool {
+        guard InterpolatedStringExpressionSyntax.cast(interpolated.syntax) != none, call.function.name == "write", call.function.parameters.count == 1 else {
+            return false
+        }
+
+        let parameter = call.function.parameters[0]
+        guard parameter.label == none || parameter.label == "_", let receiver = call.receiver else {
+            return false
+        }
+
+        guard receiver is BoundLocalAccess || receiver is BoundParameterAccess || receiver is BoundSelfAccess, parameter.type.equals(core.string) else {
+            return false
+        }
+
+        guard let writer = core.unit.type(named: "TextWriter"), writer.typeKind == .Protocol else {
+            return false
+        }
+
+        return Conversions.satisfies(sub(receiver.type), writer)
+    }
+
+    fn writeInPieces(_ call: BoundCall, _ interpolated: BoundInterpolatedString) {
+        let syntax = InterpolatedStringExpressionSyntax.cast(interpolated.syntax)!
+        var hole = 0
+        for content in syntax.contents {
+            var piece: BoundExpression
+            if let text = InterpolatedTextSyntax.cast(content.node) {
+                let value = FunctionLowering.tokenText(text.textToken)
+                if value.isEmpty {
+                    continue
+                }
+
+                piece = BoundLiteral(content.node, core.string, LiteralValue.Token(SyntaxValue.Text(value)))
+            } else {
+                if hole >= interpolated.parts.count {
+                    return
+                }
+
+                piece = BoundInterpolationHole(content.node, core.string, interpolated.parts[hole], interpolated.formats[hole])
+                hole += 1
+            }
+
+            let pieceCall = BoundCall(call.syntax, call.receiver, call.function, [piece], type: call.type)
+            pieceCall.substitution = call.substitution
+            statement(BoundExpressionStatement(call.syntax, pieceCall))
+            if current == none {
+                return
+            }
+        }
+    }
+
+    /// The text of an interpolation's run of characters ('text.TextToken.Value as string ?? ""').
+    static fn tokenText(_ token: SyntaxToken) -> String {
+        if let value = token.green.value, case .Text(let text) = value {
+            return text
+        }
+
+        return ""
+    }
+
+    fn interpolation(_ interpolated: BoundInterpolatedString) -> SilValue? {
+        guard let syntax = InterpolatedStringExpressionSyntax.cast(interpolated.syntax) else {
+            return missing(interpolated, "this interpolated string")
+        }
+
+        // Every piece first, then one string of them all: an
+        // interpolation of five pieces is one allocation, not four.
+        var pieces: SilValue[>..] = []
+        var hole = 0
+        for content in syntax.contents {
+            var piece: SilValue
+            if let text = InterpolatedTextSyntax.cast(content.node) {
+                let value = FunctionLowering.tokenText(text.textToken)
+                if value.isEmpty {
+                    continue
+                }
+
+                piece = emit(StringLiteralInst(value))
+            } else {
+                if hole >= interpolated.parts.count {
+                    return none
+                }
+
+                guard let written = self.hole(interpolated.parts[hole], interpolated.formats[hole]) else {
+                    return none
+                }
+
+                piece = written
+                hole += 1
+            }
+
+            pieces.append(hold(piece))
+        }
+
+        return joined(pieces)
+    }
+
+    /// Held strings, joined: the one itself, or one string of them all,
+    /// each piece ended after — in the order they were held.
+    fn joined(_ pieces: SilValue[>..]) -> SilValue {
+        if pieces.isEmpty {
+            return emit(StringLiteralInst(""))
+        }
+
+        if pieces.count == 1 {
+            return unhold(pieces[0])
+        }
+
+        let joinedValue = emit(BuiltinInst("string_concat_many", SilType.string, pieces))
+        var i = pieces.count - 1
+        while i >= 0 {
+            end(pieces[i])
+            i -= 1
+        }
+
+        return joinedValue
+    }
+
+    /// Whether a format spec is '?''s, 'DebugFormat' (the C#'s record
+    /// equality, field by field).
+    static fn isDebugFormat(_ specifier: FormatSpecifier) -> Bool {
+        let debug = SilGen.debugFormat
+        return specifier.fill == debug.fill && specifier.alignment == debug.alignment && specifier.sign == debug.sign
+            && specifier.alternate == debug.alternate && specifier.zeroPadded == debug.zeroPadded && specifier.width == debug.width
+            && specifier.separator == debug.separator && specifier.precision == debug.precision && specifier.kind == debug.kind
+            && specifier.kindLetter == debug.kindLetter
+    }
+
+    /// What a hole writes: a string itself; a number, a Bool or a Char as
+    /// text; a 'Formattable' value as its 'format' writes it; a 'Debug'
+    /// value as its 'debugDescription()' says, so a type that describes
+    /// itself is written that way; and anything else as 'Reflect.describe'
+    /// writes it. Decided for the type a generic instance has, so '"\(t)"'
+    /// writes a 'T' that is a String as a string. A hole with a format spec
+    /// is 'formattedHole''s.
+    fn hole(_ given: BoundExpression, _ format: BoundFormatSpec?) -> SilValue? {
+        let part = asTypeValue(given)
+        // '"\(x:?)"' of one too, by its debug describer (#297).
+        var plainOrDebug = true
+        if let spec = format {
+            plainOrDebug = FunctionLowering.isDebugFormat(spec.specifier)
+        }
+
+        if plainOrDebug && isOpaqueHere(sub(part.type)), let described = metadataOf(sub(part.type)) {
+            guard let value = borrow(part) else {
+                return none
+            }
+
+            let text = emit(BuiltinInst(format == none ? "generic_describe" : "generic_debug_describe", SilType.string, [value, described]))
+            end(value)
+            return text
+        }
+
+        if let spec = format {
+            return formattedHole(part, spec)
+        }
+
+        guard let lowered = lowerType(part.type) else {
+            return missing(part, "interpolating a value of type '\(part.type.toDisplayString())'")
+        }
+
+        // A string and a scalar: the runtime writes them, as their own
+        // 'format' would with a spec that says nothing, without the call.
+        if lowered == SilType.string || (lowered is ScalarType && SilBuiltins.find("string_from_\(lowered.description)") != none) {
+            guard let value = expression(part) else {
+                return none
+            }
+
+            return stringify(value, part)
+        }
+
+        // A type that writes itself, with the spec that says nothing.
+        if let requirement = formatRequirement(), Conversions.satisfies(sub(part.type), requirement.formattable), let plain = FormatSpecifier().bind(core, part.syntax) {
+            return expression(BoundCall(part.syntax, part, requirement.write, [plain], type: core.string))
+        }
+
+        // An enum, which writes its case's name.
+        if let named = sub(part.type) as? NamedTypeSymbol, named.typeKind == .Enum {
+            guard let value = expression(part) else {
+                return none
+            }
+
+            return stringify(value, part)
+        }
+
+        return debugText(part)
+    }
+
+    /// A metatype written out — '"\(T.self)"', 'print(Int.self)' — is the
+    /// 'Type' it converts to, which writes its name.
+    fn asTypeValue(_ part: BoundExpression) -> BoundExpression {
+        let type = sub(part.type)
+        var isMetatype = type is MetatypeTypeSymbol
+        if let existential = type as? ExistentialTypeSymbol, existential.metatypeOf != none {
+            isMetatype = true
+        }
+
+        return isMetatype ? BoundConversion(part.syntax, core.type, part, .Identity) : part
+    }
+
+    /// 'Formattable' and its 'format', when Sable.Core has them.
+    fn formatRequirement() -> (formattable: NamedTypeSymbol, write: FunctionSymbol)? {
+        guard let formattable = core.formattable, let format = FunctionLowering.firstFunction(formattable, "format") else {
+            return none
+        }
+
+        return (formattable: formattable, write: format)
+    }
+
+    /// The bound value of '?''s spec, for a debug describer to write a
+    /// value with.
+    fn debugSpec(_ at: SyntaxNode) -> BoundExpression? => SilGen.debugFormat.bind(core, at)
+
+    /// A hole with a format spec, '\(x:>8)': a 'Formattable' value's
+    /// 'format' given the spec; any other's text as a hole without one
+    /// writes it (or as 'Debug' describes it, for '?') padded to the spec's
+    /// width, which is all the binder lets such a spec say.
+    fn formattedHole(_ part: BoundExpression, _ format: BoundFormatSpec) -> SilValue? {
+        if let requirement = formatRequirement(), Conversions.satisfies(sub(part.type), requirement.formattable) {
+            return expression(BoundCall(part.syntax, part, requirement.write, [format.value], type: core.string))
+        }
+
+        guard let padded = FunctionLowering.firstFunction(core.formatSpec, "padded") else {
+            return missing(part, "a format spec without 'FormatSpec.padded'")
+        }
+
+        var text: BoundExpression = BoundHoleText(part.syntax, core.string, part, format.specifier.kind == "Debug")
+
+        // '#?': the description laid out over lines, as FormatSpec.prettyDebug lays it.
+        if format.specifier.isPrettyDebug, let pretty = FunctionLowering.firstFunction(core.formatSpec, "prettyDebug") {
+            text = BoundCall(part.syntax, none, pretty, [text], type: core.string)
+        }
+
+        return expression(BoundCall(part.syntax, format.value, padded, [text], type: core.string))
+    }
+
+    /// A value as 'Debug' describes it, or, for a type that says nothing of
+    /// itself, as 'Reflect.describe' does: what a hole writes for a type
+    /// that does not write itself, and what '?' asks for.
+    fn debugText(_ given: BoundExpression) -> SilValue? {
+        let part = asTypeValue(given)
+        guard let lowered = lowerType(part.type) else {
+            return missing(part, "interpolating a value of type '\(part.type.toDisplayString())'")
+        }
+
+        if let debug = core.unit.type(named: "Debug"), debug.typeKind == .Protocol, let describe = FunctionLowering.firstFunction(debug, "debugDescription"),
+            Conversions.satisfies(sub(part.type), debug) {
+            // Not from inside the very 'debugDescription' it would call:
+            // Error's default writes '"\(self)"', the value written out.
+            var itself = false
+            if let describedType = nominal(sub(part.type)), let implementation = SilGen.implementation(describedType, describe), implementation === symbol {
+                itself = true
+            }
+
+            if !itself {
+                return expression(BoundCall(part.syntax, part, describe, [], type: core.string))
+            }
+        }
+
+        // '()' is no value to pass, and is always written the same.
+        if lowered == SilType.unit {
+            discard(part)
+            return emit(StringLiteralInst("()"))
+        }
+
+        guard let borrowed = borrow(part) else {
+            return none
+        }
+
+        guard let describer = generator.reflector("describe", sub(part.type)) else {
+            end(borrowed)
+            return missing(part, "interpolating a value of type '\(part.type.toDisplayString())'")
+        }
+
+        let signature = SilGen.reflectorType("describe", borrowed.type, none)
+        let described = emit(ApplyInst(emit(FunctionRefInst(describer, signature)), SilType.string, [borrowed, emit(IntegerLiteralInst(SilType.int, 0))]))
+        end(borrowed)
+        return described
+    }
+
+    /// A value as a string, for interpolation: a string itself, or the
+    /// scalars written out.
+    fn stringify(_ value: SilValue, _ at: BoundNode) -> SilValue? {
+        if value.type == SilType.string {
+            return value
+        }
+
+        // An enum's value is its case's name; a '@flags' enum's, the name
+        // of the case it is exactly, or else its integer.
+        if let typed = at as? BoundExpression, let named = sub(typed.type) as? NamedTypeSymbol, named.typeKind == .Enum {
+            if let enumType = value.type as? EnumType {
+                return caseName(value, enumType)
+            }
+
+            return flagsName(value, named, at)
+        }
+
+        let name = "string_from_\(value.type.description)"
+        if SilBuiltins.find(name) != none {
+            return emit(BuiltinInst(name, SilType.string, [value]))
+        }
+
+        return missing(at, "interpolating a value of type \(value.type.description)")
+    }
+
+    fn wrap(_ conversion: BoundConversion) -> SilValue? {
+        guard let optional = lowerType(conversion.type) as? EnumType else {
+            return missing(conversion, "an optional of '\(conversion.operand.type.toDisplayString())'")
+        }
+
+        // A literal wrapped straight into an optional takes the wrapped type.
+        var inner: SilValue? = none
+        if let literalOperand = conversion.operand as? BoundLiteral {
+            inner = literal(literalOperand, (conversion.type as! OptionalTypeSymbol).underlyingType)
+        } else {
+            inner = expression(conversion.operand)
+        }
+
+        guard let wrapped = inner else {
+            return none
+        }
+
+        return emit(EnumInst(optional, optional.caseIndex("Some"), FunctionLowering.carried(wrapped)))
+    }
+
+    fn unwrap(_ conversion: BoundConversion) -> SilValue? {
+        guard let value = expression(conversion.operand), let optional = value.type as? EnumType else {
+            return none
+        }
+
+        let someIndex = optional.caseIndex("Some")
+        let present = function.addBlock()
+        let payload = FunctionLowering.payload(present, optional.cases[someIndex].payload)
+        let absent = function.addBlock()
+        jump(SwitchEnumInst(value, [(caseIndex: someIndex, target: present)], absent))
+
+        current = absent
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(SilType.bool, 1)), "unwrapped a none"))
+        jump(UnreachableInst())
+
+        current = present
+        let result = owned(payload)
+        destroy(value)
+        return result
+    }
+
+    /// The operator that meets a protocol's requirement for the type the
+    /// operand turned out to be; the operator itself otherwise.
+    fn operatorWitness(_ method: FunctionSymbol, _ operand: TypeSymbol) -> FunctionSymbol? {
+        guard let owner = SilGen.ownerOf(method), owner.typeKind == .Protocol else {
+            return method
+        }
+
+        if let array = sub(operand) as? ArrayTypeSymbol {
+            return generator.arrayImplementation(array, method)
+        }
+
+        if let concrete = nominal(sub(operand)) {
+            return SilGen.implementation(concrete, method)
+        }
+
+        return method
+    }
+
+    /// The named type whose members a type has: itself, or for 'T?' the
+    /// Optional of Sable.Core's extensions, which give an optional its
+    /// conformances.
+    fn nominal(_ type: TypeSymbol) -> NamedTypeSymbol? {
+        if let named = type as? NamedTypeSymbol {
+            return named
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return core.optional.construct([optional.underlyingType])
+        }
+
+        return none
+    }
+
+    /// '-z' through an operator the program declares: a call to it, which,
+    /// on a generic type, takes its type arguments from the operand's —
+    /// from what the operand refers to, when it is passed by reference.
+    fn userUnary(_ unary: BoundUnaryOperator, _ method: FunctionSymbol) -> SilValue? {
+        let callee = operatorWitness(method, unary.operand.type) ?? method
+        var owner = sub(unary.operand.type)
+        if let reference = owner as? ReferenceTypeSymbol {
+            owner = reference.referencedType
+        }
+
+        let call = BoundCall(unary.syntax, none, callee, [unary.operand], type: unary.type)
+        if let declaring = SilGen.ownerOf(callee), declaring.isGenericDefinition {
+            call.substitution = TypeSubstitution.forType(owner)
+        } else {
+            call.substitution = TypeSubstitution.empty
+        }
+
+        return expression(call)
+    }
+
+    /// 'a == b' through an operator the program declares: a call to it.
+    /// '!=' is the negation of '=='; '>' is '<' with the operands swapped,
+    /// '<=' its negation, '>=' the negation of '<'.
+    fn userBinary(_ binary: BoundBinaryOperator, _ method: FunctionSymbol) -> SilValue? {
+        guard let callee = operatorWitness(method, binary.left.type) else {
+            // An enum that says it is Equatable and writes no '==' of its
+            // own is compared by case, as one that says nothing is.
+            let kind = binary.operatorKind
+            if method.name == "==" && (kind == .Equal || kind == .NotEqual || kind == .UserDefined), let named = sub(binary.left.type) as? NamedTypeSymbol, named.typeKind == .Enum,
+                let enumType = lowerType(binary.left.type), FunctionLowering.isPayloadFree(enumType) {
+                guard let left = borrow(binary.left) else {
+                    return none
+                }
+
+                guard let right = borrow(binary.right) else {
+                    end(left)
+                    return none
+                }
+
+                let compared = sameCase(left, right, binary.operatorKind != .NotEqual)
+                end(right)
+                end(left)
+                return compared
+            }
+
+            return missing(binary, "'\(method.name)' for '\(sub(binary.left.type).toDisplayString())'")
+        }
+
+        var first = binary.left
+        var second = binary.right
+        var negate = false
+        match binary.operatorKind {
+            case .NotEqual => {
+                negate = true
+            }
+            case .GreaterThan => {
+                first = binary.right
+                second = binary.left
+            }
+            case .LessThanOrEqual => {
+                first = binary.right
+                second = binary.left
+                negate = true
+            }
+            case .GreaterThanOrEqual => {
+                negate = true
+            }
+            default => { }
+        }
+
+        let resultType = binary.operatorKind == .UserDefined ? binary.type : core.bool
+        // An operator of a generic type takes its type arguments from the
+        // operands' — from what an operand refers to, when it is passed by
+        // reference.
+        var owner = sub(first.type)
+        if let reference = owner as? ReferenceTypeSymbol {
+            owner = reference.referencedType
+        }
+
+        if owner is OptionalTypeSymbol, let declaring = SilGen.ownerOf(callee), declaring.extendedOptional != none {
+            owner = nominal(owner)!
+        }
+
+        // '3 * v': the type is the second operand's.
+        if let definition = SilGen.ownerOf(callee), definition.isGenericDefinition {
+            var mineIsIt = false
+            if let mine = owner as? NamedTypeSymbol, mine.originalDefinition.equals(definition) {
+                mineIsIt = true
+            }
+
+            if !mineIsIt, let theirs = sub(second.type) as? NamedTypeSymbol, theirs.originalDefinition.equals(definition) {
+                owner = theirs
+            }
+        }
+
+        // A superclass's operator, met for a subclass's operands: the
+        // operands passed as the class it takes, of the type arguments the
+        // subclass gives it.
+        if let declaring = SilGen.ownerOf(callee), declaring.typeKind == .Class || declaring.typeKind == .Actor, let subclass = owner as? NamedTypeSymbol,
+            subclass.typeKind == .Class || subclass.typeKind == .Actor, subclass.originalDefinition !== declaring.originalDefinition,
+            let inherited = SilGen.instanceOf(subclass, declaring) {
+            owner = inherited
+            let seen = TypeSubstitution.forType(inherited)
+            first = asSuperclass(first, seen.apply(callee.parameters[0].type))
+            second = asSuperclass(second, seen.apply(callee.parameters[1].type))
+        }
+
+        // An array extension's operator: its element is the operands',
+        // which it takes as slices of them, whatever kind they are.
+        if let carrier = SilGen.ownerOf(callee), carrier.extendedArray != none {
+            let view = Compilation.matchArray(carrier, owner) ?? TypeSubstitution.empty
+            let viewed = { (operand: BoundExpression, i: Int) -> BoundExpression in
+                if let slice = view.apply(callee.parameters[i].type) as? ArrayTypeSymbol, slice.arrayKind == .Slice,
+                    let given = self.sub(operand.type) as? ArrayTypeSymbol, given.arrayKind != .Slice {
+                    return BoundConversion(operand.syntax, slice, operand, .Identity)
+                }
+
+                return operand
+            }
+
+            let arrayCall = BoundCall(binary.syntax, none, callee, [viewed(first, 0), viewed(second, 1)], type: resultType)
+            arrayCall.substitution = view
+            guard let compared = expression(arrayCall) else {
+                return none
+            }
+
+            return negate ? emit(BuiltinInst("not_Bool", SilType.bool, [compared])) : compared
+        }
+
+        // A protocol extension's, Comparable's '>=' of a type with only '<': Self is the operands' type.
+        let call = BoundCall(binary.syntax, none, callee, [first, second], type: resultType)
+        if let declaring = SilGen.ownerOf(callee), declaring.isGenericDefinition {
+            call.substitution = TypeSubstitution.forType(owner)
+        } else if let declaring = SilGen.ownerOf(callee), declaring.originalDefinition.typeKind == .Protocol, let selfParameter = declaring.originalDefinition.selfTypeParameter,
+            !(owner is TypeParameterSymbol) {
+            call.substitution = TypeSubstitution([selfParameter: owner])
+        } else {
+            call.substitution = TypeSubstitution.empty
+        }
+
+        guard let result = expression(call) else {
+            return none
+        }
+
+        return negate ? emit(BuiltinInst("not_Bool", SilType.bool, [result])) : result
+    }
+
+    /// An object passed where one of its superclasses is wanted: upcast to it.
+    fn asSuperclass(_ operand: BoundExpression, _ wanted: TypeSymbol) -> BoundExpression {
+        if let held = sub(operand.type) as? NamedTypeSymbol, held.typeKind == .Class || held.typeKind == .Actor, let wantedClass = wanted as? NamedTypeSymbol,
+            wantedClass.typeKind == .Class || wantedClass.typeKind == .Actor, !held.equals(wanted) {
+            return BoundConversion(operand.syntax, wanted, operand, .Upcast)
+        }
+
+        return operand
+    }
+
+    /// An existential of protocols, which keeps its value in a box: not
+    /// 'any Error', which is an object of its own.
+    fn isExistential(_ type: TypeSymbol) -> Bool {
+        guard let existential = sub(type) as? ExistentialTypeSymbol else {
+            return false
+        }
+
+        return !existential.constraint.equals(core.error) && SilGen.existentialProtocols(existential.constraint) != none
+    }
+
+    /// What a cast or a test asks for: a protocol, named alone in 'is
+    /// Named', as its existential.
+    fn castTarget(_ tested: TypeSymbol) -> TypeSymbol {
+        let type = sub(tested)
+        if let protocolType = type as? NamedTypeSymbol, protocolType.typeKind == .Protocol {
+            return ExistentialTypeSymbol(protocolType)
+        }
+
+        if let composition = type as? CompositionTypeSymbol {
+            return ExistentialTypeSymbol(composition)
+        }
+
+        return type
+    }
+
+    /// The cast of an existential's box to a type, applied: the value as
+    /// that type, or none (see SilGen.existentialCast).
+    fn castBox(_ operand: BoundExpression, _ target: TypeSymbol, _ at: BoundNode) -> SilValue? {
+        guard let cast = generator.existentialCast(target, at.syntax) else {
+            return missing(at, "the cast from '\(operand.type.toDisplayString())' to '\(target.toDisplayString())'")
+        }
+
+        // An object, not yet an existential: put in the box of its static
+        // class, which the cast asks as it asks any box holding an object —
+        // whether what it holds is of a class that conforms.
+        let kind = sub(operand.type).typeKind
+        if kind == .Class || kind == .Actor {
+            guard let value = expression(operand), let classType = value.type as? ClassType else {
+                return none
+            }
+
+            let box = emit(AllocRefInst(generator.existentialBox(classType)))
+            _ = emit(StoreInst(owned(value), emit(RefElementAddrInst(box, 0)), .Init))
+            let asked = emit(ApplyInst(emit(FunctionRefInst(cast.name, cast.type)), cast.type.result, [emit(UpcastInst(box, generator.existentialBoxRoot()))]))
+            _ = emit(DestroyValueInst(box))
+            return asked
+        }
+
+        guard let existential = borrow(operand) else {
+            return none
+        }
+
+        let result = emit(ApplyInst(emit(FunctionRefInst(cast.name, cast.type)), cast.type.result, [emit(StructExtractInst(existential, 0))]))
+        end(existential)
+        return result
+    }
+
+    /// 'shape as? Square', and 'as!', which traps where 'as?' gives none.
+    fn existentialDowncast(_ conversion: BoundConversion) -> SilValue? {
+        let optional = SilGen.givesOptional(conversion, sub(conversion.type))
+        let target = castTarget(SilGen.asked(conversion, sub(conversion.type)))
+        guard let cast = castBox(conversion.operand, target, conversion), let result = cast.type as? EnumType else {
+            return none
+        }
+
+        if optional {
+            return cast
+        }
+
+        let someIndex = result.caseIndex("Some")
+        let present = function.addBlock()
+        let payload = FunctionLowering.payload(present, result.cases[someIndex].payload)
+        let absent = function.addBlock()
+        jump(SwitchEnumInst(cast, [(caseIndex: someIndex, target: present)], absent))
+
+        current = absent
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(SilType.bool, 1)), "cast to '\(target.toDisplayString())' failed"))
+        jump(UnreachableInst())
+
+        current = present
+        let value = owned(payload)
+        destroy(cast)
+        return value
+    }
+
+    /// A call of the instance of a generic function that serves every type
+    /// (SilGen.polymorphicInstance): each argument for a type parameter
+    /// boxed as the existential it stands for there, unless it is one
+    /// already, and a result of a type parameter's taken back out of its
+    /// box as the type this call gives it. Not handled when nothing needs
+    /// either.
+    fn polymorphicCall(_ call: BoundCall, _ callee: FunctionSymbol, _ polymorphic: TypeSubstitution) -> (handled: Bool, result: SilValue?) {
+        var arguments = call.arguments
+        var boxedAny = false
+        var i = 0
+        while i < arguments.count && i < callee.parameters.count {
+            defer {
+                i += 1
+            }
+
+            guard let parameter = callee.parameters[i].type as? TypeParameterSymbol, let wanted = polymorphic.lookup(parameter), !sub(arguments[i].type).equals(wanted) else {
+                continue
+            }
+
+            let modifier = callee.parameters[i].modifier
+            if modifier != .None && modifier != .In {
+                return (
+                    handled: true,
+                    result: missing(arguments[i], "passing '\(arguments[i].type.toDisplayString())' to '\(callee.name)', which serves every type, as '\(modifier)'")
+                )
+            }
+
+            arguments[i] = BoundConversion(arguments[i].syntax, wanted, arguments[i], .Existential)
+            boxedAny = true
+        }
+
+        var resultType: TypeSymbol? = none
+        if let returned = callee.returnType as? TypeParameterSymbol {
+            resultType = polymorphic.lookup(returned)
+        }
+
+        var unbox = false
+        if let given = resultType, !sub(call.type).equals(given) {
+            unbox = true
+        }
+
+        if !boxedAny && !unbox {
+            return (handled: false, result: none)
+        }
+
+        let passed = BoundCall(call.syntax, call.receiver, callee, arguments, type: unbox ? resultType! : call.type)
+        passed.substitution = call.substitution
+        guard let result = self.call(passed) else {
+            return (handled: true, result: none)
+        }
+
+        return (handled: true, result: unbox ? self.unbox(result, sub(call.type), call) : result)
+    }
+
+    /// The value an owned existential holds, as the type it must be; a trap
+    /// should it be another.
+    fn unbox(_ existential: SilValue, _ target: TypeSymbol, _ at: BoundNode) -> SilValue? {
+        guard let made = generator.existentialCast(target, at.syntax), let result = made.type.result as? EnumType else {
+            destroy(existential)
+            return missing(at, "the result of '\(FunctionLowering.describe(at.syntax))' as '\(target.toDisplayString())'")
+        }
+
+        let cast = emit(ApplyInst(emit(FunctionRefInst(made.name, made.type)), result, [emit(StructExtractInst(existential, 0))]))
+        destroy(existential)
+        let someIndex = result.caseIndex("Some")
+        let present = function.addBlock()
+        let payload = FunctionLowering.payload(present, result.cases[someIndex].payload)
+        let absent = function.addBlock()
+        jump(SwitchEnumInst(cast, [(caseIndex: someIndex, target: present)], absent))
+
+        current = absent
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(SilType.bool, 1)), "a result that is not '\(target.toDisplayString())'"))
+        jump(UnreachableInst())
+
+        current = present
+        let value = owned(payload)
+        destroy(cast)
+        return value
+    }
+
+    /// 'shape is Square', 'shape is Named': whether the existential's box
+    /// holds one.
+    fn existentialTest(_ test: BoundTypeTest) -> SilValue? {
+        guard let cast = castBox(test.operand, castTarget(test.testedType), test), let result = cast.type as? EnumType else {
+            return none
+        }
+
+        let someIndex = result.caseIndex("Some")
+        let present = function.addBlock()
+        _ = FunctionLowering.payload(present, result.cases[someIndex].payload)
+        let absent = function.addBlock()
+        let after = function.addBlock()
+        let answer = after.addArgument(SilType.bool)
+        jump(SwitchEnumInst(cast, [(caseIndex: someIndex, target: present)], absent))
+
+        current = present
+        destroy(cast)
+        branch(after, emit(IntegerLiteralInst(SilType.bool, 1)))
+
+        current = absent
+        destroy(cast)
+        branch(after, emit(IntegerLiteralInst(SilType.bool, 0)))
+
+        current = after
+        return answer
+    }
+
+    /// The type a cast asks for: the wrapped one, of 'as?'.
+    fn castTo(_ conversion: BoundConversion) -> TypeSymbol => castTarget(SilGen.asked(conversion, sub(conversion.type)))
+
+    /// 'error as? IoError': a cast of an 'any Error' to a type of error.
+    fn isErrorCast(_ conversion: BoundConversion) -> Bool {
+        guard sub(conversion.operand.type) is ExistentialTypeSymbol, let lowered = lowerType(conversion.operand.type), lowered == generator.anyErrorType(),
+            !(castTo(conversion) is ExistentialTypeSymbol) else {
+            return false
+        }
+
+        if genericMetadata.isEmpty {
+            return true
+        }
+
+        var parameters: TypeParameterSymbol[>..] = []
+        for (parameter, _) in genericMetadata {
+            parameters.append(parameter)
+        }
+
+        return !SilGen.mentions(castTo(conversion), parameters)
+    }
+
+    /// The error an 'any Error' boxes, if it is of the type: '.Some' of it
+    /// for 'as?', a trap otherwise for 'as!'.
+    fn errorDowncast(_ conversion: BoundConversion) -> SilValue? {
+        let target = castTo(conversion)
+        guard let wanted = lowerType(target), let result = lowerType(OptionalTypeSymbol(target)) as? EnumType, let error = borrow(conversion.operand) else {
+            return missing(conversion, "the cast to '\(target.toDisplayString())'")
+        }
+
+        let box = generator.errorBox(wanted)
+        let isOne = emit(BuiltinInst("class_is:\(box.name)", SilType.bool, [error]))
+        let boxed = { () -> SilValue in
+            self.emit(LoadInst(self.emit(RefElementAddrInst(self.emit(UncheckedRefCastInst(error, box)), 0))))
+        }
+
+        if !SilGen.givesOptional(conversion, sub(conversion.type)) {
+            _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", SilType.bool, [isOne])), "cast to '\(target.toDisplayString())' failed"))
+            let forced = boxed()
+            end(error)
+            return forced
+        }
+
+        let yes = function.addBlock()
+        let no = function.addBlock()
+        let after = function.addBlock()
+        let joinedValue = after.addArgument(result)
+        jump(CondBranchInst(isOne, yes, [], no, []))
+
+        current = yes
+        branch(after, emit(EnumInst(result, result.caseIndex("Some"), boxed())))
+
+        current = no
+        branch(after, emit(EnumInst(result, result.caseIndex("None"), none)))
+
+        current = after
+        end(error)
+        return joinedValue
+    }
+
+    /// 't as? any P.Type': whether the type conforms, asked of the
+    /// registry; the type is the value.
+    fn metatypeDowncast(_ conversion: BoundConversion, _ protocolType: TypeSymbol) -> SilValue? {
+        guard let existential = lowerType(ExistentialTypeSymbol(protocolType)), let result = lowerType(conversion.type), let type = expression(conversion.operand) else {
+            return missing(conversion, "the cast to '\(conversion.type.toDisplayString())'")
+        }
+
+        let conforms = emit(BuiltinInst("metadata_is_subtype", SilType.bool, [type, emit(MetadataInst(existential))]))
+        if !SilGen.givesOptional(conversion, sub(conversion.type)) {
+            _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", SilType.bool, [conforms])), "cast to 'any \(protocolType.toDisplayString()).Type' failed"))
+            return type
+        }
+
+        let optional = result as! EnumType
+        let yes = function.addBlock()
+        let no = function.addBlock()
+        let after = function.addBlock()
+        let joinedValue = after.addArgument(optional)
+        jump(CondBranchInst(conforms, yes, [], no, []))
+        current = yes
+        branch(after, emit(EnumInst(optional, optional.caseIndex("Some"), type)))
+        current = no
+        branch(after, emit(EnumInst(optional, optional.caseIndex("None"), none)))
+        current = after
+        return joinedValue
+    }
+
+    /// 'provider as? T' of an object, in an instance of generic code that
+    /// makes T a type whose values are no objects.
+    fn isNeverCast(_ conversion: BoundConversion) -> Bool {
+        let kind = sub(conversion.operand.type).typeKind
+        if kind != .Class && kind != .Actor {
+            return false
+        }
+
+        let target = castTo(conversion)
+        if target is ExistentialTypeSymbol || target is OptionalTypeSymbol || target is TypeParameterSymbol || target is DependentMemberTypeSymbol {
+            return false
+        }
+
+        let targetKind = target.typeKind
+        return targetKind != .Class && targetKind != .Actor && targetKind != .Protocol && StructuralUnionTypeSymbol.of(target) == none
+            && SilGen.asked(conversion, conversion.type) is TypeParameterSymbol
+    }
+
+    /// 'animal as? any Named': an object cast to an existential of protocols.
+    fn isObjectToProtocol(_ conversion: BoundConversion) -> Bool {
+        let target = SilGen.asked(conversion, sub(conversion.type))
+        let kind = sub(conversion.operand.type).typeKind
+        guard kind == .Class || kind == .Actor, let existential = castTarget(target) as? ExistentialTypeSymbol else {
+            return false
+        }
+
+        return !existential.constraint.equals(core.error) && SilGen.existentialProtocols(existential.constraint) != none
+    }
+
+    fn isDowncast(_ conversion: BoundConversion) -> Bool {
+        let target = SilGen.asked(conversion, sub(conversion.type))
+        return sub(conversion.operand.type).typeKind == .Class && target.typeKind == .Class
+    }
+
+    /// A downcast: the object, if it is of the class or a subclass of it —
+    /// '.Some' of it for 'as?', a trap otherwise for 'as!'.
+    fn downcast(_ conversion: BoundConversion) -> SilValue? {
+        let optional = SilGen.givesOptional(conversion, sub(conversion.type))
+        let targetSymbol = SilGen.asked(conversion, sub(conversion.type))
+        guard let target = lowerType(targetSymbol) as? ClassType, let value = expression(conversion.operand), value.type is ClassType else {
+            return missing(conversion, "the cast to '\(targetSymbol.toDisplayString())'")
+        }
+
+        // In an instance of a generic function, where what was a type
+        // parameter's value is of a known class, the cast may go up, which
+        // always succeeds, or to a class on another line, which never does.
+        if let known = value.type as? ClassType, !target.isSubclassOf(known) {
+            return settledCast(conversion, value, known.isSubclassOf(target) ? target : none, targetSymbol)
+        }
+
+        let isA = emit(BuiltinInst("class_is:\(target.name)", SilType.bool, [value]))
+        if !optional {
+            _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", SilType.bool, [isA])), "cast to '\(targetSymbol.toDisplayString())' failed"))
+            let forced = emit(CopyValueInst(emit(UncheckedRefCastInst(value, target))))
+            destroy(value)
+            return forced
+        }
+
+        guard let result = lowerType(conversion.type) as? EnumType else {
+            destroy(value)
+            return missing(conversion, "the cast to '\(conversion.type.toDisplayString())'")
+        }
+
+        let yes = function.addBlock()
+        let no = function.addBlock()
+        let after = function.addBlock()
+        let joinedValue = after.addArgument(result)
+        jump(CondBranchInst(isA, yes, [], no, []))
+
+        current = yes
+        let cast = emit(CopyValueInst(emit(UncheckedRefCastInst(value, target))))
+        destroy(value)
+        branch(after, emit(EnumInst(result, result.caseIndex("Some"), cast)))
+
+        current = no
+        destroy(value)
+        branch(after, emit(EnumInst(result, result.caseIndex("None"), none)))
+
+        current = after
+        return joinedValue
+    }
+
+    /// A downcast that always gives 'value' as 'up', a class it inherits
+    /// from, or, with none, never succeeds.
+    fn settledCast(_ conversion: BoundConversion, _ value: SilValue, _ up: ClassType?, _ targetSymbol: TypeSymbol) -> SilValue? {
+        guard let result = lowerType(conversion.type) else {
+            destroy(value)
+            return missing(conversion, "the cast to '\(targetSymbol.toDisplayString())'")
+        }
+
+        let optional = SilGen.givesOptional(conversion, sub(conversion.type)) ? result as? EnumType : none
+        if let upward = up {
+            let cast = emit(CopyValueInst(emit(UpcastInst(value, upward))))
+            destroy(value)
+            if let wrapped = optional {
+                return emit(EnumInst(wrapped, wrapped.caseIndex("Some"), cast))
+            }
+
+            return cast
+        }
+
+        destroy(value)
+        if let wrapped = optional {
+            return emit(EnumInst(wrapped, wrapped.caseIndex("None"), none))
+        }
+
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(SilType.bool, 1)), "cast to '\(targetSymbol.toDisplayString())' failed"))
+        jump(UnreachableInst())
+
+        // Never reached: a block nothing branches to, dropped with what uses it.
+        let unreached = function.addBlock()
+        current = unreached
+        return unreached.addArgument(result)
+    }
+}

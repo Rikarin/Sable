@@ -1,0 +1,293 @@
+module Main
+
+// src/Sable.LanguageServer/Structure.cs: what the editor asks of a file's
+// shape: the uses of a name to highlight, the declarations of the workspace
+// by name, the regions to fold, and the ranges a selection grows through.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+extension LanguageServer {
+    /// 'textDocument/documentHighlight': every place in the file that names
+    /// what the position names.
+    fn documentHighlight(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let (document, offset) = try locate(snapshot, parameters)
+        let analysis = try analysisOf(snapshot, document)
+        let model = analysis.model(document.file)
+        var highlights: JsonValue[>..] = []
+        guard let symbol = model.getSymbolAt(offset) else {
+            return array(highlights)
+        }
+
+        var declaration: SyntaxToken? = none
+        if !symbol.declarations.isEmpty, let owner = analysis.documentOf(symbol.declarations[0]), owner === document {
+            declaration = Symbol.nameTokenOf(symbol, symbol.declarations[0])
+        }
+
+        for span in model.findReferences(symbol) {
+            // The declaration is where the name is written, as a write is;
+            // every other place reads it, as far as the editor shows.
+            var kind = 2
+            if let name = declaration, name.span == span {
+                kind = 3
+            }
+
+            highlights.append(object([member("range", Lsp.range(document.lines.rangeOf(span))), member("kind", integer(kind))]))
+        }
+
+        return array(highlights)
+    }
+
+    // Workspace symbols
+    // -----------------------------------------------------------------------
+
+    static var maximumSymbols: Int => 500
+
+    /// 'workspace/symbol': the declarations of every file of the workspace
+    /// whose name has the query's letters in order. Syntax alone.
+    fn workspaceSymbols(_ snapshot: LspSnapshot, _ parameters: JsonValue?) -> JsonValue {
+        let query = Lsp.string(parameters, "query") ?? ""
+        let lowered = query.lowercased()
+        var documents: LspDocument[>..] = []
+        for (_, document) in snapshot.documents {
+            documents.append(document)
+        }
+
+        documents.sort(by: { compareText($0.uri, $1.uri) < 0 })
+        var ranked: JsonValue[>..][>..] = [[], [], []]
+        for document in documents {
+            var found: (name: String, kind: Int, container: String?, selection: TextSpan)[>..] = []
+            LanguageServer.declarations(LanguageServer.membersOfFile(document.file.root), none, &found)
+            for (name, kind, container, selection) in found {
+                if !LanguageServer.matches(query, name) {
+                    continue
+                }
+
+                var symbol: Member[>..] = [
+                    member("name", text(name)),
+                    member("kind", integer(kind)),
+                    member("location", object([member("uri", text(document.uri)), member("range", Lsp.range(document.lines.rangeOf(selection)))])),
+                ]
+                if let known = container {
+                    symbol.append(member("containerName", text(known)))
+                }
+
+                // A name that starts as typed comes first, then one that has it whole.
+                let folded = name.lowercased()
+                let rank = folded.hasPrefix(lowered) ? 0 : folded.contains(lowered) ? 1 : 2
+                ranked[rank].append(object(symbol))
+            }
+        }
+
+        var result: JsonValue[>..] = []
+        for group in ranked {
+            for symbol in group {
+                if result.count >= LanguageServer.maximumSymbols {
+                    break
+                }
+
+                result.append(symbol)
+            }
+        }
+
+        return array(result)
+    }
+
+    /// The declarations among members and those inside them: name,
+    /// protocol kind, container, and the name's span.
+    static fn declarations(_ members: SyntaxNode[>..], _ container: String?, _ found: inout (name: String, kind: Int, container: String?, selection: TextSpan)[>..]) {
+        for member in members {
+            let (name, children) = LanguageServer.outlineOf(member)
+            if name.isEmpty {
+                continue
+            }
+
+            var selection = member.span
+            for token in member.descendantTokens() {
+                if token.text == name {
+                    selection = token.span
+                    break
+                }
+            }
+
+            found.append((name: name, kind: SymbolDisplay.symbolKindOf(member), container: container, selection: selection))
+            let inner = container == none ? name : container! + "." + name
+            LanguageServer.declarations(children, inner, &found)
+        }
+    }
+
+    /// Whether a name is offered for what has been typed: its letters in
+    /// order, ignoring case, the first one first (Completion.cs's Matches).
+    static fn matches(_ typed: String, _ name: String) -> Bool {
+        if typed.isEmpty {
+            return true
+        }
+
+        var wanted: Char[>..] = []
+        for c in typed {
+            wanted.append(c.simpleLowercase)
+        }
+
+        var have: Char[>..] = []
+        for c in name {
+            have.append(c.simpleLowercase)
+        }
+
+        if have.isEmpty || wanted[0] != have[0] {
+            return false
+        }
+
+        var at = 1
+        for i in 1..<wanted.count {
+            while at < have.count && have[at] != wanted[i] {
+                at += 1
+            }
+
+            if at == have.count {
+                return false
+            }
+
+            at += 1
+        }
+
+        return true
+    }
+
+    // Folding and selection
+    // -----------------------------------------------------------------------
+
+    /// 'textDocument/foldingRange': what a pair of braces, brackets or
+    /// parentheses spans over several lines; a run of imports; a block
+    /// comment, or a run of line comments.
+    fn foldingRanges(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let document = try documentOf(snapshot, parameters)
+        let lines = document.lines
+        var ranges: JsonValue[>..] = []
+        var seen = Set<String>()
+
+        // Each closing token folds back to its opener in the same node; the
+        // closing line stays visible.
+        var opened: SyntaxToken[>..] = []
+        var comments: (first: Int, last: Int)[>..] = []
+        var importStart: Int? = none
+        var importEnd: Int? = none
+        for token in document.file.root.descendantTokens() {
+            var trivia = token.leadingTrivia
+            trivia.append(contentsOf: token.trailingTrivia)
+            for each in trivia {
+                let kind = each.kind as SableKind
+                if kind == .LineCommentTrivia || kind == .BlockCommentTrivia || kind == .DocCommentTrivia || kind == .ModuleDocCommentTrivia {
+                    let last = each.span.end - 1 > each.span.start ? each.span.end - 1 : each.span.start
+                    comments.append((first: lines.positionOf(each.span.start).line, last: lines.positionOf(last).line))
+                }
+            }
+
+            let kind = token.kind as SableKind
+            if kind == .OpenBraceToken || kind == .OpenBracketToken || kind == .OpenParenToken {
+                opened.append(token)
+            } else if (kind == .CloseBraceToken || kind == .CloseBracketToken || kind == .CloseParenToken) && !opened.isEmpty && !token.isMissing {
+                let opener = opened.removeLast()
+                LanguageServer.addFold(&ranges, &seen, lines.positionOf(opener.span.start).line, lines.positionOf(token.span.start).line - 1, none)
+            }
+
+            if kind == .ImportKeyword, let parent = token.parent, ImportDeclarationSyntax.cast(parent) != none {
+                let startLine = lines.positionOf(parent.span.start).line
+                let endLine = lines.positionOf(parent.span.end).line
+                if let previous = importEnd, startLine <= previous + 1 {
+                    importEnd = endLine
+                } else {
+                    if let s = importStart, let e = importEnd {
+                        LanguageServer.addFold(&ranges, &seen, s, e, "imports")
+                    }
+
+                    importStart = startLine
+                    importEnd = endLine
+                }
+            }
+        }
+
+        if let a = importStart, let b = importEnd {
+            LanguageServer.addFold(&ranges, &seen, a, b, "imports")
+        }
+
+        // A comment over several lines folds; so does a run of comments on
+        // lines one after another, a line comment each.
+        var i = 0
+        while i < comments.count {
+            let first = comments[i].first
+            var last = comments[i].last
+            i += 1
+            while i < comments.count && comments[i].first == last + 1 && comments[i].first == comments[i].last {
+                last = comments[i].last
+                i += 1
+            }
+
+            LanguageServer.addFold(&ranges, &seen, first, last, "comment")
+        }
+
+        return array(ranges)
+    }
+
+    static fn addFold(_ ranges: inout JsonValue[>..], _ seen: inout Set<String>, _ startLine: Int, _ endLine: Int, _ kind: String?) {
+        if endLine > startLine && seen.insert("\(startLine):\(endLine)") {
+            var range: Member[>..] = [member("startLine", integer(startLine)), member("endLine", integer(endLine))]
+            if let known = kind {
+                range.append(member("kind", text(known)))
+            }
+
+            ranges.append(object(range))
+        }
+    }
+
+    /// 'textDocument/selectionRange': for each position, the name or token
+    /// there, then each node around it — each range larger than the one
+    /// before.
+    fn selectionRanges(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let document = try documentOf(snapshot, parameters)
+        var result: JsonValue[>..] = []
+        for position in Lsp.items(Lsp.get(parameters, "positions")) {
+            let offset = document.lines.offsetOf(Lsp.readPosition(position))
+            let token = SemanticModel.findToken(document.file.root, offset)
+            var spans: TextSpan[>..] = []
+            var at: SyntaxNode? = document.file.root
+            if let found = token {
+                spans.append(found.span)
+                at = found.parent
+            }
+
+            // The C#'s lists are no nodes of their own: a list here is
+            // passed over.
+            while let node = at {
+                if !node.isList {
+                    let span = node.span
+                    if spans.isEmpty || span.length > spans[spans.count - 1].length && span.start <= spans[spans.count - 1].start && span.end >= spans[spans.count - 1].end {
+                        spans.append(span)
+                    }
+                }
+
+                at = node.parent
+            }
+
+            var range: JsonValue? = none
+            var i = spans.count - 1
+            while i >= 0 {
+                var next: Member[>..] = [member("range", Lsp.range(document.lines.rangeOf(spans[i])))]
+                if let parent = range {
+                    next.append(member("parent", parent))
+                }
+
+                range = object(next)
+                i -= 1
+            }
+
+            result.append(range ?? object([member("range", Lsp.range(document.lines.rangeOf(TextSpan(start: offset, length: 0))))]))
+        }
+
+        return array(result)
+    }
+}

@@ -1,0 +1,608 @@
+module Main
+
+// src/Sable.Driver/Commands/DiagCommand.cs and DiagnosticsClient.cs: 'sable
+// diag', a running program's counters, tasks and heap, read through its
+// diagnostics endpoint (runtime/diagnostics.c), and a dump of them, and what
+// a dump holds.
+//
+// 'sable diag trace' is DiagTrace.sb's.
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Net
+import Sable.Time
+
+/// A counter, as the program names it.
+struct DiagCounter {
+    var name: String
+    var value: Int
+}
+
+/// A task as the program says it: its number, its parent's, what it does,
+/// the task it waits for, whether cancelled, and its calls.
+final class DiagTask {
+    let number: Int
+    let parent: Int
+    let state: String
+    let waitsFor: Int
+    let cancelled: Bool
+    var calls: (function: String, at: Int)[>..] = []
+
+    init(number: Int, parent: Int, state: String, waitsFor: Int, cancelled: Bool) {
+        self.number = number
+        self.parent = parent
+        self.state = state
+        self.waitsFor = waitsFor
+        self.cancelled = cancelled
+    }
+}
+
+/// No program with the pid listens: DiagnosticsUnavailableException's
+/// message.
+struct DiagUnavailable: Error {
+    var message: String
+}
+
+struct DiagCommand {
+    static fn usage() -> String {
+        return Commands.find("diag")!.usage
+    }
+
+    static fn badUsage() -> Int {
+        Lines.error(DiagCommand.usage())
+        return 2
+    }
+
+    static fn run(_ arguments: String[>..]) -> Int {
+        if arguments.count == 2 && arguments[0] == "analyze" {
+            let path = arguments[1]
+            if !File.exists(path) || Directory.exists(path) {
+                Lines.error("sable diag: there is no dump \(path)")
+                return 1
+            }
+
+            return DiagCommand.analyze(Library.source(path))
+        }
+
+        if arguments.count < 2 {
+            return DiagCommand.badUsage()
+        }
+
+        guard let pid = DiagCommand.parseDigits(arguments[1]) else {
+            return DiagCommand.badUsage()
+        }
+
+        var options: Dictionary<String, String> = [:]
+        var keys: String[>..] = []
+        let last = arguments[arguments.count - 1]
+        let retained = arguments.count >= 3 && last == "--retained"
+        let allThreads = arguments.count >= 3 && last == "--all-threads"
+        let end = arguments.count - (retained || allThreads ? 1 : 0)
+        var i = 2
+        while i < end {
+            let option = arguments[i]
+            let known = option == "--refresh" || option == "--duration" || option == "--interval" || option == "-o" || option == "--sample-every" || option == "--samples"
+            if i + 1 >= arguments.count || !known {
+                return DiagCommand.badUsage()
+            }
+
+            if options[option] == none {
+                keys.append(option)
+            }
+
+            options[option] = arguments[i + 1]
+            i += 2
+        }
+
+        let only: (String) -> Bool = { name in
+            for key in keys {
+                if key != name {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        let command = arguments[0]
+        var outcome: Int? = none
+        do {
+            if command == "counters" && !retained && !allThreads && only("--refresh") {
+                var refresh: F64? = none
+                if let text = options["--refresh"] {
+                    guard let seconds = DiagCommand.parseSeconds(text) else {
+                        return DiagCommand.badUsage()
+                    }
+
+                    refresh = seconds
+                }
+
+                outcome = try DiagCommand.counters(pid, refresh)
+            } else if command == "trace" && !retained && options["--refresh"] == none {
+                // Each value read before anything is asked, as the C#'s
+                // arguments are: one that is no number is bad usage.
+                guard let duration = DiagCommand.secondsOption(options, "--duration", 10.0), let interval = DiagCommand.secondsOption(options, "--interval", 1.0),
+                    let sampleEvery = DiagCommand.secondsOption(options, "--sample-every", 10.0) else {
+                    return DiagCommand.badUsage()
+                }
+
+                outcome = try DiagCommand.trace(pid, duration, interval, options["-o"] ?? "sable-trace-\(pid).json", sampleEvery, options["--samples"] ?? "sable-trace-\(pid).speedscope.json", allThreads)
+            } else if command == "heap" && keys.isEmpty && !allThreads {
+                outcome = try DiagCommand.heap(pid, retained)
+            } else if command == "tasks" && keys.isEmpty && !retained && !allThreads {
+                outcome = try DiagCommand.tasks(pid)
+            } else if command == "dump" && !retained && !allThreads && only("-o") {
+                outcome = try DiagCommand.dump(pid, options["-o"] ?? "sable-\(pid).sabledump")
+            }
+        } catch {
+            Lines.error("sable diag: \(error.message)")
+            return 1
+        }
+
+        guard let code = outcome else {
+            return DiagCommand.badUsage()
+        }
+
+        return code
+    }
+
+    // ---- DiagnosticsClient -------------------------------------------
+
+    /// Where the program with the pid listens: a socket's path, or a
+    /// pipe's name.
+    static fn endpoint(_ pid: Int) -> String {
+        #if os(windows)
+        return "sable-diagnostics-\(pid)"
+        #else
+        return Path.join(DiagCommand.temporaryDirectory(), "sable-diagnostics-\(pid).sock")
+        #endif
+    }
+
+    /// Path.GetTempPath without its separator: TMPDIR, else /tmp.
+    static fn temporaryDirectory() -> String {
+        var directory = Environment.variable("TMPDIR") ?? ""
+        if directory.isEmpty {
+            directory = "/tmp"
+        }
+
+        while directory.utf8Count > 1 && directory.hasSuffix("/") {
+            directory = directory.slice(from: 0, to: directory.count - 1)
+        }
+
+        return directory
+    }
+
+    /// The program's answer to the command, read to the end.
+    static fn ask(_ pid: Int, _ command: String) throws(DiagUnavailable) -> String {
+        let endpoint = DiagCommand.endpoint(pid)
+        let failure = DiagUnavailable(message: "no Sable program with pid \(pid) listens for diagnostics at \(endpoint): run it with SABLE_DIAGNOSTICS=1")
+        let request = (command + "\n").utf8Bytes()
+        #if !os(windows)
+        if !File.exists(endpoint) {
+            throw failure
+        }
+        #endif
+
+        do {
+            let answer = try Thread.blockOn {
+                #if os(windows)
+                let stream = try await LocalStream.connect(name: endpoint, access: .AnyUser, timeout: Duration.seconds(5))
+                try await stream.write(request)
+                return try await stream.readAll()
+                #else
+                let stream = try await UnixStream.connect(endpoint, timeout: Duration.seconds(5))
+                try await stream.write(request)
+                return try await stream.readAll()
+                #endif
+            }
+
+            return String.fromUtf8Lossy(answer)
+        } catch {
+            throw failure
+        }
+    }
+
+    /// The counters' "name value" lines, in the order the program gave them.
+    static fn parseCounters(_ answer: String) -> DiagCounter[>..] {
+        var counters: DiagCounter[>..] = []
+        for line in answer.split(separator: '\n') {
+            if line.isEmpty {
+                continue
+            }
+
+            let parts = line.split(" ", maxSplits: 1)
+            if parts.count != 2 {
+                continue
+            }
+
+            if let value = DiagCommand.parseSigned(String(parts[1])) {
+                counters.append(DiagCounter(name: String(parts[0]), value: value))
+            }
+        }
+
+        return counters
+    }
+
+    // ---- The commands ------------------------------------------------
+
+    static fn counters(_ pid: Int, _ refresh: F64?) throws(DiagUnavailable) -> Int {
+        while true {
+            let counters = DiagCommand.parseCounters(try DiagCommand.ask(pid, "counters"))
+            Lines.out("Sable program \(pid)")
+            DiagCommand.writeCounters(counters)
+            guard let seconds = refresh else {
+                return 0
+            }
+
+            Lines.out("")
+            Thread.sleep(Duration.seconds(seconds))
+        }
+    }
+
+    static fn writeCounters(_ counters: DiagCounter[>..]) {
+        for counter in counters {
+            if counter.name.hasPrefix("clock.") {
+                continue
+            }
+
+            Lines.out("    \(DiagCommand.left(counter.name, 32)) \(DiagCommand.right(DiagCommand.grouped(counter.value), 20))")
+        }
+    }
+
+    /// The endpoint's "tasks" answer (runtime/tasks.c's task_write), read.
+    static fn parseTasks(_ answer: String) -> DiagTask[>..] {
+        var tasks: DiagTask[>..] = []
+        for line in answer.split(separator: '\n') {
+            if line.isEmpty {
+                continue
+            }
+
+            let parts = line.split(separator: '\t')
+            if parts.count == 6 && parts[0] == "task" {
+                tasks.append(DiagTask(number: DiagCommand.parseSigned(parts[1]) ?? 0, parent: DiagCommand.parseSigned(parts[2]) ?? 0, state: parts[3], waitsFor: DiagCommand.parseSigned(parts[4]) ?? 0, cancelled: parts[5] == "1"))
+            } else if parts.count == 4 && parts[0] == "call" && !tasks.isEmpty && tasks[tasks.count - 1].number == (DiagCommand.parseSigned(parts[1]) ?? 0) {
+                tasks[tasks.count - 1].calls.append((function: parts[2], at: DiagCommand.parseSigned(parts[3]) ?? 0))
+            }
+        }
+
+        return tasks
+    }
+
+    static fn tasks(_ pid: Int) throws(DiagUnavailable) -> Int {
+        DiagCommand.writeTasks(DiagCommand.parseTasks(try DiagCommand.ask(pid, "tasks")))
+        return 0
+    }
+
+    static fn taskName(_ number: Int) -> String {
+        return number == -1 ? "main" : "task \(number)"
+    }
+
+    static fn writeTask(_ tasks: DiagTask[>..], _ task: DiagTask, _ depth: Int) {
+        var indent = ""
+        for _ in 0..<(2 * depth) {
+            indent += " "
+        }
+
+        let waits = task.waitsFor == -2 ? "" : " on \(DiagCommand.taskName(task.waitsFor))"
+        Lines.out("\(indent)\(DiagCommand.taskName(task.number)): \(task.state)\(waits)\(task.cancelled ? ", cancelled" : "")")
+        for (function, at) in task.calls {
+            Lines.out("\(indent)    \(function)\(at > 0 ? ", at await \(at)" : "")")
+        }
+
+        for child in tasks {
+            if child.parent == task.number && child.number != task.number {
+                DiagCommand.writeTask(tasks, child, depth + 1)
+            }
+        }
+    }
+
+    static fn writeTasks(_ tasks: DiagTask[>..]) {
+        var numbers = Set<Int>()
+        for task in tasks {
+            numbers.insert(task.number)
+        }
+
+        for task in tasks {
+            if task.parent == -2 || !numbers.contains(task.parent) {
+                DiagCommand.writeTask(tasks, task, 0)
+            }
+        }
+
+        Lines.out("\(tasks.count) task(s) alive")
+    }
+
+    /// A dump: "sable-dump 1", the pid, and for each section a line
+    /// "== name" and the program's answer to that command, as it gave it.
+    static fn dump(_ pid: Int, _ output: String) throws(DiagUnavailable) -> Int {
+        var text = "sable-dump 1\npid \(pid)\ntime \(DiagCommand.roundTrip(UtcDateTime.now()))\n"
+        for section in ["counters", "threads", "tasks", "heap-retained"] {
+            let answer = try DiagCommand.ask(pid, section)
+            text += "== \(section)\n\(answer)"
+            if !answer.isEmpty && !answer.hasSuffix("\n") {
+                text += "\n"
+            }
+        }
+
+        if (try? File.write(output, text)) == none {
+            Lines.error("sable: cannot write '\(output)'")
+            return 1
+        }
+
+        Lines.error("sable diag: program \(pid) dumped to \(output); read it with 'sable diag analyze \(output)'")
+        return 0
+    }
+
+    /// DateTimeOffset.UtcNow's "O": 2026-12-06T10:20:30.1234567+00:00.
+    static fn roundTrip(_ time: UtcDateTime) -> String {
+        let date = "\(DiagCommand.digits(time.year, 4))-\(DiagCommand.digits(time.month, 2))-\(DiagCommand.digits(time.day, 2))"
+        let clock = "\(DiagCommand.digits(time.hour, 2)):\(DiagCommand.digits(time.minute, 2)):\(DiagCommand.digits(time.second, 2))"
+        return "\(date)T\(clock).\(DiagCommand.digits(time.nanosecond / 100, 7))+00:00"
+    }
+
+    static fn digits(_ value: Int, _ count: Int) -> String {
+        var text = "\(value)"
+        while text.utf8Count < count {
+            text = "0" + text
+        }
+
+        return text
+    }
+
+    /// A dump's sections, by name; none for text that is not a dump.
+    static fn parseDump(_ dump: String) -> Dictionary<String, String>? {
+        let lines = dump.split(separator: '\n')
+        if lines.isEmpty || lines[0] != "sable-dump 1" {
+            return none
+        }
+
+        var sections: Dictionary<String, String> = [:]
+        var current: String? = none
+        var body = ""
+        for i in 1..<lines.count {
+            let line = lines[i]
+            if line.hasPrefix("== ") {
+                if let name = current {
+                    sections[name] = body
+                }
+
+                current = line.slice(from: 3, to: line.count)
+                body = ""
+            } else if current == none {
+                let parts = line.split(" ", maxSplits: 1)
+                if parts.count == 2 {
+                    sections["." + String(parts[0])] = String(parts[1])
+                }
+            } else {
+                body += line + "\n"
+            }
+        }
+
+        if let name = current {
+            sections[name] = body
+        }
+
+        return sections
+    }
+
+    static fn analyze(_ dump: String) -> Int {
+        guard let sections = DiagCommand.parseDump(dump) else {
+            Lines.error("sable diag: not a Sable dump: it does not start with 'sable-dump 1'")
+            return 1
+        }
+
+        Lines.out("Sable program \(sections[".pid"] ?? "?"), dumped \(sections[".time"] ?? "?")")
+        Lines.out("")
+        Lines.out("Counters")
+        DiagCommand.writeCounters(DiagCommand.parseCounters(sections["counters"] ?? ""))
+        Lines.out("")
+        Lines.out("Threads")
+        for line in (sections["threads"] ?? "").split(separator: '\n') {
+            if line.isEmpty {
+                continue
+            }
+
+            let parts = line.split("\t", maxSplits: 1)
+            if parts.count == 2 && parts[0] == "thread" {
+                Lines.out("  thread \(parts[1])")
+            } else if parts.count == 2 && parts[0] == "frame" {
+                Lines.out("      \(parts[1])")
+            }
+        }
+
+        Lines.out("")
+        Lines.out("Tasks")
+        DiagCommand.writeTasks(DiagCommand.parseTasks(sections["tasks"] ?? ""))
+        Lines.out("")
+        Lines.out("Heap")
+        DiagCommand.writeHeap(sections["heap-retained"] ?? "")
+        return 0
+    }
+
+    static fn heap(_ pid: Int, _ retained: Bool) throws(DiagUnavailable) -> Int {
+        let answer = try DiagCommand.ask(pid, retained ? "heap-retained" : "heap")
+        if answer.hasPrefix("unavailable") {
+            Lines.error("sable diag: program \(pid) keeps no list of its objects: run it with SABLE_CHECK_LEAKS=1 too")
+            return 1
+        }
+
+        DiagCommand.writeHeap(answer)
+        return 0
+    }
+
+    static fn writeHeap(_ answer: String) {
+        if answer.hasPrefix("unavailable") {
+            Lines.out("    no list of the objects: the program ran without SABLE_CHECK_LEAKS")
+            return
+        }
+
+        var lines: String[>..][>..] = []
+        for line in answer.split(separator: '\n') {
+            if !line.isEmpty {
+                lines.append(line.split(separator: '\t'))
+            }
+        }
+
+        var bytes: Dictionary<String, Int> = [:]
+        for parts in lines {
+            if parts.count == 3 && parts[0] == "bytes" {
+                bytes[parts[1]] = DiagCommand.parseSigned(parts[2]) ?? 0
+            }
+        }
+
+        var total = 0
+        var totalBytes = 0
+        Lines.out("\(DiagCommand.right("objects", 12))  \(DiagCommand.right("bytes", 14))  type")
+        for parts in lines {
+            if parts.count != 3 || parts[0] != "type" {
+                continue
+            }
+
+            let size = bytes[parts[2]] ?? 0
+            Lines.out("\(DiagCommand.right(parts[1], 12))  \(DiagCommand.right(DiagCommand.grouped(size), 14))  \(parts[2])")
+            total += DiagCommand.parseSigned(parts[1]) ?? 0
+            totalBytes += size
+        }
+
+        Lines.out("\(DiagCommand.right("\(total)", 12))  \(DiagCommand.right(DiagCommand.grouped(totalBytes), 14))  in all")
+        var first = true
+        for parts in lines {
+            if parts.count < 5 || parts[0] != "retainer" {
+                continue
+            }
+
+            if first {
+                first = false
+                Lines.out("")
+                Lines.out("\(DiagCommand.right("retained", 14))  \(DiagCommand.right("own", 10))  the objects that keep the most alive, and the way to each")
+            }
+
+            var path = ""
+            var step = 3
+            while step < parts.count {
+                let name = parts[step]
+                let field = step + 1 < parts.count ? parts[step + 1] : ""
+                if !path.isEmpty {
+                    path += " -> "
+                }
+
+                path += field.isEmpty ? name : "\(name).\(field)"
+                step += 2
+            }
+
+            let retainedBytes = DiagCommand.grouped(DiagCommand.parseSigned(parts[1]) ?? 0)
+            let own = DiagCommand.grouped(DiagCommand.parseSigned(parts[2]) ?? 0)
+            Lines.out("\(DiagCommand.right(retainedBytes, 14))  \(DiagCommand.right(own, 10))  \(path)")
+        }
+    }
+
+    // ---- Text --------------------------------------------------------
+
+    /// "N0": the number with a comma between each group of three digits.
+    static fn grouped(_ value: Int) -> String {
+        let digits = value < 0 ? "\(value)".slice(from: 1, to: "\(value)".count) : "\(value)"
+        var text = ""
+        let count = digits.utf8Count
+        var i = 0
+        for c in digits {
+            if i > 0 && (count - i) % 3 == 0 {
+                text += ","
+            }
+
+            text += String.fromChar(character: c)
+            i += 1
+        }
+
+        return value < 0 ? "-" + text : text
+    }
+
+    static fn left(_ text: String, _ width: Int) -> String {
+        var padded = text
+        while padded.count < width {
+            padded += " "
+        }
+
+        return padded
+    }
+
+    static fn right(_ text: String, _ width: Int) -> String {
+        var padded = text
+        while padded.count < width {
+            padded = " " + padded
+        }
+
+        return padded
+    }
+
+    /// long.TryParse with NumberStyles.None: ASCII digits alone.
+    static fn parseDigits(_ text: String) -> Int? {
+        let bytes = text.utf8Bytes()
+        if bytes.isEmpty {
+            return none
+        }
+
+        var value = 0
+        for b in bytes {
+            if b < 0x30 || b > 0x39 {
+                return none
+            }
+
+            let digit = Int(b - 0x30)
+            if value > (Int.max - digit) / 10 {
+                return none
+            }
+
+            value = value * 10 + digit
+        }
+
+        return value
+    }
+
+    /// long.TryParse with NumberStyles.AllowLeadingSign.
+    static fn parseSigned(_ text: String) -> Int? {
+        let bytes = text.utf8Bytes()
+        if bytes.isEmpty {
+            return none
+        }
+
+        if bytes[0] == 0x2D {
+            if bytes.count == 1 {
+                return none
+            }
+
+            let rest = String.fromUtf8Lossy(bytes[1...])
+            if rest == "9223372036854775808" {
+                return Int.min
+            }
+
+            guard let magnitude = DiagCommand.parseDigits(rest) else {
+                return none
+            }
+
+            return -magnitude
+        }
+
+        if bytes[0] == 0x2B {
+            return DiagCommand.parseDigits(String.fromUtf8Lossy(bytes[1...]))
+        }
+
+        return DiagCommand.parseDigits(text)
+    }
+
+    /// double.Parse with NumberStyles.Float: white space around, a sign, a
+    /// point, an exponent.
+    /// An option's seconds, or 'otherwise' when it is not given; none when
+    /// it is given and is no number. Seconds.
+    static fn secondsOption(_ options: Dictionary<String, String>, _ option: String, _ otherwise: F64) -> F64? {
+        guard let text = options[option] else {
+            return otherwise
+        }
+
+        return DiagCommand.parseSeconds(text)
+    }
+
+    static fn parseSeconds(_ text: String) -> F64? {
+        return try? F64.parse(text.trimmed())
+    }
+}

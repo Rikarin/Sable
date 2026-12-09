@@ -1,0 +1,167 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Views.cs, whole: a slice's elements seen as another
+// plain type's, as a place (SYNTAX.md "Views of a slice's bytes", docs/02
+// §2.5): 'xs.reinterpreted(as: U8.self)[0] = 1',
+// 'fill(&xs.reinterpreted(as: F32.self))',
+// 'xs.reinterpreted(as: F32.self).sort()'.
+//
+// The receiver lends itself whole, as to an inout slice — an array made the
+// only reference to its buffer and moved into the view, an inline array
+// lent where it is — and the slice it lends is seen as the other type's in
+// a slot of the access's own. Nothing is copied: the view is the only
+// reference to the buffer, so a write through it changes the receiver's
+// elements in place. Once the access ends the view is seen as the
+// receiver's type again and given back, which costs nothing while it is
+// still the buffer it was; a view given back with another count of bytes
+// traps, as a slice of another count given back for an array does.
+//
+// A place's borrows are an inout array (SilGenLowerPlaces.sb).
+
+import Compiler.Symbols
+import Sable.Collections
+
+extension FunctionLowering {
+    fn reinterpretedPlace(_ call: BoundCall, _ borrows: inout SilValue[>..]) -> SilValue? {
+        let receiver = call.receiver!
+        guard let viewed = sub(receiver.type) as? ArrayTypeSymbol, let targetArray = sub(call.type) as? ArrayTypeSymbol, let viewType = lowerType(call.type) as? SliceType else {
+            return missing(call, "'\(FunctionLowering.describe(call.syntax))' as a place")
+        }
+
+        let element = viewed.elementType
+        let target = targetArray.elementType
+
+        // The receiver as a slice to change, its access among the borrows.
+        var lent: BoundExpression? = none
+        if let converted = receiver as? BoundConversion, converted.conversionKind == .Identity, isArrayView(converted) {
+            lent = receiver
+        } else if let converted = receiver as? BoundConversion, converted.conversionKind == .Identity, let same = sub(converted.operand.type) as? ArrayTypeSymbol, same.arrayKind == .Slice {
+            lent = converted.operand
+        } else if viewed.arrayKind == .Slice {
+            lent = receiver
+        } else {
+            lent = BoundConversion(receiver.syntax, ArrayTypeSymbol(element, .Slice), receiver, .Identity)
+        }
+
+        guard let whole = inoutArgument(lent!, &borrows), let wholeAddress = whole.type as? AddressType, let sliceType = wholeAddress.pointee as? SliceType else {
+            return missing(call, "'\(FunctionLowering.describe(receiver.syntax))' lent to be seen as another type's elements")
+        }
+
+        let view = newSlot(viewType, "$view")
+        var fromStride: SilValue? = none
+        var toStride: SilValue? = none
+        var before: SilValue? = none
+        borrows.append(DeferredStep({
+            fromStride = self.strideOf(element)
+            toStride = self.strideOf(target)
+            let slice = self.emit(LoadInst(whole, .Take))
+            before = self.builtin("array_count", SilType.int, slice)
+            let seen = self.builtin("slice_reinterpret", viewType, slice, fromStride!, toStride!)
+            self.destroy(slice)
+            _ = self.emit(StoreInst(seen, view, .Init))
+        }))
+
+        borrows.append(WriteBack({
+            let changed = self.emit(LoadInst(view, .Take))
+            let back = self.builtin("slice_reinterpret", sliceType, changed, toStride!, fromStride!)
+            self.destroy(changed)
+            let same = self.builtin("cmp_eq_Int", SilType.bool, self.builtin("array_count", SilType.int, back), before!)
+            _ = self.emit(CondFailInst(self.builtin("not_Bool", SilType.bool, same), "a view of another count of bytes given back for the elements it was a view of"))
+            _ = self.emit(StoreInst(back, whole, .Init))
+        }))
+
+        return view
+    }
+
+    /// '&xs[i]', and '&p.items[i].v', of a place that may be written: an
+    /// element of an array where it is, through stored fields and other
+    /// elements alone, or what a subscript's 'modify' refers into — not a
+    /// property with accessors or another subscript, whose value is read
+    /// out and written back, nor a view, which is given back as the
+    /// statement ends.
+    fn isElementPlace(_ target: BoundExpression) -> Bool {
+        var inElement = false
+        var at = target
+        while true {
+            if let index = at as? BoundIndexAccess, index.subscriptFunction == none, index.indices.count == 1, sub(index.receiver.type) is ArrayTypeSymbol,
+                slicingRange(index) == none, !isInlineArray(index.receiver) {
+                // In a buffer, which may move; an inline array's element is where the array is.
+                let lowered = lowerType(index.receiver.type)
+                inElement = inElement || lowered is ArrayType || lowered is SliceType
+                at = index.receiver
+                continue
+            }
+
+            if let fieldAccess = at as? BoundFieldAccess, let receiver = fieldAccess.receiver, !fieldAccess.field.isComputed, !fieldAccess.field.isStatic,
+                !isInlineType(receiver.type), sub(receiver.type).typeKind != .Class, sub(receiver.type).typeKind != .Actor {
+                at = receiver
+                continue
+            }
+
+            if let element = at as? BoundTupleElementAccess {
+                at = element.receiver
+                continue
+            }
+
+            // What a subscript's 'modify' gives a reference into.
+            if let subscripted = at as? BoundIndexAccess, let indexer = subscripted.subscriptFunction, asArrayIndexing(subscripted) == none,
+                generator.subscriptModify(subscriptWitness(indexer, subscripted.receiver)) != none {
+                return modifies(target, [])
+            }
+
+            if at is BoundLocalAccess || at is BoundParameterAccess || at is BoundSelfAccess {
+                return inElement
+            }
+
+            if let dereference = at as? BoundConversion, dereference.conversionKind == .Dereference {
+                return inElement
+            }
+
+            if let objectField = at as? BoundFieldAccess, let receiver = objectField.receiver, !objectField.field.isComputed, !objectField.field.isStatic {
+                let kind = sub(receiver.type).typeKind
+                return inElement && (kind == .Class || kind == .Actor)
+            }
+
+            return false
+        }
+    }
+
+    /// An element's reference, where it is: the array made the only
+    /// reference to its buffer, the element's address in it, which is good
+    /// until the array next changes — so the reference holds an access to
+    /// the variable it is rooted in until its last use.
+    fn elementReference(_ target: BoundExpression) -> SilValue? {
+        var borrows: SilValue[>..] = []
+        guard let address = placeOf(target, &borrows, []) else {
+            endAll(borrows)
+            return none
+        }
+
+        beginDeferred(borrows)
+        endAll(borrows)
+        _ = function.exclusiveReferences.insert(address)
+        return address
+    }
+
+    /// A plain type's stride: a constant, or its metadata's where only that
+    /// knows it (#297).
+    fn strideOf(_ type: TypeSymbol) -> SilValue {
+        if let lowered = lowerType(type), !SilType.isIndirect(lowered), !SilType.mentionsOpaque(lowered) {
+            return emit(IntegerLiteralInst(SilType.int, TypeLayout.stride(lowered)))
+        }
+
+        return builtin("metadata_stride", SilType.int, metadataOf(type)!)
+    }
+
+    /// Runs what a place's lowering put off until its access begins — the
+    /// receiver of a view taken, lent — where no call begins it: an
+    /// assignment's target, a reference made of a place.
+    fn beginDeferred(_ borrows: SilValue[>..]) {
+        for borrow in borrows {
+            if let step = borrow as? DeferredStep, !step.done {
+                step.done = true
+                step.run()
+            }
+        }
+    }
+}

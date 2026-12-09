@@ -1,0 +1,746 @@
+module Main
+
+// src/Sable.Driver/Docs/DocModel.cs: the documentation of some modules
+// ('sable doc', docs/05 §5.1), every public declaration in them with its
+// signature rendered from its symbol and its '///' comment, gathered from
+// a compilation.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+/// One documented declaration: a type, a member, a function, a value.
+final class DocEntry {
+    /// Unique among the set: the module, then each name below it after a
+    /// '/' ('Sable.Collections/Stack/push'), with '-2', '-3'... for
+    /// overloads.
+    let id: String
+
+    /// 'struct', 'class', 'fn', 'init', 'var', 'case'...
+    let kind: String
+    let name: String
+
+    /// The module whose source declares it.
+    let moduleName: String
+
+    /// The declaration as a reader writes against it, rendered from its
+    /// symbol.
+    let signature: String
+
+    /// Its '///' comment, without the slashes.
+    let doc: String
+
+    /// The type it is a member of, if any: whose 'members' hold this one,
+    /// and which the set's entries hold.
+    weak var parent: DocEntry? = none
+    var members: DocEntry[>..] = []
+
+    /// For a type: the types it inherits from or conforms to, as written.
+    var supertypes: String[>..] = []
+
+    /// Names in the signature that are type parameters here, which link
+    /// nowhere.
+    var typeParameters: Set<String> = Set<String>()
+    let symbol: Symbol
+
+    init(id: String, kind: String, name: String, moduleName: String, signature: String, doc: String, parent: DocEntry?, symbol: Symbol) {
+        self.id = id
+        self.kind = kind
+        self.name = name
+        self.moduleName = moduleName
+        self.signature = signature
+        self.doc = doc
+        self.parent = parent
+        self.symbol = symbol
+    }
+
+    var isType: Bool => (symbol as? NamedTypeSymbol) != none
+
+    /// The last part of its id: its name, with '-2', '-3'... for an
+    /// overload. Not what follows the id's last '/', which an operator's
+    /// name may hold.
+    var leaf: String {
+        get {
+            if id.hasSuffix("/" + name) {
+                return name
+            }
+
+            let (_, number) = id.splitLastOnce("-")!
+            return name + "-" + number
+        }
+    }
+
+    /// The anchor within its type's page: its name, and a number for an
+    /// overload.
+    var anchor: String => DocEntry.sanitise(leaf)
+
+    /// A name as an HTML id that needs no escaping: an operator's characters
+    /// spelled in hex.
+    static fn sanitise(_ name: String) -> String {
+        let text = TextBuilder()
+        for unit in DocText.utf16(name) {
+            if (unit >= 0x30 && unit <= 0x39) || (unit >= 0x41 && unit <= 0x5A) || (unit >= 0x61 && unit <= 0x7A) || unit == 0x5F || unit == 0x2D {
+                text.append(Char.fromCodePoint(value: Int(unit))!)
+            } else {
+                text.append("_")
+                text.append(DocText.hex(Int(unit)))
+            }
+        }
+
+        return text.build()
+    }
+}
+
+/// A module's documentation: its own comment, types, functions, values,
+/// and what it adds to other modules' types.
+final class DocModule {
+    let name: String
+    var doc: String = ""
+    var types: DocEntry[>..] = []
+    var functions: DocEntry[>..] = []
+    var values: DocEntry[>..] = []
+
+    /// Members this module's extensions add to types of other modules, by
+    /// type.
+    var extensions: (type: NamedTypeSymbol, members: DocEntry[>..])[>..] = []
+
+    init(_ name: String) {
+        self.name = name
+    }
+}
+
+/// The documentation of some modules: every public declaration in them.
+final class DocSet {
+    var modules: DocModule[>..] = []
+
+    /// The compilation its entries' symbols are of, held as long as they
+    /// are: a type holds what it is declared in weakly.
+    let compilation: Compilation
+
+    /// Every entry, by id.
+    var entries: Dictionary<String, DocEntry> = [:]
+
+    /// Documented types by simple name, for linking the names in signatures
+    /// and comments.
+    var typesByName: Dictionary<String, DocEntry[>..]> = [:]
+
+    init(_ compilation: Compilation) {
+        self.compilation = compilation
+    }
+
+    /// Every entry, in ordinal order of their ids.
+    var sortedEntries: DocEntry[>..] {
+        get {
+            var all: DocEntry[>..] = []
+            for (_, entry) in entries {
+                all.append(entry)
+            }
+
+            all.sort(by: { a, b in DocText.ordinalLess(a.id, b.id) })
+            return all
+        }
+    }
+
+    /// The type a name in a signature refers to, preferring one in the
+    /// given module.
+    fn resolveType(_ name: String, _ moduleName: String) -> DocEntry? {
+        guard let candidates = typesByName[name] else {
+            return none
+        }
+
+        for candidate in candidates {
+            if candidate.moduleName == moduleName {
+                return candidate
+            }
+        }
+
+        return candidates[0]
+    }
+
+    /// Documents the named modules of a compilation.
+    static fn build(_ compilation: Compilation, _ moduleNames: String[:]) -> DocSet {
+        // Signatures bind lazily: constraints, and the conformances an
+        // extension adds, exist once everything has been bound.
+        _ = compilation.getDiagnostics()
+        let builder = DocBuilder(compilation)
+        let set = DocSet(compilation)
+        var names: String[>..] = []
+        for name in moduleNames {
+            if !names.contains(name) {
+                names.append(name)
+            }
+        }
+
+        names.sort(by: { a, b in DocText.ordinalLess(a, b) })
+        for name in names {
+            if let moduleName = compilation.getModule(name) {
+                set.modules.append(builder.documentModule(moduleName, set))
+            }
+        }
+
+        // Extensions last: a member's own type may be in a module documented
+        // after its extender.
+        for moduleName in set.modules {
+            builder.extensions(moduleName, set)
+        }
+
+        return set
+    }
+}
+
+/// DocSet.Builder.
+final class DocBuilder {
+    let compilation: Compilation
+
+    init(_ compilation: Compilation) {
+        self.compilation = compilation
+    }
+
+    /// The module a file declares, or none for a file with no module
+    /// declaration.
+    fn moduleOfTree(_ tree: SourceFile) -> String? {
+        guard let unit = CompilationUnitSyntax.cast(tree.root), unit.moduleName != none else {
+            return none
+        }
+
+        return compilation.getFileScope(tree).moduleSymbol.name
+    }
+
+    /// The module whose source declares a symbol, or none for one with no
+    /// source.
+    fn declaringModule(_ symbol: Symbol) -> String? {
+        let declarations = symbol.declarations
+        if declarations.isEmpty {
+            return none
+        }
+
+        guard let tree = compilation.treeOf(declarations[0]) else {
+            return none
+        }
+
+        return moduleOfTree(tree)
+    }
+
+    fn documentModule(_ moduleName: ModuleSymbol, _ set: DocSet) -> DocModule {
+        let doc = DocModule(moduleName.name)
+        doc.doc = moduleDoc(moduleName.name)
+        for member in moduleName.members {
+            if !DocBuilder.isPublic(member) {
+                continue
+            }
+
+            if let type = member as? NamedTypeSymbol {
+                if type.declarations.isEmpty {
+                    // A built-in type nothing here adds to.
+                    var adds = false
+                    for inner in type.members {
+                        if DocBuilder.isPublic(inner) && declaringModule(inner) == moduleName.name {
+                            adds = true
+                            break
+                        }
+                    }
+
+                    if !adds {
+                        continue
+                    }
+                }
+
+                doc.types.append(self.type(type, moduleName.name, none, set))
+            } else if let function = member as? FunctionSymbol {
+                doc.functions.append(DocBuilder.add(set, self.function(function, moduleName.name, none, DocBuilder.id(moduleName.name, function.name, set))))
+            } else if (member as? FieldSymbol) != none || (member as? AliasSymbol) != none {
+                doc.values.append(DocBuilder.add(set, self.member(member, moduleName.name, none, DocBuilder.id(moduleName.name, member.name, set))!))
+            }
+        }
+
+        return doc
+    }
+
+    fn extensions(_ doc: DocModule, _ set: DocSet) {
+        // Every type a member declared in this module belongs to, when that
+        // type is another module's.
+        for other in compilation.modules {
+            for symbol in other.members {
+                guard let type = symbol as? NamedTypeSymbol else {
+                    continue
+                }
+
+                if type.containingModule?.name == doc.name {
+                    continue
+                }
+
+                for member in type.members {
+                    if !DocBuilder.isPublic(member) || member.isSynthesized || declaringModule(member) != doc.name {
+                        continue
+                    }
+
+                    var index = -1
+                    for i in 0..<doc.extensions.count {
+                        if doc.extensions[i].type === type {
+                            index = i
+                        }
+                    }
+
+                    if index < 0 {
+                        let noMembers: DocEntry[>..] = []
+                        doc.extensions.append((type: type, members: noMembers))
+                        index = doc.extensions.count - 1
+                    }
+
+                    let id = DocBuilder.id("\(doc.name)/\(type.name)", member.name, set)
+                    if let entry = self.member(member, doc.name, none, id) {
+                        doc.extensions[index].members.append(DocBuilder.add(set, entry))
+                    }
+                }
+            }
+        }
+    }
+
+    static fn add(_ set: DocSet, _ entry: DocEntry) -> DocEntry {
+        set.entries[entry.id] = entry
+        return entry
+    }
+
+    /// A fresh id under a parent: the name, numbered from 2 for an overload.
+    static fn id(_ parent: String, _ name: String, _ set: DocSet) -> String {
+        var id = "\(parent)/\(name)"
+        var n = 2
+        while set.entries[id] != none {
+            id = "\(parent)/\(name)-\(n)"
+            n += 1
+        }
+
+        return id
+    }
+
+    fn type(_ type: NamedTypeSymbol, _ moduleName: String, _ parent: DocEntry?, _ set: DocSet) -> DocEntry {
+        let entry = DocEntry(id: DocBuilder.id(parent?.id ?? moduleName, type.name, set), kind: DocBuilder.kindOf(type), name: type.name, moduleName: moduleName, signature: DocBuilder.typeSignature(type), doc: DocBuilder.docComment(type), parent: parent, symbol: type)
+        _ = DocBuilder.add(set, entry)
+        for parameter in type.typeParameters {
+            entry.typeParameters.insert(parameter.name)
+        }
+
+        entry.typeParameters.insert("Self")
+        entry.supertypes.append(contentsOf: DocBuilder.supertypes(type))
+        if set.typesByName[type.name] == none {
+            set.typesByName[type.name] = []
+        }
+
+        set.typesByName[type.name]!.append(entry)
+        for associated in type.associatedTypes {
+            var constraints = ""
+            if !associated.constraints.isEmpty {
+                constraints = ": " + associated.constraints.map({ $0.toDisplayString() }).joined(separator: " & ")
+            }
+
+            let child = DocEntry(id: DocBuilder.id(entry.id, associated.name, set), kind: "associatedtype", name: associated.name, moduleName: moduleName, signature: "associatedtype \(associated.name)\(constraints)", doc: DocBuilder.docComment(associated), parent: entry, symbol: associated)
+            entry.members.append(DocBuilder.add(set, child))
+            entry.typeParameters.insert(associated.name)
+        }
+
+        let isProtocol = type.typeKind == .Protocol
+        for member in type.members {
+            if member.isSynthesized || (!isProtocol && !DocBuilder.isPublic(member)) {
+                continue
+            }
+
+            // Members another module's extension adds are that module's to
+            // document.
+            if let declaredIn = declaringModule(member), declaredIn != moduleName {
+                continue
+            }
+
+            if let nested = member as? NamedTypeSymbol {
+                entry.members.append(self.type(nested, moduleName, entry, set))
+            } else if let child = self.member(member, moduleName, entry, DocBuilder.id(entry.id, member.name, set)) {
+                entry.members.append(DocBuilder.add(set, child))
+            }
+        }
+
+        return entry
+    }
+
+    fn member(_ member: Symbol, _ moduleName: String, _ parent: DocEntry?, _ id: String) -> DocEntry? {
+        if let function = member as? FunctionSymbol {
+            if function.functionKind == .Accessor || function.functionKind == .Deinitializer {
+                return none
+            }
+
+            return self.function(function, moduleName, parent, id)
+        }
+
+        var kind = ""
+        var signature = ""
+        if let field = member as? FieldSymbol {
+            kind = field.isMutable ? "var" : "let"
+            signature = DocBuilder.fieldSignature(field, DocBuilder.inProtocol(parent))
+        } else if let aliased = member as? AliasSymbol {
+            kind = "alias"
+            signature = "alias \(aliased.name)\(DocBuilder.typeParameterList(aliased.typeParameters)) = \(aliased.aliasedType.toDisplayString())"
+        } else if let unionCase = member as? UnionCaseSymbol {
+            kind = "case"
+            signature = unionCase.hasPayload ? "case \(unionCase.name)(\(unionCase.payload.map({ DocBuilder.parameter($0) }).joined(separator: ", ")))" : "case \(unionCase.name)"
+        } else if let enumCase = member as? EnumCaseSymbol {
+            kind = "case"
+            signature = "case \(enumCase.name)"
+        } else {
+            return none
+        }
+
+        return DocEntry(id: id, kind: kind, name: member.name, moduleName: moduleName, signature: signature, doc: DocBuilder.docComment(member), parent: parent, symbol: member)
+    }
+
+    fn function(_ function: FunctionSymbol, _ moduleName: String, _ parent: DocEntry?, _ id: String) -> DocEntry {
+        let kind = match function.functionKind {
+            case .Initializer => "init"
+            case .Operator    => "operator"
+            case .Subscript   => "subscript"
+            default           => "fn"
+        }
+
+        let entry = DocEntry(id: id, kind: kind, name: function.name, moduleName: moduleName, signature: functionSignature(function, DocBuilder.inProtocol(parent)), doc: DocBuilder.docComment(function), parent: parent, symbol: function)
+        for parameter in function.typeParameters {
+            entry.typeParameters.insert(parameter.name)
+        }
+
+        if let outer = parent {
+            for name in outer.typeParameters {
+                entry.typeParameters.insert(name)
+            }
+        }
+
+        return entry
+    }
+
+    // ---- Signatures ----------------------------------------------------------
+
+    static fn kindOf(_ type: NamedTypeSymbol) -> String {
+        return match type.typeKind {
+            case .Struct   => "struct"
+            case .Class    => "class"
+            case .Actor    => "actor"
+            case .Protocol => "protocol"
+            case .Union    => "union"
+            case .Enum     => "enum"
+            default        => "type"
+        }
+    }
+
+    static fn typeSignature(_ type: NamedTypeSymbol) -> String {
+        var text = "public "
+        if type.isOpen {
+            text += "open "
+        }
+
+        if type.isAbstract {
+            text += "abstract "
+        }
+
+        text += type.typeKind == .Builtin ? "struct" : DocBuilder.kindOf(type)
+        text += " " + type.name
+        if type.isVariableSize {
+            text += ".."
+        }
+
+        text += DocBuilder.typeParameterList(type.typeParameters)
+        let supertypes = DocBuilder.supertypes(type)
+        if !supertypes.isEmpty {
+            text += ": " + supertypes.joined(separator: ", ")
+        }
+
+        return text
+    }
+
+    static fn supertypes(_ type: NamedTypeSymbol) -> String[>..] {
+        var names: String[>..] = []
+        for base in type.baseTypes {
+            let name = base.toDisplayString()
+            if !names.contains(name) {
+                names.append(name)
+            }
+        }
+
+        for derived in type.derivedConformances {
+            let name = derived.toDisplayString()
+            if !names.contains(name) {
+                names.append(name)
+            }
+        }
+
+        return names
+    }
+
+    static fn typeParameterList(_ parameters: TypeParameterSymbol[:]) -> String {
+        if parameters.isEmpty {
+            return ""
+        }
+
+        var parts: String[>..] = []
+        for parameter in parameters {
+            let constraints = parameter.constraints
+            if constraints.isEmpty {
+                parts.append(parameter.name)
+            } else {
+                parts.append("\(parameter.name): \(constraints.map({ $0.toDisplayString() }).joined(separator: " & "))")
+            }
+        }
+
+        return "<" + parts.joined(separator: ", ") + ">"
+    }
+
+    /// A protocol's requirements are as visible as it is, and say nothing
+    /// about it.
+    static fn inProtocol(_ parent: DocEntry?) -> Bool {
+        guard let entry = parent, let type = entry.symbol as? NamedTypeSymbol else {
+            return false
+        }
+
+        return type.typeKind == .Protocol
+    }
+
+    fn functionSignature(_ function: FunctionSymbol, _ requirement: Bool) -> String {
+        var text = requirement ? "" : "public "
+        if function.isStatic && function.functionKind != .Operator {
+            text += "static "
+        }
+
+        if function.isMutating {
+            text += "mutating "
+        }
+
+        if function.functionKind == .Initializer {
+            text += "init"
+        } else if function.functionKind == .Subscript {
+            text += "subscript"
+        } else if function.functionKind == .Operator {
+            if function.fixity == .Prefix {
+                text += "prefix "
+            } else if function.fixity == .Postfix {
+                text += "postfix "
+            }
+
+            text += "operator \(function.name) "
+        } else {
+            text += "fn \(function.name)"
+        }
+
+        text += DocBuilder.typeParameterList(function.typeParameters)
+        text += "(" + function.parameters.map({ DocBuilder.parameter($0) }).joined(separator: ", ") + ")"
+        if function.isAsync {
+            text += " async"
+        }
+
+        if function.isRethrows {
+            text += " rethrows"
+        } else if let thrown = function.thrownType {
+            text += thrown.equals(compilation.core.anyError) ? " throws" : " throws(\(thrown.toDisplayString()))"
+        }
+
+        if function.functionKind != .Initializer && !function.returnType.equals(compilation.core.void) {
+            text += " -> " + function.returnType.toDisplayString()
+        }
+
+        return text
+    }
+
+    static fn parameter(_ parameter: ParameterSymbol) -> String {
+        var text = ""
+        if let label = parameter.label {
+            text += label + " "
+        }
+
+        text += parameter.name + ": "
+        let modifier = match parameter.modifier {
+            case .None      => ""
+            case .InOut     => "inout"
+            case .Out       => "out"
+            case .Consuming => "consuming"
+            case .In        => "in"
+        }
+
+        if !modifier.isEmpty {
+            text += modifier + " "
+        }
+
+        text += parameter.type.toDisplayString()
+        if parameter.isVariadic {
+            text += "..."
+        }
+
+        let declarations = parameter.declarations
+        if parameter.hasDefaultValue && declarations.count == 1, let written = ParameterSyntax.cast(declarations[0]), let value = written.defaultValue {
+            text += " = " + value.value.node.text.trimmed()
+        }
+
+        return text
+    }
+
+    static fn fieldSignature(_ field: FieldSymbol, _ requirement: Bool) -> String {
+        var text = requirement ? "" : "public "
+        if field.isStatic {
+            text += "static "
+        }
+
+        text += field.isMutable || field.isComputed ? "var " : "let "
+        text += field.name + ": " + field.type.toDisplayString()
+        if field.isComputed {
+            text += field.hasSetter ? " { get set }" : " { get }"
+        }
+
+        return text
+    }
+
+    // ---- Comments ------------------------------------------------------------
+
+    static fn isPublic(_ symbol: Symbol) -> Bool => symbol.declaredAccessibility == .Public
+
+    /// The node a node is in, a list stepped over, as the C# tree has it.
+    static fn parentOf(_ node: SyntaxNode) -> SyntaxNode? {
+        guard let up = node.parent else {
+            return none
+        }
+
+        return up.isList ? up.parent : up
+    }
+
+    /// The '///' lines (or '/** */' block) right before a declaration,
+    /// attributes included, without their markers.
+    static fn docComment(_ symbol: Symbol) -> String {
+        let declarations = symbol.declarations
+        if declarations.isEmpty {
+            return ""
+        }
+
+        var node = declarations[0]
+        while DeclarationSyntax.cast(node) == none, let parent = DocBuilder.parentOf(node), parent.kind != SableKind.CompilationUnit.raw {
+            node = parent
+        }
+
+        var lines: String[>..] = []
+        guard let first = node.firstToken else {
+            return ""
+        }
+
+        for trivia in first.green.leadingTrivia {
+            let kind = trivia.kind
+            if kind == SableKind.DocCommentTrivia.raw && trivia.text.hasPrefix("/**") {
+                lines = []
+                let inner = trivia.text.slice(from: 3, to: trivia.text.count - 2)
+                for line in inner.split(separator: '\n') {
+                    lines.append(line.trimmed().trimmedStart(where: { c in c == '*' }).trimmedStart())
+                }
+            } else if kind == SableKind.DocCommentTrivia.raw {
+                lines.append(DocBuilder.stripMarker(trivia.text, "///"))
+            } else if kind == SableKind.LineCommentTrivia.raw || kind == SableKind.BlockCommentTrivia.raw {
+                lines = []
+            }
+        }
+
+        return lines.joined(separator: "\n").trimmed()
+    }
+
+    /// The '//!' lines of every file of a module, in order.
+    fn moduleDoc(_ moduleName: String) -> String {
+        var lines: String[>..] = []
+        for tree in compilation.syntaxTrees {
+            if moduleOfTree(tree) != moduleName {
+                continue
+            }
+
+            for token in tree.root.descendantTokens() {
+                for trivia in token.green.leadingTrivia {
+                    if trivia.kind == SableKind.ModuleDocCommentTrivia.raw {
+                        lines.append(DocBuilder.stripMarker(trivia.text, "//!"))
+                    }
+                }
+
+                for trivia in token.green.trailingTrivia {
+                    if trivia.kind == SableKind.ModuleDocCommentTrivia.raw {
+                        lines.append(DocBuilder.stripMarker(trivia.text, "//!"))
+                    }
+                }
+            }
+        }
+
+        return lines.joined(separator: "\n").trimmed()
+    }
+
+    static fn stripMarker(_ text: String, _ marker: String) -> String {
+        let trimmed = text.trimmedEnd()
+        let line = trimmed.slice(from: marker.count, to: trimmed.count)
+        return line.hasPrefix(" ") ? line.slice(from: 1, to: line.count) : line
+    }
+}
+
+/// Text as .NET has it: its UTF-16 units, their ordinal order, hex.
+struct DocText {
+    /// The UTF-16 units of the text.
+    static fn utf16(_ text: String) -> U16[>..] {
+        var units: U16[>..] = []
+        for c in text {
+            let point = c.codePoint
+            if point >= 0x10000 {
+                let rest = point - 0x10000
+                units.append(U16(0xD800 + (rest >> 10)))
+                units.append(U16(0xDC00 + (rest & 0x3FF)))
+            } else {
+                units.append(U16(point))
+            }
+        }
+
+        return units
+    }
+
+    /// StringComparer.Ordinal: by UTF-16 units.
+    static fn ordinalLess(_ a: String, _ b: String) -> Bool {
+        return DocText.compare(DocText.utf16(a), DocText.utf16(b), ignoringCase: false) < 0
+    }
+
+    /// StringComparer.OrdinalIgnoreCase: by UTF-16 units, each upper-cased
+    /// (ASCII letters; the library's names are ASCII).
+    static fn ordinalIgnoringCaseLess(_ a: String, _ b: String) -> Bool {
+        return DocText.compare(DocText.utf16(a), DocText.utf16(b), ignoringCase: true) < 0
+    }
+
+    static fn compare(_ x: U16[:], _ y: U16[:], ignoringCase: Bool) -> Int {
+        let count = x.count < y.count ? x.count : y.count
+        for i in 0..<count {
+            var a = x[i]
+            var b = y[i]
+            if ignoringCase {
+                if a >= 0x61 && a <= 0x7A {
+                    a -= 0x20
+                }
+
+                if b >= 0x61 && b <= 0x7A {
+                    b -= 0x20
+                }
+            }
+
+            if a != b {
+                return a < b ? -1 : 1
+            }
+        }
+
+        return x.count - y.count
+    }
+
+    /// A number in lower-case hexadecimal, as ToString("x").
+    static fn hex(_ value: Int) -> String {
+        let digits: Char[:] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+        if value == 0 {
+            return "0"
+        }
+
+        var n = value
+        var text = ""
+        while n > 0 {
+            text = "\(digits[n % 16])" + text
+            n /= 16
+        }
+
+        return text
+    }
+}

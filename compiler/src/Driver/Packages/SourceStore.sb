@@ -1,0 +1,168 @@
+module Main
+
+// Where a registry package's source is found (SourceStore in
+// src/Sable.Driver/Packages/PackageGraph.cs), what marks a cached one
+// used (src/Sable.Driver/Packages/PackageCache.cs, MarkUsed), and where a
+// command's registry is (PackageEnvironment). '--offline' and '-q' are
+// GlobalOptions.sb's.
+// 'sable cache' (PackageCache.List, Collect, Clear, Describe) is
+// CacheCommand.sb's.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+import Sable.Time
+
+extension PackageEnvironment {
+    /// '$SABLE_HOME/cache': fetched packages and git checkouts.
+    static var cacheDirectory: String => Path.join(PackageEnvironment.home, "cache")
+
+    /// '$SABLE_HOME/key': the publishing key.
+    static var keyPath: String => Path.join(PackageEnvironment.home, "key")
+
+    /// The registry at 'location': a network registry for an 'http://' or
+    /// 'https://' URL, with the token 'sable login' kept for it; else a
+    /// directory.
+    static fn open(_ location: String) throws(PackageError) -> any PackageRegistry {
+        if HttpRegistry.isUrl(location) {
+            return HttpRegistry(location, try Credentials.token(PackageEnvironment.home, location), offline: GlobalOptions.current.offline)
+        }
+
+        return Registry(location, offline: GlobalOptions.current.offline)
+    }
+
+    /// Where a workspace's '[registry] path' points, else this
+    /// environment's: a URL as it is, a directory from the workspace's root.
+    static fn registryLocation(_ workspace: Workspace?) -> String {
+        if let found = workspace, let path = found.rootManifest.registryPath {
+            return HttpRegistry.isUrl(path) ? path : NativeBuild.fullPath(Path.join(found.root, path))
+        }
+
+        return PackageEnvironment.registryDirectory
+    }
+}
+
+/// Finds a registry package's source: in 'vendor/', in the cache, or
+/// fetched from the registry into the cache.
+final class SourceStore {
+    let workspace: Workspace
+    let registry: any PackageRegistry
+    let previous: LockFile?
+
+    init(_ workspace: Workspace, _ registry: any PackageRegistry, _ previous: LockFile?) {
+        self.workspace = workspace
+        self.registry = registry
+        self.previous = previous
+    }
+
+    static var checksumFile: String => ".sable-checksum"
+
+    /// What says when a build last used a fetched package (PackageCache).
+    static var usedFile: String => ".sable-used"
+
+    static fn directoryName(_ name: String, _ version: SemVersion) -> String => "\(name.replacing("/", with: "~"))-\(version.description)"
+
+    fn vendorDirectory(_ name: String, _ version: SemVersion) -> String => Path.join(workspace.vendorDirectory, SourceStore.directoryName(name, version))
+
+    static fn cacheDirectory(_ name: String, _ version: SemVersion) -> String => Path.join(PackageEnvironment.cacheDirectory, SourceStore.directoryName(name, version))
+
+    static fn holds(_ directory: String, _ checksum: String?) -> Bool {
+        let file = Path.join(directory, SourceStore.checksumFile)
+        if !File.exists(file) {
+            return false
+        }
+
+        guard let expected = checksum else {
+            return true
+        }
+
+        return ((try? File.read(file)) ?? "").trimmed() == expected
+    }
+
+    /// A package already on disk, needing no registry: vendored, or in the
+    /// cache.
+    fn present(_ name: String, _ version: SemVersion, _ checksum: String?) -> String? {
+        let vendored = vendorDirectory(name, version)
+        if SourceStore.holds(vendored, checksum) {
+            return vendored
+        }
+
+        let cached = SourceStore.cacheDirectory(name, version)
+        if !SourceStore.holds(cached, checksum) {
+            return none
+        }
+
+        SourceStore.markUsed(cached)
+        return cached
+    }
+
+    /// The checksum the lock file has for a version, if it locks that version.
+    fn lockedChecksum(_ name: String, _ version: SemVersion) -> String? {
+        if let locked = previous?.find(name), locked.isRegistry, locked.version == version {
+            return locked.checksum
+        }
+
+        return none
+    }
+
+    /// The package's source directory, fetching it when it is not on disk.
+    fn fetch(_ name: String, _ version: SemVersion, _ checksum: String?) throws(PackageError) -> String {
+        if let found = present(name, version, checksum) {
+            return found
+        }
+
+        if !registry.isAvailable {
+            throw PackageError("\(name) \(version.description) is not in the cache or vendor/, and \(registry.whyUnavailable)")
+        }
+
+        guard let entry = try registry.entry(name, version) else {
+            throw PackageError("the registry has no \(name) \(version.description)")
+        }
+
+        if let expected = checksum, entry.checksum != expected {
+            throw PackageError("\(name) \(version.description) in the registry has checksum \(entry.checksum), but \(Workspace.lockName) has \(expected): the registry has been tampered with, or the lock file has")
+        }
+
+        Lines.out("  Downloading \(name) v\(version.description)")
+        let files = try Registry.unpack(try registry.download(entry))
+        let target = SourceStore.cacheDirectory(name, version)
+        let temporary = AtomicDirectory.temporaryFor(target)
+        do {
+            for (path, bytes) in files {
+                let file = Path.join(temporary, path)
+                try Directory.create(Path.directory(file), recursive: true)
+                try File.writeBytes(file, bytes)
+            }
+
+            try Directory.create(temporary, recursive: true)
+            try File.write(Path.join(temporary, SourceStore.checksumFile), entry.checksum + "\n")
+            if Directory.exists(target) {
+                try Directory.remove(target, recursive: true)
+            }
+
+            try Directory.create(Path.directory(target), recursive: true)
+            try File.rename(from: temporary, to: target, overwrite: false)
+        } catch {
+            throw PackageError("\(target): \(error)")
+        }
+
+        SourceStore.markUsed(target)
+        return target
+    }
+
+    /// Notes that a build used the package in 'directory' (PackageCache.MarkUsed):
+    /// a '.sable-used' file, touched at most once a day, which collecting
+    /// the cache goes by.
+    static fn markUsed(_ directory: String) {
+        let stamp = Path.join(directory, SourceStore.usedFile)
+        if !File.exists(stamp) {
+            _ = try? File.write(stamp, "")
+            return
+        }
+
+        let now = UtcDateTime.now()
+        if let metadata = try? File.metadata(stamp), metadata.modified.secondsSinceEpoch < now.secondsSinceEpoch - 86400 {
+            _ = try? File.setModified(stamp, now)
+        }
+    }
+}

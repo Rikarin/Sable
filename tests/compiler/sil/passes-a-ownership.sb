@@ -1,0 +1,276 @@
+//@ env: SABLE_VERIFY_PASSES=1
+//@ check: clean
+// From tests/Sable.SIL.Tests/PassTests.cs (the passes, the SIL verified
+// after each): at -O2, values are taken, borrowed and moved rather than
+// copied, and the program computes what it did and leaks nothing. The
+// tests' programs are one here, their declarations renamed apart; each
+// C# probe is a function 'main' prints, labelled with its call.
+//
+// ownership-sil, what each test holds the SIL to: no copy_value and no
+// load [copy] in M.sum (AStructMadeToBeReadIsItsFields), M.Runner.run
+// (AFieldOfABorrowedObjectIsReadWithTheBorrowStillOn), M.lent
+// (ALocalIsBorrowedAcrossACallThatCanThrow) and M.Adder.add$bound
+// (ABoundMethodBorrowsItsReceiver); in M.keepItem no copy_value and a
+// 'switch_enum [take]'; in M.herd an 'upcast [owned]' and no copy_value of
+// an upcast; in M.keepBytes a 'struct_extract [take]' and no copy_value of
+// a struct_extract; in M.turns no builtin "slice_of" and a
+// "slice_of_borrowed"; no load [copy] in M.mapTotal
+// (ADictionaryUpdatedInPlaceIsNotCopied, its -O2 half).
+
+//=== ownership
+//@ run: interpret -O2
+module M
+
+// AStructMadeToBeReadIsItsFields: a view of a string, made for a byte to
+// be read through it, is the string: nothing is retained.
+struct View {
+    let text: String
+    let shift: Int
+
+    fn at(_ i: Int) -> Int { return Int(text.utf8[i + shift]) }
+}
+
+fn sum(_ text: String) -> Int {
+    var total = 0
+    var i = 0
+    while i < text.utf8Count {
+        total += Int(text.utf8[i]) + View { text: text, shift: 0 }.at(i)
+        i += 1
+    }
+    return total
+}
+
+fn viewed() -> Int { return sum("ab") }
+
+// ASwitchOnAnOptionalItOwnsTakesItsPayload: 'if let' of an optional a call
+// gave, whose payload is kept: the switch takes the optional apart, and the
+// payload is kept with no copy made of it.
+class Item {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+@inline(never)
+fn makeItem(_ n: Int) -> Item? { return n > 0 ? Item(n) : none }
+
+fn keepItem(_ n: Int) -> Int {
+    var items: Item[>..] = []
+    if let item = makeItem(n) {
+        items.append(item)
+    }
+    return items.count
+}
+
+fn kept() -> Int { return keepItem(3) * 10 + keepItem(0) }
+
+// AnObjectKeptAsItsBaseIsTakenAsIt: an object put into an array of its base
+// class just after it is made is taken as the base: an owned upcast, with
+// no copy of it.
+open class Animal {
+    var legs: Int
+    init(_ legs: Int) { self.legs = legs }
+    open fn weight() -> Int { return legs }
+}
+
+class Dog: Animal {
+    init() { super.init(4) }
+    override fn weight() -> Int { return 20 }
+}
+
+fn herd(_ n: Int) -> Int {
+    var animals: Animal[>..] = []
+    for _ in 0..<n {
+        animals.append(Dog())
+    }
+    var total = 0
+    for animal in animals {
+        total += animal.weight() + animal.legs
+    }
+    return total
+}
+
+// TheOneFieldKeptOfAStructACallGaveIsTakenOut: the bytes of a digest a call
+// gave, kept, are taken out of it: the struct's one field to destroy, with
+// no copy of it.
+struct Digest {
+    let bytes: U8[>..]
+    let size: Int
+}
+
+@inline(never)
+fn digest(_ n: Int) -> Digest {
+    var bytes: U8[>..] = []
+    for i in 0..<n {
+        bytes.append(U8(i))
+    }
+    return Digest { bytes: bytes, size: n }
+}
+
+fn keepBytes(_ n: Int) -> Int {
+    var kept: (U8[>..])[>..] = []
+    kept.append(digest(n).bytes)
+    kept.append(digest(n + 1).bytes)
+    return kept[0].count + kept[1].count
+}
+
+// AViewOfALocalArrayBorrowsItWhileNothingWritesIt: views of a local array a
+// loop changes, passed to calls on either side of a branch each turn,
+// borrow the array for as long as they last: no retain of its buffer each
+// turn, though each turn changes it.
+@inline(never)
+fn dot(_ a: Int[:], _ b: Int[:]) -> Int {
+    var total = 0
+    for i in 0..<a.count {
+        total += a[i] * b[i]
+    }
+    return total
+}
+
+fn pick(_ a: Int[:], _ b: Int[:], _ first: Bool) -> Int {
+    if first {
+        return dot(a, b)
+    }
+    return dot(b, a) * 2
+}
+
+fn turns(_ n: Int) -> Int {
+    var x: Int[>..] = [1, 2, 3]
+    let y: Int[>..] = [4, 5, 6]
+    var total = 0
+    for round in 0..<n {
+        x[round % 3] = round
+        total += pick(x, y, round % 2 == 0)
+    }
+    return total
+}
+
+// AFieldOfABorrowedObjectIsReadWithTheBorrowStillOn: an array in a field of
+// an object in a field of self, read each turn of a loop: the borrow of the
+// inner object lasts until the element is read, so the array is borrowed
+// too, not copied each turn.
+class Code {
+    var ops: Int[>..]
+    init(_ ops: Int[>..]) { self.ops = ops }
+}
+
+class Runner {
+    var program: Code
+    init(_ program: Code) { self.program = program }
+
+    fn run(_ n: Int) -> Int {
+        var total = 0
+        for i in 0..<n {
+            total += program.ops[i % 3]
+        }
+        return total
+    }
+}
+
+fn ran() -> Int { return Runner(Code([1, 2, 3])).run(5) }
+
+// AnObjectGivenAtItsLastUseIsNotMovedFromUnderAnUnownedReference: a local's
+// last use into a consuming parameter moves an array, but not an object:
+// what keeps an unowned reference to the object may outlive the call, the
+// local keeping the object alive meanwhile.
+class Owner {
+    var label: Int
+    init(_ label: Int) { self.label = label }
+}
+
+class Pet {
+    unowned var owner: Owner
+    init(_ owner: Owner) { self.owner = owner }
+}
+
+@inline(never)
+fn consumed(_ xs: consuming Int[>..]) -> Int {
+    var total = 0
+    for x in xs {
+        total += x
+    }
+    return total
+}
+
+fn lastUse() -> Int {
+    let xs: Int[>..] = [1, 2, 3]
+    let total = consumed(xs)
+    let o = Owner(7)
+    let pet = Pet(o)
+    return pet.owner.label + total
+}
+
+// ALocalIsBorrowedAcrossACallThatCanThrow: a local passed to a call that
+// can throw is lent to it, not copied for it.
+enum Odd: Error { Found }
+
+struct Pair {
+    let a: String
+    let b: String
+
+    @inline(never)
+    fn check(_ n: Int) throws(Odd) -> Int {
+        if n == 7 {
+            throw .Found
+        }
+        return a.count + b.count + n
+    }
+}
+
+@inline(never)
+fn makePair() -> Pair { return Pair { a: "ab", b: "cde" } }
+
+fn lent(_ n: Int) -> Int {
+    let pair = makePair()
+    var total = 0
+    for i in 0..<n {
+        total += (try? pair.check(i)) ?? 100
+    }
+    return total
+}
+
+// ABoundMethodBorrowsItsReceiver: a method taken as a closure borrows the
+// receiver its context holds.
+struct Adder {
+    let name: String
+
+    @inline(never)
+    fn add(_ n: Int) -> Int { return n + name.count }
+}
+
+@inline(never)
+fn twice(_ body: (Int) -> Int) -> Int { return body(body(1)) }
+
+fn bound() -> Int { return twice(Adder { name: "abc" }.add) }
+
+// ADictionaryUpdatedInPlaceIsNotCopied, its -O2 half: borrowed for the
+// getter's call before the getter is inlined: after, the copy would span
+// the getter's blocks, which no borrow is found across.
+fn mapTotal(_ keys: Int[>..]) -> Int {
+    var map: [Int: Int] = [:]
+    for key in keys {
+        map[key] = key * 2
+    }
+    var sum = 0
+    for key in keys {
+        sum = sum + (map[key] ?? 0)
+    }
+    return sum
+}
+
+fn main() {
+    print("viewed() = \(viewed())")
+    print("kept() = \(kept())")
+    print("herd(3) = \(herd(3))")
+    print("keepBytes(3) = \(keepBytes(3))")
+    print("turns(4) = \(turns(4))")
+    print("ran() = \(ran())")
+    print("lastUse() = \(lastUse())")
+    print("lent(9) = \(lent(9))")
+    print("bound() = \(bound())")
+    print("mapTotal([1, 2, 3]) = \(mapTotal([1, 2, 3]))")
+}
+
+//=== ownership-sil
+//@ source: ownership
+//@ run: dump sil -O2
+//@ view: sil sil:M.sum sil:M.keepItem sil:M.herd sil:M.keepBytes sil:M.turns sil:M.Runner.run sil:M.lent sil:M.Adder.add$bound sil:M.mapTotal

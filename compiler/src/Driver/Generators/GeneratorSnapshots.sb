@@ -1,0 +1,400 @@
+module Main
+
+// src/Sable.Driver/Generators/GeneratorSnapshots.cs: snapshot tests of a
+// package's generators (docs/08 §8.8): each directory under
+// 'generators/tests/' is a case, whose '.sb' files the package's
+// generators run over, compared with its 'expected/'.
+//
+// Its regular expressions (HeadLine, WhereLine) are scanned for by hand.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+import Sable.Text
+
+/// What running a package's generator snapshot cases gave.
+struct SnapshotOutcome {
+    let passed: Int
+    let failed: Int
+    let blessed: Int
+}
+
+struct GeneratorSnapshots {
+    static let expected: String = "expected"
+    static let inputsDirectory: String = "inputs"
+    static let diagnosticsFile: String = "diagnostics.txt"
+
+    /// Runs every case of the package in 'packageDirectory', reporting each
+    /// to standard output; with 'bless', writes each case's 'expected/'
+    /// from what the generators produce. None when the package has no
+    /// cases.
+    static fn run(_ packageName: String, _ packageDirectory: String, _ bless: Bool) -> SnapshotOutcome? {
+        let tests = GeneratorSet.testsDirectory(packageDirectory)
+        if !Directory.exists(tests) {
+            return none
+        }
+
+        var cases: String[>..] = []
+        if let names = try? Directory.list(tests) {
+            for name in names {
+                let path = NativeBuild.fullPath(Path.join(tests, name))
+                if Directory.exists(path) {
+                    cases.append(path)
+                }
+            }
+        }
+
+        if cases.isEmpty {
+            return none
+        }
+
+        cases.sort()
+        let generatorSet = GeneratorSet.load(packageName, packageDirectory, { GeneratorSnapshots.relative(packageDirectory, $0) })
+        Lines.write("running \(cases.count) generator snapshot case(s)\n")
+        var passed = 0
+        var failed = 0
+        var blessed = 0
+        for directory in cases {
+            let name = "generators/tests/\(Path.fileName(directory))"
+            let actual = GeneratorSnapshots.produce(packageName, generatorSet, directory)
+            if bless {
+                GeneratorSnapshots.write(directory, actual)
+                Lines.write("test \(name) ... blessed\n")
+                blessed += 1
+                continue
+            }
+
+            let differences = GeneratorSnapshots.compare(GeneratorSnapshots.read(directory), actual)
+            if differences.isEmpty {
+                Lines.write("test \(name) ... ok\n")
+                passed += 1
+                continue
+            }
+
+            Lines.write("test \(name) ... FAILED\n")
+            for difference in differences {
+                Lines.write(difference + "\n")
+            }
+
+            failed += 1
+        }
+
+        Lines.write("\n")
+        if failed == 0 {
+            Lines.write("generator snapshots: ok. \(passed) passed\(blessed > 0 ? ", \(blessed) blessed" : "")\n")
+        } else {
+            Lines.write("generator snapshots: FAILED. \(passed) passed; \(failed) failed. 'sable test --bless' writes expected/ from what the generators produce now\n")
+        }
+
+        Lines.write("\n")
+        return SnapshotOutcome(passed: passed, failed: failed, blessed: blessed)
+    }
+
+    /// What a case's 'expected/' should hold: each generated file by its
+    /// path within it, and the diagnostics.
+    static fn produce(_ packageName: String, _ generatorSet: GeneratorSet?, _ directory: String) -> Dictionary<String, String> {
+        var files: Dictionary<String, String> = [:]
+        var options = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch())
+        if let given = generatorSet {
+            let (types, members) = given.attributes
+            options.generatorAttributes = Set<String>(types)
+            options.generatorMemberAttributes = Set<String>(members)
+        }
+
+        var trees: SourceFile[>..] = []
+        for file in GeneratorSnapshots.sourceFiles(directory) {
+            trees.append(SourceFile(GeneratorSnapshots.relative(directory, file), ParsedFile.parse(Library.source(file), options)))
+        }
+
+        var inputs: GeneratorInputFile[>..] = []
+        let inputsPath = Path.join(directory, GeneratorSnapshots.inputsDirectory)
+        if Directory.exists(inputsPath) {
+            for file in GeneratorSnapshots.filesUnder(inputsPath, "**/*") {
+                inputs.append(GeneratorInputFile(path: GeneratorSnapshots.relative(inputsPath, file), text: Library.source(file)))
+            }
+        }
+
+        var result = GenerationResult.empty
+        if let given = generatorSet {
+            var input = GenerationInput(packageName, [given], trees)
+            input.inputs = inputs
+            result = SourceGenerators.run(input)
+        }
+
+        let diagnostics = TextBuilder()
+        for (diagnostic, tree) in result.diagnostics {
+            let (line, column) = GeneratorSnapshots.linePosition(tree.text, diagnostic.span.start)
+            diagnostics.append("\(diagnostic.severity == .Error ? "error" : "warning") \(diagnostic.id) \(tree.path):\(line):\(column): \(diagnostic.message)\n")
+        }
+
+        var generated: SourceFile[>..] = []
+        for file in result.files {
+            let path = "\(file.generator)/\(file.fileName)"
+            files[path] = file.text
+            generated.append(SourceFile("\(GeneratorSnapshots.expected)/\(path)", ParsedFile.parse(file.text, file.origin.options)))
+        }
+
+        // What the generators wrote has to compile with the case: a snapshot
+        // of code that does not is no test of it.
+        if !result.hasErrors && !trees.isEmpty {
+            var program = trees
+            program.append(contentsOf: generated)
+            for error in Pipeline.check(program) {
+                diagnostics.append(GeneratorSnapshots.summary(error))
+                diagnostics.append("\n")
+            }
+        }
+
+        let said = diagnostics.build()
+        if !said.isEmpty {
+            files[GeneratorSnapshots.diagnosticsFile] = said
+        }
+
+        return files
+    }
+
+    /// The one-based line and column of a place in the text, as
+    /// SourceText.GetLinePosition gives them, the column in UTF-16 units.
+    static fn linePosition(_ text: String, _ position: Int) -> (Int, Int) {
+        let at = SourceLines(text).linePosition(position)
+        return (at.line, at.column)
+    }
+
+    /// The files under 'directory' that 'pattern' matches, in ordinal order of their full paths.
+    static fn filesUnder(_ directory: String, _ pattern: String) -> String[>..] {
+        var files: String[>..] = []
+        do {
+            for try entry in try Directory.glob(directory, pattern) {
+                if entry.isFile {
+                    files.append(NativeBuild.fullPath("\(entry.path)"))
+                }
+            }
+        } catch {
+            return []
+        }
+
+        files.sort()
+        return files
+    }
+
+    /// A case's own source: its '.sb' files, but those under 'expected/' and 'inputs/'.
+    static fn sourceFiles(_ directory: String) -> String[>..] {
+        let full = NativeBuild.fullPath(directory)
+        var kept: String[>..] = []
+        for file in GeneratorSnapshots.filesUnder(directory, "**/*.sb") {
+            var skipped = false
+            for name in [GeneratorSnapshots.expected, GeneratorSnapshots.inputsDirectory] {
+                let under = Path.join(full, name)
+                if file.hasPrefix(under + "/") || file.hasPrefix(under + "\\") {
+                    skipped = true
+                }
+            }
+
+            if !skipped {
+                kept.append(file)
+            }
+        }
+
+        return kept
+    }
+
+    /// A compiler error as one line: 'error S2002 model.sb:3:5: message'.
+    static fn summary(_ formatted: String) -> String {
+        let lines = formatted.split("\n", omittingEmpty: false)
+        let first: String = lines.isEmpty ? "" : lines[0]
+        var whereAt: String? = none
+        for line in lines {
+            if let found = GeneratorSnapshots.whereLine(line) {
+                whereAt = found
+                break
+            }
+        }
+
+        guard let head = GeneratorSnapshots.headLine(first) else {
+            return first
+        }
+
+        return "\(head.level) \(head.code) \(whereAt.map { $0 + ": " } ?? "")\(head.message)"
+    }
+
+    /// The C#'s HeadLine, '^(error|warning)\[(S\d+)\][^:]*: (.*)$'.
+    static fn headLine(_ line: String) -> (level: String, code: String, message: String)? {
+        var level = ""
+        if line.hasPrefix("error[") {
+            level = "error"
+        } else if line.hasPrefix("warning[") {
+            level = "warning"
+        } else {
+            return none
+        }
+
+        let scalars = GeneratorSnapshots.scalars(line)
+        var i = level.count + 1
+        if i >= scalars.count || scalars[i] != 'S' {
+            return none
+        }
+
+        let codeStart = i
+        i += 1
+        while i < scalars.count && scalars[i].codePoint >= 0x30 && scalars[i].codePoint <= 0x39 {
+            i += 1
+        }
+
+        if i == codeStart + 1 || i >= scalars.count || scalars[i] != ']' {
+            return none
+        }
+
+        let code = GeneratorSnapshots.slice(scalars, codeStart, i)
+        i += 1
+        // '[^:]*: ': up to the first ':', which a space follows.
+        while i < scalars.count && scalars[i] != ':' {
+            i += 1
+        }
+
+        if i + 1 >= scalars.count || scalars[i + 1] != ' ' {
+            return none
+        }
+
+        return (level: level, code: code, message: GeneratorSnapshots.slice(scalars, i + 2, scalars.count))
+    }
+
+    /// The C#'s WhereLine, '^\s*-->\s*(\S+)': the place after the arrow.
+    static fn whereLine(_ line: String) -> String? {
+        let trimmed = line.trimmedStart()
+        if !trimmed.hasPrefix("-->") {
+            return none
+        }
+
+        let rest = trimmed.slice(from: 3, to: trimmed.count).trimmedStart()
+        let text = TextBuilder()
+        for c in rest {
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                break
+            }
+
+            text.append(c)
+        }
+
+        let place = text.build()
+        return place.isEmpty ? none : place
+    }
+
+    static fn read(_ directory: String) -> Dictionary<String, String> {
+        var files: Dictionary<String, String> = [:]
+        let expected = Path.join(directory, GeneratorSnapshots.expected)
+        if Directory.exists(expected) {
+            for file in GeneratorSnapshots.filesUnder(expected, "**/*") {
+                files[GeneratorSnapshots.relative(expected, file)] = Library.source(file).replacing("\r\n", with: "\n")
+            }
+        }
+
+        return files
+    }
+
+    static fn write(_ directory: String, _ files: Dictionary<String, String>) {
+        let expected = Path.join(directory, GeneratorSnapshots.expected)
+        if Directory.exists(expected) {
+            _ = try? Directory.remove(expected, recursive: true)
+        }
+
+        _ = try? Directory.create(expected, recursive: true)
+        for path in GeneratorSnapshots.sortedKeys(files) {
+            let full = Path.join(expected, path)
+            _ = try? Directory.create(Path.directory(full), recursive: true)
+            _ = try? File.write(full, files[path] ?? "")
+        }
+    }
+
+    static fn sortedKeys(_ files: Dictionary<String, String>) -> String[>..] {
+        var keys: String[>..] = []
+        for (key, _) in files {
+            keys.append(key)
+        }
+
+        keys.sort()
+        return keys
+    }
+
+    /// What differs between what a case expects and what the generators
+    /// produced, each said with both versions.
+    static fn compare(_ expected: Dictionary<String, String>, _ actual: Dictionary<String, String>) -> String[>..] {
+        var paths = GeneratorSnapshots.sortedKeys(expected)
+        for path in GeneratorSnapshots.sortedKeys(actual) {
+            if !paths.contains(path) {
+                paths.append(path)
+            }
+        }
+
+        paths.sort()
+        var differences: String[>..] = []
+        for path in paths {
+            let had = expected[path]
+            let got = actual[path]
+            if had == got {
+                continue
+            }
+
+            if let written = got, had == none {
+                differences.append("    \(path): written, but not expected:\n\(GeneratorSnapshots.indented(written))")
+            } else if let wanted = had, got == none {
+                differences.append("    \(path): expected, but not written:\n\(GeneratorSnapshots.indented(wanted))")
+            } else if let wanted = had, let written = got {
+                differences.append("    \(path) differs at line \(GeneratorSnapshots.firstDifference(wanted, written)):\n    expected:\n\(GeneratorSnapshots.indented(wanted))\n    written:\n\(GeneratorSnapshots.indented(written))")
+            }
+        }
+
+        return differences
+    }
+
+    static fn firstDifference(_ a: String, _ b: String) -> Int {
+        let left = a.split("\n", omittingEmpty: false)
+        let right = b.split("\n", omittingEmpty: false)
+        var line = 0
+        while line < left.count && line < right.count && left[line] == right[line] {
+            line += 1
+        }
+
+        return line + 1
+    }
+
+    /// The text's lines, its last breaks taken off, each indented eight spaces.
+    static fn indented(_ text: String) -> String {
+        var body = text
+        while body.hasSuffix("\n") {
+            body = body.slice(from: 0, to: body.count - 1)
+        }
+
+        var lines: String[>..] = []
+        for line in body.split("\n", omittingEmpty: false) {
+            lines.append("        " + line)
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
+    static fn scalars(_ text: String) -> Char[>..] {
+        var scalars: Char[>..] = []
+        for c in text {
+            scalars.append(c)
+        }
+
+        return scalars
+    }
+
+    static fn slice(_ scalars: Char[>..], _ from: Int, _ to: Int) -> String {
+        let text = TextBuilder()
+        var i = from
+        while i < to {
+            text.append(scalars[i])
+            i += 1
+        }
+
+        return text.build()
+    }
+
+    /// A path from 'root', with '/' between its parts.
+    static fn relative(_ root: String, _ file: String) -> String => (Path.relative(file, to: root) ?? file).replacing("\\", with: "/")
+}

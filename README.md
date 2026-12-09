@@ -142,26 +142,37 @@ In GitHub Actions, the repository is an action that installs the toolchain your
 workspace pins (or the latest), puts `sable` on the path and caches builds:
 
 ```yaml
-- uses: Rikarin/Sable@v0.9.2
+- uses: Rikarin/Sable@v0.10.0
 - run: sable build
 ```
 
-Elsewhere (Windows support is in progress, and Intel Macs), build from source
-with the [.NET 11 SDK](https://dotnet.microsoft.com/download) and clang:
+Elsewhere (Intel Macs, or a commit no release has), build from source. The
+compiler is written in Sable (`compiler/`), so it is built by a released
+`sable`: one you have, or the one the repository pins, which Python fetches
+and checks, and clang:
 
 ```bash
 git clone https://github.com/Rikarin/Sable.git
 ```
 
 ```bash
-cd Sable && dotnet publish src/Sable.Driver -c Release -o ~/.sable/bin
+cd Sable/compiler && sable build --release
 ```
 
-or, to keep it beside released toolchains, publish it elsewhere and install
-that build as a toolchain with `sable toolchain install <version> --from
-<directory>` and `sable toolchain default <version>`. On Windows the default
-is `~/.sable/bin/sable.cmd`, which runs the toolchain
-`~/.sable/default-toolchain` names.
+or, with no `sable` at hand (Python 3, and a platform a release is for):
+
+```bash
+cd Sable && python3 -I tools/bootstrap/bootstrap.py fetch
+python3 -I tools/bootstrap/bootstrap.py stages --stages 1
+cd compiler && ../target/stages/stage1/sable build --release
+```
+
+The compiler is `compiler/target/release/sable` (`sable.exe` on Windows),
+the library and the runtime inside it: copy it to `~/.sable/bin`, or, to keep
+it beside released toolchains, install it as a toolchain with `sable
+toolchain install <version> --from <directory>` and `sable toolchain default
+<version>`. On Windows the default is `~/.sable/bin/sable.cmd`, which runs
+the toolchain `~/.sable/default-toolchain` names.
 
 ### Your first program
 

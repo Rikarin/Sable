@@ -1,0 +1,1781 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilParser.cs, whole: SIL read from the text SilPrinter
+// writes, as a library's interface keeps its SIL (LibraryInterface) and a
+// SIL test is written. The C#'s exception is SilParseError here; its
+// tokens are read over the text's scalars, where the C# reads UTF-16 units.
+
+import Sable.Collections
+import Sable.Text
+
+/// A malformed piece of SIL text, with the line it is on.
+public struct SilParseError: Error {
+    public let message: String
+    public let line: Int
+
+    public init(_ message: String, _ line: Int) {
+        self.message = message
+        self.line = line
+    }
+
+    public fn description() -> String {
+        return "line \(line): \(message)"
+    }
+}
+
+enum SilTokenKind {
+    /// sil, integer_literal, bb0, init, Int, M.Point
+    Word
+
+    /// @name
+    Global
+
+    /// #x, #Circle
+    Member
+
+    /// %0
+    Local
+    Number
+    Text
+    Punctuation
+    End
+}
+
+struct SilToken {
+    let kind: SilTokenKind
+    let text: String
+    let line: Int
+
+    init(_ kind: SilTokenKind, _ text: String, _ line: Int) {
+        self.kind = kind
+        self.text = text
+        self.line = line
+    }
+}
+
+/// Stands in for a value used before it is defined, until the end of the
+/// function.
+final class SilPlaceholder: SilValue {
+    static let instance = SilPlaceholder()
+
+    override init() {
+        super.init()
+    }
+
+    public override var type: SilType => SilType.unit
+}
+
+/// Reads the text SilPrinter writes, so that a SIL test can be a '.sil'
+/// file rather than a builder program.
+///
+/// Value names are local to a function. A use may come before its
+/// definition in the text — the block that defines it may be printed later
+/// — so a name used early is a placeholder until it is defined, and a name
+/// never defined is an error at the end of the function.
+public final class SilParser {
+    let tokens: SilToken[>..]
+    var index = 0
+    var silModule = SilModule()
+
+    // Per function: names to values, names to blocks, and uses waiting for
+    // a definition.
+    var values: Dictionary<String, SilValue> = [:]
+    var blocks: Dictionary<String, SilBlock> = [:]
+
+    /// The blocks' labels in the order they were first named.
+    var blockLabels: String[>..] = []
+    var definedBlocks = Set<SilBlock>()
+    var pending: (user: SilInstruction, operand: Int, name: String, line: Int)[>..] = []
+    var function = SilFunction("", FunctionType([], SilType.unit))
+    var blockOrder: Dictionary<SilBlock, Int> = [:]
+
+    /// The 'switch_enum's whose operand is written after them, with the
+    /// cases they name.
+    var unresolvedCases: (switched: SwitchEnumInst, named: (caseName: String, target: SilBlock)[>..], line: Int)[>..] = []
+
+    /// The operands of the instruction being read that are not defined yet.
+    var operands: (index: Int, name: String, line: Int)[>..] = []
+
+    init(_ text: String) throws(SilParseError) {
+        tokens = try SilParser.tokenize(text)
+    }
+
+    public static fn parse(_ text: String) throws(SilParseError) -> SilModule {
+        let parser = try SilParser(text)
+        return try parser.parseModule()
+    }
+
+    // ---- Tokens -------------------------------------------------------------
+
+    static fn isLetterOrDigit(_ c: Char) -> Bool => c.isLetter || c.isDigit
+
+    static fn isNameChar(_ c: Char) -> Bool => SilParser.isLetterOrDigit(c) || c == '_' || c == '.' || c == '$'
+
+    /// An operator's function is named for it, 'Sable.Core.Int.<': its
+    /// characters belong to the name when they follow a dot or each other.
+    static fn isOperatorName(_ text: Char[>..], _ at: Int) -> Bool {
+        return SilParser.isOperatorChar(text[at]) && (text[at - 1] == '.' || SilParser.isOperatorChar(text[at - 1]))
+    }
+
+    static fn isOperatorChar(_ c: Char) -> Bool {
+        for o in "<>=!+-*/%&|^~?" {
+            if o == c {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn piece(_ text: Char[>..], _ from: Int, _ to: Int) -> String {
+        let builder = TextBuilder()
+        for k in from..<to {
+            builder.append(text[k])
+        }
+
+        return builder.build()
+    }
+
+    static fn tokenize(_ source: String) throws(SilParseError) -> SilToken[>..] {
+        var text: Char[>..] = []
+        for c in source {
+            text.append(c)
+        }
+
+        var tokens: SilToken[>..] = []
+        var line = 1
+        var i = 0
+        while i < text.count {
+            let c = text[i]
+            if c == '\n' {
+                line += 1
+                i += 1
+                continue
+            }
+
+            if c.isWhitespace {
+                i += 1
+                continue
+            }
+
+            if c == '/' && i + 1 < text.count && text[i + 1] == '/' {
+                while i < text.count && text[i] != '\n' {
+                    i += 1
+                }
+
+                continue
+            }
+
+            let start = i
+            if c == '@' || c == '%' || c == '#' {
+                i += 1
+                while i < text.count && (SilParser.isNameChar(text[i]) || c == '@' && SilParser.isOperatorName(text, i)) {
+                    i += 1
+                }
+
+                let kind: SilTokenKind = c == '@' ? .Global : c == '%' ? .Local : .Member
+                tokens.append(SilToken(kind, SilParser.piece(text, start + 1, i), line))
+                continue
+            }
+
+            if c == '"' {
+                i += 1
+                let value = TextBuilder()
+                while i < text.count && text[i] != '"' && text[i] != '\n' {
+                    if text[i] != '\\' {
+                        value.append(text[i])
+                        i += 1
+                        continue
+                    }
+
+                    if i + 1 >= text.count {
+                        break
+                    }
+
+                    let escape = text[i + 1]
+                    i += 2
+                    if escape == '"' {
+                        value.append('"')
+                    } else if escape == '\\' {
+                        value.append('\\')
+                    } else if escape == 'n' {
+                        value.append('\n')
+                    } else if escape == 't' {
+                        value.append('\t')
+                    } else if escape == 'u' && i < text.count && text[i] == '{' {
+                        var close = -1
+                        for k in i..<text.count {
+                            if text[k] == '}' {
+                                close = k
+                                break
+                            }
+                        }
+
+                        guard close >= 0, let code = try? Int.parse(SilParser.piece(text, i + 1, close), radix: 16, styles: .None), let scalar = Char.fromCodePoint(value: code) else {
+                            throw SilParseError("malformed \\u{…} escape", line)
+                        }
+
+                        value.append(scalar)
+                        i = close + 1
+                    } else {
+                        throw SilParseError("unknown escape '\\\(escape)'", line)
+                    }
+                }
+
+                if i >= text.count || text[i] != '"' {
+                    throw SilParseError("unterminated string", line)
+                }
+
+                tokens.append(SilToken(.Text, value.build(), line))
+                i += 1
+                continue
+            }
+
+            if c.isDigit || (c == '-' && i + 1 < text.count && text[i + 1].isDigit) {
+                i += 1
+                while i < text.count && (SilParser.isLetterOrDigit(text[i]) || text[i] == '.' || text[i] == '+' || text[i] == '-')
+                    && !(text[i] == '-' && text[i - 1] != 'e' && text[i - 1] != 'E') {
+                    i += 1
+                }
+
+                tokens.append(SilToken(.Number, SilParser.piece(text, start, i), line))
+                continue
+            }
+
+            if c.isLetter || c == '_' {
+                // A type's name may be qualified and mangled: M.Point, Optional$Int.
+                while i < text.count && SilParser.isNameChar(text[i]) {
+                    i += 1
+                }
+
+                tokens.append(SilToken(.Word, SilParser.piece(text, start, i), line))
+                continue
+            }
+
+            if c == '-' && i + 1 < text.count && text[i + 1] == '>' {
+                tokens.append(SilToken(.Punctuation, "->", line))
+                i += 2
+                continue
+            }
+
+            if c == '(' || c == ')' || c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',' || c == '=' || c == '$' || c == '*' {
+                tokens.append(SilToken(.Punctuation, SilParser.piece(text, start, start + 1), line))
+                i += 1
+                continue
+            }
+
+            throw SilParseError("unexpected character '\(c)'", line)
+        }
+
+        tokens.append(SilToken(.End, "", line))
+        return tokens
+    }
+
+    var current: SilToken => tokens[index]
+
+    fn next() -> SilToken {
+        let token = tokens[index]
+        index += 1
+        return token
+    }
+
+    fn at(_ punctuationOrWord: String) -> Bool {
+        return (current.kind == .Punctuation || current.kind == .Word) && current.text == punctuationOrWord
+    }
+
+    /// Whether the next token is the global-like word '@name'.
+    fn atGlobal(_ name: String) -> Bool => current.kind == .Global && current.text == name
+
+    fn accept(_ text: String) -> Bool {
+        if !at(text) {
+            return false
+        }
+
+        index += 1
+        return true
+    }
+
+    /// A '[name]' flag, if one is next.
+    fn acceptFlag(_ name: String) throws(SilParseError) -> Bool {
+        if !accept("[") {
+            return false
+        }
+
+        try expect(name)
+        try expect("]")
+        return true
+    }
+
+    fn expect(_ text: String) throws(SilParseError) {
+        if !accept(text) {
+            throw error("expected '\(text)' but found '\(SilParser.describe(current))'")
+        }
+    }
+
+    fn expect(_ kind: SilTokenKind, _ what: String) throws(SilParseError) -> SilToken {
+        if current.kind != kind {
+            throw error("expected \(what) but found '\(SilParser.describe(current))'")
+        }
+
+        return next()
+    }
+
+    /// A field's name: a word, or one the compiler made, '$' and a word
+    /// ('$state', '$executor').
+    fn fieldName() throws(SilParseError) -> String {
+        if accept("$") {
+            return "$" + (try expect(.Word, "a field name")).text
+        }
+
+        return (try expect(.Word, "a field name")).text
+    }
+
+    /// A type's name: a word, or '$' and a word, as the frame of a function
+    /// the compiler made is named for it ('$task.run$Task$of$Int$frame').
+    /// Where a type is expected it is written '$$task.run…'.
+    fn typeName(_ what: String) throws(SilParseError) -> String {
+        if accept("$") {
+            return "$" + (try expect(.Word, what)).text
+        }
+
+        return (try expect(.Word, what)).text
+    }
+
+    static fn describe(_ token: SilToken) -> String {
+        match token.kind {
+            case .End    => return "end of input"
+            case .Global => return "@" + token.text
+            case .Local  => return "%" + token.text
+            default      => return token.text
+        }
+    }
+
+    fn error(_ message: String) -> SilParseError => SilParseError(message, current.line)
+
+    /// A count, an index, a line or a column: digits that fit an Int, as
+    /// anything else is malformed SIL rather than a number to read.
+    fn count(_ what: String) throws(SilParseError) -> Int {
+        let token = try expect(.Number, what)
+        guard let value = try? Int.parse(token.text, radix: 10, styles: .None) else {
+            throw SilParseError("expected \(what) but found '\(token.text)'", token.line)
+        }
+
+        return value
+    }
+
+    /// '[lent 1, 2]' after 'apply': the closure arguments the callee does
+    /// not keep.
+    fn lent() throws(SilParseError) -> Int[>..] {
+        if !at("[") {
+            return []
+        }
+
+        try expect("[")
+        try expect("lent")
+        var lent: Int[>..] = []
+        lent.append(try count("an argument's index"))
+        while accept(",") {
+            lent.append(try count("an argument's index"))
+        }
+
+        try expect("]")
+        return lent
+    }
+
+    // ---- Module and function ------------------------------------------------
+
+    fn parseModule() throws(SilParseError) -> SilModule {
+        // Every type's name first: a class or an array may name a type that
+        // contains it, so no order of declarations would do.
+        var i = 0
+        while i + 1 < tokens.count {
+            let keyword = tokens[i]
+            let declares = keyword.kind == .Word && (keyword.text == "sil_struct" || keyword.text == "sil_enum" || keyword.text == "sil_class")
+            if !declares || i > 0 && tokens[i - 1].kind == .Punctuation && tokens[i - 1].text == "$" {
+                i += 1
+                continue
+            }
+
+            // A name the compiler made is '$' and a word.
+            let atName = tokens[i + 1].kind == .Punctuation && tokens[i + 1].text == "$" ? i + 2 : i + 1
+            if atName >= tokens.count || tokens[atName].kind != .Word {
+                i += 1
+                continue
+            }
+
+            let name = (atName == i + 2 ? "$" : "") + tokens[atName].text
+            let builtIn = name == "Int" || name == "Bool" || name == "F64" || name == "String" || name == "Char" || name == "Object" || name == "Region"
+            if silModule.findType(name) != none || builtIn {
+                throw SilParseError("the type \(name) is declared twice", tokens[atName].line)
+            }
+
+            if keyword.text == "sil_struct" {
+                _ = silModule.addType(StructType(name))
+            } else if keyword.text == "sil_enum" {
+                _ = silModule.addType(EnumType(name))
+            } else {
+                _ = silModule.addType(ClassType(name))
+            }
+
+            i += 1
+        }
+
+        while current.kind != .End {
+            if accept("sil_struct") {
+                try parseStruct()
+                continue
+            }
+
+            if accept("sil_enum") {
+                try parseEnum()
+                continue
+            }
+
+            if accept("sil_class") {
+                try parseClass()
+                continue
+            }
+
+            if accept("sil_extern") {
+                let name = (try expect(.Global, "a function's name")).text
+                try expect(":")
+                guard let type = try parseType() as? FunctionType else {
+                    throw error("@\(name) is a C function, so its type is a function type")
+                }
+
+                try expect("=")
+                silModule.foreign[name] = (symbol: (try expect(.Text, "a C symbol")).text, type: type)
+                if accept("variadic") {
+                    silModule.foreignVariadic[name] = try count("the count of fixed parameters")
+                }
+
+                continue
+            }
+
+            if accept("sil_export") {
+                let name = (try expect(.Global, "a function's name")).text
+                try expect("=")
+                silModule.exports[name] = (try expect(.Text, "a C symbol")).text
+                continue
+            }
+
+            if accept("sil_template_table") {
+                try parseWitnessTable(template: true)
+                continue
+            }
+
+            if accept("sil_witness_table") {
+                try parseWitnessTable(template: false)
+                continue
+            }
+
+            if accept("sil_error_eraser") {
+                let erased = try parseType()
+                try expect("=")
+                silModule.errorErasers[erased.description] = (type: erased, function: (try expect(.Global, "an eraser's name")).text)
+                continue
+            }
+
+            if accept("sil_generic_deinit") {
+                let generic = (try expect(.Text, "a class's name")).text
+                try expect("=")
+                silModule.genericDeinits[generic] = (try expect(.Global, "a deinit's name")).text
+                continue
+            }
+
+            if accept("sil_superclass") {
+                let derived = (try expect(.Text, "a class's name")).text
+                try expect("=")
+                silModule.superclassAccessors[derived] = (try expect(.Global, "an accessor's name")).text
+                continue
+            }
+
+            if accept("sil_boxer") {
+                let boxed = try parseType()
+                try expect("=")
+                silModule.boxers[boxed.description] = (type: boxed, function: (try expect(.Global, "a boxer's name")).text)
+                continue
+            }
+
+            if accept("sil_structural") {
+                let kindToken = try expect(.Text, "a kind of type")
+                guard let kind = SilParser.metadataKind(kindToken.text) else {
+                    throw SilParseError("'\(kindToken.text)' is not a kind of type", kindToken.line)
+                }
+
+                let conformed = (try expect(.Text, "a protocol's name")).text
+                var requirements: String[>..] = []
+                while current.kind == .Text {
+                    requirements.append((try expect(.Text, "a protocol's name")).text)
+                }
+
+                silModule.structuralConformances.append((kind: kind, protocolName: conformed, requirements: requirements))
+                continue
+            }
+
+            if accept("sil_callable") {
+                let callable = try parseType()
+                try expect("=")
+                silModule.callables[callable.description] = (type: callable, function: (try expect(.Global, "a function's name")).text)
+                continue
+            }
+
+            if accept("sil_caster") {
+                let cast = try parseType()
+                try expect("=")
+                silModule.casters[cast.description] = (type: cast, function: (try expect(.Global, "a caster's name")).text)
+                continue
+            }
+
+            if accept("sil_describer") {
+                let described = try parseType()
+                try expect("=")
+                silModule.describers[described.description] = (type: described, function: (try expect(.Global, "a describer's name")).text)
+                continue
+            }
+
+            if accept("sil_debug_describer") {
+                let described = try parseType()
+                try expect("=")
+                silModule.debugDescribers[described.description] = (type: described, function: (try expect(.Global, "a describer's name")).text)
+                continue
+            }
+
+            if accept("sil_global") {
+                let global = (try expect(.Global, "a global's name")).text
+                try expect(":")
+                silModule.globals.append((name: global, type: try parseType()))
+                continue
+            }
+
+            let parsed = try parseFunction()
+            if silModule.find(parsed.name) != none {
+                throw error("@\(parsed.name) is defined twice")
+            }
+
+            _ = silModule.add(parsed)
+        }
+
+        return silModule
+    }
+
+    /// A kind of type by its name, as the C#'s Enum.Parse reads it.
+    static fn metadataKind(_ name: String) -> MetadataKind? {
+        let kinds: MetadataKind[>..] = [
+            .Class, .Struct, .Enum, .Union, .Optional, .Tuple, .Function, .Array, .Slice, .Existential, .Metatype, .Scalar, .String, .Reference, .Opaque, .InlineArray,
+        ]
+        for kind in kinds {
+            if kind.name == name {
+                return kind
+            }
+        }
+
+        return none
+    }
+
+    /// 'sil_witness_table $T : "M.P" { "m": @f : $type … "n": none …
+    /// associated "A": $T … conforms 0: "M.Q" … base "M.R" … }'.
+    fn parseWitnessTable(template: Bool) throws(SilParseError) {
+        let conformer = try parseType()
+        try expect(":")
+        let table = SilWitnessTable(conformer, (try expect(.Text, "a protocol's name")).text, isTemplate: template)
+        try expect("{")
+        while !accept("}") {
+            if accept("associated") {
+                let name = (try expect(.Text, "an associated type's name")).text
+                try expect(":")
+                table.associatedTypes.append((name: name, type: try parseType()))
+            } else if accept("accessor") {
+                table.accessors.append((try expect(.Global, "an accessor's name")).text)
+            } else if accept("conforms") {
+                let associated = try count("an associated type's index")
+                try expect(":")
+                table.associatedConformances.append((associatedType: associated, protocolName: (try expect(.Text, "a protocol's name")).text))
+            } else if accept("base") {
+                table.bases.append((try expect(.Text, "a protocol's name")).text)
+            } else {
+                let requirement = (try expect(.Text, "a requirement's name")).text
+                try expect(":")
+                if accept("none") {
+                    table.entries.append((requirement: requirement, function: none, type: none))
+                } else {
+                    let witness = (try expect(.Global, "a witness's name")).text
+                    try expect(":")
+                    guard let type = try parseType() as? FunctionType else {
+                        throw error("a witness's type is a function type")
+                    }
+
+                    table.entries.append((requirement: requirement, function: witness, type: type))
+                }
+            }
+        }
+
+        if silModule.findWitnessTable(table.conformer, table.protocolName) != none {
+            throw error("the witness table of \(table.conformer.description) for \(table.protocolName) is declared twice")
+        }
+
+        _ = silModule.addWitnessTable(table)
+    }
+
+    fn acceptNoncopy() -> Bool {
+        if !atGlobal("noncopy") {
+            return false
+        }
+
+        _ = next()
+        return true
+    }
+
+    /// The type a declaration names, which the first look over the tokens
+    /// made; one it did not make is malformed SIL, not a type to fill in.
+    fn declared(_ what: String) throws(SilParseError) -> (type: NominalType?, name: String, line: Int) {
+        let line = current.line
+        let name = try typeName(what)
+        return (type: silModule.findType(name), name: name, line: line)
+    }
+
+    fn parseStruct() throws(SilParseError) {
+        let found = try declared("a struct name")
+        guard let type = found.type as? StructType else {
+            throw SilParseError("expected a struct name but found '\(found.name)'", found.line)
+        }
+
+        type.isNoncopyable = acceptNoncopy()
+        if atGlobal("inline") {
+            _ = next()
+            type.isInline = true
+        }
+
+        if atGlobal("packed") {
+            _ = next()
+            type.isPacked = true
+        }
+
+        if atGlobal("align") {
+            _ = next()
+            try expect("(")
+            type.alignment = try count("an alignment")
+            try expect(")")
+        }
+
+        try expect("{")
+        if !at("}") {
+            repeat {
+                let field = try fieldName()
+                try expect(":")
+                type.fields.append((name: field, type: try parseType()))
+            } while accept(",")
+        }
+
+        try expect("}")
+        if accept("deinit") {
+            type.deinitFunction = (try expect(.Global, "the deinit function")).text
+        }
+
+        try parseDescribed(type)
+    }
+
+    /// What may follow a nominal type's body: 'type_arguments($Int)',
+    /// 'display "M.Box<Int>"' and 'conforms("M.P")'.
+    fn parseDescribed(_ type: NominalType) throws(SilParseError) {
+        if accept("type_arguments") {
+            try expect("(")
+            var arguments: SilType[>..] = []
+            if !at(")") {
+                repeat {
+                    arguments.append(try parseType())
+                } while accept(",")
+            }
+
+            try expect(")")
+            type.typeArguments = arguments
+        }
+
+        if accept("display") {
+            type.displayName = (try expect(.Text, "a type's name as Sable writes it")).text
+        }
+
+        if accept("conforms") {
+            try expect("(")
+            if !at(")") {
+                repeat {
+                    type.conformances.append((try expect(.Text, "a protocol's name")).text)
+                } while accept(",")
+            }
+
+            try expect(")")
+        }
+
+        // 'conforms_where("M.P" where(0 "M.P"))': a conformance that holds
+        // where argument 0 conforms to M.P.
+        if accept("conforms_where") {
+            try expect("(")
+            repeat {
+                let protocolName = (try expect(.Text, "a protocol's name")).text
+                try expect("where")
+                try expect("(")
+                var requirements: (argument: Int, protocolName: String)[>..] = []
+                repeat {
+                    let argument = try count("a type argument's index")
+                    requirements.append((argument: argument, protocolName: (try expect(.Text, "a protocol's name")).text))
+                } while accept(",")
+
+                try expect(")")
+                type.conditionalConformances.append((protocolName: protocolName, requirements: requirements))
+            } while accept(",")
+
+            try expect(")")
+        }
+    }
+
+    fn parseClass() throws(SilParseError) {
+        let found = try declared("a class name")
+        guard let type = found.type as? ClassType else {
+            throw SilParseError("expected a class name but found '\(found.name)'", found.line)
+        }
+
+        if accept(":") {
+            guard let superclass = silModule.findType(try typeName("a superclass")) as? ClassType else {
+                throw error("a class's superclass must be a class")
+            }
+
+            type.superclass = superclass
+
+            // Every walk up a class's superclasses ends: none is the class itself.
+            var at: ClassType? = superclass
+            while let ancestor = at {
+                if ancestor === type {
+                    type.superclass = none
+                    throw error("the class \(type.name) inherits from itself")
+                }
+
+                at = ancestor.superclass
+            }
+        }
+
+        try expect("{")
+        if !at("}") {
+            repeat {
+                let field = try fieldName()
+                try expect(":")
+                type.fields.append((name: field, type: try parseType()))
+            } while accept(",")
+        }
+
+        try expect("}")
+        if accept("vtable") {
+            try expect("{")
+            if !at("}") {
+                repeat {
+                    let method = (try expect(.Word, "a method name")).text
+                    try expect(":")
+                    type.vTable.append((method: method, function: (try expect(.Global, "a function")).text))
+                } while accept(",")
+            }
+
+            try expect("}")
+        }
+
+        if accept("deinit") {
+            type.deinitFunction = (try expect(.Global, "the deinit function")).text
+        }
+
+        if accept("generic_deinit") {
+            type.hasGenericDeinit = true
+        }
+
+        if accept("empty_from") {
+            type.emptyFrom = try count("the first field that may start empty")
+        }
+
+        if accept("unmanaged") {
+            try expect("(")
+            repeat {
+                let field = try count("a field held without being owned")
+                if field >= type.fields.count {
+                    throw error("the class \(type.name) has no field \(field)")
+                }
+
+                _ = type.unmanagedFields.insert(field)
+            } while accept(",")
+
+            try expect(")")
+        }
+
+        try parseDescribed(type)
+    }
+
+    fn parseEnum() throws(SilParseError) {
+        let found = try declared("an enum name")
+        guard let type = found.type as? EnumType else {
+            throw SilParseError("expected an enum name but found '\(found.name)'", found.line)
+        }
+
+        type.isNoncopyable = acceptNoncopy()
+        try expect("{")
+        if !at("}") {
+            repeat {
+                let caseName = (try expect(.Word, "a case name")).text
+                var payload: SilType? = none
+                if accept("(") {
+                    payload = try parseType()
+                    try expect(")")
+                }
+
+                type.cases.append((name: caseName, payload: payload))
+            } while accept(",")
+        }
+
+        try expect("}")
+        try parseDescribed(type)
+    }
+
+    fn parseFunction() throws(SilParseError) -> SilFunction {
+        try expect("sil")
+        let name = (try expect(.Global, "a function name")).text
+        try expect(":")
+        guard let type = try parseType() as? FunctionType else {
+            throw error("@\(name) must have a function type")
+        }
+
+        function = SilFunction(name, type)
+        if accept("roots") {
+            try expect("(")
+            var roots: Int[>..] = []
+            if !at(")") {
+                repeat {
+                    roots.append(try count("a parameter index"))
+                } while accept(",")
+            }
+
+            try expect(")")
+            function.resultRoots = roots
+        }
+
+        // The function's own order of its blocks, when it is not the one
+        // they are written in.
+        var ownOrder: Int[>..]? = none
+        if accept("blocks") {
+            try expect("(")
+            var listed: Int[>..] = []
+            repeat {
+                listed.append(try count("a block's index"))
+            } while accept(",")
+
+            try expect(")")
+            ownOrder = listed
+        }
+
+        if accept("inline") {
+            try expect("(")
+            if accept("always") {
+                function.inline = .Always
+            } else if accept("never") {
+                function.inline = .Never
+            } else {
+                throw error("expected 'always' or 'never'")
+            }
+
+            try expect(")")
+        }
+
+        function.vectorised = accept("vectorised")
+
+        // How unspecialised code finds an associated type's metadata.
+        while accept("associated") {
+            try expect("(")
+            let associatedName = (try expect(.Text, "an opaque type's name")).text
+            try expect(",")
+            let baseName = (try expect(.Text, "an opaque type's name")).text
+            try expect(",")
+            let protocolName = (try expect(.Text, "a protocol's name")).text
+            try expect(",")
+            let associatedIndex = try count("an associated type's index")
+            var table: String? = none
+            var path: Int[>..] = []
+            if accept(",") {
+                table = (try expect(.Text, "a witness table parameter's name")).text
+                while accept(",") {
+                    path.append(try count("a base's index"))
+                }
+            }
+
+            try expect(")")
+            function.associatedMetadata.append(SilAssociatedMetadata(associatedName, baseName, protocolName, associatedIndex, table, path))
+        }
+
+        if accept("loc") {
+            function.sourceFile = (try expect(.Text, "a file name")).text
+            try expect(":")
+            function.line = try count("a line")
+        }
+
+        values = [:]
+        blocks = [:]
+        blockLabels = []
+        definedBlocks = Set<SilBlock>()
+        pending = []
+        unresolvedCases = []
+
+        try expect("{")
+        while !at("}") {
+            try parseBlock()
+        }
+
+        try expect("}")
+
+        for label in blockLabels {
+            if !definedBlocks.contains(blocks[label]!) {
+                throw error("\(label) is used but never defined in @\(name)")
+            }
+        }
+
+        for (user, operand, valueName, line) in pending {
+            guard let value = values[valueName] else {
+                throw SilParseError("%\(valueName) is used but never defined", line)
+            }
+
+            user.setOperand(operand, value)
+        }
+
+        for (switched, named, line) in unresolvedCases {
+            try SilParser.resolveCases(switched, named, line)
+        }
+
+        // Blocks were created in order of first mention; put them in the
+        // order they are written.
+        let order = blockOrder
+        function.blocks.sort(by: { a, b in order[a]! < order[b]! })
+        blockOrder = [:]
+        if let listed = ownOrder {
+            let count = function.blocks.count
+            var seen = Set<Int>()
+            var orders = listed.count == count
+            for k in listed {
+                if k >= count || !seen.insert(k) {
+                    orders = false
+                }
+            }
+
+            if !orders {
+                throw error("blocks(...) of @\(name) does not order its \(count) blocks")
+            }
+
+            let written = function.blocks
+            var reordered: SilBlock[>..] = []
+            for k in listed {
+                reordered.append(written[k])
+            }
+
+            function.blocks = reordered
+        }
+
+        return function
+    }
+
+    fn blockNamed(_ label: String) -> SilBlock {
+        if let block = blocks[label] {
+            return block
+        }
+
+        let block = function.addBlock()
+        blocks[label] = block
+        blockLabels.append(label)
+        return block
+    }
+
+    fn parseBlock() throws(SilParseError) {
+        let labelToken = try expect(.Word, "a block label")
+        let block = blockNamed(labelToken.text)
+        if !definedBlocks.insert(block) {
+            throw SilParseError("\(labelToken.text) is defined twice", labelToken.line)
+        }
+
+        blockOrder[block] = blockOrder.count
+        if accept("(") {
+            repeat {
+                let name = (try expect(.Local, "an argument name")).text
+                try expect(":")
+                let guaranteed = atGlobal("guaranteed")
+                if guaranteed {
+                    _ = next()
+                }
+
+                try define(name, block.addArgument(try parseType(), guaranteed: guaranteed))
+                if accept("var") {
+                    function.parameterNames.append((try expect(.Text, "a parameter name")).text)
+                }
+            } while accept(",")
+
+            try expect(")")
+        }
+
+        try expect(":")
+        while current.kind != .End && !at("}") && !isBlockLabelAhead() {
+            _ = block.append(try parseInstruction())
+        }
+    }
+
+    fn isBlockLabelAhead() -> Bool {
+        return current.kind == .Word && current.text.hasPrefix("bb") && (tokens[index + 1].text == ":" || tokens[index + 1].text == "(")
+    }
+
+    fn define(_ name: String, _ value: SilValue) throws(SilParseError) {
+        if values[name] != none {
+            throw error("%\(name) is defined twice")
+        }
+
+        values[name] = value
+    }
+
+    // ---- Types --------------------------------------------------------------
+
+    fn parseType() throws(SilParseError) -> SilType {
+        try expect("$")
+        return try parseTypeBody()
+    }
+
+    fn parseTypeBody() throws(SilParseError) -> SilType {
+        if atGlobal("sil_weak") {
+            _ = next()
+            guard let optional = try parseTypeBody() as? EnumType else {
+                throw error("@sil_weak needs an optional of a class")
+            }
+
+            return WeakStorageType(optional)
+        }
+
+        if atGlobal("sil_unowned") {
+            _ = next()
+            // '@sil_unowned(unsafe) Node' or '... Node?': an uncounted address.
+            if current.text == "(" {
+                _ = next()
+                if current.text != "unsafe" {
+                    throw error("@sil_unowned(...) is '(unsafe)'")
+                }
+
+                _ = next()
+                try expect(")")
+                let referent = try parseTypeBody()
+                if let unsafeReferent = referent as? ClassType {
+                    return UnownedStorageType(unsafeReferent, isUnsafe: true)
+                }
+
+                if let optional = referent as? EnumType, let payload = TypeMetadata.optionalPayload(optional) as? ClassType {
+                    return UnownedStorageType(payload, isUnsafe: true, optional: optional)
+                }
+
+                throw error("@sil_unowned(unsafe) needs a class or an optional of one")
+            }
+
+            guard let referent = try parseTypeBody() as? ClassType else {
+                throw error("@sil_unowned needs a class")
+            }
+
+            return UnownedStorageType(referent)
+        }
+
+        // '@opaque(T)': a value of the type parameter whose metadata is '$metadata.T'.
+        if atGlobal("opaque") {
+            _ = next()
+            try expect("(")
+            let parameter = current.text
+            _ = next()
+            try expect(")")
+            return OpaqueType(parameter)
+        }
+
+        // '@flags("ShaderStage", U32)': a '@flags' enum, as its metadata knows it.
+        if atGlobal("flags") {
+            _ = next()
+            try expect("(")
+            let flagsName = (try expect(.Text, "a '@flags' enum's name")).text
+            try expect(",")
+            let raw = try parseTypeBody()
+            try expect(")")
+            return FlagsType(flagsName, raw)
+        }
+
+        if atGlobal("thick") {
+            _ = next()
+            guard let signature = try parseTypeBody() as? FunctionType else {
+                throw error("@thick needs a function type")
+            }
+
+            return ThickFunctionType(signature)
+        }
+
+        if accept("*") {
+            if accept("inline") {
+                return InlinePointerType(try parseTypeBody())
+            }
+
+            return SilType.address(try parseTypeBody())
+        }
+
+        if atGlobal("inline_array") {
+            _ = next()
+            try expect("(")
+            let element = try parseTypeBody()
+            var capacity: Int? = none
+            if accept(",") {
+                capacity = try count("a capacity")
+            }
+
+            try expect(")")
+            return InlineArrayType(element, capacity)
+        }
+
+        // '@fixed_array(Int, 4)', 'Int[4]'; '@bounded_array(Int, 4)', 'Int[..4]'.
+        if atGlobal("fixed_array") || atGlobal("bounded_array") {
+            let bounded = next().text == "bounded_array"
+            try expect("(")
+            let fixedElement = try parseTypeBody()
+            try expect(",")
+            let fixedCount = try count("a count")
+            try expect(")")
+            return FixedArrayType(fixedElement, fixedCount, bounded)
+        }
+
+        // '@simd(F32, 4)': four F32 lanes.
+        if atGlobal("simd") {
+            _ = next()
+            try expect("(")
+            let lane = try parseTypeBody()
+            try expect(",")
+            let lanes = try count("a lane count")
+            try expect(")")
+            return VectorType(lane, lanes)
+        }
+
+        if atGlobal("relative") || atGlobal("relative_optional") {
+            let optional = next().text == "relative_optional"
+            try expect("(")
+            guard let target = try parseTypeBody() as? StructType else {
+                throw error("a relative reference needs an inline struct")
+            }
+
+            try expect(",")
+            let width = try count("a width")
+            try expect(")")
+            return RelativeReferenceType(target, width, optional)
+        }
+
+        // '[T]' an array, '[T:]' a slice of one.
+        if accept("[") {
+            let element = try parseTypeBody()
+            let slice = accept(":")
+            try expect("]")
+            return slice ? SliceType(element) : ArrayType(element)
+        }
+
+        if accept("(") {
+            var parts: SilType[>..] = []
+            var owned: Bool[>..] = []
+            if !at(")") {
+                repeat {
+                    let isOwned = atGlobal("owned")
+                    if isOwned {
+                        _ = next()
+                    }
+
+                    owned.append(isOwned)
+                    parts.append(try parseTypeBody())
+                } while accept(",")
+            }
+
+            try expect(")")
+            let isAsync = accept("async")
+            var thrown: SilType? = none
+            if accept("throws") {
+                try expect("(")
+                thrown = try parseTypeBody()
+                try expect(")")
+            }
+
+            if accept("->") {
+                return FunctionType(parts, try parseTypeBody(), thrown: thrown, owned: owned, isAsync: isAsync)
+            }
+
+            if thrown != none || isAsync || owned.contains(true) {
+                throw error("'throws' and '@owned' belong to a function type")
+            }
+
+            // A parenthesised list is a tuple; the empty one is ().
+            return SilType.tuple(parts)
+        }
+
+        let name = try typeName("a type")
+        match name {
+            case "Int"          => return SilType.int
+            case "Bool"         => return SilType.bool
+            case "F64"          => return SilType.f64
+            case "String"       => return SilType.string
+            case "Char"         => return SilType.char
+            case "Object"       => return SilType.object
+            case "Region"       => return SilType.regionType
+            case "Metadata"     => return SilType.metadata
+            case "WitnessTable" => return SilType.witnessTable
+            default             => { }
+        }
+
+        if let number = SilType.numbers.first(where: { $0.description == name }) {
+            return number
+        }
+
+        guard let declared = silModule.findType(name) else {
+            throw error("unknown type '\(name)'")
+        }
+
+        return declared
+    }
+
+    // ---- Instructions -------------------------------------------------------
+
+    fn operand(_ at: Int) throws(SilParseError) -> SilValue {
+        let token = try expect(.Local, "a value")
+        if let value = values[token.text] {
+            return value
+        }
+
+        operands.append((index: at, name: token.text, line: token.line))
+        return SilPlaceholder.instance
+    }
+
+    fn operandList(_ firstIndex: Int) throws(SilParseError) -> SilValue[>..] {
+        var list: SilValue[>..] = []
+        try expect("(")
+        if !at(")") {
+            repeat {
+                list.append(try operand(firstIndex + list.count))
+            } while accept(",")
+        }
+
+        try expect(")")
+        return list
+    }
+
+    fn target(_ firstIndex: Int) throws(SilParseError) -> (block: SilBlock, arguments: SilValue[>..]) {
+        let label = (try expect(.Word, "a block label")).text
+        var arguments: SilValue[>..] = []
+        if at("(") {
+            arguments = try operandList(firstIndex)
+        }
+
+        return (block: blockNamed(label), arguments: arguments)
+    }
+
+    fn label() throws(SilParseError) -> SilBlock => blockNamed((try expect(.Word, "a block label")).text)
+
+    fn parseInstruction() throws(SilParseError) -> SilInstruction {
+        var result: String? = none
+        if current.kind == .Local {
+            result = next().text
+            try expect("=")
+        }
+
+        let line = current.line
+        let opcode = (try expect(.Word, "an instruction")).text
+        operands = []
+        let instruction = try instructionOf(opcode, line)
+        for (at, name, useLine) in operands {
+            pending.append((user: instruction, operand: at, name: name, line: useLine))
+        }
+
+        if accept("loc") {
+            let sourceLine = try count("a line")
+            try expect(":")
+            let column = try count("a column")
+            instruction.location = SilLocation(sourceLine, column)
+        }
+
+        if let named = result {
+            if !instruction.hasResult {
+                throw SilParseError("'\(opcode)' produces no value to name %\(named)", line)
+            }
+
+            try define(named, instruction)
+        } else if instruction.hasResult && !(instruction is ApplyInst) {
+            throw SilParseError("the value '\(opcode)' produces needs a name", line)
+        }
+
+        return instruction
+    }
+
+    fn instructionOf(_ opcode: String, _ line: Int) throws(SilParseError) -> SilInstruction {
+        match opcode {
+            case "integer_literal" => {
+                let type = try parseType()
+                try expect(",")
+                let text = (try expect(.Number, "an integer")).text
+                guard let value = try? I128.parse(text) else {
+                    throw SilParseError("'\(text)' is not an integer", line)
+                }
+
+                return IntegerLiteralInst(type, wide: value)
+            }
+
+            case "float_literal" => {
+                let floatType = try parseType()
+                try expect(",")
+                let text = (try expect(.Number, "a number")).text
+                guard let value = try? F64.parse(text) else {
+                    throw SilParseError("'\(text)' is not a number", line)
+                }
+
+                return FloatLiteralInst(value, floatType)
+            }
+
+            case "string_literal" => return StringLiteralInst((try expect(.Text, "a string")).text)
+
+            case "metadata" => return MetadataInst(try parseType())
+
+            case "builtin" => {
+                var inBounds = false
+                var noOverflow = false
+                var reassociate = false
+                if accept("[") {
+                    if accept("no_overflow") {
+                        noOverflow = true
+                    } else if accept("reassoc") {
+                        reassociate = true
+                    } else {
+                        try expect("in_bounds")
+                        inBounds = true
+                    }
+
+                    try expect("]")
+                }
+
+                let name = (try expect(.Text, "a builtin name")).text
+                let arguments = try operandList(0)
+                try expect(":")
+                let builtin = BuiltinInst(name, try parseType(), arguments)
+                builtin.inBounds = inBounds
+                builtin.noOverflow = noOverflow
+                builtin.reassociate = reassociate
+                return builtin
+            }
+
+            case "alloc_stack" => {
+                let unmanaged = accept("[")
+                if unmanaged {
+                    try expect("unmanaged")
+                    try expect("]")
+                }
+
+                let type = try parseType()
+                var variable: String? = none
+                if accept(",") {
+                    try expect("var")
+                    variable = (try expect(.Text, "a variable name")).text
+                }
+
+                let alloc = AllocStackInst(type, variableName: variable)
+                alloc.unmanaged = unmanaged
+                return alloc
+            }
+
+            case "struct" => {
+                let borrowed = accept("[")
+                if borrowed {
+                    try expect("borrowed")
+                    try expect("]")
+                }
+
+                guard let structType = try parseType() as? StructType else {
+                    throw SilParseError("struct needs a struct type", line)
+                }
+
+                let made = StructInst(structType, try operandList(0))
+                made.borrowed = borrowed
+                return made
+            }
+
+            case "struct_extract", "struct_element_addr" => {
+                let extracts = opcode == "struct_extract"
+                var takes = false
+                if extracts {
+                    takes = try acceptFlag("take")
+                }
+
+                let value = try SilParser.defined(try operand(0), opcode, line)
+                try expect(",")
+                let field = (try expect(.Member, "a field")).text
+                let holder: SilType? = extracts ? value.type : (value.type as? AddressType)?.pointee
+                guard let structType = holder as? StructType else {
+                    throw SilParseError("\(opcode) needs a struct \(extracts ? "value" : "address")", line)
+                }
+
+                let fieldIndex = structType.fieldIndex(field)
+                if fieldIndex < 0 {
+                    throw SilParseError("\(structType.name) has no field #\(field)", line)
+                }
+
+                if !extracts {
+                    return StructElementAddrInst(value, fieldIndex)
+                }
+
+                return takes ? StructTakeInst(value, fieldIndex) : StructExtractInst(value, fieldIndex)
+            }
+
+            case "tuple" => {
+                // '$()' reads as Unit, the empty tuple's other spelling.
+                let parsed = try parseType()
+                let written: SilType = parsed == SilType.unit ? TupleType([]) : parsed
+                guard let tupleType = written as? TupleType else {
+                    throw SilParseError("tuple needs a tuple type", line)
+                }
+
+                return TupleInst(tupleType, try operandList(0))
+            }
+
+            case "tuple_extract", "tuple_element_addr" => {
+                let value = try SilParser.defined(try operand(0), opcode, line)
+                try expect(",")
+                let element = try count("an element index")
+                return opcode == "tuple_extract" ? TupleExtractInst(value, element) : TupleElementAddrInst(value, element)
+            }
+
+            case "enum_payload_addr" => {
+                let address = try SilParser.defined(try operand(0), opcode, line)
+                try expect(",")
+                let name = (try expect(.Member, "a case")).text
+                guard let addressed = (address.type as? AddressType)?.pointee as? EnumType else {
+                    throw SilParseError("enum_payload_addr needs an enum's address", line)
+                }
+
+                let caseIndex = addressed.caseIndex(name)
+                if caseIndex < 0 {
+                    throw SilParseError("\(addressed.name) has no case #\(name)", line)
+                }
+
+                return EnumPayloadAddrInst(address, caseIndex)
+            }
+
+            case "enum" => {
+                guard let enumType = try parseType() as? EnumType else {
+                    throw SilParseError("enum needs an enum type", line)
+                }
+
+                try expect(",")
+                let caseName = (try expect(.Member, "a case")).text
+                let caseIndex = enumType.caseIndex(caseName)
+                if caseIndex < 0 {
+                    throw SilParseError("\(enumType.name) has no case #\(caseName)", line)
+                }
+
+                var payload: SilValue? = none
+                if accept(",") {
+                    payload = try operand(0)
+                }
+
+                return EnumInst(enumType, caseIndex, payload)
+            }
+
+            case "switch_enum" => {
+                // The operand may be written further down: a block argument
+                // of a block that dominates this one but comes later in the
+                // text, as promotion leaves them. Its cases are then kept by
+                // name until the function's end, when its type is known.
+                let takes = try acceptFlag("take")
+                let value = try operand(0)
+                var named: (caseName: String, target: SilBlock)[>..] = []
+                var fallback: SilBlock? = none
+                while accept(",") {
+                    if accept("default") {
+                        fallback = try label()
+                        continue
+                    }
+
+                    try expect("case")
+                    let caseName = (try expect(.Member, "a case")).text
+                    try expect(":")
+                    named.append((caseName: caseName, target: try label()))
+                }
+
+                let switched = SwitchEnumInst(value, [], fallback)
+                switched.takes = takes
+                if value is SilPlaceholder {
+                    unresolvedCases.append((switched: switched, named: named, line: line))
+                } else {
+                    try SilParser.resolveCases(switched, named, line)
+                }
+
+                return switched
+            }
+
+            case "throw" => return ThrowInst(try operand(0))
+
+            case "cond_fail" => {
+                let condition = try operand(0)
+                try expect(",")
+                return CondFailInst(condition, (try expect(.Text, "a message")).text)
+            }
+
+            case "try_apply" => {
+                let tryLent = try lent()
+                let callee = try operand(0)
+                let arguments = try operandList(1)
+                try expect(":")
+                let resultType = try parseType()
+                try expect(",")
+                try expect("normal")
+                let normal = try label()
+                try expect(",")
+                try expect("error")
+                let failed = try label()
+                let made = TryApplyInst(callee, resultType, arguments, normal, failed)
+                made.lent = tryLent
+                return made
+            }
+
+            case "dealloc_stack" => return DeallocStackInst(try operand(0))
+
+            case "load" => {
+                try expect("[")
+                let kindToken = try expect(.Word, "'trivial', 'copy' or 'take'")
+                var kind = LoadKind.Trivial
+                if kindToken.text == "copy" {
+                    kind = .Copy
+                } else if kindToken.text == "take" {
+                    kind = .Take
+                } else if kindToken.text != "trivial" {
+                    throw SilParseError("'\(kindToken.text)' is not a load kind", line)
+                }
+
+                try expect("]")
+                return LoadInst(try SilParser.defined(try operand(0), opcode, line), kind)
+            }
+
+            case "partial_apply" => {
+                let callee = try operand(0)
+                let context = try operandList(1)
+                try expect(":")
+                guard let thick = try parseType() as? ThickFunctionType, context.count <= 1 else {
+                    throw SilParseError("partial_apply takes at most a context, and gives a @thick function", line)
+                }
+
+                return PartialApplyInst(callee, context.isEmpty ? none : context[0], thick)
+            }
+
+            case "upcast" => {
+                let owned = try acceptFlag("owned")
+                let value = try operand(0)
+                try expect(":")
+                guard let to = try parseType() as? ClassType else {
+                    throw SilParseError("upcast gives a class reference", line)
+                }
+
+                return owned ? OwnedUpcastInst(value, to) : UpcastInst(value, to)
+            }
+
+            case "class_method" => {
+                let reference = try operand(0)
+                try expect(",")
+                let method = (try expect(.Member, "a method")).text
+                try expect(":")
+                guard let type = try parseType() as? FunctionType else {
+                    throw SilParseError("class_method gives a function", line)
+                }
+
+                return ClassMethodInst(reference, method, type)
+            }
+
+            case "unchecked_ref_cast" => {
+                let value = try operand(0)
+                try expect(":")
+                guard let to = try parseType() as? ClassType else {
+                    throw SilParseError("unchecked_ref_cast gives a class reference", line)
+                }
+
+                return UncheckedRefCastInst(value, to)
+            }
+
+            case "load_weak" => return LoadWeakInst(try SilParser.defined(try operand(0), opcode, line))
+
+            case "load_unowned" => return LoadUnownedInst(try SilParser.defined(try operand(0), opcode, line))
+
+            case "store_weak", "store_unowned" => {
+                let value = try operand(0)
+                try expect("to")
+                let address = try operand(1)
+                return opcode == "store_weak" ? StoreWeakInst(value, address) : StoreUnownedInst(value, address)
+            }
+
+            case "load_borrow" => return LoadBorrowInst(try SilParser.defined(try operand(0), opcode, line))
+
+            case "end_borrow" => return EndBorrowInst(try operand(0))
+
+            case "copy_value" => return CopyValueInst(try SilParser.defined(try operand(0), opcode, line))
+
+            case "weak_copy_value" => return WeakCopyValueInst(try SilParser.defined(try operand(0), opcode, line))
+
+            case "unowned_copy_value" => return UnownedCopyValueInst(try SilParser.defined(try operand(0), opcode, line))
+
+            case "strong_copy_weak_value" => return StrongCopyWeakValueInst(try SilParser.defined(try operand(0), opcode, line))
+
+            case "strong_copy_unowned_value" => {
+                let borrowed = try acceptFlag("borrowed")
+                let copy = StrongCopyUnownedValueInst(try SilParser.defined(try operand(0), opcode, line))
+                copy.borrowed = borrowed
+                return copy
+            }
+
+            case "destroy_value" => {
+                let uncounted = try acceptFlag("uncounted")
+                let destroyed = DestroyValueInst(try operand(0))
+                destroyed.uncounted = uncounted
+                return destroyed
+            }
+
+            case "destroy_addr" => {
+                let uncounted = try acceptFlag("uncounted")
+                let destroyed = DestroyAddrInst(try operand(0))
+                destroyed.uncounted = uncounted
+                return destroyed
+            }
+
+            case "alloc_ref" => {
+                var onStack = false
+                var unassigned = false
+                while accept("[") {
+                    if accept("stack") {
+                        onStack = true
+                    } else {
+                        try expect("unassigned")
+                        unassigned = true
+                    }
+
+                    try expect("]")
+                }
+
+                guard let classType = try parseType() as? ClassType else {
+                    throw SilParseError("alloc_ref needs a class type", line)
+                }
+
+                let alloc = AllocRefInst(classType)
+                alloc.onStack = onStack
+                alloc.unassigned = unassigned
+                return alloc
+            }
+
+            case "ref_element_addr" => {
+                let reference = try SilParser.defined(try operand(0), opcode, line)
+                try expect(",")
+                let field = (try expect(.Member, "a field")).text
+                guard let classType = reference.type as? ClassType else {
+                    throw SilParseError("ref_element_addr needs a class reference", line)
+                }
+
+                let fieldIndex = classType.fieldIndex(field)
+                if fieldIndex < 0 {
+                    throw SilParseError("\(classType.name) has no field #\(field)", line)
+                }
+
+                return RefElementAddrInst(reference, fieldIndex)
+            }
+
+            case "store" => {
+                let value = try operand(0)
+                try expect("to")
+                try expect("[")
+                let kindToken = try expect(.Word, "'init' or 'assign'")
+                var kind = StoreKind.Init
+                if kindToken.text == "assign" {
+                    kind = .Assign
+                } else if kindToken.text != "init" {
+                    throw SilParseError("'\(kindToken.text)' is not a store kind", line)
+                }
+
+                try expect("]")
+                return StoreInst(value, try operand(1), kind)
+            }
+
+            case "global_addr" => {
+                let global = (try expect(.Global, "a global's name")).text
+                try expect(":")
+                guard let address = try parseType() as? AddressType else {
+                    throw SilParseError("global_addr needs an address type", line)
+                }
+
+                return GlobalAddrInst(global, address.pointee)
+            }
+
+            case "function_ref" => {
+                let name = (try expect(.Global, "a function name")).text
+                try expect(":")
+                guard let type = try parseType() as? FunctionType else {
+                    throw SilParseError("function_ref needs a function type", line)
+                }
+
+                return FunctionRefInst(name, type)
+            }
+
+            case "apply" => {
+                let applyLent = try lent()
+                let callee = try operand(0)
+                let arguments = try operandList(1)
+                try expect(":")
+                let applied = ApplyInst(callee, try parseType(), arguments)
+                applied.lent = applyLent
+                return applied
+            }
+
+            case "br" => {
+                let (block, arguments) = try target(0)
+                return BranchInst(block, arguments)
+            }
+
+            case "cond_br" => {
+                let condition = try operand(0)
+                try expect(",")
+                let (whenTrue, trueArguments) = try target(1)
+                try expect(",")
+                let (whenFalse, falseArguments) = try target(1 + trueArguments.count)
+                return CondBranchInst(condition, whenTrue, trueArguments, whenFalse, falseArguments)
+            }
+
+            case "return" => {
+                // A name followed by '=' is the next instruction's result,
+                // not the value returned: 'return' then '%3 = apply …'.
+                let following = tokens[index + 1]
+                if current.kind == .Local && !(following.kind == .Punctuation && following.text == "=") {
+                    return ReturnInst(try operand(0))
+                }
+
+                return ReturnInst(none)
+            }
+
+            case "unreachable" => return UnreachableInst()
+
+            default => throw SilParseError("unknown instruction '\(opcode)'", line)
+        }
+    }
+
+    /// A 'switch_enum''s named cases, as indices of its operand's enum.
+    static fn resolveCases(_ switched: SwitchEnumInst, _ named: (caseName: String, target: SilBlock)[>..], _ line: Int) throws(SilParseError) {
+        guard let enumType = switched.value.type as? EnumType else {
+            throw SilParseError("switch_enum needs an enum value", line)
+        }
+
+        for (caseName, target) in named {
+            let caseIndex = enumType.caseIndex(caseName)
+            if caseIndex < 0 {
+                throw SilParseError("\(enumType.name) has no case #\(caseName)", line)
+            }
+
+            switched.cases.append((caseIndex: caseIndex, target: target))
+        }
+    }
+
+    /// A value whose type an instruction needs while it is parsed, so it
+    /// must already be defined.
+    static fn defined(_ value: SilValue, _ opcode: String, _ line: Int) throws(SilParseError) -> SilValue {
+        if value is SilPlaceholder {
+            throw SilParseError("\(opcode) needs its operand defined before it in the text", line)
+        }
+
+        return value
+    }
+}

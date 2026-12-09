@@ -1,0 +1,1331 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/TypeSymbol.cs: every kind of type.
+//
+// Types compare by structure ('equals'), so two independently made
+// 'List<Int>' are equal; named types compare by definition and type
+// arguments, the structural forms by their parts. '===' is the C#'s
+// ReferenceEquals.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// Any type.
+public abstract class TypeSymbol: Symbol {
+    override init(_ declaration: SyntaxNode? = none) {
+        super.init(declaration)
+    }
+
+    public abstract var typeKind: TypeKind { get }
+
+    /// True for types with identity and a reference count.
+    public open var isReferenceType: Bool => typeKind == .Class || typeKind == .Actor
+
+    /// True when this stands for a type that could not be resolved.
+    public open var isError: Bool => false
+
+    /// The type as it would be written in source.
+    public abstract fn toDisplayString() -> String
+
+    /// The type as written before a suffix such as '?' or '[]': a union, a
+    /// function or a composition takes parentheses.
+    public fn toSuffixedDisplayString() -> String {
+        if self is StructuralUnionTypeSymbol || self is FunctionTypeSymbol || self is CompositionTypeSymbol || self is ExistentialTypeSymbol || self is OpaqueTypeSymbol {
+            return "(" + toDisplayString() + ")"
+        }
+
+        return toDisplayString()
+    }
+
+    /// Whether the two are the same type.
+    public open fn equals(_ other: TypeSymbol?) -> Bool {
+        guard let that = other else {
+            return false
+        }
+
+        return self === that
+    }
+
+    /// Whether two lists of types are the same, in order.
+    public static fn same(_ left: TypeSymbol[>..], _ right: TypeSymbol[>..]) -> Bool {
+        if left.count != right.count {
+            return false
+        }
+
+        for i in 0..<left.count {
+            if !left[i].equals(right[i]) {
+                return false
+            }
+        }
+
+        return true
+    }
+}
+
+/// A type the source declared, or a built-in primitive.
+///
+/// A construction, 'List<Int>', shares its definition's member list, reads
+/// its 'Self', associated types and base types through the definition, and
+/// has the definition's type parameters as they were when it was made; all
+/// else it has of its own, as the C#'s has.
+public final class NamedTypeSymbol: TypeSymbol {
+    let typeName: String
+    let kindOfType: TypeKind
+
+    /// What it is declared in, which holds it among its members, so it is
+    /// not held here: read through 'container', which traps if it is gone.
+    weak var containerHeld: Symbol? = none
+    let hasContainer: Bool
+    let accessibility: Accessibility
+
+    /// The member list, shared with the constructions.
+    let memberStore: MemberStore
+
+    /// True for a 'union X..', whose values are each their own size.
+    public let isVariableSize: Bool
+
+    var definition: NamedTypeSymbol? = none
+
+    public let typeArguments: TypeSymbol[>..]
+
+    public var typeParameters: TypeParameterSymbol[>..] = []
+
+    var ownSelfTypeParameter: TypeParameterSymbol? = none
+    var ownAssociatedTypes: TypeParameterSymbol[>..] = []
+    var ownBaseTypes: TypeSymbol[>..] = []
+
+    /// Binds the declaration's base types, its constraints and its 'where'
+    /// clause the first time the base types are asked for; none once it has.
+    public var pendingBaseTypes: (() -> Void)? = none
+
+    /// For the type an array extension declares its members on, the array
+    /// it extends, in terms of the extension's parameters.
+    public var extendedArray: ArrayTypeSymbol? = none
+
+    /// For a protocol, the array extensions that conform arrays to it.
+    public var arrayConformers: NamedTypeSymbol[>..] = []
+
+    /// For the type an array extension declares its members on, the members
+    /// an array has by a name, from every array extension: what meets its
+    /// conformances' requirements.
+    public var arrayMembersNamed: ((String) -> Symbol[>..])? = none
+
+    /// For a protocol, the extensions of Sable.Core's Optional that conform
+    /// optionals to it.
+    public var optionalConformances: ExtensionSymbol[>..] = []
+
+    /// For 'Optional', the shell 'T?' desugars to: 'Wrapped?'.
+    public var extendedOptional: OptionalTypeSymbol? = none
+
+    /// The 'where A == B' requirements on this type's parameters.
+    public var sameTypeRequirements: SameTypeRequirement[>..] {
+        get {
+            return ownSameTypeRequirements
+        }
+        set {
+            ownSameTypeRequirements = newValue
+            _ = NamedTypeSymbol.declarationCount.add(1)
+        }
+    }
+
+    var ownSameTypeRequirements: SameTypeRequirement[>..] = []
+
+    /// The 'where C.Item: P' requirements on associated types.
+    public var conformanceRequirements: ConformanceRequirement[>..] = []
+
+    /// The 'where N > 0' predicates on its value generic parameters.
+    public var valuePredicates: ValuePredicate[>..] = []
+
+    /// The protocols '@derive' conformed this generic type to.
+    public var derivedConformances: NamedTypeSymbol[>..] = []
+
+    /// The extensions that conform this type to a protocol.
+    public var extensions: ExtensionSymbol[>..] = []
+
+    public var isOpen: Bool = false
+
+    /// '@noncopy'.
+    public var isNoncopyable: Bool = false
+
+    /// '@inline_layout'.
+    public var isInlineLayout: Bool = false
+
+    /// '@packed'.
+    public var isPacked: Bool = false
+
+    /// '@align(n)': 0 when none is written.
+    public var alignment: I32 = 0
+
+    /// '@reflectable'.
+    public var isReflectable: Bool = false
+
+    /// A '@flags' enum.
+    public var isFlags: Bool = false
+
+    /// 'sealed class'.
+    public var isSealed: Bool = false
+
+    /// 'final class'.
+    public var isFinal: Bool = false
+
+    /// 'abstract class'.
+    public var isAbstract: Bool = false
+
+    public init(_ name: String, _ typeKind: TypeKind, _ container: Symbol?, _ declaration: SyntaxNode? = none, _ accessibility: Accessibility = .Internal, isVariableSize: Bool = false) {
+        typeName = name
+        kindOfType = typeKind
+        containerHeld = container
+        hasContainer = container != none
+        self.accessibility = accessibility
+        self.isVariableSize = isVariableSize
+        memberStore = MemberStore()
+        typeArguments = []
+        super.init(declaration)
+    }
+
+    init(constructing original: NamedTypeSymbol, _ arguments: TypeSymbol[>..]) {
+        typeName = original.typeName
+        kindOfType = original.kindOfType
+        containerHeld = original.containerHeld
+        hasContainer = original.hasContainer
+        accessibility = original.accessibility
+        isVariableSize = original.isVariableSize
+        memberStore = original.memberStore
+        typeArguments = arguments
+        super.init(none)
+        definition = original
+        ownBaseTypes = original.ownBaseTypes
+        typeParameters = original.typeParameters
+    }
+
+    public override var kind: SymbolKind => .NamedType
+
+    public override var name: String => typeName
+
+    public override var typeKind: TypeKind => kindOfType
+
+    /// What it is declared in: none for a primitive.
+    var container: Symbol? {
+        get {
+            if !hasContainer {
+                return none
+            }
+
+            guard let held = containerHeld else {
+                fatalError("'\(typeName)' outlived what it is declared in")
+            }
+
+            return held
+        }
+    }
+
+    public override var containingSymbol: Symbol? => container
+
+    public override var declarations: SyntaxNode[>..] => definition.map { $0.declarations } ?? declaringSyntax
+
+    public override var isDeclared: Bool => definition.map { $0.isDeclared } ?? (source != none || !declaringSyntaxKnown.isEmpty)
+
+    public override var declaredAccessibility: Accessibility => accessibility
+
+    /// The generic definition; itself when this is not constructed.
+    public var originalDefinition: NamedTypeSymbol => definition ?? self
+
+    public var isGenericDefinition: Bool => !typeParameters.isEmpty && typeArguments.isEmpty
+
+    public var isConstructed: Bool => !typeArguments.isEmpty
+
+    public var members: Symbol[>..] => memberStore.members
+
+    /// A protocol's implicit 'Self': the conforming type, as a parameter.
+    /// Not in 'typeParameters': a protocol's arity is what the source says.
+    public var selfTypeParameter: TypeParameterSymbol? {
+        get {
+            return definition.map { $0.selfTypeParameter } ?? ownSelfTypeParameter
+        }
+        set {
+            ownSelfTypeParameter = newValue
+        }
+    }
+
+    /// A protocol's 'associatedtype' declarations.
+    public var associatedTypes: TypeParameterSymbol[>..] {
+        get {
+            return definition.map { $0.associatedTypes } ?? ownAssociatedTypes
+        }
+        set {
+            ownAssociatedTypes = newValue
+            _ = NamedTypeSymbol.declarationCount.add(1)
+        }
+    }
+
+    public var baseTypes: TypeSymbol[>..] {
+        get {
+            // A construction's are its definition's, whenever they were bound.
+            if let original = definition {
+                return original.baseTypes
+            }
+
+            if let bind = pendingBaseTypes {
+                pendingBaseTypes = none
+                bind()
+                _ = NamedTypeSymbol.declarationCount.add(1)
+            }
+
+            return ownBaseTypes
+        }
+        set {
+            ownBaseTypes = newValue
+            _ = NamedTypeSymbol.declarationCount.add(1)
+        }
+    }
+
+    /// Counts the changes to any type's members and base types, which are
+    /// added to as declarations are read, so that what is worked out from
+    /// them (Compilation's resolveAssociated) is known to still hold while
+    /// the count has not moved. Atomic, as the C#'s Interlocked count: the
+    /// language server's loop, analyses and lowering bind on threads of
+    /// their own.
+    static let declarationCount: Atomic<Int> = Atomic(0)
+
+    /// The count now (declarationCount).
+    static var declarationVersion: Int => NamedTypeSymbol.declarationCount.load()
+
+    /// What this definition was found to bind each associated type to
+    /// (ConformanceChecker.resolveAssociated), and at which
+    /// declarationVersion: the C#'s Compilation._associated, kept where the
+    /// symbols the answers are made of are let go of with it.
+    var associatedKnown: Dictionary<TypeParameterSymbol, (bound: TypeSymbol?, version: Int)> = [:]
+
+    /// What this type's definition was found to bind 'associated' to, while
+    /// no declaration has changed since.
+    fn knownAssociated(_ associated: TypeParameterSymbol) -> (bound: TypeSymbol?, version: Int)? {
+        guard let known = originalDefinition.associatedKnown[associated], known.version == NamedTypeSymbol.declarationVersion else {
+            return none
+        }
+
+        return known
+    }
+
+    /// Keeps what was worked out from the declarations as they were at
+    /// 'version', the count before working it out: binding a base type on
+    /// the way moves the count, and the answer is asked again.
+    fn knowAssociated(_ associated: TypeParameterSymbol, _ bound: TypeSymbol?, _ version: Int) {
+        originalDefinition.associatedKnown[associated] = (bound: bound, version: version)
+    }
+
+    public fn addMember(_ member: Symbol) {
+        memberStore.members.append(member)
+        _ = NamedTypeSymbol.declarationCount.add(1)
+        if memberStore.byName != none {
+            memberStore.byName![member.name, default: []].append(member)
+        }
+    }
+
+    /// Members declared with a given name, in declaration order.
+    public fn members(named name: String) -> Symbol[>..] {
+        if memberStore.byName == none {
+            memberStore.byName = ModuleSymbol.index(memberStore.members)
+        }
+
+        return memberStore.byName![name] ?? []
+    }
+
+    public fn construct(_ arguments: TypeSymbol[>..]) -> NamedTypeSymbol {
+        if arguments.isEmpty {
+            return self
+        }
+
+        return NamedTypeSymbol(constructing: originalDefinition, arguments)
+    }
+
+    public override fn toDisplayString() -> String {
+        if let array = originalDefinition.extendedArray {
+            return array.toDisplayString()
+        }
+
+        if typeArguments.isEmpty {
+            return typeName
+        }
+
+        return typeName + "<" + TypeSymbol.join(typeArguments, ", ") + ">"
+    }
+
+    public override fn equals(_ other: TypeSymbol?) -> Bool {
+        guard let named = other as? NamedTypeSymbol else {
+            return false
+        }
+
+        return originalDefinition === named.originalDefinition && TypeSymbol.same(typeArguments, named.typeArguments)
+    }
+}
+
+/// A named type's member list, which its constructions share.
+final class MemberStore {
+    var members: Symbol[>..] = []
+    var byName: Dictionary<String, Symbol[>..]>? = none
+}
+
+public enum VarianceKind: U8 {
+    None
+    Out
+    In
+}
+
+/// A generic parameter, such as the 'T' of 'List<T>'.
+public final class TypeParameterSymbol: TypeSymbol {
+    let parameterName: String
+    unowned let container: Symbol
+
+    public let ordinal: Int
+
+    var constraintsKnown: TypeSymbol[>..] = []
+
+    /// Binds 'constraints' when they are first read; none once they are.
+    public var constraintsResolver: (() -> TypeSymbol[>..])? = none
+
+    /// For the type parameter a function's 'some P' parameter stands for,
+    /// that 'some P'; none for any other.
+    public var opaqueParameter: OpaqueTypeSymbol? = none
+
+    /// Variance, from 'out T' or 'in T'.
+    public var variance: VarianceKind = .None
+
+    /// 'T: ~Copyable'.
+    public var allowsNoncopyable: Bool = false
+
+    var defaultTypeKnown: TypeSymbol? = none
+
+    /// Binds 'defaultType' when it is first read; none once it is.
+    public var defaultTypeResolver: (() -> TypeSymbol?)? = none
+
+    /// For a value generic parameter, 'N: Int', the integer type of its value.
+    public var valueType: TypeSymbol? = none
+
+    /// The parameter a callee's was opened from, where a 'Type' given for
+    /// its 'T.Type' opens it (SYNTAX.md "Opening a type"); none for any other.
+    public var openedFrom: TypeParameterSymbol? = none
+
+    public init(_ name: String, _ container: Symbol, _ declaration: SyntaxNode?, _ ordinal: Int) {
+        parameterName = name
+        self.container = container
+        self.ordinal = ordinal
+        super.init(declaration)
+    }
+
+    /// A generic type's type parameter as a function the type stores is
+    /// written over (#297): one convention for every instance, whatever
+    /// the instance's arguments, named apart from any function's own.
+    public static fn stored(_ parameter: TypeParameterSymbol) -> TypeParameterSymbol {
+        let made = TypeParameterSymbol(TypeParameterSymbol.storedPrefix + parameter.name, parameter.containingSymbol!, none, parameter.ordinal)
+        made.constraints = parameter.constraints
+        return made
+    }
+
+    /// What 'stored' begins a name with.
+    public static let storedPrefix = "__"
+
+    public override var kind: SymbolKind => .TypeParameter
+
+    public override var name: String => parameterName
+
+    public override var typeKind: TypeKind => .Struct
+
+    public override var containingSymbol: Symbol? => container
+
+    /// The types this parameter must conform to or inherit from.
+    public var constraints: TypeSymbol[>..] {
+        get {
+            if let resolve = constraintsResolver {
+                constraintsResolver = none
+                constraintsKnown = resolve()
+            }
+
+            return constraintsKnown
+        }
+        set {
+            constraintsResolver = none
+            constraintsKnown = newValue
+        }
+    }
+
+    /// What an 'associatedtype' falls back to when a conformer does not name it.
+    public var defaultType: TypeSymbol? {
+        get {
+            if let resolve = defaultTypeResolver {
+                defaultTypeResolver = none
+                defaultTypeKnown = resolve()
+            }
+
+            return defaultTypeKnown
+        }
+        set {
+            defaultTypeResolver = none
+            defaultTypeKnown = newValue
+        }
+    }
+
+    /// True for a value generic parameter, 'N: Int'.
+    public var isValue: Bool => valueType != none
+
+    public override fn toDisplayString() -> String {
+        return parameterName
+    }
+}
+
+/// An associated type reached through a generic type, such as 'C.Item'
+/// where 'C: Container'.
+public final class DependentMemberTypeSymbol: TypeSymbol {
+    /// The type the associated type is read through.
+    public let baseType: TypeSymbol
+
+    /// The protocol's 'associatedtype' declaration.
+    public let associated: TypeParameterSymbol
+
+    public init(_ baseType: TypeSymbol, _ associated: TypeParameterSymbol) {
+        self.baseType = baseType
+        self.associated = associated
+        super.init(none)
+    }
+
+    public override var kind: SymbolKind => .DependentMemberType
+
+    public override var name: String => associated.name
+
+    public override var typeKind: TypeKind => .Struct
+
+    public override var containingSymbol: Symbol? => associated.containingSymbol
+
+    public override fn toDisplayString() -> String {
+        return baseType.toDisplayString() + "." + associated.name
+    }
+
+    public override fn equals(_ other: TypeSymbol?) -> Bool {
+        guard let member = other as? DependentMemberTypeSymbol else {
+            return false
+        }
+
+        return member.associated === associated && member.baseType.equals(baseType)
+    }
+}
+
+/// The kinds in the array family, per docs/02-memory-model.md §2.5.
+public enum ArrayKind: U8 {
+    /// 'T[]' or 'T[k]': size fixed at construction.
+    Fixed
+
+    /// 'T[..]' or 'T[..k]': inline capacity.
+    Inline
+
+    /// 'T[>..]': grow-only, with stable references.
+    Grow
+
+    /// 'T[>..<]': grows and shrinks.
+    GrowShrink
+
+    /// 'T[:]': a non-copying slice view.
+    Slice
+}
+
+public final class ArrayTypeSymbol: TypeSymbol {
+    public let elementType: TypeSymbol
+    public let arrayKind: ArrayKind
+
+    /// The 'k' of 'T[..k]' or 'T[k]', when it was written.
+    public let capacity: I32?
+
+    /// The value generic parameter 'N' of 'T[N]'.
+    public let capacityParameter: TypeParameterSymbol?
+
+    public init(_ elementType: TypeSymbol, _ arrayKind: ArrayKind, capacity: I32? = none, capacityParameter: TypeParameterSymbol? = none) {
+        self.elementType = elementType
+        self.arrayKind = arrayKind
+        self.capacity = capacity
+        self.capacityParameter = capacityParameter
+        super.init(none)
+    }
+
+    public override var kind: SymbolKind => .ArrayType
+
+    public override var name: String => ""
+
+    public override var typeKind: TypeKind => .Struct
+
+    public override fn toDisplayString() -> String {
+        let element = elementType.toSuffixedDisplayString()
+        let size = capacityParameter?.name ?? capacity.map { "\($0)" } ?? ""
+        match arrayKind {
+            case .Fixed      => { return element + "[" + size + "]" }
+            case .Inline     => { return element + "[.." + size + "]" }
+            case .Grow       => { return element + "[>..]" }
+            case .GrowShrink => { return element + "[>..<]" }
+            case .Slice      => { return element + "[:]" }
+        }
+    }
+
+    public override fn equals(_ other: TypeSymbol?) -> Bool {
+        guard let array = other as? ArrayTypeSymbol else {
+            return false
+        }
+
+        return array.arrayKind == arrayKind && array.capacity == capacity && TypeSymbol.sameParameter(array.capacityParameter, capacityParameter) && array.elementType.equals(elementType)
+    }
+}
+
+extension TypeSymbol {
+    /// Whether two optional parameters are the same one, or both none.
+    static fn sameParameter(_ left: TypeParameterSymbol?, _ right: TypeParameterSymbol?) -> Bool {
+        guard let l = left else {
+            return right == none
+        }
+
+        guard let r = right else {
+            return false
+        }
+
+        return l === r
+    }
+
+    /// The types written out, between each and the next the separator.
+    static fn join(_ types: TypeSymbol[>..], _ separator: String) -> String {
+        var text = ""
+        for i in 0..<types.count {
+            if i > 0 {
+                text += separator
+            }
+
+            text += types[i].toDisplayString()
+        }
+
+        return text
+    }
+}
+
+public final class OptionalTypeSymbol: TypeSymbol {
+    public let underlyingType: TypeSymbol
+
+    /// 'T!': an optional that is used as the 'T' it holds wherever a 'T' is
+    /// wanted. The same type as 'T?', only read differently.
+    public let isImplicitlyUnwrapped: Bool
+
+    public init(_ underlyingType: TypeSymbol, isImplicitlyUnwrapped: Bool = false) {
+        self.underlyingType = underlyingType
+        self.isImplicitlyUnwrapped = isImplicitlyUnwrapped
+        super.init(none)
+    }
+
+    public override var kind: SymbolKind => .OptionalType
+
+    public override var name: String => ""
+
+    public override var typeKind: TypeKind => .Union
+
+    public override fn toDisplayString() -> String {
+        return underlyingType.toSuffixedDisplayString() + (isImplicitlyUnwrapped ? "!" : "?")
+    }
+
+    public override fn equals(_ other: TypeSymbol?) -> Bool {
+        guard let optional = other as? OptionalTypeSymbol else {
+            return false
+        }
+
+        return optional.underlyingType.equals(underlyingType)
+    }
+}
+
+public final class ReferenceTypeSymbol: TypeSymbol {
+    public let referencedType: TypeSymbol
+
+    /// The width of a relative reference, such as 'u32', or none.
+    public let relativeWidth: String?
+
+    /// The pool a relative reference is measured from, or none.
+    public let pool: String?
+
+    public init(_ referencedType: TypeSymbol, relativeWidth: String? = none, pool: String? = none) {
+        self.referencedType = referencedType
+        self.relativeWidth = relativeWidth
+        self.pool = pool
+        super.init(none)
+    }
+
+    public override var kind: SymbolKind => .ReferenceType
+
+    public override var name: String => ""
+
+    public override var typeKind: TypeKind => .Struct
+
+    public override fn toDisplayString() -> String {
+        var suffix = ""
+        if let width = relativeWidth {
+            if let from = pool {
+                suffix = "<" + width + " in " + from + ">"
+            } else {
+                suffix = "<" + width + ">"
+            }
+        }
+
+        return referencedType.toDisplayString() + "&" + suffix
+    }
+
+    public override fn equals(_ other: TypeSymbol?) -> Bool {
+        guard let reference = other as? ReferenceTypeSymbol else {
+            return false
+        }
+
+        return reference.referencedType.equals(referencedType) && reference.relativeWidth == relativeWidth && reference.pool == pool
+    }
+}
+
+public final class TupleTypeSymbol: TypeSymbol {
+    public let elementTypes: TypeSymbol[>..]
+    public let elementNames: String?[>..]
+
+    public init(_ elementTypes: TypeSymbol[>..], _ elementNames: String?[>..]) {
+        self.elementTypes = elementTypes
+        self.elementNames = elementNames
+        super.init(none)
+    }
+
+    public override var kind: SymbolKind => .TupleType
+
+    public override var name: String => ""
+
+    public override var typeKind: TypeKind => .Struct
+
+    public override fn toDisplayString() -> String {
+        var text = "("
+        for i in 0..<elementTypes.count {
+            if i > 0 {
+                text += ", "
+            }
+
+            if i < elementNames.count, let label = elementNames[i] {
+                text += label + ": "
+            }
+
+            text += elementTypes[i].toDisplayString()
+        }
+
+        return text + ")"
+    }
+
+    public override fn equals(_ other: TypeSymbol?) -> Bool {
+        guard let tuple = other as? TupleTypeSymbol, tuple.elementTypes.count == elementTypes.count else {
+            return false
+        }
+
+        for i in 0..<elementTypes.count {
+            if !elementTypes[i].equals(tuple.elementTypes[i]) {
+                return false
+            }
+
+            let left: String? = i < elementNames.count ? elementNames[i] : none
+            let right: String? = i < tuple.elementNames.count ? tuple.elementNames[i] : none
+            if left != right {
+                return false
+            }
+        }
+
+        return true
+    }
+}
+
+public final class FunctionTypeSymbol: TypeSymbol {
+    public let parameterTypes: TypeSymbol[>..]
+    public let returnType: TypeSymbol
+    public let isAsync: Bool
+
+    /// The declared error type, or none when the function cannot throw.
+    public let thrownType: TypeSymbol?
+
+    /// Written 'rethrows'.
+    public var isRethrows: Bool = false
+
+    /// Which parameters are 'inout'; empty when none is.
+    public var inOutParameters: Bool[>..] = []
+
+    /// Which parameters are '@escaping'; empty when none is.
+    public var escapingParameters: Bool[>..] = []
+
+    public init(_ parameterTypes: TypeSymbol[>..], _ returnType: TypeSymbol, isAsync: Bool = false, thrownType: TypeSymbol? = none) {
+        self.parameterTypes = parameterTypes
+        self.returnType = returnType
+        self.isAsync = isAsync
+        self.thrownType = thrownType
+        super.init(none)
+    }
+
+    public override var kind: SymbolKind => .FunctionType
+
+    public override var name: String => ""
+
+    public override var typeKind: TypeKind => .Struct
+
+    /// Whether parameter 'index' is 'inout'.
+    public fn isInOut(_ index: Int) -> Bool {
+        return index < inOutParameters.count && inOutParameters[index]
+    }
+
+    /// Whether parameter 'index' is '@escaping'.
+    public fn isEscaping(_ index: Int) -> Bool {
+        return index < escapingParameters.count && escapingParameters[index]
+    }
+
+    /// Which of these parameters are 'inout', empty when none is.
+    public static fn inOutOf(_ inOut: Bool[>..]) -> Bool[>..] {
+        for flag in inOut {
+            if flag {
+                return inOut
+            }
+        }
+
+        return []
+    }
+
+    public override fn toDisplayString() -> String {
+        var text = isAsync ? "async (" : "("
+        for i in 0..<parameterTypes.count {
+            if i > 0 {
+                text += ", "
+            }
+
+            if isInOut(i) {
+                text += "inout "
+            }
+
+            if isEscaping(i) {
+                text += "@escaping "
+            }
+
+            text += parameterTypes[i].toDisplayString()
+        }
+
+        text += ")"
+        if isRethrows {
+            text += " rethrows"
+        } else if let thrown = thrownType {
+            text += " throws(" + thrown.toDisplayString() + ")"
+        }
+
+        return text + " -> " + returnType.toDisplayString()
+    }
+
+    public override fn equals(_ other: TypeSymbol?) -> Bool {
+        guard let function = other as? FunctionTypeSymbol else {
+            return false
+        }
+
+        if function.isAsync != isAsync || function.isRethrows != isRethrows || !function.returnType.equals(returnType) || function.parameterTypes.count != parameterTypes.count {
+            return false
+        }
+
+        if (function.thrownType == none) != (thrownType == none) {
+            return false
+        }
+
+        if let thrown = thrownType, !thrown.equals(function.thrownType) {
+            return false
+        }
+
+        for i in 0..<parameterTypes.count {
+            if !parameterTypes[i].equals(function.parameterTypes[i]) || isInOut(i) != function.isInOut(i) || isEscaping(i) != function.isEscaping(i) {
+                return false
+            }
+        }
+
+        return true
+    }
+}
+
+/// An anonymous sum type, such as 'Int | String': flattened, without
+/// duplicates and sorted as it is made (docs/03 §3.1), so two unions of the
+/// same cases are the same type.
+public final class StructuralUnionTypeSymbol: TypeSymbol {
+    public let cases: TypeSymbol[>..]
+
+    /// The structural union a type is: itself, or what a recursive union's
+    /// alias stands for; none for any other type.
+    public static fn of(_ type: TypeSymbol?) -> StructuralUnionTypeSymbol? {
+        if let structural = type as? StructuralUnionTypeSymbol {
+            return structural
+        }
+
+        if let recursive = type as? RecursiveUnionTypeSymbol {
+            return recursive.structural
+        }
+
+        return none
+    }
+
+    public init(_ cases: TypeSymbol[>..]) {
+        var flattened: TypeSymbol[>..] = []
+        StructuralUnionTypeSymbol.flatten(cases, &flattened)
+        var distinct: TypeSymbol[>..] = []
+        for type in flattened {
+            var seen = false
+            for existing in distinct {
+                if existing.equals(type) {
+                    seen = true
+                    break
+                }
+            }
+
+            if !seen {
+                distinct.append(type)
+            }
+        }
+
+        distinct.sort { $0.toDisplayString() < $1.toDisplayString() }
+        self.cases = distinct
+        super.init(none)
+    }
+
+    /// The union of these cases, normalised: 'Never' adds no case, an
+    /// optional case makes the whole union optional, and one case left is
+    /// that case.
+    public static fn create(_ cases: TypeSymbol[>..]) -> TypeSymbol {
+        var flattened: TypeSymbol[>..] = []
+        StructuralUnionTypeSymbol.flatten(cases, &flattened)
+        var live: TypeSymbol[>..] = []
+        var anyOptional = false
+        for type in flattened {
+            if !StructuralUnionTypeSymbol.isNever(type) {
+                live.append(type)
+                anyOptional = anyOptional || type is OptionalTypeSymbol
+            }
+        }
+
+        if live.isEmpty {
+            return flattened[0]
+        }
+
+        if anyOptional {
+            var unwrapped: TypeSymbol[>..] = []
+            for type in live {
+                unwrapped.append((type as? OptionalTypeSymbol)?.underlyingType ?? type)
+            }
+
+            return OptionalTypeSymbol(StructuralUnionTypeSymbol.create(unwrapped))
+        }
+
+        let made = StructuralUnionTypeSymbol(live)
+        return made.cases.count == 1 ? made.cases[0] : made
+    }
+
+    static fn isNever(_ type: TypeSymbol) -> Bool {
+        guard let named = type as? NamedTypeSymbol else {
+            return false
+        }
+
+        return named.typeKind == .Builtin && named.name == "Never" && named.typeArguments.isEmpty
+    }
+
+    static fn flatten(_ types: TypeSymbol[>..], _ into: inout TypeSymbol[>..]) {
+        for type in types {
+            if let nested = type as? StructuralUnionTypeSymbol {
+                StructuralUnionTypeSymbol.flatten(nested.cases, &into)
+            } else {
+                into.append(type)
+            }
+        }
+    }
+
+    public override var kind: SymbolKind => .StructuralUnionType
+
+    public override var name: String => ""
+
+    public override var typeKind: TypeKind => .Union
+
+    public override fn toDisplayString() -> String {
+        return TypeSymbol.join(cases, " | ")
+    }
+
+    public override fn equals(_ other: TypeSymbol?) -> Bool {
+        guard let that = other as? StructuralUnionTypeSymbol else {
+            return false
+        }
+
+        return TypeSymbol.same(cases, that.cases)
+    }
+}
+
+/// A structural union defined in terms of itself, through an alias:
+/// 'alias Json = Bool | String | Json[] | [String: Json]'. Known by its
+/// alias, and equal only to itself.
+public final class RecursiveUnionTypeSymbol: TypeSymbol {
+    /// The alias it is known by.
+    public let aliasSymbol: AliasSymbol
+
+    /// The union the alias stands for; none while it is being bound.
+    public var structural: StructuralUnionTypeSymbol? = none
+
+    public init(_ aliasSymbol: AliasSymbol) {
+        self.aliasSymbol = aliasSymbol
+        super.init(none)
+    }
+
+    public override var kind: SymbolKind => .StructuralUnionType
+
+    public override var name: String => aliasSymbol.name
+
+    public override var typeKind: TypeKind => .Union
+
+    public override fn toDisplayString() -> String {
+        return aliasSymbol.name
+    }
+}
+
+/// 'any P': a boxed value dispatched through a witness table.
+public final class ExistentialTypeSymbol: TypeSymbol {
+    public let constraint: TypeSymbol
+
+    public init(_ constraint: TypeSymbol) {
+        self.constraint = constraint
+        super.init(none)
+    }
+
+    public override var kind: SymbolKind => .ExistentialType
+
+    public override var name: String => ""
+
+    public override var typeKind: TypeKind => .Struct
+
+    public override var isReferenceType: Bool => true
+
+    /// For 'any P.Type', the P; none for any other.
+    public var metatypeOf: TypeSymbol? => (constraint as? MetatypeTypeSymbol)?.instanceType
+
+    public override fn toDisplayString() -> String {
+        return "any " + constraint.toDisplayString()
+    }
+
+    public override fn equals(_ other: TypeSymbol?) -> Bool {
+        guard let existential = other as? ExistentialTypeSymbol else {
+            return false
+        }
+
+        return existential.constraint.equals(constraint)
+    }
+}
+
+/// 'some P': one concrete type, hidden from the caller. A parameter's has
+/// no origin; a result's or a local's is the function or local that
+/// chooses the type. A generic function's hidden type may mention its type
+/// parameters, so the opaque type carries what they stand for where it is
+/// used, in 'context'.
+public final class OpaqueTypeSymbol: TypeSymbol {
+    public let constraint: TypeSymbol
+
+    /// The function whose result, or the local whose value, this is the
+    /// type of; none for a parameter.
+    public let origin: Symbol?
+
+    /// What 'some Sequence<Int>' says of the protocol's associated types,
+    /// in the order the protocol declares them.
+    public let arguments: TypeSymbol[>..]
+
+    /// What the origin's type parameters stand for where this type is used.
+    public let context: TypeSubstitution
+
+    public init(_ constraint: TypeSymbol, origin: Symbol? = none, context: TypeSubstitution? = none, arguments: TypeSymbol[>..] = []) {
+        self.constraint = constraint
+        self.origin = origin
+        self.context = context ?? TypeSubstitution.empty
+        self.arguments = arguments
+        super.init(none)
+    }
+
+    /// What the arguments make an associated type of the constraint, or
+    /// none where they say nothing.
+    public fn argumentFor(_ associated: TypeParameterSymbol) -> TypeSymbol? {
+        guard !arguments.isEmpty, let proto = constraint as? NamedTypeSymbol, proto.typeKind == .Protocol else {
+            return none
+        }
+
+        let declared = proto.originalDefinition.associatedTypes
+        var i = 0
+        while i < arguments.count && i < declared.count {
+            if declared[i] === associated {
+                return arguments[i]
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    /// The concrete type behind it, which only code generation may look
+    /// at; none for a parameter, or before the origin's body is bound.
+    public var hiddenType: TypeSymbol? {
+        get {
+            var hidden: TypeSymbol? = none
+            if let function = origin as? FunctionSymbol {
+                hidden = function.hiddenResultType
+            } else if let local = origin as? LocalSymbol {
+                hidden = local.hiddenType
+            } else if let property = origin as? FieldSymbol {
+                hidden = property.hiddenType
+            }
+
+            guard let found = hidden else {
+                return none
+            }
+
+            return context.apply(found)
+        }
+    }
+
+    public override var kind: SymbolKind => .OpaqueType
+
+    public override var name: String => ""
+
+    public override var typeKind: TypeKind => .Struct
+
+    /// The same opaque type, of another origin.
+    public fn withOrigin(_ origin: Symbol?, context: TypeSubstitution? = none) -> OpaqueTypeSymbol {
+        return OpaqueTypeSymbol(constraint, origin: origin, context: context, arguments: arguments)
+    }
+
+    public override fn toDisplayString() -> String {
+        if arguments.isEmpty {
+            return "some " + constraint.toDisplayString()
+        }
+
+        return "some " + constraint.toDisplayString() + "<" + TypeSymbol.join(arguments, ", ") + ">"
+    }
+
+    public override fn equals(_ other: TypeSymbol?) -> Bool {
+        guard let opaque = other as? OpaqueTypeSymbol else {
+            return false
+        }
+
+        let sameOrigin = opaque.origin == none ? origin == none : origin != none && opaque.origin! === origin!
+        return sameOrigin && opaque.constraint.equals(constraint) && TypeSymbol.same(opaque.arguments, arguments) && opaque.context.sameAs(context)
+    }
+}
+
+/// 'T.Type': the type of 'T.self', a type used as a value.
+public final class MetatypeTypeSymbol: TypeSymbol {
+    /// The type this is the type of: 'Int' for 'Int.Type'.
+    public let instanceType: TypeSymbol
+
+    public init(_ instanceType: TypeSymbol) {
+        self.instanceType = instanceType
+        super.init(none)
+    }
+
+    public override var kind: SymbolKind => .MetatypeType
+
+    public override var name: String => ""
+
+    public override var typeKind: TypeKind => .Struct
+
+    public override var isError: Bool => instanceType.isError
+
+    public override fn toDisplayString() -> String {
+        return instanceType.toSuffixedDisplayString() + ".Type"
+    }
+
+    public override fn equals(_ other: TypeSymbol?) -> Bool {
+        guard let metatype = other as? MetatypeTypeSymbol else {
+            return false
+        }
+
+        return metatype.instanceType.equals(instanceType)
+    }
+}
+
+/// Stands in for a type that could not be resolved, so that binding
+/// continues and one mistake does not cascade.
+public final class ErrorTypeSymbol: TypeSymbol {
+    public static let instance: ErrorTypeSymbol = ErrorTypeSymbol()
+
+    let errorName: String
+
+    public init(_ name: String = "?") {
+        errorName = name
+        super.init(none)
+    }
+
+    public override var kind: SymbolKind => .ErrorType
+
+    public override var name: String => errorName
+
+    public override var typeKind: TypeKind => .Error
+
+    public override var isError: Bool => true
+
+    public override fn toDisplayString() -> String {
+        return errorName
+    }
+
+    /// Every error type is equal, so errors do not cascade.
+    public override fn equals(_ other: TypeSymbol?) -> Bool {
+        return other is ErrorTypeSymbol
+    }
+}
+
+/// '4' in 'Buf<Int, 4>': a value given to a value generic parameter.
+public final class ValueTypeArgumentSymbol: TypeSymbol {
+    public let value: I64
+
+    public init(_ value: I64) {
+        self.value = value
+        super.init(none)
+    }
+
+    public override var kind: SymbolKind => .ValueTypeArgument
+
+    public override var name: String => toDisplayString()
+
+    public override var typeKind: TypeKind => .Builtin
+
+    public override fn toDisplayString() -> String {
+        return "\(value)"
+    }
+
+    public override fn equals(_ other: TypeSymbol?) -> Bool {
+        guard let argument = other as? ValueTypeArgumentSymbol else {
+            return false
+        }
+
+        return argument.value == value
+    }
+}
+
+/// 'P & Q': a value conforming to every part.
+public final class CompositionTypeSymbol: TypeSymbol {
+    public let parts: TypeSymbol[>..]
+
+    public init(_ parts: TypeSymbol[>..]) {
+        var flattened: TypeSymbol[>..] = []
+        CompositionTypeSymbol.flatten(parts, &flattened)
+        var distinct: TypeSymbol[>..] = []
+        for type in flattened {
+            var seen = false
+            for existing in distinct {
+                if existing.equals(type) {
+                    seen = true
+                    break
+                }
+            }
+
+            if !seen {
+                distinct.append(type)
+            }
+        }
+
+        self.parts = distinct
+        super.init(none)
+    }
+
+    static fn flatten(_ types: TypeSymbol[>..], _ into: inout TypeSymbol[>..]) {
+        for type in types {
+            if let nested = type as? CompositionTypeSymbol {
+                CompositionTypeSymbol.flatten(nested.parts, &into)
+            } else {
+                into.append(type)
+            }
+        }
+    }
+
+    public override var kind: SymbolKind => .NamedType
+
+    public override var name: String => ""
+
+    public override var typeKind: TypeKind => .Protocol
+
+    /// The separate constraints a constraint stands for: 'T: P & Q' says
+    /// what 'T: P, T: Q' says.
+    public static fn partsOf(_ constraint: TypeSymbol) -> TypeSymbol[>..] {
+        if let composition = constraint as? CompositionTypeSymbol {
+            return composition.parts
+        }
+
+        return [constraint]
+    }
+
+    public override fn toDisplayString() -> String {
+        return parts.isEmpty ? "Any" : TypeSymbol.join(parts, " & ")
+    }
+
+    public override fn equals(_ other: TypeSymbol?) -> Bool {
+        guard let composition = other as? CompositionTypeSymbol else {
+            return false
+        }
+
+        return TypeSymbol.same(parts, composition.parts)
+    }
+}
+
+extension NamedTypeSymbol {
+    /// What 'self' is in a member of the type (TypeSymbol.cs:213,
+    /// ExtendedSelf): the array or optional an extension of one extends,
+    /// else the type as its own parameters construct it.
+    public var extendedSelf: TypeSymbol {
+        get {
+            if let array = extendedArray {
+                return array
+            }
+
+            if let optional = extendedOptional {
+                return optional
+            }
+
+            return TypeBinder.ownConstruction(self)
+        }
+    }
+}
+
+extension FunctionTypeSymbol {
+    /// Which parameters are '@escaping', of the ones of function type;
+    /// empty when none is (TypeSymbol.cs:813, EscapingOf).
+    static fn escapingOf(_ escaping: Bool[>..], _ types: TypeSymbol[>..]) -> Bool[>..] {
+        var flags: Bool[>..] = []
+        for i in 0..<escaping.count {
+            flags.append(escaping[i] && i < types.count && types[i] is FunctionTypeSymbol)
+        }
+
+        return FunctionTypeSymbol.inOutOf(flags)
+    }
+}
+
+/// Whether a type may be copied (TypeSymbol.cs:684, Copyability).
+public struct Copyability {
+    /// True for a move-only type: one declared '@noncopy', or a parameter
+    /// that allows one, or what holds either.
+    public static fn isNoncopyable(_ type: TypeSymbol) -> Bool {
+        if let named = type as? NamedTypeSymbol {
+            return named.isNoncopyable || named.originalDefinition.isNoncopyable
+        }
+
+        if let parameter = type as? TypeParameterSymbol {
+            return parameter.allowsNoncopyable
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return Copyability.isNoncopyable(optional.underlyingType)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { Copyability.isNoncopyable($0) })
+        }
+
+        return false
+    }
+
+    /// The message for a move-only type given to a parameter that copies,
+    /// or none when it may have it (TypeSymbol.cs:698, Refusal).
+    public static fn refusal(_ parameter: TypeParameterSymbol, _ argument: TypeSymbol, _ owner: String) -> String? {
+        if parameter.allowsNoncopyable || !parameter.isDeclared || !Copyability.isNoncopyable(argument) {
+            return none
+        }
+
+        let what = argument is TypeParameterSymbol ? "may be @noncopy ('~Copyable')" : "is @noncopy"
+        return "'\(argument.toDisplayString())' \(what), "
+            + "so it cannot be '\(parameter.name)' of '\(owner)', which is implicitly Copyable; "
+            + "declare it '\(parameter.name): ~Copyable' to take a move-only type"
+    }
+}

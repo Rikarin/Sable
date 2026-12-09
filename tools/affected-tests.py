@@ -6,38 +6,41 @@
     tools/affected-tests.py --base REF       changed since REF (default: the
                                              merge base with origin/master)
     tools/affected-tests.py --files A B ...  for these files instead
-    tools/affected-tests.py --native         CodeGen tests built natively too
-                                             (SABLE_TEST_NATIVE=all)
     tools/affected-tests.py --modes default  library modes to run (default:
-                                             default,unspecialised,shared)
+                                             default,unspecialised)
 
 A change is what differs from the base: commits, staged and unstaged edits,
 and new files. Each changed file is mapped to what tests it:
 
-- a test class's file (tests/Sable.<P>.Tests/<Class>.cs) to that class; a
-  helper file there (one declaring no *Tests class) to the whole project;
-- a compiler file (src/Sable.<P>/...) to the classes named for a type it
-  declares (<Type>Tests), the classes whose name shares a word of its file's
-  name, and the classes whose source names a type it declares; and, since a
-  compiler change reaches every program, to a fixed set of CodeGen classes
-  that build the library and the examples;
-- a runtime file to the CodeGen classes that build native code, those its
-  name matches, and the library modules it serves;
+- a test file of the compiler's (tests/compiler/<layer>/<name>.sb or its
+  .out) to that file;
+- a compiler file (compiler/src/<Layer>/...) to its layer's tests:
+  tests/compiler/syntax/, symbols/, sil/ or lsp/, and codegen/, cli/ and
+  packages/ for CodeGen and the Driver (compiler/src/main.sb and
+  Library.sb too); to the test files of the other layers whose name shares
+  a word of its file's name; and, since a change to the front end or the
+  back end reaches every program, to a fixed set of test files that build
+  the library and the examples;
+- a runtime file to the codegen/ test files that build native code, those
+  its name matches, and the library modules it serves;
 - a library module's file (lib/Sable.<M>/...) to that module's tests in each
   mode, the tests of the modules that depend on it (default mode), its doc
-  examples, its coverage and the
-  CodeGen classes that hold the library's interface; Sable.Core is imported
-  by every module, so a change there runs Sable.Core alone. Which tests
-  depend on it is `sable test --affected <base> --list --json`'s selection,
-  run in lib/ (docs/05 §5.2.17), when the driver is built and the change is
-  a branch's; else this script's own scan of the library's imports;
-- docs, the spec, examples, benchmarks and CI scripts to the classes that
-  check them.
+  examples, its coverage and the test files that hold the library's
+  interface; Sable.Core is imported by every module, so a change there runs
+  Sable.Core alone. Which tests depend on it is `sable test --affected <base>
+  --list --json`'s selection, run in lib/ (docs/05 §5.2.17), when a
+  compiler is built and the change is a branch's; else this script's own
+  scan of the library's imports;
+- docs, the spec, examples, benchmarks and the syntax's sources to the test
+  files that check them.
 
-The plan is a floor, not a ceiling: AGENTS.md still asks for every test whose
-expected text a change alters (grep tests/ for the old text), and CI runs the
-rest. A file nothing maps is listed, so it is seen rather than skipped.
-Runs under `nice`, one after another; exits 1 if anything fails.
+The compiler's test files run with tools/compiler-tests.py, the rest with
+`sable` (tools/sable_executable.py's: $SABLE, else compiler/target/dev/sable,
+else the release one's). The plan is a floor, not a ceiling: AGENTS.md still
+asks for every test whose expected text a change alters (grep tests/ for the
+old text), and CI runs the rest. A file nothing maps is listed, so it is
+seen rather than skipped. Runs under `nice`, one after another; exits 1 if
+anything fails.
 """
 
 from __future__ import annotations
@@ -52,33 +55,36 @@ from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PROJECTS = ["Syntax", "Symbols", "SIL", "CodeGen", "LanguageServer"]
-# The test projects that can see a compiler project's types: its own and those
-# built on it.
-DOWNSTREAM = {
-    "Syntax": PROJECTS,
-    "Symbols": ["Symbols", "SIL", "CodeGen", "LanguageServer"],
-    "SIL": ["SIL", "CodeGen"],
-    "CodeGen": ["CodeGen"],
-    "LanguageServer": ["LanguageServer"],
-    "Driver": ["CodeGen"],
+sys.path.append(str(ROOT / "tools"))
+import sable_executable  # noqa: E402
+
+TESTS = "tests/compiler"
+# The directories of tests/compiler that test each layer of compiler/src.
+LAYERS = {
+    "Syntax": ["syntax"],
+    "Symbols": ["symbols"],
+    "SIL": ["sil"],
+    "CodeGen": ["codegen", "cli", "packages"],
+    "Driver": ["codegen", "cli", "packages"],
+    "LanguageServer": ["lsp"],
 }
-SABLE = ROOT / "src/Sable.Driver/bin/Debug/net11.0/sable"
-EXCLUDE = "Category!=Fuzz&Category!=Timing"
+SABLE = Path(sable_executable.sable("Debug", missing_ok=True))
 MODES = {
     "default": {},
     "unspecialised": {"SABLE_GENERICS": "unspecialised"},
-    "shared": {"SABLE_CHECK_SHARED": "1"},
 }
 
-# What every compiler change can break: the library built and checked, and
-# whole programs (AGENTS.md: LibrarySymbolsTests, LibrarySourceTests and
-# BuildCacheTests hold the library's interface).
-COMPILER_SMOKE = ["LibraryTests", "LibrarySymbolsTests", "LibrarySourceTests",
-                  "BuildCacheTests", "ExampleProgramTests"]
-LIBRARY_INTERFACE = ["LibrarySymbolsTests", "LibrarySourceTests", "BuildCacheTests"]
-# Classes that build and run native code, for any runtime change.
-RUNTIME_SMOKE = ["NativeTests", "PanicTests", "RuntimeProfileTests", "LibraryTests"]
+# What every change to the front end or the back end can break: the library
+# built and checked, from its source and its interface, and whole programs.
+COMPILER_SMOKE = ["codegen/library-tests.sb", "codegen/example-program-tests.sb",
+                  "symbols/core-library.sb", "symbols/library-source.sb",
+                  "packages/build-cache-tests.sb"]
+# What holds the library's interface (AGENTS.md, "The library's interface").
+LIBRARY_INTERFACE = ["symbols/core-library.sb", "symbols/library-source.sb",
+                     "packages/build-cache-tests.sb"]
+# Test files that build and run native code, for any runtime change.
+RUNTIME_SMOKE = ["codegen/native-tests.sb", "codegen/panic-tests.sb",
+                 "codegen/runtime-profile-tests.sb", "codegen/library-tests.sb"]
 
 # The library modules a runtime file serves (by its name, after 'platform_'
 # and the OS are taken off). Files not here serve Sable.Core.
@@ -102,37 +108,37 @@ RUNTIME_MODULES = {
     "validation": ["Sable.Text", "Sable.Core"],
 }
 
-# Other paths, by prefix, to CodeGen (or other project) classes.
-PATH_CLASSES = [
-    ("docs/diagnostics/", [("CodeGen", "ExplainTests")]),
-    ("spec/SYNTAX.md", [("Syntax", "SyntaxSpecTests")]),
-    ("src/Sable.Syntax/Syntax.xml", [("Syntax", "GeneratedCodeTests"), ("Syntax", "SyntaxSpecTests")]),
-    ("examples/ssg", [("CodeGen", "StaticSiteTests")]),
-    ("examples/browser-canvas", [("CodeGen", "BrowserTests")]),
-    ("runtime/browser/", [("CodeGen", "BrowserTests")]),
-    ("examples/", [("CodeGen", "ExampleProgramTests")]),
-    ("benchmarks/", [("CodeGen", "BenchRunnerTests")]),
-    ("tools/ci/codegen-", [("CodeGen", "ShardTests")]),
-    ("tools/lldb/", [("CodeGen", "DebuggerFormatterTests"), ("CodeGen", "DebuggerTests"), ("CodeGen", "GdbScriptsTests")]),
-    ("tools/gdb/", [("CodeGen", "GdbTests"), ("CodeGen", "GdbScriptsTests")]),
-    ("tests/programs/", [("CodeGen", "LibraryTests")]),
-    ("tests/negative/", [("Symbols", "NegativeCorpusTests")]),
-    ("tests/corpus/", [("Syntax", "CorpusTests"), ("Syntax", "RoundTripCorpusTests"),
-                       ("Symbols", "CorpusSemanticTests"), ("SIL", "CorpusLoweringTests")]),
-    ("tests/sil/", [("SIL", "SilProgramTests")]),
+# Other paths, by prefix, to test files of tests/compiler.
+PATH_TESTS = [
+    ("docs/diagnostics/", ["cli/explain-tests.sb"]),
+    ("compiler/src/Syntax/Syntax.xml", ["syntax"]),
+    ("compiler/src/Syntax/SyntaxKinds.txt", ["syntax"]),
+    ("compiler/src/Syntax/ErrorCodes.txt", ["cli/explain-tests.sb"]),
+    ("tools/syntax/", ["syntax"]),
+    ("examples/ssg", ["codegen/static-site-tests.sb"]),
+    ("examples/browser-canvas", ["cli/browser-tests.sb"]),
+    ("runtime/browser/", ["cli/browser-tests.sb"]),
+    ("examples/", ["codegen/example-program-tests.sb", "symbols/example-check.sb"]),
+    ("benchmarks/", ["cli/bench-runner-tests.sb"]),
+    ("tools/lldb/", ["codegen/debugger-formatter-tests.sb", "codegen/debugger-tests.sb"]),
+    ("tools/gdb/", ["codegen/debugger-tests.sb", "cli/gdb-scripts-tests.sb"]),
+    ("tests/programs/", ["codegen/json-program-tests.sb", "sil/corpus-lowering.sb"]),
+    ("tests/negative/", ["symbols/negative.sb", "syntax/formatter-negative.sb"]),
+    ("tests/corpus/", ["syntax/corpus.sb", "syntax/roundtrip-corpus.sb", "symbols/corpus.sb",
+                       "symbols/corpus-together.sb", "sil/corpus-lowering.sb"]),
 ]
+# The syntax's sources, from which tools/syntax/generate.sb writes its files.
+SYNTAX_SOURCES = ("compiler/src/Syntax/Syntax.xml", "compiler/src/Syntax/SyntaxKinds.txt",
+                  "compiler/src/Syntax/ErrorCodes.txt", "tools/syntax/")
 
-# Words too common in class and file names to say two things are related.
+# Words too common in test and source file names to say two things are related.
 COMMON_WORDS = {"tests", "test", "lowering", "library", "more", "sable", "builder",
                 "binder", "model", "kind", "check", "checker", "pass", "passes",
                 "info", "data", "node", "nodes", "type", "types", "value", "values",
                 "helpers", "extensions", "options", "context", "syntax", "symbol",
                 "symbols", "program", "programs", "native", "build", "error", "errors",
-                "platform", "posix", "win32", "wasi", "runtime", "sable_runtime"}
+                "platform", "posix", "win32", "wasi", "runtime", "sable_runtime", "command"}
 
-TYPE_DECL = re.compile(r"^\s*(?:public |internal |private |protected |sealed |static |abstract |partial |readonly |record |ref )*"
-                       r"(?:class|struct|record|enum|interface)\s+([A-Z][A-Za-z0-9_]*)", re.M)
-TEST_CLASS = re.compile(r"^public ((sealed|static|abstract|partial) )*class ([A-Za-z_][A-Za-z0-9_]*)", re.M)
 IMPORT = re.compile(r"^import (Sable\.[A-Za-z0-9.]+)", re.M)
 
 
@@ -165,21 +171,12 @@ def changed_files(base: str | None) -> list[str]:
 
 
 class Index:
-    """The test classes of each project, with their source, and the library's imports."""
+    """The test files of tests/compiler, and the library's imports."""
 
     def __init__(self) -> None:
-        self.classes: dict[str, dict[str, str]] = {}   # project -> class -> source text
-        self.file_class: dict[str, tuple[str, str | None]] = {}
-        for project in PROJECTS:
-            found: dict[str, str] = {}
-            for path in sorted((ROOT / f"tests/Sable.{project}.Tests").glob("*.cs")):
-                text = path.read_text(encoding="utf-8", errors="replace")
-                names = [m.group(3) for m in TEST_CLASS.finditer(text) if m.group(3).endswith("Tests")]
-                rel = path.relative_to(ROOT).as_posix()  # as git names it, with / on Windows too
-                self.file_class[rel] = (project, names[0] if names else None)
-                for name in names:
-                    found[name] = found.get(name, "") + text
-            self.classes[project] = found
+        # 'codegen/native-tests.sb', as tools/compiler-tests.py names them.
+        self.tests: list[str] = sorted(path.relative_to(ROOT / TESTS).as_posix()
+                                       for path in (ROOT / TESTS).rglob("*.sb"))
         self.imports: dict[str, set[str]] = defaultdict(set)
         self.modules = sorted(p.name for p in (ROOT / "lib").iterdir() if p.is_dir() and p.name.startswith("Sable."))
         for module in self.modules:
@@ -198,24 +195,12 @@ class Index:
             frontier = nxt
         return found
 
-    def by_words(self, name: str, projects: list[str]) -> set[tuple[str, str]]:
+    def by_words(self, name: str, directories: list[str] | None = None) -> set[str]:
+        """The test files (of the directories, or all) whose name shares a word with `name`."""
         want = words(name)
-        return {(p, c) for p in projects for c in self.classes[p] if want & words(c)}
-
-    def naming(self, type_names: set[str], projects: list[str], limit: int = 6) -> tuple[set[tuple[str, str]], bool]:
-        """Classes whose source names one of the types, and whether the file is
-        central: a type named by more than `limit` classes says nothing about
-        which, so it is left out and the file is taken to reach them all."""
-        out: set[tuple[str, str]] = set()
-        central = False
-        for t in type_names:
-            pattern = re.compile(rf"\b{re.escape(t)}\b")
-            hits = {(p, c) for p in projects for c, text in self.classes[p].items() if pattern.search(text)}
-            if len(hits) > limit:
-                central = True
-            elif hits:
-                out |= hits
-        return out, central
+        return {t for t in self.tests
+                if (directories is None or t.split("/")[0] in directories)
+                and want & words(Path(t).stem)}
 
 
 def library_selection(base: str | None) -> dict[str, set[str]] | None:
@@ -223,12 +208,11 @@ def library_selection(base: str | None) -> dict[str, set[str]] | None:
     for the change since `base` (docs/05 §5.2.17), each with the changed files
     of lib/ and tests/lib/ that reached it; the compiler's and the runtime's
     files, inputs of every test there, are left to this script's own rules.
-    None when the driver is not built or the command fails."""
+    None when no compiler is built or the command fails."""
     base = base or default_base()
-    sable = next((p for p in (SABLE, SABLE.with_suffix(".exe")) if p.exists()), None)
-    if base is None or sable is None:
+    if base is None or not SABLE.exists():
         return None
-    result = subprocess.run([str(sable), "test", "--affected", base, "--list", "--json"],
+    result = subprocess.run([str(SABLE), "test", "--affected", base, "--list", "--json"],
                             cwd=ROOT / "lib", capture_output=True, text=True, encoding="utf-8")
     if result.returncode != 0:
         print(f"sable test --affected failed; using the library's imports instead:\n{result.stderr}", file=sys.stderr)
@@ -246,17 +230,18 @@ def library_selection(base: str | None) -> dict[str, set[str]] | None:
 
 class Plan:
     def __init__(self) -> None:
-        self.classes: dict[tuple[str, str], set[str]] = defaultdict(set)
-        self.projects: dict[str, set[str]] = defaultdict(set)     # whole projects
+        self.tests: dict[str, set[str]] = defaultdict(set)       # a file or a directory of tests/compiler
         self.modules: dict[str, set[str]] = defaultdict(set)
         self.importers: dict[str, set[str]] = defaultdict(set)   # default mode only
         self.docs: set[str] = set()
         self.coverage: set[str] = set()
         self.fmt = False
+        self.generated = False
         self.unmapped: list[str] = []
 
-    def add_class(self, project: str, name: str, why: str) -> None:
-        self.classes[(project, name)].add(why)
+    def add_test(self, test: str, why: str) -> None:
+        if (ROOT / TESTS / test).exists():
+            self.tests[test].add(why)
 
     def add_module(self, module: str, why: str) -> None:
         if (ROOT / "tests/lib" / module).is_dir():
@@ -281,54 +266,41 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
         if f.endswith(".sb"):
             plan.fmt = True
 
-        for prefix, targets in PATH_CLASSES:
+        for prefix, targets in PATH_TESTS:
             if f.startswith(prefix):
-                for project, name in targets:
-                    if name in index.classes[project]:
-                        plan.add_class(project, name, f)
+                for test in targets:
+                    plan.add_test(test, f)
                 mapped = True
+        if f.startswith(SYNTAX_SOURCES):
+            plan.generated = True
 
-        m = re.match(r"tests/Sable\.([A-Za-z]+)\.Tests/(.+\.cs)$", f)
-        if m and m.group(1) in PROJECTS:
-            project, cls = index.file_class.get(f, (m.group(1), None))
-            if cls:
-                plan.add_class(project, cls, f)
-            elif (ROOT / f).exists():
-                plan.projects[project].add(f"{f} (a helper: every class may use it)")
+        m = re.match(rf"{TESTS}/([a-z]+/.+)\.(sb|out)$", f)
+        if m:
+            plan.add_test(f"{m.group(1)}.sb", f)
             mapped = True
 
-        m = re.match(r"src/Sable\.([A-Za-z]+)/(.+)\.cs$", f)
+        m = re.match(r"compiler/src/(?:([A-Za-z]+)/)?(.+)\.sb$", f)
         if m:
-            source = ROOT / f
-            declared = set(TYPE_DECL.findall(source.read_text(encoding="utf-8", errors="replace"))) if source.exists() else set()
-            stem = path.stem.split(".")[0]
-            seen = DOWNSTREAM.get(m.group(1), PROJECTS)
-            named, central = index.naming(declared, seen)
-            # The file's own project's tests, and the classes named for it.
-            own = {"Syntax": "Syntax", "Symbols": "Symbols", "SIL": "SIL", "CodeGen": "CodeGen",
-                   "LanguageServer": "LanguageServer"}.get(m.group(1))
-            if central and own:
-                plan.projects[own].add(f"{f} (central: its types are used by most of the project's tests)")
-            for project, cls in (index.by_words(stem, seen)
-                                 | named
-                                 | {(p, t + "Tests") for p in seen for t in declared | {stem}
-                                    if t + "Tests" in index.classes[p]}):
-                plan.add_class(project, cls, f)
-            if m.group(1) in ("Syntax", "Symbols", "SIL", "CodeGen"):
-                for cls in COMPILER_SMOKE:
-                    plan.add_class("CodeGen", cls, f"{f} (a compiler change)")
-            if m.group(1) == "Driver":
-                plan.add_class("CodeGen", "CliTests", f)
+            layer = m.group(1) if m.group(1) in LAYERS else "Driver"
+            own = LAYERS[layer]
+            for directory in own:
+                plan.add_test(directory, f)
+            others = [d for d in sorted({d for ds in LAYERS.values() for d in ds}) if d not in own]
+            for test in index.by_words(path.stem, others):
+                plan.add_test(test, f)
+            if layer in ("Syntax", "Symbols", "SIL", "CodeGen"):
+                for test in COMPILER_SMOKE:
+                    plan.add_test(test, f"{f} (a compiler change)")
             mapped = True
 
         m = re.match(r"runtime/(.+)\.[ch]$", f)
         if m:
             name = re.sub(r"^platform_|_(posix|win32|wasi)$", "", m.group(1))
             name = re.sub(r"_(posix|win32|wasi)$", "", name)
-            for cls in RUNTIME_SMOKE:
-                plan.add_class("CodeGen", cls, f"{f} (a runtime change)")
-            for project, cls in index.by_words(name, ["CodeGen"]):
-                plan.add_class(project, cls, f)
+            for test in RUNTIME_SMOKE:
+                plan.add_test(test, f"{f} (a runtime change)")
+            for test in index.by_words(name, ["codegen"]):
+                plan.add_test(test, f)
             key = name.split("_")[0]
             for module in RUNTIME_MODULES.get(key, ["Sable.Core"]):
                 plan.add_module(module, f)
@@ -345,13 +317,14 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
             if module != "Sable.Core" and selection is None:
                 for other in index.importers(module):
                     plan.add_importer(other, f"{f} (it imports {module})")
-            for cls in LIBRARY_INTERFACE:
-                plan.add_class("CodeGen", cls, f"{f} (the library's interface)")
-            for project, cls in index.by_words(module.removeprefix("Sable."), ["CodeGen"]):
-                plan.add_class(project, cls, f)
+            for test in LIBRARY_INTERFACE:
+                plan.add_test(test, f"{f} (the library's interface)")
+            for test in index.by_words(module.removeprefix("Sable."), ["codegen"]):
+                plan.add_test(test, f)
             if "/generators/" in f:
-                for cls in ("GeneratorTests", "SourceGeneratorTests"):
-                    plan.add_class("CodeGen", cls, f)
+                for test in index.tests:
+                    if "generator" in test:
+                        plan.add_test(test, f)
             mapped = True
 
         m = re.match(r"tests/lib/(Sable\.[A-Za-z0-9.]+?)/", f)
@@ -366,10 +339,10 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
     for module in list(plan.importers):
         if module in plan.modules:
             del plan.importers[module]
-    # A class named twice by a whole-project run needs no run of its own.
-    for (project, cls) in list(plan.classes):
-        if project in plan.projects:
-            del plan.classes[(project, cls)]
+    # A file in a directory the plan runs whole needs no run of its own.
+    for test in list(plan.tests):
+        if "/" in test and test.split("/")[0] in plan.tests:
+            del plan.tests[test]
     return plan
 
 
@@ -377,19 +350,12 @@ def show(plan: Plan, modes: list[str]) -> None:
     def section(title: str) -> None:
         print(f"\n{title}")
 
-    if plan.projects:
-        section("Whole test projects:")
-        for project, why in sorted(plan.projects.items()):
-            print(f"  Sable.{project}.Tests   <- {sorted(why)[0]}")
-    by_project: dict[str, list[tuple[str, set[str]]]] = defaultdict(list)
-    for (project, cls), why in plan.classes.items():
-        by_project[project].append((cls, why))
-    for project in PROJECTS:
-        if by_project[project]:
-            section(f"Sable.{project}.Tests classes:")
-            for cls, why in sorted(by_project[project]):
-                more = f" (+{len(why) - 1} more)" if len(why) > 1 else ""
-                print(f"  {cls:<36} <- {sorted(why)[0]}{more}")
+    if plan.tests:
+        section(f"Compiler tests ({TESTS}, by tools/compiler-tests.py):")
+        for test, why in sorted(plan.tests.items()):
+            more = f" (+{len(why) - 1} more)" if len(why) > 1 else ""
+            name = f"{test}/" if "/" not in test else test
+            print(f"  {name:<40} <- {sorted(why)[0]}{more}")
     if plan.modules:
         section(f"Library tests ({', '.join(modes)}):")
         for module, why in sorted(plan.modules.items()):
@@ -403,6 +369,8 @@ def show(plan: Plan, modes: list[str]) -> None:
         section("Doc examples:  " + " ".join(sorted(plan.docs)))
     if plan.coverage:
         section("Coverage:      " + " ".join(sorted(plan.coverage)))
+    if plan.generated:
+        section("Generated:     sable run tools/syntax/generate.sb -- --check")
     if plan.fmt:
         section("Formatting:    sable fmt --check")
     if plan.unmapped:
@@ -411,13 +379,7 @@ def show(plan: Plan, modes: list[str]) -> None:
             print(f"  {line}")
 
 
-def filter_for(project: str, classes: list[str]) -> str:
-    # 'Name.' so that one class's name is never taken for the start of another's.
-    names = "|".join(f"FullyQualifiedName~Sable.{project}.Tests.{c}." for c in sorted(classes))
-    return f"({names})&{EXCLUDE}"
-
-
-def run(plan: Plan, modes: list[str], native: bool) -> int:
+def run(plan: Plan, modes: list[str]) -> int:
     results: list[tuple[str, bool]] = []
 
     def step(label: str, cmd: list[str], env: dict[str, str] | None = None) -> bool:
@@ -427,20 +389,13 @@ def run(plan: Plan, modes: list[str], native: bool) -> int:
         results.append((label, ok))
         return ok
 
-    if not step("build", ["dotnet", "build", "Sable.slnx", "-m:2", "-v", "quiet", "--nologo"]):
+    if not SABLE.exists() and not SABLE.with_suffix(".exe").exists():
+        print(f"no compiler at {SABLE}: build it in compiler/ (`sable build`), or set SABLE", file=sys.stderr)
         return 1
-    for project in sorted(plan.projects):
-        step(f"Sable.{project}.Tests", ["dotnet", "test", f"tests/Sable.{project}.Tests", "--no-build",
-                                         "--filter", EXCLUDE])
-    by_project: dict[str, list[str]] = defaultdict(list)
-    for project, cls in plan.classes:
-        by_project[project].append(cls)
-    for project in PROJECTS:
-        if by_project[project]:
-            env = {"SABLE_TEST_NATIVE": "all"} if native and project == "CodeGen" else None
-            step(f"Sable.{project}.Tests: {len(by_project[project])} classes",
-                 ["dotnet", "test", f"tests/Sable.{project}.Tests", "--no-build",
-                  "--filter", filter_for(project, by_project[project])], env)
+    if plan.tests:
+        tests = [f"{TESTS}/{test}" for test in sorted(plan.tests)]
+        step(f"compiler tests: {len(tests)} files or directories",
+             [sys.executable, "-I", "tools/compiler-tests.py", "--sable", str(SABLE), *tests])
     for module in sorted(plan.modules):
         for mode in modes:
             step(f"{module} ({mode})", [str(SABLE), "test", f"tests/lib/{module}"], MODES[mode])
@@ -450,8 +405,10 @@ def run(plan: Plan, modes: list[str], native: bool) -> int:
         step(f"{module} doc examples", [str(SABLE), "test", "--doc", f"lib/{module}"])
     if plan.coverage:
         step("coverage", ["tools/stdlib-coverage.sh", *sorted(plan.coverage)], {"SABLE": str(SABLE)})
+    if plan.generated:
+        step("the syntax's generated files", [str(SABLE), "run", "tools/syntax/generate.sb", "--", "--check"])
     if plan.fmt:
-        step("formatting", [str(SABLE), "fmt", "--check", "lib", "tests/lib", "examples", "tools/fuzz"])
+        step("formatting", [str(SABLE), "fmt", "--check", "lib", "tests/lib", "examples", "tools/fuzz", "compiler/src"])
 
     print("\nSummary:")
     for label, ok in results:
@@ -464,9 +421,8 @@ def main() -> int:
     parser.add_argument("--base", help="what the change is measured from (default: merge base with origin/master)")
     parser.add_argument("--files", nargs="+", help="these files instead of the branch's change")
     parser.add_argument("--run", action="store_true", help="run the plan")
-    parser.add_argument("--native", action="store_true", help="CodeGen tests built natively too")
-    parser.add_argument("--modes", default="default,unspecialised,shared",
-                        help="library test modes, comma-separated: default, unspecialised, shared")
+    parser.add_argument("--modes", default="default,unspecialised",
+                        help="library test modes, comma-separated: default, unspecialised")
     args = parser.parse_args()
 
     modes = [m for m in args.modes.split(",") if m]
@@ -483,7 +439,7 @@ def main() -> int:
     plan = plan_for(files, Index(), selection)
     print(f"{len(files)} changed file(s).", end="")
     show(plan, modes)
-    return run(plan, modes, args.native) if args.run else 0
+    return run(plan, modes) if args.run else 0
 
 
 if __name__ == "__main__":

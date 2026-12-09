@@ -1,0 +1,580 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/DerivedBodies.Serialize.cs: a derived Serializable
+// conformance's two members, as bound trees: 'encode(to:)', which writes
+// the value to an Encoder through each field's own 'encode', and 'static
+// decode(from:)', which reads it back through each field type's own
+// 'decode' — calls to the requirement, found for each field's type when
+// SIL lowering knows it, as a derived hash finds each field's
+// 'hash(into:)'.
+//
+// A struct is an object of its fields, under their keys (SerializeOptions);
+// an enum, its case's name; a '@flags' enum, the integer it is, any set of
+// its bits read back. A union's case is tagged as the type asks: by
+// default as '{"Case": payload}', a case that carries nothing as its bare
+// name; untagged, it is the payload alone, or null, read back as the first
+// case it decodes as. Nothing here knows the format: the members are
+// generic over it, and call the requirements of Encoder and Decoder. A
+// payload of one value without a label is that value; one of labelled
+// values, an object; one of several values without labels, an array.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension DerivedBodies {
+    var encoderType: NamedTypeSymbol => compilation.serializeType("Encoder")!
+
+    var decoderType: NamedTypeSymbol => compilation.serializeType("Decoder")!
+
+    fn serializeRequirement(_ name: String) -> FunctionSymbol {
+        return DerivedBodies.memberOf(compilation.serializeType("Serializable")!, name)
+    }
+
+    static fn memberOf(_ type: NamedTypeSymbol, _ name: String) -> FunctionSymbol {
+        for member in type.members(named: name) {
+            if let function = member as? FunctionSymbol {
+                return function
+            }
+        }
+
+        fatalError("'\(type.name)' has no function '\(name)'")
+    }
+
+    /// The member's own 'E: Encoder' or 'D: Decoder': the format, whatever it is.
+    var format: TypeParameterSymbol => function.typeParameters[0]
+
+    fn encoderParameter() -> BoundExpression {
+        return BoundParameterAccess(at, function.parameters[0], narrowed: format)
+    }
+
+    fn decoderParameter() -> BoundExpression {
+        return BoundParameterAccess(at, function.parameters[0], narrowed: format)
+    }
+
+    /// A call to a requirement of Encoder's or Decoder's, on a value of the
+    /// format's type, which is its Self.
+    fn call(_ receiver: BoundExpression, _ proto: NamedTypeSymbol, _ name: String, _ arguments: BoundExpression[>..] = []) -> BoundExpression {
+        let called = DerivedBodies.memberOf(proto, name)
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        map[proto.selfTypeParameter!] = receiver.type
+        let substitution = TypeSubstitution(map)
+        let made = BoundCall(at, receiver, called, arguments, type: substitution.apply(called.returnType))
+        made.substitution = substitution
+        return made
+    }
+
+    /// A call to Serializable's generic requirement, for the format this
+    /// member is called with.
+    fn callRequirement(_ receiver: BoundExpression, _ name: String, _ argument: BoundExpression, _ result: TypeSymbol) -> BoundExpression {
+        let wanted = serializeRequirement(name)
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        map[compilation.serializeType("Serializable")!.selfTypeParameter!] = receiver.type
+        map[wanted.typeParameters[0]] = format
+        let substitution = TypeSubstitution(map)
+        let made = BoundCall(at, receiver, wanted, [argument], type: result)
+        made.substitution = substitution
+        return made
+    }
+
+    fn property(_ receiver: BoundExpression, _ name: String) -> BoundExpression {
+        var found: FieldSymbol? = none
+        for member in decoderType.members(named: name) {
+            if let each = member as? FieldSymbol {
+                found = each
+                break
+            }
+        }
+
+        return BoundFieldAccess(at, receiver, found!, type: core.bool)
+    }
+
+    /// 'try expression' (the C#'s Try).
+    fn tried(_ expression: BoundExpression) -> BoundExpression {
+        return BoundTry(at, expression.type, expression, .Propagate, none)
+    }
+
+    fn statement(_ expression: BoundExpression) -> BoundStatement {
+        return BoundExpressionStatement(at, expression)
+    }
+
+    // ---- Writing -------------------------------------------------------------
+
+    fn write(_ encoderMember: String, _ arguments: BoundExpression[>..] = []) -> BoundStatement {
+        let made = call(encoderParameter(), encoderType, encoderMember, arguments)
+        return statement(DerivedBodies.memberOf(encoderType, encoderMember).thrownType == none ? made : tried(made))
+    }
+
+    /// 'try value.encode(to: encoder)', through the requirement.
+    fn encodeValue(_ value: BoundExpression) -> BoundStatement {
+        return statement(tried(callRequirement(value, "encode", encoderParameter(), core.void)))
+    }
+
+    /// How many values follow, as 'Int?': none when that is known only as
+    /// they are written.
+    fn count(_ count: Int?) -> BoundExpression {
+        let number = OptionalTypeSymbol(core.int)
+        if let known = count {
+            return BoundConversion(at, number, literal(known), .OptionalWrap)
+        }
+
+        return BoundLiteral(at, number, none)
+    }
+
+    fn beginStruct(_ name: String, _ count: Int?) -> BoundStatement {
+        return write("beginStruct", [literal(name), self.count(count)])
+    }
+
+    fn encode(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundStatement[>..]? {
+        let options = SerializeOptions.of(type)
+        if type.isFlags {
+            return [encodeValue(raw(type, BoundSelfAccess(at, selfType)))]
+        }
+
+        if type.typeKind == .Enum {
+            var arms: BoundMatchArm[>..] = []
+            for c in DerivedBodies.enumCases(type) {
+                arms.append(BoundMatchArm(
+                    at,
+                    [BoundEnumCasePattern(at, selfType, c)],
+                    none,
+                    BoundBlock(at, [], [write("encodeUnitCase", [literal(options.memberOf(c, c.name).key), literal(type.name)])])
+                ))
+            }
+
+            return [statement(BoundMatch(at, core.void, BoundSelfAccess(at, selfType), arms))]
+        }
+
+        if type.typeKind == .Union {
+            var arms: BoundMatchArm[>..] = []
+            for unionCase in DerivedBodies.cases(type) {
+                let (pattern, locals) = bind(selfType, unionCase, "a")
+                let name = options.memberOf(unionCase, unionCase.name).key
+                var body: BoundStatement[>..] = []
+                if options.untagged {
+                    if unionCase.hasPayload {
+                        body.append(contentsOf: encodePayload(unionCase, locals))
+                    } else {
+                        body.append(write("encodeNull"))
+                    }
+                } else if let tag = options.tag {
+                    var beside = locals.count
+                    if options.content != none {
+                        beside = unionCase.hasPayload ? 1 : 0
+                    }
+
+                    body.append(beginStruct(type.name, 1 + beside))
+                    body.append(write("encodeField", [literal(tag)]))
+                    body.append(write("encodeString", [literal(name)]))
+                    if let content = options.content {
+                        if unionCase.hasPayload {
+                            body.append(write("encodeField", [literal(content)]))
+                            body.append(contentsOf: encodePayload(unionCase, locals))
+                        }
+                    } else {
+                        body.append(contentsOf: encodeLabelled(unionCase, locals))
+                    }
+
+                    body.append(write("endStruct"))
+                } else if !unionCase.hasPayload {
+                    body.append(write("encodeUnitCase", [literal(name), literal(type.name)]))
+                } else {
+                    body.append(write("beginCase", [literal(name), literal(type.name)]))
+                    body.append(contentsOf: encodePayload(unionCase, locals))
+                    body.append(write("endCase"))
+                }
+
+                arms.append(BoundMatchArm(at, [pattern], none, BoundBlock(at, [], body)))
+            }
+
+            return [statement(BoundMatch(at, core.void, BoundSelfAccess(at, selfType), arms))]
+        }
+
+        var fields: (FieldSymbol, SerializeMember)[>..] = []
+        var flattens = false
+        for stored in DerivedConformance.storedFields(type) {
+            let member = options.memberOf(stored, stored.name)
+            if !member.skip {
+                fields.append((stored, member))
+                flattens = flattens || member.flatten
+            }
+        }
+
+        var statements: BoundStatement[>..] = [beginStruct(type.name, flattens ? none : fields.count)]
+        for (stored, member) in fields {
+            statements.append(member.flatten ? write("flattenNext") : write("encodeField", [literal(member.key)]))
+            statements.append(encodeValue(fieldAccess(BoundSelfAccess(at, selfType), stored)))
+        }
+
+        statements.append(write("endStruct"))
+        return statements
+    }
+
+    fn encodeLabelled(_ unionCase: UnionCaseSymbol, _ locals: LocalSymbol[>..]) -> BoundStatement[>..] {
+        var statements: BoundStatement[>..] = []
+        for k in 0..<locals.count {
+            statements.append(write("encodeField", [literal(unionCase.payload[k].label!)]))
+            statements.append(encodeValue(local(locals[k])))
+        }
+
+        return statements
+    }
+
+    /// A case's payload: its one value, a struct of its labelled values, or
+    /// a sequence of several.
+    fn encodePayload(_ unionCase: UnionCaseSymbol, _ locals: LocalSymbol[>..]) -> BoundStatement[>..] {
+        if locals.count == 1 && unionCase.payload[0].label == none {
+            return [encodeValue(local(locals[0]))]
+        }
+
+        if !unionCase.payload.contains(where: { $0.label == none }) {
+            var statements: BoundStatement[>..] = [beginStruct(unionCase.name, locals.count)]
+            statements.append(contentsOf: encodeLabelled(unionCase, locals))
+            statements.append(write("endStruct"))
+            return statements
+        }
+
+        var statements: BoundStatement[>..] = [write("beginSequence", [count(locals.count)])]
+        for each in locals {
+            statements.append(encodeValue(local(each)))
+        }
+
+        statements.append(write("endSequence"))
+        return statements
+    }
+
+    // ---- Reading -------------------------------------------------------------
+
+    /// 'try T.decode(from: decoder)', through the requirement.
+    fn decodeValue(_ type: TypeSymbol, _ decoder: BoundExpression) -> BoundExpression {
+        return tried(callRequirement(BoundTypeExpression(at, type), "decode", decoder, type))
+    }
+
+    fn fieldOf(_ decoder: BoundExpression, _ key: String) -> BoundExpression {
+        return call(decoder, decoderType, "field", [literal(key)])
+    }
+
+    fn stringPattern(_ key: String) -> BoundPattern {
+        return BoundLiteralPattern(at, core.string, LiteralValue.Token(SyntaxValue.Text(key)), false)
+    }
+
+    fn decode(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundStatement[>..]? {
+        let options = SerializeOptions.of(type)
+        let substitution = TypeSubstitution.forType(selfType)
+        fn caseName() -> BoundExpression {
+            return tried(call(decoderParameter(), decoderType, "caseName"))
+        }
+
+        fn casePayload() -> BoundExpression {
+            return call(decoderParameter(), decoderType, "casePayload")
+        }
+
+        // Any set of the bits is a value of a '@flags' enum's.
+        if type.isFlags {
+            return [BoundReturn(at, BoundConversion(at, selfType, decodeValue(compilation.enumRawType(type), decoderParameter()), .Explicit))]
+        }
+
+        if type.typeKind == .Enum {
+            var arms: BoundMatchArm[>..] = []
+            for c in DerivedBodies.enumCases(type) {
+                arms.append(BoundMatchArm(
+                    at,
+                    [stringPattern(options.memberOf(c, c.name).key)],
+                    none,
+                    BoundBlock(at, [], [BoundReturn(at, BoundLiteral(at, selfType, LiteralValue.Token(SyntaxValue.Text(c.name))))])
+                ))
+            }
+
+            arms.append(BoundMatchArm(at, [], none, BoundBlock(at, [], [])))
+            return [
+                // A case with a payload is no enum's.
+                BoundIf(
+                    at,
+                    property(casePayload(), "isMissing"),
+                    statement(BoundMatch(at, core.void, caseName(), arms)),
+                    BoundThrow(at, call(decoderParameter(), decoderType, "mismatch", [literal("a case's name")]))
+                ),
+                BoundThrow(at, call(decoderParameter(), decoderType, "unknownCase", [caseName()])),
+            ]
+        }
+
+        if type.typeKind == .Union && options.untagged {
+            return decodeUntagged(type, selfType, substitution)
+        }
+
+        if type.typeKind == .Union {
+            var statements: BoundStatement[>..] = []
+            fn tag() -> BoundExpression {
+                if let key = options.tag {
+                    return tried(call(fieldOf(decoderParameter(), key), decoderType, "decodeString"))
+                }
+
+                return caseName()
+            }
+
+            let beside = options.tag != none && options.content == none
+            if options.tag != none {
+                statements.append(statement(tried(call(decoderParameter(), decoderType, "beginStruct", [literal(type.name)]))))
+            }
+
+            var arms: BoundMatchArm[>..] = []
+            for unionCase in DerivedBodies.cases(type) {
+                var payload: BoundExpression? = none
+                if beside {
+                    payload = decoderParameter()
+                } else if let content = options.content {
+                    payload = fieldOf(decoderParameter(), content)
+                } else {
+                    payload = casePayload()
+                }
+
+                arms.append(BoundMatchArm(
+                    at,
+                    [stringPattern(options.memberOf(unionCase, unionCase.name).key)],
+                    none,
+                    decodeCase(selfType, unionCase, payload!, beside, substitution)
+                ))
+            }
+
+            arms.append(BoundMatchArm(at, [], none, BoundBlock(at, [], [])))
+            statements.append(statement(BoundMatch(at, core.void, tag(), arms)))
+            statements.append(BoundThrow(at, call(decoderParameter(), decoderType, "unknownCase", [tag()])))
+            return statements
+        }
+
+        var fields: BoundRecordField[>..] = []
+        for stored in DerivedConformance.storedFields(type) {
+            let fieldType = substitution.apply(stored.type)
+            let member = options.memberOf(stored, stored.name)
+            var initial: BoundExpression? = none
+            if member.skip || member.defaulted {
+                initial = self.initial(stored, fieldType)
+                if initial == none {
+                    return none
+                }
+            }
+
+            // What is flattened sees what is there but the keys the rest of
+            // the struct takes: a map has what is left over.
+            if member.flatten {
+                var taken: BoundExpression[>..] = []
+                for key in SerializeOptions.keys(type, substitution, stored) {
+                    taken.append(literal(key))
+                }
+
+                let keys = BoundArray(at, ArrayTypeSymbol(core.string, .Grow), taken)
+                fields.append(BoundRecordField(stored, decodeValue(fieldType, call(decoderParameter(), decoderType, "excluding", [keys]))))
+                continue
+            }
+
+            let read = decodeValue(fieldType, fieldOf(decoderParameter(), member.key))
+            var value = read
+            if let given = initial {
+                if member.skip {
+                    value = given
+                } else {
+                    value = BoundConditional(at, fieldType, call(decoderParameter(), decoderType, "hasField", [literal(member.key)]), read, given)
+                }
+            }
+
+            fields.append(BoundRecordField(stored, value))
+        }
+
+        return [
+            statement(tried(call(decoderParameter(), decoderType, "beginStruct", [literal(type.name)]))),
+            BoundReturn(at, BoundRecordExpression(at, selfType, fields)),
+        ]
+    }
+
+    /// A case read from where its payload is, and returned: its one value, a
+    /// struct's fields — already begun, when they are beside the tag — or a
+    /// sequence's elements.
+    fn decodeCase(_ selfType: NamedTypeSymbol, _ unionCase: UnionCaseSymbol, _ payload: BoundExpression, _ beside: Bool, _ substitution: TypeSubstitution) -> BoundBlock {
+        if !unionCase.hasPayload {
+            return BoundBlock(at, [], [BoundReturn(at, BoundUnionCaseConstruction(at, selfType, unionCase, []))])
+        }
+
+        let payloadType = payload.type
+        let from = LocalSymbol("$payload", function, none, false)
+        from.typeResolver = { payloadType }
+        var statements: BoundStatement[>..] = [BoundLocalDeclaration(at, from, payload)]
+        let labelled = !unionCase.payload.contains(where: { $0.label == none })
+        let single = unionCase.payload.count == 1 && !labelled
+        if labelled && !beside {
+            statements.append(statement(tried(call(local(from), decoderType, "beginStruct", [literal(unionCase.name)]))))
+        }
+
+        var arguments: BoundExpression[>..] = []
+        for k in 0..<unionCase.payload.count {
+            let part = unionCase.payload[k]
+            var source: BoundExpression = local(from)
+            if !single {
+                source = labelled ? fieldOf(local(from), part.label!) : call(local(from), decoderType, "element", [literal(k)])
+            }
+
+            arguments.append(decodeValue(substitution.apply(part.type), source))
+        }
+
+        statements.append(BoundReturn(at, BoundUnionCaseConstruction(at, selfType, unionCase, arguments)))
+        return BoundBlock(at, [from], statements)
+    }
+
+    /// An untagged union: each case in order, the first whose payload
+    /// decodes — one that carries nothing, from null.
+    fn decodeUntagged(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol, _ substitution: TypeSubstitution) -> BoundStatement[>..] {
+        let error = compilation.serializeType("SerializeError")!
+        var statements: BoundStatement[>..] = []
+        for unionCase in DerivedBodies.cases(type) {
+            let body = decodeCase(selfType, unionCase, decoderParameter(), false, substitution)
+            if !unionCase.hasPayload {
+                statements.append(BoundIf(at, property(decoderParameter(), "isNull"), body, none))
+                continue
+            }
+
+            // What a case that fails read is not read: exact() still
+            // refuses a member only it took.
+            let mark = LocalSymbol("$mark", function, none, false)
+            let intType = core.int
+            mark.typeResolver = { intType }
+            let rollBack = statement(call(decoderParameter(), decoderType, "rollBack", [local(mark)]))
+            let caught = LocalSymbol("$error", function, none, false)
+            caught.typeResolver = { error }
+            statements.append(BoundBlock(at, [mark], [
+                BoundLocalDeclaration(at, mark, call(decoderParameter(), decoderType, "checkpoint")),
+                BoundDo(at, body, [BoundCatch(at, none, none, BoundBlock(at, [], [rollBack]), caught)]),
+            ]))
+        }
+
+        statements.append(BoundThrow(at, call(decoderParameter(), decoderType, "mismatch", [literal("a case of \(type.name)")])))
+        return statements
+    }
+
+    // ---- Describing ----------------------------------------------------------
+
+    var describerType: NamedTypeSymbol => compilation.serializeType("Describer")!
+
+    fn describerParameter() -> BoundExpression {
+        return BoundParameterAccess(at, function.parameters[0], narrowed: format)
+    }
+
+    /// A call of the Describer's, as a statement.
+    fn say(_ member: String, _ arguments: BoundExpression[>..] = []) -> BoundStatement {
+        return statement(call(describerParameter(), describerType, member, arguments))
+    }
+
+    /// 'T.describe(to: describer)', through the requirement.
+    fn describeType(_ type: TypeSymbol) -> BoundStatement {
+        return statement(callRequirement(BoundTypeExpression(at, type), "describe", describerParameter(), core.void))
+    }
+
+    fn optionalString(_ text: String?) -> BoundExpression {
+        let optional = OptionalTypeSymbol(core.string)
+        if let known = text {
+            return BoundConversion(at, optional, literal(known), .OptionalWrap)
+        }
+
+        return BoundLiteral(at, optional, none)
+    }
+
+    /// 'describe(to:)': what 'encode' writes, said of the type rather than
+    /// of a value — an enum its names, a struct its fields (each required
+    /// unless it is read with a default: an optional, or one 'defaulted'), a
+    /// union its cases as they are tagged. A struct or a union the
+    /// describer already has is not described again.
+    fn describe(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundStatement[>..]? {
+        let options = SerializeOptions.of(type)
+        let substitution = TypeSubstitution.forType(selfType)
+        let generic = literal(type.isGenericDefinition)
+        if type.isFlags {
+            return [describeType(compilation.enumRawType(type))]
+        }
+
+        if type.typeKind == .Enum {
+            var names: BoundExpression[>..] = []
+            for c in DerivedBodies.enumCases(type) {
+                names.append(literal(options.memberOf(c, c.name).key))
+            }
+
+            return [say("describeEnum", [literal(type.name), BoundArray(at, ArrayTypeSymbol(core.string, .Grow), names)])]
+        }
+
+        var body: BoundStatement[>..] = []
+        var begin: BoundExpression? = none
+        if type.typeKind == .Union {
+            begin = call(describerParameter(), describerType, "beginUnion", [literal(type.name), generic, optionalString(options.tag), optionalString(options.content), literal(options.untagged)])
+            for unionCase in DerivedBodies.cases(type) {
+                let name = options.memberOf(unionCase, unionCase.name).key
+                if !unionCase.hasPayload {
+                    body.append(say("describeUnitCase", [literal(name)]))
+                    continue
+                }
+
+                body.append(say("beginCase", [literal(name)]))
+                body.append(contentsOf: describePayload(unionCase, substitution))
+                body.append(say("endCase"))
+            }
+
+            body.append(say("endUnion"))
+        } else {
+            begin = call(describerParameter(), describerType, "beginStruct", [optionalString(type.name), generic])
+            for stored in DerivedConformance.storedFields(type) {
+                let member = options.memberOf(stored, stored.name)
+                if member.skip {
+                    continue
+                }
+
+                let fieldType = substitution.apply(stored.type)
+                body.append(member.flatten ? say("flattenNext") : say("describeField", [literal(member.key), literal(!member.defaulted && !(fieldType is OptionalTypeSymbol))]))
+                body.append(describeType(fieldType))
+            }
+
+            body.append(say("endStruct"))
+        }
+
+        return [BoundIf(at, begin!, BoundBlock(at, [], body), none)]
+    }
+
+    /// A case's payload: its one value, a struct of its labelled values, or
+    /// a tuple of several.
+    fn describePayload(_ unionCase: UnionCaseSymbol, _ substitution: TypeSubstitution) -> BoundStatement[>..] {
+        if unionCase.payload.count == 1 && unionCase.payload[0].label == none {
+            return [describeType(substitution.apply(unionCase.payload[0].type))]
+        }
+
+        var statements: BoundStatement[>..] = []
+        let labelled = !unionCase.payload.contains(where: { $0.label == none })
+        if labelled {
+            // A struct of no name is always described.
+            statements.append(statement(call(describerParameter(), describerType, "beginStruct", [optionalString(none), literal(false)])))
+            for part in unionCase.payload {
+                let partType = substitution.apply(part.type)
+                statements.append(say("describeField", [literal(part.label!), literal(!(partType is OptionalTypeSymbol))]))
+                statements.append(describeType(partType))
+            }
+
+            statements.append(say("endStruct"))
+            return statements
+        }
+
+        statements.append(say("beginTuple", [literal(unionCase.payload.count)]))
+        for part in unionCase.payload {
+            statements.append(describeType(substitution.apply(part.type)))
+        }
+
+        statements.append(say("endTuple"))
+        return statements
+    }
+
+    /// A field's initial value, as its declaration gives it; an optional's, none.
+    fn initial(_ stored: FieldSymbol, _ type: TypeSymbol) -> BoundExpression? {
+        if stored.hasInitializer {
+            return compilation.bindFieldDefault(stored, type)
+        }
+
+        if type is OptionalTypeSymbol {
+            return BoundLiteral(at, type, none)
+        }
+
+        return none
+    }
+}

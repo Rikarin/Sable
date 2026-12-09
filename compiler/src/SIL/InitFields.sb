@@ -1,0 +1,86 @@
+module Compiler.SIL
+
+// src/Sable.SIL/InitFields.cs: the first store to each field of an object
+// just made initialises it.
+
+import Sable.Collections
+
+/// The first store to each field of an object just made initialises it:
+/// there is no value there to destroy, and the object, which nothing else
+/// has seen, is not shared with another task.
+///
+/// An initialiser's stores are lowered as assignments, which share the
+/// value if the object is shared (AsyncLowering): it cannot tell who else
+/// has the object. Once it is inlined after the 'alloc_ref' it can be
+/// told. From the allocation to the end of its block, for as long as the
+/// object is used only for its fields' addresses, a store is
+/// 'StoreInst.intoFresh', and a field's first a 'store [init]'.
+///
+/// A value already stored there may be read, and the rest of the object
+/// still holds nothing (it is made empty), so what runs if the object is
+/// dropped part-way is unchanged.
+public final class InitFields: SilPass {
+    public init() { }
+
+    public var name: String => "init-fields"
+
+    public fn run(_ function: SilFunction) {
+        for block in function.blocks {
+            var i = 0
+            while i < block.instructions.count {
+                // Not one whose field holds a type parameter's value where it
+                // is, as unspecialised code lays it out at run time; a box of
+                // a closure that takes such values is laid out as any is (#519).
+                if let alloc = block.instructions[i] as? AllocRefInst, !alloc.classType.isCoroutineFrame, !alloc.classType.fields.contains(where: { SilType.isIndirect($0.type) }) {
+                    InitFields.initialise(block, i, alloc)
+                }
+
+                i += 1
+            }
+        }
+    }
+
+    static fn initialise(_ block: SilBlock, _ made: Int, _ alloc: AllocRefInst) {
+        // The object, seen as one of its superclasses too, and the fields
+        // whose addresses have been taken.
+        var objects = Set<SilValue>()
+        _ = objects.insert(alloc)
+        var addresses: Dictionary<SilValue, Int> = [:]
+        var written = Set<Int>()
+        var i = made + 1
+        while i < block.instructions.count {
+            let instruction = block.instructions[i]
+            if let upcast = instruction as? UpcastInst, objects.contains(upcast.value) {
+                _ = objects.insert(upcast)
+            } else if let element = instruction as? RefElementAddrInst, objects.contains(element.reference) {
+                addresses[element] = element.fieldIndex
+            } else if let store = instruction as? StoreInst, let stored = addresses[store.address], !objects.contains(store.value) {
+                let kind = written.insert(stored) ? StoreKind.Init : store.kind
+                let fresh = StoreInst(store.value, store.address, kind)
+                fresh.block = block
+                fresh.location = store.location
+                fresh.intoFresh = true
+                block.instructions[i] = fresh
+            } else if let check = instruction as? BuiltinInst, check.name == "access_check_read" || check.name == "access_check_modify", addresses[check.operands[0]] != none {
+                // No access is in progress to an object nothing else has.
+                _ = block.instructions.remove(at: i)
+                continue
+            } else if let load = instruction as? LoadInst, load.kind != .Take, addresses[load.address] != none {
+                // A field read: the object is not used as a whole.
+            } else {
+                for operand in instruction.operands {
+                    if objects.contains(operand) {
+                        return
+                    }
+
+                    // Given to something that may write it.
+                    if let given = addresses[operand] {
+                        _ = written.insert(given)
+                    }
+                }
+            }
+
+            i += 1
+        }
+    }
+}

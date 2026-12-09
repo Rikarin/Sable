@@ -1,0 +1,761 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilModel.cs, its third part: blocks, functions and the
+// module.
+//
+// A block is equal only to itself, and hashed by a number of its own, as a
+// value is (SilInstructions.sb). The C#'s ordinal string dictionaries are
+// Dictionary<String, …> and its SortedDictionary<string, …> with
+// StringComparer.Ordinal a SortedDictionary: Sable's strings compare by
+// their UTF-8 bytes, which orders them as their scalars, where .NET's
+// ordinal order is by UTF-16 code unit — the two differ only between a
+// scalar past U+FFFF and one in U+E000…U+FFFF.
+//
+// The witness tables are kept by their conformer's text and their
+// protocol, which the C# keys by a pair: here one string, the two joined
+// by U+0000, which neither holds.
+//
+// Renamed from the C#, for keywords: SilFunction.Module is 'owningModule',
+// SilBlock.Outcome's Decision and Outcome 'decision' and 'outcome'.
+
+import Sable.Collections
+
+/// A block of a function: its arguments, then its instructions, the last
+/// of which ends it.
+public final class SilBlock: Hashable {
+    /// How many have been made: any thread may make one.
+    static let made: Atomic<Int> = Atomic(0)
+
+    /// The order it was made in, which keys it in a table.
+    public let serial: Int
+
+    public unowned let function: SilFunction
+    public var arguments: SilArgument[>..] = []
+    public var instructions: SilInstruction[>..] = []
+
+    /// For branch coverage, the outcome of a decision that entering this
+    /// block means — a block that only that outcome's edges enter — or
+    /// none. Set only when lowering marks decisions (SilDecision).
+    public var outcome: (decision: SilDecision, outcome: Int)? = none
+
+    public init(_ function: SilFunction) {
+        serial = SilBlock.made.add(1, ordering: .Relaxed) + 1
+        self.function = function
+    }
+
+    public operator == (lhs: SilBlock, rhs: SilBlock) -> Bool {
+        return lhs === rhs
+    }
+
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(serial)
+    }
+
+    public var terminator: SilInstruction? {
+        get {
+            if let last = instructions.last, last.isTerminator {
+                return last
+            }
+
+            return none
+        }
+    }
+
+    public var successors: SilBlock[>..] {
+        get {
+            guard let last = terminator else {
+                return []
+            }
+
+            if let branch = last as? BranchInst {
+                return [branch.target]
+            }
+
+            if let conditional = last as? CondBranchInst {
+                return [conditional.whenTrue, conditional.whenFalse]
+            }
+
+            if let switchEnum = last as? SwitchEnumInst {
+                var all: SilBlock[>..] = []
+                for c in switchEnum.cases {
+                    all.append(c.target)
+                }
+
+                if let fallback = switchEnum.defaultTarget {
+                    all.append(fallback)
+                }
+
+                return all
+            }
+
+            if let tryApply = last as? TryApplyInst {
+                return [tryApply.normal, tryApply.error]
+            }
+
+            return []
+        }
+    }
+
+    public fn addArgument(_ type: SilType, guaranteed: Bool = false) -> SilArgument {
+        let argument = SilArgument(self, type, guaranteed: guaranteed)
+        arguments.append(argument)
+        return argument
+    }
+
+    public fn append<T: SilInstruction>(_ instruction: T) -> T {
+        let appended = instruction as SilInstruction
+        appended.block = self
+        instructions.append(appended)
+        return instruction
+    }
+}
+
+/// A decision in the source — an 'if''s condition, a 'match', the left side
+/// of '&&' — and the outcomes it can have, for branch coverage: lowering,
+/// asked to, marks the blocks that stand for each outcome
+/// (SilBlock.outcome), and coverage counts them.
+///
+/// 'at': where it is written, the keyword or operator that makes it.
+/// 'kind': what it is, as written: 'if', '&&', 'match'. 'outcomes': a name
+/// for each outcome, 'true' and 'false', a match's arms.
+public final class SilDecision {
+    public let at: SilLocation
+    public let kind: String
+    public let outcomes: String[>..]
+
+    public init(_ at: SilLocation, _ kind: String, _ outcomes: String[>..]) {
+        self.at = at
+        self.kind = kind
+        self.outcomes = outcomes
+    }
+}
+
+/// Whether a function is inlined where it is called: as the inliner
+/// judges, always, or never.
+public enum SilInline {
+    Default
+    Always
+    Never
+}
+
+/// A SIL function: a signature and blocks, the first of which is the entry.
+///
+/// Equal only to itself, and hashed by a number of its own, as a block is:
+/// the C# keys its tables of functions by reference (RootChecker's sources).
+public final class SilFunction: Hashable {
+    /// How many have been made: any thread may make one.
+    static let made: Atomic<Int> = Atomic(0)
+
+    /// The order it was made in, which keys it in a table.
+    public let serial: Int
+
+    public internal(set) var name: String
+
+    /// For an instance of a generic function, its name as Sable writes it —
+    /// 'Demo.describe<Int>', 'M.Stack<Int>.push' — where 'name' is
+    /// 'Demo.describe$of$Int': for a debugger to show. None for any other
+    /// function.
+    public var displayName: String? = none
+
+    /// The module the function belongs to, once it is added to one. The
+    /// C#'s Module. Not held: the module holds its functions.
+    public internal(set) weak var owningModule: SilModule? = none
+
+    /// For a function that returns a reference, the parameters the result
+    /// may refer into — its summary, inferred by root inference and part of
+    /// its interface (docs/02 §2.4). Printed as 'roots(0, 1)'.
+    public var resultRoots: Int[>..]? = none
+
+    /// The references lowering made into storage its root owns — an element
+    /// of an array ('&xs[0]'), what a 'mutating' member gives — each of
+    /// which holds an access to its root from where it is made to its last
+    /// use (RootChecker.CheckExclusive, docs/02 §2.4). Read before the
+    /// passes, which keep it no longer.
+    public var exclusiveReferences: Set<SilValue> = Set<SilValue>()
+
+    /// What its source's '@inline(always)' or '@inline(never)' asks of the
+    /// inliners, SIL's and LLVM's. Printed as 'inline(always)'.
+    public var inline: SilInline = .Default
+
+    /// What its source's '@vectorised' asks: compiled once more for the
+    /// wider vectors a processor may have, and whichever it has called
+    /// (LlvmEmitter.Vectorised.cs). Not inlined in SIL, as its callers are
+    /// not. Printed as 'vectorised'.
+    public var vectorised: Bool = false
+
+    public internal(set) var type: FunctionType
+    public var blocks: SilBlock[>..] = []
+
+    /// The decisions of its source that lowering marked, for branch
+    /// coverage: each kept though its blocks may be gone, as code never
+    /// reached.
+    public var decisions: SilDecision[>..] = []
+
+    /// The source file and line it was declared at, for debug information.
+    public var sourceFile: String? = none
+
+    public var line: Int = 0
+
+    /// Whether the compiler made it rather than its file's author: a member
+    /// '@derive' made, whose code is at the attribute. Its lines are not the
+    /// file's to count for coverage.
+    public var derived: Bool = false
+
+    /// For a thunk that only forwards to another function — an
+    /// existential's witness — that function's name: a debugger steps
+    /// through the thunk into it, rather than over the call.
+    public var trampolineTarget: String? = none
+
+    /// The name of each parameter, 'self' included, for a debugger.
+    public var parameterNames: String[>..] = []
+
+    /// In unspecialised code, the metadata of each associated type its
+    /// opaque values have ('@opaque(S.Element)'), by how it is found from
+    /// the metadata and tables the function is given. Printed as
+    /// 'associated("S.Element", "S", "Sable.Core.Sequence", 0, "$witnesses.S.Collection", 0)'.
+    public var associatedMetadata: SilAssociatedMetadata[>..] = []
+
+    /// For an unspecialised async function's resume and drop functions
+    /// (#297), given only its frame: the frame, whose fields of the
+    /// parameters' names hold the metadata and tables the function was
+    /// started with ('$metadata.T'), which its opaque values are sized and
+    /// copied by.
+    public var hiddenFrame: ClassType? = none
+
+    /// The blocks within the function's body that a debugger tells apart,
+    /// so that a name shadowed in one shows only there; scope 'n' of a
+    /// SilLocation is the 'n'-th.
+    public var scopes: SilScope[>..] = []
+
+    public init(_ name: String, _ type: FunctionType) {
+        serial = SilFunction.made.add(1, ordering: .Relaxed) + 1
+        self.name = name
+        self.type = type
+    }
+
+    // Its blocks branch to one another, around every loop: it owns them,
+    // and lets go of what they hold as it goes.
+    deinit {
+        for block in blocks {
+            block.instructions = []
+            block.arguments = []
+        }
+    }
+
+    public operator == (lhs: SilFunction, rhs: SilFunction) -> Bool {
+        return lhs === rhs
+    }
+
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(serial)
+    }
+
+    /// True for code that takes a type parameter's metadata
+    /// ('$metadata.T', #297): its OpaqueTypes are sized and copied by it,
+    /// so its body means nothing inlined into another.
+    public var isUnspecialised: Bool => parameterNames.contains(where: { $0.hasPrefix("$metadata.") })
+
+    public var entry: SilBlock => blocks[0]
+
+    public fn addBlock() -> SilBlock {
+        let block = SilBlock(self)
+        blocks.append(block)
+        return block
+    }
+
+    /// Drops blocks control cannot reach from the entry.
+    public fn removeUnreachableBlocks() {
+        if blocks.isEmpty {
+            return
+        }
+
+        var seen = Set<SilBlock>()
+        _ = seen.insert(entry)
+        var pending: SilBlock[>..] = [entry]
+        while !pending.isEmpty {
+            let block = pending.removeLast()
+            for next in block.successors {
+                if seen.insert(next) {
+                    pending.append(next)
+                }
+            }
+        }
+
+        var kept: SilBlock[>..] = []
+        for block in blocks {
+            if seen.contains(block) {
+                kept.append(block)
+            }
+        }
+
+        blocks = kept
+    }
+}
+
+public final class SilModule {
+    var byName: Dictionary<String, SilFunction> = [:]
+
+    public var functions: SilFunction[>..] = []
+
+    /// Whether the dynamic exclusivity markers are kept (docs/02 §2.3): on
+    /// in debug builds, off in release unless '--exclusivity=checked'.
+    public var checkExclusivity: Bool = true
+
+    /// Whether compiled code's retains and releases check the object they
+    /// count (a profile's 'arc-checks'): one whose deinit has run, its count
+    /// zero, is a reference that outlived its object, and traps rather than
+    /// counting freed memory. Off unless a profile asks.
+    public var checkArc: Bool = false
+
+    /// In a build that profiles its calls ('--profile-generate',
+    /// InstrumentProfile), each counted call site's key, by its number, and
+    /// the file the program writes the counts to; none in any other build.
+    public var profileSites: String[>..]? = none
+
+    /// Where a profiling build writes its counts, unless
+    /// 'SABLE_PROFILE_FILE' says (profileSites).
+    public var profileFile: String? = none
+
+    /// The function a program starts in: the one marked '@main', or else 'main'.
+    public var entryPoint: String? = none
+
+    /// A library's module: it has no entry point, and what C calls — its
+    /// exports — and its globals' initialiser and deinitialiser are where it
+    /// is entered (docs/05 §5.2).
+    public var isLibrary: Bool = false
+
+    /// The unit of a plugin (#243) this module is, by its name: what the
+    /// runtime is called through, and what its start function is named for
+    /// ('sable.plugin.start.<name>'), which the plugin's start calls rather
+    /// than the loader running constructors. None for any other module.
+    public var pluginUnit: String? = none
+
+    /// A unit of a program built for hot reload (#324), with the manifest a
+    /// patch of it is checked against: its functions are called through
+    /// slots a patch may fill with others. None for any other module.
+    public var hotManifest: String? = none
+
+    /// A patch (#324): the unit compiled again to replace its functions'
+    /// bodies in the running program, bound to that program's globals and
+    /// other functions. It is a plugin unit too (pluginUnit).
+    public var hotPatch: Bool = false
+
+    /// Built with '--deny-reflection' (docs/06 §6.1): the types' field
+    /// descriptors carry no names, and 'Mirror' and 'TypeInfo' were refused
+    /// (S3450).
+    public var denyReflection: Bool = false
+
+    /// Lowered with generic code compiled once (GenericsMode.Unspecialised):
+    /// the program's generic classes it makes metadata for are registered as
+    /// it starts, so that metadata made at run time for the same type
+    /// arguments is the same record (#297).
+    public var unspecialisedGenerics: Bool = false
+
+    /// Set when the module is one unit of a program compiled separately (SilUnit).
+    public var unit: SilUnitInfo? = none
+
+    var typesByName: Dictionary<String, NominalType> = [:]
+
+    /// The structs and enums the module declares, in declaration order.
+    public var types: NominalType[>..] = []
+
+    /// The globals, by name, with their types, in the order they are
+    /// initialised: 'sil_global @M.total : $Int'.
+    public var globals: (name: String, type: SilType)[>..] = []
+
+    /// The globals that are 'let's: set as the program starts, destroyed as
+    /// it ends, and never written in between, so that a value read out of
+    /// one may be borrowed across any call (BorrowLoads).
+    public var constantGlobals: Set<String> = Set<String>()
+
+    /// The C functions the module calls ('@extern', SYNTAX.md §24), by the
+    /// name the module calls each by, with its C symbol and its signature:
+    /// 'sil_extern @M.c_abs : $(I32) -> I32 = "abs"'. A call is an ordinary
+    /// 'apply'; the code generator makes it with C's calling convention.
+    public var foreign: SortedDictionary<String, (symbol: String, type: FunctionType)> = SortedDictionary<String, (symbol: String, type: FunctionType)>()
+
+    /// The C functions of 'foreign' that are variadic, with how many of
+    /// their parameters are fixed: a call to C's '...' is declared once for
+    /// the types it passes after them,
+    /// 'sil_extern @M.f$va$Int : $(I32, Int) -> F64 = "f" variadic 1'.
+    public var foreignVariadic: SortedDictionary<String, Int> = SortedDictionary<String, Int>()
+
+    /// The module's functions C calls ('@export'), by name, with the C
+    /// symbol each is called by: 'sil_export @M.entry = "sable_entry"'.
+    /// They are kept however little the program itself calls them. A
+    /// global may be here too ('@export var'): its storage is then named by
+    /// the C symbol.
+    public var exports: SortedDictionary<String, String> = SortedDictionary<String, String>()
+
+    /// Whether every type's metadata carries field descriptors, each with
+    /// its field's type metadata (docs/06 §6.2): on when the program reads
+    /// them ('TypeMetadata.fieldCount' and the like) — and, once generic
+    /// code is compiled unspecialised (#297), where that code finds a
+    /// generic type's field offsets. Off, only a class's metadata has them,
+    /// without the field types: what the leak report names.
+    public var fieldDescriptors: Bool = false
+
+    var witnessTablesByKey: Dictionary<String, SilWitnessTable> = [:]
+
+    var witnessTableList: SilWitnessTable[>..] = []
+
+    /// For each generic class with a superclass whose objects code compiled
+    /// once makes, by its name: the function that gives its superclass's
+    /// metadata from its own (SilGen.Hierarchies.cs).
+    public var superclassAccessors: Dictionary<String, String> = [:]
+
+    /// What each built-in type ('Int', 'String', …) declares it conforms
+    /// to, by the type's name: its conformance records.
+    public var primitiveConformances: Dictionary<String, String[>..]> = [:]
+
+    /// For each type unspecialised code was given a box of, by the type's
+    /// name: the function that writes such a value out as an interpolation
+    /// would, given its box ('generic_describe', #297). Natively, each is
+    /// registered with the runtime, with the type's metadata, as the
+    /// program starts.
+    public var describers: Dictionary<String, (type: SilType, function: String)> = [:]
+
+    /// The same for '"\(x:?)"': the function that writes such a value out
+    /// as 'Debug' describes it ('generic_debug_describe').
+    public var debugDescribers: Dictionary<String, (type: SilType, function: String)> = [:]
+
+    /// For each error type unspecialised code may throw on as 'any Error',
+    /// by the type's name: the function that boxes such a value as one,
+    /// given where it is and its metadata ('opaque_erase_error', #297) —
+    /// made where the type is known, and registered with the runtime as
+    /// describers are.
+    public var errorErasers: Dictionary<String, (type: SilType, function: String)> = [:]
+
+    /// For each type a call that opens a Type may erase a result of, by the
+    /// type's name: the function that copies such a value into the box an
+    /// existential keeps one of its type in, given where it is and its
+    /// metadata ('opaque_box', #297 stage 6) — made where the type is
+    /// known, and registered with the runtime as describers are.
+    public var boxers: Dictionary<String, (type: SilType, function: String)> = [:]
+
+    /// For each type that asks for its members to be callable
+    /// ('@reflectable(callable)', docs/06 §6.3), by its name: the function
+    /// that gives their descriptors ('callable_members'), registered with
+    /// the runtime as the image starts.
+    public var callables: Dictionary<String, (type: SilType, function: String)> = [:]
+
+    /// For each existential generic code compiled once may cast to, by the
+    /// type's name: the function that puts a box's value where it is told
+    /// as that existential, if it is one ('existential_cast') — made where
+    /// the type is known, and registered with the runtime as describers
+    /// are.
+    public var casters: Dictionary<String, (type: SilType, function: String)> = [:]
+
+    /// For each generic class with a deinit whose initialiser is compiled
+    /// once, by its name: the function that runs the deinit of an object
+    /// whose class the runtime made, registered with it
+    /// ('sable_register_generic_deinit', #297).
+    public var genericDeinits: Dictionary<String, String> = [:]
+
+    /// What every array, slice, optional and structural union conforms to,
+    /// where each type it is of conforms to each protocol required. Their
+    /// metadata has no records: the runtime is given this list.
+    public var structuralConformances: (kind: MetadataKind, protocolName: String, requirements: String[>..])[>..] = []
+
+    /// Set once AsyncLowering has made the async functions coroutines: what
+    /// runs the module — the interpreter, the code generator — needs it
+    /// done, and done once. The verifier no longer holds the module to
+    /// ownership after it.
+    public var asyncLowered: Bool = false
+
+    var deinits: Dictionary<SilType, Bool>? = none
+
+    public init() { }
+
+    public fn findType(_ name: String) -> NominalType? => typesByName[name]
+
+    /// The witness tables of the program's conformances (docs/06 §6.2), in
+    /// the order they were made: 'sil_witness_table $T : "M.P" { … }'.
+    /// Each is in its conformer's metadata, in the conformance record the
+    /// registry finds it by.
+    public var witnessTables: SilWitnessTable[>..] => witnessTableList
+
+    static fn witnessKey(_ conformer: SilType, _ protocolName: String) -> String => "\(conformer.description)\u{0}\(protocolName)"
+
+    /// The witness table of a type's conformance to a protocol, or none
+    /// when none was made.
+    public fn findWitnessTable(_ conformer: SilType, _ protocolName: String) -> SilWitnessTable? => witnessTablesByKey[SilModule.witnessKey(conformer, protocolName)]
+
+    public fn addWitnessTable(_ table: SilWitnessTable) -> SilWitnessTable {
+        let key = SilModule.witnessKey(table.conformer, table.protocolName)
+        if let existing = witnessTablesByKey[key] {
+            return existing
+        }
+
+        witnessTablesByKey[key] = table
+        witnessTableList.append(table)
+        return table
+    }
+
+    /// A type's conformance records, by protocol name: one per protocol the
+    /// type declares it conforms to (a class's own; its superclass's are its
+    /// superclass's), each with the conformance's witness table where this
+    /// module made one. Which records a type has depends on its
+    /// declarations alone, so every unit of a program writes the same.
+    public fn conformancesOf(_ type: SilType) -> (protocolName: String, witnesses: SilWitnessTable?)[>..] {
+        var declared: String[>..] = []
+        if let nominal = type as? NominalType {
+            declared = nominal.conformances
+        } else if type is FlagsType {
+            // A '@flags' enum's: the tables made for it, which are its own, not its integer's.
+            for table in witnessTableList {
+                if table.conformer == type && !table.isTemplate {
+                    declared.append(table.protocolName)
+                }
+            }
+        } else {
+            declared = primitiveConformances[type.description] ?? []
+        }
+
+        var seen = Set<String>()
+        var records: (protocolName: String, witnesses: SilWitnessTable?)[>..] = []
+        for p in declared {
+            if seen.insert(p) {
+                records.append((protocolName: p, witnesses: findWitnessTable(type, p)))
+            }
+        }
+
+        return records
+    }
+
+    /// Whether the type, or a superclass, has a record of its conformance to the protocol.
+    public fn hasConformance(_ type: SilType, _ protocolName: String) -> Bool {
+        var at: SilType? = type
+        while let current = at {
+            if conformancesOf(current).contains(where: { $0.protocolName == protocolName }) {
+                return true
+            }
+
+            if let classType = current as? ClassType {
+                at = classType.superclass
+            } else {
+                at = none
+            }
+        }
+
+        return hasStructuralConformance(type, protocolName)
+    }
+
+    /// The type an array, a slice or an optional is of; none for any other.
+    public static fn structuralElement(_ type: SilType) -> SilType? {
+        if let element = ArrayType.elementOf(type) {
+            return element
+        }
+
+        if let optional = type as? EnumType {
+            return TypeMetadata.optionalPayload(optional)
+        }
+
+        return none
+    }
+
+    /// The kind of structural type a template table is every one of's; none
+    /// for a generic type's.
+    public static fn templateKind(_ table: SilWitnessTable) -> MetadataKind? {
+        if table.conformer == SilGen.unionConformer {
+            return .Union
+        }
+
+        if SilModule.structuralElement(table.conformer) != none {
+            return TypeMetadata.kindOf(table.conformer)
+        }
+
+        return none
+    }
+
+    /// Whether an array, a slice, an optional or a structural union conforms to the protocol.
+    public fn hasStructuralConformance(_ type: SilType, _ protocolName: String) -> Bool {
+        if TypeMetadata.isStructuralUnion(type) {
+            let unionType = type as! EnumType
+            return structuralConformances.contains(where: { c in
+                c.kind == .Union && c.protocolName == protocolName && c.requirements.allSatisfy({ r in
+                    unionType.cases.allSatisfy({ m in self.hasConformance(m.payload!, r) })
+                })
+            })
+        }
+
+        guard let element = SilModule.structuralElement(type) else {
+            return false
+        }
+
+        let kind: MetadataKind = type is SliceType ? .Slice : type is ArrayType ? .Array : .Optional
+        return structuralConformances.contains(where: { c in
+            c.kind == kind && c.protocolName == protocolName && c.requirements.allSatisfy({ r in self.hasConformance(element, r) })
+        })
+    }
+
+    /// Gives an instance of a generic type whose type arguments are known
+    /// the records of the conditional conformances it has from its
+    /// declaration (NominalType.conditionalConformances) whose requirements
+    /// its arguments meet.
+    public fn meetConditionalConformances(_ instance: NominalType) {
+        let arguments = instance.typeArguments
+        if arguments.isEmpty || arguments.contains(where: { SilType.mentionsOpaque($0) }) {
+            return
+        }
+
+        for conditional in instance.conditionalConformances {
+            if !instance.conformances.contains(conditional.protocolName)
+                && conditional.requirements.allSatisfy({ r in r.argument < arguments.count && self.hasConformance(arguments[r.argument], r.protocolName) }) {
+                instance.conformances.append(conditional.protocolName)
+            }
+        }
+    }
+
+    public fn addType<T: NominalType>(_ type: T) -> T {
+        types.append(type as NominalType)
+        typesByName[type.name] = type as NominalType
+        return type
+    }
+
+    /// The C#'s List.Remove: the first type equal to it (by name, as types
+    /// compare), and its name.
+    public fn removeType(_ type: NominalType) {
+        if let at = types.firstIndex(where: { $0 == type }) {
+            _ = types.remove(at: at)
+        }
+
+        _ = typesByName.remove(type.name)
+    }
+
+    public fn find(_ name: String) -> SilFunction? => byName[name]
+
+    /// Gives a function of the module another name, which it is then found by.
+    fn rename(_ function: SilFunction, _ name: String) {
+        _ = byName.remove(function.name)
+        function.name = name
+        byName[name] = function
+    }
+
+    /// Removes the functions that match, from the list and from 'find' both.
+    public fn removeAll(_ matches: (SilFunction) -> Bool) -> Int {
+        var gone = Set<String>()
+        for function in functions {
+            if matches(function), let named = byName[function.name], named === function {
+                _ = byName.remove(function.name)
+                _ = gone.insert(function.name)
+            }
+        }
+
+        var kept: SilFunction[>..] = []
+        for function in functions {
+            if !matches(function) {
+                kept.append(function)
+            }
+        }
+
+        let removed = functions.count - kept.count
+        functions = kept
+
+        // A class whose deinit went is one nothing makes
+        // (SilPassManager.Reachable): there is no object of it to run one
+        // on. Only one removed here: a deinit not made yet — a generic
+        // class's instance, specialised later — is not gone.
+        if gone.count > 0 && unit == none {
+            for type in types {
+                if let classType = type as? ClassType, let deinitName = classType.deinitFunction, gone.contains(deinitName) {
+                    classType.deinitFunction = none
+                }
+            }
+        }
+
+        return removed
+    }
+
+    public fn add(_ function: SilFunction) -> SilFunction {
+        functions.append(function)
+        byName[function.name] = function
+        function.owningModule = self
+        return function
+    }
+
+    /// True when destroying a value of the type may run a 'deinit' — code
+    /// of the program's own, which could write any storage. A class may if
+    /// it, a subclass, or anything its fields hold has one; a closure, an
+    /// existential or an 'Object' may hold anything.
+    public fn mayRunDeinit(_ type: SilType) -> Bool {
+        if deinits == none {
+            deinits = Dictionary<SilType, Bool>()
+        }
+
+        if let known = deinits![type] {
+            return known
+        }
+
+        // Assumed false while it is worked out, so that a type holding itself ends.
+        deinits![type] = false
+        let result = mayRunDeinitCore(type)
+        deinits![type] = result
+        return result
+    }
+
+    fn mayRunDeinitCore(_ type: SilType) -> Bool {
+        if type.isTrivial {
+            return false
+        }
+
+        if type == SilType.string {
+            return false
+        }
+
+        if type == SilType.object {
+            return true
+        }
+
+        if type is ThickFunctionType {
+            return true
+        }
+
+        if let classType = type as? ClassType {
+            for c in types {
+                if let candidate = c as? ClassType, candidate.isSubclassOf(classType) {
+                    if candidate.deinitFunction != none || candidate.fields.contains(where: { self.mayRunDeinit($0.type) }) {
+                        return true
+                    }
+                }
+            }
+
+            return false
+        }
+
+        if let structType = type as? StructType {
+            return structType.deinitFunction != none || structType.fields.contains(where: { self.mayRunDeinit($0.type) })
+        }
+
+        if let tuple = type as? TupleType {
+            return tuple.elements.contains(where: { self.mayRunDeinit($0) })
+        }
+
+        if let enumType = type as? EnumType {
+            return enumType.cases.contains(where: { c in
+                if let payload = c.payload {
+                    return self.mayRunDeinit(payload)
+                }
+
+                return false
+            })
+        }
+
+        if let array = type as? ArrayType {
+            return mayRunDeinit(array.element)
+        }
+
+        if let slice = type as? SliceType {
+            return mayRunDeinit(slice.element)
+        }
+
+        // Releasing a weak or unowned reference may free memory, but runs no deinit.
+        if type is WeakStorageType || type is UnownedStorageType {
+            return false
+        }
+
+        return true
+    }
+
+    public var description: String => SilPrinter.print(self)
+}

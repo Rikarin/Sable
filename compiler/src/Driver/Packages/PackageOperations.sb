@@ -1,0 +1,612 @@
+module Main
+
+// src/Sable.Driver/Packages/PackageOperations.cs: the package commands
+// that are not building: add, remove, update, publish, yank, vendor ('tree'
+// is PackageTree.sb's). What 'sable publish' checks first is 'sable check'
+// of the package (PackageBuilder.check, PackageCheck.sb).
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Text
+import Sable.Time
+
+/// What 'sable publish' would upload, or did.
+struct PublishPlan {
+    let pkg: LocalPackage
+    let files: Dictionary<String, U8[>..]>
+    let archive: U8[>..]
+    var entry: IndexEntry
+}
+
+struct PackageOperations {
+    static var dependencySections: String[>..] => ["dependencies", "dev-dependencies", "build-dependencies"]
+
+    /// 'name@requirement' split at its '@' (Manifest.SplitSpecification);
+    /// an '@' first is the name's.
+    static fn splitSpecification(_ specification: String) -> (name: String, version: String?) {
+        let bytes = specification.utf8Bytes()
+        var i = 1
+        while i < bytes.count {
+            if bytes[i] == 0x40 {
+                return (name: SableManifestEditor.slice(bytes, 0, i), version: SableManifestEditor.slice(bytes, i + 1, bytes.count))
+            }
+
+            i += 1
+        }
+
+        return (name: specification, version: none)
+    }
+
+    /// The member a command acts on: '-p''s, the current one, or the only one.
+    static fn member(_ workspace: Workspace, _ name: String?) throws(PackageError) -> LocalPackage {
+        if let named = name {
+            return try workspace.member(named)
+        }
+
+        if let current = workspace.current {
+            return current
+        }
+
+        if workspace.members.count == 1 {
+            return workspace.members[0]
+        }
+
+        throw PackageError("this is a workspace of several packages: say which with -p <package>")
+    }
+
+    /// 'sable add <pkg>[@<req>] [--dev] [--path <dir>]': writes the
+    /// dependency into the manifest, and resolves to bring the lock file up
+    /// to date. Undone when it does not resolve.
+    static fn add(_ workspace: Workspace, _ member: LocalPackage, _ specification: String, _ dev: Bool, _ path: String?) throws(PackageError) -> String {
+        let (name, requirementText) = PackageOperations.splitSpecification(specification)
+        if !Manifest.isValidPackageName(name) {
+            throw PackageError("'\(name)' is not a package name")
+        }
+
+        var requirement: VersionReq? = none
+        if let text = requirementText {
+            let (parsed, error) = VersionReq.parse(text)
+            guard let made = parsed else {
+                throw PackageError("'\(text)': \(error)")
+            }
+
+            requirement = made
+        }
+
+        var value = ""
+        var element = ""
+        if let given = path {
+            let directory = NativeBuild.fullPath(Path.join(member.directory, given))
+            if !ManifestFiles.exists(directory) {
+                throw PackageError("there is no \(ManifestFiles.packageFile) in '\(directory)'")
+            }
+
+            let target = try ManifestFiles.load(directory)
+            if target.pkg?.name != name {
+                throw PackageError("the package at '\(given)' is called '\(target.pkg?.name ?? "")', not '\(name)'")
+            }
+
+            let relative = Workspace.relativePath(directory, member.directory)
+            element = SableManifestEditor.element(name, requirement?.text, relative)
+            if let wanted = requirement {
+                value = "{ version = \(TomlText.quote(wanted.text)), path = \(TomlText.quote(relative)) }"
+            } else {
+                value = "{ path = \(TomlText.quote(relative)) }"
+            }
+        } else {
+            let registry = try PackageEnvironment.registryFor(workspace)
+            if registry.offline {
+                throw PackageError("cannot look \(name) up: \(registry.whyUnavailable); add it with --path, or without --offline")
+            }
+
+            let all = try registry.entries(name)
+            let available = all.filter { !$0.yanked }
+            if available.isEmpty {
+                throw PackageError(all.count > 0 ? "every version of \(name) is yanked" : "the registry has no package called '\(name)'")
+            }
+
+            if let wanted = requirement {
+                if !available.contains(where: { wanted.matches($0.version) }) {
+                    throw PackageError("no version of \(name) matches '\(wanted.text)'; there are \(available.map { $0.version.description }.joined(separator: ", "))")
+                }
+            } else {
+                var latest: SemVersion? = none
+                for entry in available {
+                    if !entry.version.isPrerelease && (latest == none || entry.version.compare(latest) > 0) {
+                        latest = entry.version
+                    }
+                }
+
+                if latest == none {
+                    for entry in available {
+                        if latest == none || entry.version.compare(latest) > 0 {
+                            latest = entry.version
+                        }
+                    }
+                }
+
+                requirement = VersionReq.parse(latest!.description).0
+            }
+
+            value = TomlText.quote(requirement!.text)
+            element = SableManifestEditor.element(name, requirement!.text, none)
+        }
+
+        let original = Library.source(member.manifestPath)
+        if member.manifestPath.hasSuffix(".sb") {
+            let edited = try SableManifestEditor.set(original, member.manifestPath, SableManifestEditor.fieldFor(dev), name, element)
+            try PackageOperations.saveSable(member.manifestPath, original, edited)
+        } else {
+            try ManifestEditor.setDependency(member.manifestPath, dev ? "dev-dependencies" : "dependencies", name, value)
+        }
+
+        do {
+            _ = try PackageGraph.resolve(try Workspace.load(member.directory))
+        } catch {
+            try Scaffold.writeText(member.manifestPath, original)
+            throw error
+        }
+
+        GlobalOptions.status("      Adding \(name) \(path != none ? "(path \(path!))" : requirement!.text) to \(dev ? "dev-dependencies" : "dependencies")")
+        return value
+    }
+
+    /// 'sable remove <pkg>': takes the dependency out of the manifest and
+    /// the lock file.
+    static fn remove(_ member: LocalPackage, _ name: String) throws(PackageError) {
+        if member.manifestPath.hasSuffix(".sb") {
+            let original = Library.source(member.manifestPath)
+            guard let edited = try SableManifestEditor.remove(original, member.manifestPath, name) else {
+                throw PackageError("\(member.name) has no dependency called '\(name)'")
+            }
+
+            try PackageOperations.saveSable(member.manifestPath, original, edited)
+        } else if !(try ManifestEditor.removeDependency(member.manifestPath, name, PackageOperations.dependencySections)) {
+            throw PackageError("\(member.name) has no dependency called '\(name)'")
+        }
+
+        _ = try PackageGraph.resolve(try Workspace.load(member.directory))
+        GlobalOptions.status("    Removing \(name) from \(member.name)")
+    }
+
+    /// Writes an edited 'package.sb', and puts the original back if it no
+    /// longer evaluates.
+    static fn saveSable(_ path: String, _ original: String, _ edited: String) throws(PackageError) {
+        try Scaffold.writeText(path, edited)
+        do {
+            _ = try ManifestFiles.load(Path.directory(path))
+        } catch {
+            try Scaffold.writeText(path, original)
+            throw error
+        }
+    }
+
+    /// 'sable update [pkg]': re-resolves within the manifests' bounds,
+    /// ignoring what the lock file chose. Returns the changes.
+    static fn update(_ workspace: Workspace, _ packages: String[>..]) throws(PackageError) -> String[>..] {
+        let before = try LockFile.load(workspace.lockPath)
+        var wanted = Set<String>()
+        for name in packages {
+            wanted.insert(name)
+        }
+
+        let graph = try PackageGraph.resolve(workspace, ResolveOptions(update: wanted))
+        var changes: String[>..] = []
+        var old: Dictionary<String, SemVersion> = [:]
+        if let held = before {
+            for pkg in held.packages {
+                old[pkg.name] = pkg.version
+            }
+        }
+
+        for pkg in graph.lock.packages {
+            if let version = old[pkg.name] {
+                if version != pkg.version {
+                    changes.append("    Updating \(pkg.name) v\(version.description) -> v\(pkg.version.description)")
+                }
+            } else {
+                changes.append("      Adding \(pkg.name) v\(pkg.version.description)")
+            }
+        }
+
+        var gone: String[>..] = []
+        for (name, _) in old {
+            if graph.lock.find(name) == none {
+                gone.append(name)
+            }
+        }
+
+        gone.sort()
+        for name in gone {
+            changes.append("    Removing \(name) v\(old[name]!.description)")
+        }
+
+        for change in changes {
+            Lines.error(change)
+        }
+
+        return changes
+    }
+
+    /// What 'sable publish' uploads: the package's files in a deterministic
+    /// archive, and its index entry. Refuses a package that does not
+    /// type-check, or whose dependencies the registry could not hold.
+    static fn plan(_ workspace: Workspace, _ pkg: LocalPackage) throws(PackageError) -> PublishPlan {
+        let manifest = pkg.manifest
+        if let info = manifest.pkg, !info.publish {
+            throw PackageError("\(pkg.manifestPath): \(pkg.name) says 'publish = false', so it is not published")
+        }
+
+        var dependencies: IndexDependency[>..] = []
+        let kinds: (String, DependencySpec[>..])[>..] = [("normal", manifest.dependencies), ("dev", manifest.devDependencies), ("build", manifest.buildDependencies), ("tool", manifest.tools)]
+        for (kind, specs) in kinds {
+            for spec in specs {
+                guard let version = spec.version else {
+                    // A path-only dev-dependency is dropped, as it means
+                    // nothing to whoever downloads the package.
+                    if kind == "dev" {
+                        continue
+                    }
+
+                    if let url = spec.git {
+                        throw PackageError("\(pkg.manifestPath):\(spec.line): \(kind) dependency '\(spec.name)' comes only from git; a published package needs a version requirement for it, which the registry must have, like { version = \"1.0\", git = \"\(url)\" }")
+                    }
+
+                    throw PackageError("\(pkg.manifestPath):\(spec.line): \(kind) dependency '\(spec.name)' has only a path; a published package needs a version requirement for it, like { version = \"1.0\", path = \"\(spec.path ?? "")\" }")
+                }
+
+                dependencies.append(IndexDependency(name: spec.name, requirement: version.text, kind: kind, optional: spec.optional, defaultFeatures: spec.defaultFeatures, features: spec.features))
+            }
+        }
+
+        // It must type-check.
+        if try PackageBuilder.check(workspace, BuildRequest(packageName: pkg.name)) != 0 {
+            throw PackageError("\(pkg.name) has errors, so it cannot be published")
+        }
+
+        let files = try PackageOperations.published(pkg.directory)
+        let archive = try Registry.pack(files)
+        var entry = IndexEntry(name: pkg.name, version: pkg.version, checksum: Registry.checksum(archive), dependencies: dependencies, features: manifest.features, yanked: false)
+        entry.description = manifest.pkg?.description
+        entry.keywords = manifest.pkg?.keywords ?? []
+        return PublishPlan(pkg: pkg, files: files, archive: archive, entry: entry)
+    }
+
+    /// What a package publishes: its files, with a 'package.sb' replaced by
+    /// the canonical 'sable.toml' it evaluates to (docs/05 §5.2.6).
+    static fn published(_ directory: String) throws(PackageError) -> Dictionary<String, U8[>..]> {
+        let manifest = try ManifestFiles.load(directory)
+        if manifest.inheritsFromWorkspace {
+            throw PackageError("\(ManifestFiles.pathIn(directory)) takes settings from its workspace ('workspace = true'), which a published package cannot: write them out in it before publishing")
+        }
+
+        // The manifest is always published, and the readme it names; the
+        // rest as 'include' and 'exclude' say.
+        let info = manifest.pkg
+        var readme: String? = none
+        if let named = info?.readme?.replacing("\\", with: "/") {
+            readme = named.hasPrefix("./") ? String(named.dropFirst(2)) : named
+        }
+
+        var files: Dictionary<String, U8[>..]> = [:]
+        let include = info?.include ?? []
+        let exclude = info?.exclude ?? []
+        for (path, bytes) in try PackageOperations.files(directory) {
+            let always = path == ManifestFiles.packageFile || path == ManifestFiles.tomlFile || path == readme
+            if always || ((include.isEmpty || FileGlob.matchesAny(include, path)) && !FileGlob.matchesAny(exclude, path)) {
+                files[path] = bytes
+            }
+        }
+
+        if let wanted = readme, files[wanted] == none {
+            throw PackageError("\(ManifestFiles.pathIn(directory)): package.readme names '\(info!.readme!)', and the package has no such file")
+        }
+
+        if files.remove(ManifestFiles.packageFile) != none {
+            files[ManifestFiles.tomlFile] = (try ManifestEvaluator.evaluate(Path.join(directory, ManifestFiles.packageFile))).utf8Bytes()
+        }
+
+        _ = files.remove(ManifestFiles.workspaceFile)
+        return files
+    }
+
+    /// The files a package publishes, by path relative to it with '/',
+    /// sorted.
+    static fn files(_ directory: String) throws(PackageError) -> (String, U8[>..])[>..] {
+        var files: (String, U8[>..])[>..] = []
+        try PackageOperations.walk(directory, "", &files)
+        files.sort(by: { $0.0 < $1.0 })
+        return files
+    }
+
+    static fn walk(_ current: String, _ relative: String, _ files: inout (String, U8[>..])[>..]) throws(PackageError) {
+        var names: String[>..] = []
+        do {
+            names = try Directory.list(current)
+        } catch {
+            throw PackageError("\(current): \(error)")
+        }
+
+        names.sort()
+        for name in names {
+            let entry = Path.join(current, name)
+            let path = relative.isEmpty ? name : "\(relative)/\(name)"
+            if name.hasPrefix(".") || (relative.isEmpty && (name == "target" || name == "vendor" || name == Workspace.lockName)) {
+                continue
+            }
+
+            if Directory.exists(entry) {
+                // A nested package is its own package.
+                if !ManifestFiles.exists(entry) {
+                    try PackageOperations.walk(entry, path, &files)
+                }
+
+                continue
+            }
+
+            do {
+                files.append((path, try File.readBytes(entry)))
+            } catch {
+                throw PackageError("\(entry): \(error)")
+            }
+        }
+    }
+
+    /// What a dry run prints: every file and its size, the checksum, and
+    /// the dependencies recorded.
+    static fn describe(_ plan: PublishPlan) -> String {
+        var text = "   Packaging \(plan.pkg.name) v\(plan.pkg.version.description) (\(plan.pkg.directory))\n"
+        var paths: String[>..] = []
+        for (path, _) in plan.files {
+            paths.append(path)
+        }
+
+        paths.sort()
+        for path in paths {
+            var size = "\(plan.files[path]!.count)"
+            while size.count < 8 {
+                size = " " + size
+            }
+
+            text += "      \(size) B  \(path)\n"
+        }
+
+        text += "    Packaged \(plan.files.count) file(s), \(plan.archive.count) B archive, \(plan.entry.checksum)\n"
+        for dependency in plan.entry.dependencies {
+            text += "  Depends on \(dependency.name) \(dependency.requirement)\(dependency.kind == "normal" ? "" : " (\(dependency.kind))")\(dependency.optional ? " (optional)" : "")\n"
+        }
+
+        return text
+    }
+
+    /// 'sable publish' (docs/05 §5.5): refuses a dirty git tree, a commit
+    /// without a tag for the version, and failing tests, unless told
+    /// otherwise; then uploads the package, signed with the key at
+    /// '$SABLE_HOME/key' (made on first publish).
+    static fn publish(_ workspace: Workspace, _ pkg: LocalPackage, dryRun: Bool, allowDirty: Bool, verify: Bool, allowUntagged: Bool, registry given: (any PackageRegistry)?) throws(PackageError) -> PublishPlan {
+        if !allowDirty {
+            let dirty = PackageOperations.dirtyFiles(pkg.directory)
+            if !dirty.isEmpty {
+                var shown: String[>..] = []
+                for i in 0..<(dirty.count < 5 ? dirty.count : 5) {
+                    shown.append(dirty[i])
+                }
+
+                throw PackageError("the working tree has uncommitted changes (\(shown.joined(separator: ", "))\(dirty.count > 5 ? ", …" : "")); commit them, or pass --allow-dirty")
+            }
+        }
+
+        // The version published is a version in the history: a tag on the commit.
+        if !allowUntagged, let tags = PackageOperations.tags(pkg.directory) {
+            let wanted = PackageOperations.versionTags(pkg)
+            if !tags.contains(where: { wanted.contains($0) }) {
+                let has = tags.isEmpty ? "it has none" : "it has \(tags.joined(separator: ", "))"
+                throw PackageError("the commit being published has no tag for \(pkg.version.description) (\(has)); tag it with 'git tag \(wanted[0])', or pass --allow-untagged")
+            }
+        }
+
+        let registry = given ?? (try PackageEnvironment.registryFor(workspace))
+        if try registry.entry(pkg.name, pkg.version) != none {
+            throw PackageError("\(pkg.name) \(pkg.version.description) is already published, and a published version never changes: publish a new version")
+        }
+
+        var plan = try PackageOperations.plan(workspace, pkg)
+        if verify {
+            try PackageOperations.test(workspace, pkg)
+        }
+
+        Lines.write(PackageOperations.describe(plan).replacing("\n", with: Platform.newline))
+        if dryRun {
+            Lines.out("    Dry run: nothing was uploaded")
+            return plan
+        }
+
+        let key = try Registry.loadOrCreateKey(PackageEnvironment.keyPath, log: true)
+        plan.entry = try registry.publish(plan.entry, plan.archive, key)
+        GlobalOptions.status("   Published \(pkg.name) v\(pkg.version.description) to \(registry.location)")
+        return plan
+    }
+
+    /// Builds and runs the package's tests, as 'sable test' does;
+    /// refuses the publish when they fail (docs/05 §5.5). A package
+    /// without tests passes.
+    static fn test(_ workspace: Workspace, _ pkg: LocalPackage) throws(PackageError) {
+        var request = BuildRequest()
+        request.packageName = pkg.name
+        let graph = try PackageBuilder.resolve(workspace, request)
+        var result = TestHarness.compile(try PackageBuilder.testProgram(graph, pkg.name, GeneratedSources.nothing))
+        if !result.succeeded {
+            throw PackageError("the tests of \(pkg.name) do not compile, so it is not published:\n\n\(result.errors.joined(separator: "\n\n"))")
+        }
+
+        if result.testCount == 0 {
+            return
+        }
+
+        if !NativeObjects.compilerAvailable {
+            throw PackageError("cannot run the tests of \(pkg.name): there is no '\(NativeBuild.compilerPath)' to build them; set CC, or pass --no-verify")
+        }
+
+        let directory = Path.join("\(Environment.temporaryDirectory)", "sable-publish-\("\(UUID.random())".replacing("-", with: ""))")
+        _ = try? Directory.create(directory, recursive: true)
+        defer {
+            _ = try? Directory.remove(directory, recursive: true)
+        }
+
+        let executable = Path.join(directory, "tests" + NativeTarget.host.executableSuffix)
+        var options = NativeOptions.of(false, false)
+        options.linkArguments = graph.linkArguments(pkg.name)
+        let build = NativeBuild.build(result.llvmIr!, executable, options)
+        result.llvmIr = none
+        if !build.succeeded {
+            throw PackageError("internal error: the tests of \(pkg.name) did not build:\n\(build.output)")
+        }
+
+        GlobalOptions.status("     Testing \(pkg.name) v\(pkg.version.description): \(result.testCount) test(s)")
+        var completed: Completed? = none
+        do {
+            completed = try Thread.blockOn {
+                try await Command(executable).output()
+            }
+        } catch {
+            throw PackageError("could not run the tests of \(pkg.name)")
+        }
+
+        if let ran = completed, !ran.succeeded {
+            throw PackageError("the tests of \(pkg.name) fail, so it is not published (--no-verify skips them):\n\(ran.output)\(ran.errors)".trimmedEnd())
+        }
+    }
+
+    /// The tag names that mark a version.
+    static fn versionTags(_ pkg: LocalPackage) -> String[>..] {
+        let name = LocalPackage.binaryName(pkg.name)
+        let v = pkg.version.description
+        return ["v\(v)", v, "\(name)-v\(v)", "\(name)@\(v)", "\(pkg.name)@\(v)"]
+    }
+
+    /// The tags on the commit checked out in 'directory'; none when it is
+    /// not in a git repository.
+    static fn tags(_ directory: String) -> String[>..]? {
+        if PackageOperations.git(directory, ["rev-parse", "--is-inside-work-tree"]) == none {
+            return none
+        }
+
+        guard let output = PackageOperations.git(directory, ["tag", "--points-at", "HEAD"]) else {
+            return []
+        }
+
+        var tags: String[>..] = []
+        for line in SemVersion.splitAll(output, '\n') {
+            if !line.isEmpty {
+                tags.append(line.trimmed())
+            }
+        }
+
+        return tags
+    }
+
+    /// What git prints, or none when it fails or is not there.
+    static fn git(_ directory: String, _ arguments: String[>..]) -> String? {
+        do {
+            let completed = try Thread.blockOn {
+                try await Command("git").arguments(arguments).workingDirectory(directory).output()
+            }
+
+            return completed.succeeded ? completed.output : none
+        } catch {
+            return none
+        }
+    }
+
+    /// Files git reports as changed under 'directory'; none when git is not
+    /// there or this is not a repository.
+    static fn dirtyFiles(_ directory: String) -> String[>..] {
+        guard let output = PackageOperations.git(directory, ["status", "--porcelain", "--", "."]) else {
+            return []
+        }
+
+        var files: String[>..] = []
+        for line in SemVersion.splitAll(output, '\n') {
+            if !line.isEmpty {
+                files.append(String(line.dropFirst(3)).trimmed())
+            }
+        }
+
+        return files
+    }
+
+    /// 'sable yank <pkg>@<version> [--undo]'.
+    static fn yank(_ workspace: Workspace?, _ name: String, _ version: SemVersion, _ undo: Bool, registry given: (any PackageRegistry)?) throws(PackageError) {
+        let registry = given ?? (try PackageEnvironment.open(PackageEnvironment.registryLocation(workspace)))
+        if !File.exists(PackageEnvironment.keyPath) {
+            throw PackageError("there is no publishing key at \(PackageEnvironment.keyPath); only the package's owner may yank it")
+        }
+
+        let key = try Registry.loadOrCreateKey(PackageEnvironment.keyPath)
+        try registry.yank(name, version, key, !undo)
+        GlobalOptions.status("\(undo ? "   Unyanked" : "      Yanked") \(name) v\(version.description)")
+    }
+
+    /// 'sable vendor': copies every registry package the lock file holds
+    /// into 'vendor/', where builds find them before the cache or the
+    /// registry.
+    static fn vendor(_ workspace: Workspace) throws(PackageError) -> String[>..] {
+        let graph = try PackageGraph.resolve(workspace, ResolveOptions(features: FeatureRequest(features: [], noDefaultFeatures: false, allFeatures: true)))
+        var vendored: String[>..] = []
+        var keep = Set<String>()
+        for locked in graph.lock.packages {
+            if !locked.isRegistry {
+                continue
+            }
+
+            let source = try graph.fetch(locked)
+            let target = Path.join(workspace.vendorDirectory, Path.fileName(source))
+            keep.insert(Path.fileName(target))
+            if NativeBuild.fullPath(source) != NativeBuild.fullPath(target) {
+                do {
+                    if Directory.exists(target) {
+                        try Directory.remove(target, recursive: true)
+                    }
+
+                    try PackageOperations.copy(source, target)
+                } catch {
+                    throw PackageError("\(target): \(error)")
+                }
+            }
+
+            vendored.append("\(locked.name) v\(locked.version.description)")
+            GlobalOptions.status("   Vendoring \(locked.name) v\(locked.version.description) to \(workspace.relative(target))")
+        }
+
+        if Directory.exists(workspace.vendorDirectory) {
+            do {
+                for name in try Directory.list(workspace.vendorDirectory) {
+                    let stale = Path.join(workspace.vendorDirectory, name)
+                    if Directory.exists(stale) && !keep.contains(name) {
+                        try Directory.remove(stale, recursive: true)
+                    }
+                }
+            } catch {
+                throw PackageError("\(workspace.vendorDirectory): \(error)")
+            }
+        }
+
+        return vendored
+    }
+
+    static fn copy(_ source: String, _ target: String) throws(IoError) {
+        try Directory.create(target, recursive: true)
+        for name in try Directory.list(source) {
+            let from = Path.join(source, name)
+            let to = Path.join(target, name)
+            if Directory.exists(from) {
+                try PackageOperations.copy(from, to)
+            } else {
+                try File.writeBytes(to, try File.readBytes(from))
+            }
+        }
+    }
+}

@@ -1,0 +1,97 @@
+# The compiler (compiler/, #496), built by the released compiler
+# tools/bootstrap/release.txt pins (tools/bootstrap/bootstrap.py fetch) into
+# compiler/target/<profile>/sable (sable.exe on Windows), and uploaded as the
+# artifact 'compiler-in-sable-<profile>-<runner.os>' (with '-ARM64' after it
+# on Linux arm64) for the jobs that test it. The release profile (-O3,
+# ThinLTO) by default: the tests run on it, as the dev build took 3-8 times
+# its time (#666). The dev profile adds to the
+# release one's overflow checks the checks a build of the compiler is held
+# to as it compiles (exclusivity, ARC, the SIL verifier after every pass,
+# DEBUG's asserts). Built by the pinned release itself, an optimised build
+# of the compiler, rather than by a stage 1 built with it (bootstrap.py
+# stages --stages 1), a dev build that took about an hour on Linux to build
+# the release profile. For ci.yml's selfhost job (whose dependants download
+# the artifact) and compiler-tests.yml's nightly job; the repository must be
+# checked out first. The binary is the whole compiler: the library and the
+# runtime are embedded in it.
+name: Build the compiler
+description: Builds compiler/ with the pinned release and uploads the binary.
+
+inputs:
+  profile:
+    description: "The profile built: release (the default) or dev"
+    required: false
+    default: release
+
+runs:
+  using: composite
+  steps:
+    - name: Install clang
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq clang
+
+    # Building the compiler holds the compiler building it and clang on its
+    # units at once. The package's library is cut into units of about 2 MB
+    # of source. Measured on Windows with -j 2 and a cold cache (with the C#
+    # compiler building it), the private bytes of the whole process tree at
+    # their peak: dev 10.0 GB (a unit's clang at most 2.3 GB, at -O0 -g),
+    # release 8.3 GB (a unit's clang at most 1.4 GB, at -O3 with no debug
+    # information), so the release build fits wherever the dev one does.
+    # Whole, the library took clang 9.7 GB, more than Linux's 16 GB had
+    # beside the rest, where the runner was shut down mid-build. macOS and
+    # Windows grow swap or a page file of their own; Linux's is a fixed 4
+    # GB, so it gets more.
+    - name: More swap
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo fallocate -l 16G /mnt/more-swap
+        sudo chmod 600 /mnt/more-swap
+        sudo mkswap /mnt/more-swap
+        sudo swapon /mnt/more-swap
+        free -h
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.13"
+
+    # As ci.yml's bootstrap job: the release is downloaded once per runner
+    # OS and pin.
+    - uses: actions/cache@v4
+      with:
+        path: target/bootstrap
+        key: bootstrap-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/bootstrap/release.txt') }}
+
+    - name: The pinned release
+      id: release
+      shell: bash
+      run: |
+        sable=$(python -I tools/bootstrap/bootstrap.py fetch)
+        "$sable" --version
+        echo "sable=$sable" >> "$GITHUB_OUTPUT"
+
+    # Against this checkout's lib/ and runtime/, not the release's own
+    # (SABLE_LIBRARY_SOURCE, as bootstrap.py's stage 1): what compiler/ is
+    # built with and embeds. Even with the swap, Linux's runner was lost
+    # mid-build with a unit compiled on each of its four cores: two at a
+    # time there.
+    - name: Build the compiler
+      shell: bash
+      working-directory: compiler
+      env:
+        SABLE: ${{ steps.release.outputs.sable }}
+        SABLE_LIBRARY_SOURCE: ${{ github.workspace }}
+      run: |
+        "$SABLE" ${{ runner.os == 'Linux' && '-j 2' || '' }} build ${{ inputs.profile == 'release' && '--release' || '' }}
+
+    # An artifact keeps no file mode: who downloads it marks it executable.
+    - name: Upload the compiler
+      uses: actions/upload-artifact@v4
+      with:
+        name: compiler-in-sable-${{ inputs.profile }}-${{ runner.os }}${{ runner.os == 'Linux' && runner.arch == 'ARM64' && '-ARM64' || '' }}
+        path: compiler/target/${{ inputs.profile }}/sable${{ runner.os == 'Windows' && '.exe' || '' }}
+        retention-days: 3
+        if-no-files-found: error

@@ -1,0 +1,1021 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Unspecialised.cs:3386-4114: FunctionLowering's part
+// of unspecialised code — the hidden parameters an unspecialised or bridged
+// function takes, a type parameter's metadata and witness tables, calls of
+// requirements and reads of properties through a table, arguments to an
+// unspecialised callee, casts of values only their metadata knows, closures
+// compiled once, and functions converted between conventions. Its fields
+// (Bridged, _genericMetadata, _genericTables, _indirectResult, _errorOut,
+// _bridgeSelf, _bridgeParameters) are FunctionLowering's (SilGenFunction.sb).
+//
+// Renamed from the C#, for a field of the same name: ErrorOut is
+// 'writeErrorOut', IndirectResult 'toIndirectResult'. CallsUnspecialised's
+// out parameter is its result: the shape, or none for false. A List<SilValue>
+// of borrows the C# passes along to be added to is 'inout'. The C#'s
+// '[.._genericMetadata.Keys]' is 'genericParameterList()', and AsFunction's
+// list pattern of an optional function is 'wrappedFunction'.
+//
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension FunctionLowering {
+    /// The type parameters whose metadata this function is given: the C#'s
+    /// '[.._genericMetadata.Keys]'.
+    fn genericParameterList() -> TypeParameterSymbol[>..] {
+        var keys: TypeParameterSymbol[>..] = []
+        for (parameter, _) in genericMetadata {
+            keys.append(parameter)
+        }
+
+        return keys
+    }
+
+    /// An 'any Error' that is an error of a type only its metadata knows —
+    /// what a 'rethrows(E)' callee throws whose functions throw nothing else
+    /// — as that type: out of its box.
+    fn unerased(_ error: SilValue, _ to: TypeSymbol, _ wanted: OpaqueType) -> SilValue {
+        let slot = newSlot(wanted)
+        let isOne = emit(BuiltinInst("existential_cast", SilType.bool, [error, metadataOf(to)!, slot]))
+        _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", SilType.bool, [isOne])), "an error that is not \(to.toDisplayString())"))
+        destroy(error)
+        return emit(LoadInst(slot, .Take))
+    }
+
+    /// An error on its way out of a bridged function whose error is written
+    /// where its caller says: written there, as the type it is, and the
+    /// address thrown. False for any other function. The C#'s ErrorOut.
+    fn writeErrorOut(_ error: inout SilValue) -> Bool {
+        guard let into = errorOut, handlers.isEmpty, current != none else {
+            return false
+        }
+
+        // An 'any Error' that is one of its type: taken out of its box.
+        if let box = error.type as? ClassType, box.name == "any$Error", let intoAddress = into.type as? AddressType, let thrownHere = intoAddress.pointee as? OpaqueType,
+            let own = symbol.thrownType {
+            let named = canonicalHere(sub(own))
+            if isOpaqueHere(named) {
+                error = unerased(owned(error), named, thrownHere)
+            }
+        }
+
+        // One of a union's members, or a part of it, put in the union there.
+        if let given = error.type as? OpaqueType, let intoAddress = into.type as? AddressType, let unionType = intoAddress.pointee as? OpaqueType, unionType.name != given.name,
+            unionType.name.contains(SilGen.unionName) {
+            _ = emit(BuiltinInst("union_inject", SilType.unit, [owned(error), into]))
+            error = into
+            return true
+        }
+
+        // A callee's, written where it was told: this function's own place.
+        if !(error.type is AddressType) {
+            _ = emit(StoreInst(owned(error), emit(BuiltinInst("opaque_cast", SilType.address(error.type), [into])), .Init))
+        }
+
+        error = into
+        return true
+    }
+
+    /// Where a callee that writes its error where it is told writes it,
+    /// given what the call throws here: none, a slot that is never written;
+    /// one this function throws too, its own caller's place; one of a type
+    /// known here, a slot it is taken from. None for an error this function
+    /// cannot take.
+    fn genericErrorOut(_ expected: AddressType, _ thrown: TypeSymbol) -> (passed: SilValue, slot: AllocStackInst?, cannotThrow: Bool)? {
+        let canonical = canonicalHere(sub(thrown))
+        if canonical.equals(generator.core.never) {
+            return (passed: emit(BuiltinInst("opaque_cast", expected, [newSlot(SilType.int)])), slot: none, cannotThrow: true)
+        }
+
+        var indirect = isOpaqueHere(canonical)
+        if !indirect, let held = lowerType(canonical), SilType.isIndirect(held) {
+            indirect = true
+        }
+
+        if indirect {
+            // The same error, or one a witness throws as its protocol names
+            // it.
+            if let own = errorOut, handlers.isEmpty {
+                var partOfUnion = false
+                if let ownAddress = own.type as? AddressType, let unionType = ownAddress.pointee as? OpaqueType, unionType.name.contains(SilGen.unionName),
+                    let part = lowerType(canonical) as? OpaqueType, part.name != unionType.name {
+                    partOfUnion = true
+                }
+
+                if !partOfUnion {
+                    if own.type == expected {
+                        return (passed: own, slot: none, cannotThrow: false)
+                    }
+
+                    return (passed: emit(BuiltinInst("opaque_cast", expected, [own])), slot: none, cannotThrow: false)
+                }
+            }
+
+            // Thrown on as 'any Error': a slot of its own, the error taken
+            // from there and boxed by its type's eraser where it goes.
+            if let opaque = lowerType(canonical) as? OpaqueType {
+                let errorSlot = newSlot(opaque)
+                return (passed: emit(BuiltinInst("opaque_cast", expected, [errorSlot])), slot: errorSlot, cannotThrow: false)
+            }
+
+            return none
+        }
+
+        guard let type = lowerType(canonical) else {
+            return none
+        }
+
+        let slot = newSlot(type)
+        return (passed: emit(BuiltinInst("opaque_cast", expected, [slot])), slot: slot, cannotThrow: false)
+    }
+
+    /// True for a type parameter of this unspecialised function, or an
+    /// associated type read through one, which no requirement makes another
+    /// type.
+    fn isOpaqueHere(_ type: TypeSymbol) -> Bool {
+        if let parameter = type as? TypeParameterSymbol, genericMetadata[parameter] != none {
+            return true
+        }
+
+        if !genericMetadata.isEmpty && SilGen.isAssociatedOf(type, genericParameterList()) {
+            let canonical = generator.canonical(type)
+            if canonical.equals(type) || isOpaqueHere(canonical) {
+                return true
+            }
+        }
+
+        if !genericMetadata.isEmpty && type is StructuralUnionTypeSymbol {
+            let made = generator.canonical(type)
+            if let unionType = made as? StructuralUnionTypeSymbol {
+                return unionType.cases.allSatisfy({ c in self.isOpaqueHere(c) })
+            }
+
+            return isOpaqueHere(made)
+        }
+
+        return false
+    }
+
+    /// Names the entry block's newest argument, for the debugger and for
+    /// finding a type parameter's metadata ('$metadata.T').
+    fn nameArgument(_ name: String) {
+        while function.parameterNames.count < entry!.arguments.count - 1 {
+            function.parameterNames.append("$argument\(function.parameterNames.count)")
+        }
+
+        function.parameterNames.append(name)
+    }
+
+    /// Takes the hidden parameters of an unspecialised function, after its
+    /// own: where its result goes, when it is a type parameter's, then the
+    /// metadata and the witness tables; a bridged function's result's
+    /// address and Self's metadata.
+    fn genericParameters(_ parameterTypes: SilType[>..], _ next: inout Int) {
+        if let generic = generator.unspecialised[function.name] {
+            let (_, shape) = generic
+            if function.type.result == SilType.unit && next < parameterTypes.count, let address = parameterTypes[next] as? AddressType, SilType.isIndirect(address.pointee) {
+                var takesOut = bridged != none
+                if !takesOut, let made = SilGen.resultOf(symbol), let returned = lowerType(made), SilType.isIndirect(returned) {
+                    takesOut = true
+                }
+
+                if takesOut {
+                    indirectResult = entry!.addArgument(parameterTypes[next])
+                    next += 1
+                    nameArgument("$out")
+                }
+            }
+
+            if let genericErrorAddress = function.type.thrown as? AddressType, next < parameterTypes.count, parameterTypes[next] == genericErrorAddress {
+                errorOut = entry!.addArgument(parameterTypes[next])
+                next += 1
+                nameArgument("$error")
+            }
+
+            for parameter in shape.parameters {
+                genericMetadata[parameter] = entry!.addArgument(parameterTypes[next])
+                next += 1
+                nameArgument("$metadata.\(SilGen.parameterName(parameter))")
+            }
+
+            for (parameter, protocolType) in shape.requirements {
+                genericTables[GenericTableKey(parameter, protocolType)] = entry!.addArgument(parameterTypes[next])
+                next += 1
+                nameArgument("$witnesses.\(SilGen.parameterName(parameter)).\(protocolType.name)")
+            }
+        }
+
+        guard let bridge = bridged else {
+            return
+        }
+
+        if bridge.opaqueResult && next < parameterTypes.count, let address = parameterTypes[next] as? AddressType, SilType.isIndirect(address.pointee),
+            !(function.type.thrown is AddressType && next == parameterTypes.count - 2) {
+            indirectResult = entry!.addArgument(parameterTypes[next])
+            next += 1
+            nameArgument("$out")
+        }
+
+        // Where an error of an associated type goes, which is thrown as that
+        // address.
+        if let errorAddress = function.type.thrown as? AddressType, next < parameterTypes.count, parameterTypes[next] == errorAddress {
+            errorOut = entry!.addArgument(parameterTypes[next])
+            next += 1
+            nameArgument("$error")
+        }
+
+        if next < parameterTypes.count && parameterTypes[next] == SilType.metadata {
+            var opaque: OpaqueType? = none
+            for parameterType in parameterTypes {
+                var seen = parameterType
+                if let address = parameterType as? AddressType {
+                    seen = address.pointee
+                }
+
+                if opaque == none, let found = seen as? OpaqueType {
+                    opaque = found
+                }
+            }
+
+            _ = entry!.addArgument(parameterTypes[next])
+            next += 1
+            var metadataName = "Self"
+            if let found = opaque, !function.parameterNames.contains("$metadata.\(found.name)") {
+                metadataName = found.name
+            }
+
+            nameArgument("$metadata.\(metadataName)")
+        }
+    }
+
+    /// In a bridged function, what arrived as a type parameter's value is
+    /// seen as the type it is: a parameter, copied out of the caller's
+    /// storage into a slot of its own; a 'self', read or changed where the
+    /// caller has it.
+    fn bridgeArguments() {
+        if bridged == none {
+            return
+        }
+
+        if let given = bridgeSelf, let loweredSelf = lowerType(SilGen.selfType(symbol, substitution)) {
+            if given.type is AddressType {
+                selfAddress = emit(BuiltinInst("opaque_cast", SilType.address(loweredSelf), [given]))
+            } else {
+                // A 'self' only read is read where the caller has it (an
+                // existential's box, borrowed for the call): not copied into
+                // a slot, each of its references retained, to be destroyed
+                // again as the witness returns.
+                selfAddress = emit(BuiltinInst("opaque_address", SilType.address(loweredSelf), [given]))
+            }
+        }
+
+        for (parameter, value) in bridgeParameters {
+            guard let type = lowerType(parameter.type) else {
+                failed = true
+                continue
+            }
+
+            let slot = newSlot(type, parameter.name)
+            _ = emit(StoreInst(emit(LoadInst(emit(BuiltinInst("opaque_address", SilType.address(type), [value])))), slot, .Init))
+            spilled[parameter] = slot
+            _ = spilledArguments.insert(value)
+            _ = parameters.remove(parameter)
+        }
+    }
+
+    /// A bridged function's body: the describer's hole, written out and
+    /// returned; a getter's read.
+    fn bridgeBody() -> Bool {
+        if let returned = bridged?.returns {
+            if let read = expression(returned) {
+                returnValue(read)
+            }
+
+            return true
+        }
+
+        guard let bridge = bridged, let at = bridge.describes else {
+            return false
+        }
+
+        // A debug describer writes it as '"\(x:?)"' would.
+        let value = BoundParameterAccess(at, symbol.parameters[0])
+        var text: SilValue? = none
+        if bridge.debug {
+            if let spec = debugSpec(at) {
+                text = formattedHole(value, BoundFormatSpec(at, spec, SilGen.debugFormat))
+            }
+        } else {
+            text = hole(value, none)
+        }
+
+        if let written = text {
+            returnValue(written)
+        }
+
+        return true
+    }
+
+    /// A returned value, when the function writes its result where its
+    /// caller says: stored there — a type parameter's value as it is, or in
+    /// a bridged function the value of the type it is, through the address
+    /// seen as that type — and nothing left to return. The C#'s
+    /// IndirectResult.
+    fn toIndirectResult(_ value: SilValue?) -> SilValue? {
+        guard let result = indirectResult, let given = value, !(given is UnitValue), current != none else {
+            return value
+        }
+
+        let held = owned(given)
+        var into: SilValue = result
+        if given.type != (result.type as! AddressType).pointee {
+            into = emit(BuiltinInst("opaque_cast", SilType.address(given.type), [result]))
+        }
+
+        _ = emit(StoreInst(held, into, .Init))
+        return none
+    }
+
+    /// An opaque type's witness table for a protocol: a type parameter's
+    /// given, or the one a given one's refines through its bases; else, as
+    /// for an associated type, the registry's, kept at the call.
+    fn tableFor(_ subject: TypeSymbol, _ given: NamedTypeSymbol) -> SilValue {
+        let protocolType = given.originalDefinition
+        if let parameter = subject as? TypeParameterSymbol {
+            if let table = genericTables[GenericTableKey(parameter, protocolType)] {
+                return table
+            }
+
+            for (key, value) in genericTables {
+                if key.parameter === parameter, let path = FunctionLowering.basePath(key.protocolType, protocolType) {
+                    var at = value
+                    for index in path {
+                        at = emit(BuiltinInst("witness_base:\(index)", SilType.witnessTable, [at]))
+                    }
+
+                    return at
+                }
+            }
+        }
+
+        return emit(BuiltinInst("witness_table_known:\(SilGen.qualifiedName(protocolType))", SilType.witnessTable, [metadataOf(subject)!]))
+    }
+
+    static fn basePathOf(_ from: NamedTypeSymbol, _ to: NamedTypeSymbol) -> Int[>..]? => FunctionLowering.basePath(from.originalDefinition, to.originalDefinition)
+
+    /// The indices of the bases to follow from one protocol's table to one
+    /// it refines; none when it does not.
+    static fn basePath(_ from: NamedTypeSymbol, _ to: NamedTypeSymbol) -> Int[>..]? {
+        if from === to {
+            return []
+        }
+
+        var bases: NamedTypeSymbol[>..] = []
+        for base in SilGen.bases(from) {
+            bases.append(base.originalDefinition)
+        }
+
+        for i in 0..<bases.count {
+            if let rest = FunctionLowering.basePath(bases[i], to) {
+                var path: Int[>..] = [i]
+                path.append(contentsOf: rest)
+                return path
+            }
+        }
+
+        return none
+    }
+
+    /// A type's metadata here: a type parameter's as given, any other's a
+    /// constant.
+    fn metadataOf(_ type: TypeSymbol) -> SilValue? {
+        if let parameter = type as? TypeParameterSymbol, let given = genericMetadata[parameter] {
+            return given
+        }
+
+        // An associated type of the type an existential was opened as: from
+        // the table of its conformance, here.
+        if let member = type as? DependentMemberTypeSymbol, let declaring = member.associated.containingSymbol as? NamedTypeSymbol, FunctionLowering.isOpenedHere(type) {
+            let index = declaring.originalDefinition.associatedTypes.firstIndex(where: { a in a === member.associated }) ?? -1
+            return emit(BuiltinInst("witness_associated:\(index)", SilType.metadata, [tableFor(member.baseType, declaring)]))
+        }
+
+        // An associated type's: found where the function starts, from the
+        // table of its base's conformance.
+        if !genericMetadata.isEmpty && SilGen.isAssociatedOf(type, genericParameterList()) {
+            let canonical = generator.canonical(type)
+            if !canonical.equals(type) {
+                return metadataOf(canonical)
+            }
+
+            return emit(BuiltinInst("opaque_metadata:\(generator.opaqueName(type))", SilType.metadata))
+        }
+
+        // A union of them: made at run time from its members'.
+        if type is StructuralUnionTypeSymbol && isOpaqueHere(type) {
+            let canonicalUnion = generator.canonical(type)
+            if !canonicalUnion.equals(type) {
+                return metadataOf(canonicalUnion)
+            }
+
+            return emit(BuiltinInst("opaque_metadata:\(generator.opaqueName(type))", SilType.metadata))
+        }
+
+        // An array of a type parameter's values: made at run time from the
+        // element's.
+        if let array = type as? ArrayTypeSymbol, SilGen.isArrayOf(type, genericParameterList()) {
+            guard let element = metadataOf(array.elementType) else {
+                return none
+            }
+
+            return emit(BuiltinInst(array.arrayKind == .Slice ? "metadata_slice" : "metadata_array", SilType.metadata, [element]))
+        }
+
+        guard let lowered = lowerType(type) else {
+            return none
+        }
+
+        // A type a function declares, which nothing that looks for the types
+        // that conform to a protocol finds: code compiled once may box it.
+        if let local = type as? NamedTypeSymbol, !local.isConstructed, local.containingSymbol is FunctionSymbol, !local.declarations.isEmpty {
+            generator.given(local, lowered, local.declarations[0])
+        }
+
+        return emit(MetadataInst(generator.metadataType(type, lowered)))
+    }
+
+    /// The type parameter of this function a requirement's call is on, as
+    /// Self, or an associated type read through one; none for a call on
+    /// anything else.
+    fn opaqueSelf(_ call: BoundCall) -> TypeSymbol? {
+        guard !genericMetadata.isEmpty, let protocolType = SilGen.requirementProtocol(call.function) else {
+            return none
+        }
+
+        let selfParameter = protocolType.originalDefinition.selfTypeParameter
+        var selfType: TypeSymbol? = none
+        if let receiver = call.receiver {
+            if let typeExpression = receiver as? BoundTypeExpression {
+                selfType = sub(typeExpression.referencedType)
+            } else if let metatype = receiver.type as? MetatypeTypeSymbol {
+                selfType = sub(metatype.instanceType)
+            } else {
+                selfType = sub(receiver.type)
+            }
+        } else {
+            if let parameter = selfParameter, let stated = call.substitution.lookup(parameter) {
+                selfType = sub(stated)
+            }
+
+            if selfType == none, let parameter = selfParameter {
+                var i = 0
+                while i < call.function.parameters.count && i < call.arguments.count {
+                    if call.function.parameters[i].type.equals(parameter) {
+                        selfType = sub(call.arguments[i].type)
+                        break
+                    }
+
+                    i += 1
+                }
+            }
+        }
+
+        if let found = selfType, isOpaqueHere(found) {
+            return canonicalHere(found)
+        }
+
+        return none
+    }
+
+    /// An opaque type here as the requirements in force read it.
+    fn canonicalHere(_ type: TypeSymbol) -> TypeSymbol {
+        if let parameter = type as? TypeParameterSymbol, genericMetadata[parameter] != none {
+            return type
+        }
+
+        return generator.canonical(type)
+    }
+
+    /// Where a call writes a result of a type parameter's type: a slot of
+    /// the type it is here, which the call is given the address of — seen as
+    /// the callee's type parameter, when the type is known here. None when
+    /// the result is not one.
+    fn genericOut(_ expected: SilType, _ given: TypeSymbol) -> (passed: SilValue, slot: AllocStackInst)? {
+        guard let address = expected as? AddressType, SilType.isIndirect(address.pointee), let type = lowerType(given) else {
+            return none
+        }
+
+        let slot = newSlot(type)
+        if SilType.sameErasingOpaque(type, address.pointee) && SilType.isIndirect(type) {
+            return (passed: slot, slot: slot)
+        }
+
+        return (passed: emit(BuiltinInst("opaque_cast", expected, [slot])), slot: slot)
+    }
+
+    /// The result a call wrote where it was told: taken out of the slot.
+    fn takeOut(_ invoked: SilValue?, _ slot: AllocStackInst) -> SilValue? {
+        if invoked == none || current == none {
+            return invoked
+        }
+
+        return emit(LoadInst(slot, slot.elementType.isTrivial ? LoadKind.Trivial : LoadKind.Take))
+    }
+
+    /// A requirement called on a type parameter in unspecialised code: its
+    /// witness, from the type parameter's table, given the value and the
+    /// type's metadata, and for a result of Self, where to put it.
+    fn genericRequirementCall(_ call: BoundCall, _ parameter: TypeSymbol) -> SilValue? {
+        let callee = call.function
+        fn ownGiven(_ own: TypeParameterSymbol) -> TypeSymbol? {
+            let given = own.opaqueParameter == none ? call.substitution.lookup(own) : SilGen.opaqueGiven(call, own)
+            if let found = given {
+                return self.sub(found)
+            }
+
+            return none
+        }
+
+        let protocolType = SilGen.requirementProtocol(callee)!.originalDefinition
+        let index = generator.genericRequirements(protocolType).firstIndex(where: { r in r.member === callee }) ?? -1
+        guard index >= 0, let type = generator.genericEntryType(protocolType, callee) else {
+            return missing(call, "'\(callee.name)' through a witness table")
+        }
+
+        if SilGen.ownParameters(callee).contains(where: { p in ownGiven(p) == none }) {
+            return missing(call, "'\(callee.name)' given values of two types for one 'some' parameter's type")
+        }
+
+        let code = emit(BuiltinInst("witness_generic:\(index)", type, [tableFor(parameter, protocolType)]))
+        var arguments: SilValue[>..] = []
+        var borrows: SilValue[>..] = []
+        if SilGen.hasSelf(callee) {
+            // Implicitly, a protocol extension's own self.
+            var selfArgument: SilValue? = none
+            if callee.isMutating {
+                if let receiver = call.receiver {
+                    selfArgument = address(receiver, &borrows)
+                } else {
+                    selfArgument = selfAddress
+                }
+            } else if let receiver = call.receiver {
+                selfArgument = borrow(receiver)
+            } else if let given = selfValue {
+                selfArgument = given
+            } else if let at = selfAddress {
+                selfArgument = hold(emit(LoadInst(at)))
+            }
+
+            guard let selfGiven = selfArgument else {
+                endAll(borrows)
+                return missing(call, "the receiver of this call")
+            }
+
+            if !callee.isMutating {
+                borrows.append(selfGiven)
+            }
+
+            arguments.append(selfGiven)
+        }
+
+        // Where each of the call's arguments is passed: the closures the
+        // requirement only lends.
+        var positions: Int[>..] = []
+        for i in 0..<call.arguments.count {
+            var argument: SilValue? = none
+            positions.append(arguments.count)
+            if callee.parameters[i].modifier == .InOut {
+                argument = address(call.arguments[i], &borrows)
+            } else if SilType.isIndirect(type.parameters[arguments.count]) {
+                // Where it is, or, of a type the requirements in force make
+                // known here, in a slot of its own.
+                let passed = SilGen.passedAsItIs(call.arguments[i])
+                argument = genericArgument(passed, sub(passed.type), type.parameters[arguments.count], &borrows)
+            } else {
+                argument = borrow(call.arguments[i])
+                if let borrowed = argument {
+                    borrows.append(borrowed)
+                }
+            }
+
+            guard let given = argument else {
+                endAll(borrows)
+                return none
+            }
+
+            arguments.append(given)
+        }
+
+        // Self's metadata: what a metatype receiver holds, or the type
+        // parameter's.
+        var metadata: SilValue? = none
+        if let receiver = call.receiver, receiver.type is MetatypeTypeSymbol, !(receiver is BoundTypeExpression) {
+            metadata = expression(receiver)
+        } else {
+            metadata = metadataOf(parameter)
+        }
+
+        guard let selfMetadata = metadata else {
+            endAll(borrows)
+            return none
+        }
+
+        // Where the result goes, when there is a place for it before the
+        // error's and the metadata.
+        let errorAddress = type.thrown as? AddressType
+        let ownShape = generator.ownShape(callee)
+        var ownHidden = 0
+        if let shape = ownShape {
+            ownHidden = shape.parameters.count + shape.requirements.count
+        }
+
+        let hasOut = arguments.count < type.parameters.count - 1 - ownHidden - (errorAddress == none ? 0 : 1)
+        var result: (passed: SilValue, slot: AllocStackInst)? = none
+        var openedBuffer: SilValue? = none
+        var resultMetadata: SilValue? = none
+        if hasOut && type.parameters[arguments.count] is AddressType {
+            resultMetadata = openedBufferMetadata(sub(call.type))
+        }
+
+        if let bufferMetadata = resultMetadata {
+            // Of the type an existential was opened as, or one of its
+            // associated types: a buffer its metadata sizes, which the
+            // erasure takes, let go if the call throws.
+            let buffer = emit(BuiltinInst("opaque_alloc", type.parameters[arguments.count], [bufferMetadata]))
+            openedBuffer = buffer
+            arguments.append(buffer)
+            borrows.append(OnError({
+                _ = self.emit(BuiltinInst("opaque_free", SilType.unit, [buffer]))
+            }))
+        } else if hasOut, let into = genericOut(type.parameters[arguments.count], sub(call.type)) {
+            result = into
+            arguments.append(into.passed)
+        }
+
+        // An error of an associated type: where it goes.
+        var error: (passed: SilValue, slot: AllocStackInst?, cannotThrow: Bool)? = none
+        if let expected = errorAddress {
+            // One of the requirement's own parameters', 'throws(R.Failure)',
+            // is of what the call binds it to.
+            var ownMap: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            for own in SilGen.ownParameters(callee) {
+                if let given = ownGiven(own) {
+                    ownMap[own] = given
+                }
+            }
+
+            let own = TypeSubstitution(ownMap)
+            guard let thrown = callee.thrownType, let place = genericErrorOut(expected, own.apply(SilGen.through(thrown, protocolType, parameter))) else {
+                endAll(borrows)
+                return missing(call, "where this call's error goes")
+            }
+
+            error = place
+            arguments.append(place.passed)
+        }
+
+        // Its own type parameters' metadata and tables: what the call binds
+        // them to.
+        if let shape = ownShape {
+            var boundMap: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            for own in shape.parameters {
+                boundMap[own] = ownGiven(own)!
+            }
+
+            let ownBound = TypeSubstitution(boundMap)
+            for (ownParameter, ownProtocol) in shape.requirements {
+                if let given = ownBound.lookup(ownParameter), !SilGen.mentions(given, genericParameterList()) {
+                    _ = generator.genericTable(given, ownProtocol, call.syntax, describe: true, debugDescribe: true)
+                }
+            }
+
+            // A 'some P' parameter's type is passed by its metadata alone,
+            // and the witness finds its table of P in the registry (#341).
+            for ownParameter in shape.parameters {
+                if let opaque = ownParameter.opaqueParameter, let given = ownBound.lookup(ownParameter), !SilGen.mentions(given, genericParameterList()) {
+                    for part in CompositionTypeSymbol.partsOf(opaque.constraint) {
+                        if let named = part as? NamedTypeSymbol, named.typeKind == .Protocol, !SilGen.isMarker(named) {
+                            _ = generator.genericTable(given, named.originalDefinition, call.syntax, describe: true, debugDescribe: true)
+                        }
+                    }
+                }
+            }
+
+            guard let hidden = genericHiddenArguments(shape, ownBound, call.syntax) else {
+                endAll(borrows)
+                return none
+            }
+
+            arguments.append(contentsOf: hidden)
+        }
+
+        arguments.append(selfMetadata)
+        var lending: Int[>..] = []
+        for (i, position) in positions.enumerated() {
+            if i < callee.parameters.count && FunctionLowering.lendsClosure(callee.parameters[i]) {
+                lending.append(position)
+            }
+        }
+
+        let lentPositions = FunctionLowering.lentOf(arguments, lending)
+        var cannotThrow = false
+        var errorSlot: AllocStackInst? = none
+        if let place = error {
+            cannotThrow = place.cannotThrow
+            errorSlot = place.slot
+        }
+
+        let invoked = invoke(code, type, arguments, &borrows, call.syntax, cannotThrow: cannotThrow, errorSlot: errorSlot, lent: lentPositions)
+        if let buffer = openedBuffer {
+            if invoked == none || current == none {
+                return invoked
+            }
+
+            return buffer
+        }
+
+        if let written = result {
+            return takeOut(invoked, written.slot)
+        }
+
+        return asSeen(invoked, call.type)
+    }
+
+    /// An array of a type parameter's values a table's entry gives back,
+    /// seen as this code's array of them.
+    fn asSeen(_ result: SilValue?, _ wanted: TypeSymbol) -> SilValue? {
+        if let value = result, let given = value.type as? ArrayType, SilType.mentionsOpaque(given), let here = lowerType(wanted), here != given, current != none {
+            return emit(BuiltinInst("opaque_take_as", here, [value]))
+        }
+
+        return result
+    }
+
+    /// Whether a type is one an existential was opened as in the code being
+    /// lowered — not a type parameter of the function's own — or an
+    /// associated type read through one: a value of it lives in a buffer its
+    /// metadata sizes, as nothing here can copy it.
+    static fn isOpenedHere(_ type: TypeSymbol) -> Bool {
+        if let parameter = type as? TypeParameterSymbol {
+            return parameter.openedFrom != none
+        }
+
+        if let member = type as? DependentMemberTypeSymbol {
+            return FunctionLowering.isOpenedHere(member.baseType)
+        }
+
+        return false
+    }
+
+    /// The type parameter of this function a property requirement is read
+    /// on, or none for any other read.
+    fn genericPropertyOf(_ access: BoundFieldAccess) -> TypeSymbol? {
+        guard !genericMetadata.isEmpty, let owner = access.field.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol else {
+            return none
+        }
+
+        guard let receiver = access.receiver else {
+            return none
+        }
+
+        var on: TypeSymbol
+        if let typeExpression = receiver as? BoundTypeExpression {
+            on = sub(typeExpression.referencedType)
+        } else if let metatype = receiver.type as? MetatypeTypeSymbol {
+            on = sub(metatype.instanceType)
+        } else {
+            on = sub(receiver.type)
+        }
+
+        return isOpaqueHere(on) ? canonicalHere(on) : none
+    }
+
+    /// A property requirement read on a type parameter: its getter, from
+    /// the table, given the value and the metadata.
+    fn genericPropertyRead(_ access: BoundFieldAccess, _ parameter: TypeSymbol) -> SilValue? {
+        let field = access.field
+        let protocolType = (field.containingSymbol as! NamedTypeSymbol).originalDefinition
+        let index = generator.genericRequirements(protocolType).firstIndex(where: { r in r.member === field }) ?? -1
+        guard index >= 0, let type = generator.genericEntryType(protocolType, field) else {
+            return missing(access, "'\(field.name)' through a witness table")
+        }
+
+        let code = emit(BuiltinInst("witness_generic:\(index)", type, [tableFor(parameter, protocolType)]))
+        var arguments: SilValue[>..] = []
+        var borrows: SilValue[>..] = []
+        if !field.isStatic {
+            guard let receiver = access.receiver, let selfGiven = borrow(receiver) else {
+                return missing(access, "the receiver of this property")
+            }
+
+            arguments.append(selfGiven)
+            borrows.append(selfGiven)
+        }
+
+        var result: (passed: SilValue, slot: AllocStackInst)? = none
+        var openedBuffer: SilValue? = none
+        var resultMetadata: SilValue? = none
+        if type.parameters[arguments.count] is AddressType {
+            resultMetadata = openedBufferMetadata(sub(access.type))
+        }
+
+        if let bufferMetadata = resultMetadata {
+            // Of the type an existential was opened as, or one of its
+            // associated types: a buffer its metadata sizes, which the
+            // erasure takes.
+            let buffer = emit(BuiltinInst("opaque_alloc", type.parameters[arguments.count], [bufferMetadata]))
+            openedBuffer = buffer
+            arguments.append(buffer)
+        } else {
+            result = genericOut(type.parameters[arguments.count], sub(access.type))
+            if let into = result {
+                arguments.append(into.passed)
+            }
+        }
+
+        arguments.append(metadataOf(parameter)!)
+        let invoked = invoke(code, type, arguments, &borrows, access.syntax)
+        if let buffer = openedBuffer {
+            if invoked == none || current == none {
+                return invoked
+            }
+
+            return buffer
+        }
+
+        if let written = result {
+            return takeOut(invoked, written.slot)
+        }
+
+        return asSeen(invoked, access.type)
+    }
+
+    /// Whether a call of a generic function goes to its unspecialised
+    /// instance: when it has one and what the call binds each type parameter
+    /// to can be passed — a type parameter here, as it is, or a type whose
+    /// metadata and witness tables are made for it. The shape it takes, or
+    /// none when it does not (the C#'s false; its out parameter is the
+    /// result).
+    fn callsUnspecialised(_ callee: FunctionSymbol, _ bound: TypeSubstitution, _ at: SyntaxNode) -> GenericShape? {
+        // A specialised build calls generic code compiled once only for a
+        // type known by its metadata alone: one a call that opens a Type
+        // binds, or one the code it runs is compiled once for. Whatever such
+        // code binds to known types — 'sortUnstable()' of an 'Int[]' — is
+        // specialised as anywhere else (#519).
+        if generator.generics != .Unspecialised && !bound.parameters.contains(where: { p in
+            guard let given = bound.lookup(p) else {
+                return false
+            }
+
+            if let opened = given as? TypeParameterSymbol, opened.openedFrom != none {
+                return true
+            }
+
+            return self.isOpaqueHere(given) || SilGen.mentions(given, self.genericParameterList())
+        }) {
+            return none
+        }
+
+        guard let found = generator.unspecialisedShape(callee) else {
+            return none
+        }
+
+        for parameter in found.parameters {
+            guard let given = bound.lookup(parameter) else {
+                return none
+            }
+
+            if isOpaqueHere(given) {
+                continue
+            }
+
+            // An array, an optional or a tuple of this function's type
+            // parameter's values: its metadata made at run time.
+            if !(given is TypeParameterSymbol) && !(given is MetatypeTypeSymbol) && SilGen.isHeld(given, genericParameterList()) {
+                if !found.protocolsOf(parameter).allSatisfy({ p in self.generator.hasTemplate(given, p) }) {
+                    return none
+                }
+
+                continue
+            }
+
+            if SilGen.mentions(given, genericParameterList()) {
+                return none
+            }
+
+            guard let lowered = lowerType(given) else {
+                return none
+            }
+
+            if let nominal = lowered as? NominalType, nominal.isNoncopyable {
+                return none
+            }
+
+            for protocolType in found.protocolsOf(parameter) {
+                if !generator.genericTable(given, protocolType, at, describe: generator.describesValues(callee), debugDescribe: generator.debugDescribesValues(callee)) {
+                    return none
+                }
+            }
+        }
+
+        // What its 'where' clauses ask of an associated type, the callee
+        // finds in the registry: the tables are made where the type is known.
+        var extended = callee.containingSymbol as? ExtensionSymbol
+        if extended == none, let field = callee.containingSymbol as? FieldSymbol {
+            extended = field.containingSymbol as? ExtensionSymbol
+        }
+
+        var requirements = callee.conformanceRequirements
+        if let declared = extended {
+            requirements.append(contentsOf: declared.conformanceRequirements)
+        }
+
+        for requirement in requirements {
+            let subject = requirement.subject
+            let named = sub(SilGen.withAssociatedTypes(callee, bound).apply(subject))
+            if let direct = subject as? TypeParameterSymbol, found.parameters.contains(where: { p in p === direct }) {
+                continue
+            }
+
+            if !(named is NamedTypeSymbol || named is ArrayTypeSymbol || named is OptionalTypeSymbol) || SilGen.mentions(named, genericParameterList()) {
+                continue
+            }
+
+            for part in CompositionTypeSymbol.partsOf(requirement.constraint) {
+                if let protocolType = part as? NamedTypeSymbol,
+                    !generator.genericTable(named, protocolType.originalDefinition, at, describe: generator.describesValues(callee), debugDescribe: generator.debugDescribesValues(callee)) {
+                    return none
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// An argument for a parameter of a type parameter's type, to an
+    /// unspecialised callee, which borrows it where it is: a value of a type
+    /// parameter here as it is; a local, or a field of one, in its own
+    /// storage when the call cannot change it ('inPlace'); and any other in
+    /// a slot that holds it without a copy, seen as the callee's type
+    /// parameter, until the call is done.
+    fn genericArgument(_ argument: BoundExpression, _ given: TypeSymbol, _ expected: SilType, _ borrows: inout SilValue[>..], inPlace: Bool = false) -> SilValue? {
+        var indirect = isOpaqueHere(given)
+        if !indirect, let held = lowerType(given), SilType.isIndirect(held) {
+            indirect = true
+        }
+
+        if indirect {
+            guard let value = borrow(argument) else {
+                return none
+            }
+
+            borrows.append(value)
+            if SilType.sameErasingOpaque(value.type, expected) {
+                return value
+            }
+
+            return emit(BuiltinInst("opaque_borrow_as", expected, [value]))
+        }
+
+        guard let type = lowerType(given) else {
+            return none
+        }
+
+        if inPlace, let lent = genericInPlace(argument, type, expected, &borrows) {
+            return lent
+        }
+
+        guard let borrowed = borrow(argument) else {
+            return none
+        }
+
+        borrows.append(borrowed)
+        return genericLent(borrowed, type, expected, &borrows)
+    }
+
+    /// An argument for a 'consuming' parameter of a type parameter's type,
+    /// to an unspecialised callee, which owns it: a value of its own, moved
+    /// where the callee takes it from, and not destroyed here.
+    fn genericOwnedArgument(_ argument: BoundExpression, _ given: TypeSymbol, _ expected: SilType) -> SilValue? {
+        guard let value = expression(argument) else {
+            return none
+        }
+
+        let handed = owned(value)
+        if isOpaqueHere(given) || SilType.isIndirect(handed.type) {
+            if SilType.sameErasingOpaque(handed.type, expected) {
+                return handed
+            }
+
+            return emit(BuiltinInst("opaque_take_as", expected, [handed]))
+        }
+
+        // Taken out of the slot by the call, which the slot's destroy then
+        // knows.
+        let slot = newSlot(handed.type)
+        _ = emit(StoreInst(handed, slot, .Init))
+        return emit(LoadInst(emit(BuiltinInst("opaque_cast", SilType.address(expected), [slot])), .Take))
+    }
+}

@@ -1,0 +1,1187 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/LlvmEmitter.Debug.cs: debug information (DWARF 5, or
+// CodeView for Windows).
+//
+// The C#'s nested DebugInfo is top level here. Its types by SilType, whose
+// equality is the type's text, are by 'description', a type with no
+// values kept as ""; its lexical blocks by function and scope are by a key
+// of the two. The C#'s regex OpaqueName is 'withoutOpaque'. Each node's
+// parts are worked out in the order the C#'s interpolation evaluates them:
+// that order numbers the nodes.
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Text
+
+extension LlvmEmitter {
+    /// Whether a forwarding thunk's prologue is given a line of its own for
+    /// this compiler: for an LLVM before 20, which ends no prologue on line
+    /// 0 (see DebugInfo.subprogram). Apple's lldb steps through the thunk as
+    /// a trampoline whatever its lines.
+    public static fn thunkPrologueHasALine(_ compiler: (major: Int, apple: Bool)?) -> Bool {
+        guard let known = compiler else {
+            return false
+        }
+
+        return !known.apple && known.major < 20
+    }
+
+    /// A function's name without its type arguments, nor its type's:
+    /// 'Demo.Box.get' for 'Demo.Box<Int>.get', and 'Demo.describe' for
+    /// 'Demo.describe<T>' — what a generic instance's subprogram is named,
+    /// for a breakpoint by name to find every instance. A '<' that is an
+    /// operator's name, after a dot, is kept, as is the '>' of an arrow.
+    public static fn genericName(_ name: String) -> String {
+        if !name.contains(character: '<') {
+            return name
+        }
+
+        var scalars: Char[>..] = []
+        for c in name {
+            scalars.append(c)
+        }
+
+        let result = TextBuilder()
+        var depth = 0
+        for i in 0..<scalars.count {
+            let c = scalars[i]
+            if c == '<' && (depth > 0 || i > 0 && (LlvmEmitter.isLetterOrDigit(scalars[i - 1]) || scalars[i - 1] == '_' || scalars[i - 1] == '>')) {
+                depth += 1
+            } else if c == '>' && depth > 0 && scalars[i - 1] != '-' {
+                depth -= 1
+            } else if depth == 0 {
+                result.append(c)
+            }
+        }
+
+        return depth == 0 ? result.build() : name
+    }
+
+    /// .NET's char.IsLetterOrDigit: a letter, or a decimal digit of any script.
+    static fn isLetterOrDigit(_ c: Char) -> Bool => c.isLetter || c.isDigit || c.generalCategory == .DecimalNumber
+}
+
+/// The DWARF metadata: one compile unit, a file per source, a subprogram per
+/// function, a location per instruction, and a variable per local and
+/// parameter — what lldb needs for frames, locals and their types.
+///
+/// Every type is described as it is laid out, so that lldb with no help at
+/// all shows something true. A type that needs the formatter plugin
+/// ('tools/lldb/sable_lldb.py') to read well is a typedef named as Sable
+/// names it over a type whose name says what kind it is — the plugin
+/// matches on that suffix:
+///
+/// - 'String': a pointer to 'SableString' — header, byte length, scalar
+///   count, bytes.
+/// - '[T]': '[T]$list', holding '$buffer', a pointer to '[T]$buffer' —
+///   header, count, capacity, elements; null when empty.
+/// - A class 'C': 'C$ref', holding '$object', a pointer to 'C$object' —
+///   header, then every field, a superclass's first.
+/// - A union 'U': 'U$union' — '$tag', an enumeration of the case names,
+///   then '$payload', a C union of the cases' payloads.
+/// - 'T?': 'T?$optional', laid out as a union; an optional class reference
+///   is the reference, null for none.
+/// - '(A) -> R': '(A) -> R$closure' — '$function' and the '$context' object.
+/// - 'any P': 'any P$existential' — a closure per requirement, all sharing
+///   the box that holds the value.
+/// - A struct of a type parameter's values behind references, in
+///   unspecialised code: 'M.Holder<T>$generic', its fields.
+/// - A variable whose type is laid out at run time: 'SableValue$dynamic',
+///   where it is and its type's metadata (see dynamicVariable).
+/// - An '@inline_layout' struct 'S': 'S$inline', holding '$block', a pointer
+///   to 'S$block' — header, length, capacity, then 'S$fields', its
+///   fixed-size fields.
+///
+/// An enum whose cases carry nothing is a DWARF enumeration, which lldb
+/// prints by name unaided; a tuple is a struct with members '0', '1', …; a
+/// struct is a struct.
+///
+/// 'codeView': describe the program in CodeView rather than DWARF: on
+/// Windows, where the linker gathers CodeView into the PDB its debuggers
+/// (Visual Studio, WinDbg, lldb) read, and ignores DWARF. The nodes are the
+/// same; LLVM writes them as the module's flag asks. 'optimised': whether
+/// the compile unit says it was optimised. 'sources': the files whose text
+/// the line table carries, by name. 'gdbScripts': carry gdb's printers
+/// ('tools/gdb/sable_gdb.py') in the program's '.debug_gdb_scripts'
+/// section, where gdb finds them once it trusts the program's directory: an
+/// ELF program's.
+final class DebugInfo {
+    let directory: String
+    let codeView: Bool
+    let optimised: Bool
+    let sources: Dictionary<String, String>?
+    let gdbScripts: Bool
+
+    var nodes: String[>..] = []
+    var unique: Dictionary<String, String> = [:]
+    var files: Dictionary<String, String> = [:]
+
+    /// The types' nodes, by the types' text; "" for a type with no values.
+    var types: Dictionary<String, String> = [:]
+
+    /// The types a formatter may look up by name ('keep'), with the names they go by.
+    var kept: Dictionary<String, SilType> = [:]
+    var unitMade: String? = none
+    var firstFile: String? = none
+
+    /// Each function's subprogram, by name and variant: its own code and
+    /// every copy the inliner made of it share it.
+    var subprograms: Dictionary<String, String> = [:]
+
+    /// The lexical blocks' nodes, by function, variant and scope
+    /// ('blockKey'), made as an instruction or a variable is first in one.
+    var blocks: Dictionary<String, String> = [:]
+
+    var globals: String[>..] = []
+
+    /// Each '@inline_layout' struct's 'inlineValue', reserved before it is
+    /// described: an array of it may be in it.
+    var inlineValues: Dictionary<String, (node: String, bytes: Int)> = [:]
+
+    init(_ directory: String, codeView: Bool = false, optimised: Bool = false, sources: Dictionary<String, String>? = none, gdbScripts: Bool = false) {
+        self.directory = directory
+        self.codeView = codeView
+        self.optimised = optimised
+        self.sources = sources
+        self.gdbScripts = gdbScripts
+    }
+
+    /// A metadata node; identical bodies share one, unless it is distinct.
+    fn node(_ body: String, distinct: Bool = false) -> String {
+        if !distinct, let existing = unique[body] {
+            return existing
+        }
+
+        let name = "!\(nodes.count)"
+        nodes.append("\(name) = \(distinct ? "distinct " : "")\(body)")
+        if !distinct {
+            unique[body] = name
+        }
+
+        return name
+    }
+
+    /// A node whose body is written later, so that a type can refer to itself.
+    fn reserve() -> String {
+        let name = "!\(nodes.count)"
+        nodes.append("")
+        return name
+    }
+
+    fn define(_ name: String, _ body: String) {
+        nodes[DebugInfo.numberOf(name)] = "\(name) = \(body)"
+    }
+
+    /// The number of a node's name, '!12'.
+    static fn numberOf(_ name: String) -> Int {
+        var number = 0
+        for b in name.utf8Bytes() {
+            if b >= 0x30 && b <= 0x39 {
+                number = number * 10 + Int(b - 0x30)
+            }
+        }
+
+        return number
+    }
+
+    /// Starts the module: the compile unit, in the entry point's file, and
+    /// every class's type — a formatter finds an object's dynamic type by
+    /// the name its metadata carries, which need not be a type any variable
+    /// has ('keep').
+    fn begin(_ silModule: SilModule) {
+        var entry: String? = none
+        if let name = silModule.entryPoint, let found = silModule.find(name) {
+            entry = found.sourceFile
+        }
+
+        if entry == none {
+            entry = silModule.functions.first(where: { $0.sourceFile != none })?.sourceFile
+        }
+
+        _ = file(entry ?? "<unknown>")
+        for type in silModule.types {
+            if let classType = type as? ClassType, kept[classType.name] == none {
+                kept[classType.name] = classType
+            }
+        }
+
+        // A type made at run time is made, in the end, of these.
+        if silModule.unspecialisedGenerics {
+            let scalars: SilType[>..] = [SilType.int, SilType.bool, SilType.f64, SilType.f32, SilType.char, SilType.string, SilType.u8, SilType.u32]
+            for scalar in scalars {
+                keep(scalar, scalar.description)
+            }
+        }
+    }
+
+    /// Keeps a type's description for a formatter to find by the name its
+    /// metadata carries: a value unspecialised code holds, or an
+    /// existential, is of a type no variable need have (#297).
+    fn keep(_ type: SilType, _ name: String) {
+        if type != SilType.unit && !SilType.mentionsOpaque(type) && kept[name] == none {
+            kept[name] = type
+        }
+    }
+
+    fn file(_ fileName: String) -> String {
+        if let known = files[fileName] {
+            return known
+        }
+
+        // DWARF 5 can carry a file's text in the line table
+        // (DW_LNCT_LLVM_source), where lldb reads it; CodeView has no
+        // place for it, and names the file written out instead.
+        var source = ""
+        var fileDirectory = directory
+        if let texts = sources, let text = texts[fileName] {
+            if !codeView {
+                source = ", source: \(DebugInfo.quote(text))"
+            } else if let written = LibrarySourceFiles.place(fileName, text) {
+                fileDirectory = written
+            }
+        }
+
+        let made = node("!DIFile(filename: \(DebugInfo.quote(fileName)), directory: \(DebugInfo.quote(fileDirectory))\(source))")
+        files[fileName] = made
+        if firstFile == none {
+            firstFile = made
+        }
+
+        return made
+    }
+
+    var unit: String {
+        get {
+            if let made = unitMade {
+                return made
+            }
+
+            let made = reserve()
+            unitMade = made
+            return made
+        }
+    }
+
+    /// The function's file; for one the compiler made, the compile unit's —
+    /// or, for a forwarding thunk, a file no source is, as Swift's thunks
+    /// are: it has no line of the program's, and may be given a line of its
+    /// own (see subprogram).
+    fn fileOf(_ function: SilFunction) -> String {
+        if let source = function.sourceFile {
+            return file(source)
+        }
+
+        if function.trampolineTarget != none {
+            return file(DebugInfo.compilerGenerated)
+        }
+
+        return firstFile!
+    }
+
+    /// The file a forwarding thunk's prologue is said to be in: one no breakpoint by line can name.
+    static let compilerGenerated: String = "<compiler-generated>"
+
+    /// A function's subprogram, named by the function's full Sable name —
+    /// 'Demo.Point.length', 'Demo.main$closure0', and for a generic instance
+    /// 'Demo.describe<Int>' — which is what a backtrace shows and what
+    /// 'breakpoint set -n' takes.
+    ///
+    /// The name is the generic's (genericName), which a breakpoint by name
+    /// matches in every instance; an instance's own is its linkage name,
+    /// which lldb shows it by, having nothing to demangle, and also
+    /// matches. No other function has a linkage name: the symbol is the
+    /// same name behind 'sable.', and the prefix would only be noise in a
+    /// backtrace.
+    ///
+    /// 'suffix': the variant's, for a function written more than once
+    /// ('$baseline', '$avx2' and '$avx512' of a '@vectorised' one): each its
+    /// own subprogram, as LLVM requires a subprogram to be attached to one
+    /// function, and drops the whole module's debug information, with a
+    /// warning, where one is not.
+    fn subprogram(_ function: SilFunction, _ suffix: String = "") -> String {
+        if let known = subprograms[function.name + suffix] {
+            return known
+        }
+
+        let artificial = function.sourceFile == none
+        let fileNode = fileOf(function)
+        let line = artificial ? 0 : function.line
+        var scopeLine = line
+
+        // A forwarding thunk names what it forwards to: DW_AT_trampoline,
+        // which lldb steps through ('step' into a witness lands in the
+        // method, not back at the call).
+        //
+        // An lldb that does not (Ubuntu 24.04's lldb 18) still steps on
+        // through code at line 0 — unless the whole function is one line-0
+        // row: then it steps straight back out, over the call. An LLVM from
+        // before 20 writes just that: the row the scope line starts, and no
+        // second line-0 row where the prologue ends. For one of those the
+        // prologue is given a line of its own, in a file no source is:
+        // stepped into, the prologue is skipped, the body is line 0 to the
+        // end but not from the start, and lldb steps on through it into the
+        // method; a 'finish' from the method returns to line 0, which it
+        // steps out of to the caller. (A newer LLVM ends the prologue on the
+        // scope line, where lldb would stop; it needs nothing.)
+        var trampoline = ""
+        if let target = function.trampolineTarget {
+            trampoline = "targetFuncName: \(DebugInfo.quote(target)), "
+            if LlvmEmitter.thunkPrologueHasALine(NativeBuild.compilerVersion) {
+                scopeLine = 1
+            }
+        }
+
+        // A generic instance is named as its generic is, and linked by its
+        // own name: 'b Demo.describe' finds every instance of it,
+        // specialised or not, and 'b Demo.describe<Int>' the one.
+        let display = function.displayName ?? function.name
+        let generic = LlvmEmitter.genericName(display)
+        let linkage = generic == display ? "" : "linkageName: \(DebugInfo.quote(display)), "
+        let subroutineNode = subroutine(function.type)
+        let unitNode = unit
+        let body = "!DISubprogram(name: \(DebugInfo.quote(generic)), \(linkage)scope: \(fileNode), file: \(fileNode), "
+            + "line: \(line), type: \(subroutineNode), scopeLine: \(scopeLine), \(artificial ? "flags: DIFlagArtificial, " : "")spFlags: DISPFlagDefinition, unit: \(unitNode), \(trampoline))"
+        let made = node(body.replacing(", )", with: ")"), distinct: true)
+        subprograms[function.name + suffix] = made
+        return made
+    }
+
+    /// The key of a lexical block of a function's variant.
+    static fn blockKey(_ function: String, _ scope: Int) -> String => "\(scope) \(function)"
+
+    /// The node for a lexical scope of the function: the subprogram for its
+    /// own (0), else a block inside its parent's. One the function does not
+    /// know — code a pass cloned — is the function's.
+    fn scope(_ function: SilFunction, _ scope: Int, _ suffix: String = "") -> String {
+        if scope <= 0 || scope > function.scopes.count {
+            return subprogram(function, suffix)
+        }
+
+        let key = DebugInfo.blockKey(function.name + suffix, scope)
+        if let known = blocks[key] {
+            return known
+        }
+
+        let lexical = function.scopes[scope - 1]
+        let parentNode = self.scope(function, lexical.parent, suffix)
+        let fileNode = fileOf(function)
+        let made = node("!DILexicalBlock(scope: \(parentNode), file: \(fileNode), line: \(lexical.line), column: \(DebugInfo.column(lexical.column)))", distinct: true)
+        blocks[key] = made
+        return made
+    }
+
+    /// The location of code in 'function' at 'location': for code the SIL
+    /// inliner copied there, where it was written, in its callee's scope,
+    /// inlined at the call — and so on out, for a callee's own inlined code
+    /// — so that a backtrace shows the inlined frames, and a breakpoint on a
+    /// line or a function inlined is found in every copy.
+    ///
+    /// 'suffix': the variant of 'function' being written (subprogram); a
+    /// callee inlined in it is its own.
+    fn location(_ function: SilFunction, _ location: SilLocation, _ suffix: String = "") -> String {
+        var here = self.location(location.line, location.column, scope(function, location.scope, suffix))
+        var inlinedAt = location.inlined
+        while let inlined = inlinedAt {
+            let scopeNode = scope(inlined.callee, inlined.at.scope)
+            here = node("!DILocation(line: \(inlined.at.line), column: \(DebugInfo.column(inlined.at.column)), scope: \(scopeNode), inlinedAt: \(here))")
+            inlinedAt = inlined.at.inlined
+        }
+
+        return here
+    }
+
+    /// A column as DWARF keeps one, 16 bits: one further along a long line
+    /// (generated code's) is the last there is.
+    static fn column(_ column: Int) -> Int => column.min(other: 65535)
+
+    /// A global of the program's, for 'target variable' and for expressions
+    /// to read: named by its last part ('limit' for 'Demo.limit'), since a
+    /// debugger reads a dot in a name as a member's. The '!dbg' for its
+    /// definition; none for one with no values.
+    fn globalVariable(_ name: String, _ type: SilType, local: Bool) -> String? {
+        guard let typeNode = self.type(type) else {
+            return none
+        }
+
+        let unitNode = unit
+        let variable = node(
+            "!DIGlobalVariable(name: \(DebugInfo.quote(DebugInfo.lastPart(name))), scope: \(unitNode), file: \(firstFile!), line: 0, type: \(typeNode), isLocal: \(local ? "true" : "false"), isDefinition: true)",
+            distinct: true
+        )
+        let expression = node("!DIGlobalVariableExpression(var: \(variable), expr: !DIExpression())")
+        globals.append(expression)
+        return expression
+    }
+
+    /// What follows a name's last dot; the whole name when it has none.
+    static fn lastPart(_ name: String) -> String {
+        let bytes = name.utf8Bytes()
+        var at = bytes.count - 1
+        while at >= 0 && bytes[at] != 0x2E {
+            at -= 1
+        }
+
+        return at < 0 ? name : String.fromUtf8Lossy(bytes[(at + 1)..<bytes.count])
+    }
+
+    fn location(_ line: Int, _ column: Int, _ scope: String) -> String => node("!DILocation(line: \(line), column: \(DebugInfo.column(column)), scope: \(scope))")
+
+    /// A local or a parameter. One the compiler added, whose name starts
+    /// with a '$' ('$metadata.T', where a result goes), is artificial, and
+    /// no parameter to a debugger: it is found by name, and left out of the
+    /// variables and a frame's arguments. None for one of a type nothing
+    /// describes ('Never', which has no values), which is not declared:
+    /// LLVM's DWARF writer crashes on a variable without a type.
+    fn variable(_ name: String, _ scope: String, _ file: String, _ line: Int, _ type: SilType, _ argument: Int = 0) -> String? {
+        guard let typeNode = self.type(type) else {
+            return none
+        }
+
+        let hidden = name.hasPrefix("$")
+        let argumentPart = argument > 0 && !hidden ? ", arg: \(argument)" : ""
+        return node("!DILocalVariable(name: \(DebugInfo.quote(name))\(argumentPart), scope: \(scope), file: \(file), line: \(line), type: \(typeNode)\(hidden ? ", flags: DIFlagArtificial" : ""))")
+    }
+
+    /// A variable of a type unspecialised code lays out at run time
+    /// (SilType.isIndirect): what its slot holds is where the value is and
+    /// the metadata of its type, a '$dynamic', which a formatter reads the
+    /// value through.
+    fn dynamicVariable(_ name: String, _ scope: String, _ file: String, _ line: Int, _ type: SilType, _ argument: Int = 0) -> String {
+        let typeNode = typedef(DebugInfo.displayName(type), dynamic)
+        return node("!DILocalVariable(name: \(DebugInfo.quote(name))\(argument > 0 ? ", arg: \(argument)" : ""), scope: \(scope), file: \(file), line: \(line), type: \(typeNode))")
+    }
+
+    /// Where a value is, and its type's metadata: how a variable whose type only metadata knows is described.
+    var dynamic: String {
+        get {
+            let address = member("$address", pointer(none), 8, 0)
+            let metadata = member("$metadata", pointer(none), 8, 8)
+            return structure("SableValue$dynamic", 16, [address, metadata])
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // Types
+    // -------------------------------------------------------------------
+
+    fn basic(_ name: String, _ bits: Int, _ encoding: String) -> String => node("!DIBasicType(name: \(DebugInfo.quote(name)), size: \(bits), encoding: \(encoding))")
+
+    var int64: String => basic("int64_t", 64, "DW_ATE_signed")
+    var uInt32: String => basic("uint32_t", 32, "DW_ATE_unsigned")
+
+    fn pointer(_ target: String?) -> String => node("!DIDerivedType(tag: DW_TAG_pointer_type, baseType: \(target ?? "null"), size: 64)")
+
+    fn typedef(_ name: String, _ target: String?) -> String => node("!DIDerivedType(tag: DW_TAG_typedef, name: \(DebugInfo.quote(name)), baseType: \(target ?? "null"))")
+
+    fn member(_ name: String, _ type: String?, _ bytes: Int, _ offset: Int, scope: String? = none, artificial: Bool = false) -> String {
+        let scopePart = scope == none ? "" : ", scope: \(scope!)"
+        return node(
+            "!DIDerivedType(tag: DW_TAG_member, name: \(DebugInfo.quote(name))\(scopePart), baseType: \(type ?? "null"), "
+            + "size: \(bytes * 8), offset: \(offset * 8)\(artificial ? ", flags: DIFlagArtificial" : ""))"
+        )
+    }
+
+    fn structure(_ name: String, _ bytes: Int, _ members: String[>..], tag: String = "DW_TAG_structure_type") -> String =>
+        node("!DICompositeType(tag: \(tag), name: \(DebugInfo.quote(name)), size: \(bytes * 8), elements: !{\(members.joined(separator: ", "))})")
+
+    /// What every counted object starts with (docs/06 §6.2): its metadata,
+    /// the strong count, and the flags.
+    var objectHeader: String {
+        get {
+            let destroy = member("destroy", pointer(none), 8, 0)
+            let name = member("name", pointer(basic("char", 8, "DW_ATE_signed_char")), 8, 8)
+            let elementSize = member("element_size", int64, 8, 16)
+            let copyElement = member("copy_element", pointer(none), 8, 24)
+            let destroyElement = member("destroy_element", pointer(none), 8, 32)
+            let metadata = structure("SableMetadata", 40, [destroy, name, elementSize, copyElement, destroyElement])
+            let type = member("type", pointer(metadata), 8, 0)
+            let strong = member("strong", uInt32, 4, 8)
+            let flags = member("flags", uInt32, 4, 12)
+            return structure("SableObject", 16, [type, strong, flags])
+        }
+    }
+
+    /// The name Sable gives the type, for a debugger to show: in
+    /// unspecialised code, a type parameter's is its own.
+    public static fn displayName(_ type: SilType) -> String {
+        let name = TypeMetadata.displayName(type)
+        return name.contains("@opaque(") ? DebugInfo.withoutOpaque(name) : name
+    }
+
+    /// Each '@opaque(name)' in a type's name, '@opaque\(([^)]*)\)', made the name.
+    static fn withoutOpaque(_ name: String) -> String {
+        let bytes = name.utf8Bytes()
+        let marker = "@opaque(".utf8Bytes()
+        let output = TextBuilder()
+        var copied = 0
+        var i = 0
+        while i + marker.count <= bytes.count {
+            var matches = true
+            for k in 0..<marker.count {
+                if bytes[i + k] != marker[k] {
+                    matches = false
+                    break
+                }
+            }
+
+            if !matches {
+                i += 1
+                continue
+            }
+
+            var end = i + marker.count
+            while end < bytes.count && bytes[end] != 0x29 {
+                end += 1
+            }
+
+            if end == bytes.count {
+                break
+            }
+
+            output.append(String.fromUtf8Lossy(bytes[copied..<i]))
+            output.append(String.fromUtf8Lossy(bytes[(i + marker.count)..<end]))
+            copied = end + 1
+            i = end + 1
+        }
+
+        output.append(String.fromUtf8Lossy(bytes[copied..<bytes.count]))
+        return output.build()
+    }
+
+    /// The wrapped type, for an optional.
+    static fn optionalPayload(_ type: EnumType) -> SilType? => TypeMetadata.optionalPayload(type)
+
+    /// The DWARF type for a SIL type; none for one with no values, the empty tuple.
+    fn type(_ type: SilType) -> String? {
+        let key = type.description
+        if let known = types[key] {
+            return known.isEmpty ? none : known
+        }
+
+        // A class refers to itself through its fields: its node is known
+        // before they are described.
+        if let classType = type as? ClassType {
+            let reference = reserve()
+            types[key] = reference
+            let objectType = classObject(classType)
+            let handle = structure(classType.name + "$ref", 8, [member("$object", pointer(objectType), 8, 0)])
+            define(reference, "!DIDerivedType(tag: DW_TAG_typedef, name: \(DebugInfo.quote(DebugInfo.displayName(classType))), baseType: \(handle))")
+            return reference
+        }
+
+        // So may a struct, through an array of itself.
+        if let array = type as? ArrayType {
+            let reference = reserve()
+            types[key] = reference
+            let header = member("$header", objectHeader, 16, 0, artificial: true)
+            let count = member("count", int64, 8, 16)
+            let capacity = member("capacity", int64, 8, 24)
+            let elements = member("elements", pointer(SilType.isIndirect(array.element) ? none : self.type(array.element)), 8, 32)
+            let body = structure(DebugInfo.displayName(array) + "$buffer", 40, [header, count, capacity, elements])
+            let list = structure(DebugInfo.displayName(array) + "$list", 8, [member("$buffer", pointer(body), 8, 0)])
+            define(reference, "!DIDerivedType(tag: DW_TAG_typedef, name: \(DebugInfo.quote(DebugInfo.displayName(array))), baseType: \(list))")
+            return reference
+        }
+
+        // And a struct or a union, through a closure whose signature names
+        // it: its node is reserved first, then given what was described.
+        if type is StructType || type is EnumType {
+            let reference = reserve()
+            types[key] = reference
+            let described = describe(type)!
+            let body = nodes[DebugInfo.numberOf(described)]
+            define(reference, DebugInfo.afterEquals(body))
+            return reference
+        }
+
+        let made = describe(type)
+        types[key] = made ?? ""
+        return made
+    }
+
+    /// A node's body, after its name's ' = '.
+    static fn afterEquals(_ text: String) -> String {
+        let bytes = text.utf8Bytes()
+        var i = 0
+        while i + 3 <= bytes.count {
+            if bytes[i] == 0x20 && bytes[i + 1] == 0x3D && bytes[i + 2] == 0x20 {
+                return String.fromUtf8Lossy(bytes[(i + 3)..<bytes.count])
+            }
+
+            i += 1
+        }
+
+        return text
+    }
+
+    fn classObject(_ type: ClassType) -> String {
+        let objectType = reserve()
+        var members: String[>..] = [member("$header", objectHeader, LlvmEmitter.objectHeaderSize, 0, artificial: true)]
+        var end = LlvmEmitter.objectHeaderSize
+
+        // One whose fields only its metadata places (#297) is its header: a
+        // formatter reads the rest where the metadata says.
+        if !type.isLaidOutAtRunTime {
+            for (fieldName, fieldType, offset) in LlvmEmitter.objectFields(type) {
+                if let fieldNode = self.type(fieldType) {
+                    members.append(member(fieldName, fieldNode, LlvmEmitter.size(fieldType), offset))
+                }
+
+                end = offset + LlvmEmitter.size(fieldType)
+            }
+        }
+
+        let size = (end + 7) / 8 * 8
+        define(objectType, "!DICompositeType(tag: DW_TAG_structure_type, name: \(DebugInfo.quote(type.name + "$object")), size: \(size * 8), elements: !{\(members.joined(separator: ", "))})")
+        return objectType
+    }
+
+    fn describe(_ type: SilType) -> String? {
+        // Nothing is known of it but its name: a variable of it is a dynamicVariable.
+        if SilType.isIndirect(type) {
+            return typedef(DebugInfo.displayName(type), pointer(none))
+        }
+
+        // Named as Sable names them, over the machine type a debugger knows
+        // how to print.
+        if type == SilType.int {
+            return typedef("Int", int64)
+        }
+
+        if type == SilType.bool {
+            return typedef("Bool", basic("bool", 8, "DW_ATE_boolean"))
+        }
+
+        if type == SilType.f64 {
+            return typedef("F64", basic("double", 64, "DW_ATE_float"))
+        }
+
+        if type == SilType.f32 {
+            return typedef("F32", basic("float", 32, "DW_ATE_float"))
+        }
+
+        if type == SilType.f16 {
+            return typedef("F16", basic("_Float16", 16, "DW_ATE_float"))
+        }
+
+        if type == SilType.bf16 {
+            return typedef("BF16", basic("__bf16", 16, "DW_ATE_float"))
+        }
+
+        if type == SilType.char {
+            return typedef("Char", basic("char32_t", 32, "DW_ATE_UTF"))
+        }
+
+        if let info = SilType.integerInfo(type) {
+            return typedef(type.description, basic("\(info.signed ? "" : "u")int\(info.bits)_t", info.bits, info.signed ? "DW_ATE_signed" : "DW_ATE_unsigned"))
+        }
+
+        if type == SilType.unit {
+            return none
+        }
+
+        // A SIMD vector, as C's vector types are: LLVM's DWARF writer needs
+        // the type of a variable in registers of several parts. A mask's
+        // lane is shown as a byte.
+        if let vector = type as? VectorType {
+            let bits = vector.element == SilType.bool ? 8 : SimdBuiltins.laneBits(vector.element)
+            let elementNode = self.type(vector.element)
+            let subrange = node("!DISubrange(count: \(vector.count))")
+            return node(
+                "!DICompositeType(tag: DW_TAG_array_type, baseType: \(elementNode ?? ""), size: \(bits * vector.count), flags: DIFlagVector, "
+                + "elements: !{\(subrange)})"
+            )
+        }
+
+        if type == SilType.string {
+            let char = basic("char", 8, "DW_ATE_signed_char")
+            let subrange = node("!DISubrange(count: -1)")
+            let bytes = node("!DICompositeType(tag: DW_TAG_array_type, baseType: \(char), elements: !{\(subrange)})")
+            let header = member("$header", objectHeader, 16, 0, artificial: true)
+            let length = member("length", int64, 8, 16)
+            let count = member("count", int64, 8, 24)
+            let bytesMember = member("bytes", bytes, 0, 32)
+            let body = structure("SableString", 32, [header, length, count, bytesMember])
+            return typedef("String", pointer(body))
+        }
+
+        if type == SilType.object || type == SilType.regionType || type == SilType.witnessTable {
+            return typedef(type.description, pointer(objectHeader))
+        }
+
+        if type == SilType.metadata {
+            return typedef(DebugInfo.displayName(type), pointer(none))
+        }
+
+        if let address = type as? AddressType {
+            return pointer(SilType.isIndirect(address.pointee) ? none : self.type(address.pointee))
+        }
+
+        // The block that holds its bytes (runtime/inline_layout.c), as
+        // '$inline' — which the plugin shows as its fields — the fixed-size
+        // ones at the start of the bytes, then the variable-size ones the
+        // plugin walks to ('inlineVarying').
+        if let inline = type as? StructType, inline.isInline {
+            let prefixBytes = InlineLayout.of(inline).prefixSize
+            let header = member("$header", objectHeader, 16, 0, artificial: true)
+            let length = member("length", int64, 8, 16)
+            let capacity = member("capacity", int64, 8, 24)
+            let fields = member("fields", inlineFields(inline), prefixBytes, 32)
+            var blockMembers: String[>..] = [header, length, capacity, fields]
+            var blockBytes = 32 + prefixBytes
+            if let varying = inlineVarying(inline) {
+                blockMembers.append(member("$varying", varying.node, varying.bytes, blockBytes, artificial: true))
+                blockBytes += varying.bytes
+            }
+
+            let block = structure(DebugInfo.displayName(inline) + "$block", blockBytes, blockMembers)
+            return typedef(DebugInfo.displayName(inline), structure(DebugInfo.displayName(inline) + "$inline", 8, [member("$block", pointer(block), 8, 0)]))
+        }
+
+        if let inlinePointer = type as? InlinePointerType {
+            // A field's place within the bytes.
+            if let pointee = inlinePointer.pointee as? StructType, pointee.isInline {
+                return typedef(DebugInfo.displayName(type), pointer(inlineFields(pointee)))
+            }
+
+            return typedef(DebugInfo.displayName(type), pointer(basic("uint8_t", 8, "DW_ATE_unsigned_char")))
+        }
+
+        if let function = type as? FunctionType {
+            return typedef(DebugInfo.displayName(function), pointer(subroutine(function)))
+        }
+
+        if let thick = type as? ThickFunctionType {
+            let function = member("$function", pointer(subroutine(thick.implementation)), 8, 0)
+            let context = member("$context", pointer(objectHeader), 8, 8)
+            let body = structure(DebugInfo.displayName(thick) + "$closure", 16, [function, context])
+            return typedef(DebugInfo.displayName(thick), body)
+        }
+
+        if let weakType = type as? WeakStorageType {
+            let object = member("object", self.type(weakType.referent), 8, 0)
+            let count = member("count", int64, 8, 8)
+            let entry = structure("SableWeakEntry", 16, [object, count])
+            return typedef(DebugInfo.displayName(weakType), pointer(entry))
+        }
+
+        if let unownedType = type as? UnownedStorageType {
+            return typedef(DebugInfo.displayName(unownedType), self.type(unownedType.referent))
+        }
+
+        if let tuple = type as? TupleType {
+            var fields: (name: String, type: SilType)[>..] = []
+            for i in 0..<tuple.elements.count {
+                fields.append((name: "\(i)", type: tuple.elements[i]))
+            }
+
+            return aggregate(DebugInfo.displayName(tuple), fields, LlvmEmitter.size(tuple), live: false, offsets: LlvmEmitter.layoutOf(tuple).offsets)
+        }
+
+        // A slice: the buffer it views, where its run starts, and how long
+        // it is — named '$slice' under the typedef, for the formatters to
+        // show its elements as a list's.
+        if let slice = type as? SliceType {
+            let fields: (name: String, type: SilType)[>..] = [(name: "$array", type: slice.parts.elements[0]), (name: "start", type: SilType.int), (name: "count", type: SilType.int)]
+            return typedef(DebugInfo.displayName(slice), aggregate(DebugInfo.displayName(slice) + "$slice", fields, LlvmEmitter.size(slice), live: false))
+        }
+
+        // An inline array: its elements where it is, as a C array — a
+        // bounded one's after its count, under '$bounded', for the
+        // formatters to show as many as it has.
+        if let inlineArray = type as? FixedArrayType {
+            let elementBits = TypeLayout.stride(inlineArray.element) * 8
+            let elementNode = self.type(inlineArray.element) ?? basic("uint8_t", 8, "DW_ATE_unsigned_char")
+            let subrange = node("!DISubrange(count: \(inlineArray.count))")
+            let elements = node(
+                "!DICompositeType(tag: DW_TAG_array_type, baseType: \(elementNode), size: \(elementBits * inlineArray.count), "
+                + "elements: !{\(subrange)})"
+            )
+            if !inlineArray.isBounded {
+                return typedef(DebugInfo.displayName(inlineArray), elements)
+            }
+
+            let count = member("count", int64, 8, 0)
+            let elementsMember = member("elements", elements, elementBits / 8 * inlineArray.count, TypeLayout.elementsOffset(inlineArray))
+            return typedef(DebugInfo.displayName(inlineArray), structure(DebugInfo.displayName(inlineArray) + "$bounded", LlvmEmitter.size(inlineArray), [count, elementsMember]))
+        }
+
+        if let structType = type as? StructType {
+            if structType.name.hasPrefix("any$") {
+                return typedef(DebugInfo.displayName(structType), aggregate(DebugInfo.displayName(structType) + "$existential", structType.fields, LlvmEmitter.size(structType), live: false))
+            }
+
+            // Laid out alike whatever its type arguments, but named for type
+            // parameters: '$generic', which the plugin names for the frame's.
+            if SilType.mentionsOpaque(structType) {
+                return typedef(
+                    DebugInfo.displayName(structType),
+                    aggregate(DebugInfo.displayName(structType) + "$generic", structType.fields, LlvmEmitter.size(structType), live: structType.deinitFunction != none, offsets: LlvmEmitter.layoutOf(structType).offsets)
+                )
+            }
+
+            return aggregate(DebugInfo.displayName(structType), structType.fields, LlvmEmitter.size(structType), live: structType.deinitFunction != none, offsets: LlvmEmitter.layoutOf(structType).offsets)
+        }
+
+        if let enumType = type as? EnumType {
+            return describeEnum(enumType)
+        }
+
+        if type is ClassType {
+            return self.type(type)
+        }
+
+        return none
+    }
+
+    /// Describe's enums: an optional reference, a union in a niche, or a
+    /// union of a tag and a payload.
+    fn describeEnum(_ enumType: EnumType) -> String? {
+        if LlvmEmitter.isNullable(enumType) {
+            return typedef(DebugInfo.displayName(enumType), self.type(enumType.cases[LlvmEmitter.someCase(enumType)].payload!))
+        }
+
+        // In a Bool's niche: an enumeration of the byte's values, the
+        // payload's and the other cases'. In a Char's, the Char.
+        if let niche = LlvmEmitter.niche(enumType) {
+            if niche.payload != SilType.bool {
+                return typedef(DebugInfo.displayName(enumType), self.type(niche.payload)!)
+            }
+
+            var values: String[>..] = [
+                node("!DIEnumerator(name: \(DebugInfo.quote(enumType.cases[niche.someIndex].name + "(false)")), value: 0)"),
+                node("!DIEnumerator(name: \(DebugInfo.quote(enumType.cases[niche.someIndex].name + "(true)")), value: 1)"),
+            ]
+            for i in 0..<enumType.cases.count {
+                if i != niche.someIndex {
+                    values.append(node("!DIEnumerator(name: \(DebugInfo.quote(enumType.cases[i].name)), value: \(niche.valueOf(enumType, i)))"))
+                }
+            }
+
+            let byte = basic("uint8_t", 8, "DW_ATE_unsigned")
+            return typedef(DebugInfo.displayName(enumType), node(
+                "!DICompositeType(tag: DW_TAG_enumeration_type, name: \(DebugInfo.quote(DebugInfo.displayName(enumType) + "$niche")), size: 8, "
+                + "baseType: \(byte), elements: !{\(values.joined(separator: ", "))})"
+            ))
+        }
+
+        let tagBits = LlvmEmitter.tagBytes(enumType) * 8
+        let tagBase = basic("uint\(tagBits)_t", tagBits, "DW_ATE_unsigned")
+        var enumerators: String[>..] = []
+        for i in 0..<enumType.cases.count {
+            enumerators.append(node("!DIEnumerator(name: \(DebugInfo.quote(enumType.cases[i].name)), value: \(i))"))
+        }
+
+        let (count, areaUnit) = LlvmEmitter.area(enumType)
+
+        // An enumeration that is the whole value is, in CodeView, named as
+        // the enum is: no typedef of a variable's type is kept there.
+        let tagName = DebugInfo.displayName(enumType) + (codeView && count == 0 ? "" : "$tag")
+        let tag = node(
+            "!DICompositeType(tag: DW_TAG_enumeration_type, name: \(DebugInfo.quote(tagName)), size: \(tagBits), "
+            + "baseType: \(tagBase), "
+            + "elements: !{\(enumerators.joined(separator: ", "))})"
+        )
+
+        // Nothing but cases: the enumeration is the whole value.
+        if count == 0 {
+            return typedef(DebugInfo.displayName(enumType), tag)
+        }
+
+        var payloads: String[>..] = []
+        for enumCase in enumType.cases {
+            if let payload = enumCase.payload, payload != SilType.unit {
+                payloads.append(member(enumCase.name, self.payload(enumType, enumCase.name, payload), LlvmEmitter.size(payload), 0))
+            }
+        }
+
+        let payloadUnion = structure(DebugInfo.displayName(enumType) + "$payload", count * areaUnit, payloads, tag: "DW_TAG_union_type")
+        let tagMember = member("$tag", tag, LlvmEmitter.tagBytes(enumType), 0)
+        let payloadMember = member("$payload", payloadUnion, count * areaUnit, LlvmEmitter.areaOffset(enumType))
+        let body = structure(DebugInfo.displayName(enumType) + (DebugInfo.optionalPayload(enumType) == none ? "$union" : "$optional"), LlvmEmitter.size(enumType), [tagMember, payloadMember])
+        return typedef(DebugInfo.displayName(enumType), body)
+    }
+
+    /// A union case's payload: the value or tuple it is — or, when its
+    /// fields have names, a struct of them laid out as that is, named
+    /// 'U.Case$case' for the plugin to show as the case's fields.
+    fn payload(_ unionType: EnumType, _ caseName: String, _ payload: SilType) -> String? {
+        guard let labels = unionType.payloadLabels[caseName] else {
+            return self.type(payload)
+        }
+
+        var fields: (name: String, type: SilType)[>..] = []
+        if labels.count > 1, let tuple = payload as? TupleType {
+            for i in 0..<labels.count.min(other: tuple.elements.count) {
+                fields.append((name: labels[i], type: tuple.elements[i]))
+            }
+        } else {
+            fields.append((name: labels[0], type: payload))
+        }
+
+        return aggregate("\(DebugInfo.displayName(unionType)).\(caseName)$case", fields, LlvmEmitter.size(payload), live: false)
+    }
+
+    /// An '@inline_layout' struct's fixed-size fields, at the offsets
+    /// InlineLayout packs them at, little-endian as the target is: scalars
+    /// as themselves, a nested struct as its own fields, a relative
+    /// reference as the signed offset it stores. A variable-size field has
+    /// no offset known here: it is in 'inlineVarying'.
+    fn inlineFields(_ type: StructType) -> String {
+        let layout = InlineLayout.of(type)
+        var members: String[>..] = []
+        for slot in layout.slots {
+            if !slot.isFixed {
+                continue
+            }
+
+            let size = InlineLayout.fixedSizeOf(slot.type)!
+            var fieldType: String? = none
+            if let nested = slot.type as? StructType, nested.isInline {
+                fieldType = inlineFields(nested)
+            } else if let reference = slot.type as? RelativeReferenceType {
+                fieldType = basic("int\(reference.width * 8)_t", reference.width * 8, "DW_ATE_signed")
+            } else {
+                fieldType = self.type(slot.type)
+            }
+
+            members.append(member(slot.name, fieldType, size, slot.offset))
+        }
+
+        return structure(DebugInfo.displayName(type) + "$fields", layout.prefixSize, members)
+    }
+
+    /// An '@inline_layout' struct's variable-size fields, in the order they
+    /// are stored after the fixed ones: a union, named 'S$varying', with a
+    /// member for each, whose type says how to read it and walk past it
+    /// (runtime/inline_layout.c). None has an offset known here; the plugin
+    /// finds each where the one before it ends. None when every field is of
+    /// a fixed size.
+    ///
+    /// A member's type is a nested struct's 'inlineValue', or an array's
+    /// 'S.f$inline_bounded<w>' — its count in the w bytes first — or
+    /// 'S.f$inline_grow' — its count a LEB128 varint — whose one member,
+    /// 'elements', is of its element's type: a scalar, a fixed-size
+    /// struct's fields, or a variable-size struct's value. Each is named for
+    /// its field, so that a debugger merging types of one name merges no two
+    /// of them.
+    ///
+    /// Each is given a size, one element's, and the union is a member after
+    /// the fixed fields, as if it were that big: lldb reading a PDB leaves
+    /// out a member of no size, and makes members that overlap an anonymous
+    /// union.
+    fn inlineVarying(_ type: StructType) -> (node: String, bytes: Int)? {
+        var members: String[>..] = []
+        var largest = 0
+        for slot in InlineLayout.of(type).slots {
+            if slot.isFixed {
+                continue
+            }
+
+            let described = slot.kind == InlineLayout.structKind ? inlineValue(slot.layout!) : inlineArray(type, slot)
+            members.append(member(slot.name, described.node, described.bytes, 0))
+            largest = largest.max(other: described.bytes)
+        }
+
+        if members.isEmpty {
+            return none
+        }
+
+        return (node: structure(DebugInfo.displayName(type) + "$varying", largest, members, tag: "DW_TAG_union_type"), bytes: largest)
+    }
+
+    /// A variable-size field's inline array, as 'inlineVarying' describes
+    /// it, and the bytes it is said to take: one element's.
+    fn inlineArray(_ owner: StructType, _ slot: InlineLayout.Slot) -> (node: String, bytes: Int) {
+        let element = (slot.type as! InlineArrayType).element
+        var described: String? = none
+        var bytes = 1
+        if let nested = element as? StructType, nested.isInline, InlineLayout.of(nested).fixedSize == none {
+            let value = inlineValue(nested)
+            described = value.node
+            bytes = value.bytes
+        } else if let nested = element as? StructType, nested.isInline {
+            described = inlineFields(nested)
+            bytes = 1.max(other: InlineLayout.of(nested).prefixSize)
+        } else {
+            described = self.type(element)
+            bytes = InlineLayout.fixedSizeOf(element) ?? 1
+        }
+
+        let kind = slot.kind == InlineLayout.boundedKind ? "bounded\(slot.width)" : "grow"
+        return (node: structure("\(DebugInfo.displayName(owner)).\(slot.name)$inline_\(kind)", bytes, [member("elements", described, bytes, 0)]), bytes: bytes)
+    }
+
+    /// A variable-size '@inline_layout' struct where it is stored within
+    /// another's bytes: 'S$inline_value', its fixed fields and then its
+    /// 'inlineVarying' ones; and the bytes it is said to take, enough for
+    /// each of its members (never its size: the plugin walks its bytes).
+    fn inlineValue(_ type: StructType) -> (node: String, bytes: Int) {
+        let prefixBytes = InlineLayout.of(type).prefixSize
+        if let known = inlineValues[type.name] {
+            return known
+        }
+
+        // Within its own description — an array of it in it — it is said
+        // to take its fixed fields' bytes.
+        let value = reserve()
+        inlineValues[type.name] = (node: value, bytes: 1.max(other: prefixBytes))
+        var members: String[>..] = [member("fields", inlineFields(type), prefixBytes, 0)]
+        var bytes = 1.max(other: prefixBytes)
+        if let varying = inlineVarying(type) {
+            members.append(member("$varying", varying.node, varying.bytes, prefixBytes, artificial: true))
+            bytes = prefixBytes + varying.bytes
+        }
+
+        define(value, "!DICompositeType(tag: DW_TAG_structure_type, name: \(DebugInfo.quote(DebugInfo.displayName(type) + "$inline_value")), size: \(bytes * 8), elements: !{\(members.joined(separator: ", "))})")
+        inlineValues[type.name] = (node: value, bytes: bytes)
+        return (node: value, bytes: bytes)
+    }
+
+    fn subroutine(_ function: FunctionType) -> String {
+        var types: String[>..] = [function.thrown == none && function.result != SilType.unit ? self.type(function.result) ?? "null" : "null"]
+        for parameter in function.parameters {
+            types.append(self.type(parameter) ?? "null")
+        }
+
+        return node("!DISubroutineType(types: !{\(types.joined(separator: ", "))})")
+    }
+
+    /// A struct or tuple, field by field, after the hidden live byte of one with a deinit.
+    fn aggregate(_ name: String, _ fields: (name: String, type: SilType)[>..], _ size: Int, live: Bool, offsets: Int[>..]? = none) -> String {
+        var members: String[>..] = []
+        var offset = 0
+        if live {
+            members.append(member("$live", basic("bool", 8, "DW_ATE_boolean"), 1, 0, artificial: true))
+            offset = 1
+        }
+
+        var index = live ? 1 : 0
+        for (fieldName, fieldType) in fields {
+            // At the offset the layout gives, packed or padded; or else the
+            // next its alignment allows.
+            let align = LlvmEmitter.align(fieldType)
+            if let given = offsets {
+                offset = given[index]
+            } else {
+                offset = (offset + align - 1) / align * align
+            }
+
+            if let fieldNode = self.type(fieldType) {
+                members.append(member(fieldName, fieldNode, LlvmEmitter.size(fieldType), offset))
+            }
+
+            offset += LlvmEmitter.size(fieldType)
+            index += 1
+        }
+
+        return structure(name, size, members)
+    }
+
+    /// A metadata string, with a backslash, a quote and a control character
+    /// escaped as '\XX'.
+    static fn quote(_ text: String) -> String {
+        let all = text.utf8Bytes()
+        var plain = true
+        for b in all {
+            if b == 0x5C || b == 0x22 || b < 0x20 || b == 0x7F {
+                plain = false
+                break
+            }
+        }
+
+        if plain {
+            return "\"\(text)\""
+        }
+
+        let output = TextBuilder()
+        output.append("\"")
+        var copied = 0
+        let digits: Char[>..] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+        var i = 0
+        while i < all.count {
+            let b = all[i]
+            if b == 0x5C || b == 0x22 || b < 0x20 || b == 0x7F {
+                if copied < i {
+                    output.append(String.fromUtf8Lossy(all[copied..<i]))
+                }
+
+                output.append('\\')
+                output.append(digits[Int(b >> 4)])
+                output.append(digits[Int(b & 0xF)])
+                copied = i + 1
+            }
+
+            i += 1
+        }
+
+        if copied < all.count {
+            output.append(String.fromUtf8Lossy(all[copied..<all.count]))
+        }
+
+        output.append("\"")
+        return output.build()
+    }
+
+    /// The metadata, and the global that keeps the types a formatter looks
+    /// up by name: one the program never reads, whose type has a member per
+    /// type, a pointer to it — every class, by its object metadata's name,
+    /// and every type with metadata, by that's. A type no variable has is
+    /// dropped by 'dsymutil', retained type or not; one a global variable
+    /// has is kept.
+    fn metadata() -> String {
+        let output = TextBuilder()
+        let dwarf = node(codeView ? "!{i32 2, !\"CodeView\", i32 1}" : "!{i32 7, !\"Dwarf Version\", i32 5}")
+        let version = node("!{i32 2, !\"Debug Info Version\", i32 3}")
+        var allGlobals = globals
+        let holderSize = 8 * (kept.count + 1)
+        var holderMembers: String[>..] = [member("$dynamic", pointer(dynamic), 8, 0)]
+        var names: String[>..] = []
+        for (name, _) in kept {
+            names.append(name)
+        }
+
+        names.sort()
+        for i in 0..<names.count {
+            holderMembers.append(member(names[i], pointer(self.type(kept[names[i]]!)), 8, 8 * (i + 1)))
+        }
+
+        let holder = structure("$SableTypes", holderSize, holderMembers)
+        let unitNode = unit
+        let variable = node(
+            "!DIGlobalVariable(name: \"sable.debug.types\", scope: \(unitNode), file: \(firstFile!), line: 0, type: \(holder), isLocal: true, isDefinition: true)",
+            distinct: true
+        )
+        let expression = node("!DIGlobalVariableExpression(var: \(variable), expr: !DIExpression())")
+        allGlobals.append(expression)
+        output.append("\n@\"sable.debug.types\" = internal constant [\(kept.count + 1) x i64] zeroinitializer, !dbg \(expression)\n")
+        if gdbScripts {
+            // gdb's inline script (SECTION_SCRIPT_ID_PYTHON_TEXT, 4): the
+            // line of its name, then its text, then a NUL; one copy in the
+            // program, however many of its units carry it.
+            var script = ("\u{04}sable_gdb.py\n" + NativeBuild.gdbPluginSource).utf8Bytes()
+            script.append(0)
+            output.append("$\"sable.debug.gdb_scripts\" = comdat any\n")
+            output.append("@\"sable.debug.gdb_scripts\" = linkonce_odr constant [\(script.count) x i8] c\"\(LlvmEmitter.escape(script))\", section \".debug_gdb_scripts\", comdat, align 1\n")
+            output.append("@llvm.used = appending global [2 x ptr] [ptr @\"sable.debug.types\", ptr @\"sable.debug.gdb_scripts\"], section \"llvm.metadata\"\n")
+        } else {
+            output.append("@llvm.used = appending global [1 x ptr] [ptr @\"sable.debug.types\"], section \"llvm.metadata\"\n")
+        }
+
+        // The unit is C's: lldb 18 and Xcode 16's give a unit of a language
+        // they do not know, as one of DWARF's user range would be, no type
+        // system, and show none of its variables (CI's).
+        let globalsNode = allGlobals.isEmpty ? "!{}" : node("!{\(allGlobals.joined(separator: ", "))}")
+        define(unitNode,
+            "distinct !DICompileUnit(language: DW_LANG_C, file: \(firstFile!), producer: \"sable\", isOptimized: \(optimised ? "true" : "false"), "
+            + "runtimeVersion: 0, emissionKind: FullDebug, globals: \(globalsNode))")
+        output.append("\n!llvm.dbg.cu = !{\(unitNode)}\n!llvm.module.flags = !{\(dwarf), \(version)}\n\n")
+        for made in nodes {
+            output.append(made)
+            output.append("\n")
+        }
+
+        return output.build()
+    }
+}

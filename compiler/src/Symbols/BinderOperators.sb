@@ -1,0 +1,1970 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Binder.cs: assignment and compound assignment
+// (BindAssignment), 'c ? a : b' (BindConditionalExpression), the prefix
+// and postfix operators (BindPrefixUnary, BindFromEnd, BindPostfixUnary)
+// and the binary ones (BindBinary, BindBinaryOperator): built-in operators,
+// the operators a type or a protocol declares, comparisons, equality with
+// 'none', '??', and what '&&' and '||' establish for their right side.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// An infix operator found for two operands: the operator, and the type
+/// each operand is passed as (its parameter's, seen through the operand's
+/// type arguments) or none where it is passed as it is. 'owner' is what
+/// the type parameters of the generic type declaring it stand for: 'p + 2'
+/// on a RawPtr<Int> gives a RawPtr<Int>.
+struct UserOperator {
+    let method: FunctionSymbol
+    let leftParameter: TypeSymbol?
+    let rightParameter: TypeSymbol?
+    let owner: TypeSubstitution?
+
+    init(_ method: FunctionSymbol, _ leftParameter: TypeSymbol?, _ rightParameter: TypeSymbol?, _ owner: TypeSubstitution? = none) {
+        self.method = method
+        self.leftParameter = leftParameter
+        self.rightParameter = rightParameter
+        self.owner = owner
+    }
+}
+
+extension Binder {
+    // -----------------------------------------------------------------------
+    // Assignment
+    // -----------------------------------------------------------------------
+
+    fn bindAssignment(_ syntax: AssignmentExpressionSyntax) -> BoundExpression {
+        let node = syntax.node
+        let isPlain = syntax.operatorToken.kind == SableKind.EqualsToken.raw
+        if DiscardExpressionSyntax.cast(syntax.left.node) != none {
+            let dropped = asValue(bindExpression(syntax.right))
+            if Binder.isNone(dropped), let optional = dropped.type as? OptionalTypeSymbol, optional.underlyingType.isError {
+                error(.ERR_CannotInferType, syntax.right.node.span, "'none' alone does not say what it is optional of")
+            }
+
+            return BoundDiscard(node, core.void, dropped)
+        }
+
+        let spine = Binder.spine(syntax.left)
+        Binder.addAll(&assignedSpine, spine)
+        let outerTarget = storeTarget
+        storeTarget = none
+        for each in spine {
+            if ParenthesizedExpressionSyntax.cast(each) == none {
+                storeTarget = each
+                break
+            }
+        }
+
+        var target = bindExpression(syntax.left)
+        storeTarget = outerTarget
+        Binder.removeAll(&assignedSpine, spine)
+
+        // A plain store replaces the value, so it may store anything the
+        // binding's declared type holds: inside 'if p != none', 'p = none' is
+        // fine. What a test narrowed applies to reads, not to the slot.
+        if isPlain {
+            if let local = target as? BoundLocalAccess, local.isNarrowed {
+                target = BoundLocalAccess(syntax.left.node, local.local)
+                record(syntax.left.node, target)
+            } else if let parameter = target as? BoundParameterAccess, parameter.isNarrowed {
+                target = BoundParameterAccess(syntax.left.node, parameter.parameter)
+                record(syntax.left.node, target)
+            }
+        }
+
+        // 'c.at(0) = v' and, for 'let r = c.at(0)', 'r = v': a store through
+        // the reference, to what it refers to. A 'var' that holds a reference
+        // is given another reference instead ('r = &other').
+        if let referenced = target.type as? ReferenceTypeSymbol, referenced.relativeWidth == none, Binder.isReferenceStore(target) {
+            target = BoundConversion(syntax.left.node, referenced.referencedType, target, .Dereference)
+            record(syntax.left.node, target)
+        }
+
+        // 'a.next?.v = 9' stores a 'v' when there is a next, and nothing
+        // when there is not: the value is the field's own type, not the
+        // chain's optional one.
+        var stored = target.type
+        var throughChain = false
+        if let chainTarget = target as? BoundFieldAccess, let chainReceiver = chainTarget.receiver, chainReceiver.type is OptionalTypeSymbol {
+            if let member = MemberAccessExpressionSyntax.cast(syntax.left.node), member.operatorToken.kind == SableKind.QuestionDotToken.raw {
+                throughChain = true
+            }
+        }
+
+        if throughChain, let chained = target as? BoundFieldAccess, !chained.flattensChain, let reached = target.type as? OptionalTypeSymbol {
+            stored = reached.underlyingType
+        }
+
+        let value = bindExpression(syntax.right, expectedType: stored)
+
+        if throughChain && !isPlain {
+            error(.ERR_NotAssignable, syntax.operatorToken.span, "'\(syntax.operatorToken.text)' through '?.' is not supported; unwrap with 'if let' first")
+            return BoundError(node, [target, value])
+        }
+
+        // 'text[^1] = c': a subscript with no 'set' only reads.
+        if let readOnlyTarget = target as? BoundIndexAccess, let readOnly = readOnlyTarget.subscriptFunction, !readOnly.hasSetter {
+            error(.ERR_NotAssignable, syntax.left.node.span, "'\(Binder.signature(readOnly))' of '\(readOnlyTarget.receiver.type.toDisplayString())' only reads: it has no 'set' to store through")
+            return BoundError(node, [target, value])
+        }
+
+        if !target.hasError && !Binder.isAssignableThroughChain(target) && !initialisesLetField(target) {
+            if let reading = Binder.throughReadingReference(target) {
+                error(.ERR_NotAssignable, syntax.left.node.span, "\(reading) only reads: a reference writes where it is '&' of a place that may be written, or what a 'mutating' member returns")
+            } else {
+                error(.ERR_NotAssignable, syntax.left.node.span, "the left side of an assignment must be a mutable binding")
+            }
+        }
+
+        // 'private(set) var count': readable here, but not writable.
+        if let setField = target as? BoundFieldAccess, let setter = setField.field.setterAccessibility, !isAccessible(setField.field, setter) {
+            error(.ERR_NotAssignable, syntax.left.node.span, "'\(setField.field.name)' can be read here but not written: its setter is \(Binder.accessibilityWord(setter))")
+        }
+
+        // Whatever a test established about this binding, the write ends it.
+        var written: Symbol? = none
+        if let local = target as? BoundLocalAccess {
+            written = local.local
+        } else if let parameter = target as? BoundParameterAccess {
+            written = parameter.parameter
+        }
+
+        if let symbol = written {
+            dropNarrowing(symbol)
+
+            // Written from inside a closure or local function: that body can
+            // run during any later call.
+            var isOwn = false
+            if let owner = symbol.containingSymbol {
+                isOwn = owner === containingSymbol
+            }
+
+            if !isOwn && !writtenByNestedBodies.contains(where: { $0 === symbol }) {
+                writtenByNestedBodies.append(symbol)
+            }
+        }
+
+        if !isPlain {
+            // A compound assignment is the binary operator then the store.
+            // The operator's result need not be the target's type: 'x ??= 5'
+            // on an Int? computes 'x ?? 5', an Int, which is stored as an Int?.
+            if let kind = Binder.compoundOperatorKind(syntax.operatorToken.kind) {
+                let combined = bindBinaryOperator(node, kind, target, value, syntax.operatorToken)
+                return BoundAssignment(node, target, convert(combined, target.type, node))
+            }
+        }
+
+        let converted = convert(value, stored, syntax.right.node)
+
+        // A 'var' that writes through what it holds is given only references that write.
+        if let writerAccess = target as? BoundLocalAccess, writerAccess.local.isWritableReference, !converted.hasError, !BoundExpression.isWritableReference(converted) {
+            error(.ERR_NotAssignable, syntax.right.node.span, "'\(writerAccess.local.name)' writes through the reference it holds, so it is given only one that writes: '&' of a place that may be written, or what a 'mutating' member returns")
+        }
+
+        return BoundAssignment(node, target, converted)
+    }
+
+    /// What stores through a reference rather than to it: a call's result,
+    /// a 'let' that holds one, a parameter that cannot be written.
+    static fn isReferenceStore(_ target: BoundExpression) -> Bool {
+        if target is BoundCall {
+            return true
+        }
+
+        if let local = target as? BoundLocalAccess {
+            return !local.local.isMutable
+        }
+
+        if let parameter = target as? BoundParameterAccess {
+            return !parameter.isAssignable
+        }
+
+        return false
+    }
+
+    /// An accessibility as a message says it: 'private', 'internal'.
+    static fn accessibilityWord(_ accessibility: Accessibility) -> String {
+        match accessibility {
+            case .Private  => return "private"
+            case .Internal => return "internal"
+            case .Package  => return "package"
+            case .Public   => return "public"
+        }
+    }
+
+    /// The reference a place is reached through that only reads, said for
+    /// a message: 'p.v = 1' with 'p' a 'T&' parameter.
+    static fn throughReadingReference(_ target: BoundExpression) -> String? {
+        if let conversion = target as? BoundConversion, conversion.conversionKind == .Dereference {
+            let reference = conversion.operand
+            if BoundExpression.isWritableReference(reference) {
+                return none
+            }
+
+            if let local = reference as? BoundLocalAccess {
+                return "'\(local.local.name)' is a reference that"
+            }
+
+            if let parameter = reference as? BoundParameterAccess {
+                return "'\(parameter.parameter.name)' is a reference that"
+            }
+
+            if let call = reference as? BoundCall {
+                return "the reference '\(call.function.name)' returns"
+            }
+
+            return "the reference"
+        }
+
+        if let field = target as? BoundFieldAccess {
+            if let receiver = field.receiver {
+                return Binder.throughReadingReference(receiver)
+            }
+
+            return none
+        }
+
+        if let index = target as? BoundIndexAccess {
+            return Binder.throughReadingReference(index.receiver)
+        }
+
+        if let element = target as? BoundTupleElementAccess {
+            return Binder.throughReadingReference(element.receiver)
+        }
+
+        return none
+    }
+
+    /// Assignable as a place is, or (reached through '?.') a mutable field
+    /// of an object, which is written where it is, or of a value in a place
+    /// the optional can be written back to.
+    static fn isAssignableThroughChain(_ target: BoundExpression) -> Bool {
+        if target.isAssignable {
+            return true
+        }
+
+        guard let access = target as? BoundFieldAccess, access.field.isMutable, !access.field.isStatic, let receiver = access.receiver, let optional = receiver.type as? OptionalTypeSymbol else {
+            return false
+        }
+
+        return (!access.field.isComputed || access.field.hasSetter) && (optional.underlyingType.isReferenceType || receiver.isAssignable)
+    }
+
+    static fn compoundOperatorKind(_ kind: U16) -> BinaryOperatorKind? {
+        if kind == SableKind.PlusEqualsToken.raw {
+            return .Add
+        }
+
+        if kind == SableKind.MinusEqualsToken.raw {
+            return .Subtract
+        }
+
+        if kind == SableKind.StarEqualsToken.raw {
+            return .Multiply
+        }
+
+        if kind == SableKind.SlashEqualsToken.raw {
+            return .Divide
+        }
+
+        if kind == SableKind.PercentEqualsToken.raw {
+            return .Remainder
+        }
+
+        if kind == SableKind.AmpersandEqualsToken.raw {
+            return .And
+        }
+
+        if kind == SableKind.PipeEqualsToken.raw {
+            return .Or
+        }
+
+        if kind == SableKind.CaretEqualsToken.raw {
+            return .ExclusiveOr
+        }
+
+        if kind == SableKind.LessLessEqualsToken.raw {
+            return .LeftShift
+        }
+
+        if kind == SableKind.GreaterGreaterEqualsToken.raw {
+            return .RightShift
+        }
+
+        if kind == SableKind.QuestionQuestionEqualsToken.raw {
+            return .Coalesce
+        }
+
+        if kind == SableKind.AmpersandPlusEqualsToken.raw || kind == SableKind.AmpersandMinusEqualsToken.raw || kind == SableKind.AmpersandStarEqualsToken.raw {
+            return .UserDefined
+        }
+
+        return none
+    }
+
+    /// The expressions a store writes through: its target, and what that is
+    /// a part of.
+    static fn spine(_ target: ExpressionSyntax) -> SyntaxNode[>..] {
+        var nodes: SyntaxNode[>..] = []
+        var at: SyntaxNode? = target.node
+        while let node = at {
+            nodes.append(node)
+            if let member = MemberAccessExpressionSyntax.cast(node) {
+                at = member.expression.node
+            } else if let element = ElementAccessExpressionSyntax.cast(node) {
+                at = element.expression.node
+            } else if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
+                at = parenthesized.expression.node
+            } else {
+                at = none
+            }
+        }
+
+        return nodes
+    }
+
+    /// Adds nodes to a set kept as a list (the C#'s UnionWith).
+    static fn addAll(_ set: inout SyntaxNode[>..], _ nodes: SyntaxNode[>..]) {
+        for node in nodes {
+            if !set.contains(where: { $0 == node }) {
+                set.append(node)
+            }
+        }
+    }
+
+    /// Takes nodes out of a set kept as a list (the C#'s ExceptWith).
+    static fn removeAll(_ set: inout SyntaxNode[>..], _ nodes: SyntaxNode[>..]) {
+        var kept: SyntaxNode[>..] = []
+        for each in set {
+            if !nodes.contains(where: { $0 == each }) {
+                kept.append(each)
+            }
+        }
+
+        set = kept
+    }
+
+    /// 'self.ttl = ttl' in an initialiser: a stored 'let' of the type being
+    /// initialised gets its value there, as it has none before.
+    fn initialisesLetField(_ target: BoundExpression) -> Bool {
+        guard let access = target as? BoundFieldAccess, let receiver = access.receiver, receiver is BoundSelfAccess else {
+            return false
+        }
+
+        if access.field.isStatic || access.field.isComputed {
+            return false
+        }
+
+        guard let initializer = containingSymbol as? FunctionSymbol, initializer.functionKind == .Initializer, let owner = Binder.initializedType(initializer) else {
+            return false
+        }
+
+        guard let fieldOwner = access.field.containingSymbol else {
+            return false
+        }
+
+        return fieldOwner === owner.originalDefinition
+    }
+
+    // -----------------------------------------------------------------------
+    // Places and references
+    // -----------------------------------------------------------------------
+
+    /// What a reference refers to, read: '-x' and 'x + 1' with 'x: Int&'.
+    static fn dereferenced(_ expression: BoundExpression) -> BoundExpression {
+        if let reference = expression.type as? ReferenceTypeSymbol, reference.relativeWidth == none {
+            return BoundConversion(expression.syntax, reference.referencedType, expression, .Dereference)
+        }
+
+        return expression
+    }
+
+    /// True for an expression that names storage: something a reference
+    /// can refer to.
+    static fn isPlace(_ expression: BoundExpression) -> Bool {
+        if expression is BoundLocalAccess || expression is BoundParameterAccess || expression is BoundSelfAccess {
+            return true
+        }
+
+        if let access = expression as? BoundFieldAccess {
+            guard !access.field.isComputed, !access.field.isStatic, let receiver = access.receiver else {
+                return false
+            }
+
+            return receiver.type.typeKind == .Struct && Binder.isPlace(receiver)
+        }
+
+        if let element = expression as? BoundTupleElementAccess {
+            return !(element.receiver.type is OptionalTypeSymbol) && Binder.isPlace(element.receiver)
+        }
+
+        if let conversion = expression as? BoundConversion {
+            if conversion.conversionKind == .Dereference {
+                return true
+            }
+
+            if conversion.conversionKind == .Identity {
+                return Binder.isPlace(conversion.operand)
+            }
+        }
+
+        return false
+    }
+
+    /// The expression read as its type's representative under the same-type
+    /// requirements in force, or unchanged when they say nothing about it.
+    fn asCanonical(_ expression: BoundExpression) -> BoundExpression {
+        let canonical = conversions.equivalence.canonical(expression.type)
+        if canonical.equals(expression.type) {
+            return expression
+        }
+
+        return BoundConversion(expression.syntax, canonical, expression, .Identity)
+    }
+
+    /// An optional binding a test narrowed to what it holds, read as the
+    /// optional it is declared, where an optional is asked for: inside
+    /// 'if p != none', 'p == none', 'p ?? 0' and 'if let v = p' still ask of
+    /// the optional. Narrowing adds what can be done with a binding, never
+    /// takes it away.
+    fn asDeclaredOptional(_ expression: BoundExpression) -> BoundExpression {
+        if let local = expression as? BoundLocalAccess, local.isNarrowed, !(local.type is OptionalTypeSymbol), local.local.type is OptionalTypeSymbol {
+            let declared = BoundLocalAccess(local.syntax, local.local)
+            record(local.syntax, declared)
+            return declared
+        }
+
+        if let parameter = expression as? BoundParameterAccess, parameter.isNarrowed, !(parameter.type is OptionalTypeSymbol), parameter.parameter.type is OptionalTypeSymbol {
+            let declared = BoundParameterAccess(parameter.syntax, parameter.parameter)
+            record(parameter.syntax, declared)
+            return declared
+        }
+
+        return expression
+    }
+
+    // -----------------------------------------------------------------------
+    // Narrowing
+    // -----------------------------------------------------------------------
+
+    /// What a condition establishes about the bindings it mentions: only
+    /// the shapes docs/03 §3.5 names, 'x is T', 'x != none' and
+    /// 'x == none', combined with '&&'. Anything else establishes nothing,
+    /// which is always safe.
+    static fn narrowingsWhen(_ condition: BoundExpression, _ holds: Bool) -> Dictionary<Symbol, TypeSymbol> {
+        var map: Dictionary<Symbol, TypeSymbol> = [:]
+        Binder.collectNarrowings(condition, holds, &map)
+        return map
+    }
+
+    static fn collectNarrowings(_ node: BoundExpression, _ whenTrue: Bool, _ into: inout Dictionary<Symbol, TypeSymbol>) {
+        if let binary = node as? BoundBinaryOperator {
+            // 'a && b' establishes both when it holds, and neither when it
+            // does not: either side could be the one that failed.
+            if binary.operatorKind == .LogicalAnd && whenTrue {
+                Binder.collectNarrowings(binary.left, true, &into)
+                Binder.collectNarrowings(binary.right, true, &into)
+                return
+            }
+
+            if binary.operatorKind == .LogicalOr && !whenTrue {
+                Binder.collectNarrowings(binary.left, false, &into)
+                Binder.collectNarrowings(binary.right, false, &into)
+                return
+            }
+        }
+
+        if let negation = node as? BoundUnaryOperator, negation.operatorKind == .Not {
+            Binder.collectNarrowings(negation.operand, !whenTrue, &into)
+            return
+        }
+
+        if let test = node as? BoundTypeTest {
+            if whenTrue {
+                if let tested = Binder.bindingOf(test.operand) {
+                    into[tested] = test.testedType
+                }
+
+                return
+            }
+
+            // 'v is Int' failing on an 'Int | String' leaves a String: a
+            // union's other cases are what it can still hold.
+            if let structural = StructuralUnionTypeSymbol.of(test.operand.type), structural.cases.contains(where: { $0.equals(test.testedType) }) {
+                if let excluded = Binder.bindingOf(test.operand) {
+                    into[excluded] = StructuralUnionTypeSymbol.create(structural.cases.filter { !$0.equals(test.testedType) })
+                }
+
+                return
+            }
+
+            return
+        }
+
+        // 'x != none' unwraps when it holds; 'x == none' when it does not.
+        if let comparison = node as? BoundBinaryOperator, comparison.operatorKind == .NotEqual || comparison.operatorKind == .Equal {
+            let unwrapsWhenTrue = comparison.operatorKind == .NotEqual
+            if whenTrue != unwrapsWhenTrue {
+                return
+            }
+
+            var binding: BoundExpression? = none
+            if Binder.isNone(comparison.right) {
+                binding = comparison.left
+            } else if Binder.isNone(comparison.left) {
+                binding = comparison.right
+            }
+
+            guard let tested = binding, let optional = tested.type as? OptionalTypeSymbol else {
+                return
+            }
+
+            if let symbol = Binder.bindingOf(tested) {
+                into[symbol] = optional.underlyingType
+            }
+        }
+    }
+
+    static fn bindingOf(_ expression: BoundExpression) -> Symbol? {
+        if let local = expression as? BoundLocalAccess {
+            return local.local
+        }
+
+        if let parameter = expression as? BoundParameterAccess {
+            return parameter.parameter
+        }
+
+        if let conversion = expression as? BoundConversion {
+            return Binder.bindingOf(conversion.operand)
+        }
+
+        return none
+    }
+
+    // -----------------------------------------------------------------------
+    // 'c ? a : b'
+    // -----------------------------------------------------------------------
+
+    fn bindConditionalExpression(_ syntax: ConditionalExpressionSyntax, _ expected: TypeSymbol? = none) -> BoundExpression {
+        let node = syntax.node
+        var expectedType = expected
+        let condition = convert(bindExpression(syntax.condition, expectedType: core.bool), core.bool, syntax.condition.node)
+
+        // 'c ? x : none' where a Stroke is wanted is a Stroke?, which the
+        // context then finds is not one; 'none' alone would be no optional.
+        if let wanted = expectedType, !wanted.isError, !(wanted is OptionalTypeSymbol), Binder.mayBeNone(syntax.whenTrue) || Binder.mayBeNone(syntax.whenFalse) {
+            expectedType = Binder.optional(wanted)
+        }
+
+        // 'c ? 5 : none' is an Int?: 'none' is no particular optional until
+        // the other branch, or the context, says which.
+        var whenTrue: BoundExpression
+        var whenFalse: BoundExpression
+        if expectedType == none && Binder.isImplicitMember(syntax.whenTrue) && !Binder.isClosure(syntax.whenFalse) {
+            // 'c ? .Red : colour': the leading dot's owner is the other branch's type.
+            whenFalse = bindExpression(syntax.whenFalse)
+            whenTrue = bindExpression(syntax.whenTrue, expectedType: whenFalse.type)
+        } else if expectedType == none && Binder.isEmptyCollection(syntax.whenTrue) && !Binder.isEmptyCollection(syntax.whenFalse) {
+            // 'c ? [] : items()': the empty array, or '[:]', is of the other
+            // branch's type, as it is the other way round.
+            whenFalse = bindExpression(syntax.whenFalse)
+            whenTrue = bindExpression(syntax.whenTrue, expectedType: whenFalse.type)
+        } else if Binder.isNoneSyntax(syntax.whenTrue) && !Binder.isNoneSyntax(syntax.whenFalse) || Binder.mayBeNone(syntax.whenTrue) && !Binder.mayBeNone(syntax.whenFalse) {
+            // 'c ? none : x', and 'c ? (d ? none : y) : x': the other branch
+            // says what it is optional of.
+            whenFalse = bindExpression(syntax.whenFalse, expectedType: expectedType)
+            whenTrue = bindExpression(syntax.whenTrue, expectedType: expectedType ?? Binder.optional(whenFalse.type))
+        } else {
+            // 'c ? x : (d ? y : none)': the nested conditional is an optional
+            // of the first branch's type, as 'none' is.
+            whenTrue = bindExpression(syntax.whenTrue, expectedType: expectedType)
+            var falseExpected: TypeSymbol? = expectedType
+            if falseExpected == none {
+                falseExpected = Binder.mayBeNone(syntax.whenFalse) ? Binder.optional(whenTrue.type) : whenTrue.type
+            }
+
+            whenFalse = bindExpression(syntax.whenFalse, expectedType: falseExpected)
+        }
+
+        // 'wide ? [3, 1, 1, 1] : [2, 1, 1, 1]' where an 'Int[4]' is wanted:
+        // each array literal is one, as it would be alone.
+        whenTrue = asWantedArray(whenTrue, expectedType)
+        whenFalse = asWantedArray(whenFalse, expectedType)
+
+        var type = whenTrue.type
+        if !whenFalse.type.equals(type) {
+            if conversions.hasImplicitConversion(whenFalse.type, type, sourceIsLiteral: Binder.isLiteral(whenFalse)) {
+                whenFalse = convert(whenFalse, type, syntax.whenFalse.node)
+            } else if conversions.hasImplicitConversion(type, whenFalse.type, sourceIsLiteral: Binder.isLiteral(whenTrue)) {
+                type = whenFalse.type
+                whenTrue = convert(whenTrue, type, syntax.whenTrue.node)
+            } else if let wanted = expectedType, !wanted.isError, conversions.hasImplicitConversion(whenTrue.type, wanted, sourceIsLiteral: Binder.isLiteral(whenTrue)), conversions.hasImplicitConversion(whenFalse.type, wanted, sourceIsLiteral: Binder.isLiteral(whenFalse)) {
+                // 'c ? A() : B()' where an 'any Named' is wanted: neither is
+                // the other, but each is what is wanted.
+                type = wanted
+                whenTrue = convert(whenTrue, type, syntax.whenTrue.node)
+                whenFalse = convert(whenFalse, type, syntax.whenFalse.node)
+            } else {
+                error(.ERR_BranchTypesDiffer, node.span, "the branches have different types, '\(type.toDisplayString())' and '\(whenFalse.type.toDisplayString())'")
+                type = ErrorTypeSymbol.instance
+            }
+        }
+
+        // Nothing said what a 'none' is optional of: say so here, not leave a
+        // '??' for a later stage to stop at. A branch in error has said why.
+        if Binder.isUntypedOptional(type) {
+            if !condition.hasError && !whenTrue.hasError && !whenFalse.hasError {
+                error(.ERR_CannotInferType, node.span, "the conditional's type cannot be found: 'none' alone does not say what it is optional of")
+            }
+
+            return BoundError(node, [condition, whenTrue, whenFalse])
+        }
+
+        return BoundConditional(node, type, condition, whenTrue, whenFalse)
+    }
+
+    /// An optional of a type nothing has given: a 'none' with no context.
+    static fn isUntypedOptional(_ type: TypeSymbol) -> Bool {
+        guard let optional = type as? OptionalTypeSymbol else {
+            return false
+        }
+
+        return optional.underlyingType.isError
+    }
+
+    /// A 'none', or a conditional with one among its branches at any depth:
+    /// an optional of whatever its other branches are.
+    static fn mayBeNone(_ expression: ExpressionSyntax) -> Bool {
+        let node = Binder.unparenthesised(expression).node
+        if let literal = LiteralExpressionSyntax.cast(node) {
+            return literal.token.kind == SableKind.NoneKeyword.raw
+        }
+
+        if let conditional = ConditionalExpressionSyntax.cast(node) {
+            return Binder.mayBeNone(conditional.whenTrue) || Binder.mayBeNone(conditional.whenFalse)
+        }
+
+        return false
+    }
+
+    /// An array literal in an arm, converted to the array type the context
+    /// wants: it has no length or storage kind of its own, so '[1, 0]' is
+    /// the 'F64[2]' asked for, not an 'F64[]'.
+    fn asWantedArray(_ arm: BoundExpression, _ expectedType: TypeSymbol?) -> BoundExpression {
+        guard arm is BoundArray, let wanted = expectedType as? ArrayTypeSymbol else {
+            return arm
+        }
+
+        if arm.type.equals(wanted) || arm.type.isError || !conversions.hasImplicitConversion(arm.type, wanted, sourceIsLiteral: true) {
+            return arm
+        }
+
+        return convert(arm, wanted, arm.syntax)
+    }
+
+    static fn isImplicitMember(_ expression: ExpressionSyntax) -> Bool {
+        let node = Binder.unparenthesised(expression).node
+        if ImplicitMemberAccessExpressionSyntax.cast(node) != none {
+            return true
+        }
+
+        guard let invocation = InvocationExpressionSyntax.cast(node) else {
+            return false
+        }
+
+        return ImplicitMemberAccessExpressionSyntax.cast(invocation.expression.node) != none
+    }
+
+    static fn isEmptyCollection(_ expression: ExpressionSyntax) -> Bool {
+        let node = expression.node
+        if let array = ArrayExpressionSyntax.cast(node) {
+            return array.elements.count == 0
+        }
+
+        if let dictionary = DictionaryExpressionSyntax.cast(node) {
+            return dictionary.entries.count == 0
+        }
+
+        if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
+            return Binder.isEmptyCollection(parenthesized.expression)
+        }
+
+        return false
+    }
+
+    /// The type as an optional, unless it is one already (or an error).
+    static fn optional(_ type: TypeSymbol) -> TypeSymbol {
+        if type is OptionalTypeSymbol || type.isError {
+            return type
+        }
+
+        return OptionalTypeSymbol(type)
+    }
+
+    // -----------------------------------------------------------------------
+    // Prefix and postfix operators
+    // -----------------------------------------------------------------------
+
+    fn bindPrefixUnary(_ syntax: PrefixUnaryExpressionSyntax, _ expectedType: TypeSymbol? = none) -> BoundExpression {
+        let node = syntax.node
+        let operatorKind = syntax.operatorToken.kind
+        if operatorKind == SableKind.AwaitKeyword.raw {
+            if !inAsyncContext {
+                error(.ERR_AwaitOutsideAsync, syntax.operatorToken.span, "'await' is only available in an async context")
+            }
+
+            awaitDepth += 1
+            let awaited = bindExpression(syntax.operand)
+            awaitDepth -= 1
+
+            return BoundUnaryOperator(node, awaited.type, .Await, awaited)
+        }
+
+        if operatorKind == SableKind.CaretToken.raw {
+            return bindFromEnd(syntax)
+        }
+
+        // '&x' is written by the call it is passed to: a subscript chosen
+        // for it, or for what it is a part of, must store, and a range of
+        // an array is a place.
+        let passed: SyntaxNode[>..] = operatorKind == SableKind.AmpersandToken.raw ? Binder.spine(syntax.operand) : []
+        Binder.addAll(&inoutSpine, passed)
+
+        // '-', '+' and '~' give their operand's type, so it is the one the
+        // context asks for: 'x & ~(1 << 127)' complements a U128.
+        let takesContext = operatorKind == SableKind.MinusToken.raw || operatorKind == SableKind.PlusToken.raw || operatorKind == SableKind.TildeToken.raw
+        var operand = bindExpression(syntax.operand, expectedType: takesContext ? expectedType : none)
+        Binder.removeAll(&inoutSpine, passed)
+        if operatorKind != SableKind.AmpersandToken.raw && operatorKind != SableKind.MoveKeyword.raw {
+            operand = Binder.implicitlyUnwrapped(Binder.dereferenced(operand))
+        }
+
+        var kind: UnaryOperatorKind = .Plus
+        if operatorKind == SableKind.MinusToken.raw {
+            kind = .Negate
+        } else if operatorKind == SableKind.BangToken.raw {
+            kind = .Not
+        } else if operatorKind == SableKind.TildeToken.raw {
+            kind = .Complement
+        } else if operatorKind == SableKind.AmpersandToken.raw {
+            kind = .AddressOf
+        } else if operatorKind == SableKind.MoveKeyword.raw {
+            kind = .Move
+        }
+
+        if operand.hasError {
+            return BoundError(node, [operand])
+        }
+
+        var found: TypeSymbol? = operand.type
+        if kind == .Negate || kind == .Plus {
+            found = core.isNumeric(operand.type) ? operand.type : none
+        } else if kind == .Not {
+            found = operand.type.equals(core.bool) ? core.bool : none
+        } else if kind == .Complement {
+            var isFlags = false
+            if let named = operand.type as? NamedTypeSymbol {
+                isFlags = named.isFlags
+            }
+
+            found = core.isInteger(operand.type) || isFlags ? operand.type : none
+        } else if kind == .AddressOf {
+            found = ReferenceTypeSymbol(operand.type)
+        }
+
+        guard let resolved = found else {
+            if let method = findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Prefix) {
+                let owner: TypeSubstitution? = (operand.type as? NamedTypeSymbol).map { TypeSubstitution.forType($0) }
+                return BoundUnaryOperator(node, Binder.userResultType(method, operand.type, owner), .UserDefined, userOperand(method, operand), method: method)
+            }
+
+            error(.ERR_OperatorNotDefined, node.span, "'\(syntax.operatorToken.text)' is not defined for '\(operand.type.toDisplayString())'")
+            return BoundError(node, [operand])
+        }
+
+        var type = resolved
+
+        // '-5' is a literal, so that it takes the type its context wants,
+        // 'let c: I16 = -5', as '5' does.
+        if kind == .Negate, let literal = operand as? BoundLiteral {
+            if let negated = Binder.negatedValue(literal.value) {
+                // It takes the type its context asks for, as '5' does; an
+                // argument's is checked against its parameter's (Convert).
+                if let expected = expectedType {
+                    let target = (expected as? OptionalTypeSymbol)?.underlyingType ?? expected
+                    if conversions.classify(type, target, true) == .LiteralTyping {
+                        type = target
+                    }
+                }
+
+                let negative = BoundLiteral(node, type, negated)
+                if expectedType == none && Binder.isArgumentLiteral(node) {
+                    uncheckedArguments.append(negative)
+                } else {
+                    checkIntegerFits(negative, type)
+                }
+
+                return negative
+            }
+
+            // Past -2^63, there is no integer type it fits.
+            if let value = literal.value, let digits = Binder.digitsOfU64(value) {
+                error(.ERR_IntegerDoesNotFit, node.span, "'-\(digits)' does not fit in any integer type")
+                return BoundError(node, [operand])
+            }
+        }
+
+        return BoundUnaryOperator(node, type, kind, operand)
+    }
+
+    /// A literal's value negated, as the C# negates a 'long', a 'ulong' up
+    /// to 2^63 (a long) or past it (an Int128), a 'UInt128' up to 2^127, or
+    /// a 'double'; none for any other.
+    static fn negatedValue(_ value: LiteralValue?) -> LiteralValue? {
+        guard let known = value else {
+            return none
+        }
+
+        match known {
+            case .Int64(let l) => return LiteralValue.Int64(0 &- l)
+            case .Int128(_)    => return none
+            case .Token(let token) => {
+                match token {
+                    case .Integer(let n) => {
+                        if n <= U128(1) << 63 {
+                            return LiteralValue.Int64(Int(0 &- I128(n)))
+                        }
+
+                        if n < U128(1) << 127 {
+                            return LiteralValue.Int128(0 &- I128(n))
+                        }
+
+                        if n == U128(1) << 127 {
+                            return LiteralValue.Int128(I128.min)
+                        }
+
+                        return none
+                    }
+                    case .Float(let d) => return LiteralValue.Token(SyntaxValue.Float(-d))
+                    default            => return none
+                }
+            }
+        }
+    }
+
+    /// The digits of a literal the C# holds as a 'ulong'.
+    static fn digitsOfU64(_ value: LiteralValue) -> U128? {
+        match value {
+            case .Token(let token) => {
+                match token {
+                    case .Integer(let n) => return n <= U128(U64.max) ? n : none
+                    default              => return none
+                }
+            }
+            default => return none
+        }
+    }
+
+    /// '^n': a position counted back from a collection's end, the
+    /// Sable.Core struct 'FromEnd' holding the integer ('xs[^1]',
+    /// 'xs[1..<^1]'). Prefix '^' means nothing else.
+    fn bindFromEnd(_ syntax: PrefixUnaryExpressionSyntax) -> BoundExpression {
+        let node = syntax.node
+        let operand = Binder.implicitlyUnwrapped(bindExpression(syntax.operand, expectedType: core.int))
+        if operand.hasError {
+            return BoundError(node, [operand])
+        }
+
+        guard let fromEnd = core.fromEnd else {
+            error(.ERR_NameNotFound, node.span, "no struct 'FromEnd' with an 'n: Int' is declared in Sable.Core, so there is nothing for '^' to make")
+            return BoundError(node, [operand])
+        }
+
+        if !operand.type.equals(core.int) && !conversions.hasImplicitConversion(operand.type, core.int, sourceIsLiteral: Binder.isLiteral(operand)) {
+            error(.ERR_OperatorNotDefined, node.span, "'^' counts an 'Int' of positions back from the end, not a '\(operand.type.toDisplayString())'")
+            return BoundError(node, [operand])
+        }
+
+        var count: FieldSymbol? = none
+        for member in fromEnd.members {
+            if let field = member as? FieldSymbol, field.name == "n", !field.isStatic {
+                count = field
+                break
+            }
+        }
+
+        return BoundRecordExpression(node, fromEnd, [BoundRecordField(count!, convert(operand, core.int, syntax.operand.node))])
+    }
+
+    fn bindPostfixUnary(_ syntax: PostfixUnaryExpressionSyntax) -> BoundExpression {
+        let node = syntax.node
+        let operand = asValue(bindExpression(syntax.operand))
+
+        // The only postfix operator is '!', which unwraps an optional.
+        if let optional = operand.type as? OptionalTypeSymbol {
+            return BoundConversion(node, optional.underlyingType, operand, .Explicit)
+        }
+
+        if let method = findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Postfix) {
+            let owner: TypeSubstitution? = (operand.type as? NamedTypeSymbol).map { TypeSubstitution.forType($0) }
+            return BoundUnaryOperator(node, Binder.userResultType(method, operand.type, owner), .UserDefined, userOperand(method, operand), method: method)
+        }
+
+        if !operand.hasError {
+            error(.ERR_NotOptional, node.span, "'\(operand.type.toDisplayString())' is not optional, so there is nothing to unwrap")
+        }
+
+        return BoundError(node, [operand])
+    }
+
+    // -----------------------------------------------------------------------
+    // Binary operators
+    // -----------------------------------------------------------------------
+
+    fn bindBinary(_ syntax: BinaryExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        let node = syntax.node
+        let operatorKind = syntax.operatorToken.kind
+
+        // An operator whose result has its left operand's type passes the
+        // type the context asks for to it, so a literal there takes it:
+        // 'let x: U128 = 1 << 127' shifts a U128, and the right side then
+        // follows the left, as it always does.
+        let operandExpected: TypeSymbol? = Binder.passesContextToLeft(operatorKind) ? expectedType : none
+
+        // 'Complex.i + z', 'two() * x', '.zero == v': a left operand whose
+        // type only its context can say takes it from the right, which is
+        // bound first; the operands are still evaluated left to right.
+        if operandExpected == none && Binder.sharesOperandType(operatorKind) && takesTypeFromContext(syntax.left) && !takesTypeFromContext(syntax.right) && !Binder.isClosure(syntax.right) {
+            if let early = Binder.binaryKindOf(operatorKind) {
+                let first = bindExpression(syntax.right)
+                let then = bindExpression(syntax.left, expectedType: first.type.isError ? none : first.type)
+                return bindBinaryOperator(node, early, then, first, syntax.operatorToken)
+            }
+        }
+
+        var left = bindExpression(syntax.left, expectedType: operandExpected)
+        let isCoalesce = operatorKind == SableKind.QuestionQuestionToken.raw
+
+        // A function named where a value may be none: 'xs.first', of
+        // 'first(where:)' alone.
+        if isCoalesce {
+            left = asValue(left)
+        }
+
+        // The right side of '??' is typed by the left's unwrapped type, or,
+        // 'a ?? none' and 'a ?? (c ? b : none)', the left's own.
+        var expected: TypeSymbol? = left.type
+        if isCoalesce {
+            if Binder.mayBeNone(syntax.right) && left.type is OptionalTypeSymbol {
+                expected = left.type
+            } else {
+                expected = (left.type as? OptionalTypeSymbol)?.underlyingType
+            }
+        }
+
+        // The right side of 'a && b' is evaluated only when 'a' holds, and
+        // of 'a || b' only when it does not: what that says about a binding
+        // holds there ('i != none && i > 3' reads 'i' unwrapped).
+        var shortCircuit: Dictionary<Symbol, TypeSymbol>? = none
+        if operatorKind == SableKind.AmpersandAmpersandToken.raw {
+            shortCircuit = Binder.narrowingsWhen(left, true)
+        } else if operatorKind == SableKind.PipePipeToken.raw {
+            shortCircuit = Binder.narrowingsWhen(left, false)
+        }
+
+        if let frame = shortCircuit {
+            pushNarrowing(frame)
+        }
+
+        let right = bindExpression(syntax.right, expectedType: expected)
+        if shortCircuit != none {
+            popNarrowing()
+        }
+
+        guard let kind = Binder.binaryKindOf(operatorKind) else {
+            return BoundError(node, [left, right])
+        }
+
+        return bindBinaryOperator(node, kind, left, right, syntax.operatorToken)
+    }
+
+    /// An operator whose result has its left operand's type.
+    static fn passesContextToLeft(_ kind: U16) -> Bool {
+        return kind == SableKind.PlusToken.raw || kind == SableKind.MinusToken.raw || kind == SableKind.StarToken.raw || kind == SableKind.SlashToken.raw || kind == SableKind.PercentToken.raw || kind == SableKind.AmpersandToken.raw || kind == SableKind.PipeToken.raw || kind == SableKind.CaretToken.raw || kind == SableKind.LessLessToken.raw || kind == SableKind.GreaterGreaterToken.raw || kind == SableKind.AmpersandPlusToken.raw || kind == SableKind.AmpersandMinusToken.raw || kind == SableKind.AmpersandStarToken.raw
+    }
+
+    /// An operator whose operands are, as written in Sable.Core, of one
+    /// type: arithmetic, bitwise, comparison.
+    static fn sharesOperandType(_ kind: U16) -> Bool {
+        return kind == SableKind.PlusToken.raw || kind == SableKind.MinusToken.raw || kind == SableKind.StarToken.raw || kind == SableKind.SlashToken.raw || kind == SableKind.PercentToken.raw || kind == SableKind.AmpersandToken.raw || kind == SableKind.PipeToken.raw || kind == SableKind.CaretToken.raw || kind == SableKind.AmpersandPlusToken.raw || kind == SableKind.AmpersandMinusToken.raw || kind == SableKind.AmpersandStarToken.raw || kind == SableKind.EqualsEqualsToken.raw || kind == SableKind.BangEqualsToken.raw || kind == SableKind.LessToken.raw || kind == SableKind.LessEqualsToken.raw || kind == SableKind.GreaterToken.raw || kind == SableKind.GreaterEqualsToken.raw
+    }
+
+    /// An operand whose type its context settles, by its form: '.zero',
+    /// '.init(…)', a static member whose type names the parameters of a
+    /// generic type named bare from outside it ('Complex.i',
+    /// 'Complex.polar()'), or a call of a generic function with no
+    /// arguments to infer from ('two()'). Any other has a type of its own
+    /// for the right operand to take: 'f() == none'.
+    fn takesTypeFromContext(_ syntax: ExpressionSyntax) -> Bool {
+        let node = syntax.node
+        if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
+            return takesTypeFromContext(parenthesized.expression)
+        }
+
+        if ImplicitMemberAccessExpressionSyntax.cast(node) != none {
+            return true
+        }
+
+        if let member = MemberAccessExpressionSyntax.cast(node) {
+            guard let owner = IdentifierNameSyntax.cast(member.expression.node) else {
+                return false
+            }
+
+            let ownerName = owner.identifier.text
+            if lookupLocal(ownerName) != none {
+                return false
+            }
+
+            guard let bare = compilation.typeBinder.lookup(ownerName, containingSymbol, scope, owner.node.span, report: false) as? NamedTypeSymbol, !bare.isConstructed, !bare.typeParameters.isEmpty else {
+                return false
+            }
+
+            if isInside(bare) {
+                return false
+            }
+
+            let members = bare.members(named: Binder.calleeName(syntax) ?? "")
+            if members.isEmpty {
+                return false
+            }
+
+            for each in members {
+                if !Binder.isStaticMember(each) {
+                    return false
+                }
+
+                var mentions = false
+                for parameter in bare.typeParameters {
+                    if let function = each as? FunctionSymbol, TypeSubstitution.mentions(function.returnType, parameter) {
+                        mentions = true
+                    } else if let field = each as? FieldSymbol, TypeSubstitution.mentions(field.type, parameter) {
+                        mentions = true
+                    }
+                }
+
+                if !mentions {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        if let invocation = InvocationExpressionSyntax.cast(node) {
+            let callee = invocation.expression.node
+            if ImplicitMemberAccessExpressionSyntax.cast(callee) != none {
+                return true
+            }
+
+            guard let list = invocation.argumentList, list.arguments.count == 0, invocation.trailingClosure == none else {
+                return false
+            }
+
+            if MemberAccessExpressionSyntax.cast(callee) != none {
+                return takesTypeFromContext(invocation.expression)
+            }
+
+            if let name = IdentifierNameSyntax.cast(callee) {
+                let text = name.identifier.text
+                if lookupLocal(text) != none {
+                    return false
+                }
+
+                guard let function = compilation.typeBinder.lookupValue(text, containingSymbol, scope) as? FunctionSymbol else {
+                    return false
+                }
+
+                return !function.typeParameters.isEmpty && function.parameters.isEmpty
+            }
+        }
+
+        return false
+    }
+
+    fn isInside(_ type: NamedTypeSymbol) -> Bool {
+        var at: Symbol? = containingSymbol
+        while let symbol = at {
+            if let extended = symbol as? ExtensionSymbol {
+                if extended.extendedType.originalDefinition === type.originalDefinition {
+                    return true
+                }
+            } else if symbol === type.originalDefinition {
+                return true
+            }
+
+            at = symbol.containingSymbol
+        }
+
+        return false
+    }
+
+    static fn binaryKindOf(_ kind: U16) -> BinaryOperatorKind? {
+        if kind == SableKind.PlusToken.raw {
+            return .Add
+        }
+
+        if kind == SableKind.MinusToken.raw {
+            return .Subtract
+        }
+
+        if kind == SableKind.StarToken.raw {
+            return .Multiply
+        }
+
+        if kind == SableKind.SlashToken.raw {
+            return .Divide
+        }
+
+        if kind == SableKind.PercentToken.raw {
+            return .Remainder
+        }
+
+        if kind == SableKind.AmpersandToken.raw {
+            return .And
+        }
+
+        if kind == SableKind.PipeToken.raw {
+            return .Or
+        }
+
+        if kind == SableKind.CaretToken.raw {
+            return .ExclusiveOr
+        }
+
+        if kind == SableKind.LessLessToken.raw {
+            return .LeftShift
+        }
+
+        if kind == SableKind.GreaterGreaterToken.raw {
+            return .RightShift
+        }
+
+        if kind == SableKind.EqualsEqualsToken.raw {
+            return .Equal
+        }
+
+        if kind == SableKind.BangEqualsToken.raw {
+            return .NotEqual
+        }
+
+        if kind == SableKind.EqualsEqualsEqualsToken.raw {
+            return .ReferenceEqual
+        }
+
+        if kind == SableKind.BangEqualsEqualsToken.raw {
+            return .ReferenceNotEqual
+        }
+
+        if kind == SableKind.LessToken.raw {
+            return .LessThan
+        }
+
+        if kind == SableKind.LessEqualsToken.raw {
+            return .LessThanOrEqual
+        }
+
+        if kind == SableKind.GreaterToken.raw {
+            return .GreaterThan
+        }
+
+        if kind == SableKind.GreaterEqualsToken.raw {
+            return .GreaterThanOrEqual
+        }
+
+        if kind == SableKind.AmpersandAmpersandToken.raw {
+            return .LogicalAnd
+        }
+
+        if kind == SableKind.PipePipeToken.raw {
+            return .LogicalOr
+        }
+
+        if kind == SableKind.QuestionQuestionToken.raw {
+            return .Coalesce
+        }
+
+        // '&+', '&-' and '&*' are FixedWidthInteger's, declared in Sable.Core.
+        if kind == SableKind.AmpersandPlusToken.raw || kind == SableKind.AmpersandMinusToken.raw || kind == SableKind.AmpersandStarToken.raw {
+            return .UserDefined
+        }
+
+        return none
+    }
+
+    static fn isEquality(_ kind: BinaryOperatorKind) -> Bool {
+        return kind == .Equal || kind == .NotEqual
+    }
+
+    static fn isOrdering(_ kind: BinaryOperatorKind) -> Bool {
+        return kind == .LessThan || kind == .LessThanOrEqual || kind == .GreaterThan || kind == .GreaterThanOrEqual
+    }
+
+    fn bindBinaryOperator(_ syntax: SyntaxNode, _ kind: BinaryOperatorKind, _ leftOperand: BoundExpression, _ rightOperand: BoundExpression, _ operatorToken: SyntaxToken, symbolOverride: String? = none) -> BoundExpression {
+        var left = leftOperand
+        var right = rightOperand
+        if left.hasError || right.hasError {
+            return BoundError(syntax, [left, right])
+        }
+
+        // An operator reads what a reference refers to: 'x + 1' with 'x: Int&'.
+        // An assignment's target stays the place it names.
+        let isCompound = Binder.compoundOperatorKind(operatorToken.kind) != none
+        if !isCompound {
+            left = Binder.dereferenced(left)
+        }
+
+        right = Binder.dereferenced(right)
+
+        // 'm += n' is 'm = m + n': the operator it looks for is '+'
+        // (SYNTAX.md §13: compound assignment derives from the binary one).
+        let symbol = symbolOverride ?? (isCompound ? String(operatorToken.text.dropLast(1)) : operatorToken.text)
+
+        // After 'where T == Int' a T is an Int, operators and all.
+        left = asCanonical(left)
+        right = asCanonical(right)
+
+        // 'p == none' and 'p ?? 0' ask of the optional 'p' is, narrowed or not.
+        if kind == .Coalesce || Binder.isEquality(kind) && Binder.isNone(right) {
+            left = asDeclaredOptional(left)
+        } else if Binder.isEquality(kind) && Binder.isNone(left) {
+            right = asDeclaredOptional(right)
+        }
+
+        if kind == .Coalesce {
+            guard let optional = left.type as? OptionalTypeSymbol else {
+                error(.ERR_NotOptional, syntax.span, "'??' needs an optional on the left, not '\(left.type.toDisplayString())'")
+                return BoundError(syntax, [left, right])
+            }
+
+            // 'a ?? b' with b an optional too, where it is not the value the
+            // left holds: an optional, the left's if it holds one, else b.
+            if right.type is OptionalTypeSymbol && !conversions.hasImplicitConversion(right.type, optional.underlyingType, sourceIsLiteral: Binder.isLiteral(right)) && conversions.hasImplicitConversion(right.type, optional, sourceIsLiteral: Binder.isLiteral(right)) {
+                return BoundBinaryOperator(syntax, optional, kind, left, convert(right, optional, right.syntax))
+            }
+
+            let result = convert(right, optional.underlyingType, right.syntax)
+            return BoundBinaryOperator(syntax, optional.underlyingType, kind, left, result)
+        }
+
+        // 'x + 1' of an 'x: Int!' adds the Int it holds. '==' and '!=' keep
+        // the optional, so 'x == none' still asks whether there is one.
+        if !Binder.isEquality(kind) {
+            left = Binder.implicitlyUnwrapped(left)
+            right = Binder.implicitlyUnwrapped(right)
+        }
+
+        // A numeric literal on one side takes the other side's type.
+        if Binder.isLiteral(left) && !Binder.isLiteral(right) && conversions.classify(left.type, right.type, true) == .LiteralTyping {
+            left = convert(left, right.type, left.syntax)
+        } else if Binder.isLiteral(right) && !Binder.isLiteral(left) && conversions.classify(right.type, left.type, true) == .LiteralTyping {
+            right = convert(right, left.type, right.syntax)
+        } else if isNumericLiteral(left) && isNumericLiteral(right) && !left.type.equals(right.type) {
+            // '1 + 2.0': two literals, one a float, are two floats.
+            if left.type.equals(core.int) {
+                left = convert(left, core.f64, left.syntax)
+            } else {
+                right = convert(right, core.f64, right.syntax)
+            }
+        }
+
+        // 'T.self == Int.self': two metatypes are equal when they are the
+        // type of the same type. A metatype's one value is its type, so the
+        // answer is known in each instance of the code (SYNTAX.md §16).
+        if Binder.isEquality(kind) && left.type is MetatypeTypeSymbol && right.type is MetatypeTypeSymbol {
+            return BoundBinaryOperator(syntax, core.bool, kind, left, right)
+        }
+
+        // A type of the program's own, or a type parameter, uses the operators
+        // it declares, or its constraints require: 'a == b' on two Moneys is
+        // Money's '=='. '!=', '>', '<=' and '>=' follow from '==' and '<'.
+        // Strings are ordered the same way: there is no ordering builtin for
+        // them, only Sable.Core's '<'.
+        let stringOrdering = Binder.isOrdering(kind) && left.type.equals(core.string) && right.type.equals(core.string)
+        if !isBuiltinOperand(left.type) || !isBuiltinOperand(right.type) || stringOrdering {
+            // A literal operand takes the parameter's type, as an argument
+            // does: 'v * 2' on a SIMD<F32, 4>. Comparable's '>', '<=' and
+            // '>=' of a type that declares only '<' are its extension's
+            // defaults, which say what follows from '<', as the derivation
+            // below does, with no call of the default.
+            if let own = findUserOperator(symbol, left.type, right.type, leftLiteral: left is BoundLiteral, rightLiteral: right is BoundLiteral), !(Binder.isDerivedFromLess(kind) && Binder.isProtocolExtensionMember(own.method) && !(left.type is TypeParameterSymbol)) {
+                let (passedLeft, passedRight) = userOperands(own, left, right)
+                return BoundBinaryOperator(syntax, Binder.userResultType(own.method, passedLeft.type, own.owner), .UserDefined, passedLeft, passedRight, method: own.method)
+            }
+
+            var derivedFrom: String? = none
+            if kind == .NotEqual {
+                derivedFrom = "=="
+            } else if Binder.isDerivedFromLess(kind) {
+                derivedFrom = "<"
+            }
+
+            // '>' and '<=' pass their operands to '<' the other way round.
+            let swapped = kind == .GreaterThan || kind == .LessThanOrEqual
+            if let basisSymbol = derivedFrom, let basis = findUserOperator(basisSymbol, left.type, right.type, swapped: swapped) {
+                let (passedLeft, passedRight) = userOperands(basis, left, right)
+                return BoundBinaryOperator(syntax, core.bool, kind, passedLeft, passedRight, method: basis.method)
+            }
+
+            if reportUnmetDerivedOperator(derivedFrom ?? symbol, left.type, syntax) {
+                return BoundError(syntax, [left, right])
+            }
+        }
+
+        // Strings have no ordering instruction: they order by Sable.Core's
+        // '<', written in Sable, and the other three follow from it.
+        if Binder.isOrdering(kind) && left.type.equals(core.string) && right.type.equals(core.string) {
+            if let order = findUserOperator("<", left.type, right.type, swapped: kind == .GreaterThan || kind == .LessThanOrEqual) {
+                let (passedLeft, passedRight) = userOperands(order, left, right)
+                if kind == .LessThan {
+                    return BoundBinaryOperator(syntax, core.bool, .UserDefined, passedLeft, passedRight, method: order.method)
+                }
+
+                return BoundBinaryOperator(syntax, core.bool, kind, passedLeft, passedRight, method: order.method)
+            }
+        }
+
+        // 'x == none' asks only which case x is, so any optional compares.
+        if Binder.isEquality(kind) && (Binder.isNone(left) && right.type is OptionalTypeSymbol || Binder.isNone(right) && left.type is OptionalTypeSymbol) {
+            return BoundBinaryOperator(syntax, core.bool, kind, left, right)
+        }
+
+        // 'parent === none': the none is the other side's optional.
+        if kind == .ReferenceEqual || kind == .ReferenceNotEqual {
+            if Binder.isNone(right) && left.type is OptionalTypeSymbol {
+                right = convert(right, left.type, right.syntax)
+            } else if Binder.isNone(left) && right.type is OptionalTypeSymbol {
+                left = convert(left, right.type, left.syntax)
+            }
+        }
+
+        if Binder.isEquality(kind), let structural = structuralEquality(syntax, kind, left, right, operatorToken) {
+            return structural
+        }
+
+        if let type = resultTypeOf(kind, left.type, right.type) {
+            return BoundBinaryOperator(syntax, type, kind, left, right)
+        }
+
+        if let method = findUserOperator(symbol, left.type, right.type) {
+            let (passedLeft, passedRight) = userOperands(method, left, right)
+            return BoundBinaryOperator(syntax, Binder.userResultType(method.method, passedLeft.type, method.owner), .UserDefined, passedLeft, passedRight, method: method.method)
+        }
+
+        error(.ERR_OperatorNotDefined, syntax.span, "'\(symbol)' is not defined for '\(left.type.toDisplayString())' and '\(right.type.toDisplayString())'")
+        return BoundError(syntax, [left, right])
+    }
+
+    /// '>', '<=' and '>=': what follows from '<'.
+    static fn isDerivedFromLess(_ kind: BinaryOperatorKind) -> Bool {
+        return kind == .GreaterThan || kind == .LessThanOrEqual || kind == .GreaterThanOrEqual
+    }
+
+    /// A member of an extension of a protocol.
+    static fn isProtocolExtensionMember(_ method: FunctionSymbol) -> Bool {
+        guard let extended = method.containingSymbol as? ExtensionSymbol else {
+            return false
+        }
+
+        return extended.extendedType.typeKind == .Protocol
+    }
+
+    /// '==' and '!=' on what has no comparison of its own but is made of
+    /// parts that do: two tuples, element by element; two arrays, as long as
+    /// each other and equal element by element; and two optionals (or an
+    /// optional and a value) of a type whose '==' is not built in, by what
+    /// they hold. None when none applies.
+    fn structuralEquality(_ syntax: SyntaxNode, _ kind: BinaryOperatorKind, _ left: BoundExpression, _ rightOperand: BoundExpression, _ operatorToken: SyntaxToken) -> BoundExpression? {
+        var right = rightOperand
+
+        // 'x == none' asks only whether there is a value.
+        if Binder.isNone(left) || Binder.isNone(right) {
+            return none
+        }
+
+        var compared: TypeSymbol
+        if left.type is TupleTypeSymbol && right.type is TupleTypeSymbol {
+            // Tuples of different types do not compare: '==' is not defined
+            // for them, as for any two different types.
+            if !conversions.hasImplicitConversion(right.type, left.type, sourceIsLiteral: Binder.isLiteral(right)) {
+                return none
+            }
+
+            compared = left.type
+            right = convert(right, compared, right.syntax)
+        } else if let leftArray = left.type as? ArrayTypeSymbol, let rightArray = right.type as? ArrayTypeSymbol {
+            // The comparison is of one element of each, bound once and made
+            // for each index in turn.
+            if !leftArray.elementType.equals(rightArray.elementType) {
+                return none
+            }
+
+            compared = leftArray.elementType
+        } else {
+            guard let payload = (left.type as? OptionalTypeSymbol)?.underlyingType ?? (right.type as? OptionalTypeSymbol)?.underlyingType else {
+                return none
+            }
+
+            if isBuiltinOperand(payload) {
+                return none
+            }
+
+            if !Binder.holds(left.type, payload) || !Binder.holds(right.type, payload) {
+                return none
+            }
+
+            compared = payload
+        }
+
+        if right.hasError {
+            return BoundError(syntax, [left, right])
+        }
+
+        let partType = compared
+        let leftPart = LocalSymbol("$left", containingSymbol, none, false)
+        leftPart.typeResolver = { partType }
+        let rightPart = LocalSymbol("$right", containingSymbol, none, false)
+        rightPart.typeResolver = { partType }
+        let leftAccess = BoundLocalAccess(syntax, leftPart)
+        let rightAccess = BoundLocalAccess(syntax, rightPart)
+
+        var equal: BoundExpression
+        if let tuple = compared as? TupleTypeSymbol {
+            var all: BoundExpression? = none
+            for i in 0..<tuple.elementTypes.count {
+                let element = bindBinaryOperator(syntax, .Equal, BoundTupleElementAccess(syntax, tuple.elementTypes[i], leftAccess, i), BoundTupleElementAccess(syntax, tuple.elementTypes[i], rightAccess, i), operatorToken, symbolOverride: "==")
+                if let before = all {
+                    all = BoundBinaryOperator(syntax, core.bool, .LogicalAnd, before, element)
+                } else {
+                    all = element
+                }
+            }
+
+            equal = all ?? BoundLiteral(syntax, core.bool, LiteralValue.Token(SyntaxValue.Boolean(true)))
+        } else {
+            equal = bindBinaryOperator(syntax, .Equal, leftAccess, rightAccess, operatorToken, symbolOverride: "==")
+        }
+
+        if equal.hasError {
+            return BoundError(syntax, [left, right])
+        }
+
+        let result = BoundBinaryOperator(syntax, core.bool, kind, left, right)
+        result.structural = StructuralComparison(leftPart, rightPart, equal)
+        return result
+    }
+
+    /// A type that is the payload, or an optional of it.
+    static fn holds(_ type: TypeSymbol, _ payload: TypeSymbol) -> Bool {
+        if type.equals(payload) {
+            return true
+        }
+
+        guard let optional = type as? OptionalTypeSymbol else {
+            return false
+        }
+
+        return optional.underlyingType.equals(payload)
+    }
+
+    fn resultTypeOf(_ kind: BinaryOperatorKind, _ left: TypeSymbol, _ right: TypeSymbol) -> TypeSymbol? {
+        if kind == .Add && left.equals(core.string) && right.equals(core.string) {
+            return core.string
+        }
+
+        if kind == .Add || kind == .Subtract || kind == .Multiply || kind == .Divide || kind == .Remainder {
+            return left.equals(right) && core.isNumeric(left) ? left : none
+        }
+
+        if kind == .And || kind == .Or || kind == .ExclusiveOr {
+            var isFlags = false
+            if let named = left as? NamedTypeSymbol {
+                isFlags = named.isFlags
+            }
+
+            if left.equals(right) && (core.isInteger(left) || isFlags) {
+                return left
+            }
+
+            return left.equals(core.bool) && right.equals(core.bool) ? core.bool : none
+        }
+
+        if kind == .LeftShift || kind == .RightShift {
+            return core.isInteger(left) && core.isInteger(right) ? left : none
+        }
+
+        if Binder.isOrdering(kind) {
+            // Characters order by scalar value, an instruction like the
+            // integers'; without it Sable.Core's 'operator <' on Char,
+            // written 'lhs < rhs', would bind to itself and never return.
+            return left.equals(right) && (core.isNumeric(left) || left.equals(core.string) || left.equals(core.char)) ? core.bool : none
+        }
+
+        // 'T → T?' is implicit (docs/03 §3.7), so comparing an optional with
+        // a value of its type is comparing two optionals. Only what has an
+        // equality of its own compares without an '==': an unconstrained
+        // 'T' does not, whatever it is made at the call.
+        if Binder.isEquality(kind) {
+            var related = left.equals(right)
+            if let leftOptional = left as? OptionalTypeSymbol, leftOptional.underlyingType.equals(right) {
+                related = true
+            }
+
+            if let rightOptional = right as? OptionalTypeSymbol, rightOptional.underlyingType.equals(left) {
+                related = true
+            }
+
+            let compared = (left as? OptionalTypeSymbol)?.underlyingType ?? left
+            return related && hasBuiltinEquality(compared) ? core.bool : none
+        }
+
+        // 'a === b' on class references, either optional, as Swift's on
+        // 'AnyObject?': none is identical only to none (#447).
+        if kind == .ReferenceEqual || kind == .ReferenceNotEqual {
+            return Binder.isIdentityOperand(left) && Binder.isIdentityOperand(right) ? core.bool : none
+        }
+
+        if kind == .LogicalAnd || kind == .LogicalOr {
+            return left.equals(core.bool) && right.equals(core.bool) ? core.bool : none
+        }
+
+        return none
+    }
+
+    /// The operand of a prefix or postfix operator of the program's own,
+    /// converted to the parameter it is passed to: a reference to it, where
+    /// the operator takes a reference. A protocol's requirement takes it as
+    /// it is: the type that meets it says what it takes.
+    fn userOperand(_ method: FunctionSymbol, _ operand: BoundExpression) -> BoundExpression {
+        if let owner = method.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
+            return operand
+        }
+
+        guard let named = operand.type as? NamedTypeSymbol else {
+            return operand
+        }
+
+        return convert(operand, TypeSubstitution.forType(named).apply(method.parameters[0].type), operand.syntax)
+    }
+
+    /// Looks for a one-operand 'operator' member on the operand's type.
+    fn findUserUnaryOperator(_ symbol: String, _ operand: TypeSymbol, _ fixity: OperatorFixity) -> FunctionSymbol? {
+        // '-x' on an x: T where T: SignedNumeric: the protocol's
+        // requirement, met by whatever T turns out to be, as a binary
+        // operator's is.
+        if AssociatedTypes.isAbstract(operand) {
+            for proto in constraintProtocols(operand) {
+                for member in proto.members {
+                    if let function = member as? FunctionSymbol, function.functionKind == .Operator, function.parameters.count == 1, function.fixity == fixity, function.name == symbol {
+                        return function
+                    }
+                }
+            }
+
+            return none
+        }
+
+        guard let named = operand as? NamedTypeSymbol else {
+            return none
+        }
+
+        // A generic type's operator, seen through the operand's type
+        // arguments, and a constrained extension's only where its
+        // requirements hold: '-v' on a SIMD<F32, 4>, from 'extension SIMD
+        // where Scalar: SignedNumeric', and not on a SIMD<U8, 4>.
+        let members = TypeSubstitution.forType(named)
+        for member in named.originalDefinition.members {
+            guard let function = member as? FunctionSymbol, function.functionKind == .Operator else {
+                continue
+            }
+
+            if function.fixity != fixity || function.name != symbol || function.parameters.count != 1 {
+                continue
+            }
+
+            if let extended = function.containingSymbol as? ExtensionSymbol, extended.isConstrained, extended.unmet(members, conversions.equivalence) != none {
+                continue
+            }
+
+            if conversions.hasImplicitConversion(operand, members.apply(function.parameters[0].type)) {
+                return function
+            }
+        }
+
+        return none
+    }
+
+    /// True for a type '==' compares without an operator of its own: the
+    /// scalars, and an enum or union whose cases carry nothing, which are
+    /// equal when they are the same case.
+    fn hasBuiltinEquality(_ type: TypeSymbol) -> Bool {
+        if type.isError || core.isNumeric(type) || type.equals(core.string) || type.equals(core.bool) || type.equals(core.char) {
+            return true
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            if named.typeKind == .Enum {
+                return true
+            }
+
+            if named.typeKind == .Union {
+                return !named.members.contains(where: { ($0 as? UnionCaseSymbol)?.hasPayload ?? false })
+            }
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.allSatisfy { hasBuiltinEquality($0) }
+        }
+
+        return false
+    }
+
+    /// What '===' compares: a class reference, or an optional one, and a
+    /// value of a type parameter bounded by a class, which is one whatever
+    /// the parameter is made (#563).
+    static fn isIdentityOperand(_ type: TypeSymbol) -> Bool {
+        return ClassBound.isClass((type as? OptionalTypeSymbol)?.underlyingType ?? type)
+    }
+
+    /// A type the built-in operators are defined on: what never looks for
+    /// one of its own.
+    fn isBuiltinOperand(_ type: TypeSymbol) -> Bool {
+        return core.isNumeric(type) || type.equals(core.string) || type.equals(core.bool) || type.equals(core.char) || type is OptionalTypeSymbol || type.isError
+    }
+
+    /// What a user operator gives: 'Self' in a protocol's requirement is the
+    /// operand's type.
+    static fn userResultType(_ method: FunctionSymbol, _ operand: TypeSymbol, _ owner: TypeSubstitution? = none) -> TypeSymbol {
+        if let parameter = method.returnType as? TypeParameterSymbol, let proto = parameter.containingSymbol as? NamedTypeSymbol, proto.typeKind == .Protocol {
+            return operand
+        }
+
+        if let substitution = owner, !substitution.isEmpty {
+            return substitution.apply(method.returnType)
+        }
+
+        return method.returnType
+    }
+
+    /// The protocols a type parameter, or an associated type read through
+    /// one, is constrained to, and those they refine.
+    fn constraintProtocols(_ type: TypeSymbol) -> NamedTypeSymbol[>..] {
+        var pending: NamedTypeSymbol[>..] = []
+        for constraint in AssociatedTypes.constraintsOf(type, conversions.equivalence) {
+            for part in CompositionTypeSymbol.partsOf(constraint) {
+                if let proto = part as? NamedTypeSymbol, proto.typeKind == .Protocol {
+                    pending.append(proto)
+                }
+            }
+        }
+
+        return Binder.refinedClosure(pending)
+    }
+
+    /// Protocols popped from a stack, each once, and what each refines
+    /// pushed after it (the C#'s Stack and HashSet).
+    static fn refinedClosure(_ start: NamedTypeSymbol[>..]) -> NamedTypeSymbol[>..] {
+        var pending = start
+        var seen: NamedTypeSymbol[>..] = []
+        while !pending.isEmpty {
+            let proto = pending.removeLast()
+            if seen.contains(where: { $0.equals(proto) }) {
+                continue
+            }
+
+            seen.append(proto)
+            for base in proto.baseTypes {
+                if let refined = base as? NamedTypeSymbol, refined.typeKind == .Protocol {
+                    pending.append(refined)
+                }
+            }
+        }
+
+        return seen
+    }
+
+    /// The operands of a user operator, each converted to the parameter it
+    /// is passed to: 'a + b' to an 'operator + (a: Money, b: Money&)'
+    /// passes b's address, and so needs b to have one.
+    fn userOperands(_ found: UserOperator, _ left: BoundExpression, _ right: BoundExpression) -> (BoundExpression, BoundExpression) {
+        var passedLeft = left
+        var passedRight = right
+        if let leftParameter = found.leftParameter {
+            passedLeft = convert(left, leftParameter, left.syntax)
+        }
+
+        if let rightParameter = found.rightParameter {
+            passedRight = convert(right, rightParameter, right.syntax)
+        }
+
+        return (passedLeft, passedRight)
+    }
+
+    /// The infix operator 'symbol' that either operand's type declares for
+    /// the two; 'swapped' when the left operand is passed second, as '>'
+    /// passes its operands to '<'.
+    fn findUserOperator(_ symbol: String, _ left: TypeSymbol, _ right: TypeSymbol, swapped: Bool = false, leftLiteral: Bool = false, rightLiteral: Bool = false) -> UserOperator? {
+        // 'a < b' on two T: Comparable: the protocol's requirement, met by
+        // whatever T turns out to be. 'C.Item' with 'associatedtype Item:
+        // Comparable' is the same: its constraints are as good as T's.
+        if AssociatedTypes.isAbstract(left) && left.equals(right) {
+            for proto in constraintProtocols(left) {
+                for member in proto.members {
+                    if let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol {
+                        return UserOperator(requirement, none, none)
+                    }
+                }
+            }
+
+            return none
+        }
+
+        // 'v * 0.5' on a V: Scalable whose requirement is 'operator * (lhs:
+        // Self, rhs: F32) -> Self': the requirement, Self the left operand's
+        // type, the other operand converted to what it says.
+        if !swapped && AssociatedTypes.isAbstract(left) && !AssociatedTypes.isAbstract(right) {
+            for proto in constraintProtocols(left) {
+                for member in proto.members {
+                    guard let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol else {
+                        continue
+                    }
+
+                    let first = requirement.parameters[0].type
+                    let second = requirement.parameters[1].type
+                    var firstIsSelf = first.equals(proto)
+                    if !firstIsSelf, let own = proto.selfTypeParameter {
+                        firstIsSelf = first === own
+                    }
+
+                    guard firstIsSelf, let plain = second as? NamedTypeSymbol, !plain.isConstructed, plain.typeKind != .Protocol, plain.typeParameters.isEmpty else {
+                        continue
+                    }
+
+                    if conversions.hasImplicitConversion(right, second, sourceIsLiteral: rightLiteral) {
+                        return UserOperator(requirement, none, second)
+                    }
+                }
+            }
+        }
+
+        // A class's operands are its superclasses' too: '==' declared on a
+        // base class compares two values of a subclass.
+        var owners = Binder.operatorOwners(left)
+        owners.append(contentsOf: Binder.operatorOwners(right))
+        for named in owners {
+            // Of the operators that fit, the first, unless a later one is
+            // more specific: 'extension Tensor where T == F32' over 'where
+            // T: Numeric', as a call's overloads are chosen (MoreSpecific).
+            var fit: UserOperator? = none
+            for member in named.originalDefinition.members {
+                guard let function = member as? FunctionSymbol, function.functionKind == .Operator else {
+                    continue
+                }
+
+                if function.fixity != .Infix || function.name != symbol || function.parameters.count != 2 {
+                    continue
+                }
+
+                // A generic type's operator, seen through the operand's type
+                // arguments; a derived one only where its conformance holds,
+                // and a constrained extension's only where its requirements do.
+                let members = TypeSubstitution.forType(named)
+                if let extended = function.containingSymbol as? ExtensionSymbol, extended.isConstrained, extended.unmet(members, conversions.equivalence) != none {
+                    continue
+                }
+
+                let first = members.apply(function.parameters[0].type)
+                let second = members.apply(function.parameters[1].type)
+                let leftParameter = swapped ? second : first
+                let rightParameter = swapped ? first : second
+                if !conversions.hasImplicitConversion(left, leftParameter, sourceIsLiteral: leftLiteral) || !conversions.hasImplicitConversion(right, rightParameter, sourceIsLiteral: rightLiteral) {
+                    continue
+                }
+
+                if let derivation = compilation.getDerivation(function), !Conversions.satisfies(named, derivation.proto) {
+                    continue
+                }
+
+                if let current = fit {
+                    if let specific = Binder.moreSpecific(function, current.method), specific === function {
+                        fit = UserOperator(function, leftParameter, rightParameter, members)
+                    }
+                } else {
+                    fit = UserOperator(function, leftParameter, rightParameter, members)
+                }
+            }
+
+            if let found = fit {
+                return found
+            }
+        }
+
+        // An operator an array extension declares: 'xs < ys' on two arrays
+        // of Comparable elements, in lexicographic order. ('==' on two
+        // arrays is compared where it is written, element by element.)
+        if symbol != "==" {
+            for owner in [left, right] {
+                guard let array = owner as? ArrayTypeSymbol, let found = compilation.lookupArrayMember(array, symbol, conversions.equivalence), found.owner != none else {
+                    continue
+                }
+
+                for member in found.members {
+                    guard let function = member as? FunctionSymbol, Binder.isInfixOperator(function) else {
+                        continue
+                    }
+
+                    let first = found.substitution.apply(function.parameters[0].type)
+                    let second = found.substitution.apply(function.parameters[1].type)
+                    let leftParameter = swapped ? second : first
+                    let rightParameter = swapped ? first : second
+                    if conversions.hasImplicitConversion(left, leftParameter, sourceIsLiteral: leftLiteral) && conversions.hasImplicitConversion(right, rightParameter, sourceIsLiteral: rightLiteral) {
+                        return UserOperator(function, leftParameter, rightParameter, found.substitution)
+                    }
+                }
+            }
+        }
+
+        // An operator a protocol's extension gives every conformer, on two
+        // of one conforming type: 'a &+ b' on two Ints is FixedWidthInteger's.
+        if let conformer = left as? NamedTypeSymbol, conformer.typeKind != .Protocol, left.equals(right) {
+            for proto in Binder.protocolsConformedToBy(conformer) {
+                for member in proto.members {
+                    guard let given = member as? FunctionSymbol, Binder.isInfixOperator(given), !given.isAbstract, given.name == symbol else {
+                        continue
+                    }
+
+                    var allSelf = true
+                    for parameter in given.parameters {
+                        var isSelf = false
+                        if let own = proto.selfTypeParameter, let selfParameter = parameter.type as? TypeParameterSymbol {
+                            isSelf = selfParameter === own
+                        }
+
+                        allSelf = allSelf && isSelf
+                    }
+
+                    if allSelf {
+                        return UserOperator(given, conformer, conformer)
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// An infix 'operator' of two parameters.
+    static fn isInfixOperator(_ function: FunctionSymbol) -> Bool {
+        return function.functionKind == .Operator && function.fixity == .Infix && function.parameters.count == 2
+    }
+
+    /// The types whose operators an operand of a type may be passed to: a
+    /// named type, and a class's superclasses after it, with its type
+    /// arguments read into them.
+    static fn operatorOwners(_ type: TypeSymbol) -> NamedTypeSymbol[>..] {
+        guard let named = type as? NamedTypeSymbol else {
+            return []
+        }
+
+        var owners: NamedTypeSymbol[>..] = [named]
+        var seen: NamedTypeSymbol[>..] = [named.originalDefinition]
+        var at = named
+        while at.typeKind == .Class || at.typeKind == .Actor {
+            let arguments = TypeSubstitution.forType(at)
+            var superclass: NamedTypeSymbol? = none
+            for base in at.originalDefinition.baseTypes {
+                if let candidate = arguments.apply(base) as? NamedTypeSymbol, candidate.typeKind == .Class || candidate.typeKind == .Actor {
+                    superclass = candidate
+                    break
+                }
+            }
+
+            guard let next = superclass, !seen.contains(where: { $0 === next.originalDefinition }) else {
+                return owners
+            }
+
+            seen.append(next.originalDefinition)
+            owners.append(next)
+            at = next
+        }
+
+        return owners
+    }
+
+    /// Every protocol the type conforms to, and every one those refine.
+    static fn protocolsConformedToBy(_ type: NamedTypeSymbol) -> NamedTypeSymbol[>..] {
+        var start: NamedTypeSymbol[>..] = []
+        for base in type.originalDefinition.baseTypes {
+            if let proto = base as? NamedTypeSymbol, proto.typeKind == .Protocol {
+                start.append(proto)
+            }
+        }
+
+        return Binder.refinedClosure(start)
+    }
+
+    // -----------------------------------------------------------------------
+    // @derive
+    // -----------------------------------------------------------------------
+
+    /// A derived member, called on a construction its conformance does not
+    /// hold for (src/Sable.Symbols/Binder.Derive.cs).
+    fn reportUnmetDerivation(_ function: FunctionSymbol, _ receiver: TypeSymbol?, _ syntax: SyntaxNode) {
+        if let derivation = compilation.getDerivation(function), let named = receiver as? NamedTypeSymbol, named.isConstructed {
+            _ = reportUnmet(named, derivation.proto, syntax)
+        }
+    }
+
+    /// An operator a generic type derives, on a construction that does not
+    /// conform: reported, and true, so that the caller looks no further
+    /// (src/Sable.Symbols/Binder.Derive.cs).
+    fn reportUnmetDerivedOperator(_ basis: String, _ operand: TypeSymbol, _ syntax: SyntaxNode) -> Bool {
+        guard let named = operand as? NamedTypeSymbol, named.isConstructed else {
+            return false
+        }
+
+        for member in named.originalDefinition.members(named: basis) {
+            if let function = member as? FunctionSymbol, let derivation = compilation.getDerivation(function) {
+                return reportUnmet(named, derivation.proto, syntax)
+            }
+        }
+
+        return false
+    }
+
+    fn reportUnmet(_ named: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ syntax: SyntaxNode) -> Bool {
+        if Conversions.satisfies(named, proto) {
+            return false
+        }
+
+        let substitution = TypeSubstitution.forType(named)
+        var why = ""
+        for (field, unionCase, fieldType) in DerivedConformance.fields(named.originalDefinition) {
+            let type = substitution.apply(fieldType)
+            if !Conversions.satisfies(type, proto) {
+                if let caseName = unionCase {
+                    why = ", and the payload '\(field)' of '\(caseName)' is '\(type.toDisplayString())', which is not"
+                } else {
+                    why = ", and its field '\(field)' is '\(type.toDisplayString())', which is not"
+                }
+
+                break
+            }
+        }
+
+        error(.ERR_DoesNotConform, syntax.span, "'\(named.toDisplayString())' is not '\(proto.name)': '@derive(\(proto.name))' makes '\(named.name)' \(proto.name) only where its fields are\(why)")
+        return true
+    }
+}

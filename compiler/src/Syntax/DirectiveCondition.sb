@@ -1,0 +1,294 @@
+module Compiler.Syntax
+
+import Sable.Collections
+
+// src/Sable.Syntax/ParseOptions.cs and DirectiveCondition.cs: what a parse
+// is for, and the condition after '#if' and '#elseif'.
+
+/// What a file is parsed for: the symbols and features defined, and the
+/// target that 'os()' and 'arch()' ask about.
+public struct ParseOptions {
+    public var symbols: Set<String> = Set<String>()
+    public var targetOs: String
+    public var targetArch: String
+    public var features: Set<String> = Set<String>()
+
+    /// The oldest version of 'targetOs' the build is for, as written ("14",
+    /// "10.0.19041"): what '@available' versions are checked against and
+    /// '#available' folds by. None for the system's default
+    /// (OsVersions.defaultMinimum).
+    public var minimumOs: OsVersion? = none
+
+    /// The attributes the package's source generators answer to (docs/08):
+    /// each may be written on a type, as the compiler's own are.
+    public var generatorAttributes: Set<String> = Set<String>()
+
+    /// The attributes those generators read on a type's fields and cases.
+    public var generatorMemberAttributes: Set<String> = Set<String>()
+
+    public init(targetOs: String, targetArch: String, symbols: Set<String> = Set<String>(), features: Set<String> = Set<String>(), minimumOs: OsVersion? = none) {
+        self.targetOs = targetOs
+        self.targetArch = targetArch
+        self.symbols = symbols
+        self.features = features
+        self.minimumOs = minimumOs
+    }
+
+    /// ParseOptions.Default: the machine running the compiler, with nothing
+    /// defined.
+    public static var host: ParseOptions {
+        get {
+            #if os(windows)
+            let os = "windows"
+            #elseif os(macos)
+            let os = "macos"
+            #elseif os(linux)
+            let os = "linux"
+            #else
+            let os = "unknown"
+            #endif
+            #if arch(arm64)
+            let arch = "arm64"
+            #elseif arch(x86_64)
+            let arch = "x86_64"
+            #elseif arch(wasm32)
+            let arch = "wasm32"
+            #else
+            let arch = "unknown"
+            #endif
+            return ParseOptions(targetOs: os, targetArch: arch)
+        }
+    }
+
+    /// The oldest version of the target's system the build is for, or none
+    /// for a system with no versions.
+    public var minimumOsVersion: OsVersion? {
+        get {
+            if !OsVersions.hasVersions(targetOs) {
+                return none
+            }
+
+            return minimumOs ?? OsVersions.defaultMinimum(targetOs)
+        }
+    }
+
+    public fn isDefined(_ symbol: String) -> Bool {
+        return symbols.contains(symbol)
+    }
+}
+
+/// Evaluates the restricted expression after '#if' and '#elseif':
+/// identifiers, 'true', 'false', 'os(…)', 'arch(…)', 'feature(…)', '!',
+/// '&&', '||' and parentheses. A malformed one is false, and says why.
+struct DirectiveCondition {
+    let text: String
+    let bytes: Utf8View
+    let options: ParseOptions
+    var position: Int = 0
+    var failed: Bool = false
+    var unterminatedComment: Bool = false
+
+    static let unterminated = "a '/*' comment in a conditional-compilation condition must end on the directive's line"
+
+    init(_ text: String, _ options: ParseOptions) {
+        self.text = text
+        self.bytes = text.utf8
+        self.options = options
+    }
+
+    /// The condition's value, and the error that makes it false if it is
+    /// malformed.
+    static fn evaluate(_ text: String, _ options: ParseOptions) -> (Bool, String?) {
+        var evaluator = DirectiveCondition(text, options)
+        if evaluator.atEnd() {
+            return (false, evaluator.unterminatedComment ? DirectiveCondition.unterminated : "expected a condition after the directive")
+        }
+
+        let value = evaluator.parseOr()
+        evaluator.skipWhitespace()
+        if evaluator.unterminatedComment {
+            return (false, DirectiveCondition.unterminated)
+        }
+
+        if !evaluator.failed && evaluator.position < evaluator.bytes.count {
+            let rest = Lexer.trimmed(String(text[String.Index(utf8Offset: evaluator.position)...]))
+            return (false, "unexpected '\(rest)' in a conditional-compilation condition")
+        }
+
+        if evaluator.failed {
+            return (false, "a conditional-compilation condition may only use identifiers, os(), arch(), feature(), '!', '&&', '||' and parentheses")
+        }
+
+        return (value, none)
+    }
+
+    mutating fn skipWhitespace() {
+        while position < bytes.count {
+            let c = Lexer.scalar(text, position)
+            if Lexer.isWhiteSpace(c) {
+                position += c.utf8Length
+            } else if startsWith("//") {
+                position = bytes.count
+            } else if startsWith("/*") {
+                skipBlockComment()
+            } else {
+                return
+            }
+        }
+    }
+
+    mutating fn skipBlockComment() {
+        var depth = 0
+        while position < bytes.count {
+            if startsWith("/*") {
+                depth += 1
+                position += 2
+            } else if startsWith("*/") {
+                position += 2
+                depth -= 1
+                if depth == 0 {
+                    return
+                }
+            } else {
+                position += 1
+            }
+        }
+
+        unterminatedComment = true
+    }
+
+    fn startsWith(_ token: String) -> Bool {
+        let other = token.utf8
+        if position + other.count > bytes.count {
+            return false
+        }
+
+        for i in 0..<other.count {
+            if bytes[position + i] != other[i] {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    mutating fn atEnd() -> Bool {
+        skipWhitespace()
+        return position >= bytes.count
+    }
+
+    mutating fn matches(_ token: String) -> Bool {
+        skipWhitespace()
+        if !startsWith(token) {
+            return false
+        }
+
+        position += token.utf8Count
+        return true
+    }
+
+    mutating fn parseOr() -> Bool {
+        var value = parseAnd()
+        while matches("||") {
+            value = parseAnd() || value
+        }
+
+        return value
+    }
+
+    mutating fn parseAnd() -> Bool {
+        var value = parseUnary()
+        while matches("&&") {
+            value = parseUnary() && value
+        }
+
+        return value
+    }
+
+    mutating fn parseUnary() -> Bool {
+        if matches("!") {
+            return !parseUnary()
+        }
+
+        return parsePrimary()
+    }
+
+    mutating fn parsePrimary() -> Bool {
+        if atEnd() {
+            failed = true
+            return false
+        }
+
+        if matches("(") {
+            let value = parseOr()
+            if !matches(")") {
+                failed = true
+            }
+
+            return value
+        }
+
+        let name = readIdentifier()
+        if name.isEmpty {
+            failed = true
+            return false
+        }
+
+        return match name {
+            case "true"  => true
+            case "false" => false
+            case "os" => {
+                guard let os = readPredicateArgument() else {
+                    return false
+                }
+
+                return Lexer.equalsIgnoringCase(os, options.targetOs)
+            }
+            case "arch" => {
+                guard let arch = readPredicateArgument() else {
+                    return false
+                }
+
+                return Lexer.equalsIgnoringCase(arch, options.targetArch)
+            }
+            case "feature" => {
+                guard let feature = readPredicateArgument() else {
+                    return false
+                }
+
+                return options.features.contains(feature)
+            }
+            default => options.isDefined(name)
+        }
+    }
+
+    mutating fn readIdentifier() -> String {
+        skipWhitespace()
+        let start = position
+        while position < bytes.count {
+            let c = Lexer.scalar(text, position)
+            if !SyntaxFacts.isIdentifierContinue(c) {
+                break
+            }
+
+            position += c.utf8Length
+        }
+
+        return String(text[String.Index(utf8Offset: start)..<String.Index(utf8Offset: position)])
+    }
+
+    mutating fn readPredicateArgument() -> String? {
+        if !matches("(") {
+            failed = true
+            return none
+        }
+
+        let argument = readIdentifier()
+        if argument.isEmpty || !matches(")") {
+            failed = true
+            return none
+        }
+
+        return argument
+    }
+}

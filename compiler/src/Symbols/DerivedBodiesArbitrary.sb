@@ -1,0 +1,176 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/DerivedBodies.Arbitrary.cs: a derived Arbitrary
+// conformance's 'static arbitrary(from:)', as a bound tree: a struct made
+// of its fields' own arbitrary values, an enum's case by its number, a
+// union's case of its payload's — each drawn from the choices by a call to
+// the requirement, found for each field's type when SIL lowering knows it.
+//
+// The cases of a union that can hold another of the union are numbered
+// after those that cannot, in the order declared otherwise: the first are
+// the simplest, which a failing case shrinks to, and all that are drawn
+// once a value has grown large ('Choices.chooseCase').
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension DerivedBodies {
+    fn arbitrary(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundStatement[>..]? {
+        guard let choices = compilation.testingType("Choices"), arbitraryRequirement != none else {
+            return none
+        }
+
+        let substitution = TypeSubstitution.forType(selfType)
+        if type.typeKind == .Struct {
+            var fields: BoundRecordField[>..] = []
+            for stored in DerivedConformance.storedFields(type) {
+                fields.append(BoundRecordField(stored, arbitraryValue(substitution.apply(stored.type))))
+            }
+
+            return [BoundReturn(at, BoundRecordExpression(at, selfType, fields))]
+        }
+
+        var arms: BoundMatchArm[>..] = []
+        var number: BoundExpression? = none
+        var values: BoundExpression[>..] = []
+        if type.typeKind == .Enum {
+            for c in DerivedBodies.enumCases(type) {
+                values.append(BoundLiteral(at, selfType, LiteralValue.Token(SyntaxValue.Text(c.name))))
+            }
+
+            number = callChoices(choices, "below", [literal(values.count)])
+        } else {
+            let cases = DerivedBodies.cases(type)
+            var simple: UnionCaseSymbol[>..] = []
+            var rest: UnionCaseSymbol[>..] = []
+            for c in cases {
+                var reaches = false
+                for p in c.payload {
+                    var seen: TypeSymbol[>..] = []
+                    if DerivedBodies.reaches(p.type, type, &seen) {
+                        reaches = true
+                        break
+                    }
+                }
+
+                if reaches {
+                    rest.append(c)
+                } else {
+                    simple.append(c)
+                }
+            }
+
+            var ordered = simple
+            ordered.append(contentsOf: rest)
+            for c in ordered {
+                var payload: BoundExpression[>..] = []
+                for p in c.payload {
+                    payload.append(arbitraryValue(substitution.apply(p.type)))
+                }
+
+                values.append(BoundUnionCaseConstruction(at, selfType, c, payload))
+            }
+
+            number = callChoices(choices, "chooseCase", [literal(simple.count), literal(values.count)])
+        }
+
+        for i in 0..<values.count {
+            // The last is what is left, so that the match has an arm for every number.
+            if i == values.count - 1 {
+                arms.append(BoundMatchArm(at, [], none, values[i]))
+            } else {
+                arms.append(arm(BoundLiteralPattern(at, core.int, LiteralValue.Int64(i), false), values[i]))
+            }
+        }
+
+        if arms.isEmpty {
+            return none
+        }
+
+        return [BoundReturn(at, BoundMatch(at, selfType, number!, arms))]
+    }
+
+    var arbitraryRequirement: FunctionSymbol? {
+        get {
+            guard let arbitrary = compilation.testingType("Arbitrary") else {
+                return none
+            }
+
+            for member in arbitrary.members(named: "arbitrary") {
+                if let function = member as? FunctionSymbol {
+                    return function
+                }
+            }
+
+            return none
+        }
+    }
+
+    /// 'T.arbitrary(from: choices)', through the requirement.
+    fn arbitraryValue(_ type: TypeSymbol) -> BoundExpression {
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        map[compilation.testingType("Arbitrary")!.selfTypeParameter!] = type
+        let substitution = TypeSubstitution(map)
+        let call = BoundCall(at, BoundTypeExpression(at, type), arbitraryRequirement!, [BoundParameterAccess(at, function.parameters[0])], type: type)
+        call.substitution = substitution
+        return call
+    }
+
+    fn callChoices(_ choices: NamedTypeSymbol, _ name: String, _ arguments: BoundExpression[>..]) -> BoundExpression {
+        return BoundCall(at, BoundParameterAccess(at, function.parameters[0]), DerivedBodies.memberOf(choices, name), arguments, type: core.int)
+    }
+
+    /// Whether a value of the one type can hold a value of the other, at any depth.
+    static fn reaches(_ type: TypeSymbol, _ sought: NamedTypeSymbol, _ seen: inout TypeSymbol[>..]) -> Bool {
+        if let optional = type as? OptionalTypeSymbol {
+            return DerivedBodies.reaches(optional.underlyingType, sought, &seen)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return DerivedBodies.reaches(array.elementType, sought, &seen)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            for element in tuple.elementTypes {
+                if DerivedBodies.reaches(element, sought, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        guard let named = type as? NamedTypeSymbol else {
+            return false
+        }
+
+        if named.originalDefinition === sought.originalDefinition {
+            return true
+        }
+
+        for argument in named.typeArguments {
+            if DerivedBodies.reaches(argument, sought, &seen) {
+                return true
+            }
+        }
+
+        // HashSet.Add: false when it was there already.
+        if seen.contains(where: { $0.equals(named) }) {
+            return false
+        }
+
+        seen.append(named)
+        if named.typeKind != .Struct && named.typeKind != .Union {
+            return false
+        }
+
+        for (_, _, fieldType) in DerivedConformance.fields(named.originalDefinition) {
+            if DerivedBodies.reaches(fieldType, sought, &seen) {
+                return true
+            }
+        }
+
+        return false
+    }
+}

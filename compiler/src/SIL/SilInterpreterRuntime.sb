@@ -1,0 +1,256 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilInterpreter.Runtime.cs. What the C# asks the system for
+// through P/Invoke is asked through the library: a descriptor closed or
+// duplicated by Sable.Interop's OwnedFd, a Windows handle by its
+// OwnedHandle, a library opened by its DynamicLibrary (under a handle of
+// the interpreter's: the library gives no loader's handle), the system's
+// version as the runtime says it (Runtime.systemText), a symbol's address
+// as the library's variable of it gives it. The state is the class's
+// (SilInterpreter.sb): 'callbacks', 'libraryError', 'pluginError' and
+// 'libraries'.
+
+import Sable.Collections
+import Sable.Interop
+import Sable.Text
+
+/// The library's calls into the runtime that are its C functions and no
+/// more (SilBuiltins.runtimeCall), interpreted: a descriptor or handle
+/// closed and duplicated by the system's own call, a library opened through
+/// .NET's loader, a closure given to C counted. What lives in the runtime
+/// alone — its I/O sources (pipes, local sockets, serial ports), shared
+/// memory, semaphores, raw sockets, the system's tables of connections,
+/// arrays over C's memory, DLPack capsules — is a trap that says so:
+/// natively the program has it.
+extension SilInterpreter {
+    fn runtimeCall(_ name: String, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        match name {
+            case "fd_close" => {
+                unsafe {
+                    var descriptor = OwnedFd.taking(CInt.truncating(SilInterpreter.anyInteger(operands[0])))
+                    do {
+                        try descriptor.close()
+                        return true
+                    } catch {
+                        return false
+                    }
+                }
+            }
+
+            case "fd_duplicate" => {
+                unsafe {
+                    var descriptor = OwnedFd.taking(CInt.truncating(SilInterpreter.anyInteger(operands[0])))
+                    defer {
+                        _ = descriptor.release()
+                    }
+
+                    do {
+                        var duplicate = try descriptor.duplicate()
+                        return Int(duplicate.release())
+                    } catch {
+                        return -1
+                    }
+                }
+            }
+
+            #if os(windows)
+            case "handle_close" => {
+                // Closed as the handle goes, by CloseHandle; whether that
+                // worked the library does not say, as the C#'s call does.
+                unsafe {
+                    let handle = OwnedHandle.taking(RawPtr<Opaque>(address: SilInterpreter.integer(operands[0])))
+                    return handle.isValid
+                }
+            }
+
+            case "handle_duplicate" => {
+                unsafe {
+                    var handle = OwnedHandle.taking(RawPtr<Opaque>(address: SilInterpreter.integer(operands[0])))
+                    defer {
+                        _ = handle.release()
+                    }
+
+                    do {
+                        var duplicate = try handle.duplicate()
+                        return duplicate.release().address
+                    } catch {
+                        return 0
+                    }
+                }
+            }
+            #endif
+
+            // A C function given a closure calls it natively: interpreted,
+            // nothing does, so the context it would be called with is a
+            // number.
+            case "callback_begin" => {
+                callbacks += 1
+                return callbacks
+            }
+
+            case "callback_end" => return none
+
+            case "library_open" => {
+                if SilInterpreter.integer(operands[0]) == 0 {
+                    return libraryFailed("the program itself is not a library the interpreter can open")
+                }
+
+                let path = try cText(SilInterpreter.integer(operands[0]))
+                var opened: DynamicLibrary? = none
+                unsafe {
+                    opened = try? DynamicLibrary.open(path)
+                }
+
+                guard let library = opened else {
+                    return libraryFailed("\(path): cannot be opened")
+                }
+
+                nextLibrary += 1
+                libraries[nextLibrary] = library
+                return nextLibrary
+            }
+
+            case "library_symbol" => {
+                let symbol = try cText(SilInterpreter.integer(operands[1]))
+                guard let library = libraries[SilInterpreter.integer(operands[0])], library.contains(symbol) else {
+                    _ = libraryFailed("\(symbol): no such symbol")
+                    return false
+                }
+
+                // Its address, as a variable's of the library is (0 for a
+                // symbol that is there at 0).
+                var address = 0
+                unsafe {
+                    address = library.variable(symbol, as: U8.self)?.pointer.address ?? 0
+                }
+
+                try writeRawInt(SilInterpreter.integer(operands[2]), address)
+                return true
+            }
+
+            case "library_close" => {
+                _ = libraries.remove(SilInterpreter.integer(operands[0]))
+                return none
+            }
+
+            case "library_error" => return libraryError != 0 ? libraryError : rawCText("")
+
+            // A plugin is native code built against the native runtime: the
+            // interpreter loads none (PluginError.Unsupported), and every
+            // callable type it knows is the program's.
+            case "plugin_load" => {
+                pluginError = rawCText("the interpreter loads no plugins: build the program to load one")
+                return -5
+            }
+
+            case "plugin_unload" => {
+                pluginError = rawCText("no plugin is loaded")
+                return -1
+            }
+
+            case "plugin_error" => return pluginError != 0 ? pluginError : rawCText("")
+
+            case "callable_image" => return 0
+
+            case "hot_apply" => {
+                pluginError = rawCText("the interpreter applies no patches: build the program with --hot")
+                return -5
+            }
+
+            // macOS's product version and Windows's, as the runtime reads
+            // them (runtime/platform.c); no other system has versions to ask.
+            // No executor: the interpreter runs tasks one at a time, on its own.
+            case "task_statistic" => return 0
+
+            case "heap_watch" => {
+                try heapWatch(SilInterpreter.integer(operands[0]) != 0)
+                return none
+            }
+
+            case "diagnostics_tracing" => return false
+
+            // No audio device is driven interpreted: a stream opened is
+            // unsupported, as under WASI.
+            case "audio_output_open", "audio_input_open" => return -1
+
+            case "audio_last_status" => return 0
+
+            case "os_version_at_least" => {
+                #if os(macos) || os(windows)
+                // The system's version as the runtime says it, by its first
+                // three numbers, each missing one 0.
+                var running: Int[>..] = []
+                for part in Runtime.systemText(4).split(separator: '.') {
+                    if running.count < 3 {
+                        running.append((try? Int.parse(String(part))) ?? 0)
+                    }
+                }
+
+                while running.count < 3 {
+                    running.append(0)
+                }
+
+                let asked = [SilInterpreter.integer(operands[0]), SilInterpreter.integer(operands[1]), SilInterpreter.integer(operands[2])]
+                for i in 0..<3 {
+                    if running[i] != asked[i] {
+                        return running[i] > asked[i]
+                    }
+                }
+
+                return true
+                #else
+                return false
+                #endif
+            }
+
+            default => throw SilTrap("'sable_\(name)' is the runtime's, which the interpreter does not have; build the program to run it")
+        }
+    }
+
+    fn libraryFailed(_ message: String) -> Int {
+        libraryError = rawCText(message)
+        return 0
+    }
+
+    /// The NUL-terminated UTF-8 text at an address in raw memory.
+    fn cText(_ address: Int) throws(SilTrap) -> String {
+        var bytes: U8[>..] = []
+        var at = address
+        while true {
+            let (block, offset) = try rawRange(at, 1)
+            if !block.written[offset] {
+                throw SilTrap("a C string at 0x\(SilInterpreter.hex(address)) reads a byte no one wrote")
+            }
+
+            if block.bytes[offset] == 0 {
+                return String.fromUtf8Lossy(bytes)
+            }
+
+            bytes.append(block.bytes[offset])
+            at += 1
+        }
+    }
+
+    /// Text made C's, in a block of raw memory of its own that is never
+    /// freed, as the runtime's message is not.
+    fn rawCText(_ text: String) -> Int {
+        var bytes = text.utf8Bytes()
+        bytes.append(0)
+        let start = (rawNext + 15) / 16 * 16
+        rawNext = start + bytes.count + 16
+        let block = RawBlock(start, bytes.count)
+        block.copyIn(bytes, 0)
+        block.fillWritten(0, bytes.count, true)
+        addRawBlock(start, block)
+        return start
+    }
+
+    /// An Int written to raw memory, as the runtime writes one through a
+    /// pointer.
+    fn writeRawInt(_ address: Int, _ value: Int) throws(SilTrap) {
+        let (block, at) = try rawAccess(address, SilType.int, 8, true)
+        SilInterpreter.forget(block, at, 8)
+        block.copyIn(SilInterpreter.littleEndian(U64.truncating(value), 8), at)
+        block.fillWritten(at, 8, true)
+    }
+}

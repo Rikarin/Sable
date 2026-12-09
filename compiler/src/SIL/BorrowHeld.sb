@@ -1,0 +1,338 @@
+module Compiler.SIL
+
+// src/Sable.SIL/BorrowHeld.cs.
+//
+// The C#'s Dictionary<SilBlock, SwitchEnumInst?> of the switch that leads
+// to each block — none for a block two switches lead to — is a
+// BlockSwitches here, which keeps the blocks with no one switch apart.
+
+import Sable.Collections
+
+/// A copy of something held elsewhere for as long as the copy lasts is
+/// that, borrowed: no retain, no release (docs/02 §2.2).
+///
+/// Four are made where nothing on the way can end what is held:
+///
+/// - An object's 'let' field, loaded. It is written once, before anything
+///   can read it, so nothing that runs meanwhile — a call, a store, a
+///   deinit — can change or release what it holds, where BorrowLoads must
+///   see that nothing may write the storage. It is enough that the object
+///   lives.
+/// - A copy of a borrowed value, used past its own block: ForwardCopies
+///   takes those that are not.
+/// - An array viewed whole ('slice_of'), for a member of 'Element[:]':
+///   'slice_of_borrowed'; and a range of an array or a slice
+///   ('array_slice'), 'sum(xs[a..<b])' of a borrowed 'xs':
+///   'array_slice_borrowed'.
+///
+/// What holds it must last until the copy is destroyed: a parameter the
+/// caller lends, always; a borrow, until it ends; a value the function
+/// owns, until it is consumed. Either end is looked for along every path
+/// from the copy to its destroys.
+///
+/// An object's own initialiser stores its 'let' fields, and code taking an
+/// object apart may take them: neither is stepped over. An async function
+/// is left alone: what it holds across a suspension its frame keeps.
+public final class BorrowHeld: SilPass {
+    public init() { }
+
+    public var name: String => "borrow-held"
+
+    public fn run(_ function: SilFunction) {
+        if function.type.isAsync || !function.blocks.contains(where: { b in
+            b.instructions.contains(where: { i in BorrowHeld.sourceOf(i) != none })
+        }) {
+            return
+        }
+
+        var uses = Uses(function)
+        let switches = BlockSwitches(function)
+        for block in function.blocks {
+            var i = 0
+            while i < block.instructions.count {
+                let copy = block.instructions[i]
+                guard let source = BorrowHeld.sourceOf(copy) else {
+                    i += 1
+                    continue
+                }
+
+                var destroys = Set<SilInstruction>()
+                var destroyList: SilInstruction[>..] = []
+                var only = true
+                for user in uses.of(copy) {
+                    if user is DestroyValueInst {
+                        if destroys.insert(user) {
+                            destroyList.append(user)
+                        }
+                    } else if Uses.consumes(user, copy) {
+                        only = false
+                        break
+                    }
+                }
+
+                var field: RefElementAddrInst? = none
+                if let load = copy as? LoadInst {
+                    field = BorrowHeld.letField(load.address)
+                }
+
+                if !only || destroys.count == 0 {
+                    i += 1
+                    continue
+                }
+
+                guard let keepers = BorrowHeld.keepers(source, function, switches), BorrowHeld.lives(copy, i, field, destroys, keepers) else {
+                    i += 1
+                    continue
+                }
+
+                if let load = copy as? LoadInst {
+                    let borrow = SilEdit.placed(LoadBorrowInst(load.address), block, copy.location)
+                    block.instructions[i] = borrow
+                    Uses.replace(function, copy, borrow)
+                    for destroy in destroyList {
+                        let destroyBlock = destroy.block!
+                        let at = SilEdit.indexOf(destroyBlock.instructions, destroy)
+                        destroyBlock.instructions[at] = SilEdit.placed(EndBorrowInst(borrow), destroyBlock, destroy.location)
+                    }
+                } else if let view = copy as? BuiltinInst {
+                    view.rename(view.name == "slice_of" ? "slice_of_borrowed" : "array_slice_borrowed")
+                    for destroy in destroyList {
+                        SilEdit.remove(destroy.block!, destroy)
+                    }
+                } else {
+                    for destroy in destroyList {
+                        SilEdit.remove(destroy.block!, destroy)
+                    }
+
+                    Uses.replace(function, copy, source)
+                    SilEdit.remove(block, copy)
+                    i -= 1
+                }
+
+                uses = Uses(function)
+                i += 1
+            }
+        }
+    }
+
+    /// What must last for the instruction's copy to be borrowed: the object a field is of, what is copied, the array viewed; none for any other.
+    static fn sourceOf(_ instruction: SilInstruction) -> SilValue? {
+        if instruction.type.isTrivial || SilType.isIndirect(instruction.type) {
+            return none
+        }
+
+        if let load = instruction as? LoadInst, load.kind == .Copy {
+            if let field = BorrowHeld.letField(load.address) {
+                return field.reference
+            }
+
+            return none
+        }
+
+        if let copy = instruction as? CopyValueInst {
+            return copy.value
+        }
+
+        if let view = instruction as? BuiltinInst {
+            if view.name == "slice_of" && !(view.operands[0].type is FixedArrayType) {
+                return view.operands[0]
+            }
+
+            if view.name == "array_slice" && (view.operands[0].type is ArrayType || view.operands[0].type is SliceType) {
+                return view.operands[0]
+            }
+        }
+
+        return none
+    }
+
+    /// The 'let' field an address is, or is a part of.
+    static fn letField(_ address: SilValue) -> RefElementAddrInst? {
+        if let field = address as? RefElementAddrInst {
+            if let type = field.reference.type as? ClassType, !type.isCoroutineFrame, type.letFields.contains(field.fieldIndex) {
+                return field
+            }
+
+            return none
+        }
+
+        if let element = address as? StructElementAddrInst {
+            return BorrowHeld.letField(element.address)
+        }
+
+        if let element = address as? TupleElementAddrInst {
+            return BorrowHeld.letField(element.address)
+        }
+
+        if let element = address as? EnumPayloadAddrInst {
+            return BorrowHeld.letField(element.address)
+        }
+
+        return none
+    }
+
+    /// The values whose end may be the value's: none for what a parameter
+    /// the caller lends holds; none at all when what keeps it alive is not
+    /// known.
+    static fn keepers(_ value: SilValue, _ function: SilFunction, _ switches: BlockSwitches) -> SilValue[>..]? {
+        var current = value
+        var depth = 0
+        while depth < 16 {
+            depth += 1
+            if let argument = current as? SilArgument, argument.block === function.entry {
+                if argument.type is AddressType {
+                    return none
+                }
+
+                return SilVerifier.ownershipOf(argument) == .Guaranteed ? [] : [argument]
+            }
+
+            // A payload, borrowed from what was switched on.
+            if let payload = current as? SilArgument, payload.isGuaranteed, let switched = switches.of(payload.block) {
+                current = switched.value
+                continue
+            }
+
+            if let upcast = current as? UpcastInst {
+                current = upcast.value
+                continue
+            }
+
+            if let cast = current as? UncheckedRefCastInst {
+                current = cast.value
+                continue
+            }
+
+            if let extract = current as? StructExtractInst {
+                current = extract.value
+                continue
+            }
+
+            if let extract = current as? TupleExtractInst {
+                current = extract.value
+                continue
+            }
+
+            if let part = current as? BuiltinInst, ForwardCopies.isBorrowedPart(part) {
+                current = part.operands[0]
+                continue
+            }
+
+            if current is LoadBorrowInst {
+                return [current]
+            }
+
+            if (current is LoadInst || current is CopyValueInst || current is ApplyInst || current is AllocRefInst || current is BuiltinInst) && SilVerifier.ownershipOf(current) == .Owned {
+                return [current]
+            }
+
+            return none
+        }
+
+        return none
+    }
+
+    /// Along every path from the copy to a destroy of it, what it is of
+    /// stays, and no instruction writes the field or takes it.
+    static fn lives(_ copy: SilInstruction, _ index: Int, _ field: RefElementAddrInst?, _ destroys: Set<SilInstruction>, _ keepers: SilValue[>..]) -> Bool {
+        fn ends(_ instruction: SilInstruction) -> Bool {
+            for keeper in keepers {
+                if let end = instruction as? EndBorrowInst {
+                    if end.borrowed === keeper {
+                        return true
+                    }
+                } else if SilEdit.holds(instruction.operands, keeper) && Uses.consumes(instruction, keeper) {
+                    return true
+                }
+            }
+
+            guard let written = field else {
+                return false
+            }
+
+            if let load = instruction as? LoadInst, load.kind != .Take {
+                return false
+            }
+
+            if instruction is LoadBorrowInst || instruction is RefElementAddrInst || instruction is StructElementAddrInst || instruction is TupleElementAddrInst || instruction is EnumPayloadAddrInst {
+                return false
+            }
+
+            return instruction.operands.contains(where: { o in
+                if !(o.type is AddressType) {
+                    return false
+                }
+
+                if let other = BorrowHeld.letField(o) {
+                    return other.fieldIndex == written.fieldIndex
+                }
+
+                return false
+            })
+        }
+
+        return BorrowHeld.lives(copy, index, destroys, ends: ends)
+    }
+
+    /// Along every path from the instruction to one of the destroys,
+    /// nothing ends what it needs.
+    static fn lives(_ copy: SilInstruction, _ index: Int, _ destroys: Set<SilInstruction>, ends: (SilInstruction) -> Bool) -> Bool {
+        var seen = Set<SilBlock>()
+        var pending: (block: SilBlock, start: Int)[>..] = [(block: copy.block!, start: index + 1)]
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            var alive = true
+            var i = next.start
+            while i < next.block.instructions.count {
+                let instruction = next.block.instructions[i]
+                if destroys.contains(instruction) {
+                    alive = false
+                    break
+                }
+
+                // Back round to the copy with the one before still alive: not one copy.
+                if instruction === copy || ends(instruction) {
+                    return false
+                }
+
+                i += 1
+            }
+
+            if alive {
+                for successor in next.block.successors {
+                    if seen.insert(successor) {
+                        pending.append((block: successor, start: 0))
+                    }
+                }
+            }
+        }
+
+        return true
+    }
+}
+
+/// For each block a 'switch_enum' leads to, that switch — none for a block
+/// two switches lead to (or one, twice), neither's operand alone being what
+/// it was given.
+final class BlockSwitches {
+    var switches: Dictionary<SilBlock, SwitchEnumInst> = [:]
+    var shared = Set<SilBlock>()
+
+    init(_ function: SilFunction) {
+        for block in function.blocks {
+            if let switched = block.terminator as? SwitchEnumInst {
+                for c in switched.cases {
+                    if switches[c.target] != none || shared.contains(c.target) {
+                        _ = switches.remove(c.target)
+                        _ = shared.insert(c.target)
+                    } else {
+                        switches[c.target] = switched
+                    }
+                }
+            }
+        }
+    }
+
+    /// The one switch that leads to the block, or none.
+    fn of(_ block: SilBlock) -> SwitchEnumInst? => switches[block]
+}

@@ -1,0 +1,1090 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Exhaustiveness.cs: exhaustiveness and redundancy for
+// 'match', by Maranget's usefulness algorithm (Warnings for pattern
+// matching, JFP 2007), per docs/03 §3.3.
+//
+// The C#'s nested types are top-level here: Pat is 'LoweredPattern', with
+// 'WildPattern', 'ConstructorPattern', 'AlternativesPattern' (OrPat) and
+// 'SlicePattern'; Ctor is 'PatternConstructor', CtorKind
+// 'PatternConstructorKind'. The C#'s 'Module' property is 'home' ('module'
+// is a keyword).
+//
+// A literal's type name in a literal constructor's key (the C#'s
+// 'Value.GetType().Name') is the LiteralValue or SyntaxValue case's name.
+
+import Compiler.Syntax
+import Sable.Math
+import Sable.Syntax
+
+/// A pattern lowered to one of the shapes the algorithm knows: a wildcard,
+/// a constructor applied to sub-patterns, an or-pattern, or an array slice.
+public abstract class LoweredPattern {
+    init() { }
+}
+
+/// Matches every value.
+public final class WildPattern: LoweredPattern {
+    public init() {
+        super.init()
+    }
+}
+
+/// A constructor applied to a pattern for each of its arguments.
+public final class ConstructorPattern: LoweredPattern {
+    public let constructor: PatternConstructor
+    public let arguments: LoweredPattern[>..]
+
+    public init(_ constructor: PatternConstructor, _ arguments: LoweredPattern[>..]) {
+        self.constructor = constructor
+        self.arguments = arguments
+        super.init()
+    }
+}
+
+/// Matches what any of its alternatives matches.
+public final class AlternativesPattern: LoweredPattern {
+    public let alternatives: LoweredPattern[>..]
+
+    public init(_ alternatives: LoweredPattern[>..]) {
+        self.alternatives = alternatives
+        super.init()
+    }
+}
+
+/// '[a, ...rest, b]': every array at least as long as its fixed parts.
+public final class SlicePattern: LoweredPattern {
+    public let leading: LoweredPattern[>..]
+    public let trailing: LoweredPattern[>..]
+
+    public init(_ leading: LoweredPattern[>..], _ trailing: LoweredPattern[>..]) {
+        self.leading = leading
+        self.trailing = trailing
+        super.init()
+    }
+
+    public var minLength: Int => leading.count + trailing.count
+}
+
+public enum PatternConstructorKind {
+    Bool
+    EnumCase
+    UnionCase
+    None
+    Some
+    Tuple
+    Record
+    TypeCase
+    Literal
+    Interval
+    Length
+    LengthAtLeast
+    Opaque
+    Later
+}
+
+/// A constructor: two are the same constructor exactly when their keys are
+/// equal.
+public final class PatternConstructor {
+    public let kind: PatternConstructorKind
+    public let key: String
+    public let name: String
+    public let argumentTypes: TypeSymbol[>..]
+
+    /// For an array length constructor, the length.
+    public var length: Int = 0
+
+    /// For an integer interval, its least value.
+    public var low: BigInt = BigInt(0)
+
+    /// For an integer interval, its greatest value.
+    public var high: BigInt = BigInt(0)
+
+    /// For a record, the field names in argument order.
+    public var fieldNames: String[>..] = []
+
+    public init(_ kind: PatternConstructorKind, _ key: String, _ name: String, _ argumentTypes: TypeSymbol[>..]) {
+        self.kind = kind
+        self.key = key
+        self.name = name
+        self.argumentTypes = argumentTypes
+    }
+
+    public var arity: Int => argumentTypes.count
+
+    public fn equals(_ other: PatternConstructor) -> Bool {
+        return other.key == key
+    }
+}
+
+/// Exhaustiveness and redundancy for 'match'.
+///
+/// Both questions are one: is a pattern vector useful after a matrix of
+/// earlier rows — does it match some value none of them do? An arm is
+/// redundant when its patterns are not useful after the arms before it; a
+/// match is exhaustive when a wildcard is not useful after all of them.
+/// When a vector is useful the algorithm also returns a witness, a value it
+/// matches and the rows do not, which is what the diagnostic shows.
+///
+/// Patterns are first lowered to three shapes: a wildcard, a constructor
+/// applied to sub-patterns, and an or-pattern. Types with a finite set of
+/// constructors — booleans, enums, unions, optionals, structural unions,
+/// tuples and records (one constructor), arrays (one per length that
+/// matters, plus "longer") — can be covered without a wildcard. An integer
+/// is split into intervals: every literal and range a column names cuts the
+/// type's domain, and the pieces are its constructors, so '0..<10' and
+/// '10...255' cover a 'U8'. Other literals, ranges and open type tests have
+/// infinitely many constructors and never are.
+public final class Exhaustiveness {
+    let core: CoreTypes
+
+    /// The module the match is written in, when that matters: a public
+    /// union of another module that is not '@frozen' may gain cases
+    /// (docs/03 §3.3), so naming every case it has today does not cover it.
+    /// The C#'s Module ('module' is a keyword).
+    public var home: ModuleSymbol? = none
+
+    /// The work allowed before giving up and calling a match exhaustive.
+    static let budget: Int = 200_000
+
+    var steps: Int = 0
+    var opaqueCount: Int = 0
+
+    /// True when a lowered pattern had an error, already reported, that
+    /// makes "not covered" a cascade.
+    public var hasErrors: Bool = false
+
+    public init(_ core: CoreTypes) {
+        self.core = core
+    }
+
+    /// What a witness shows for a case a union may gain.
+    public static var laterCase: String => "a case added later"
+
+    /// True when the budget ran out and the answers stopped being exact.
+    public var gaveUp: Bool => steps > Exhaustiveness.budget
+
+    // ---- Lowering -----------------------------------------------------------
+
+    public fn lower(_ pattern: BoundPattern) -> LoweredPattern {
+        if pattern is BoundWildcardPattern || pattern is BoundBindingPattern {
+            return WildPattern()
+        }
+
+        // A pattern that did not bind matches nothing anyone can name;
+        // treating it as a wildcard would make the arms after it redundant.
+        if pattern is BoundErrorPattern {
+            hasErrors = true
+            return opaque()
+        }
+
+        if let either = pattern as? BoundOrPattern {
+            return AlternativesPattern([lower(either.left), lower(either.right)])
+        }
+
+        if let literal = pattern as? BoundLiteralPattern {
+            if let value = literal.value, case .Token(let token) = value, case .Boolean(let b) = token {
+                return Exhaustiveness.leaf(Exhaustiveness.boolConstructor(b))
+            }
+
+            if literal.value == none && pattern.inputType is OptionalTypeSymbol {
+                return Exhaustiveness.leaf(Exhaustiveness.noneConstructor())
+            }
+
+            // An integer literal is the interval of one value; a range, of
+            // all it spans. Each splits the type's domain where it begins
+            // and ends.
+            if Exhaustiveness.isIntegerLiteral(literal), let domain = core.integerRange(pattern.inputType) {
+                let value = Exhaustiveness.integer(literal)
+                if value < domain.low || value > domain.high {
+                    return opaque()
+                }
+
+                return Exhaustiveness.leaf(Exhaustiveness.intervalConstructor(value, value, domain.low, domain.high))
+            }
+        }
+
+        if let range = pattern as? BoundRangePattern, let domain = core.integerRange(pattern.inputType), Exhaustiveness.isIntegerBound(range.lower) && Exhaustiveness.isIntegerBound(range.upper) {
+            var low = domain.low
+            if let lower = range.lower as? BoundLiteralPattern {
+                low = Exhaustiveness.integer(lower)
+            }
+
+            var high = domain.high
+            if let upper = range.upper as? BoundLiteralPattern {
+                high = Exhaustiveness.integer(upper) - BigInt(range.isHalfOpen ? 1 : 0)
+            }
+
+            if low < domain.low {
+                low = domain.low
+            }
+
+            if high > domain.high {
+                high = domain.high
+            }
+
+            // An empty range matches nothing, so it covers nothing either.
+            if low > high {
+                return opaque()
+            }
+
+            return Exhaustiveness.leaf(Exhaustiveness.intervalConstructor(low, high, domain.low, domain.high))
+        }
+
+        if let literal = pattern as? BoundLiteralPattern, StructuralUnionTypeSymbol.of(pattern.inputType) == none {
+            let text = (literal.isNegative ? "-" : "") + Exhaustiveness.literalText(literal.value)
+            let key = "lit:\(Exhaustiveness.literalTypeName(literal.value)):\(text)"
+            return Exhaustiveness.leaf(PatternConstructor(.Literal, key, Exhaustiveness.quote(literal.value, text), []))
+        }
+
+        if let enumCase = pattern as? BoundEnumCasePattern {
+            return Exhaustiveness.leaf(Exhaustiveness.enumConstructor(enumCase.enumCase))
+        }
+
+        if let someCase = pattern as? BoundSomePattern, let optional = someCase.inputType as? OptionalTypeSymbol {
+            return ConstructorPattern(Exhaustiveness.someConstructor(optional), [lower(someCase.payload)])
+        }
+
+        if let unionCase = pattern as? BoundUnionCasePattern {
+            let constructor = Exhaustiveness.unionConstructor(unionCase.unionCase, pattern.inputType)
+            var arguments: LoweredPattern[>..] = []
+            for sub in unionCase.payload {
+                arguments.append(lower(sub))
+            }
+
+            return ConstructorPattern(constructor, Exhaustiveness.fit(arguments, constructor.arity))
+        }
+
+        if let tuple = pattern as? BoundTuplePattern, let tupleType = pattern.inputType as? TupleTypeSymbol {
+            let constructor = Exhaustiveness.tupleConstructor(tupleType)
+            var arguments: LoweredPattern[>..] = []
+            for element in tuple.elements {
+                arguments.append(lower(element))
+            }
+
+            return ConstructorPattern(constructor, Exhaustiveness.fit(arguments, constructor.arity))
+        }
+
+        if let record = pattern as? BoundRecordPattern, !record.testsType && !record.isIncomplete, let named = pattern.inputType as? NamedTypeSymbol {
+            let constructor = Exhaustiveness.recordConstructor(named)
+            var arguments: LoweredPattern[>..] = []
+            for name in constructor.fieldNames {
+                var argument: LoweredPattern = WildPattern()
+                for entry in record.fields {
+                    if entry.field.name == name {
+                        argument = lower(entry.pattern)
+                        break
+                    }
+                }
+
+                arguments.append(argument)
+            }
+
+            return ConstructorPattern(constructor, arguments)
+        }
+
+        if let array = pattern as? BoundArrayPattern, let arrayType = pattern.inputType as? ArrayTypeSymbol {
+            if array.restIndex < 0 {
+                var elements: LoweredPattern[>..] = []
+                for element in array.elements {
+                    elements.append(lower(element))
+                }
+
+                return ConstructorPattern(Exhaustiveness.lengthConstructor(arrayType, array.elements.count), elements)
+            }
+
+            var leading: LoweredPattern[>..] = []
+            var trailing: LoweredPattern[>..] = []
+            for i in 0..<array.elements.count {
+                if i < array.restIndex {
+                    leading.append(lower(array.elements[i]))
+                } else if i > array.restIndex {
+                    trailing.append(lower(array.elements[i]))
+                }
+            }
+
+            return SlicePattern(leading, trailing)
+        }
+
+        if let test = pattern as? BoundTypeTestPattern {
+            if test.testedType.equals(pattern.inputType) {
+                return WildPattern()
+            }
+
+            if let structural = StructuralUnionTypeSymbol.of(pattern.inputType), structural.cases.contains(where: { $0.equals(test.testedType) }) {
+                return Exhaustiveness.leaf(Exhaustiveness.typeCaseConstructor(test.testedType))
+            }
+
+            return opaque()
+        }
+
+        // Ranges, type-testing records and anything else that matches some
+        // values of an unbounded set.
+        return opaque()
+    }
+
+    static fn leaf(_ constructor: PatternConstructor) -> ConstructorPattern {
+        return ConstructorPattern(constructor, [])
+    }
+
+    /// The C#'s 'Value: long or int or ulong': a whole number.
+    static fn isIntegerLiteral(_ literal: BoundLiteralPattern) -> Bool {
+        guard let value = literal.value else {
+            return false
+        }
+
+        match value {
+            case .Token(let token) => {
+                if case .Integer(_) = token {
+                    return true
+                }
+
+                return false
+            }
+            case .Int64(_)  => return true
+            case .Int128(_) => return false
+        }
+    }
+
+    /// A range's bound the domain can be cut at: none, or an integer
+    /// literal.
+    static fn isIntegerBound(_ bound: BoundPattern?) -> Bool {
+        guard let known = bound else {
+            return true
+        }
+
+        guard let literal = known as? BoundLiteralPattern else {
+            return false
+        }
+
+        return Exhaustiveness.isIntegerLiteral(literal)
+    }
+
+    static fn integer(_ literal: BoundLiteralPattern) -> BigInt {
+        var value = BigInt(0)
+        if let known = literal.value {
+            match known {
+                case .Token(let token) => {
+                    if case .Integer(let n) = token {
+                        value = BigInt(n)
+                    }
+                }
+                case .Int64(let n) => {
+                    value = BigInt(n)
+                }
+                case .Int128(_) => { }
+            }
+        }
+
+        return literal.isNegative ? -value : value
+    }
+
+    /// A literal's value as the C#'s string interpolation writes it.
+    static fn literalText(_ value: LiteralValue?) -> String {
+        guard let known = value else {
+            return ""
+        }
+
+        match known {
+            case .Token(let token) => {
+                match token {
+                    case .Boolean(let b)   => return b ? "True" : "False"
+                    case .Integer(let n)   => return "\(n)"
+                    case .Float(let d)     => return "\(d)"
+                    case .Text(let s)      => return s
+                    case .Character(let c) => return "\(c)"
+                }
+            }
+            case .Int64(let n)  => return "\(n)"
+            case .Int128(let n) => return "\(n)"
+        }
+    }
+
+    /// The name of a literal value's kind, which keeps literals of
+    /// different kinds apart in a constructor's key.
+    static fn literalTypeName(_ value: LiteralValue?) -> String {
+        guard let known = value else {
+            return ""
+        }
+
+        match known {
+            case .Token(let token) => {
+                match token {
+                    case .Boolean(_)   => return "Boolean"
+                    case .Integer(_)   => return "Integer"
+                    case .Float(_)     => return "Float"
+                    case .Text(_)      => return "Text"
+                    case .Character(_) => return "Character"
+                }
+            }
+            case .Int64(_)  => return "Int64"
+            case .Int128(_) => return "Int128"
+        }
+    }
+
+    fn opaque() -> ConstructorPattern {
+        let key = "opaque:\(opaqueCount)"
+        opaqueCount += 1
+        return Exhaustiveness.leaf(PatternConstructor(.Opaque, key, "_", []))
+    }
+
+    /// Pads or trims sub-patterns to the constructor's arity, so a wrong
+    /// count reported elsewhere does not crash this.
+    static fn fit(_ patterns: LoweredPattern[>..], _ arity: Int) -> LoweredPattern[>..] {
+        var list: LoweredPattern[>..] = []
+        for pattern in patterns {
+            if list.count == arity {
+                break
+            }
+
+            list.append(pattern)
+        }
+
+        while list.count < arity {
+            list.append(WildPattern())
+        }
+
+        return list
+    }
+
+    static fn quote(_ value: LiteralValue?, _ text: String) -> String {
+        if let known = value, case .Token(let token) = known {
+            if case .Text(let s) = token {
+                return "\"\(s)\""
+            }
+
+            if case .Character(let c) = token {
+                return "'\(c)'"
+            }
+        }
+
+        return text
+    }
+
+    static fn wilds(_ count: Int) -> LoweredPattern[>..] {
+        var list: LoweredPattern[>..] = []
+        for _ in 0..<count {
+            list.append(WildPattern())
+        }
+
+        return list
+    }
+
+    // ---- Constructors -------------------------------------------------------
+
+    static fn boolConstructor(_ value: Bool) -> PatternConstructor {
+        let text = value ? "true" : "false"
+        return PatternConstructor(.Bool, text, text, [])
+    }
+
+    static fn noneConstructor() -> PatternConstructor {
+        return PatternConstructor(.None, "none", "none", [])
+    }
+
+    static fn someConstructor(_ optional: OptionalTypeSymbol) -> PatternConstructor {
+        return PatternConstructor(.Some, "some", "Some", [optional.underlyingType])
+    }
+
+    static fn enumConstructor(_ enumCase: EnumCaseSymbol) -> PatternConstructor {
+        return PatternConstructor(.EnumCase, "enum:\(enumCase.name)", enumCase.name, [])
+    }
+
+    static fn unionConstructor(_ unionCase: UnionCaseSymbol, _ unionType: TypeSymbol) -> PatternConstructor {
+        let substitution = TypeSubstitution.forType(unionType)
+        var types: TypeSymbol[>..] = []
+        for parameter in unionCase.payload {
+            types.append(substitution.apply(parameter.type))
+        }
+
+        return PatternConstructor(.UnionCase, "case:\(unionCase.name)", unionCase.name, types)
+    }
+
+    /// The integers from 'low' to 'high', both included, of a type whose
+    /// values run from 'min' to 'max'.
+    static fn intervalConstructor(_ low: BigInt, _ high: BigInt, _ min: BigInt, _ max: BigInt) -> PatternConstructor {
+        var name = "\(low)...\(high)"
+        if low == high {
+            name = "\(low)"
+        } else if low == min {
+            name = "...\(high)"
+        } else if high == max {
+            name = "\(low)..."
+        }
+
+        let constructor = PatternConstructor(.Interval, "int:\(low):\(high)", name, [])
+        constructor.low = low
+        constructor.high = high
+        return constructor
+    }
+
+    /// Cuts 'low'...'high' wherever an interval in the column begins or
+    /// ends, so each piece is inside every interval it touches.
+    static fn split(_ low: BigInt, _ high: BigInt, _ column: LoweredPattern[>..], _ min: BigInt, _ max: BigInt) -> PatternConstructor[>..] {
+        var cuts: BigInt[>..] = [low, high + BigInt(1)]
+        for pattern in column {
+            guard let constructed = pattern as? ConstructorPattern, constructed.constructor.kind == .Interval else {
+                continue
+            }
+
+            let interval = constructed.constructor
+            if interval.low > low && interval.low <= high && !cuts.contains(interval.low) {
+                cuts.append(interval.low)
+            }
+
+            let after = interval.high + BigInt(1)
+            if interval.high >= low && interval.high < high && !cuts.contains(after) {
+                cuts.append(after)
+            }
+        }
+
+        cuts.sort()
+        var pieces: PatternConstructor[>..] = []
+        var start = low
+        for i in 1..<cuts.count {
+            pieces.append(Exhaustiveness.intervalConstructor(start, cuts[i] - BigInt(1), min, max))
+            start = cuts[i]
+        }
+
+        return pieces
+    }
+
+    static fn tupleConstructor(_ tuple: TupleTypeSymbol) -> PatternConstructor {
+        return PatternConstructor(.Tuple, "tuple", "", tuple.elementTypes)
+    }
+
+    static fn recordConstructor(_ type: NamedTypeSymbol) -> PatternConstructor {
+        let substitution = TypeSubstitution.forType(type)
+        var types: TypeSymbol[>..] = []
+        var names: String[>..] = []
+        for member in type.members {
+            if let field = member as? FieldSymbol, !field.isStatic {
+                types.append(substitution.apply(field.type))
+                names.append(field.name)
+            }
+        }
+
+        let constructor = PatternConstructor(.Record, "record", type.toDisplayString(), types)
+        constructor.fieldNames = names
+        return constructor
+    }
+
+    static fn typeCaseConstructor(_ type: TypeSymbol) -> PatternConstructor {
+        let text = type.toDisplayString()
+        return PatternConstructor(.TypeCase, "type:\(text)", text, [])
+    }
+
+    static fn lengthConstructor(_ array: ArrayTypeSymbol, _ length: Int) -> PatternConstructor {
+        let constructor = PatternConstructor(.Length, "len:\(length)", "", TypeSymbol[>..](repeating: array.elementType, count: length))
+        constructor.length = length
+        return constructor
+    }
+
+    /// Stands for every array of this length or longer.
+    static fn lengthAtLeastConstructor(_ array: ArrayTypeSymbol, _ length: Int) -> PatternConstructor {
+        let constructor = PatternConstructor(.LengthAtLeast, "len>=\(length)", "", TypeSymbol[>..](repeating: array.elementType, count: length))
+        constructor.length = length
+        return constructor
+    }
+
+    static fn hasKind(_ column: LoweredPattern[>..], _ kind: PatternConstructorKind) -> Bool {
+        for pattern in column {
+            if let constructed = pattern as? ConstructorPattern, constructed.constructor.kind == kind {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Every constructor of a type, or none when there are too many to list
+    /// and only a wildcard covers it.
+    fn signature(_ type: TypeSymbol, _ column: LoweredPattern[>..]) -> PatternConstructor[>..]? {
+        if let named = type as? NamedTypeSymbol, named.equals(core.bool) {
+            return [Exhaustiveness.boolConstructor(false), Exhaustiveness.boolConstructor(true)]
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return [Exhaustiveness.noneConstructor(), Exhaustiveness.someConstructor(optional)]
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return [Exhaustiveness.tupleConstructor(tuple)]
+        }
+
+        if type is StructuralUnionTypeSymbol || type is RecursiveUnionTypeSymbol, let structural = StructuralUnionTypeSymbol.of(type) {
+            var constructors: PatternConstructor[>..] = []
+            for unionCase in structural.cases {
+                constructors.append(Exhaustiveness.typeCaseConstructor(unionCase))
+            }
+
+            return constructors
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            if named.typeKind == .Union {
+                var constructors: PatternConstructor[>..] = []
+                for member in named.members {
+                    if let unionCase = member as? UnionCaseSymbol {
+                        constructors.append(Exhaustiveness.unionConstructor(unionCase, named))
+                    }
+                }
+
+                if mayGainCases(named) {
+                    constructors.append(PatternConstructor(.Later, "later", Exhaustiveness.laterCase, []))
+                }
+
+                return constructors
+            }
+
+            // A '@flags' enum's values are any set of its cases, which its
+            // cases alone do not cover: it splits no more than an integer
+            // does.
+            if named.typeKind == .Enum && !named.isFlags {
+                var constructors: PatternConstructor[>..] = []
+                for member in named.members {
+                    if let enumCase = member as? EnumCaseSymbol {
+                        constructors.append(Exhaustiveness.enumConstructor(enumCase))
+                    }
+                }
+
+                return constructors
+            }
+
+            // An integer named by literals and ranges: its whole domain, cut
+            // where each of them begins and ends.
+            if let domain = core.integerRange(type), Exhaustiveness.hasKind(column, .Interval) {
+                return Exhaustiveness.split(domain.low, domain.high, column, domain.low, domain.high)
+            }
+
+            // A record has one constructor, so a pattern that names its
+            // fields can cover it; without one there is nothing to split on.
+            if Exhaustiveness.hasKind(column, .Record) {
+                return [Exhaustiveness.recordConstructor(named)]
+            }
+
+            return none
+        }
+
+        // Arrays split on length: each length a pattern names exactly, and
+        // one more for every array longer than all of them.
+        if let array = type as? ArrayTypeSymbol {
+            var splits = false
+            var longest = 0
+            for pattern in column {
+                if let constructed = pattern as? ConstructorPattern, constructed.constructor.kind == .Length {
+                    splits = true
+                    if constructed.constructor.length > longest {
+                        longest = constructed.constructor.length
+                    }
+                } else if let slice = pattern as? SlicePattern {
+                    splits = true
+                    if slice.minLength > longest {
+                        longest = slice.minLength
+                    }
+                }
+            }
+
+            if !splits {
+                return none
+            }
+
+            var constructors: PatternConstructor[>..] = []
+            for n in 0...longest {
+                constructors.append(Exhaustiveness.lengthConstructor(array, n))
+            }
+
+            constructors.append(Exhaustiveness.lengthAtLeastConstructor(array, longest + 1))
+            return constructors
+        }
+
+        return none
+    }
+
+    // ---- Usefulness ---------------------------------------------------------
+
+    /// Whether 'pattern' matches a value no earlier row does.
+    public fn isUseful(_ rows: LoweredPattern[>..], _ pattern: LoweredPattern, _ type: TypeSymbol) -> Bool {
+        var matrix: LoweredPattern[>..][>..] = []
+        for row in rows {
+            matrix.append([row])
+        }
+
+        return useful(matrix, [pattern], [type]) != none
+    }
+
+    /// Up to 'limit' distinct values no row matches, as source text. Empty
+    /// when the rows are exhaustive.
+    ///
+    /// Each witness found is added as a row before looking again, so the
+    /// next one is a value it does not cover either.
+    public fn missing(_ rows: LoweredPattern[>..], _ type: TypeSymbol, _ limit: Int = 4) -> String[>..] {
+        var matrix: LoweredPattern[>..][>..] = []
+        for row in rows {
+            matrix.append([row])
+        }
+
+        var found: String[>..] = []
+        while found.count < limit {
+            guard let witness = useful(matrix, [WildPattern()], [type]) else {
+                break
+            }
+
+            found.append(Exhaustiveness.display(witness[0]))
+            matrix.append([witness[0]])
+        }
+
+        return found
+    }
+
+    static fn expandColumn(_ rows: LoweredPattern[>..][>..]) -> LoweredPattern[>..] {
+        var column: LoweredPattern[>..] = []
+        for row in rows {
+            Exhaustiveness.flatten(row[0], &column)
+        }
+
+        return column
+    }
+
+    static fn flatten(_ pattern: LoweredPattern, _ into: inout LoweredPattern[>..]) {
+        if let either = pattern as? AlternativesPattern {
+            for alternative in either.alternatives {
+                Exhaustiveness.flatten(alternative, &into)
+            }
+        } else {
+            into.append(pattern)
+        }
+    }
+
+    /// 'head' followed by 'rest' from index 'from' on.
+    static fn prepend(_ head: LoweredPattern[>..], _ rest: LoweredPattern[>..], from: Int = 0) -> LoweredPattern[>..] {
+        var list = head
+        var i = from
+        while i < rest.count {
+            list.append(rest[i])
+            i += 1
+        }
+
+        return list
+    }
+
+    static fn prependTypes(_ head: TypeSymbol[>..], _ rest: TypeSymbol[>..], from: Int = 0) -> TypeSymbol[>..] {
+        var list = head
+        var i = from
+        while i < rest.count {
+            list.append(rest[i])
+            i += 1
+        }
+
+        return list
+    }
+
+    /// Maranget's 𝒰 with witnesses: a vector of values that 'q' matches and
+    /// no row does, or none.
+    fn useful(_ rows: LoweredPattern[>..][>..], _ q: LoweredPattern[>..], _ types: TypeSymbol[>..]) -> LoweredPattern[>..]? {
+        // Out of budget: say "not useful", which reads as exhaustive and not
+        // redundant — silence rather than a wrong error.
+        steps += 1
+        if steps > Exhaustiveness.budget {
+            return none
+        }
+
+        if q.isEmpty {
+            if rows.isEmpty {
+                return []
+            }
+
+            return none
+        }
+
+        let head = q[0]
+        let rest = Exhaustiveness.prepend([], q, from: 1)
+        let restTypes = Exhaustiveness.prependTypes([], types, from: 1)
+
+        if let either = head as? AlternativesPattern {
+            for alternative in either.alternatives {
+                if let witness = useful(rows, Exhaustiveness.prepend([alternative], rest), types) {
+                    return witness
+                }
+            }
+
+            return none
+        }
+
+        if let constructed = head as? ConstructorPattern {
+            // An interval the rows cut is the or of its pieces: '3...8'
+            // after '0...5' and '6...10' is useful only if one of the pieces
+            // is.
+            let interval = constructed.constructor
+            if interval.kind == .Interval, let domain = core.integerRange(types[0]) {
+                for piece in Exhaustiveness.split(interval.low, interval.high, Exhaustiveness.expandColumn(rows), domain.low, domain.high) {
+                    if let witness = usefulThrough(rows, piece, rest, types) {
+                        return witness
+                    }
+                }
+
+                return none
+            }
+
+            return usefulThrough(rows, constructed.constructor, Exhaustiveness.prepend(constructed.arguments, rest), types)
+        }
+
+        if let slice = head as? SlicePattern {
+            // A slice is the or of every length it can match.
+            var column = Exhaustiveness.expandColumn(rows)
+            column.append(slice)
+            guard let all = signature(types[0], column) else {
+                return none
+            }
+
+            for constructor in all {
+                if constructor.length < slice.minLength {
+                    continue
+                }
+
+                guard let arguments = Exhaustiveness.specialize(slice, constructor) else {
+                    continue
+                }
+
+                if let witness = usefulThrough(rows, constructor, Exhaustiveness.prepend(arguments, rest), types) {
+                    return witness
+                }
+            }
+
+            return none
+        }
+
+        // A wildcard: split on constructors if the rows name all of them,
+        // otherwise only the rows that match anything matter.
+        let firstColumn = Exhaustiveness.expandColumn(rows)
+        var namedCount = 0
+        for pattern in firstColumn {
+            if pattern is ConstructorPattern || pattern is SlicePattern {
+                namedCount += 1
+            }
+        }
+
+        var all: PatternConstructor[>..]? = none
+        if namedCount > 0 {
+            all = signature(types[0], firstColumn)
+        }
+
+        if let constructors = all, Exhaustiveness.coversAll(firstColumn, constructors) {
+            for constructor in constructors {
+                if let witness = usefulThrough(rows, constructor, Exhaustiveness.prepend(Exhaustiveness.wilds(constructor.arity), rest), types) {
+                    return witness
+                }
+            }
+
+            return none
+        }
+
+        var defaults: LoweredPattern[>..][>..] = []
+        for row in rows {
+            for expanded in Exhaustiveness.expandRow(row) {
+                if expanded[0] is WildPattern {
+                    defaults.append(Exhaustiveness.prepend([], expanded, from: 1))
+                }
+            }
+        }
+
+        guard let tail = useful(defaults, rest, restTypes) else {
+            return none
+        }
+
+        // The head of the witness: a constructor nothing names, when the
+        // type has a list of them, and otherwise any value at all.
+        var witnessHead: LoweredPattern = WildPattern()
+        if let constructors = all, namedCount > 0 {
+            for constructor in constructors {
+                var named = false
+                for pattern in firstColumn {
+                    if Exhaustiveness.covers(pattern, constructor) {
+                        named = true
+                        break
+                    }
+                }
+
+                if !named {
+                    witnessHead = ConstructorPattern(constructor, Exhaustiveness.wilds(constructor.arity))
+                    break
+                }
+            }
+        }
+
+        return Exhaustiveness.prepend([witnessHead], tail)
+    }
+
+    /// Whether every constructor is matched by some pattern of the column.
+    static fn coversAll(_ column: LoweredPattern[>..], _ constructors: PatternConstructor[>..]) -> Bool {
+        for constructor in constructors {
+            var covered = false
+            for pattern in column {
+                let matches = pattern is SlicePattern ? Exhaustiveness.specialize(pattern, constructor) != none : Exhaustiveness.covers(pattern, constructor)
+                if matches {
+                    covered = true
+                    break
+                }
+            }
+
+            if !covered {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Usefulness of a vector whose head is 'constructor', its arguments
+    /// already spread into 'q'.
+    fn usefulThrough(_ rows: LoweredPattern[>..][>..], _ constructor: PatternConstructor, _ q: LoweredPattern[>..], _ types: TypeSymbol[>..]) -> LoweredPattern[>..]? {
+        var specialized: LoweredPattern[>..][>..] = []
+        for row in rows {
+            for expanded in Exhaustiveness.expandRow(row) {
+                if let arguments = Exhaustiveness.specialize(expanded[0], constructor) {
+                    specialized.append(Exhaustiveness.prepend(arguments, expanded, from: 1))
+                }
+            }
+        }
+
+        guard let witness = useful(specialized, q, Exhaustiveness.prependTypes(constructor.argumentTypes, types, from: 1)) else {
+            return none
+        }
+
+        var arguments: LoweredPattern[>..] = []
+        var i = 0
+        while i < constructor.arity && i < witness.count {
+            arguments.append(witness[i])
+            i += 1
+        }
+
+        return Exhaustiveness.prepend([ConstructorPattern(constructor, arguments)], witness, from: constructor.arity)
+    }
+
+    static fn covers(_ pattern: LoweredPattern, _ constructor: PatternConstructor) -> Bool {
+        guard let constructed = pattern as? ConstructorPattern else {
+            return false
+        }
+
+        return Exhaustiveness.includes(constructed.constructor, constructor)
+    }
+
+    /// Whether every value 'constructor' builds is one 'pattern' matches:
+    /// the same constructor, or for intervals, one inside the other.
+    static fn includes(_ pattern: PatternConstructor, _ constructor: PatternConstructor) -> Bool {
+        if pattern.kind == .Interval && constructor.kind == .Interval {
+            return pattern.low <= constructor.low && constructor.high <= pattern.high
+        }
+
+        return pattern.equals(constructor)
+    }
+
+    /// A row with an or-pattern at its head, split into one row per
+    /// alternative.
+    static fn expandRow(_ row: LoweredPattern[>..]) -> LoweredPattern[>..][>..] {
+        if !(row[0] is AlternativesPattern) {
+            return [row]
+        }
+
+        var heads: LoweredPattern[>..] = []
+        Exhaustiveness.flatten(row[0], &heads)
+        var expanded: LoweredPattern[>..][>..] = []
+        for head in heads {
+            expanded.append(Exhaustiveness.prepend([head], row, from: 1))
+        }
+
+        return expanded
+    }
+
+    /// The sub-patterns a pattern gives a constructor's arguments, or none
+    /// when it cannot match a value built by that constructor.
+    static fn specialize(_ pattern: LoweredPattern, _ constructor: PatternConstructor) -> LoweredPattern[>..]? {
+        if pattern is WildPattern {
+            return Exhaustiveness.wilds(constructor.arity)
+        }
+
+        if let constructed = pattern as? ConstructorPattern {
+            if Exhaustiveness.includes(constructed.constructor, constructor) {
+                return constructed.arguments
+            }
+
+            return none
+        }
+
+        if let slice = pattern as? SlicePattern, constructor.kind == .Length || constructor.kind == .LengthAtLeast, constructor.length >= slice.minLength {
+            var arguments = slice.leading
+            arguments.append(contentsOf: Exhaustiveness.wilds(constructor.length - slice.minLength))
+            arguments.append(contentsOf: slice.trailing)
+            return arguments
+        }
+
+        return none
+    }
+
+    /// A public union another module declares without '@frozen': it may
+    /// gain cases.
+    fn mayGainCases(_ unionType: NamedTypeSymbol) -> Bool {
+        guard let here = home, unionType.declaredAccessibility == .Public else {
+            return false
+        }
+
+        guard let declaredIn = Visibility.moduleOf(unionType.originalDefinition), declaredIn !== here else {
+            return false
+        }
+
+        guard let frozen = unionType.originalDefinition.attribute("frozen") else {
+            return true
+        }
+
+        return frozen.fromExtension
+    }
+
+    // ---- Witnesses ----------------------------------------------------------
+
+    static fn display(_ pattern: LoweredPattern) -> String {
+        guard let constructed = pattern as? ConstructorPattern else {
+            return "_"
+        }
+
+        let constructor = constructed.constructor
+        var arguments: String[>..] = []
+        for argument in constructed.arguments {
+            arguments.append(Exhaustiveness.display(argument))
+        }
+
+        match constructor.kind {
+            case .UnionCase => {
+                if arguments.isEmpty {
+                    return ".\(constructor.name)"
+                }
+
+                return ".\(constructor.name)(\(arguments.joined(separator: ", ")))"
+            }
+            case .EnumCase => return ".\(constructor.name)"
+            case .Some     => return ".Some(\(arguments[0]))"
+            case .Tuple    => return "(\(arguments.joined(separator: ", ")))"
+            case .Record   => return Exhaustiveness.displayRecord(constructor, arguments)
+            case .Length   => return "[\(arguments.joined(separator: ", "))]"
+            case .LengthAtLeast => {
+                var parts = arguments
+                parts.append("...")
+                return "[\(parts.joined(separator: ", "))]"
+            }
+            default => return constructor.name
+        }
+    }
+
+    static fn displayRecord(_ constructor: PatternConstructor, _ arguments: String[>..]) -> String {
+        var named: String[>..] = []
+        for i in 0..<constructor.fieldNames.count {
+            if arguments[i] != "_" {
+                named.append("\(constructor.fieldNames[i]): \(arguments[i])")
+            }
+        }
+
+        if named.isEmpty {
+            return "\(constructor.name) { }"
+        }
+
+        return "\(constructor.name) { \(named.joined(separator: ", ")) }"
+    }
+}

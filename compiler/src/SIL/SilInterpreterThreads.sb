@@ -1,0 +1,337 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilInterpreter.Threads.cs. The state is the class's
+// (SilInterpreter.sb). The machine's processors are the runtime's count
+// (Runtime.systemNumber), where the C# asks .NET's Environment.
+
+/// Threads, interpreted (runtime/parallel.c): the interpreter has one, so a
+/// thread a program starts runs to its end as it is started, and a loop
+/// several threads would share is run once, by the thread that began it.
+/// One that waits for another to do something — parks with no token — can
+/// never go on: a trap that says so. Thread-locals are the thread's that
+/// asks, which the one started is while it runs.
+final class InterpretedThread {
+    let id: Int
+    let name: String
+    var ended: Bool = false
+    var token: Bool = false
+    var priority: Int = 0
+
+    /// Its thread-locals, the latest made last: where each is, and what
+    /// destroys it.
+    var locals: (key: Int, cell: Int, destroy: String, holder: HeapObject)[>..] = []
+
+    init(_ id: Int, _ name: String) {
+        self.id = id
+        self.name = name
+    }
+}
+
+/// A binding of a task-local: held by each task that has it, and the
+/// binding made inside it.
+final class TaskLocal {
+    let key: Int
+    let cell: Int
+    let destroy: String
+    let holder: HeapObject
+    let outer: TaskLocal?
+    var references: Int = 1
+
+    init(_ key: Int, _ cell: Int, _ destroy: String, _ holder: HeapObject, _ outer: TaskLocal?) {
+        self.key = key
+        self.cell = cell
+        self.destroy = destroy
+        self.holder = holder
+        self.outer = outer
+    }
+}
+
+extension SilInterpreter {
+    var currentThread: InterpretedThread {
+        get {
+            if let thread = currentThreadMade {
+                return thread
+            }
+
+            currentThreadMade = mainThread
+            return mainThread
+        }
+    }
+
+    static fn retained(_ local: TaskLocal?) -> TaskLocal? {
+        if let held = local {
+            held.references += 1
+        }
+
+        return local
+    }
+
+    fn releaseLocal(_ given: TaskLocal?) throws(SilTrap) {
+        var at = given
+        while let local = at {
+            local.references -= 1
+            if local.references != 0 {
+                return
+            }
+
+            if local.destroy == SilGen.keepName {
+                try freeRaw(local.cell)
+            }
+
+            try runHeld(local.destroy, local.holder, 0)
+            at = local.outer
+        }
+    }
+
+    fn leaveLocals(_ task: InterpretedTask) throws(SilTrap) {
+        let locals = task.locals
+        task.locals = none
+        try releaseLocal(locals)
+    }
+
+    /// A closure the runtime was given, run and let go of.
+    fn runHeld(_ run: String, _ holder: HeapObject, _ depth: Int) throws(SilTrap) {
+        guard let function = silModule.find(run) else {
+            throw SilTrap("call to undefined @\(run)")
+        }
+
+        _ = try call(function, [holder], depth + 1)
+        try release(holder.type, holder, depth)
+    }
+
+    /// A thread's locals destroyed, the latest made first, with those their
+    /// deinits make: whether there were any.
+    fn destroyLocals(_ thread: InterpretedThread) throws(SilTrap) -> Bool {
+        var destroyed = false
+        var left = 1 << 20
+        while !thread.locals.isEmpty && left > 0 {
+            let local = thread.locals.removeLast()
+            try runHeld(local.destroy, local.holder, 0)
+            destroyed = true
+            left -= 1
+        }
+
+        return destroyed
+    }
+
+    fn endThreadLocals() throws(SilTrap) -> Bool => try destroyLocals(mainThread)
+
+    fn threadBuiltin(_ name: String, _ operands: AnyValue[>..], _ depth: Int) throws(SilTrap) -> AnyValue {
+        match name {
+            case "thread_new" => {
+                nextThread += 1
+                let id = nextThread
+                let thread = InterpretedThread(id, (try text(operands[0])).value)
+                thread.priority = SilInterpreter.integer(operands[2])
+                threads[id] = thread
+                return id
+            }
+
+            case "thread_release" => return none
+
+            case "thread_current" => {
+                threads[currentThread.id] = currentThread
+                return currentThread.id
+            }
+
+            case "thread_id" => return operands[0]
+
+            case "thread_index" => return currentThread.id
+
+            case "thread_name" => return allocate(HeapString(threads[SilInterpreter.integer(operands[0])]!.name))
+
+            // It runs to its end, as a task of its own would.
+            case "thread_start" => {
+                let thread = threads[SilInterpreter.integer(operands[2])]!
+                let outer = currentThread
+                let task = currentTask
+                currentThreadMade = thread
+                currentTask = InterpretedTask()
+                panicBarrier += 1
+                do {
+                    defer {
+                        panicBarrier -= 1
+                        currentThreadMade = outer
+                        currentTask = task
+                    }
+
+                    try runHeld(operands[0]! as! String, operands[1]! as! HeapObject, depth)
+                    _ = try destroyLocals(thread)
+                }
+
+                thread.ended = true
+                return none
+            }
+
+            case "thread_join" => {
+                let thread = threads[SilInterpreter.integer(operands[0])]!
+                if thread === currentThread {
+                    throw SilTrap("a thread waits for itself to end")
+                }
+
+                if !thread.ended && SilInterpreter.integer(operands[1]) < 0 {
+                    throw SilTrap("a thread is waited for that waits for this one: the interpreter runs one to its end as it is started")
+                }
+
+                return thread.ended
+            }
+
+            case "thread_ended" => return threads[SilInterpreter.integer(operands[0])]!.ended
+
+            case "thread_park" => {
+                let thread = currentThread
+                if !thread.token && SilInterpreter.integer(operands[0]) < 0 {
+                    throw SilTrap("a thread parks with no token: the interpreter runs one thread at a time, so no other would give it one")
+                }
+
+                let token = thread.token
+                thread.token = false
+                return token
+            }
+
+            case "thread_unpark" => {
+                threads[SilInterpreter.integer(operands[0])]!.token = true
+                return none
+            }
+
+            case "thread_yield", "thread_loop_more" => return none
+
+            // As with SABLE_WORKERS=0: the one thread runs every task.
+            case "thread_workers" => return 0
+
+            // What the system says of the machine: a core for each
+            // processor, of one kind, and no caches. A thread's priority is
+            // kept, not given to the system; there is no binding to
+            // processors, and no pool to place.
+            case "thread_topology" => {
+                let count = Runtime.systemNumber(0)
+                var numbers: Int[>..] = [count, 0]
+                for i in 0..<count {
+                    numbers.append(contentsOf: [i, i, 0, 0, 0])
+                }
+
+                return intArray(numbers)
+            }
+
+            case "thread_priority_set" => {
+                let priority = SilInterpreter.integer(operands[0])
+                if priority < -2 || priority > 2 {
+                    return false
+                }
+
+                currentThread.priority = priority
+                return true
+            }
+
+            case "thread_priority_get" => return currentThread.priority
+
+            case "thread_affinity_set", "thread_pool_place" => return false
+
+            case "thread_affinity_get" => return intArray([])
+
+            case "thread_loop" => {
+                panicBarrier += 1
+                do {
+                    defer {
+                        panicBarrier -= 1
+                    }
+
+                    try runHeld(operands[0]! as! String, operands[1]! as! HeapObject, depth)
+                }
+
+                return none
+            }
+
+            case "thread_block_new" => {
+                nextHandle += 1
+                return nextHandle
+            }
+
+            case "thread_block_done" => {
+                _ = blocksDone.insert(SilInterpreter.integer(operands[0]))
+                return none
+            }
+
+            case "thread_block_wait" => {
+                let block = SilInterpreter.integer(operands[0])
+                try runTasks(none, { self.blocksDone.contains(block) })
+                _ = blocksDone.remove(block)
+                return none
+            }
+
+            case "thread_local_key", "task_local_key" => {
+                nextLocal += 1
+                return nextLocal
+            }
+
+            case "thread_local_find" => {
+                let key = SilInterpreter.integer(operands[0])
+                for local in currentThread.locals {
+                    if local.key == key {
+                        return local.cell
+                    }
+                }
+
+                return 0
+            }
+
+            case "thread_local_set" => {
+                currentThread.locals.append((key: SilInterpreter.integer(operands[2]), cell: SilInterpreter.integer(operands[3]), destroy: operands[0]! as! String,
+                    holder: operands[1]! as! HeapObject))
+                return none
+            }
+
+            case "thread_local_free" => {
+                let key = SilInterpreter.integer(operands[0])
+                let thread = currentThread
+                if let found = thread.locals.firstIndex(where: { $0.key == key }) {
+                    let local = thread.locals.remove(at: found)
+                    try runHeld(local.destroy, local.holder, depth)
+                }
+
+                return none
+            }
+
+            case "task_local_push" => {
+                let destroy = operands[0]! as! String
+                let holder = operands[1]! as! HeapObject
+                let running = current
+                if destroy == SilGen.keepName {
+                    // A binding that keeps its value in an object's one
+                    // field: the field is given an address, a block holding
+                    // what it does, for as long as the binding lasts
+                    // (nothing writes the field meanwhile).
+                    running.locals = TaskLocal(SilInterpreter.integer(operands[2]), try mirror(holder.type.fields[0].type, holder.fields[0]), destroy, holder, running.locals)
+                    return none
+                }
+
+                running.locals = TaskLocal(SilInterpreter.integer(operands[2]), SilInterpreter.integer(operands[3]), destroy, holder, running.locals)
+                return none
+            }
+
+            case "task_local_pop" => {
+                let running = current
+                let local = running.locals!
+                running.locals = SilInterpreter.retained(local.outer)
+                try releaseLocal(local)
+                return none
+            }
+
+            case "task_local_find" => {
+                let key = SilInterpreter.integer(operands[0])
+                var at = current.locals
+                while let local = at {
+                    if local.key == key {
+                        return local.cell
+                    }
+
+                    at = local.outer
+                }
+
+                return 0
+            }
+
+            default => throw SilTrap("no thread builtin '\(name)'")
+        }
+    }
+}

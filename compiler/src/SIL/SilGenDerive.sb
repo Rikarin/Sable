@@ -1,0 +1,178 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Derive.cs, whole: the members '@derive' made (docs/06
+// §6.5): functions like any other, whose bodies the compilation builds from
+// the type's fields rather than binds from source (Compilation's
+// getDerivedBody). They are lowered where the attribute is, and, on a
+// generic type, once per construction that uses them. Then what else the
+// compilation writes: '@reflectable(callable)''s descriptors, generators'
+// functions, inherited initialisers and lazy or observed properties'
+// accessors.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension SilGen {
+    fn addDerived(_ functions: inout FunctionSource[>..]) {
+        for derivation in compilation.derivedMembers {
+            if SilGen.isLowerable(derivation.function) {
+                functions.append(FunctionSource(derivation.function, none, compilation.getSemanticModel(derivation.tree)))
+                if derivation.member == .DescribeCallables && !derivation.type.isGenericDefinition && evaluation == none && ownsOrWhole(derivation.tree)
+                    && !compilation.isFromInterface(derivation.tree) {
+                    callables.append(derivation)
+                }
+            }
+        }
+    }
+
+    /// For each type of the unit that asks for its members to be callable
+    /// (docs/06 §6.3), the function that gives its members' descriptors,
+    /// which the runtime is handed as the image starts: what finds a type's
+    /// members by the type, and what makes a type one of those a program
+    /// lists by what they conform to.
+    fn lowerCallables() {
+        let listed = callables
+        callables = []
+        for derivation in listed {
+            guard let callable = core.unit.type(named: "Callable") else {
+                continue
+            }
+
+            var members: FunctionSymbol? = none
+            for member in callable.members(named: "callableMembers") {
+                if let function = member as? FunctionSymbol, function.hasBody {
+                    members = function
+                    break
+                }
+            }
+
+            guard let membersFunction = members, let described = lower(derivation.type), let array = lower(membersFunction.returnType) else {
+                continue
+            }
+
+            // The embedded build (docs/06 §6.1) carries no reflection.
+            if denyReflection {
+                report(
+                    .ERR_ReflectionDenied,
+                    derivation.attribute.node.span,
+                    "'\(derivation.type.name)' is '@reflectable(callable)', and this program is built with --deny-reflection"
+                )
+                continue
+            }
+
+            let name = "$callable$\(SilGen.sanitise(described.description))"
+            let symbol = FunctionSymbol.synthesized(name, derivation.type)
+            let at = derivation.attribute.node
+            let call = BoundCall(at, BoundTypeExpression(at, derivation.type), membersFunction, [], type: membersFunction.returnType)
+            let selfType: TypeSymbol = derivation.type
+            call.substitution = TypeSubstitution([callable.selfTypeParameter!: selfType])
+            let function = SilFunction(name, FunctionType([], array))
+            FunctionLowering(self, symbol, function, textOf(derivation.tree), TypeSubstitution.empty).lower(BoundBlock(at, [], [BoundReturn(at, call)]))
+            function.removeUnreachableBlocks()
+            _ = silModule.add(function)
+            silModule.callables[described.description] = (type: described, function: name)
+
+            // Found by what it conforms to and cast to it where nothing else
+            // knows it — a plugin's type, in the program that loaded it
+            // (#243) — the type's tables are made with it, and a unit
+            // registers what it makes: the registry finds them by its records.
+            var protocols: NamedTypeSymbol[>..] = []
+            for supertype in Conversions.supertypes(derivation.type) {
+                if let protocolType = supertype as? NamedTypeSymbol, protocolType.typeKind == .Protocol, protocolType.originalDefinition.typeParameters.isEmpty,
+                    !protocols.contains(where: { $0.equals(protocolType) }) {
+                    protocols.append(protocolType)
+                }
+            }
+
+            for protocolType in protocols {
+                _ = witnessTable(derivation.type, described, protocolType, at)
+            }
+        }
+    }
+
+    /// Each generator's 'makeIterator()' and 'next()', which the compilation
+    /// made as it bound the generator's body: lowered where the generator is
+    /// declared, from its body.
+    fn addGenerators(_ functions: inout FunctionSource[>..]) {
+        let given = functions
+        for source in given {
+            // A library taken from its interface has none (LibrarySymbols).
+            if compilation.isFromInterface(source.model.tree) {
+                continue
+            }
+
+            let symbol = source.symbol
+            let syntax = source.syntax
+            let model = source.model
+            // The text first: walking every function's syntax for a 'yield'
+            // was a noticeable part of lowering a small unit.
+            let text = textOf(model.tree).text(of: syntax.span)
+            if !text.contains("yield") {
+                continue
+            }
+
+            var yields = false
+            for node in syntax.descendantNodes() {
+                if YieldStatementSyntax.cast(node) != none {
+                    yields = true
+                    break
+                }
+            }
+
+            if !yields {
+                continue
+            }
+
+            // Binding the body is what makes the generator.
+            _ = bodyModel(model, syntax).getBoundNode(syntax)
+            guard let generator = compilation.getGenerator(symbol), generator.function === symbol else {
+                continue
+            }
+
+            if let makeIterator = generator.makeIterator {
+                functions.append(FunctionSource(makeIterator, syntax, model))
+            }
+
+            functions.append(FunctionSource(generator.next, syntax, model))
+        }
+    }
+
+    /// The initialisers a subclass inherits, which the compilation wrote:
+    /// lowered where the class is declared.
+    fn addInheritedInitializers(_ functions: inout FunctionSource[>..]) {
+        for (initializer, inherited) in compilation.inheritedInitializers {
+            if SilGen.isLowerable(initializer) {
+                let declared: SyntaxNode? = compilation.isFromInterface(inherited.tree) ? none : inherited.declaration
+                functions.append(FunctionSource(initializer, declared, compilation.getSemanticModel(inherited.tree)))
+            }
+        }
+    }
+
+    /// A lazy or observed property's getter and setter, which the
+    /// compilation wrote: lowered where the property is declared.
+    fn addLazy(_ functions: inout FunctionSource[>..]) {
+        var all: (field: FieldSymbol, accessors: LazyAccessors)[>..] = []
+        for (field, accessors) in compilation.lazyProperties {
+            all.append((field: field, accessors: accessors))
+        }
+
+        for (field, accessors) in compilation.observedProperties {
+            all.append((field: field, accessors: accessors))
+        }
+
+        for (field, accessors) in all {
+            if !SilGen.isLowerable(accessors.getter) || field.declarations.isEmpty {
+                continue
+            }
+
+            let declaration = field.declarations[0]
+            let model = compilation.getSemanticModel(accessors.tree)
+            getters[field] = accessors.getter
+            setters[field] = accessors.setter
+            functions.append(FunctionSource(accessors.getter, declaration, model))
+            functions.append(FunctionSource(accessors.setter, declaration, model))
+        }
+    }
+}

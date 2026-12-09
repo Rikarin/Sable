@@ -1,0 +1,1129 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilInterpreter.Metadata.cs: type metadata and the
+// conformance registry in the interpreter. A 'metadata $T' is a model of
+// the record the code generator writes, built from the same TypeMetadata
+// description, so the two answer alike; its value witnesses copy and
+// destroy as the interpreter copies and destroys any value of the type.
+//
+// The state, a Sable extension having none of its own, is the class's
+// (SilInterpreter.sb): 'metadata', 'opaqueTypes', 'opaqueParameters' (by
+// the function's name, where the C#'s is by the function), 'associatedTypes',
+// 'madeUnions', 'concreteGenerics', 'concreteOptionals', 'templateInstances'
+// (by the type's and the protocol's names in one key) and 'madeBoxes'.
+//
+// The C#'s MetadataBuiltin answers through an 'out' and a Bool; here it
+// returns an Answer, none when the builtin is another.
+
+import Sable.Collections
+
+/// A type's metadata, as the interpreter holds it: one per type of the
+/// program, so that two are equal when they describe one type.
+final class MetadataModel {
+    let described: TypeMetadata
+
+    /// What a value of the type is held as: for a '@flags' enum, its integer
+    /// (FlagsType.stored).
+    let type: SilType
+
+    let fields: MetadataField[>..]
+    let flags: Int
+
+    init(_ described: TypeMetadata, _ silModule: SilModule) {
+        self.described = described
+        type = FlagsType.stored(described.type)
+        fields = described.fieldsIn(silModule)
+        flags = described.flagsIn(silModule)
+    }
+}
+
+/// The function running now and its arguments, when it finds associated
+/// types' metadata from its tables: the C#'s '(SilFunction Function,
+/// Func<string, object?> Parameter)'.
+struct AssociatedTypes {
+    let function: SilFunction
+    let parameter: (String) -> AnyValue
+
+    init(_ function: SilFunction, _ parameter: @escaping (String) -> AnyValue) {
+        self.function = function
+        self.parameter = parameter
+    }
+}
+
+/// A buffer of an unspecialised async function's frame (#297,
+/// ClassType.tailSlots): storage the frame holds as bits, as it holds its
+/// fields.
+final class FrameTail: StorageReference {
+    var held: AnyValue = none
+
+    init() {
+        super.init()
+    }
+
+    override fn get() throws(SilTrap) -> AnyValue {
+        guard let value = held else {
+            throw SilTrap("load from uninitialised storage")
+        }
+
+        return value
+    }
+
+    override fn set(_ value: AnyValue) throws(SilTrap) {
+        held = value
+    }
+
+    override fn peek() throws(SilTrap) -> AnyValue => held
+}
+
+/// A value's storage seen as itself: what 'opaque_address' gives, read-only.
+final class Held: StorageReference {
+    let value: AnyValue
+
+    init(_ value: AnyValue) {
+        self.value = value
+        super.init()
+    }
+
+    override fn get() throws(SilTrap) -> AnyValue {
+        guard let given = value else {
+            throw SilTrap("load from uninitialised storage")
+        }
+
+        return given
+    }
+
+    override fn peek() throws(SilTrap) -> AnyValue => value
+
+    override fn set(_ replaced: AnyValue) throws(SilTrap) {
+        throw SilTrap("a borrowed value was written")
+    }
+}
+
+extension SilInterpreter {
+    /// A type as a case's payload: Sable takes a 'SilType' for a 'SilType?'
+    /// inside a tuple only through a name.
+    static fn some(_ type: SilType) -> SilType? {
+        return type
+    }
+
+    /// The metadata parameters of a function, by where they are among its
+    /// arguments and the type parameter each is.
+    fn opaqueParametersOf(_ function: SilFunction) -> (index: Int, name: String)[>..] {
+        if let found = opaqueParameters[function.name] {
+            return found
+        }
+
+        var found: (index: Int, name: String)[>..] = []
+        for i in 0..<function.parameterNames.count {
+            let name = function.parameterNames[i]
+            if name.hasPrefix("$metadata.") {
+                found.append((index: i, name: name.slice(from: "$metadata.".count, to: name.count)))
+            }
+        }
+
+        opaqueParameters[function.name] = found
+        return found
+    }
+
+    /// The type an opaque type is in the function running now.
+    fn opaqueTypeOf(_ opaque: OpaqueType) throws(SilTrap) -> SilType => (try opaqueModel(opaque.name)).type
+
+    /// An opaque type's metadata in the function running now: a type
+    /// parameter's as given, an associated type's found from the table of
+    /// its base's conformance the first time it is asked for.
+    fn opaqueModel(_ name: String) throws(SilTrap) -> MetadataModel {
+        if let types = opaqueTypes, let model = types[name] {
+            return model
+        }
+
+        if name.contains(SilGen.unionName) {
+            var members: SilType[>..] = []
+            for member in name.split(SilGen.unionName) {
+                members.append((try opaqueModel(member)).type)
+            }
+
+            return metadataOf(unionOf(members))
+        }
+
+        guard opaqueTypes != none, let now = associatedTypes, let associated = now.function.associatedMetadata.first(where: { $0.name == name }) else {
+            throw SilTrap("no metadata for @opaque(\(name)) here")
+        }
+
+        let baseModel = try opaqueModel(associated.base)
+        var table: SilWitnessTable
+        if let given = associated.table, let passed = now.parameter(given) as? SilWitnessTable {
+            table = passed
+            for step in associated.path {
+                let conformer = table.conformer
+                let base = table.bases[step]
+                if let found = silModule.findWitnessTable(conformer, base) {
+                    table = found
+                } else if let found = try witnessTableOf(conformer, base) {
+                    table = found
+                } else {
+                    throw SilTrap("no table of \(conformer.description)'s conformance to \(base)")
+                }
+            }
+        } else {
+            guard let found = try witnessTableOf(baseModel.described.type, associated.protocolName) else {
+                throw SilTrap("no table of \(baseModel.type.description)'s conformance to \(associated.protocolName)")
+            }
+
+            table = found
+        }
+
+        let model = metadataOf(table.associatedTypes[associated.index].type)
+        if var types = opaqueTypes {
+            types[name] = model
+            opaqueTypes = types
+        }
+
+        return model
+    }
+
+    /// A value of a type as a union it is a member of, or whose cases all
+    /// are.
+    fn inUnion(_ value: AnyValue, _ from: SilType, _ to: SilType, _ depth: Int) throws(SilTrap) -> AnyValue {
+        if from.description == to.description {
+            return value
+        }
+
+        if let errorClass = to as? ClassType, errorClass.name == "any$Error" {
+            var eraser: SilFunction? = none
+            if let known = silModule.errorErasers[from.description] {
+                eraser = silModule.find(known.function)
+            }
+
+            guard let erase = eraser else {
+                throw SilTrap("an error of '\(from.description)' with no way to box it as 'any Error'")
+            }
+
+            let arguments: AnyValue[>..] = [value, metadataOf(from)]
+            let boxed = try call(erase, arguments, depth + 1)
+            try release(from, value, depth)
+            return boxed
+        }
+
+        if TypeMetadata.isStructuralUnion(from), let held = value as? EnumValue {
+            return try inUnion(held.payload, (from as! EnumType).cases[held.caseIndex].payload!, to, depth)
+        }
+
+        let cases = (to as! EnumType).cases
+        for index in 0..<cases.count {
+            if cases[index].payload!.description == from.description {
+                return EnumValue(index, value)
+            }
+        }
+
+        throw SilTrap("an error that is no case of the union thrown")
+    }
+
+    /// The structural union of these types, normalised as
+    /// 'sable_structural_union_type' does: Never's adds no case.
+    fn unionOf(_ members: SilType[>..]) -> SilType {
+        var cases: SilType[>..] = []
+        var seen = Set<String>()
+        for member in members {
+            var parts: SilType[>..] = []
+            if TypeMetadata.isStructuralUnion(member) {
+                for c in (member as! EnumType).cases {
+                    parts.append(c.payload!)
+                }
+            } else {
+                parts.append(member)
+            }
+
+            for part in parts {
+                if part != SilType.unit && seen.insert(part.description) {
+                    cases.append(part)
+                }
+            }
+        }
+
+        cases.sort(by: { a, b in TypeMetadata.displayName(a) < TypeMetadata.displayName(b) })
+        for c in cases {
+            if let anyError = c as? ClassType, anyError.name == "any$Error" {
+                return anyError
+            }
+        }
+
+        if cases.count < 2 {
+            return cases.count == 0 ? members[0] : cases[0]
+        }
+
+        var names: String[>..] = []
+        var displayNames: String[>..] = []
+        for c in cases {
+            names.append(SilGen.sanitise(c.description))
+            displayNames.append(TypeMetadata.displayName(c))
+        }
+
+        let name = "Union$" + names.joined(separator: "$or$")
+        if let existing = silModule.findType(name) {
+            return existing
+        }
+
+        if let made = madeUnions[name] {
+            return made
+        }
+
+        let made = EnumType(name)
+        made.isUnion = true
+        made.displayName = displayNames.joined(separator: " | ")
+        for c in cases {
+            made.cases.append((name: SilGen.sanitise(c.description), payload: SilInterpreter.some(c)))
+        }
+
+        madeUnions[name] = made
+        return made
+    }
+
+    /// A type as the function running now has it: an opaque type, or an
+    /// array of them, as the metadata it was given says — what an array made
+    /// in unspecialised code holds, so that it is destroyed as that wherever
+    /// it goes.
+    fn concrete(_ type: SilType) throws(SilTrap) -> SilType {
+        if let opaque = type as? OpaqueType {
+            return try opaqueTypeOf(opaque)
+        }
+
+        if let array = type as? ArrayType, SilType.mentionsOpaque(array.element) {
+            return ArrayType(try concrete(array.element))
+        }
+
+        if let slice = type as? SliceType, SilType.mentionsOpaque(slice.element) {
+            return SliceType(try concrete(slice.element))
+        }
+
+        if let tuple = type as? TupleType, SilType.mentionsOpaque(tuple) {
+            var elements: SilType[>..] = []
+            for element in tuple.elements {
+                elements.append(try concrete(element))
+            }
+
+            return SilType.tuple(elements)
+        }
+
+        if let optional = type as? EnumType, SilType.mentionsOpaque(optional), let payload = TypeMetadata.optionalPayload(optional) {
+            return concreteOptional(try concrete(payload))
+        }
+
+        if let generic = type as? NominalType, !generic.typeArguments.isEmpty, SilType.mentionsOpaque(generic) {
+            return try concreteGeneric(generic)
+        }
+
+        return type
+    }
+
+    /// A generic struct or union of a type known here, as lowering names and
+    /// lays one out: the module's own, or one made alike, its parts and type
+    /// arguments as the function running now has them.
+    fn concreteGeneric(_ generic: NominalType) throws(SilTrap) -> NominalType {
+        var arguments: SilType[>..] = []
+        var argumentNames: String[>..] = []
+        var argumentDisplays: String[>..] = []
+        for argument in generic.typeArguments {
+            let made = try concrete(argument)
+            arguments.append(made)
+            argumentNames.append(SilGen.sanitise(made.description))
+            argumentDisplays.append(TypeMetadata.displayName(made))
+        }
+
+        let at = SilInterpreter.indexOfText(generic.name, "$of$")
+        let stem = at < 0 ? generic.name : generic.name.slice(from: 0, to: at)
+        let name = "\(stem)$of$\(argumentNames.joined(separator: "$"))"
+        if let existing = silModule.findType(name) {
+            return existing
+        }
+
+        if let made = concreteGenerics[name] {
+            return made
+        }
+
+        var display: String? = none
+        if let written = generic.displayName {
+            let openAt = SilInterpreter.indexOfText(written, "<")
+            if openAt > 0 {
+                display = "\(written.slice(from: 0, to: openAt))<\(argumentDisplays.joined(separator: ", "))>"
+            }
+        }
+
+        if let structType = generic as? StructType {
+            let made = StructType(name)
+            made.displayName = display
+            made.typeArguments = arguments
+            concreteGenerics[name] = made
+            for f in structType.fields {
+                made.fields.append((name: f.name, type: try concrete(f.type)))
+            }
+
+            made.conformances = structType.conformances
+            made.conditionalConformances = structType.conditionalConformances
+            silModule.meetConditionalConformances(made)
+            return made
+        }
+
+        if let enumType = generic as? EnumType {
+            let made = EnumType(name)
+            made.displayName = display
+            made.typeArguments = arguments
+            made.isUnion = enumType.isUnion
+            concreteGenerics[name] = made
+            for c in enumType.cases {
+                if let payload = c.payload {
+                    made.cases.append((name: c.name, payload: SilInterpreter.some(try concrete(payload))))
+                } else {
+                    made.cases.append((name: c.name, payload: none))
+                }
+            }
+
+            for (key, labels) in enumType.payloadLabels {
+                made.payloadLabels[key] = labels
+            }
+
+            made.conformances = enumType.conformances
+            made.conditionalConformances = enumType.conditionalConformances
+            silModule.meetConditionalConformances(made)
+            return made
+        }
+
+        // A class laid out for its arguments: its vtable is its generic
+        // class's, and so is its deinit.
+        if let classType = generic as? ClassType, classType.isGenericInstance {
+            let made = ClassType(name)
+            made.displayName = display
+            made.typeArguments = arguments
+            if let written = display {
+                made.deinitFunction = silModule.genericDeinits[written.slice(from: 0, to: SilInterpreter.indexOfText(written, "<"))]
+            }
+
+            if let superclass = classType.superclass {
+                made.superclass = try concrete(superclass) as! ClassType
+            }
+
+            concreteGenerics[name] = made
+            made.vTable = classType.vTable
+            for f in classType.fields {
+                made.fields.append((name: f.name, type: try concrete(f.type)))
+            }
+
+            made.conformances = classType.conformances
+            made.conditionalConformances = classType.conditionalConformances
+            silModule.meetConditionalConformances(made)
+            return made
+        }
+
+        return generic
+    }
+
+    /// An optional of a type known here, as lowering names and lays one
+    /// out: the module's own, or one made alike.
+    fn concreteOptional(_ payload: SilType) -> EnumType {
+        let name = "Optional$\(SilGen.sanitise(payload.description))"
+        if let existing = silModule.findType(name) as? EnumType {
+            return existing
+        }
+
+        if let made = concreteOptionals[name] {
+            return made
+        }
+
+        let made = EnumType(name)
+        made.cases.append((name: "Some", payload: payload == SilType.unit ? none : payload))
+        made.cases.append((name: "None", payload: none))
+        concreteOptionals[name] = made
+        return made
+    }
+
+    /// Where a text first is in another, in scalars, or -1: the C#'s
+    /// IndexOf.
+    static fn indexOfText(_ text: String, _ part: String) -> Int {
+        var scalars: Char[>..] = []
+        for c in text {
+            scalars.append(c)
+        }
+
+        var wanted: Char[>..] = []
+        for c in part {
+            wanted.append(c)
+        }
+
+        if wanted.count > scalars.count {
+            return -1
+        }
+
+        for start in 0...(scalars.count - wanted.count) {
+            var found = true
+            for i in 0..<wanted.count {
+                if scalars[start + i] != wanted[i] {
+                    found = false
+                    break
+                }
+            }
+
+            if found {
+                return start
+            }
+        }
+
+        return -1
+    }
+
+    fn metadataOf(_ type: SilType) -> MetadataModel {
+        if let model = metadata[type] {
+            return model
+        }
+
+        let model = MetadataModel(TypeMetadata.of(type), silModule)
+        metadata[type] = model
+        return model
+    }
+
+    /// The registry: the witness table of a type's conformance to a protocol
+    /// — its own, or a superclass's for a class — or none, as
+    /// 'sable_witness_table' finds it in the records.
+    fn witnessTableOf(_ type: SilType, _ protocolName: String) throws(SilTrap) -> SilWitnessTable? {
+        var at: SilType? = type
+        while let level = at {
+            for (name, table) in silModule.conformancesOf(level) {
+                if name == protocolName {
+                    // An instance made here, at run time: its generic type's
+                    // template, as its shape points the native one at.
+                    if let found = table {
+                        return found
+                    }
+
+                    return try templateInstance(level, protocolName)
+                }
+            }
+
+            at = none
+            if let classType = level as? ClassType, let superclass = classType.superclass {
+                at = superclass
+            }
+        }
+
+        if !silModule.hasStructuralConformance(type, protocolName) {
+            return none
+        }
+
+        if let found = silModule.findWitnessTable(type, protocolName) {
+            return found
+        }
+
+        return try templateInstance(type, protocolName)
+    }
+
+    /// An instance's table of a conformance whose generic type has a
+    /// template for it: the template's entries, with the instance's own
+    /// associated types, as 'sable_witness_table' makes one. None for none.
+    fn templateInstance(_ type: SilType, _ protocolName: String) throws(SilTrap) -> SilWitnessTable? {
+        let key = "\(type.description) to \(protocolName)"
+        if let made = templateInstances[key] {
+            return made
+        }
+
+        if TypeMetadata.isStructuralUnion(type) || SilModule.structuralElement(type) != none {
+            for table in silModule.witnessTables {
+                if table.isTemplate && table.protocolName == protocolName, let kind = SilModule.templateKind(table), kind == TypeMetadata.kindOf(type) {
+                    return try instanceOf(table, type, protocolName)
+                }
+            }
+
+            return none
+        }
+
+        guard let nominal = type as? NominalType, !nominal.typeArguments.isEmpty, let display = nominal.displayName else {
+            return none
+        }
+
+        let openAt = SilInterpreter.indexOfText(display, "<")
+        if openAt <= 0 {
+            return none
+        }
+
+        let stem = display.slice(from: 0, to: openAt)
+        for table in silModule.witnessTables {
+            if table.isTemplate && table.protocolName == protocolName, let conformer = table.conformer as? NominalType, let generic = conformer.displayName,
+                SilInterpreter.indexOfText(generic, "<") == openAt && generic.slice(from: 0, to: openAt) == stem {
+                return try instanceOf(table, type, protocolName)
+            }
+        }
+
+        return none
+    }
+
+    /// TemplateInstance's local function InstanceOf.
+    fn instanceOf(_ templateTable: SilWitnessTable, _ type: SilType, _ protocolName: String) throws(SilTrap) -> SilWitnessTable {
+        let made = SilWitnessTable(type, protocolName)
+        templateInstances["\(type.description) to \(protocolName)"] = made
+        made.entries = templateTable.entries
+        made.bases = templateTable.bases
+        made.associatedConformances = templateTable.associatedConformances
+        var i = 0
+        while i < templateTable.accessors.count && i < templateTable.associatedTypes.count {
+            guard let accessor = silModule.find(templateTable.accessors[i]) else {
+                throw SilTrap("no accessor '\(templateTable.accessors[i])'")
+            }
+
+            let arguments: AnyValue[>..] = [metadataOf(type)]
+            let model = (try call(accessor, arguments, 0))! as! MetadataModel
+            made.associatedTypes.append((name: templateTable.associatedTypes[i].name, type: model.described.type))
+            i += 1
+        }
+
+        return made
+    }
+
+    /// A type whose members are callable, by the order they are listed in.
+    fn callableAt(_ index: Int) throws(SilTrap) -> (type: SilType, function: String) {
+        var keys: String[>..] = []
+        for (key, _) in silModule.callables {
+            keys.append(key)
+        }
+
+        keys.sort(by: { a, b in a < b })
+        if index < 0 || index >= keys.count {
+            throw SilTrap("callable type index out of range")
+        }
+
+        return silModule.callables[keys[index]]!
+    }
+
+    /// Whether a value of the first type is one of the second, as
+    /// 'sable_metadata_is_subtype' answers: the same type; a subclass of a
+    /// class; a type that conforms to each protocol of an existential (every
+    /// type is an 'any Any').
+    fn isSubtype(_ type: MetadataModel, _ target: MetadataModel) -> Bool {
+        if type === target {
+            return true
+        }
+
+        if target.described.kind == .Existential, let protocols = SilInterpreter.existentialProtocolNames(target.described.name) {
+            for p in protocols {
+                if !conformsTo(type.type, p) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        var at: ClassType? = none
+        if let classType = type.type as? ClassType {
+            at = classType.superclass
+        }
+
+        while let level = at {
+            let levelType: SilType = level
+            if levelType == target.type {
+                return true
+            }
+
+            at = level.superclass
+        }
+
+        return false
+    }
+
+    fn conformsTo(_ type: SilType, _ protocolName: String) -> Bool {
+        var at: SilType? = type
+        while let level = at {
+            if silModule.conformancesOf(level).contains(where: { $0.protocolName == protocolName }) {
+                return true
+            }
+
+            at = none
+            if let classType = level as? ClassType, let superclass = classType.superclass {
+                at = superclass
+            }
+        }
+
+        return silModule.hasStructuralConformance(type, protocolName)
+    }
+
+    /// The protocols an existential's metadata names, as the runtime reads
+    /// them from its name: 'any M.Shape & M.Named'; none for 'any Any'. None
+    /// when one is an instance of a generic protocol, which the registry does
+    /// not know by name.
+    static fn existentialProtocolNames(_ name: String) -> String[>..]? {
+        if !name.hasPrefix("any ") {
+            return none
+        }
+
+        let parts = name.slice(from: "any ".count, to: name.count).split(" & ")
+        if parts.count == 1 && parts[0] == "Any" {
+            return []
+        }
+
+        for p in parts {
+            if p.contains("$") || p.contains("<") {
+                return none
+            }
+        }
+
+        return parts
+    }
+
+    /// FNV-1a over a type's name's UTF-8 bytes, as 'sable_metadata_hash'
+    /// computes it: equal types, by name, hash alike.
+    static fn nameHash(_ name: String) -> U64 {
+        var hash: U64 = 14695981039346656037
+        for b in name.utf8Bytes() {
+            hash = (hash ^ U64.truncating(b)) &* 1099511628211
+        }
+
+        return hash
+    }
+
+    static fn fieldOf(_ metadata: MetadataModel, _ index: AnyValue) throws(SilTrap) -> MetadataField {
+        let at = SilInterpreter.integer(index)
+        if at < 0 || at >= metadata.fields.count {
+            throw SilTrap("field index out of range")
+        }
+
+        return metadata.fields[at]
+    }
+
+    /// A builtin over metadata, witness tables or value witnesses: its
+    /// result; none when it is another.
+    fn metadataBuiltin(_ builtin: BuiltinInst, _ operands: inout AnyValue[>..], _ depth: Int) throws(SilTrap) -> Answer? {
+        let name = builtin.name
+
+        // An object's own class, from its header.
+        if name.hasPrefix("object_metadata_as:") {
+            let wanted = name.slice(from: "object_metadata_as:".count, to: name.count) + "<"
+            var level: ClassType? = (try SilInterpreter.alive(operands[0]! as! HeapObject)).type
+            while true {
+                guard let at = level else {
+                    break
+                }
+
+                if TypeMetadata.displayName(at).hasPrefix(wanted) {
+                    break
+                }
+
+                level = at.superclass
+            }
+
+            guard let found = level else {
+                throw SilTrap("an object that is not of the class its method is of")
+            }
+
+            return Answer(metadataOf(found))
+        }
+
+        match name {
+            case "metadata_kind" => return Answer((operands[0]! as! MetadataModel).described.kind.value)
+
+            case "metadata_size" => return Answer((operands[0]! as! MetadataModel).described.size)
+
+            case "metadata_alignment" => return Answer((operands[0]! as! MetadataModel).described.alignment)
+
+            case "metadata_stride" => return Answer((operands[0]! as! MetadataModel).described.stride)
+
+            case "metadata_flags" => return Answer((operands[0]! as! MetadataModel).flags)
+
+            case "metadata_field_count" => return Answer((operands[0]! as! MetadataModel).fields.count)
+
+            case "metadata_argument_count" => return Answer((operands[0]! as! MetadataModel).described.arguments.count)
+
+            case "metadata_name" => return Answer(allocate(HeapString((operands[0]! as! MetadataModel).described.name)))
+
+            case "metadata_field_name" => {
+                let field = try SilInterpreter.fieldOf(operands[0]! as! MetadataModel, operands[1])
+                return Answer(allocate(HeapString(silModule.denyReflection ? "" : field.name)))
+            }
+
+            case "metadata_field_offset" => return Answer((try SilInterpreter.fieldOf(operands[0]! as! MetadataModel, operands[1])).offset)
+
+            case "metadata_field_type" => {
+                let field = try SilInterpreter.fieldOf(operands[0]! as! MetadataModel, operands[1])
+                guard let type = field.type, silModule.fieldDescriptors else {
+                    throw SilTrap("the metadata has no field types")
+                }
+
+                return Answer(metadataOf(type))
+            }
+
+            case "metadata_argument" => {
+                let model = operands[0]! as! MetadataModel
+                let at = SilInterpreter.integer(operands[1])
+                if at < 0 || at >= model.described.arguments.count {
+                    throw SilTrap("type argument index out of range")
+                }
+
+                return Answer(metadataOf(model.described.arguments[at]))
+            }
+
+            // One model per type, as natively one record per type in an
+            // image.
+            case "metadata_equal" => {
+                guard let first = operands[0] as? MetadataModel, let second = operands[1] as? MetadataModel else {
+                    return Answer(false)
+                }
+
+                return Answer(first === second)
+            }
+
+            case "callable_type_count" => return Answer(silModule.callables.count)
+
+            case "callable_type" => return Answer(metadataOf((try callableAt(SilInterpreter.integer(operands[0]))).type))
+
+            case "callable_members" => {
+                let noArguments: AnyValue[>..] = []
+                return Answer(try call(silModule.find((try callableAt(SilInterpreter.integer(operands[0]))).function)!, noArguments, depth + 1))
+            }
+
+            case "metadata_hash" => return Answer(SilInterpreter.nameHash((operands[0]! as! MetadataModel).described.name))
+
+            case "metadata_is_subtype" => return Answer(isSubtype(operands[0]! as! MetadataModel, operands[1]! as! MetadataModel))
+
+            case "object_metadata" => return Answer(metadataOf((try SilInterpreter.alive(operands[0]! as! HeapObject)).type))
+
+            // The value witnesses: what copying, moving, assigning and
+            // destroying a value of the type does.
+            case "value_witness_copy" => {
+                try retain((operands[0]! as! MetadataModel).type, operands[1])
+                return Answer(operands[1])
+            }
+
+            case "value_witness_take" => return Answer(operands[1])
+
+            case "value_witness_assign" => {
+                let type = (operands[0]! as! MetadataModel).type
+                let target = operands[1]! as! StorageReference
+                try retain(type, operands[2])
+                let old = try target.get()
+                try target.set(operands[2])
+                try release(type, old, depth)
+                return Answer(none)
+            }
+
+            case "value_witness_destroy" => {
+                try release((operands[0]! as! MetadataModel).type, operands[1], depth)
+                return Answer(none)
+            }
+
+            // What an existential's box holds: the type its class was made
+            // for, or an object's own class.
+            case "box_metadata" => {
+                let box = try SilInterpreter.alive(operands[0]! as! HeapObject)
+                var held: SilType? = none
+                if box.type.typeArguments.count == 1 {
+                    held = box.type.typeArguments[0]
+                } else if box.type.fields.count > 0 {
+                    held = box.type.fields[0].type
+                }
+
+                guard let heldType = held else {
+                    return Answer(metadataOf(box.type))
+                }
+
+                if heldType is ClassType, let inner = box.fields[0] as? HeapObject {
+                    return Answer(metadataOf((try SilInterpreter.alive(inner)).type))
+                }
+
+                return Answer(metadataOf(heldType))
+            }
+
+            case "witness_table_exists" => return Answer(operands[0] is SilWitnessTable)
+
+            // An existential's value, where its box holds it (#299); and its
+            // storage, the box first made the existential's own — a new box
+            // with the value copied, when another existential shares it.
+            case "box_project" => return Answer((try SilInterpreter.alive(operands[0]! as! HeapObject)).fields[0])
+
+            case "box_project_unique" => {
+                let slot = operands[0]! as! StorageReference
+                var box = try SilInterpreter.alive((try slot.get())! as! HeapObject)
+                if box.strong != 1 || box.immortal {
+                    let fresh = allocate(HeapObject(box.type))
+                    try retain(box.type.fields[0].type, box.fields[0])
+                    fresh.fields[0] = box.fields[0]
+                    try slot.set(fresh)
+                    try release(box.type, box, depth)
+                    box = fresh
+                }
+
+                return Answer(Field(box, 0))
+            }
+
+            // A type parameter's value is held as the value of the type it
+            // is: an address seen as another type is the same storage, and a
+            // value's own storage is the value.
+            case "opaque_cast", "opaque_borrow_as", "opaque_take_as" => return Answer(operands[0])
+
+            case "opaque_copy_as" => {
+                try retain(try concrete(builtin.type), operands[0])
+                return Answer(operands[0])
+            }
+
+            case "metadata_array" => return Answer(metadataOf(ArrayType((operands[0]! as! MetadataModel).type)))
+
+            case "metadata_slice" => return Answer(metadataOf(SliceType((operands[0]! as! MetadataModel).type)))
+
+            case "opaque_address" => return Answer(Held(operands[0]))
+
+            // Written out by its type's describer, or its debug describer for
+            // '"\(x:?)"'.
+            case "generic_describe", "generic_debug_describe" => {
+                let type = operands[1]! as! MetadataModel
+                let describers = name == "generic_describe" ? silModule.describers : silModule.debugDescribers
+                guard let describer = describers[type.described.type.description], let describe = silModule.find(describer.function) else {
+                    throw SilTrap("a '\(type.described.name)' with no description")
+                }
+
+                let arguments: AnyValue[>..] = [operands[0], type]
+                return Answer(try call(describe, arguments, depth + 1))
+            }
+
+            // An error of one, boxed as 'any Error' by its type's eraser; the
+            // value, taken, let go. An error put in a union of its type and
+            // others; and the case a union holds.
+            case "union_inject" => {
+                let from = (try opaqueModel((builtin.operands[0].type as! OpaqueType).name)).type
+                let to = (try opaqueModel(((builtin.operands[1].type as! AddressType).pointee as! OpaqueType).name)).type
+                try (operands[1]! as! StorageReference).set(try inUnion(operands[0], from, to, depth))
+                return Answer(none)
+            }
+
+            case "union_case_metadata", "union_case_payload" => {
+                let unionType = (operands[1]! as! MetadataModel).type as! EnumType
+                let held = operands[0]! as! EnumValue
+                if name == "union_case_metadata" {
+                    return Answer(metadataOf(unionType.cases[held.caseIndex].payload!))
+                }
+
+                return Answer(held.payload)
+            }
+
+            case "opaque_erase_error" => {
+                var type = try opaqueModel((builtin.operands[0].type as! OpaqueType).name)
+                let erasedValue = operands[0]
+                if let errorClass = type.type as? ClassType, errorClass.name == "any$Error" {
+                    return Answer(erasedValue)
+                }
+
+                if TypeMetadata.isStructuralUnion(type.type), let unionCase = erasedValue as? EnumValue {
+                    type = metadataOf((type.type as! EnumType).cases[unionCase.caseIndex].payload!)
+                    operands[0] = unionCase.payload
+                }
+
+                guard let eraser = silModule.errorErasers[type.type.description], let erase = silModule.find(eraser.function) else {
+                    throw SilTrap("an error of '\(type.type.description)' with no way to box it as 'any Error'")
+                }
+
+                let arguments: AnyValue[>..] = [operands[0], type]
+                let result = try call(erase, arguments, depth + 1)
+                try release(type.type, operands[0], depth)
+                return Answer(result)
+            }
+
+            // A call that opens a Type: a result's buffer, the result boxed
+            // by its type's boxer (taken, the buffer let go), and the buffer
+            // let go.
+            case "opaque_alloc" => return Answer(Slot())
+
+            case "opaque_box" => {
+                let type = operands[1]! as! MetadataModel
+                let value = try (operands[0]! as! StorageReference).get()
+                if type.described.kind == .Existential, let existential = value as? AnyValue[>..] {
+                    return Answer(existential[0])
+                }
+
+                guard let boxer = silModule.boxers[type.described.type.description], let box = silModule.find(boxer.function) else {
+                    // An instance of a generic type made at run time: its
+                    // box's class made here, the value moved in.
+                    var boxType: ClassType
+                    if let known = madeBoxes[type.type.description] {
+                        boxType = known
+                    } else {
+                        boxType = ClassType("any$box$of$\(SilGen.sanitise(type.type.description))")
+                        boxType.superclass = silModule.findType("any$box") as? ClassType
+                        boxType.typeArguments = [type.type]
+                        boxType.fields.append((name: "value", type: type.type))
+                        madeBoxes[type.type.description] = boxType
+                    }
+
+                    let made = allocate(HeapObject(boxType))
+                    made.fields[0] = value
+                    return Answer(made)
+                }
+
+                let arguments: AnyValue[>..] = [value, type]
+                let result = try call(box, arguments, depth + 1)
+                try release(type.type, value, depth)
+                return Answer(result)
+            }
+
+            case "existential_cast" => {
+                let box = try SilInterpreter.alive(operands[0]! as! HeapObject)
+                let to = operands[1]! as! MetadataModel
+                let place = operands[2]! as! StorageReference
+                if let known = silModule.casters[to.type.description], let caster = silModule.find(known.function) {
+                    let arguments: AnyValue[>..] = [box, place]
+                    return Answer(try call(caster, arguments, depth + 1))
+                }
+
+                // To 'any Error', which is the box itself.
+                if to.type is ClassType && isSubtype(metadataOf(box.type), to) {
+                    try retain(box.type, box)
+                    try place.set(box)
+                    return Answer(true)
+                }
+
+                let held = box.type.typeArguments.count == 1 ? box.type.typeArguments[0] : box.type.fields[0].type
+                let value = box.fields[0]
+                var dynamicType = held
+                if held is ClassType, let it = value as? HeapObject {
+                    dynamicType = (try SilInterpreter.alive(it)).type
+                }
+
+                // To a structural union: one of its cases' types, put in it.
+                if TypeMetadata.isStructuralUnion(to.type) {
+                    let unionType = to.type as! EnumType
+                    var index = -1
+                    for i in 0..<unionType.cases.count {
+                        if isSubtype(metadataOf(dynamicType), metadataOf(unionType.cases[i].payload!)) {
+                            index = i
+                            break
+                        }
+                    }
+
+                    if index >= 0 {
+                        try retain(held, value)
+                        try place.set(EnumValue(index, value))
+                    }
+
+                    return Answer(index >= 0)
+                }
+
+                var result = false
+                if to.type is StructType && to.described.kind == .Existential {
+                    var tables: AnyValue[>..] = []
+                    var all = true
+                    for protocolName in SilInterpreter.existentialProtocolNames(to.described.name) ?? ["?"] {
+                        let table = try witnessTableOf(dynamicType, protocolName)
+                        if table == none {
+                            all = false
+                        }
+
+                        tables.append(SilInterpreter.boxed(table))
+                    }
+
+                    if all {
+                        try retain(box.type, box)
+                        var parts: AnyValue[>..] = [box, metadataOf(dynamicType)]
+                        for table in tables {
+                            parts.append(table)
+                        }
+
+                        try place.set(parts)
+                        result = true
+                    }
+                } else if isSubtype(metadataOf(dynamicType), to) {
+                    try retain(held, value)
+                    try place.set(value)
+                    result = true
+                } else if to.described.kind == .Optional, let optional = to.type as? EnumType {
+                    // To an optional, 'as! T' with T an Int?, of a box holding
+                    // no Int? but an Int: that Int, as some (#509).
+                    let someIndex = optional.caseIndex("Some")
+                    if someIndex >= 0, let payload = optional.cases[someIndex].payload, isSubtype(metadataOf(dynamicType), metadataOf(payload)) {
+                        try retain(held, value)
+                        try place.set(EnumValue(someIndex, value))
+                        result = true
+                    }
+                }
+
+                return Answer(result)
+            }
+
+            case "opaque_free" => return Answer(none)
+
+            case "opaque_type" => {
+                let type = operands[1]! as! MetadataModel
+                if type.type is ClassType, let held = operands[0] as? HeapObject {
+                    return Answer(metadataOf((try SilInterpreter.alive(held)).type))
+                }
+
+                if type.described.kind == .Existential, let existential = operands[0] as? AnyValue[>..], existential.count >= 2,
+                    let holds = existential[1] as? MetadataModel {
+                    return Answer(holds)
+                }
+
+                return Answer(type)
+            }
+
+            default => { }
+        }
+
+        // The table of a protocol the table's refines: as the registry finds
+        // it for the conformer.
+        if name.hasPrefix("witness_base:") {
+            let table = operands[0]! as! SilWitnessTable
+            let index = SilInterpreter.parseInteger(name.slice(from: "witness_base:".count, to: name.count))!
+            if let found = silModule.findWitnessTable(table.conformer, table.bases[index]) {
+                return Answer(found)
+            }
+
+            return Answer(SilInterpreter.boxed(try witnessTableOf(table.conformer, table.bases[index])))
+        }
+
+        if name.hasPrefix("witness_generic:") {
+            let table = operands[0]! as! SilWitnessTable
+            let index = SilInterpreter.parseInteger(name.slice(from: "witness_generic:".count, to: name.count))!
+            guard let function = table.entries[index].function else {
+                throw SilTrap("a requirement with no witness for generic code")
+            }
+
+            return Answer(function)
+        }
+
+        if name.hasPrefix("opaque_metadata:") {
+            return Answer(try opaqueModel(name.slice(from: "opaque_metadata:".count, to: name.count)))
+        }
+
+        if name.hasPrefix("witness_associated:") {
+            let table = operands[0]! as! SilWitnessTable
+            let index = SilInterpreter.parseInteger(name.slice(from: "witness_associated:".count, to: name.count))!
+            return Answer(metadataOf(table.associatedTypes[index].type))
+        }
+
+        if name.hasPrefix("witness_table:") {
+            let protocolName = name.slice(from: "witness_table:".count, to: name.count)
+            return Answer(SilInterpreter.boxed(try witnessTableOf((operands[0]! as! MetadataModel).described.type, protocolName)))
+        }
+
+        // A type a call opened a Type as: the registry's table, or a trap
+        // naming both.
+        if name.hasPrefix("witness_table_required:") {
+            let type = operands[0]! as! MetadataModel
+            let protocolName = name.slice(from: "witness_table_required:".count, to: name.count)
+            if let found = try witnessTableOf(type.described.type, protocolName) {
+                return Answer(found)
+            }
+
+            if type.type == SilType.unit && (protocolName == "Sable.Core.Error" || protocolName == "Sable.Core.Debug") {
+                return Answer(SilWitnessTable(SilType.unit, protocolName))
+            }
+
+            throw SilTrap("'\(type.described.name)' does not conform to '\(protocolName)'")
+        }
+
+        // A table code that knows the type refers to: the one made for it,
+        // else the registry's.
+        if name.hasPrefix("witness_table_known:") {
+            let type = (operands[0]! as! MetadataModel).described.type
+            let protocolName = name.slice(from: "witness_table_known:".count, to: name.count)
+            if let found = silModule.findWitnessTable(type, protocolName) {
+                return Answer(found)
+            }
+
+            return Answer(SilInterpreter.boxed(try witnessTableOf(type, protocolName)))
+        }
+
+        return none
+    }
+}

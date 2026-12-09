@@ -1,0 +1,152 @@
+module Compiler.SIL
+
+// src/Sable.SIL/OwnUpcasts.cs: a copy of an owned object seen as its
+// superclass, the object itself destroyed after, is the object taken as
+// the superclass; and the one field of an owned struct, copied or viewed
+// whole and the struct destroyed, is taken out of it.
+//
+// The C#'s pair of the extract found and a function that makes the
+// instruction in the copy's place from the field taken out is here the
+// extract and, for a view, the 'slice_of' it is made in place of: the
+// field taken out is the copy's replacement itself, and a view's is a
+// 'slice_of_take' of it.
+
+/// A copy of an owned object seen as its superclass, the object itself
+/// destroyed after, is the object taken as the superclass:
+/// 'copy_value (upcast %0)' … 'destroy_value %0' becomes
+/// 'upcast [owned] %0' — a retain and a release fewer. An object put into
+/// an array of its base class, or boxed into an existential, just after it
+/// is made, is one. So is the one field of an owned struct with anything
+/// to destroy, copied or viewed whole and the struct destroyed: it is
+/// taken out ('struct_extract [take]'), viewed by 'slice_of_take' — a
+/// digest's bytes kept from the digest an inlined call gave.
+///
+/// The destroy must be in the copy's block, after it, and nothing between
+/// may use the object or anything borrowed from it. The pass runs last of
+/// the ARC passes: those before see only the borrowing upcast.
+public final class OwnUpcasts: SilPass {
+    public init() { }
+
+    public var name: String => "own-upcasts"
+
+    public fn run(_ function: SilFunction) {
+        for block in function.blocks {
+            var i = 0
+            while i < block.instructions.count {
+                if let copy = block.instructions[i] as? CopyValueInst, let upcast = copy.value as? UpcastInst,
+                    SilVerifier.ownershipOf(upcast.value) == .Owned, let destroy = OwnUpcasts.destroyAfter(block, i, upcast.value) {
+                    let owned = OwnedUpcastInst(upcast.value, upcast.type as! ClassType)
+                    owned.block = block
+                    owned.location = copy.location
+                    block.instructions[i] = owned
+                    Uses.replace(function, copy, owned)
+                    OwnUpcasts.remove(destroy, block)
+                    if !OwnUpcasts.isUsed(function, upcast) {
+                        i -= OwnUpcasts.drop(upcast, block, i)
+                    }
+
+                    i += 1
+                    continue
+                }
+
+                // The one field of an owned struct with anything to destroy,
+                // copied — or viewed whole, which retains its buffer — and the
+                // struct destroyed: the field taken out of it.
+                var extract: StructExtractInst? = none
+                var view: BuiltinInst? = none
+                if let copy = block.instructions[i] as? CopyValueInst, let found = copy.value as? StructExtractInst {
+                    extract = found
+                } else if let slice = block.instructions[i] as? BuiltinInst, slice.name == "slice_of", slice.operands.count == 1, let found = slice.operands[0] as? StructExtractInst {
+                    extract = found
+                    view = slice
+                }
+
+                if let found = extract, SilVerifier.ownershipOf(found.value) == .Owned && StructTakeInst.canTake(found.value.type, found.fieldIndex),
+                    let structDestroy = OwnUpcasts.destroyAfter(block, i, found.value) {
+                    let replaced = block.instructions[i]
+                    let take = StructTakeInst(found.value, found.fieldIndex)
+                    take.block = block
+                    take.location = replaced.location
+                    block.instructions[i] = take
+                    if let slice = view {
+                        let result = BuiltinInst("slice_of_take", slice.type, [take])
+                        result.location = slice.location
+                        result.block = block
+                        i += 1
+                        block.instructions.insert(result, at: i)
+                    }
+
+                    Uses.replace(function, replaced, block.instructions[i])
+                    OwnUpcasts.remove(structDestroy, block)
+                    if !OwnUpcasts.isUsed(function, found) {
+                        i -= OwnUpcasts.drop(found, block, i)
+                    }
+                }
+
+                i += 1
+            }
+        }
+    }
+
+    /// Whether any instruction of the function uses the value.
+    static fn isUsed(_ function: SilFunction, _ value: SilValue) -> Bool {
+        return function.blocks.contains(where: { b in
+            b.instructions.contains(where: { u in u.operands.contains(value) })
+        })
+    }
+
+    /// The C#'s List.Remove: the instruction, gone from the block.
+    static fn remove(_ instruction: SilInstruction, _ block: SilBlock) {
+        if let at = block.instructions.firstIndex(of: instruction) {
+            _ = block.instructions.remove(at: at)
+        }
+    }
+
+    /// Removes an instruction nothing uses any more; 1 when it came before
+    /// 'at' in the block, which moves the instructions after it back.
+    static fn drop(_ unused: SilInstruction, _ block: SilBlock, _ at: Int) -> Int {
+        let owner = unused.block!
+        let index = owner.instructions.firstIndex(of: unused) ?? -1
+        _ = owner.instructions.remove(at: index)
+        return owner == block && index < at ? 1 : 0
+    }
+
+    /// The source's destroy after the copy at 'at', with no use between of
+    /// it or of anything borrowed from it; and no use of it anywhere else
+    /// after.
+    static fn destroyAfter(_ block: SilBlock, _ at: Int, _ source: SilValue) -> DestroyValueInst? {
+        var k = at + 1
+        while k < block.instructions.count {
+            let instruction = block.instructions[k]
+            if let destroy = instruction as? DestroyValueInst, !destroy.uncounted, destroy.value == source {
+                return destroy
+            }
+
+            if instruction.operands.contains(where: { OwnUpcasts.dependsOn($0, source) }) {
+                return none
+            }
+
+            k += 1
+        }
+
+        return none
+    }
+
+    /// True when the value is the source, or is borrowed from it through casts, fields and projections.
+    static fn dependsOn(_ value: SilValue, _ source: SilValue) -> Bool {
+        var current = value
+        for _ in 0..<32 {
+            if current == source {
+                return true
+            }
+
+            guard let instruction = current as? SilInstruction, instruction.operands.count > 0, SilVerifier.ownershipOf(current) != .Owned else {
+                return false
+            }
+
+            current = instruction.operands[0]
+        }
+
+        return true
+    }
+}

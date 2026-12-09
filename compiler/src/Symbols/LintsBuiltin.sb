@@ -1,0 +1,725 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Lints/BuiltinLints.cs: what one walk over a body finds
+// (BodyFacts), and the lints of locals, parameters, imports and results.
+//
+// The C#'s identity sets of symbols are Sets here: a symbol is equal only
+// to itself (Symbol.sb).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+/// How a local came to be: what a lint may say about it depends on it.
+enum LocalOrigin {
+    /// 'let x = …' or 'var x = …'.
+    Declaration
+
+    /// A name in a destructuring 'let (a, b) = …'.
+    Destructuring
+
+    /// 'if let x = …', 'guard let', 'while let'.
+    Condition
+
+    /// 'for x in …'.
+    Loop
+
+    /// A binding in a match arm or a catch.
+    Pattern
+}
+
+/// One walk over a bound body: the locals it declares, and which locals and
+/// parameters it reads and which locals it may change.
+///
+/// "Read" is any use but being assigned to: 'x = 1' does not read 'x', 'x
+/// += 1' does. "Changed" is conservative — an assignment to it or into it
+/// ('p.x = 1', 'xs[0] = 1'), a mutating method called on it, a reference
+/// taken to it — so that a 'var' reported as never changed always compiles
+/// as a 'let'.
+final class BodyFacts {
+    var declared: (local: LocalSymbol, origin: LocalOrigin)[>..] = []
+    var read: Set<Symbol> = Set<Symbol>()
+    var changed: Set<Symbol> = Set<Symbol>()
+
+    /// The names written in the body's code that is not compiled: the
+    /// branches of an '#if' not taken. What another platform or profile
+    /// reads or changes there is neither unused nor unchanged.
+    var inactiveNames: Set<String> = Set<String>()
+
+    /// Local functions in the body, whose parameters are the body's to check
+    /// too.
+    var localFunctions: FunctionSymbol[>..] = []
+
+    init() { }
+
+    static fn of(_ context: LintContext, _ body: BoundBlock) -> BodyFacts {
+        if let cached = context.facts[body] {
+            return cached
+        }
+
+        let facts = BodyFacts()
+        facts.walk(body, .Pattern)
+        facts.changedThroughArguments(context, body.syntax)
+        facts.inactiveNames = BodyFacts.namesInInactiveCode(body.syntax)
+        context.facts[body] = facts
+        return facts
+    }
+
+    fn walk(_ node: BoundNode, _ patternOrigin: LocalOrigin) {
+        if let declaration = node as? BoundLocalDeclaration {
+            declared.append((local: declaration.local, origin: .Declaration))
+        } else if let declaration = node as? BoundPatternDeclaration {
+            walk(declaration.initializer, patternOrigin)
+            walk(declaration.pattern, .Destructuring)
+            return
+        } else if let loop = node as? BoundForEach, let element = loop.element {
+            declared.append((local: element, origin: .Loop))
+        } else if let binding = node as? BoundConditionBinding {
+            if let bound = binding.local {
+                declared.append((local: bound, origin: .Condition))
+            }
+
+            walk(binding.source, patternOrigin)
+            if let conditionPattern = binding.pattern {
+                walk(conditionPattern, .Condition)
+            }
+
+            return
+        } else if let pattern = node as? BoundBindingPattern {
+            declared.append((local: pattern.local, origin: patternOrigin))
+        } else if let access = node as? BoundLocalAccess {
+            read.insert(access.local)
+        } else if let access = node as? BoundParameterAccess {
+            read.insert(access.parameter)
+        } else if let assignment = node as? BoundAssignment {
+            // Assigned to is not read; assigned into ('p.x = 1') reads the
+            // rest of the path.
+            if let owner = BodyFacts.baseBinding(assignment.target) {
+                changed.insert(owner)
+            }
+
+            if !(assignment.target is BoundLocalAccess) && !(assignment.target is BoundParameterAccess) {
+                walk(assignment.target, patternOrigin)
+            }
+
+            walk(assignment.value, patternOrigin)
+            return
+        } else if let call = node as? BoundCall {
+            if call.function.isMutating, let receiver = call.receiver, let mutated = BodyFacts.baseBinding(receiver) {
+                changed.insert(mutated)
+            }
+
+            // An 'inout' or 'out' argument is written by the callee.
+            var i = 0
+            while i < call.arguments.count && i < call.function.parameters.count {
+                let modifier = call.function.parameters[i].modifier
+                if modifier == .InOut || modifier == .Out {
+                    var argument = call.arguments[i]
+                    if let address = argument as? BoundUnaryOperator, address.operatorKind == .AddressOf {
+                        argument = address.operand
+                    }
+
+                    if let written = BodyFacts.baseBinding(argument) {
+                        changed.insert(written)
+                    }
+                }
+
+                i += 1
+            }
+        } else if let address = node as? BoundUnaryOperator, address.operatorKind == .AddressOf {
+            if let referenced = BodyFacts.baseBinding(address.operand) {
+                changed.insert(referenced)
+            }
+        } else if let conversion = node as? BoundConversion, conversion.conversionKind == .Reference {
+            if let referenced = BodyFacts.baseBinding(conversion.operand) {
+                changed.insert(referenced)
+            }
+        } else if let closure = node as? BoundClosure {
+            for capture in closure.captures {
+                read.insert(capture.symbol)
+            }
+        } else if let local = node as? BoundLocalFunction {
+            localFunctions.append(local.symbol)
+        }
+
+        for child in node.children {
+            walk(child, patternOrigin)
+        }
+    }
+
+    /// 'f(&x)' and 'f(out x)' change 'x', however the binder spelled them.
+    fn changedThroughArguments(_ context: LintContext, _ body: SyntaxNode) {
+        for node in body.descendantNodes() {
+            guard let argument = ArgumentSyntax.cast(node), let modifier = argument.modifierToken, modifier.kind != SableKind.MoveKeyword.raw else {
+                continue
+            }
+
+            var expression: SyntaxNode? = argument.expression.node
+            while let current = expression {
+                if let local = context.model.getSymbolOf(current) as? LocalSymbol {
+                    changed.insert(local)
+                    break
+                }
+
+                if let member = MemberAccessExpressionSyntax.cast(current) {
+                    expression = member.expression.node
+                } else if let element = ElementAccessExpressionSyntax.cast(current) {
+                    expression = element.expression.node
+                } else {
+                    expression = none
+                }
+            }
+        }
+    }
+
+    /// The binding a place ultimately belongs to: 'x' for 'x.a[1].b'.
+    static fn baseBinding(_ expression: BoundExpression) -> Symbol? {
+        if let local = expression as? BoundLocalAccess {
+            return local.local
+        }
+
+        if let parameter = expression as? BoundParameterAccess {
+            return parameter.parameter
+        }
+
+        if let field = expression as? BoundFieldAccess {
+            if let receiver = field.receiver {
+                return BodyFacts.baseBinding(receiver)
+            }
+
+            return none
+        }
+
+        if let index = expression as? BoundIndexAccess {
+            return BodyFacts.baseBinding(index.receiver)
+        }
+
+        if let tuple = expression as? BoundTupleElementAccess {
+            return BodyFacts.baseBinding(tuple.receiver)
+        }
+
+        if let conversion = expression as? BoundConversion {
+            return BodyFacts.baseBinding(conversion.operand)
+        }
+
+        if let call = expression as? BoundCall, call.function.functionKind == .Subscript, let receiver = call.receiver {
+            return BodyFacts.baseBinding(receiver)
+        }
+
+        return none
+    }
+
+    /// The names in a node's code that is not compiled. A word of a comment
+    /// or a string there counts too, as an interpolation's would have to.
+    static fn namesInInactiveCode(_ node: SyntaxNode) -> Set<String> {
+        var names = Set<String>()
+        for token in node.descendantTokens() {
+            BodyFacts.addNames(token.leadingTrivia, &names)
+            BodyFacts.addNames(token.trailingTrivia, &names)
+        }
+
+        return names
+    }
+
+    static fn addNames(_ list: SyntaxTrivia[>..], _ names: inout Set<String>) {
+        for trivia in list {
+            if trivia.kind != SableKind.DisabledTextTrivia.raw {
+                continue
+            }
+
+            var name = TextBuilder()
+            var length = 0
+            for c in trivia.text {
+                if c.isLetter || c.generalCategory == .DecimalNumber || c == '_' {
+                    name.append(c)
+                    length += 1
+                } else if length > 0 {
+                    names.insert(name.build())
+                    name = TextBuilder()
+                    length = 0
+                }
+            }
+
+            if length > 0 {
+                names.insert(name.build())
+            }
+        }
+    }
+
+    /// A '$' name is the compiler's own, as the element of 'for _ in xs' is.
+    static fn ignored(_ name: String) -> Bool {
+        return name.hasPrefix("_") || name.hasPrefix("$")
+    }
+
+    /// The identifier that names a binding in its declaration, if it is
+    /// written there.
+    static fn nameToken(_ declaration: SyntaxNode, _ name: String) -> SyntaxToken? {
+        for token in declaration.descendantTokens() {
+            if token.kind == SableKind.IdentifierToken.raw && token.text == name {
+                return token
+            }
+        }
+
+        return none
+    }
+
+    /// The node, then each node around it.
+    static fn ancestorsAndSelf(_ node: SyntaxNode?) -> SyntaxNode[>..] {
+        var found: SyntaxNode[>..] = []
+        var at = node
+        while let current = at {
+            found.append(current)
+            at = current.parent
+        }
+
+        return found
+    }
+}
+
+/// 'unused_local': a binding nothing reads.
+final class UnusedLocalLint: Lint {
+    init() { }
+
+    public override var name: String => "unused_local"
+    public override var code: ErrorCode => .LNT_UnusedLocal
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "a local binding that is never read; name it '_' or start it with '_' if that is meant"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            let facts = BodyFacts.of(context, body.body)
+            for (local, origin) in facts.declared {
+                let declarations = local.declarations
+                if BodyFacts.ignored(local.name) || facts.read.contains(local) || facts.inactiveNames.contains(local.name) || declarations.isEmpty {
+                    continue
+                }
+
+                let what = match origin {
+                    case .Loop                                => "loop variable"
+                    case .Condition, .Pattern, .Destructuring => "binding"
+                    default                                   => local.isMutable ? "variable" : "constant"
+                }
+
+                let message = "\(what) '\(local.name)' is never read; use '_' for a value nobody needs"
+                if let name = BodyFacts.nameToken(declarations[0], local.name) {
+                    context.report(declarations[0], message, LintContext.fix("Prefix '\(local.name)' with '_'", [TextChange(TextSpan(start: name.span.start, length: 0), "_")]))
+                } else {
+                    context.report(declarations[0], message)
+                }
+            }
+        }
+    }
+}
+
+/// 'unused_parameter': a parameter a body never reads, where the signature
+/// is the function's own choice.
+final class UnusedParameterLint: Lint {
+    init() { }
+
+    public override var name: String => "unused_parameter"
+    public override var code: ErrorCode => .LNT_UnusedParameter
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "a parameter the body never reads, outside an override or a protocol's requirement"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            guard let function = body.function else {
+                continue
+            }
+
+            let facts = BodyFacts.of(context, body.body)
+            var candidates: FunctionSymbol[>..] = [function]
+            candidates.append(contentsOf: facts.localFunctions)
+            for candidate in candidates {
+                if UnusedParameterLint.signatureIsDictated(candidate) {
+                    continue
+                }
+
+                for parameter in candidate.parameters {
+                    // 'of type: T.Type' says what 'T' is, which is its use.
+                    if parameter.type is MetatypeTypeSymbol {
+                        continue
+                    }
+
+                    let declarations = parameter.declarations
+                    if BodyFacts.ignored(parameter.name) || facts.read.contains(parameter) || facts.inactiveNames.contains(parameter.name) || declarations.count != 1 {
+                        continue
+                    }
+
+                    guard let syntax = ParameterSyntax.cast(declarations[0]) else {
+                        continue
+                    }
+
+                    // Callers write the label, so it stays: a parameter whose
+                    // name is its label keeps that name as the label.
+                    let identifier = syntax.identifier
+                    let renamed = "_" + identifier.text
+                    var keepsLabel = true
+                    if let label = syntax.label, !label.isMissing {
+                        keepsLabel = false
+                    }
+
+                    let fix = keepsLabel
+                        ? LintContext.fix("Name the parameter '\(renamed)', keeping its label", [TextChange(identifier.span, "\(identifier.text) \(renamed)")])
+                        : LintContext.fix("Name the parameter '\(renamed)'", [TextChange(identifier.span, renamed)])
+                    context.report(syntax.node, "parameter '\(parameter.name)' is never read; name it '_\(parameter.name)' if the signature needs it", fix)
+                }
+            }
+        }
+    }
+
+    /// A signature the function does not choose: an accessor's, an
+    /// override's, an entry point's, or one that may satisfy a protocol's
+    /// requirement of that name.
+    static fn signatureIsDictated(_ function: FunctionSymbol) -> Bool {
+        if function.functionKind == .Accessor || function.functionKind == .Deinitializer || function.isOverride || function.isAbstract || function.name == "main" {
+            return true
+        }
+
+        var owner: NamedTypeSymbol? = none
+        if let extended = function.containingSymbol as? ExtensionSymbol {
+            owner = extended.extendedType
+        } else if let type = function.containingSymbol as? NamedTypeSymbol {
+            owner = type
+        }
+
+        guard let type = owner else {
+            return false
+        }
+
+        if type.typeKind == .Protocol {
+            return true
+        }
+
+        var seen = Set<Symbol>()
+        var pending: NamedTypeSymbol[>..] = []
+        for base in type.baseTypes {
+            if let named = base as? NamedTypeSymbol {
+                pending.append(named)
+            }
+        }
+
+        for conformance in type.derivedConformances {
+            pending.append(conformance)
+        }
+
+        while !pending.isEmpty {
+            let supertype = pending.removeLast()
+            let definition = supertype.originalDefinition
+            if seen.contains(definition) {
+                continue
+            }
+
+            seen.insert(definition)
+            // A protocol's requirement, or a base class's method an override
+            // would replace.
+            if !definition.members(named: function.name).isEmpty {
+                return true
+            }
+
+            for further in definition.baseTypes {
+                if let named = further as? NamedTypeSymbol {
+                    pending.append(named)
+                }
+            }
+        }
+
+        return false
+    }
+}
+
+/// 'unused_import': an import nothing in the file, or in its doc examples,
+/// names anything from.
+final class UnusedImportLint: Lint {
+    init() { }
+
+    public override var name: String => "unused_import"
+    public override var code: ErrorCode => .LNT_UnusedImport
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "an import from which the file uses nothing"
+
+    public override fn check(_ context: LintContext) {
+        guard let unit = CompilationUnitSyntax.cast(context.tree.root), unit.imports.count > 0 else {
+            return
+        }
+
+        // Every name the file writes, outside its module and import lines,
+        // and in the code not compiled for this target and profile.
+        var written = BodyFacts.namesInInactiveCode(unit.node)
+        for token in unit.node.descendantTokens() {
+            var inImport = false
+            var at = token.parent
+            while let node = at {
+                if ImportDeclarationSyntax.cast(node) != none || ModuleDeclarationSyntax.cast(node) != none {
+                    inImport = true
+                    break
+                }
+
+                at = node.parent
+            }
+
+            if !inImport {
+                written.insert(token.text)
+            }
+        }
+
+        // And every name its doc examples write, which are compiled with
+        // the file's imports.
+        for example in DocExampleBlocks.codes(in: context.tree.text) {
+            let (tokens, _) = Lexer.tokenize(example, ParseOptions.host)
+            for token in tokens {
+                written.insert(token.text)
+            }
+        }
+
+        for declaration in unit.imports {
+            guard let imported = context.compilation.getModule(declaration.name.node.text.trimmed()) else {
+                continue
+            }
+
+            var used = false
+            for name in UnusedImportLint.namesFrom(context.compilation, imported) {
+                if written.contains(name) {
+                    used = true
+                    break
+                }
+            }
+
+            if used {
+                continue
+            }
+
+            let message = "nothing from '\(imported.name)' is used here"
+            if var lines = context.wholeLinesOf(declaration.node) {
+                // The last import between blank lines takes one of them with
+                // it.
+                let text = context.tree.text.utf8
+                if lines.end < text.count && text[lines.end] == 0x0A && lines.start >= 2 && text[lines.start - 1] == 0x0A && text[lines.start - 2] == 0x0A {
+                    lines = TextSpan(from: lines.start, to: lines.end + 1)
+                }
+
+                context.report(declaration.node, message, LintContext.fix("Remove the import", [TextChange(lines, "")]))
+            } else {
+                context.report(declaration.node, message)
+            }
+        }
+    }
+
+    /// What a file could name from a module: its declarations, the members
+    /// its extensions add to other modules' types, and its operators.
+    static fn namesFrom(_ compilation: Compilation, _ imported: ModuleSymbol) -> Set<String> {
+        var names = Set<String>()
+        for member in imported.members {
+            names.insert(member.name)
+        }
+
+        for other in compilation.modules {
+            for found in other.members {
+                guard let type = found as? NamedTypeSymbol else {
+                    continue
+                }
+
+                if let owner = type.containingModule, owner === imported {
+                    continue
+                }
+
+                for member in type.members {
+                    let declarations = member.declarations
+                    if !declarations.isEmpty, let scope = compilation.fileScopeOf(declarations[0]), scope.moduleSymbol === imported {
+                        names.insert(member.name)
+                    }
+                }
+            }
+        }
+
+        for found in imported.members {
+            guard let type = found as? NamedTypeSymbol else {
+                continue
+            }
+
+            for member in type.members {
+                if let function = member as? FunctionSymbol, function.functionKind == .Operator {
+                    names.insert(function.name)
+                }
+            }
+        }
+
+        return names
+    }
+}
+
+/// 'var_never_mutated': a 'var' that could be a 'let'.
+final class VarNeverMutatedLint: Lint {
+    init() { }
+
+    public override var name: String => "var_never_mutated"
+    public override var code: ErrorCode => .LNT_VarNeverMutated
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "a 'var' that is never changed after its initial value, and could be a 'let'"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            let facts = BodyFacts.of(context, body.body)
+            for (local, origin) in facts.declared {
+                if origin != .Declaration || !local.isMutable || facts.changed.contains(local) || facts.inactiveNames.contains(local.name) || BodyFacts.ignored(local.name) {
+                    continue
+                }
+
+                // A 'var' declared without a value is assigned later, which a
+                // 'let' allows only once; leave it.
+                let declarations = local.declarations
+                if declarations.count != 1 {
+                    continue
+                }
+
+                let declarator = declarations[0]
+                var found: LocalDeclarationStatementSyntax? = none
+                for node in BodyFacts.ancestorsAndSelf(declarator) {
+                    if let statement = LocalDeclarationStatementSyntax.cast(node) {
+                        found = statement
+                        break
+                    }
+                }
+
+                guard let statement = found, statement.declarator.initializer != none else {
+                    continue
+                }
+
+                let keyword = statement.letOrVarKeyword
+                context.report(keyword.parent ?? declarator, "'\(local.name)' is never changed; declare it with 'let'",
+                    LintContext.fix("Declare it with 'let'", [TextChange(keyword.span, "let")]))
+            }
+        }
+    }
+}
+
+/// 'shadowed_parameter': a 'let' or 'var' that hides a parameter of the
+/// same name.
+final class ShadowedParameterLint: Lint {
+    init() { }
+
+    public override var name: String => "shadowed_parameter"
+    public override var code: ErrorCode => .LNT_ShadowedParameter
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "a local declaration that hides a parameter; 'if let x = x' is not one"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            guard let function = body.function else {
+                continue
+            }
+
+            var parameters = Set<String>()
+            for parameter in function.parameters {
+                parameters.insert(parameter.name)
+            }
+
+            for (local, origin) in BodyFacts.of(context, body.body).declared {
+                let declarations = local.declarations
+                if (origin == .Declaration || origin == .Destructuring) && parameters.contains(local.name) && !BodyFacts.ignored(local.name) && !declarations.isEmpty {
+                    context.report(declarations[0], "'\(local.name)' hides the parameter of that name")
+                }
+            }
+        }
+    }
+}
+
+/// 'unused_result': a call whose result is left unused, as a statement of
+/// its own, where the function does not say that is fine with
+/// '@discardable'.
+final class UnusedResultLint: Lint {
+    init() { }
+
+    public override var name: String => "unused_result"
+    public override var code: ErrorCode => .LNT_UnusedResult
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "a call's result left unused, where the function is not '@discardable'; write '_ = f()' if that is meant"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            UnusedResultLint.walk(context, body.body)
+        }
+    }
+
+    static fn walk(_ context: LintContext, _ node: BoundNode) {
+        if let statement = node as? BoundExpressionStatement {
+            // 'try f()' and 'try? f()' discard what f gives as much as 'f()'
+            // does.
+            var expression = statement.expression
+            while let attempt = expression as? BoundTry {
+                expression = attempt.expression
+            }
+
+            if let call = expression as? BoundCall, UnusedResultLint.discards(context.compilation, call) {
+                let name = call.function.name
+                context.report(call.syntax, "the result of '\(name)' is unused; write '_ = ...' if that is meant, or mark '\(name)' '@discardable'",
+                    LintContext.fix("Drop the result with '_ ='", [TextChange(TextSpan(start: node.syntax.span.start, length: 0), "_ = ")]))
+            }
+        }
+
+        for child in node.children {
+            UnusedResultLint.walk(context, child)
+        }
+    }
+
+    /// Whether leaving the call's result unused loses something: a value,
+    /// from a function that does not say it may be dropped.
+    static fn discards(_ compilation: Compilation, _ call: BoundCall) -> Bool {
+        let type = call.type
+        if type.isError || type.equals(compilation.core.void) || type.equals(compilation.core.never) || call.function.functionKind == .Initializer {
+            return false
+        }
+
+        if let tuple = type as? TupleTypeSymbol, tuple.elementTypes.isEmpty {
+            return false
+        }
+
+        let declarations = call.function.declarations
+        if declarations.isEmpty {
+            return true
+        }
+
+        for attribute in Compilation.attributesOf(declarations[0]) {
+            if Compilation.attributeName(attribute) == "discardable" {
+                return false
+            }
+        }
+
+        return true
+    }
+}
+
+/// 'let_discard': 'let _ = f()', which '_ = f()' says as well.
+final class LetDiscardLint: Lint {
+    init() { }
+
+    public override var name: String => "let_discard"
+    public override var code: ErrorCode => .LNT_LetDiscard
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "'let _ = f()', which declares nothing; write '_ = f()'"
+
+    public override fn check(_ context: LintContext) {
+        for node in context.tree.root.descendantNodes() {
+            guard let statement = LocalDeclarationStatementSyntax.cast(node) else {
+                continue
+            }
+
+            // 'async let _' starts a child task, 'using' closes what it is
+            // given at the end of the scope, and a type says what the value
+            // is made as.
+            let declarator = statement.declarator
+            if statement.asyncKeyword != none || statement.usingKeyword != none || declarator.typeAnnotation != none || declarator.initializer == none {
+                continue
+            }
+
+            guard let wildcard = WildcardPatternSyntax.cast(declarator.pattern.node) else {
+                continue
+            }
+
+            let keyword = statement.letOrVarKeyword
+            context.report(wildcard.node, "'\(keyword.text)' declares nothing here; write '_ = ...'",
+                LintContext.fix("Discard with '_ ='", [TextChange(TextSpan(from: keyword.span.start, to: wildcard.node.span.start), "")]))
+        }
+    }
+}

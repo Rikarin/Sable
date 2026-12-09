@@ -1,0 +1,998 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/LibrarySymbols.cs: the declarations of a library's
+// files as an interface has them (docs/05 §5.4, #182): its modules' bound
+// symbols (SymbolWriter, SymbolReader), and what a compilation needs
+// besides to take them in place of declaring the files — where each is
+// declared, the accessors of its properties and subscripts, its array
+// extensions and derived members. A compilation made with them
+// (Compilation(trees, options, libraries:)) parses, declares and binds none
+// of the library's files until something asks for what only a file says: a
+// body it lowers, a default argument, a place to point at.
+//
+// The bytes are the C#'s: a place in a file is written as the C# has it, in
+// UTF-16 units, and a node's kind as the C#'s number (SyntaxKindNumbers).
+//
+// A library compiled against others — a registry or git dependency — has
+// symbols of its own files alone, naming the others' declarations, which a
+// compilation reads first (of(compilation, trees)).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Crypto
+import Sable.IO
+import Sable.Syntax
+import Sable.Text
+
+/// Where a compilation given no library symbols gets the library's
+/// declarations (LibrarySymbolsMode).
+public enum LibrarySymbolsMode {
+    /// From the symbols it is given, or else its source.
+    Given
+
+    /// From symbols, made in the process where none are given.
+    Interface
+
+    /// From its source: no symbols are given or used.
+    Source
+}
+
+/// What an accessor is: code of its own, or a protocol's requirement.
+enum AccessorKind: U8 {
+    Unused
+    Declared
+    Requirement
+}
+
+/// What a reference to a declaration is: of the library's table, or another
+/// library's type or a member of one.
+enum ReferenceTag: U8 {
+    Table
+    Type
+    Member
+}
+
+/// The library has something its symbols do not hold.
+struct NotHeld: Error {
+    let message: String
+
+    init(_ message: String) {
+        self.message = message
+    }
+
+    fn description() -> String {
+        return message
+    }
+}
+
+/// A file's offsets in UTF-16 units, which the C# counts in, from the
+/// port's UTF-8 byte offsets and back.
+final class Utf16Offsets {
+    let ascii: Bool
+    var toUtf16: Int[>..] = []
+    var toUtf8: Int[>..] = []
+
+    init(_ text: String) {
+        ascii = text.isAscii
+        if ascii {
+            return
+        }
+
+        let bytes = text.utf8Bytes()
+        var units = 0
+        toUtf16.reserveCapacity(bytes.count + 1)
+        var k = 0
+        while k < bytes.count {
+            let b = Int(bytes[k])
+            let width = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4
+            for _ in 0..<width {
+                toUtf16.append(units)
+                toUtf8.append(-1)
+            }
+
+            k += width
+            units += width == 4 ? 2 : 1
+        }
+
+        toUtf16.append(units)
+        // Back: the byte each unit starts at.
+        toUtf8 = []
+        for _ in 0...units {
+            toUtf8.append(-1)
+        }
+
+        var at = toUtf16.count - 1
+        while at >= 0 {
+            toUtf8[toUtf16[at]] = at
+            at -= 1
+        }
+    }
+
+    fn utf16(_ offset: Int) -> Int {
+        return ascii || offset >= toUtf16.count ? offset : toUtf16[offset]
+    }
+
+    fn utf8(_ offset: Int) -> Int {
+        return ascii || offset >= toUtf8.count || toUtf8[offset] < 0 ? offset : toUtf8[offset]
+    }
+}
+
+public final class LibrarySymbols {
+    /// The format's version: bump when what is written, or what it means,
+    /// changes.
+    static let version: Int = 2
+
+    let symbols: U8[>..]
+    let facts: U8[>..]
+
+    /// The library's files, in the order a compilation has them: last, the
+    /// core's at the end.
+    public let trees: SourceFile[>..]
+
+    /// The modules the files declare.
+    public let modules: String[>..]
+
+    init(_ trees: SourceFile[>..], _ symbols: U8[>..], _ facts: U8[>..]) {
+        self.trees = trees
+        self.symbols = symbols
+        self.facts = facts
+        var names: String[>..] = []
+        for tree in trees {
+            if let name = tree.moduleName, !names.contains(name) {
+                names.append(name)
+            }
+        }
+
+        modules = names
+    }
+
+    /// How compilations get the library's declarations: from the symbols
+    /// they are given, or else its source, the default; with
+    /// SABLE_LIBRARY_SYMBOLS=interface, from symbols made in the process when
+    /// none are given (forced); with SABLE_LIBRARY_SYMBOLS=source, from its
+    /// source whatever they are given, as with a library read from a
+    /// checkout (LibrarySource).
+    public static var mode: LibrarySymbolsMode {
+        get {
+            if LibrarySource.root() != none {
+                return .Source
+            }
+
+            let value = Environment.variable("SABLE_LIBRARY_SYMBOLS")
+            return value == "source" ? .Source : value == "interface" ? .Interface : .Given
+        }
+    }
+
+    // =========================================================================
+    // Making
+    // =========================================================================
+
+    /// The symbols of the standard library, 'library' — the core's files
+    /// come with it — declared from its source; none when it does not
+    /// declare cleanly, or has what they do not hold.
+    public static fn of(_ library: SourceFile[>..], _ options: ParseOptions) -> LibrarySymbols? {
+        let compilation = Compilation(library, options)
+        return LibrarySymbols.of(compilation, compilation.syntaxTrees, standard: true)
+    }
+
+    /// With LibrarySymbolsMode.Interface, the symbols of the standard
+    /// library's files among 'trees', made now; none when the program brings
+    /// a file of the library's own. The C# makes them once per process, which
+    /// keeps the library's trees; the port's are a compilation's own.
+    ///
+    /// None too where the C#'s are not of the program's core files: it
+    /// makes them with the core parsed for the profile of the library's
+    /// first file beside the core's, and a file that names neither DEBUG nor
+    /// RELEASE is the one parsed for no profile (CoreLibrary.ParseForProfile),
+    /// so a program built for a profile compiles the library from source.
+    static fn forced(_ trees: SourceFile[>..], _ options: ParseOptions) -> LibrarySymbols? {
+        if LibrarySymbols.mode != .Interface {
+            return none
+        }
+
+        var library: SourceFile[>..] = []
+        var target = options
+        var targeted = false
+        var first: SourceFile? = none
+        for tree in trees {
+            let core = tree.path.hasPrefix("lib/Sable.Core/")
+            if !targeted && !core {
+                target = tree.options
+                targeted = true
+            }
+
+            if tree.workspace == "sable" && tree.path.hasPrefix("lib/Sable.") {
+                library.append(tree)
+                if first == none && !core {
+                    first = tree
+                }
+            } else if CoreLibrary.isStandardLibrary(tree.moduleName) {
+                return none
+            }
+        }
+
+        let profiled = target.isDefined("DEBUG") || target.isDefined("RELEASE")
+        if let file = first, profiled && !file.text.contains("DEBUG") && !file.text.contains("RELEASE") {
+            return none
+        }
+
+        return library.isEmpty ? none : LibrarySymbols.of(library, options)
+    }
+
+    /// The symbols of a library that is some of 'compilation''s files: the
+    /// others are the libraries it was compiled against, and may be a
+    /// program compiled with it, whose declarations it never names. What a
+    /// build writes for a dependency it compiles, from the compilation it
+    /// compiles the program with.
+    public static fn of(_ compilation: Compilation, _ library: SourceFile[>..]) -> LibrarySymbols? => LibrarySymbols.of(compilation, library, standard: false)
+
+    static fn of(_ compilation: Compilation, _ trees: SourceFile[>..], standard: Bool) -> LibrarySymbols? {
+        var files = Set<SourceFile>()
+        for tree in trees {
+            files.insert(tree)
+        }
+
+        for diagnostic in compilation.getDiagnostics() {
+            if diagnostic.severity == .Error {
+                return none
+            }
+        }
+
+        if LibrarySymbols.notHeld(compilation, files) != none {
+            return none
+        }
+
+        var names = Set<String>()
+        for tree in trees {
+            if let name = tree.moduleName {
+                names.insert(name)
+            }
+        }
+
+        for tree in compilation.syntaxTrees {
+            if !files.contains(tree), let name = tree.moduleName, names.contains(name) {
+                return none
+            }
+        }
+
+        var modules: ModuleSymbol[>..] = []
+        var mine = Set<Symbol>()
+        for candidate in compilation.modules {
+            if names.contains(candidate.name) {
+                modules.append(candidate)
+                mine.insert(candidate)
+            }
+        }
+
+        var roots: Symbol[>..] = []
+        for root in compilation.extensionRoots() {
+            if standard {
+                roots.append(root)
+                continue
+            }
+
+            let declaring = (root as? ExtensionSymbol).map { $0.declaringModule } ?? root.containingModule
+            if let found = declaring, mine.contains(found) {
+                roots.append(root)
+            }
+        }
+
+        let writer = SymbolWriter(modules, context: compilation.modules, roots: roots)
+        let bytes = writer.writeBinary()
+        do {
+            return LibrarySymbols(trees, bytes, try LibrarySymbols.writeFacts(compilation, trees, writer.table))
+        } catch {
+            return none
+        }
+    }
+
+    /// What of the library's files its symbols do not hold, if anything.
+    static fn notHeld(_ compilation: Compilation, _ files: Set<SourceFile>) -> String? {
+        let mine = { (node: SyntaxNode) -> Bool in
+            guard let tree = compilation.treeOf(node) else {
+                return false
+            }
+
+            return files.contains(tree)
+        }
+
+        for (property, _) in compilation.lazyAccessors {
+            if !property.declarations.isEmpty && mine(property.declarations[0]) {
+                return "the lazy or observed property '\(property.name)'"
+            }
+        }
+
+        for (property, _) in compilation.observedAccessors {
+            if !property.declarations.isEmpty && mine(property.declarations[0]) {
+                return "the lazy or observed property '\(property.name)'"
+            }
+        }
+
+        for (attribute, _) in compilation.userAttributes {
+            if mine(attribute) {
+                return "an attribute of its own"
+            }
+        }
+
+        for (_, attribute) in compilation.inlineLayouts {
+            if mine(attribute.node) {
+                return "an inline layout"
+            }
+        }
+
+        for tree in files {
+            if tree.moduleName == none {
+                return "'\(tree.path)', which declares no module"
+            }
+        }
+
+        for tree in files {
+            if tree.text.contains("comptime") && LibrarySymbols.hasComptime(tree.root) {
+                return "a 'comptime' block, in '\(tree.path)'"
+            }
+        }
+
+        return none
+    }
+
+    static fn hasComptime(_ node: SyntaxNode) -> Bool {
+        return node.descendantTokens().contains(where: { $0.kind == SableKind.ComptimeKeyword.raw })
+    }
+
+    /// 'files' are the library's files of the compilation: what is declared
+    /// in one of the others is not the library's.
+    static fn writeFacts(_ compilation: Compilation, _ files: SourceFile[>..], _ table: Symbol[>..]) throws(NotHeld) -> U8[>..] {
+        let output = BinaryOutput()
+        var trees: Dictionary<SourceFile, Int> = [:]
+        var offsets: Dictionary<SourceFile, Utf16Offsets> = [:]
+        for i in 0..<files.count {
+            trees[files[i]] = i
+        }
+
+        var ids: Dictionary<Symbol, Int> = [:]
+        for i in 0..<table.count {
+            ids[table[i]] = i
+        }
+
+        let offsetsOf = { (tree: SourceFile) -> Utf16Offsets in
+            if let known = offsets[tree] {
+                return known
+            }
+
+            let made = Utf16Offsets(tree.text)
+            offsets[tree] = made
+            return made
+        }
+
+        output.compact(table.count)
+        for symbol in table {
+            let declarations = symbol.declarations
+            if !declarations.isEmpty {
+                let declaration = declarations[0]
+                guard let tree = compilation.treeOf(declaration), let file = trees[tree] else {
+                    throw NotHeld("'\(symbol.name)', of the library's modules but declared outside its files")
+                }
+
+                output.compact(file + 1)
+                LibrarySymbols.writePlace(output, declaration, offsetsOf(tree))
+                output.bool(compilation.getDeclaredSymbol(declaration).map { $0 === symbol } ?? false)
+            } else {
+                output.compact(0)
+            }
+
+            if let function = symbol as? FunctionSymbol {
+                if function.isGenerator || function.hiddenResultType != none || LibrarySymbols.isHidden(function.returnType) {
+                    throw NotHeld("the generator, or function with a hidden result, '\(function.name)'")
+                }
+
+                if function.functionKind == .Subscript {
+                    output.bool(function.hasSetter)
+                    output.bool(function.isExpressionBodied)
+                    try LibrarySymbols.writeAccessors(output, compilation, function, offsetsOf)
+                }
+            } else if let field = symbol as? FieldSymbol {
+                if field.hiddenType != none || LibrarySymbols.isHidden(field.type) {
+                    throw NotHeld("the property of a hidden type '\(field.name)'")
+                }
+
+                if field.isConstant {
+                    var literal = false
+                    if field.declarations.count == 1, let constant = ConstDeclarationSyntax.cast(field.declarations[0]), let file = compilation.treeOf(constant.node) {
+                        literal = compilation.getSemanticModel(file).getMemberModel(constant.node).getFieldInitializer(field) is BoundLiteral
+                    }
+
+                    output.bool(literal)
+                } else {
+                    try LibrarySymbols.writeAccessors(output, compilation, field, offsetsOf)
+                }
+            } else if let aliasDeclared = symbol as? AliasSymbol, aliasDeclared.type is RecursiveUnionTypeSymbol {
+                throw NotHeld("the recursive union '\(aliasDeclared.name)'")
+            }
+        }
+
+        // The library's own: another library's are that library's to write.
+        var carriers: NamedTypeSymbol[>..] = []
+        for carrier in compilation.arrayCarriers {
+            if ids[carrier] != none {
+                carriers.append(carrier)
+            }
+        }
+
+        output.compact(carriers.count)
+        for carrier in carriers {
+            output.compact(ids[carrier]!)
+        }
+
+        var derivations: Derivation[>..] = []
+        for derivation in compilation.derived {
+            if trees[derivation.tree] != none {
+                derivations.append(derivation)
+            }
+        }
+
+        output.compact(derivations.count)
+        for derivation in derivations {
+            guard let function = ids[derivation.function], let type = ids[derivation.type] else {
+                throw NotHeld("a derived member of no declaration of the library's")
+            }
+
+            output.compact(function)
+            output.compact(type)
+            try LibrarySymbols.writeReference(output, ids, derivation.proto)
+            output.byte(Int(derivation.member as U8))
+            output.compact(trees[derivation.tree]!)
+        }
+
+        var inherited: (FunctionSymbol, InheritedInitializer)[>..] = []
+        for (initializer, found) in compilation.inheritedInits {
+            if trees[found.tree] != none {
+                inherited.append((initializer, found))
+            }
+        }
+
+        output.compact(inherited.count)
+        for (initializer, found) in inherited {
+            guard let id = ids[initializer] else {
+                throw NotHeld("an inherited initialiser of no declaration of the library's")
+            }
+
+            output.compact(id)
+            try LibrarySymbols.writeReference(output, ids, found.inherited)
+            output.compact(trees[found.tree]!)
+        }
+
+        var callees: String[>..] = []
+        for name in compilation.autoclosureCallees {
+            callees.append(name)
+        }
+
+        callees.sort(by: { a, b in LibrarySymbols.ordinalLess(a, b) })
+        output.compact(callees.count)
+        for name in callees {
+            output.string(name)
+        }
+
+        return output.bytes
+    }
+
+    static fn isHidden(_ type: TypeSymbol) -> Bool {
+        guard let opaque = type as? OpaqueTypeSymbol else {
+            return false
+        }
+
+        return opaque.origin != none
+    }
+
+    /// A declaration the facts name: by its index in the table, or — one of
+    /// a library this one was compiled against — by its module and path.
+    static fn writeReference(_ output: BinaryOutput, _ ids: Dictionary<Symbol, Int>, _ symbol: Symbol) throws(NotHeld) {
+        if let id = ids[symbol] {
+            output.byte(Int(ReferenceTag.Table as U8))
+            output.compact(id)
+            return
+        }
+
+        if let type = symbol as? NamedTypeSymbol {
+            output.byte(Int(ReferenceTag.Type as U8))
+            try LibrarySymbols.writePath(output, type)
+            return
+        }
+
+        if let member = symbol as? FunctionSymbol, let owner = member.containingSymbol as? NamedTypeSymbol {
+            let members = owner.originalDefinition.members
+            for index in 0..<members.count {
+                if members[index] === member {
+                    output.byte(Int(ReferenceTag.Member as U8))
+                    try LibrarySymbols.writePath(output, owner.originalDefinition)
+                    output.compact(index)
+                    return
+                }
+            }
+        }
+
+        throw NotHeld("'\(symbol.name)', another library's, which the library's facts name")
+    }
+
+    static fn writePath(_ output: BinaryOutput, _ type: NamedTypeSymbol) throws(NotHeld) {
+        var names: String[>..] = []
+        var at: Symbol? = type.originalDefinition
+        while let named = at as? NamedTypeSymbol {
+            names.append(named.name)
+            at = named.containingSymbol
+        }
+
+        guard let unit = at as? ModuleSymbol else {
+            throw NotHeld("'\(type.name)', another library's type in no module, which the library's facts name")
+        }
+
+        output.string(unit.name)
+        output.compact(names.count)
+        var k = names.count - 1
+        while k >= 0 {
+            output.string(names[k])
+            k -= 1
+        }
+    }
+
+    static fn readReference(_ input: BinaryInput, _ compilation: Compilation, _ table: Symbol[>..]) throws(SymbolsUnreadable) -> Symbol {
+        let tag = try input.byte()
+        if tag == Int(ReferenceTag.Table as U8) {
+            let id = try input.compact()
+            if id < 0 || id >= table.count {
+                throw SymbolsUnreadable("a reference past the table")
+            }
+
+            return table[id]
+        }
+
+        if tag == Int(ReferenceTag.Type as U8) {
+            return try LibrarySymbols.readPath(input, compilation)
+        }
+
+        if tag == Int(ReferenceTag.Member as U8) {
+            let owner = try LibrarySymbols.readPath(input, compilation)
+            let index = try input.compact()
+            if index < 0 || index >= owner.members.count {
+                throw SymbolsUnreadable("a member past its type's")
+            }
+
+            return owner.members[index]
+        }
+
+        throw SymbolsUnreadable("not a reference")
+    }
+
+    static fn readPath(_ input: BinaryInput, _ compilation: Compilation) throws(SymbolsUnreadable) -> NamedTypeSymbol {
+        let moduleName = try input.string()
+        guard let unit = compilation.getModule(moduleName) else {
+            throw SymbolsUnreadable("no module '\(moduleName)' to find a declaration in")
+        }
+
+        var members = unit.members
+        var type: NamedTypeSymbol? = none
+        var count = try input.compact()
+        while count > 0 {
+            let typeName = try input.string()
+            type = none
+            for member in members {
+                if let named = member as? NamedTypeSymbol, named.name == typeName {
+                    type = named
+                    break
+                }
+            }
+
+            guard let found = type else {
+                throw SymbolsUnreadable("no type '\(typeName)' in '\(moduleName)'")
+            }
+
+            members = found.members
+            count -= 1
+        }
+
+        guard let found = type else {
+            throw SymbolsUnreadable("a reference to a module, not a type")
+        }
+
+        return found
+    }
+
+    static fn writePlace(_ output: BinaryOutput, _ node: SyntaxNode, _ offsets: Utf16Offsets) {
+        let start = offsets.utf16(node.span.start)
+        output.compact(start)
+        output.compact(offsets.utf16(node.span.start + node.span.length) - start)
+        output.compact(SyntaxKindNumbers.of(node.kind))
+    }
+
+    /// A property's or a subscript's accessors, in the order written.
+    static fn writeAccessors(_ output: BinaryOutput, _ compilation: Compilation, _ owner: Symbol, _ offsetsOf: (SourceFile) -> Utf16Offsets) throws(NotHeld) {
+        // A backing field is declared where its property is: the accessors are the property's.
+        var accessors: AccessorSyntax[>..] = []
+        let declarations = owner.declarations
+        if !declarations.isEmpty, let declared = compilation.getDeclaredSymbol(declarations[0]), declared === owner {
+            let declaration = declarations[0]
+            if let field = FieldDeclarationSyntax.cast(declaration), let list = field.accessors {
+                for accessor in list.accessors {
+                    accessors.append(accessor)
+                }
+            } else if let subscriptDeclaration = SubscriptDeclarationSyntax.cast(declaration), subscriptDeclaration.expressionBody == none, let list = subscriptDeclaration.accessors {
+                for accessor in list.accessors {
+                    accessors.append(accessor)
+                }
+            }
+        }
+
+        var found: (syntax: AccessorSyntax, declared: FunctionSymbol?, requirement: FunctionSymbol?)[>..] = []
+        var tree: SourceFile? = none
+        if !accessors.isEmpty {
+            tree = compilation.treeOf(accessors[0].node)
+            let model = compilation.getSemanticModel(tree!)
+            for accessor in accessors {
+                let declared = model.getAccessorDeclaration(accessor)
+                let requirement = model.getRequirementAccessor(accessor)
+                if declared != none || requirement != none {
+                    found.append((syntax: accessor, declared: declared, requirement: requirement))
+                }
+            }
+        }
+
+        output.compact(found.count)
+        for (syntax, declared, requirement) in found {
+            let accessorFunction = declared ?? requirement!
+            if accessorFunction.isGenerator {
+                throw NotHeld("the generator '\(owner.name)'")
+            }
+
+            output.byte(Int((declared != none ? AccessorKind.Declared : AccessorKind.Requirement) as U8))
+            LibrarySymbols.writePlace(output, syntax.node, offsetsOf(tree!))
+            output.string(accessorFunction.name)
+            output.bool(accessorFunction.isAsync)
+            output.bool(accessorFunction.hasBody)
+            output.bool(accessorFunction.isNonisolated)
+            let keepsValue = accessorFunction.isMutating && (!SemanticModel.isModify(accessorFunction) || SemanticModel.isYieldingModify(accessorFunction))
+            output.string(keepsValue ? accessorFunction.parameters[accessorFunction.parameters.count - 1].name : "")
+            output.compact(accessorFunction.attributes.count)
+            for attribute in accessorFunction.attributes {
+                output.string(attribute.name)
+                output.bool(attribute.argumentList != none)
+                output.string(attribute.argumentList ?? "")
+                output.bool(attribute.fromExtension)
+            }
+        }
+    }
+
+    // =========================================================================
+    // The file
+    // =========================================================================
+
+    /// The symbols as bytes, which read reads back for the same files.
+    public fn write() -> U8[>..] {
+        let output = BinaryOutput()
+        output.int(LibrarySymbols.version)
+        output.int(SymbolWriter.version)
+        output.int(trees.count)
+        for tree in trees {
+            output.string(tree.path)
+        }
+
+        output.int(symbols.count)
+        output.append(symbols)
+        output.int(facts.count)
+        output.append(facts)
+        let digest = HashAlgorithm.Sha256.digest(of: output.bytes).bytes
+        for b in digest {
+            output.bytes.append(b)
+        }
+
+        return output.bytes
+    }
+
+    /// What write wrote of these files, each the same text it was written
+    /// of — which is for what keeps the bytes to know. None for another
+    /// version, other files, or bytes cut short or changed.
+    public static fn read(_ bytes: U8[>..], _ trees: SourceFile[>..]) -> LibrarySymbols? {
+        let length = bytes.count - 32
+        if length < 0 {
+            return none
+        }
+
+        var body: U8[>..] = []
+        body.reserveCapacity(length)
+        for k in 0..<length {
+            body.append(bytes[k])
+        }
+
+        let digest = HashAlgorithm.Sha256.digest(of: body).bytes
+        for k in 0..<32 {
+            if digest[k] != bytes[length + k] {
+                return none
+            }
+        }
+
+        let input = BinaryInput(bytes, 0, end: length)
+        do {
+            if try input.int() != LibrarySymbols.version || try input.int() != SymbolWriter.version || try input.int() != trees.count {
+                return none
+            }
+
+            for tree in trees {
+                if try input.string() != tree.path {
+                    return none
+                }
+            }
+
+            let symbols = try input.take(try input.int())
+            let facts = try input.take(try input.int())
+            return input.atEnd ? LibrarySymbols(trees, symbols, facts) : none
+        } catch {
+            return none
+        }
+    }
+
+    // =========================================================================
+    // A compilation's
+    // =========================================================================
+
+    /// Whether a compilation has these files of the library, and its other
+    /// files declare nothing in their modules.
+    fn covers(_ syntaxTrees: SourceFile[>..]) -> Bool {
+        var all = Set<SourceFile>()
+        for tree in syntaxTrees {
+            all.insert(tree)
+        }
+
+        var mine = Set<SourceFile>()
+        for tree in trees {
+            if !all.contains(tree) {
+                return false
+            }
+
+            mine.insert(tree)
+        }
+
+        for tree in syntaxTrees {
+            if !mine.contains(tree), let name = tree.moduleName, modules.contains(name) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The modules read, fresh symbols each time, with every declaration in
+    /// the order it was written.
+    fn readModules(_ dependencies: ModuleSymbol[>..]) throws(SymbolsUnreadable) -> (modules: ModuleSymbol[>..], table: Symbol[>..]) {
+        return try SymbolReader.read(symbols, dependencies)
+    }
+
+    /// Reads the facts into the compilation's symbols: where each is
+    /// declared, accessors, and the rest.
+    fn readFacts(_ compilation: Compilation, _ table: Symbol[>..], _ into: InterfaceLibrary) throws(SymbolsUnreadable) {
+        let input = BinaryInput(facts)
+        if try input.compact() != table.count {
+            throw SymbolsUnreadable("the facts are of other symbols")
+        }
+
+        var offsets: Dictionary<Int, Utf16Offsets> = [:]
+        let place = { (file: Int) throws(SymbolsUnreadable) -> SymbolSource in
+            if file < 1 || file > self.trees.count {
+                throw SymbolsUnreadable("a place in no file of the library's")
+            }
+
+            let tree = self.trees[file - 1]
+            var known = offsets[file]
+            if known == none {
+                known = Utf16Offsets(tree.text)
+                offsets[file] = known
+            }
+
+            let start = try input.compact()
+            let length = try input.compact()
+            let kind = try input.compact()
+            let from = known!.utf8(start)
+            return SymbolSource(tree, from, known!.utf8(start + length) - from, LibrarySymbols.portKind(kind))
+        }
+
+        for symbol in table {
+            let file = try input.compact()
+            if file > 0 {
+                symbol.source = try place(file)
+                if try input.bool() {
+                    into.add(trees[file - 1], symbol)
+                }
+            }
+
+            if let function = symbol as? FunctionSymbol {
+                function.isGenerator = false
+                if function.functionKind == .Subscript {
+                    function.hasSetter = try input.bool()
+                    function.isExpressionBodied = try input.bool()
+                    function.interfaceAccessors = try readAccessors(input, compilation, function, file, into, place)
+                }
+            } else if let constant = symbol as? FieldSymbol, constant.isConstant {
+                constant.isKnownLiteral = try input.bool()
+                let binder = compilation.typeBinder
+                constant.valueResolver = { binder.valueOf(constant) }
+            } else if let field = symbol as? FieldSymbol {
+                field.interfaceAccessors = try readAccessors(input, compilation, field, file, into, place)
+            }
+        }
+
+        let carriers = try input.compact()
+        for _ in 0..<carriers {
+            guard let carrier = try LibrarySymbols.entry(table, try input.compact()) as? NamedTypeSymbol else {
+                throw SymbolsUnreadable("a carrier that is not a type")
+            }
+
+            into.carriers.append(carrier)
+        }
+
+        let derivations = try input.compact()
+        for _ in 0..<derivations {
+            guard let function = try LibrarySymbols.entry(table, try input.compact()) as? FunctionSymbol,
+                let type = try LibrarySymbols.entry(table, try input.compact()) as? NamedTypeSymbol,
+                let proto = try LibrarySymbols.readReference(input, compilation, table) as? NamedTypeSymbol else {
+                throw SymbolsUnreadable("a derivation of the wrong declarations")
+            }
+
+            let member = U8(try input.byte()) as DerivedMember
+            let derivedIn = try LibrarySymbols.treeAt(trees, try input.compact())
+            into.derivations.append(Derivation(function, type, proto, member, derivedIn))
+        }
+
+        let inheritedInitializers = try input.compact()
+        for _ in 0..<inheritedInitializers {
+            guard let initializer = try LibrarySymbols.entry(table, try input.compact()) as? FunctionSymbol, let type = initializer.containingSymbol as? NamedTypeSymbol,
+                let inherited = try LibrarySymbols.readReference(input, compilation, table) as? FunctionSymbol else {
+                throw SymbolsUnreadable("an inherited initialiser of the wrong declarations")
+            }
+
+            var superclass: NamedTypeSymbol? = none
+            for base in type.baseTypes {
+                if let named = base as? NamedTypeSymbol, named.typeKind == .Class {
+                    superclass = named
+                    break
+                }
+            }
+
+            guard let found = superclass else {
+                throw SymbolsUnreadable("an inherited initialiser of a class with no superclass")
+            }
+
+            let inheritedIn = try LibrarySymbols.treeAt(trees, try input.compact())
+            into.inheritedInitializers.append((initializer, InheritedInitializer(inherited, found, type, inheritedIn)))
+        }
+
+        let callees = try input.compact()
+        for _ in 0..<callees {
+            into.autoclosureCallees.append(try input.string())
+        }
+    }
+
+    static fn entry(_ table: Symbol[>..], _ id: Int) throws(SymbolsUnreadable) -> Symbol {
+        if id < 0 || id >= table.count {
+            throw SymbolsUnreadable("a reference past the table")
+        }
+
+        return table[id]
+    }
+
+    static fn treeAt(_ trees: SourceFile[>..], _ index: Int) throws(SymbolsUnreadable) -> SourceFile {
+        if index < 0 || index >= trees.count {
+            throw SymbolsUnreadable("no file \(index) of the library's")
+        }
+
+        return trees[index]
+    }
+
+    fn readAccessors(
+        _ input: BinaryInput, _ compilation: Compilation, _ owner: Symbol, _ file: Int, _ into: InterfaceLibrary,
+        _ place: (Int) throws(SymbolsUnreadable) -> SymbolSource
+    ) throws(SymbolsUnreadable) -> FunctionSymbol[>..] {
+        let count = try input.compact()
+        if count == 0 {
+            return []
+        }
+
+        var accessors: FunctionSymbol[>..] = []
+        for _ in 0..<count {
+            let kind = try input.byte()
+            let source = try place(file)
+            let name = try input.string()
+            let isAsync = try input.bool()
+            let hasBody = try input.bool()
+            let isNonisolatedRead = try input.bool()
+            let value = try input.string()
+            var attributes: SymbolAttribute[>..] = []
+            var left = try input.compact()
+            while left > 0 {
+                let attributeName = try input.string()
+                let hasList = try input.bool()
+                let list = try input.string()
+                let fromExtension = try input.bool()
+                attributes.append(SymbolAttribute(attributeName, hasList ? list : none, fromExtension: fromExtension))
+                left -= 1
+            }
+
+            // A yielding 'modify' is written with its hidden parameter's name.
+            let yields = value == SemanticModel.yieldParameterName
+            var valueType: TypeSymbol = ErrorTypeSymbol.instance
+            if let field = owner as? FieldSymbol {
+                valueType = field.type
+            } else if let function = owner as? FunctionSymbol {
+                valueType = function.returnType
+            }
+
+            let accessor = SemanticModel.accessor(compilation, name, owner, none, isAsync, value.isEmpty || yields ? none : value, valueType, yields: yields)
+            accessor.source = source
+            accessor.isSynthesized = false
+            accessor.isGenerator = false
+            accessor.hasBody = hasBody
+            accessor.isNonisolated = isNonisolatedRead
+            accessor.attributes = attributes
+            if !value.isEmpty {
+                accessor.parameters[accessor.parameters.count - 1].source = source
+            }
+
+            if kind == Int(AccessorKind.Requirement as U8) {
+                into.requirements.insert(accessor)
+            }
+
+            accessors.append(accessor)
+        }
+
+        return accessors
+    }
+
+    /// The port's kind of the C#'s numbered 'number'.
+    static fn portKind(_ number: Int) -> U16 {
+        let kinds = LibrarySymbols.kindsByNumber.getOrInit {
+            var made: Dictionary<Int, U16> = [:]
+            var raw = 1
+            while raw < 4096 {
+                let found = SyntaxKindNumbers.of(U16(raw))
+                if found == 0 && raw > 1 {
+                    break
+                }
+
+                made[found] = U16(raw)
+                raw += 1
+            }
+
+            return made
+        }
+
+        return kinds[number] ?? 0
+    }
+
+    static let kindsByNumber: OnceCell<Dictionary<Int, U16>> = OnceCell()
+
+    /// The UTF-16 units of a text, as .NET's string indexes it.
+    static fn utf16(_ text: String) -> Int[>..] {
+        var units: Int[>..] = []
+        for c in text {
+            let point = c.codePoint
+            if point >= 0x10000 {
+                units.append(0xD800 + ((point - 0x10000) >> 10))
+                units.append(0xDC00 + ((point - 0x10000) & 0x3FF))
+            } else {
+                units.append(point)
+            }
+        }
+
+        return units
+    }
+
+    /// StringComparer.Ordinal: by UTF-16 code unit.
+    static fn ordinalLess(_ a: String, _ b: String) -> Bool {
+        let x = LibrarySymbols.utf16(a)
+        let y = LibrarySymbols.utf16(b)
+        let count = x.count < y.count ? x.count : y.count
+        for i in 0..<count {
+            if x[i] != y[i] {
+                return x[i] < y[i]
+            }
+        }
+
+        return x.count < y.count
+    }
+}

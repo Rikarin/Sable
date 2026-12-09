@@ -1,0 +1,1828 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/BoundTree.cs: the bound tree, syntax resolved to
+// symbols and types. What lowering reads, and where every question of
+// meaning has been answered: which overload, which conversion, which local.
+// Each node keeps its syntax, so diagnostics can find their way back.
+
+import Compiler.Syntax
+import Sable.Syntax
+
+/// A literal's value as the binder gives it: a token's, or a number the
+/// binder made itself, which C# holds as a 'long' or, negated past one, an
+/// 'Int128'.
+public union LiteralValue {
+    Token(SyntaxValue)
+    Int64(Int)
+    Int128(I128)
+}
+
+/// A node of the bound tree, equal only to itself and hashed by the order
+/// it was made in, as lowering keys tables by node (Sable has no hashing
+/// by identity yet, #578).
+public abstract class BoundNode: Hashable {
+    static let made: Atomic<Int> = Atomic(0)
+
+    /// The order it was made in, which keys it in a table.
+    public let serial: Int
+
+    public let syntax: SyntaxNode
+
+    init(_ syntax: SyntaxNode) {
+        serial = BoundNode.made.add(1) + 1
+        self.syntax = syntax
+    }
+
+    public operator == (lhs: BoundNode, rhs: BoundNode) -> Bool {
+        return lhs === rhs
+    }
+
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(serial)
+    }
+
+    public abstract var children: BoundNode[>..] { get }
+}
+
+/// Open, with a public initialiser, as SIL lowering makes expressions of
+/// its own (the closure a yielding 'modify' is given, BoundPayloadPlace).
+public open abstract class BoundExpression: BoundNode {
+    public let type: TypeSymbol
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol) {
+        self.type = type
+        super.init(syntax)
+    }
+
+    public var hasError: Bool => type.isError
+
+    /// True when this expression names storage that can be assigned.
+    public open var isAssignable: Bool => false
+
+    /// True for a reference that may be written through (SYNTAX.md
+    /// "References that write"): '&x' of a place that may be written, what a
+    /// 'mutating' member returns, and a local that holds one.
+    public static fn isWritableReference(_ expression: BoundExpression) -> Bool {
+        if let unary = expression as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+            return unary.operand.isAssignable
+        }
+
+        if let conversion = expression as? BoundConversion {
+            if conversion.conversionKind == .Reference {
+                return conversion.operand.isAssignable
+            }
+
+            if conversion.conversionKind == .Identity {
+                return BoundExpression.isWritableReference(conversion.operand)
+            }
+
+            return false
+        }
+
+        if let call = expression as? BoundCall, call.type is ReferenceTypeSymbol {
+            return call.function.isMutating || BoundExpression.isRegionAllocation(function: call.function)
+        }
+
+        if let access = expression as? BoundLocalAccess {
+            return access.local.isWritableReference
+        }
+
+        if let conditional = expression as? BoundConditional {
+            return BoundExpression.isWritableReference(conditional.whenTrue) && BoundExpression.isWritableReference(conditional.whenFalse)
+        }
+
+        return false
+    }
+
+    /// Sable.Core's 'Region.alloc': what it gives is the region's new value,
+    /// the caller's to change, so the reference writes.
+    public static fn isRegionAllocation(_ expression: BoundExpression) -> Bool {
+        if let call = expression as? BoundCall {
+            return BoundExpression.isRegionAllocation(function: call.function)
+        }
+
+        if let conversion = expression as? BoundConversion, conversion.conversionKind == .Identity {
+            return BoundExpression.isRegionAllocation(conversion.operand)
+        }
+
+        return false
+    }
+
+    static fn isRegionAllocation(function: FunctionSymbol) -> Bool {
+        if function.name != "alloc" {
+            return false
+        }
+
+        var owner: NamedTypeSymbol? = none
+        if let extended = function.containingSymbol as? ExtensionSymbol {
+            owner = extended.extendedType as? NamedTypeSymbol
+        } else {
+            owner = function.containingSymbol as? NamedTypeSymbol
+        }
+
+        guard let regionType = owner, regionType.name == "Region", let containing = regionType.containingSymbol as? ModuleSymbol else {
+            return false
+        }
+
+        return containing.name == "Sable.Core"
+    }
+}
+
+public abstract class BoundStatement: BoundNode {
+    override init(_ syntax: SyntaxNode) {
+        super.init(syntax)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+public final class BoundLiteral: BoundExpression {
+    /// None for 'none', and for a value a declaration leaves unset.
+    public let value: LiteralValue?
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ value: LiteralValue?) {
+        self.value = value
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => []
+}
+
+/// A string with holes; the pieces are bound expressions.
+public final class BoundInterpolatedString: BoundExpression {
+    public let parts: BoundExpression[>..]
+
+    /// Each hole's format spec, '\(x:08x)', in step with 'parts': none for a
+    /// hole without one.
+    public let formats: BoundFormatSpec?[>..]
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ parts: BoundExpression[>..], _ formats: BoundFormatSpec?[>..]) {
+        self.parts = parts
+        self.formats = formats
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = []
+            for part in parts {
+                all.append(part)
+            }
+
+            for format in formats {
+                if let format = format {
+                    all.append(format)
+                }
+            }
+
+            return all
+        }
+    }
+}
+
+/// A hole's format spec: the 'FormatSpec' value the hole is written with,
+/// and the spec as the compiler read it.
+public final class BoundFormatSpec: BoundExpression {
+    public let value: BoundExpression
+    public let specifier: FormatSpecifier
+
+    public init(_ syntax: SyntaxNode, _ value: BoundExpression, _ specifier: FormatSpecifier) {
+        self.value = value
+        self.specifier = specifier
+        super.init(syntax, value.type)
+    }
+
+    public override var children: BoundNode[>..] => [value]
+}
+
+/// One hole of an interpolation, written on its own: what lowering makes of
+/// a hole when it writes an interpolation in pieces (SilGen's
+/// WriteInPieces).
+public final class BoundInterpolationHole: BoundExpression {
+    public let value: BoundExpression
+    public let format: BoundFormatSpec?
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ value: BoundExpression, _ format: BoundFormatSpec?) {
+        self.value = value
+        self.format = format
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => [value]
+}
+
+/// A hole's value as text, as a hole without a format spec writes it — or
+/// as 'Debug' describes it — for a spec to pad (SilGen's FormattedHole).
+public final class BoundHoleText: BoundExpression {
+    public let value: BoundExpression
+    public let debug: Bool
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ value: BoundExpression, _ debug: Bool) {
+        self.value = value
+        self.debug = debug
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => [value]
+}
+
+public final class BoundLocalAccess: BoundExpression {
+    public let local: LocalSymbol
+
+    /// True where a test in scope has established a narrower type.
+    public let isNarrowed: Bool
+
+    public init(_ syntax: SyntaxNode, _ local: LocalSymbol, narrowed: TypeSymbol? = none) {
+        self.local = local
+        isNarrowed = narrowed != none
+        super.init(syntax, narrowed ?? local.type)
+    }
+
+    public override var isAssignable: Bool => local.isMutable
+
+    public override var children: BoundNode[>..] => []
+}
+
+public final class BoundParameterAccess: BoundExpression {
+    public let parameter: ParameterSymbol
+
+    /// True where a test in scope has established a narrower type.
+    public let isNarrowed: Bool
+
+    public init(_ syntax: SyntaxNode, _ parameter: ParameterSymbol, narrowed: TypeSymbol? = none) {
+        self.parameter = parameter
+        isNarrowed = narrowed != none
+        super.init(syntax, narrowed ?? parameter.type)
+    }
+
+    public override var isAssignable: Bool => parameter.modifier == .InOut || parameter.modifier == .Out
+
+    public override var children: BoundNode[>..] => []
+}
+
+public final class BoundFieldAccess: BoundExpression {
+    public let receiver: BoundExpression?
+    public let field: FieldSymbol
+
+    /// What the type parameters of the type a static property is read on
+    /// stand for: 'MemoryLayout<Int>.size' reads Int's.
+    public var substitution: TypeSubstitution = TypeSubstitution.empty
+
+    /// '?.' to a field that is optional itself: the chain's result is the
+    /// field's value, not that value wrapped again.
+    public var flattensChain: Bool = false
+
+    public init(_ syntax: SyntaxNode, _ receiver: BoundExpression?, _ field: FieldSymbol, type: TypeSymbol? = none) {
+        self.receiver = receiver
+        self.field = field
+        super.init(syntax, type ?? field.type)
+    }
+
+    /// Assignable when the field is mutable, the member has a setter if it
+    /// is computed, and the value it belongs to can be written through.
+    public override var isAssignable: Bool {
+        get {
+            if !self.field.isMutable || self.field.isComputed && !self.field.hasSetter {
+                return false
+            }
+
+            guard let receiver = receiver else {
+                return true
+            }
+
+            return self.field.isStatic || receiver.type.isReferenceType || receiver.isAssignable
+        }
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            guard let receiver = receiver else {
+                return []
+            }
+
+            return [receiver]
+        }
+    }
+}
+
+public final class BoundSelfAccess: BoundExpression {
+    /// True inside a 'mutating' member, or wherever self is a reference.
+    public let isMutable: Bool
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, isMutable: Bool = false) {
+        self.isMutable = isMutable
+        super.init(syntax, type)
+    }
+
+    public override var isAssignable: Bool => isMutable
+
+    public override var children: BoundNode[>..] => []
+}
+
+/// 'super': self, seen as the base class.
+public final class BoundSuperAccess: BoundExpression {
+    public let baseType: NamedTypeSymbol
+
+    public init(_ syntax: SyntaxNode, _ baseType: NamedTypeSymbol) {
+        self.baseType = baseType
+        super.init(syntax, baseType)
+    }
+
+    public override var children: BoundNode[>..] => []
+}
+
+/// A reference to a type used as a value.
+public final class BoundTypeExpression: BoundExpression {
+    public let referencedType: TypeSymbol
+
+    /// The generic alias the type was named by with no type arguments.
+    public var openAlias: AliasSymbol? = none
+
+    public init(_ syntax: SyntaxNode, _ referencedType: TypeSymbol) {
+        self.referencedType = referencedType
+        super.init(syntax, referencedType)
+    }
+
+    public override var children: BoundNode[>..] => []
+}
+
+/// 'N' in the body of 'struct Buf<T, N: Int>': the number a value generic
+/// parameter stands for.
+public final class BoundValueParameter: BoundExpression {
+    public let parameter: TypeParameterSymbol
+
+    public init(_ syntax: SyntaxNode, _ parameter: TypeParameterSymbol, _ type: TypeSymbol) {
+        self.parameter = parameter
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => []
+}
+
+/// 'Int.self': a type as a value, of type 'Int.Type'.
+public final class BoundMetatype: BoundExpression {
+    public let instanceType: TypeSymbol
+
+    public init(_ syntax: SyntaxNode, _ instanceType: TypeSymbol) {
+        self.instanceType = instanceType
+        super.init(syntax, MetatypeTypeSymbol(instanceType))
+    }
+
+    public override var children: BoundNode[>..] => []
+}
+
+/// 'Stack.self' of 'Stack<T>': a generic type without its type arguments.
+public final class BoundGenericType: BoundExpression {
+    public let definition: NamedTypeSymbol
+
+    public init(_ syntax: SyntaxNode, _ definition: NamedTypeSymbol, _ type: TypeSymbol) {
+        self.definition = definition
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => []
+}
+
+public final class BoundCall: BoundExpression {
+    public let receiver: BoundExpression?
+    public let function: FunctionSymbol
+    public let arguments: BoundExpression[>..]
+
+    /// What the callee's type parameters stand for at this call.
+    public var substitution: TypeSubstitution = TypeSubstitution.empty
+
+    public init(_ syntax: SyntaxNode, _ receiver: BoundExpression?, _ function: FunctionSymbol, _ arguments: BoundExpression[>..], type: TypeSymbol? = none) {
+        self.receiver = receiver
+        self.function = function
+        self.arguments = arguments
+        super.init(syntax, type ?? function.returnType)
+    }
+
+    /// A view of the receiver's elements as another type's.
+    public var isView: Bool => BoundCall.isReinterpretation(function)
+
+    public override var isAssignable: Bool {
+        get {
+            guard isView, let viewed = receiver else {
+                return false
+            }
+
+            if let converted = viewed as? BoundConversion, converted.conversionKind == .Identity {
+                return converted.operand.isAssignable
+            }
+
+            return viewed.isAssignable
+        }
+    }
+
+    /// Sable.Core's 'reinterpreted(as:)' of 'Element[:]'.
+    public static fn isReinterpretation(_ function: FunctionSymbol) -> Bool {
+        var owner: NamedTypeSymbol? = none
+        if let type = function.containingSymbol as? NamedTypeSymbol {
+            owner = type
+        } else if let extended = function.containingSymbol as? ExtensionSymbol {
+            owner = extended.extendedType as? NamedTypeSymbol
+        }
+
+        if function.name != "reinterpreted" || function.parameters.count != 1 || function.parameters[0].label != "as" {
+            return false
+        }
+
+        guard let type = owner, type.extendedArray != none else {
+            return false
+        }
+
+        var container: Symbol? = function
+        while let at = container, !(at is ModuleSymbol) {
+            container = at.containingSymbol
+        }
+
+        guard let containing = container else {
+            return false
+        }
+
+        return containing.name == "Sable.Core"
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = []
+            if let receiver = receiver {
+                all.append(receiver)
+            }
+
+            for argument in arguments {
+                all.append(argument)
+            }
+
+            return all
+        }
+    }
+}
+
+/// A union case used as a value, with its payload.
+public final class BoundUnionCaseConstruction: BoundExpression {
+    public let unionCase: UnionCaseSymbol
+    public let arguments: BoundExpression[>..]
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ unionCase: UnionCaseSymbol, _ arguments: BoundExpression[>..]) {
+        self.unionCase = unionCase
+        self.arguments = arguments
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = []
+            for argument in arguments {
+                all.append(argument)
+            }
+
+            return all
+        }
+    }
+}
+
+public enum BinaryOperatorKind {
+    Add
+    Subtract
+    Multiply
+    Divide
+    Remainder
+    And
+    Or
+    ExclusiveOr
+    LeftShift
+    RightShift
+    Equal
+    NotEqual
+    ReferenceEqual
+    ReferenceNotEqual
+    LessThan
+    LessThanOrEqual
+    GreaterThan
+    GreaterThanOrEqual
+    LogicalAnd
+    LogicalOr
+    Coalesce
+    UserDefined
+}
+
+public final class BoundBinaryOperator: BoundExpression {
+    public let operatorKind: BinaryOperatorKind
+    public let left: BoundExpression
+    public let right: BoundExpression
+
+    /// The 'operator' member, when the operator was overloaded.
+    public let method: FunctionSymbol?
+
+    /// '==' or '!=' that compares its operands part by part.
+    public var structural: StructuralComparison? = none
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ operatorKind: BinaryOperatorKind, _ left: BoundExpression, _ right: BoundExpression, method: FunctionSymbol? = none) {
+        self.operatorKind = operatorKind
+        self.left = left
+        self.right = right
+        self.method = method
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => [left, right]
+}
+
+/// How two values compare part by part: 'equal' is the comparison written
+/// over two stand-ins, which lowering gives the parts.
+public final class StructuralComparison {
+    public let left: LocalSymbol
+    public let right: LocalSymbol
+    public let equal: BoundExpression
+
+    public init(_ left: LocalSymbol, _ right: LocalSymbol, _ equal: BoundExpression) {
+        self.left = left
+        self.right = right
+        self.equal = equal
+    }
+}
+
+public enum UnaryOperatorKind {
+    Negate
+    Plus
+    Not
+    Complement
+    AddressOf
+    Await
+    Move
+    Try
+    UserDefined
+}
+
+public final class BoundUnaryOperator: BoundExpression {
+    public let operatorKind: UnaryOperatorKind
+    public let operand: BoundExpression
+    public let method: FunctionSymbol?
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ operatorKind: UnaryOperatorKind, _ operand: BoundExpression, method: FunctionSymbol? = none) {
+        self.operatorKind = operatorKind
+        self.operand = operand
+        self.method = method
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => [operand]
+}
+
+public final class BoundConditional: BoundExpression {
+    public let condition: BoundExpression
+    public let whenTrue: BoundExpression
+    public let whenFalse: BoundExpression
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ condition: BoundExpression, _ whenTrue: BoundExpression, _ whenFalse: BoundExpression) {
+        self.condition = condition
+        self.whenTrue = whenTrue
+        self.whenFalse = whenFalse
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => [condition, whenTrue, whenFalse]
+}
+
+/// 'throw e' as an expression: it leaves, so its type is Never.
+public final class BoundThrowExpression: BoundExpression {
+    public let body: BoundThrow
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ body: BoundThrow) {
+        self.body = body
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => [body]
+}
+
+/// 'if c { a } else { b }' as a value.
+public final class BoundIfExpression: BoundExpression {
+    public let body: BoundIf
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ body: BoundIf) {
+        self.body = body
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => [body]
+}
+
+/// 'unsafe { … }' as a value. 'body' is the block, an unsafe scope, ending
+/// with an expression statement holding the value, already of the
+/// expression's type, unless it always leaves.
+public final class BoundUnsafeExpression: BoundExpression {
+    public let body: BoundScopedBlock
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ body: BoundScopedBlock) {
+        self.body = body
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => [body]
+}
+
+public final class BoundAssignment: BoundExpression {
+    public let target: BoundExpression
+    public let value: BoundExpression
+
+    public init(_ syntax: SyntaxNode, _ target: BoundExpression, _ value: BoundExpression) {
+        self.target = target
+        self.value = value
+        super.init(syntax, target.type)
+    }
+
+    public override var children: BoundNode[>..] => [target, value]
+}
+
+/// '_ = f()': the value is made and dropped.
+public final class BoundDiscard: BoundExpression {
+    public let value: BoundExpression
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ value: BoundExpression) {
+        self.value = value
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => [value]
+}
+
+public enum ConversionKind {
+    Identity
+    LiteralTyping
+    OptionalWrap
+    Bottom
+    Existential
+    Upcast
+    UnionInjection
+    Explicit
+    Dereference
+    Reference
+    ArrayView
+    MetatypeErasure
+    Open
+    OpenedErasure
+}
+
+public final class BoundConversion: BoundExpression {
+    public let operand: BoundExpression
+    public let conversionKind: ConversionKind
+
+    /// 'x unchecked as U8': a numeric conversion that wraps or truncates.
+    public var isUnchecked: Bool = false
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ operand: BoundExpression, _ conversionKind: ConversionKind) {
+        self.operand = operand
+        self.conversionKind = conversionKind
+        super.init(syntax, type)
+    }
+
+    /// 'x!': the optional's value, or a trap.
+    public var isForceUnwrap: Bool =>
+        conversionKind == .Explicit && PostfixUnaryExpressionSyntax.cast(syntax) != none && operand.type is OptionalTypeSymbol
+
+    public override var isAssignable: Bool {
+        get {
+            if conversionKind == .Dereference {
+                return BoundExpression.isWritableReference(operand)
+            }
+
+            return isForceUnwrap && operand.isAssignable
+        }
+    }
+
+    public override var children: BoundNode[>..] => [operand]
+}
+
+public final class BoundTypeTest: BoundExpression {
+    public let operand: BoundExpression
+    public let testedType: TypeSymbol
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ operand: BoundExpression, _ testedType: TypeSymbol) {
+        self.operand = operand
+        self.testedType = testedType
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => [operand]
+}
+
+/// 'a..<b', 'a...b', and the one-sided forms.
+public final class BoundRange: BoundExpression {
+    public let lower: BoundExpression?
+    public let upper: BoundExpression?
+
+    /// True for '...', false for '..<'.
+    public let isInclusive: Bool
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ lower: BoundExpression?, _ upper: BoundExpression?, _ isInclusive: Bool) {
+        self.lower = lower
+        self.upper = upper
+        self.isInclusive = isInclusive
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => BoundNodes.of([lower, upper])
+}
+
+/// One entry of a dictionary literal.
+public struct BoundDictionaryEntry {
+    public let key: BoundExpression
+    public let value: BoundExpression
+
+    public init(_ key: BoundExpression, _ value: BoundExpression) {
+        self.key = key
+        self.value = value
+    }
+}
+
+/// A dictionary literal: '[:]', '["a": 1]'.
+public final class BoundDictionary: BoundExpression {
+    public let entries: BoundDictionaryEntry[>..]
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ entries: BoundDictionaryEntry[>..]) {
+        self.entries = entries
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = []
+            for entry in entries {
+                all.append(entry.key)
+                all.append(entry.value)
+            }
+
+            return all
+        }
+    }
+}
+
+/// '#file', '#line' and the rest: a value the compiler supplies.
+/// '#available' is one only where the build's minimum does not settle it.
+public final class BoundBuiltin: BoundExpression {
+    public let name: String
+
+    /// For '#available', the oldest version of the target's system it asks for.
+    public let version: OsVersion?
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ name: String, version: OsVersion? = none) {
+        self.name = name
+        self.version = version
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => []
+}
+
+/// One field of a record literal.
+public struct BoundRecordField {
+    public let field: FieldSymbol
+    public let value: BoundExpression
+
+    public init(_ field: FieldSymbol, _ value: BoundExpression) {
+        self.field = field
+        self.value = value
+    }
+}
+
+/// A record literal: 'Point { x: 1, y: 2 }'.
+public final class BoundRecordExpression: BoundExpression {
+    public let fields: BoundRecordField[>..]
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ fields: BoundRecordField[>..]) {
+        self.fields = fields
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = []
+            for entry in fields {
+                all.append(entry.value)
+            }
+
+            return all
+        }
+    }
+}
+
+public final class BoundTuple: BoundExpression {
+    public let elements: BoundExpression[>..]
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ elements: BoundExpression[>..]) {
+        self.elements = elements
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => BoundNodes.all(elements)
+}
+
+public final class BoundArray: BoundExpression {
+    public let elements: BoundExpression[>..]
+
+    /// A call's argument: its elements before any was converted to what the
+    /// first is, for a parameter whose elements are an existential.
+    public var asWritten: BoundExpression[>..]? = none
+
+    /// A call's argument whose elements are of no one type: the element that
+    /// differs, and the error unless the parameter says what they are.
+    public var inconsistent: (element: SyntaxNode, message: String)? = none
+
+    /// A variadic parameter's arguments, gathered where they were passed.
+    public var isVariadicPack: Bool = false
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ elements: BoundExpression[>..]) {
+        self.elements = elements
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => BoundNodes.all(elements)
+}
+
+/// One element of a tuple, named by label or by position.
+public final class BoundTupleElementAccess: BoundExpression {
+    public let receiver: BoundExpression
+    public let index: Int
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ receiver: BoundExpression, _ index: Int) {
+        self.receiver = receiver
+        self.index = index
+        super.init(syntax, type)
+    }
+
+    /// An element of a tuple that can be written can be written.
+    public override var isAssignable: Bool => receiver.isAssignable
+
+    public override var children: BoundNode[>..] => [receiver]
+}
+
+public final class BoundIndexAccess: BoundExpression {
+    public let receiver: BoundExpression
+    public let indices: BoundExpression[>..]
+
+    /// The type's own 'subscript' this indexing calls, or none for an
+    /// array's or a dictionary's.
+    public var subscriptFunction: FunctionSymbol? = none
+
+    /// What the subscript's type's parameters stand for here.
+    public var substitution: TypeSubstitution = TypeSubstitution.empty
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ receiver: BoundExpression, _ indices: BoundExpression[>..]) {
+        self.receiver = receiver
+        self.indices = indices
+        super.init(syntax, type)
+    }
+
+    public override var isAssignable: Bool {
+        get {
+            if let function = subscriptFunction, !function.hasSetter {
+                return false
+            }
+
+            return receiver.type.isReferenceType || receiver.isAssignable
+        }
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = [receiver]
+            for index in indices {
+                all.append(index)
+            }
+
+            return all
+        }
+    }
+}
+
+/// Stands in for an expression that could not be bound, carrying whatever
+/// was bound, so analysis downstream still sees the shape.
+public final class BoundError: BoundExpression {
+    let nested: BoundExpression[>..]
+
+    public init(_ syntax: SyntaxNode, _ nested: BoundExpression[>..] = []) {
+        self.nested = nested
+        super.init(syntax, ErrorTypeSymbol.instance)
+    }
+
+    public override var children: BoundNode[>..] => BoundNodes.all(nested)
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+public final class BoundBlock: BoundStatement {
+    public let locals: LocalSymbol[>..]
+    public let statements: BoundStatement[>..]
+
+    public init(_ syntax: SyntaxNode, _ locals: LocalSymbol[>..], _ statements: BoundStatement[>..]) {
+        self.locals = locals
+        self.statements = statements
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = []
+            for statement in statements {
+                all.append(statement)
+            }
+
+            return all
+        }
+    }
+}
+
+/// 'let (a, b) = pair' or 'let { name, age } = person': a declaration whose
+/// left side is a pattern, which must always match.
+public final class BoundPatternDeclaration: BoundStatement {
+    public let pattern: BoundPattern
+    public let initializer: BoundExpression
+
+    public init(_ syntax: SyntaxNode, _ pattern: BoundPattern, _ initializer: BoundExpression) {
+        self.pattern = pattern
+        self.initializer = initializer
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] => [initializer, pattern]
+}
+
+public final class BoundLocalDeclaration: BoundStatement {
+    public let local: LocalSymbol
+    public let initializer: BoundExpression?
+
+    public init(_ syntax: SyntaxNode, _ local: LocalSymbol, _ initializer: BoundExpression?) {
+        self.local = local
+        self.initializer = initializer
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] => BoundNodes.of([initializer])
+}
+
+public final class BoundExpressionStatement: BoundStatement {
+    public let expression: BoundExpression
+
+    public init(_ syntax: SyntaxNode, _ expression: BoundExpression) {
+        self.expression = expression
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] => [expression]
+}
+
+public final class BoundIf: BoundStatement {
+    public let condition: BoundExpression
+    public let consequence: BoundStatement
+    public let alternative: BoundStatement?
+
+    public init(_ syntax: SyntaxNode, _ condition: BoundExpression, _ consequence: BoundStatement, _ alternative: BoundStatement?) {
+        self.condition = condition
+        self.consequence = consequence
+        self.alternative = alternative
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = [condition, consequence]
+            if let alternative = alternative {
+                all.append(alternative)
+            }
+
+            return all
+        }
+    }
+}
+
+public final class BoundWhile: BoundStatement {
+    public let condition: BoundExpression
+    public let body: BoundStatement
+
+    public init(_ syntax: SyntaxNode, _ condition: BoundExpression, _ body: BoundStatement) {
+        self.condition = condition
+        self.body = body
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] => [condition, body]
+}
+
+public final class BoundRepeat: BoundStatement {
+    public let body: BoundStatement
+    public let condition: BoundExpression
+
+    public init(_ syntax: SyntaxNode, _ body: BoundStatement, _ condition: BoundExpression) {
+        self.body = body
+        self.condition = condition
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] => [body, condition]
+}
+
+public final class BoundForEach: BoundStatement {
+    public let element: LocalSymbol?
+    public let sequence: BoundExpression
+    public let filter: BoundExpression?
+    public let body: BoundStatement
+
+    public init(_ syntax: SyntaxNode, _ element: LocalSymbol?, _ sequence: BoundExpression, _ filter: BoundExpression?, _ body: BoundStatement) {
+        self.element = element
+        self.sequence = sequence
+        self.filter = filter
+        self.body = body
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = [sequence]
+            if let filter = filter {
+                all.append(filter)
+            }
+
+            all.append(body)
+            return all
+        }
+    }
+}
+
+public final class BoundReturn: BoundStatement {
+    public let value: BoundExpression?
+
+    public init(_ syntax: SyntaxNode, _ value: BoundExpression?) {
+        self.value = value
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] => BoundNodes.of([value])
+}
+
+public final class BoundThrow: BoundStatement {
+    public let value: BoundExpression
+
+    public init(_ syntax: SyntaxNode, _ value: BoundExpression) {
+        self.value = value
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] => [value]
+}
+
+/// 'yield value': a generator's next element, given as the body pauses.
+public final class BoundYield: BoundStatement {
+    public let value: BoundExpression
+
+    public init(_ syntax: SyntaxNode, _ value: BoundExpression) {
+        self.value = value
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] => [value]
+}
+
+public final class BoundBreak: BoundStatement {
+    public let label: String?
+
+    public init(_ syntax: SyntaxNode, _ label: String?) {
+        self.label = label
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] => []
+}
+
+public final class BoundContinue: BoundStatement {
+    public let label: String?
+
+    public init(_ syntax: SyntaxNode, _ label: String?) {
+        self.label = label
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] => []
+}
+
+public final class BoundDefer: BoundStatement {
+    public let body: BoundStatement
+
+    public init(_ syntax: SyntaxNode, _ body: BoundStatement) {
+        self.body = body
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] => [body]
+}
+
+/// What a 'try' does with the error, per SYNTAX.md §18.
+public enum TryKind {
+    /// Propagates to the caller.
+    Propagate
+
+    /// Becomes an optional.
+    Optional
+
+    /// Asserts it cannot happen.
+    Force
+
+    /// Replaced by an inline fallback value.
+    Fallback
+}
+
+/// 'try e', 'try? e', 'try! e', or 'try e catch { ... }'.
+public final class BoundTry: BoundExpression {
+    public let expression: BoundExpression
+    public let tryKind: TryKind
+
+    /// The value an inline 'catch' supplies instead.
+    public let fallback: BoundExpression?
+
+    /// The statements of a 'catch { ... }' block that come before its value.
+    public var fallbackBody: BoundBlock? = none
+
+    /// The 'error' an inline 'catch' binds implicitly.
+    public var errorLocal: LocalSymbol? = none
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ expression: BoundExpression, _ tryKind: TryKind, _ fallback: BoundExpression?) {
+        self.expression = expression
+        self.tryKind = tryKind
+        self.fallback = fallback
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = [expression]
+            if let body = fallbackBody {
+                all.append(body)
+            }
+
+            if let fallback = fallback {
+                all.append(fallback)
+            }
+
+            return all
+        }
+    }
+}
+
+/// 'switch': C-shaped dispatch on integers and enums, with explicit
+/// fallthrough. It binds no patterns, which is what separates it from
+/// 'match'.
+public final class BoundSwitch: BoundStatement {
+    public let subject: BoundExpression
+    public let cases: BoundSwitchCase[>..]
+
+    public init(_ syntax: SyntaxNode, _ subject: BoundExpression, _ cases: BoundSwitchCase[>..]) {
+        self.subject = subject
+        self.cases = cases
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = [subject]
+            for each in cases {
+                for statement in each.statements {
+                    all.append(statement)
+                }
+            }
+
+            return all
+        }
+    }
+}
+
+/// One 'case' or 'default' of a 'switch'.
+public final class BoundSwitchCase {
+    public let syntax: SyntaxNode
+
+    /// Empty for 'default'.
+    public let values: BoundExpression[>..]
+
+    public let statements: BoundStatement[>..]
+
+    public init(_ syntax: SyntaxNode, _ values: BoundExpression[>..], _ statements: BoundStatement[>..]) {
+        self.syntax = syntax
+        self.values = values
+        self.statements = statements
+    }
+}
+
+/// 'fallthrough': carry on into the next case.
+public final class BoundFallthrough: BoundStatement {
+    public init(_ syntax: SyntaxNode) {
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] => []
+}
+
+public enum ScopeKind {
+    Unsafe
+    Comptime
+    Region
+}
+
+/// A block with something said about it: 'unsafe', 'comptime', or a
+/// 'region' that names an allocator.
+public final class BoundScopedBlock: BoundStatement {
+    public let scopeKind: ScopeKind
+
+    /// The name a 'region' introduces, if any.
+    public let name: LocalSymbol?
+
+    public let source: BoundExpression?
+    public let body: BoundBlock
+
+    public init(_ syntax: SyntaxNode, _ scopeKind: ScopeKind, _ name: LocalSymbol?, _ source: BoundExpression?, _ body: BoundBlock) {
+        self.scopeKind = scopeKind
+        self.name = name
+        self.source = source
+        self.body = body
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            guard let source = source else {
+                return [body]
+            }
+
+            return [source, body]
+        }
+    }
+}
+
+/// A 'do' block with its 'catch' clauses.
+public final class BoundDo: BoundStatement {
+    public let body: BoundBlock
+    public let catches: BoundCatch[>..]
+
+    public init(_ syntax: SyntaxNode, _ body: BoundBlock, _ catches: BoundCatch[>..]) {
+        self.body = body
+        self.catches = catches
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = [body]
+            for each in catches {
+                all.append(each.body)
+            }
+
+            return all
+        }
+    }
+}
+
+/// One 'catch' clause of a 'do'.
+public final class BoundCatch {
+    public let syntax: SyntaxNode
+
+    /// None for a bare 'catch', which takes everything.
+    public let pattern: BoundPattern?
+
+    public let guardExpression: BoundExpression?
+    public let body: BoundBlock
+
+    /// The implicit 'error' a bare 'catch' binds.
+    public let errorLocal: LocalSymbol?
+
+    public init(_ syntax: SyntaxNode, _ pattern: BoundPattern?, _ guardExpression: BoundExpression?, _ body: BoundBlock, _ errorLocal: LocalSymbol?) {
+        self.syntax = syntax
+        self.pattern = pattern
+        self.guardExpression = guardExpression
+        self.body = body
+        self.errorLocal = errorLocal
+    }
+}
+
+/// A condition that binds a name: 'if let x = e' or 'if case p = e'. It is
+/// an expression of type Bool, so a condition list can combine several with
+/// '&&', but it carries what it binds.
+public final class BoundConditionBinding: BoundExpression {
+    public let source: BoundExpression
+    public let pattern: BoundPattern?
+
+    /// The local an optional binding introduces.
+    public let local: LocalSymbol?
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ source: BoundExpression, _ pattern: BoundPattern?, _ local: LocalSymbol?) {
+        self.source = source
+        self.pattern = pattern
+        self.local = local
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            guard let pattern = pattern else {
+                return [source]
+            }
+
+            return [source, pattern]
+        }
+    }
+}
+
+/// A function named but not called: the value is the function itself.
+public final class BoundFunctionReference: BoundExpression {
+    public let receiver: BoundExpression?
+    public let function: FunctionSymbol
+
+    /// What the function's type parameters stand for.
+    public var substitution: TypeSubstitution = TypeSubstitution.empty
+
+    public init(_ syntax: SyntaxNode, _ type: FunctionTypeSymbol, _ receiver: BoundExpression?, _ function: FunctionSymbol) {
+        self.receiver = receiver
+        self.function = function
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] => BoundNodes.of([receiver])
+}
+
+/// A call through a value of function type, with no symbol to name.
+public final class BoundIndirectCall: BoundExpression {
+    public let callee: BoundExpression
+    public let arguments: BoundExpression[>..]
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ callee: BoundExpression, _ arguments: BoundExpression[>..]) {
+        self.callee = callee
+        self.arguments = arguments
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = [callee]
+            for argument in arguments {
+                all.append(argument)
+            }
+
+            return all
+        }
+    }
+}
+
+/// How a closure holds onto what it captured, per SYNTAX.md §17.
+public enum CaptureKind {
+    Default
+    Weak
+    Unowned
+    ByValue
+}
+
+/// One name a closure captures from the scope around it.
+public final class BoundCapture {
+    public let syntax: SyntaxNode
+    public let symbol: Symbol
+    public let captureKind: CaptureKind
+
+    /// The value for '[name = expression]', when one was given.
+    public let initializer: BoundExpression?
+
+    public init(_ syntax: SyntaxNode, _ symbol: Symbol, _ captureKind: CaptureKind, _ initializer: BoundExpression?) {
+        self.syntax = syntax
+        self.symbol = symbol
+        self.captureKind = captureKind
+        self.initializer = initializer
+    }
+}
+
+/// A closure: an anonymous function, with what it captured.
+public final class BoundClosure: BoundExpression {
+    public let symbol: FunctionSymbol
+    public let captures: BoundCapture[>..]
+    public let body: BoundBlock
+
+    /// The closure made of an argument for an '@autoclosure' parameter.
+    public var isAutoclosure: Bool = false
+
+    public init(_ syntax: SyntaxNode, _ type: FunctionTypeSymbol, _ symbol: FunctionSymbol, _ captures: BoundCapture[>..], _ body: BoundBlock) {
+        self.symbol = symbol
+        self.captures = captures
+        self.body = body
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = []
+            for capture in captures {
+                if let initializer = capture.initializer {
+                    all.append(initializer)
+                }
+            }
+
+            all.append(body)
+            return all
+        }
+    }
+}
+
+/// A closure argument whose parameter types are not known yet. It stands in
+/// during overload resolution; one never survives into a finished tree.
+public final class BoundUnboundClosure: BoundExpression {
+    public init(_ syntax: SyntaxNode) {
+        super.init(syntax, ErrorTypeSymbol.instance)
+    }
+
+    public override var children: BoundNode[>..] => []
+}
+
+/// A function declared inside another function's body.
+public final class BoundLocalFunction: BoundStatement {
+    public let symbol: FunctionSymbol
+    public let body: BoundBlock?
+
+    public init(_ syntax: SyntaxNode, _ symbol: FunctionSymbol, _ body: BoundBlock?) {
+        self.symbol = symbol
+        self.body = body
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] => BoundNodes.of([body])
+}
+
+/// A statement that could not be bound.
+public final class BoundErrorStatement: BoundStatement {
+    public init(_ syntax: SyntaxNode) {
+        super.init(syntax)
+    }
+
+    public override var children: BoundNode[>..] => []
+}
+
+/// A name that resolved to one or more functions. Only ever the callee of a
+/// call; overload resolution replaces it with a 'BoundCall'.
+public final class BoundFunctionGroup: BoundExpression {
+    public let receiver: BoundExpression?
+    public let candidates: FunctionSymbol[>..]
+
+    /// What the receiver's type arguments bind, if it was constructed.
+    var substitution: TypeSubstitution? = none
+
+    /// True when the receiver was reached through '?.'.
+    var isOptionalChain: Bool = false
+
+    public init(_ syntax: SyntaxNode, _ receiver: BoundExpression?, _ candidates: FunctionSymbol[>..]) {
+        self.receiver = receiver
+        self.candidates = candidates
+        super.init(syntax, ErrorTypeSymbol.instance)
+    }
+
+    public override var children: BoundNode[>..] => BoundNodes.of([receiver])
+}
+
+/// A union case named but not yet applied to a payload.
+public final class BoundUnionCaseGroup: BoundExpression {
+    public let unionCase: UnionCaseSymbol
+
+    public init(_ syntax: SyntaxNode, _ unionType: TypeSymbol, _ unionCase: UnionCaseSymbol) {
+        self.unionCase = unionCase
+        super.init(syntax, unionType)
+    }
+
+    public override var children: BoundNode[>..] => []
+}
+
+// ---------------------------------------------------------------------------
+// Patterns
+// ---------------------------------------------------------------------------
+
+/// A pattern, bound against the type of the value it matches.
+public abstract class BoundPattern: BoundNode {
+    /// The type of the value this pattern is matched against.
+    public let inputType: TypeSymbol
+
+    init(_ syntax: SyntaxNode, _ inputType: TypeSymbol) {
+        self.inputType = inputType
+        super.init(syntax)
+    }
+
+    /// True when the pattern matches every value of its input type.
+    public open var isIrrefutable: Bool => false
+}
+
+public final class BoundWildcardPattern: BoundPattern {
+    public init(_ syntax: SyntaxNode, _ inputType: TypeSymbol) {
+        super.init(syntax, inputType)
+    }
+
+    public override var isIrrefutable: Bool => true
+
+    public override var children: BoundNode[>..] => []
+}
+
+public final class BoundBindingPattern: BoundPattern {
+    public let local: LocalSymbol
+
+    public init(_ syntax: SyntaxNode, _ inputType: TypeSymbol, _ local: LocalSymbol) {
+        self.local = local
+        super.init(syntax, inputType)
+    }
+
+    public override var isIrrefutable: Bool => true
+
+    public override var children: BoundNode[>..] => []
+}
+
+public final class BoundLiteralPattern: BoundPattern {
+    public let value: LiteralValue?
+    public let isNegative: Bool
+
+    public init(_ syntax: SyntaxNode, _ inputType: TypeSymbol, _ value: LiteralValue?, _ isNegative: Bool) {
+        self.value = value
+        self.isNegative = isNegative
+        super.init(syntax, inputType)
+    }
+
+    public override var children: BoundNode[>..] => []
+}
+
+public final class BoundRangePattern: BoundPattern {
+    public let lower: BoundPattern?
+    public let upper: BoundPattern?
+
+    public init(_ syntax: SyntaxNode, _ inputType: TypeSymbol, _ lower: BoundPattern?, _ upper: BoundPattern?) {
+        self.lower = lower
+        self.upper = upper
+        super.init(syntax, inputType)
+    }
+
+    /// True for '..<', which leaves its upper bound out.
+    public var isHalfOpen: Bool {
+        get {
+            guard let range = RangePatternSyntax.cast(syntax) else {
+                return false
+            }
+
+            return range.operatorToken.kind == SableKind.DotDotLessToken.raw
+        }
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = []
+            if let lower = lower {
+                all.append(lower)
+            }
+
+            if let upper = upper {
+                all.append(upper)
+            }
+
+            return all
+        }
+    }
+}
+
+public final class BoundTuplePattern: BoundPattern {
+    public let elements: BoundPattern[>..]
+
+    public init(_ syntax: SyntaxNode, _ inputType: TypeSymbol, _ elements: BoundPattern[>..]) {
+        self.elements = elements
+        super.init(syntax, inputType)
+    }
+
+    public override var isIrrefutable: Bool => elements.allSatisfy { $0.isIrrefutable }
+
+    public override var children: BoundNode[>..] => BoundNodes.patterns(elements)
+}
+
+public final class BoundUnionCasePattern: BoundPattern {
+    public let unionCase: UnionCaseSymbol
+    public let payload: BoundPattern[>..]
+
+    public init(_ syntax: SyntaxNode, _ inputType: TypeSymbol, _ unionCase: UnionCaseSymbol, _ payload: BoundPattern[>..]) {
+        self.unionCase = unionCase
+        self.payload = payload
+        super.init(syntax, inputType)
+    }
+
+    public override var children: BoundNode[>..] => BoundNodes.patterns(payload)
+}
+
+/// '.Some(p)', or 'p?': an optional that holds a value, which 'payload'
+/// matches.
+public final class BoundSomePattern: BoundPattern {
+    public let payload: BoundPattern
+
+    public init(_ syntax: SyntaxNode, _ inputType: OptionalTypeSymbol, _ payload: BoundPattern) {
+        self.payload = payload
+        super.init(syntax, inputType)
+    }
+
+    public override var children: BoundNode[>..] => [payload]
+}
+
+public final class BoundEnumCasePattern: BoundPattern {
+    public let enumCase: EnumCaseSymbol
+
+    public init(_ syntax: SyntaxNode, _ inputType: TypeSymbol, _ enumCase: EnumCaseSymbol) {
+        self.enumCase = enumCase
+        super.init(syntax, inputType)
+    }
+
+    public override var children: BoundNode[>..] => []
+}
+
+/// One field of a record pattern.
+public struct BoundRecordPatternField {
+    public let field: FieldSymbol
+    public let pattern: BoundPattern
+
+    public init(_ field: FieldSymbol, _ pattern: BoundPattern) {
+        self.field = field
+        self.pattern = pattern
+    }
+}
+
+public final class BoundRecordPattern: BoundPattern {
+    public let fields: BoundRecordPatternField[>..]
+
+    /// True when the pattern names a narrower type than its input.
+    public var testsType: Bool = false
+
+    /// True when a field it named does not exist and was left out.
+    public var isIncomplete: Bool = false
+
+    public init(_ syntax: SyntaxNode, _ inputType: TypeSymbol, _ fields: BoundRecordPatternField[>..]) {
+        self.fields = fields
+        super.init(syntax, inputType)
+    }
+
+    public override var isIrrefutable: Bool => !testsType && !isIncomplete && fields.allSatisfy { $0.pattern.isIrrefutable }
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = []
+            for entry in fields {
+                all.append(entry.pattern)
+            }
+
+            return all
+        }
+    }
+}
+
+public final class BoundArrayPattern: BoundPattern {
+    public let elements: BoundPattern[>..]
+
+    /// Index of the '...' element, or -1 when there is none.
+    public let restIndex: Int
+
+    public init(_ syntax: SyntaxNode, _ inputType: TypeSymbol, _ elements: BoundPattern[>..], _ restIndex: Int) {
+        self.elements = elements
+        self.restIndex = restIndex
+        super.init(syntax, inputType)
+    }
+
+    public override var children: BoundNode[>..] => BoundNodes.patterns(elements)
+}
+
+public final class BoundTypeTestPattern: BoundPattern {
+    public let testedType: TypeSymbol
+    public let local: LocalSymbol?
+
+    public init(_ syntax: SyntaxNode, _ inputType: TypeSymbol, _ testedType: TypeSymbol, _ local: LocalSymbol?) {
+        self.testedType = testedType
+        self.local = local
+        super.init(syntax, inputType)
+    }
+
+    public override var children: BoundNode[>..] => []
+}
+
+public final class BoundOrPattern: BoundPattern {
+    public let left: BoundPattern
+    public let right: BoundPattern
+
+    public init(_ syntax: SyntaxNode, _ inputType: TypeSymbol, _ left: BoundPattern, _ right: BoundPattern) {
+        self.left = left
+        self.right = right
+        super.init(syntax, inputType)
+    }
+
+    public override var isIrrefutable: Bool => left.isIrrefutable || right.isIrrefutable
+
+    public override var children: BoundNode[>..] => [left, right]
+}
+
+/// A pattern that did not bind. 'nested' are the sub-patterns bound anyway,
+/// so the names they declare count as written and the error is reported
+/// once.
+public final class BoundErrorPattern: BoundPattern {
+    public let nested: BoundPattern[>..]
+
+    public init(_ syntax: SyntaxNode, _ nested: BoundPattern[>..] = []) {
+        self.nested = nested
+        super.init(syntax, ErrorTypeSymbol.instance)
+    }
+
+    public override var children: BoundNode[>..] => BoundNodes.patterns(nested)
+}
+
+// ---------------------------------------------------------------------------
+// match
+// ---------------------------------------------------------------------------
+
+public final class BoundMatchArm: BoundNode {
+    public let patterns: BoundPattern[>..]
+    public let guardExpression: BoundExpression?
+
+    /// An expression or a block, depending on how the arm was written.
+    public let body: BoundNode
+
+    public init(_ syntax: SyntaxNode, _ patterns: BoundPattern[>..], _ guardExpression: BoundExpression?, _ body: BoundNode) {
+        self.patterns = patterns
+        self.guardExpression = guardExpression
+        self.body = body
+        super.init(syntax)
+    }
+
+    /// True for 'default', which has no patterns.
+    public var isDefault: Bool => patterns.isEmpty
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all = BoundNodes.patterns(patterns)
+            if let guardExpression = guardExpression {
+                all.append(guardExpression)
+            }
+
+            all.append(body)
+            return all
+        }
+    }
+}
+
+public final class BoundMatch: BoundExpression {
+    public let subject: BoundExpression
+    public let arms: BoundMatchArm[>..]
+
+    /// The call this was made of, when it is one given '#expression'; none
+    /// for a match the program writes.
+    public var capturedCall: BoundCall? = none
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ subject: BoundExpression, _ arms: BoundMatchArm[>..]) {
+        self.subject = subject
+        self.arms = arms
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = [subject]
+            for arm in arms {
+                all.append(arm)
+            }
+
+            return all
+        }
+    }
+}
+
+/// BoundNode.Nodes and the lists the C# spreads: children as one list.
+struct BoundNodes {
+    /// The nodes that are there, in order.
+    static fn of(_ nodes: BoundNode?[>..]) -> BoundNode[>..] {
+        var all: BoundNode[>..] = []
+        for node in nodes {
+            if let node = node {
+                all.append(node)
+            }
+        }
+
+        return all
+    }
+
+    static fn all(_ expressions: BoundExpression[>..]) -> BoundNode[>..] {
+        var all: BoundNode[>..] = []
+        for expression in expressions {
+            all.append(expression)
+        }
+
+        return all
+    }
+
+    static fn patterns(_ patterns: BoundPattern[>..]) -> BoundNode[>..] {
+        var all: BoundNode[>..] = []
+        for pattern in patterns {
+            all.append(pattern)
+        }
+
+        return all
+    }
+}

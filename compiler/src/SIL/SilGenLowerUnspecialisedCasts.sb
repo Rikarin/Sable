@@ -1,0 +1,816 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Unspecialised.cs:4115-4731: the rest of
+// FunctionLowering's part of unspecialised code (SilGenLowerUnspecialised.sb
+// has 3386-4114) — casts of values only their metadata knows, arguments lent
+// or built in place, closures compiled once, and functions converted between
+// conventions.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension FunctionLowering {
+    /// 'lowerBound as! C.Index' between two types only their metadata
+    /// knows: the same value, seen as the other, when the two are one type —
+    /// their metadata the same — and a trap when not.
+    fn opaqueForcedCast(_ conversion: BoundConversion) -> SilValue? {
+        guard let from = metadataOf(conversion.operand.type), let to = metadataOf(conversion.type), let target = lowerType(conversion.type),
+            let value = expression(conversion.operand) else {
+            return none
+        }
+
+        let same = emit(BuiltinInst("metadata_equal", SilType.bool, [from, to]))
+        _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", SilType.bool, [same])), "cast to '\(conversion.type.toDisplayString())' failed"))
+        let held = owned(value)
+        if held.type == target {
+            return held
+        }
+
+        return emit(BuiltinInst("opaque_take_as", target, [held]))
+    }
+
+    /// Two arrays, slices or optionals of a type parameter's values
+    /// compared: through their kind's table of Equatable, as any two values
+    /// of a conforming type are.
+    fn heldEquality(_ binary: BoundBinaryOperator) -> SilValue? {
+        var found: (equatable: NamedTypeSymbol, index: Int, type: FunctionType, metadata: SilValue)? = none
+        if let equatable = generator.equatableProtocol() {
+            let requirements = generator.genericRequirements(equatable)
+            let isEqual = { (r: (key: String, member: Symbol)) -> Bool in
+                if let function = r.member as? FunctionSymbol {
+                    return function.name == "=="
+                }
+
+                return false
+            }
+
+            if let index = requirements.firstIndex(where: isEqual), let type = generator.genericEntryType(equatable, requirements[index].member),
+                let metadata = metadataOf(binary.left.type) {
+                found = (equatable: equatable, index: index, type: type, metadata: metadata)
+            }
+        }
+
+        guard let known = found else {
+            return missing(binary, "'\(FunctionLowering.describe(binary.syntax))'")
+        }
+
+        let table = emit(BuiltinInst("witness_table_known:\(SilGen.qualifiedName(known.equatable))", SilType.witnessTable, [known.metadata]))
+        let code = emit(BuiltinInst("witness_generic:\(known.index)", known.type, [table]))
+        var borrows: SilValue[>..] = []
+        guard let left = genericArgument(binary.left, sub(binary.left.type), known.type.parameters[0], &borrows) else {
+            endAll(borrows)
+            return none
+        }
+
+        guard let right = genericArgument(binary.right, sub(binary.right.type), known.type.parameters[1], &borrows) else {
+            endAll(borrows)
+            return none
+        }
+
+        guard let same = invoke(code, known.type, [left, right, known.metadata], &borrows, binary.syntax) else {
+            return none
+        }
+
+        if binary.operatorKind == .Equal {
+            return same
+        }
+
+        return emit(BuiltinInst("not_Bool", SilType.bool, [same]))
+    }
+
+    /// 'elements as? Element[>..]' of a value of a type only its metadata
+    /// knows: the same value, seen as the array it is when its metadata is
+    /// the array's, else none (or a trap, for 'as!').
+    fn opaqueHeldCast(_ conversion: BoundConversion) -> SilValue? {
+        let target = castTo(conversion)
+        guard let from = metadataOf(conversion.operand.type), let to = metadataOf(target), let wanted = lowerType(target), let value = expression(conversion.operand) else {
+            return missing(conversion, "the cast to '\(target.toDisplayString())'")
+        }
+
+        // Held where its own type says, whichever way it goes.
+        let slot = newSlot(value.type)
+        _ = emit(StoreInst(owned(value), slot, .Init))
+        let same = emit(BuiltinInst("metadata_equal", SilType.bool, [from, to]))
+        let seen = emit(BuiltinInst("opaque_cast", SilType.address(wanted), [slot]))
+        var optional: EnumType? = none
+        if SilGen.givesOptional(conversion, sub(conversion.type)) {
+            optional = lowerType(conversion.type) as? EnumType
+        }
+
+        guard let optionalType = optional else {
+            _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", SilType.bool, [same])), "cast to '\(target.toDisplayString())' failed"))
+            return emit(LoadInst(seen, wanted.isTrivial ? LoadKind.Trivial : LoadKind.Take))
+        }
+
+        let yes = function.addBlock()
+        let no = function.addBlock()
+        let after = function.addBlock()
+        let made = after.addArgument(optionalType)
+        jump(CondBranchInst(same, yes, [], no, []))
+        current = yes
+        branch(after, [emit(EnumInst(optionalType, optionalType.caseIndex("Some"), emit(LoadInst(seen, wanted.isTrivial ? LoadKind.Trivial : LoadKind.Take))))])
+        current = no
+        _ = emit(DestroyAddrInst(slot))
+        branch(after, [emit(EnumInst(optionalType, optionalType.caseIndex("None"), none))])
+        current = after
+        return made
+    }
+
+    /// A value of a type only its metadata knows as an existential ('x as
+    /// any P', 'x as? any Q'): moved to a buffer of its own and boxed by its
+    /// type's boxer, or, of one that is an existential already, the box it
+    /// holds.
+    fn opaqueAsExistential(_ conversion: BoundConversion) -> SilValue? {
+        let type = sub(conversion.operand.type)
+        guard let metadata = metadataOf(type), let value = expression(conversion.operand), let opaque = value.type as? OpaqueType else {
+            return missing(conversion, "the conversion to '\(conversion.type.toDisplayString())'")
+        }
+
+        // 'key as! String': one that is a String is it, with nothing boxed;
+        // one of any other type that holds nothing else is not.
+        if conversion.conversionKind == .Explicit && FunctionLowering.isPlain(castTo(conversion)), let plain = lowerType(castTo(conversion)), let wanted = lowerType(conversion.type) {
+            let after = function.addBlock()
+            let joined = after.addArgument(wanted)
+            var optional: EnumType? = none
+            if SilGen.givesOptional(conversion, sub(conversion.type)) {
+                optional = (wanted as! EnumType)
+            }
+
+            let known = function.addBlock()
+            let other = function.addBlock()
+            jump(CondBranchInst(emit(BuiltinInst("metadata_equal", SilType.bool, [metadata, emit(MetadataInst(plain))])), known, [], other, []))
+
+            current = known
+            let same = emit(BuiltinInst("opaque_copy_as", plain, [value]))
+            destroy(value)
+            if let optionalType = optional {
+                branch(after, [emit(EnumInst(optionalType, optionalType.caseIndex("Some"), same))])
+            } else {
+                branch(after, [same])
+            }
+
+            current = other
+            let holder = function.addBlock()
+            let kind = emit(BuiltinInst("metadata_kind", SilType.int, [metadata]))
+            let holding: MetadataKind[>..] = [.Existential, .Optional, .Union]
+            for holds in holding {
+                let next = function.addBlock()
+                jump(CondBranchInst(emit(BuiltinInst("cmp_eq_Int", SilType.bool, [kind, emit(IntegerLiteralInst(SilType.int, holds.value))])), holder, [], next, []))
+                current = next
+            }
+
+            if let optionalType = optional {
+                destroy(value)
+                branch(after, [emit(EnumInst(optionalType, optionalType.caseIndex("None"), none))])
+            } else {
+                _ = emit(CondFailInst(emit(IntegerLiteralInst(SilType.bool, 1)), "cast to '\(castTo(conversion).toDisplayString())' failed"))
+                jump(UnreachableInst())
+            }
+
+            current = holder
+            guard let boxed = opaqueBoxed(conversion, type, metadata, value, opaque) else {
+                return none
+            }
+
+            branch(after, [owned(boxed)])
+            current = after
+            return joined
+        }
+
+        return opaqueBoxed(conversion, type, metadata, value, opaque)
+    }
+
+    /// A type whose values are told by it alone: no object, whose class may
+    /// be derived, and nothing that may hold another's.
+    static fn isPlain(_ type: TypeSymbol) -> Bool {
+        guard let named = type as? NamedTypeSymbol else {
+            return false
+        }
+
+        return named.typeKind == .Struct || named.typeKind == .Enum || named.typeKind == .Builtin
+    }
+
+    fn opaqueBoxed(_ conversion: BoundConversion, _ type: TypeSymbol, _ metadata: SilValue, _ value: SilValue, _ opaque: OpaqueType) -> SilValue? {
+        generator.erasesAny()
+        let held = emit(BuiltinInst("opaque_type", SilType.metadata, [value, metadata]))
+        let buffer = emit(BuiltinInst("opaque_alloc", SilType.address(opaque), [metadata]))
+        _ = emit(StoreInst(owned(value), buffer, .Init))
+        let box = emit(BuiltinInst("opaque_box", generator.existentialBoxRoot(), [buffer, metadata]))
+        if conversion.conversionKind == .Existential {
+            guard let layout = lowerType(conversion.type) as? StructType, let protocols = generator.tabledProtocols(layout) else {
+                return missing(conversion, "the conversion to '\(conversion.type.toDisplayString())'")
+            }
+
+            var fields: SilValue[>..] = [box, held]
+            for protocolType in protocols {
+                fields.append(tableFor(canonicalHere(type), protocolType))
+            }
+
+            return emit(StructInst(layout, fields))
+        }
+
+        let target = castTo(conversion)
+        guard let cast = generator.existentialCast(target, conversion.syntax), let optional = cast.type.result as? EnumType else {
+            return missing(conversion, "the cast to '\(target.toDisplayString())'")
+        }
+
+        let result = emit(ApplyInst(emit(FunctionRefInst(cast.name, cast.type)), optional, [box]))
+        destroy(box)
+        if SilGen.givesOptional(conversion, sub(conversion.type)) {
+            return result
+        }
+
+        let present = function.addBlock()
+        let payload = FunctionLowering.payload(present, optional.cases[optional.caseIndex("Some")].payload)
+        let absent = function.addBlock()
+        jump(SwitchEnumInst(result, [(caseIndex: optional.caseIndex("Some"), target: present)], absent))
+        current = absent
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(SilType.bool, 1)), "cast to '\(target.toDisplayString())' failed"))
+        jump(UnreachableInst())
+        current = present
+        let forced = owned(payload)
+        destroy(result)
+        return forced
+    }
+
+    /// 'e as? T' and 'e as! T' of an existential to a type only its
+    /// metadata knows: the runtime asked whether the box holds one, which it
+    /// copies to a slot of the type's.
+    fn opaqueDowncast(_ conversion: BoundConversion) -> SilValue? {
+        let target = castTo(conversion)
+        guard let metadata = metadataOf(target), let wanted = lowerType(target), let optional = lowerType(OptionalTypeSymbol(target)) as? EnumType,
+            let existential = borrow(conversion.operand) else {
+            return missing(conversion, "the cast to '\(target.toDisplayString())'")
+        }
+
+        let slot = newSlot(wanted)
+        var box: SilValue = existential
+        if !(existential.type is ClassType) {
+            box = emit(StructExtractInst(existential, 0))
+        }
+
+        let isOne = emit(BuiltinInst("existential_cast", SilType.bool, [box, metadata, slot]))
+        end(existential)
+        if !SilGen.givesOptional(conversion, sub(conversion.type)) {
+            _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", SilType.bool, [isOne])), "cast to '\(target.toDisplayString())' failed"))
+            return emit(LoadInst(slot, .Take))
+        }
+
+        let result = newSlot(optional)
+        let yes = function.addBlock()
+        let no = function.addBlock()
+        let after = function.addBlock()
+        jump(CondBranchInst(isOne, yes, [], no, []))
+
+        current = yes
+        _ = emit(StoreInst(emit(EnumInst(optional, optional.caseIndex("Some"), emit(LoadInst(slot, .Take)))), result, .Init))
+        branch(after)
+
+        current = no
+        _ = emit(StoreInst(emit(EnumInst(optional, optional.caseIndex("None"), none)), result, .Init))
+        branch(after)
+
+        current = after
+        return emit(LoadInst(result, .Take))
+    }
+
+    /// A local, or a stored field of one, for an unspecialised callee:
+    /// borrowed in its own storage, seen as the callee's type parameter,
+    /// with no copy and no slot of its own. Only where nothing the call
+    /// evaluates or passes can change it (see 'lendsInPlace'); none for
+    /// anything else.
+    fn genericInPlace(_ argument: BoundExpression, _ type: SilType, _ expected: SilType, _ borrows: inout SilValue[>..]) -> SilValue? {
+        if !hasOwnPlace(argument) || usesLent(argument) {
+            return none
+        }
+
+        guard let argumentType = lowerType(argument.type), argumentType == type else {
+            return none
+        }
+
+        guard let placed = place(argument), let address = placed.type as? AddressType, address.pointee == type else {
+            return none
+        }
+
+        let lent = hold(emit(LoadBorrowInst(emit(BuiltinInst("opaque_cast", SilType.address(expected), [placed])))))
+        borrows.append(lent)
+        return lent
+    }
+
+    /// A value a call borrows, for an unspecialised callee that takes it by
+    /// address: put in a slot that holds it unowned — 'alloc_stack
+    /// [unmanaged]', stored without a copy, never destroyed — and borrowed
+    /// from there, seen as the callee's type parameter. Whoever lent the
+    /// value keeps it alive until the call is done: it is among 'borrows'
+    /// already, ended after the slot's borrow.
+    fn genericLent(_ value: SilValue, _ type: SilType, _ expected: SilType, _ borrows: inout SilValue[>..]) -> SilValue {
+        // An array or a slice of them, or a generic struct holding them by
+        // reference: the same bits, seen as the callee's.
+        if !SilType.isIndirect(expected) && SilType.sameErasingOpaque(value.type, expected, opaqueOnly: true) {
+            return emit(BuiltinInst("opaque_borrow_as", expected, [value]))
+        }
+
+        let slot = newSlot(type)
+
+        // A generator's slots are its iterator's fields, which own what they
+        // hold: a copy there, destroyed after the call.
+        if generatorState != none {
+            var stored: SilValue = value
+            if !type.isTrivial {
+                stored = emit(CopyValueInst(value))
+            }
+
+            _ = emit(StoreInst(stored, slot, .Init))
+            let copied = emit(LoadBorrowInst(emit(BuiltinInst("opaque_cast", SilType.address(expected), [slot]))))
+            borrows.append(WriteBack({
+                _ = self.emit(EndBorrowInst(copied))
+                if !type.isTrivial {
+                    _ = self.emit(DestroyAddrInst(slot))
+                }
+            }))
+
+            return copied
+        }
+
+        slot.unmanaged = true
+        _ = emit(StoreInst(value, slot, .Assign))
+        let lent = hold(emit(LoadBorrowInst(emit(BuiltinInst("opaque_cast", SilType.address(expected), [slot])))))
+        borrows.append(lent)
+        return lent
+    }
+
+    /// True for a local in a slot of its own, or a stored field of a struct
+    /// in one: an address reached with no code.
+    fn hasOwnPlace(_ node: BoundExpression) -> Bool {
+        if let access = node as? BoundLocalAccess {
+            return slots[access.local] != none && !boxed.contains(access.local) && !views.contains(access.local) && asyncLets[access.local] == none
+        }
+
+        if let access = node as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic {
+            return !SilGen.isGlobal(access.field) && sub(receiver.type).typeKind == .Struct && !isInlineType(receiver.type) && hasOwnPlace(receiver)
+        }
+
+        return false
+    }
+
+    /// True when a call to an unspecialised callee may lend it the locals it
+    /// passes in their own storage: it changes nothing of the caller's — no
+    /// inout, out or reference parameter, no mutating receiver — and its
+    /// arguments are evaluated with no code that could ('quiet').
+    fn lendsInPlace(_ callee: FunctionSymbol, _ type: FunctionType, _ call: BoundCall) -> Bool {
+        if callee.parameters.contains(where: { p in p.isByReference || p.modifier == .InOut || p.modifier == .Out }) {
+            return false
+        }
+
+        if SilGen.hasSelf(callee) && type.parameters.count > 0 && type.parameters[0] is AddressType {
+            return false
+        }
+
+        return call.arguments.allSatisfy({ a in FunctionLowering.quiet(a) })
+    }
+
+    /// An expression evaluated with no call and no write: a literal, a
+    /// variable, or a stored field of one.
+    static fn quiet(_ node: BoundExpression) -> Bool {
+        if node is BoundLiteral || node is BoundLocalAccess || node is BoundParameterAccess || node is BoundSelfAccess {
+            return true
+        }
+
+        if let access = node as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed {
+            return FunctionLowering.quiet(receiver)
+        }
+
+        if let conversion = node as? BoundConversion, conversion.conversionKind == .Identity {
+            return FunctionLowering.quiet(conversion.operand)
+        }
+
+        return false
+    }
+
+    /// True when a closure in unspecialised code has a type parameter's
+    /// values in its type, its captures or its body.
+    fn mentionsOpaqueHere(_ closureExpression: BoundClosure) -> Bool {
+        let own = genericParameterList()
+        if SilGen.mentions(closureExpression.type, own) {
+            return true
+        }
+
+        if generator.capturesOf(closureExpression).contains(where: { c in SilGen.mentions(c.type, own) }) {
+            return true
+        }
+
+        for node in SilGen.descendants(closureExpression.body) {
+            if let expression = node as? BoundExpression, SilGen.mentions(expression.type, own) {
+                return true
+            }
+
+            if let declaration = node as? BoundLocalDeclaration, SilGen.mentions(declaration.local.type, own) {
+                return true
+            }
+
+            // 'Self.make()': what it is called for, though neither its
+            // receiver nor its result says.
+            if let call = node as? BoundCall {
+                if call.substitution.parameters.contains(where: { p in
+                    if let bound = call.substitution.lookup(p) {
+                        return SilGen.mentions(bound, own)
+                    }
+
+                    return false
+                }) {
+                    return true
+                }
+
+                if call.receiver == none, let owner = SilGen.ownerOf(call.function), owner.typeKind == .Protocol, let of = owner.selfTypeParameter, own.contains(where: { p in p === of }) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// A closure over a type parameter's values in unspecialised code
+    /// (#297): its code an unspecialised function of its own, given the
+    /// metadata and tables this function is, called by a thunk — the
+    /// closure's code — that finds them in the context. The context holds
+    /// them after what the closure captures, and each value it captures of
+    /// a type held indirectly in an array of one, which sizes it at run time
+    /// and destroys it through its witnesses.
+    fn genericClosure(_ closureExpression: BoundClosure, _ thick: ThickFunctionType, _ captures: Capture[>..], _ name: String) -> SilValue? {
+        let (enclosing, shape) = generator.unspecialised[function.name]!
+        guard let contextClass = contextType(closureExpression, captures, name) else {
+            return none
+        }
+
+        var indirect: (capture: Capture, type: SilType)[>..] = []
+        for capture in captures {
+            let held = contextClass.fields[capture.field]
+            if SilType.isIndirect(held.type) {
+                contextClass.fields[capture.field] = (name: held.name, type: ArrayType(held.type))
+                indirect.append((capture: capture, type: held.type))
+            }
+        }
+
+        let hiddenAt = contextClass.fields.count
+        for parameter in shape.parameters {
+            contextClass.fields.append((name: "$metadata.\(SilGen.parameterName(parameter))", type: SilType.metadata))
+        }
+
+        for (parameter, protocolType) in shape.requirements {
+            contextClass.fields.append((name: "$witnesses.\(SilGen.parameterName(parameter)).\(protocolType.name)", type: SilType.witnessTable))
+        }
+
+        // The code, generic as this function is.
+        let line = source.linePosition(closureExpression.syntax.span.start).line
+        var bodyParameters = thick.signature.parameters
+        var at = hiddenAt
+        while at < contextClass.fields.count {
+            bodyParameters.append(contextClass.fields[at].type)
+            at += 1
+        }
+
+        bodyParameters.append(SilType.object)
+        let bodyType = FunctionType(bodyParameters, thick.signature.result, thrown: thick.signature.thrown, isAsync: thick.signature.isAsync)
+        let bodyName = "\(name)$generic"
+        generator.unspecialised[bodyName] = (symbol: enclosing, shape: shape)
+        let code = SilFunction(bodyName, bodyType)
+        code.sourceFile = function.sourceFile
+        code.line = line
+        for parameter in closureExpression.symbol.parameters {
+            code.parameterNames.append(parameter.name)
+        }
+
+        var kept: Dictionary<CaptureKey, Capture> = [:]
+        for capture in captures {
+            if !indirect.contains(where: { i in i.capture === capture }) {
+                kept[capture.key] = capture
+            }
+        }
+
+        let info = ClosureInfo(contextClass, kept)
+        info.indirect = indirect
+        let lowering = FunctionLowering(generator, closureExpression.symbol, code, source, substitution, info)
+        lowering.lower(closureExpression.body)
+        if lowering.failed {
+            failed = true
+            return none
+        }
+
+        code.removeUnreachableBlocks()
+        _ = generator.silModule.add(code)
+        generator.associatedRecipes(code, enclosing, shape)
+        MoveChecker.check(code, source, generator.diagnosticBag)
+
+        // The closure's code: the generic one, given what the context holds.
+        let thunk = SilFunction(name, thick.implementation)
+        thunk.sourceFile = function.sourceFile
+        thunk.line = line
+        let thunkEntry = thunk.addBlock()
+        var given: SilValue[>..] = []
+        for parameter in thick.signature.parameters {
+            given.append(thunkEntry.addArgument(parameter))
+        }
+
+        let contextArgument = thunkEntry.addArgument(SilType.object)
+        let holder = thunkEntry.append(UncheckedRefCastInst(contextArgument, contextClass))
+        var i = hiddenAt
+        while i < contextClass.fields.count {
+            given.append(thunkEntry.append(LoadInst(thunkEntry.append(RefElementAddrInst(holder, i)), .Trivial)))
+            i += 1
+        }
+
+        given.append(contextArgument)
+        let reference = thunkEntry.append(FunctionRefInst(bodyName, bodyType))
+        if let thrown = bodyType.thrown {
+            let normal = thunk.addBlock()
+            var result: SilValue? = none
+            if bodyType.result != SilType.unit {
+                result = normal.addArgument(bodyType.result)
+            }
+
+            let failedBlock = thunk.addBlock()
+            let error = failedBlock.addArgument(thrown)
+            _ = thunkEntry.append(TryApplyInst(reference, bodyType.result, given, normal, failedBlock))
+            _ = normal.append(ReturnInst(result))
+            _ = failedBlock.append(ThrowInst(error))
+        } else {
+            let applied = thunkEntry.append(ApplyInst(reference, bodyType.result, given))
+            var result: SilValue? = none
+            if bodyType.result != SilType.unit {
+                result = applied
+            }
+
+            _ = thunkEntry.append(ReturnInst(result))
+        }
+
+        _ = generator.silModule.add(thunk)
+
+        // The context: what it captures, then the metadata and the tables.
+        locate(closureExpression.syntax)
+        let contextValue = hold(emit(AllocRefInst(contextClass)))
+        for capture in captures {
+            guard let value = capturedValue(capture, closureExpression) else {
+                return none
+            }
+
+            let fieldAddress = emit(RefElementAddrInst(contextValue, capture.field))
+            let pointee = (fieldAddress.type as! AddressType).pointee
+            if let array = pointee as? ArrayType, indirect.contains(where: { held in held.capture === capture }) {
+                _ = emit(StoreInst(emit(BuiltinInst("array_literal", array, [owned(value)])), fieldAddress, .Init))
+            } else if pointee is WeakStorageType {
+                _ = emit(StoreWeakInst(value, fieldAddress))
+                destroy(value)
+            } else if pointee is UnownedStorageType {
+                _ = emit(StoreUnownedInst(value, fieldAddress))
+                destroy(value)
+            } else {
+                _ = emit(StoreInst(owned(value), fieldAddress, .Assign))
+            }
+        }
+
+        var next = hiddenAt
+        for parameter in shape.parameters {
+            _ = emit(StoreInst(genericMetadata[parameter]!, emit(RefElementAddrInst(contextValue, next)), .Init))
+            next += 1
+        }
+
+        for (parameter, protocolType) in shape.requirements {
+            _ = emit(StoreInst(genericTables[GenericTableKey(parameter, protocolType)]!, emit(RefElementAddrInst(contextValue, next)), .Init))
+            next += 1
+        }
+
+        return emit(PartialApplyInst(emit(FunctionRefInst(name, thick.implementation)), unhold(contextValue), thick))
+    }
+
+    /// In a closure compiled with unspecialised code, what it captured of a
+    /// type parameter's type, out of the array of one its context holds it
+    /// in, into a slot of its own: a local's, a parameter's, read as any
+    /// other.
+    fn unpackIndirectCaptures() {
+        guard let info = closure, !info.indirect.isEmpty, let contextValue = context else {
+            return
+        }
+
+        for (capture, type) in info.indirect {
+            let array = emit(LoadInst(emit(RefElementAddrInst(contextValue, capture.field))))
+            let element = emit(BuiltinInst("array_get", type, [array, emit(IntegerLiteralInst(SilType.int, 0))]))
+            _ = emit(DestroyValueInst(array))
+            var name: String? = none
+            if case .Of(let captured) = capture.key, !captured.name.isEmpty {
+                name = captured.name
+            }
+
+            let slot = newSlot(type, name)
+            _ = emit(StoreInst(element, slot, .Init))
+            if case .Of(let captured) = capture.key {
+                if let local = captured as? LocalSymbol {
+                    slots[local] = slot
+                } else if let parameter = captured as? ParameterSymbol {
+                    spilled[parameter] = slot
+                }
+            } else {
+                selfAddress = slot
+            }
+        }
+    }
+
+    /// The function an optional of one wraps: of an enum whose cases are a
+    /// 'Some' of a thick function and a 'None' of nothing, the function's
+    /// type; none for any other (the C#'s list pattern in AsFunction).
+    static fn wrappedFunction(_ type: EnumType) -> ThickFunctionType? {
+        guard type.cases.count == 2, type.cases[0].name == "Some", type.cases[1].name == "None", type.cases[1].payload == none else {
+            return none
+        }
+
+        return type.cases[0].payload as? ThickFunctionType
+    }
+
+    /// A function, owned, as another type of it: what a generic type keeps
+    /// one in (SilGen.storedFunctionType), or what the code reading it has
+    /// it as — the same function where the two differ only in the names of
+    /// what they take, else one over it that converts. The value itself,
+    /// when it is neither's.
+    fn asFunction(_ value: SilValue, _ wanted: SilType) -> SilValue {
+        // An optional one: none, or the function it wraps as the other.
+        if let from = value.type as? EnumType, let to = wanted as? EnumType, let wrapped = FunctionLowering.wrappedFunction(from), let wrappedTo = FunctionLowering.wrappedFunction(to),
+            from != to {
+            if SilType.sameErasingOpaque(wrapped, wrappedTo) {
+                return emit(BuiltinInst("opaque_take_as", to, [owned(value)]))
+            }
+
+            let held = owned(value)
+            let someBlock = function.addBlock()
+            let payload = FunctionLowering.payload(someBlock, wrapped)
+            let noneBlock = function.addBlock()
+            let after = function.addBlock()
+            let made = after.addArgument(to)
+            jump(SwitchEnumInst(held, [(caseIndex: from.caseIndex("Some"), target: someBlock)], noneBlock))
+            current = someBlock
+            let converted = asFunction(payload, wrappedTo)
+            destroy(held)
+            branch(after, [emit(EnumInst(to, to.caseIndex("Some"), owned(converted)))])
+            current = noneBlock
+            destroy(held)
+            branch(after, [emit(EnumInst(to, to.caseIndex("None"), none))])
+            current = after
+            return made
+        }
+
+        guard let given = value.type as? ThickFunctionType, let target = wanted as? ThickFunctionType, given != target else {
+            return value
+        }
+
+        if SilType.sameErasingOpaque(given, target) {
+            return emit(BuiltinInst("opaque_take_as", target, [owned(value)]))
+        }
+
+        guard let made = generator.reabstraction(given, target) else {
+            return value
+        }
+
+        let holder = emit(AllocRefInst(made.context))
+        _ = emit(StoreInst(owned(value), emit(RefElementAddrInst(holder, 0)), .Init))
+        return emit(PartialApplyInst(emit(FunctionRefInst(made.thunk, target.implementation)), holder, target))
+    }
+
+    /// A stored field read, as the type it has here: a function a generic
+    /// type keeps in its own convention, as this code's.
+    fn asRead(_ read: SilValue?, _ access: BoundFieldAccess) -> SilValue? {
+        if let value = read, value.type is ThickFunctionType || value.type is EnumType, generator.storedFunctionType(access.field) != none, let here = lowerType(access.type),
+            value.type != here {
+            return asFunction(value, here)
+        }
+
+        return read
+    }
+
+    /// A function for a parameter of a function type of the callee's type
+    /// parameters' values, which it calls in the generic convention: a
+    /// closure already of that convention as it is, and any other given
+    /// through a thunk that converts, over a copy of it, until the call is
+    /// done.
+    fn genericFunctionArgument(_ argument: BoundExpression, _ expected: ThickFunctionType, _ borrows: inout SilValue[>..]) -> SilValue? {
+        guard let value = borrow(argument) else {
+            return none
+        }
+
+        borrows.append(value)
+        if value.type == expected {
+            return value
+        }
+
+        if let given = value.type as? ThickFunctionType, SilType.sameErasingOpaque(given, expected) {
+            return emit(BuiltinInst("opaque_borrow_as", expected, [value]))
+        }
+
+        guard let sourceType = value.type as? ThickFunctionType, let made = generator.reabstraction(sourceType, expected) else {
+            return missing(argument, "a function of type '\(value.type.description)' where unspecialised code takes '\(expected.description)'")
+        }
+
+        let holder = emit(AllocRefInst(made.context))
+        _ = emit(StoreInst(emit(CopyValueInst(value)), emit(RefElementAddrInst(holder, 0)), .Init))
+        let converted = hold(emit(PartialApplyInst(emit(FunctionRefInst(made.thunk, expected.implementation)), holder, expected)))
+        borrows.append(converted)
+        return converted
+    }
+
+    /// What a call binds its callee's type parameters to, with a protocol
+    /// extension's Self, which a call on this function's own self leaves
+    /// unsaid, bound to this function's Self.
+    fn ownSelfBound(_ callee: FunctionSymbol, _ bound: TypeSubstitution) -> TypeSubstitution {
+        // A member of this function's own generic type called on its own
+        // self, which says nothing of its type parameters: this function's.
+        var unbound: TypeParameterSymbol[>..] = []
+        for parameter in SilGen.typeParametersOf(callee) {
+            if bound.lookup(parameter) == none && isOpaqueHere(parameter) {
+                unbound.append(parameter)
+            }
+        }
+
+        if unbound.isEmpty {
+            return bound
+        }
+
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for parameter in bound.parameters {
+            map[parameter] = bound.lookup(parameter)!
+        }
+
+        for parameter in unbound {
+            map[parameter] = parameter
+        }
+
+        return TypeSubstitution(map)
+    }
+
+    /// A receiver of a type known here for an unspecialised callee that
+    /// knows it only as Self: its storage's address seen as Self's, for one
+    /// that changes it; else the value, already borrowed for the call, lent
+    /// from a slot that holds it without a copy.
+    fn genericReceiver(_ selfGiven: SilValue, _ expected: SilType, _ borrows: inout SilValue[>..]) -> SilValue {
+        if expected is AddressType {
+            return emit(BuiltinInst("opaque_cast", expected, [selfGiven]))
+        }
+
+        return genericLent(selfGiven, selfGiven.type, expected, &borrows)
+    }
+
+    /// The metadata and witness tables an unspecialised callee takes after
+    /// its own parameters: a type parameter's here as given, and where the
+    /// type is known, its constant metadata and the tables made for it,
+    /// referred to as they are — and its describer made, for the callee to
+    /// write one of its values out with.
+    fn genericHiddenArguments(_ shape: GenericShape, _ bound: TypeSubstitution, _ at: SyntaxNode, callee: FunctionSymbol? = none) -> SilValue[>..]? {
+        var hidden: SilValue[>..] = []
+        for parameter in shape.parameters {
+            let given = bound.lookup(parameter)!
+            guard let metadata = metadataOf(given) else {
+                return none
+            }
+
+            if !isOpaqueHere(given), let lowered = lowerType(given), !SilType.mentionsOpaque(lowered) {
+                var describes = true
+                if let known = callee {
+                    describes = generator.describesValues(known)
+                }
+
+                if describes {
+                    var debug = true
+                    if let known = callee {
+                        debug = generator.debugDescribesValues(known)
+                    }
+
+                    generator.describer(given, generator.metadataType(given, lowered), at, debug: debug)
+                }
+            }
+
+            // An existential a callee is given the type of,
+            // 'resolve((any P).self)', may be cast to there.
+            if let known = callee, given is ExistentialTypeSymbol, known.parameters.contains(where: { p in
+                if let metatype = p.type as? MetatypeTypeSymbol {
+                    return metatype.instanceType === parameter
+                }
+
+                return false
+            }) {
+                generator.caster(given, at)
+            }
+
+            hidden.append(metadata)
+        }
+
+        for (parameter, protocolType) in shape.requirements {
+            let given = bound.lookup(parameter)!
+            if isOpaqueHere(given) {
+                hidden.append(tableFor(canonicalHere(given), protocolType))
+            } else {
+                hidden.append(emit(BuiltinInst("witness_table_known:\(SilGen.qualifiedName(protocolType))", SilType.witnessTable, [metadataOf(given)!])))
+            }
+        }
+
+        return hidden
+    }
+}

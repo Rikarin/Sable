@@ -1,0 +1,126 @@
+module Main
+
+// A program run in the SIL interpreter, whole:
+//
+//     sable interpret <file.sb> [-O<level>] [--steps <limit>] [-- <arguments>]
+//
+// The C#'s is src/Sable.Driver/Commands/InterpretCommand.cs, made for the
+// compiler's tests (tests/compiler/sil). It does what the CodeGen tests'
+// harness does (tests/Sable.CodeGen.Tests, Programs.AssertAgree): it
+// compiles the program as Pipeline.Compile does, at -O0 unless an -O level
+// is given, and runs it with a step limit, 50,000,000 as for the examples
+// (ExampleProgramTests). Standard input is the interpreter's input, what
+// the program printed is written to standard output and standard error,
+// and the program ends as the harness takes it to — 0, the status it ended
+// itself with, or the trap's (134, or 1 for an error main threw). A leak is
+// said on standard error, as the harness fails one.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+import Sable.Text
+
+struct InterpretCommand {
+    static var usage: String => "usage: sable interpret <file.sb> [-O0|-O1|-O2|-O3|-Os|-Oz] [--steps <limit>] [-- <arguments>]"
+
+    static fn run(_ arguments: String[>..]) -> Int {
+        var input: String? = none
+        var steps = 50_000_000
+        var level: String? = none
+        var programArguments: String[>..] = []
+        var i = 0
+        while i < arguments.count {
+            let argument = arguments[i]
+            if argument == "--" {
+                for j in (i + 1)..<arguments.count {
+                    programArguments.append(arguments[j])
+                }
+
+                break
+            }
+
+            if argument == "--steps" && i + 1 < arguments.count, let limit = try? Int.parse(arguments[i + 1]) {
+                steps = limit
+                i += 2
+                continue
+            }
+
+            // -O is -O2, as 'sable dump sil' takes it.
+            if argument == "-O" || argument == "-O0" || argument == "-O1" || argument == "-O2" || argument == "-O3" || argument == "-Os" || argument == "-Oz" {
+                level = argument == "-O" ? "2" : String(argument.dropFirst(2))
+                i += 1
+                continue
+            }
+
+            if argument.hasPrefix("-") || input != none {
+                BuildCommand.fail(InterpretCommand.usage)
+                return 2
+            }
+
+            input = argument
+            i += 1
+        }
+
+        guard let path = input else {
+            BuildCommand.fail(InterpretCommand.usage)
+            return 2
+        }
+
+        if !File.exists(path) {
+            BuildCommand.fail("sable: no such file '\(path)'")
+            return 1
+        }
+
+        let target = NativeTarget.host
+        let optLevel = level ?? "0"
+        let parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>([optLevel != "0" ? "RELEASE" : "DEBUG"]))
+        let tree = SourceFile(Path.fileName(path), ParsedFile.parse(Library.source(path), parseOptions), directory: BuildCommand.directoryOf(path))
+        let (_, compiled, failed) = Pipeline.compile([tree], false, optLevel: optLevel, printing: false)
+        guard !failed, let silModule = compiled, silModule.entryPoint != none else {
+            return 1
+        }
+
+        // Made first: an async entry point is lowered as the interpreter is
+        // made, and the function to run is then the one that drives it.
+        let interpreter = SilInterpreter(silModule, steps)
+        let entry = silModule.entryPoint!
+        interpreter.input = InterpretCommand.standardInput()
+        interpreter.arguments = programArguments
+        var status = 0
+        var report = ""
+        do {
+            _ = try interpreter.run(entry)
+            // What a caught panic's calls held is leaked by design (Task.catchingPanic).
+            if interpreter.liveObjects != 0 && interpreter.panicsCaught == 0 {
+                report = "the interpreter found \(interpreter.liveObjects) object(s) leaked\n"
+            }
+        } catch {
+            report = error.report
+            status = error.exitStatus
+        }
+
+        var stdout = StandardOutput()
+        stdout.write(interpreter.output.build())
+        var stderr = StandardError()
+        stderr.write(interpreter.errorOutput.build() + report)
+        return status
+    }
+
+    /// Standard input, to its end.
+    static fn standardInput() -> String {
+        let handle = Runtime.fileStandard(0)
+        var bytes: U8[>..] = []
+        while true {
+            let read = Runtime.fileRead(handle, 65536, -1)
+            if read.isEmpty {
+                return String.fromUtf8Lossy(bytes)
+            }
+
+            bytes.append(contentsOf: read)
+        }
+    }
+}

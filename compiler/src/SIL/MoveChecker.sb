@@ -1,0 +1,407 @@
+module Compiler.SIL
+
+// src/Sable.SIL/MoveChecker.cs: move checking.
+//
+// Deliberately different from the C#:
+// - Its nested enums State and Access are MoveState and MoveAccess, and
+//   Access.None is MoveAccess.Nothing ('none' is a keyword); its Effect
+//   is effectOf ('effect' is reserved).
+// - Its set of the locations reported is a set of SilLocationKey
+//   (RootChecker.sb), which compares a SilLocation as the C#'s record
+//   struct does.
+// - Its SourceText.GetPosition is SourceLines.position (Syntax/SourceLines.sb).
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Syntax
+import Sable.Collections
+
+/// Where a variable stands on a path: not known, initialised, moved out
+/// of, or moved on one path into a block and not another.
+enum MoveState {
+    Unknown
+    Initialized
+    Moved
+    MaybeMoved
+}
+
+/// What an instruction does to a variable.
+enum MoveAccess {
+    Nothing
+    Read
+    Take
+    Write
+    Destroy
+}
+
+/// Move checking (docs/04 §3.2, docs/02 §2.3): a value of a '@noncopy'
+/// type is moved, never copied, and a variable is not used once its value
+/// has been moved out.
+///
+/// Runs on each function as it is lowered, before any pass. The lowering
+/// reads a move-only variable to borrow it with 'load_borrow', and to
+/// consume it with 'load [copy]'; here every such copy becomes
+/// 'load [take]', which leaves the slot empty — and an empty slot's
+/// destruction does nothing, so a moved-from variable needs no other
+/// change.
+///
+/// Then a forward dataflow over each variable that is move-only, or that
+/// an explicit 'move' takes from: on every path it is initialised, moved,
+/// or maybe moved — initialised on one path into a block and moved on
+/// another. A read or a move where it may have been moved is an error that
+/// says where the move was. A store initialises it again.
+///
+/// Last, any copy of a move-only value still in the function is an error:
+/// a borrowed parameter consumed, a part of a value moved out of something
+/// else.
+public struct MoveChecker {
+    public static fn check(_ function: SilFunction, _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        if function.blocks.isEmpty {
+            return
+        }
+
+        fn positionOf(_ at: SilInstruction) -> Int {
+            if let location = at.location {
+                return source.position(location.line, location.column)
+            }
+
+            return 0
+        }
+
+        fn report(_ code: ErrorCode, _ at: SilInstruction, _ message: String, _ related: DiagnosticLocation?) {
+            var diagnostic = SableDiagnostic.error(code, TextSpan(start: positionOf(at), length: 0), message)
+            if let also = related {
+                diagnostic.related.append(also)
+            }
+
+            diagnostics.add(diagnostic)
+        }
+
+        fn whereOf(_ at: SilInstruction) -> String {
+            if let location = at.location {
+                return "line \(location.line)"
+            }
+
+            return "earlier"
+        }
+
+        // Every consuming read of a move-only variable is a move.
+        for block in function.blocks {
+            for i in 0..<block.instructions.count {
+                // Not one that holds what it lends — a loop's element of an array of them — which nothing may move out (#345).
+                if let load = block.instructions[i] as? LoadInst, load.kind == .Copy, let slot = load.address as? AllocStackInst, slot.variableName != none,
+                    !slot.unmanaged, MoveChecker.isMoveOnly(slot.elementType) {
+                    let take = LoadInst(slot, .Take)
+                    take.block = block
+                    take.location = load.location
+                    block.instructions[i] = take as SilInstruction
+                    Uses.replace(function, load, take)
+                }
+            }
+        }
+
+        var variables: AllocStackInst[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let slot = instruction as? AllocStackInst, slot.variableName != none, !slot.elementType.isTrivial,
+                    MoveChecker.isMoveOnly(slot.elementType) || MoveChecker.isTakenFrom(function, slot) {
+                    variables.append(slot)
+                }
+            }
+        }
+
+        for variable in variables {
+            if let found = MoveChecker.useAfterMove(function, variable) {
+                let name = variable.variableName ?? ""
+                var message = "'\(name)' is used after its value was moved out of it, at \(whereOf(found.moved))"
+                if MoveChecker.isMoveOnly(variable.elementType) {
+                    message += "; '\(variable.elementType)' is @noncopy, so using it moves it"
+                }
+
+                var related: DiagnosticLocation? = none
+                if found.moved.location != none {
+                    related = DiagnosticLocation(none, TextSpan(start: positionOf(found.moved), length: 0), "'\(name)' is moved here")
+                }
+
+                report(.ERR_UsedAfterMove, found.use, message, related)
+            }
+        }
+
+        // What is left that copies a move-only value cannot be made a move.
+        var reported = Set<SilLocationKey>()
+        var instructions: SilInstruction[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                instructions.append(instruction)
+            }
+        }
+
+        for instruction in instructions {
+            if let copy = instruction as? CopyValueInst, MoveChecker.isMoveOnly(copy.type), reported.insert(SilLocationKey(copy.location)) {
+                var parameter = false
+                if let argument = copy.value as? SilArgument {
+                    parameter = argument.block == function.entry
+                }
+
+                report(
+                    .ERR_CopyOfNoncopyable,
+                    copy,
+                    parameter
+                    ? "a parameter of @noncopy type '\(copy.type)' is borrowed, so it cannot be moved; take it as 'consuming'"
+                    : "a value of @noncopy type '\(copy.type)' cannot be copied, and it cannot be moved out of what holds it",
+                    none
+                )
+            } else if let load = instruction as? LoadInst, load.kind == .Copy, MoveChecker.isMoveOnly(load.type), let captured = MoveChecker.capturedName(load.address),
+                reported.insert(SilLocationKey(load.location)) {
+                // A captured variable lives in a box the closure shares: moved
+                // out, the closure would find it empty, or move it again.
+                report(
+                    .ERR_CopyOfNoncopyable,
+                    load,
+                    "'\(captured)' is captured by a closure, so its @noncopy value '\(load.type)' can be borrowed but not moved, in the closure or out of it",
+                    none
+                )
+            } else if let load = instruction as? LoadInst, load.kind == .Copy, MoveChecker.isMoveOnly(load.type), reported.insert(SilLocationKey(load.location)) {
+                report(
+                    .ERR_PartialMove,
+                    load,
+                    "a value of @noncopy type '\(load.type)' cannot be moved out of a field or an element; move the whole value",
+                    none
+                )
+            } else if let element = instruction as? BuiltinInst, element.name == "array_get", MoveChecker.isMoveOnly(element.type),
+                reported.insert(SilLocationKey(element.location)) {
+                // An element of an array of them read out, or copied in from
+                // another, is a copy (#345): one is lent, or taken out
+                // ('removeLast()'), or the whole array moved.
+                report(
+                    .ERR_PartialMove,
+                    element,
+                    "a value of @noncopy type '\(element.type)' cannot be moved out of an array's element; borrow it where it is, or take it out of the array",
+                    none
+                )
+            } else if let copied = instruction as? BuiltinInst,
+                copied.name == "array_append_all" || copied.name == "array_append_repeating" || copied.name == "array_of_slice",
+                copied.operands.contains(where: { MoveChecker.copiesElements($0) }), reported.insert(SilLocationKey(copied.location)) {
+                report(.ERR_CopyOfNoncopyable, copied, "the elements are @noncopy, so they cannot be copied into an array", none)
+            }
+        }
+    }
+
+    static fn isMoveOnly(_ type: SilType) -> Bool {
+        if let nominal = type as? NominalType {
+            return nominal.isNoncopyable
+        }
+
+        if let array = type as? ArrayType, let nominal = array.element as? NominalType {
+            return nominal.isNoncopyable
+        }
+
+        return false
+    }
+
+    /// Whether an explicit 'move' takes from the variable: a 'load [take]' of it.
+    static fn isTakenFrom(_ function: SilFunction, _ slot: AllocStackInst) -> Bool {
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let take = instruction as? LoadInst, take.kind == .Take, take.address === slot {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// An operand that copies move-only elements into an array: a slice of
+    /// them, or one of them given by value.
+    static fn copiesElements(_ operand: SilValue) -> Bool {
+        if let slice = operand.type as? SliceType, MoveChecker.isMoveOnly(slice.element) {
+            return true
+        }
+
+        return MoveChecker.isMoveOnly(operand.type) && !(operand.type is ArrayType) && !(operand.type is AddressType)
+    }
+
+    /// The variable whose box an address is the value of — a local a
+    /// closure captures, reached through its slot or through the
+    /// closure's context — or none.
+    static fn capturedName(_ address: SilValue) -> String? {
+        // A box is the one-field class lowering keeps a captured variable in.
+        guard let element = address as? RefElementAddrInst, element.fieldIndex == 0, let boxType = element.reference.type as? ClassType, boxType.boxed != none else {
+            return none
+        }
+
+        let box = element.reference
+        var held: SilValue? = none
+        if let load = box as? LoadInst {
+            held = load.address
+        } else if let load = box as? LoadBorrowInst {
+            held = load.address
+        }
+
+        guard let address = held else {
+            return none
+        }
+
+        if let slot = address as? AllocStackInst, let name = slot.variableName {
+            return name
+        }
+
+        if let field = address as? RefElementAddrInst, let context = field.reference.type as? ClassType, field.fieldIndex < context.fields.count {
+            return context.fields[field.fieldIndex].name
+        }
+
+        return none
+    }
+
+    /// The first read or move of the variable where it may already have been moved, with that move.
+    static fn useAfterMove(_ function: SilFunction, _ variable: AllocStackInst) -> (use: SilInstruction, moved: SilInstruction)? {
+        let blocks = SilVerifier.reversePostorder(function)
+        var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        for block in blocks {
+            predecessors[block] = []
+        }
+
+        for block in blocks {
+            for successor in block.successors {
+                if predecessors.contains(successor) {
+                    predecessors[successor, default: []].append(block)
+                }
+            }
+        }
+
+        var exit: Dictionary<SilBlock, (state: MoveState, moved: SilInstruction?)> = [:]
+        var found: (use: SilInstruction, moved: SilInstruction)? = none
+        var hasFound = false
+
+        // To a fixed point: a loop's back edge can carry a move round.
+        var round = 0
+        while round < 2 * blocks.count + 2 {
+            var changed = false
+            for block in blocks {
+                var incoming: (state: MoveState, moved: SilInstruction?)[>..] = []
+                for predecessor in predecessors[block] ?? [] {
+                    if let left = exit[predecessor] {
+                        incoming.append(left)
+                    }
+                }
+
+                let merged = MoveChecker.merge(incoming)
+                var state = merged.state
+                var moved = merged.moved
+                for instruction in block.instructions {
+                    let access = MoveChecker.effectOf(instruction, variable)
+                    if access == .Write {
+                        state = .Initialized
+                        moved = none
+                    } else if (access == .Read || access == .Take) && (state == .Moved || state == .MaybeMoved) {
+                        if !hasFound {
+                            found = (use: instruction, moved: moved!)
+                            hasFound = true
+                        }
+                    } else if access == .Take {
+                        state = .Moved
+                        moved = instruction
+                    } else if access == .Destroy {
+                        state = .Unknown
+                        moved = none
+                    }
+                }
+
+                var same = false
+                if let old = exit[block], old.state == state {
+                    if let oldMove = old.moved, let newMove = moved {
+                        same = oldMove === newMove
+                    } else {
+                        same = old.moved == none && moved == none
+                    }
+                }
+
+                if !same {
+                    exit[block] = (state: state, moved: moved)
+                    changed = true
+                }
+            }
+
+            if !changed {
+                break
+            }
+
+            round += 1
+        }
+
+        return found
+    }
+
+    static fn merge(_ incoming: (state: MoveState, moved: SilInstruction?)[>..]) -> (state: MoveState, moved: SilInstruction?) {
+        var state = MoveState.Unknown
+        var moved: SilInstruction? = none
+        for entry in incoming {
+            if moved == none {
+                moved = entry.moved
+            }
+
+            if state == .Unknown {
+                state = entry.state
+            } else if entry.state == .Unknown {
+                // What is known already stands.
+            } else if state == entry.state {
+                // The same on both paths.
+            } else {
+                state = .MaybeMoved
+            }
+        }
+
+        return (state: state, moved: moved)
+    }
+
+    /// Whether an address is a part of the slot: through fields, tuple elements and payloads.
+    static fn reaches(_ address: SilValue, _ slot: AllocStackInst) -> Bool {
+        if let s = address as? AllocStackInst {
+            return s === slot
+        }
+
+        if let element = address as? StructElementAddrInst {
+            return MoveChecker.reaches(element.address, slot)
+        }
+
+        if let element = address as? TupleElementAddrInst {
+            return MoveChecker.reaches(element.address, slot)
+        }
+
+        if let element = address as? EnumPayloadAddrInst {
+            return MoveChecker.reaches(element.address, slot)
+        }
+
+        return false
+    }
+
+    /// What an instruction does to the variable: reads it, moves out of it, writes it, or ends it.
+    static fn effectOf(_ instruction: SilInstruction, _ variable: AllocStackInst) -> MoveAccess {
+        if let store = instruction as? StoreInst, store.address === variable {
+            return .Write
+        }
+
+        if let take = instruction as? LoadInst, take.kind == .Take, take.address === variable {
+            return .Take
+        }
+
+        if let destroy = instruction as? DestroyAddrInst, destroy.address === variable {
+            return .Destroy
+        }
+
+        if instruction is DeallocStackInst {
+            return .Nothing
+        }
+
+        if instruction is StructElementAddrInst || instruction is TupleElementAddrInst || instruction is EnumPayloadAddrInst {
+            return .Nothing
+        }
+
+        if instruction.operands.contains(where: { o in o.type is AddressType && MoveChecker.reaches(o, variable) }) {
+            return .Read
+        }
+
+        return .Nothing
+    }
+}

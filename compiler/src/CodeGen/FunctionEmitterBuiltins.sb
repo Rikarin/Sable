@@ -1,0 +1,1522 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/LlvmEmitter.cs, lines 5594-6951: FunctionEmitter's
+// Builtin, from its start through the second switch's cases up to
+// 'string_buffer_make'. The rest of that switch, and what follows it (the
+// comparisons, and the error for a builtin with no lowering), is
+// 'builtinMore' (FunctionEmitterBuiltinsMore.sb), which the second match's
+// default arm calls.
+//
+// The C#'s local function 'Result' is the closure 'result'. A C# case with a
+// 'when' guard is a 'case let x where ...' arm, in the same place, so that the
+// order in which the arms are tried is the C#'s. 'SilBuiltins.BlackBox' and
+// 'Coverage.Builtin' are matched by their text, "black_box" and
+// "coverage_hit": a pattern is a literal here. The two 'ref_is_unique'
+// cases are one arm calling 'refIsUniqueArray' or 'refIsUnique', after the
+// match. The C#'s 'Continue' is 'continueAt' ('continue' is a keyword).
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Text
+
+extension FunctionEmitter {
+    fn builtin(_ builtin: BuiltinInst) {
+        var operands: String[>..] = []
+        for operand in builtin.operands {
+            operands.append(name(operand))
+        }
+
+        let result: () -> String = {
+            let made = self.fresh()
+            self.names[builtin] = made
+            return made
+        }
+
+        if builtin.name.hasPrefix("atomic_") {
+            atomic(builtin, operands, result)
+            return
+        }
+
+        // An inline array's (#304): its elements where it is.
+        if fixedBuiltin(builtin, operands, result) {
+            return
+        }
+
+        if let (elementary, floatType) = FloatFunctions.find(builtin.name) {
+            line("\(result()) = \(LlvmEmitter.mathCall(elementary, floatType, operands, emitter.windows))")
+            return
+        }
+
+        // Bytes read as an integer: the last byte's index checked as an
+        // element's would be, and a negative offset refused, so that all
+        // of them are in the slice; then one load, aligned or not.
+        if builtin.name.hasPrefix("bytes_load_") {
+            let integer = LlvmEmitter.type(builtin.type)
+            let width = SilType.integerInfo(builtin.type)!.bits / 8
+            let first = builtin.operands[0].type is ArrayType
+                ? inlineElement(operands[0], operands[1], (builtin.operands[0].type as! ArrayType).element, elements: width)
+                : sliceElement(operands[0], operands[1], builtin.operands[0].type as! SliceType, elements: width)
+            line("\(result()) = load \(integer), ptr \(first), align 1, !tbaa \(LlvmEmitter.tbaaScalar)")
+            return
+        }
+
+        // An integer written as bytes: the slice made the only reference to
+        // its run and the last byte's index checked, as writing that byte
+        // would, then one store.
+        if builtin.name.hasPrefix("bytes_store_") {
+            let integer = LlvmEmitter.type(builtin.operands[2].type)
+            let width = SilType.integerInfo(builtin.operands[2].type)!.bits / 8
+            if let bytes = (builtin.operands[0].type as! AddressType).pointee as? ArrayType {
+                if !builtin.name.hasPrefix("bytes_store_array_unique_") {
+                    makeUnique(operands[0], bytes)
+                }
+
+                let array = fresh()
+                line("\(array) = load ptr, ptr \(operands[0])")
+                let start = inlineElement(array, operands[1], bytes.element, elements: width)
+                line("store \(integer) \(operands[2]), ptr \(start), align 1, !tbaa \(LlvmEmitter.tbaaScalar)")
+                return
+            }
+
+            let written = (builtin.operands[0].type as! AddressType).pointee as! SliceType
+            var first: String
+            if builtin.name.hasPrefix("bytes_store_unique_") {
+                // The only reference to its buffer already (an array's
+                // place viewed in place): the index checked, and no call.
+                let slice = fresh()
+                line("\(slice) = load \(LlvmEmitter.type(written)), ptr \(operands[0])")
+                first = sliceElement(slice, operands[1], written, elements: width)
+            } else {
+                negativeOffsetTraps(operands[1])
+                let lastIndex = fresh()
+                let from = fresh()
+                line("\(lastIndex) = add i64 \(operands[1]), \(width - 1)")
+                let last = sliceMutableElement(operands[0], lastIndex, written)
+                line("\(from) = getelementptr inbounds i8, ptr \(last), i64 \(1 - width)")
+                first = from
+            }
+
+            line("store \(integer) \(operands[2]), ptr \(first), align 1, !tbaa \(LlvmEmitter.tbaaScalar)")
+            return
+        }
+
+        if builtin.name.hasPrefix("bitcast_") {
+            line("\(result()) = bitcast \(LlvmEmitter.type(builtin.operands[0].type)) \(operands[0]) to \(LlvmEmitter.type(builtin.type))")
+            return
+        }
+
+        if SimdBuiltins.isSimd(builtin.name) {
+            simd(builtin, operands, result)
+            return
+        }
+
+        if numericIntrinsic(builtin, operands, result) {
+            return
+        }
+
+        if numeric(builtin, operands, result) {
+            return
+        }
+
+        if builtin.name.hasPrefix("inline_") {
+            inline(builtin, operands, result)
+            return
+        }
+
+        match builtin.name {
+            // A task: its root frame's start, resume and drop functions,
+            // what the start is given, its priority, and whether it is detached.
+            case "task_spawn" => {
+                let handle = fresh()
+                line("\(handle) = call ptr @sable_task_spawn(ptr \(operands[0]), ptr \(operands[1]), ptr \(operands[2]), ptr \(operands[3]), i64 \(operands[4]), i1 zeroext \(operands[5]))")
+                line("\(result()) = ptrtoint ptr \(handle) to i64")
+                return
+            }
+
+            case "task_priority" => {
+                line("\(result()) = call i64 @sable_task_priority()")
+                return
+            }
+
+            case "task_timed_begin" => {
+                line("call void @sable_task_timed_begin()")
+                return
+            }
+
+            case "task_timed_end" => {
+                line("call void @sable_task_timed_end()")
+                return
+            }
+
+            case "task_timed_woken" => {
+                line("\(result()) = call zeroext i1 @sable_task_timed_woken()")
+                return
+            }
+
+            case "task_spawn_cancelled" => {
+                line("call void @sable_task_spawn_cancelled()")
+                return
+            }
+
+            case "task_handler_push" => {
+                line("call void @sable_task_handler_push(ptr \(operands[0]), ptr \(operands[1]))")
+                return
+            }
+
+            case "task_handler_pop" => {
+                line("call void @sable_task_handler_pop()")
+                return
+            }
+
+            // Groups, by handle: their children, in the order they finish.
+            case "task_group_new" => {
+                let group = fresh()
+                line("\(group) = call ptr @sable_group_new()")
+                line("\(result()) = ptrtoint ptr \(group) to i64")
+                return
+            }
+
+            case "task_group_add" => {
+                let group = fresh()
+                let task = fresh()
+                line("\(group) = inttoptr i64 \(operands[0]) to ptr")
+                line("\(task) = inttoptr i64 \(operands[1]) to ptr")
+                line("call void @sable_group_add(ptr \(group), ptr \(task))")
+                return
+            }
+
+            case "task_group_take" => {
+                let group = fresh()
+                let task = fresh()
+                line("\(group) = inttoptr i64 \(operands[0]) to ptr")
+                line("\(task) = call ptr @sable_group_take(ptr \(group))")
+                line("\(result()) = ptrtoint ptr \(task) to i64")
+                return
+            }
+
+            case "task_group_free" => {
+                let group = fresh()
+                line("\(group) = inttoptr i64 \(operands[0]) to ptr")
+                line("call void @sable_group_free(ptr \(group))")
+                return
+            }
+
+            case "async_group_wait" => {
+                let group = fresh()
+                line("\(group) = inttoptr i64 \(operands[0]) to ptr")
+                line("\(result()) = call zeroext i1 @sable_group_wait(ptr \(group))")
+                return
+            }
+
+            case "task_release", "task_cancel" => {
+                let handle = fresh()
+                line("\(handle) = inttoptr i64 \(operands[0]) to ptr")
+                line("call void @sable_\(builtin.name)(ptr \(handle))")
+                return
+            }
+
+            // The places a task waits (AsyncLowering): each says whether it must suspend.
+            case "async_wait" => {
+                let handle = fresh()
+                line("\(handle) = inttoptr i64 \(operands[0]) to ptr")
+                line("\(result()) = call zeroext i1 @sable_task_wait(ptr \(handle))")
+                return
+            }
+
+            case "async_yield" => {
+                line("\(result()) = call zeroext i1 @sable_task_yield()")
+                return
+            }
+
+            case "async_sleep" => {
+                line("\(result()) = call zeroext i1 @sable_task_sleep(i64 \(operands[0]))")
+                return
+            }
+
+            case "async_frame_free" => {
+                line("call void @sable_frame_free(ptr \(operands[0]))")
+                return
+            }
+
+            case "task_is_cancelled" => {
+                line("\(result()) = call zeroext i1 @sable_task_is_cancelled()")
+                return
+            }
+
+            case "task_drain" => {
+                line("call void @sable_tasks_drain()")
+                return
+            }
+
+            case "object_unmade" => {
+                line("call void @sable_object_unmade(ptr \(operands[0]))")
+                return
+            }
+
+            case "task_run_until_main" => {
+                line("call void @sable_task_run_until_main()")
+                return
+            }
+
+            // A value crossing from one task to another: its objects shared.
+            case "share" => {
+                share(builtin.operands[0].type, operands[0])
+                return
+            }
+
+            // A value about to be stored into an object, or what storage
+            // inside it holds now: shared too, if the object is — its
+            // header's flag word, at 12, has SABLE_SHARED (512), or
+            // SABLE_IMMORTAL (1), which any thread reaches. The object
+            // itself, or the array's buffer or the box in a slot.
+            case "share_into", "share_into_at" => {
+                var owner = operands[0]
+                let inSlot = builtin.operands[0].type is AddressType
+                if inSlot {
+                    owner = fresh()
+                    line("\(owner) = load ptr, ptr \(operands[0])")
+                }
+
+                if builtin.operands.count == 3 {
+                    let described = builtin.operands[2]
+                    shareInto(owner, {
+                        self.line("call void @sable_opaque_share(ptr \(operands[1]), ptr \(self.name(described)))")
+                    }, true)
+                    return
+                }
+
+                shareInto(owner, {
+                    self.share(FunctionEmitter.shareable(builtin), self.shareValue(builtin, operands[1]))
+                }, inSlot)
+                return
+            }
+
+            // Into a global, which every thread reaches: if there are any
+            // but the first (threads.c), which shares them as it starts one.
+            case "share_global", "share_global_at" => {
+                let threads = fresh()
+                let several = fresh()
+                let shareLabel = newLabel("share")
+                let after = newLabel("shared")
+                line("\(threads) = load atomic i8, ptr @sable_threaded monotonic, align 1")
+                line("\(several) = icmp ne i8 \(threads), 0")
+                line("br i1 \(several), label %\(shareLabel), label %\(after)")
+                continueAt(shareLabel)
+                share(FunctionEmitter.shareable(builtin), shareValue(builtin, operands[0]))
+                line("br label %\(after)")
+                continueAt(after)
+                return
+            }
+
+            // Raw memory (RawPtr, NativeMemory): addresses as Ints. The
+            // runtime allocates at any alignment; bytes are moved and
+            // filled by LLVM's own memmove and memset.
+            case "raw_alloc" => {
+                let room = fresh()
+                line("\(room) = call ptr @sable_raw_alloc(i64 \(operands[0]), i64 \(operands[1]))")
+                line("\(result()) = ptrtoint ptr \(room) to i64")
+                return
+            }
+
+            case "raw_free" => {
+                line("call void @sable_raw_free(ptr \(rawAddress(operands[0])))")
+                return
+            }
+
+            case "raw_copy" => {
+                line("call void @llvm.memmove.p0.p0.i64(ptr \(rawAddress(operands[0])), ptr \(rawAddress(operands[1])), i64 \(operands[2]), i1 false)")
+                return
+            }
+
+            case "raw_fill" => {
+                line("call void @llvm.memset.p0.i64(ptr \(rawAddress(operands[0])), i8 \(operands[1]), i64 \(operands[2]), i1 false)")
+                return
+            }
+
+            case "raw_from_bytes" => {
+                let type = builtin.operands[1].type as! SliceType
+                let someLabel = newLabel("bytes")
+                let after = newLabel("after")
+                let empty = fresh()
+                let count = slicePart(operands[1], type, 2)
+                line("\(empty) = icmp eq i64 \(count), 0")
+                line("br i1 \(empty), label %\(after), label %\(someLabel)")
+                continueAt(someLabel)
+                let first = sliceElement(operands[1], "0", type, check: false)
+                line("call void @llvm.memcpy.p0.p0.i64(ptr \(rawAddress(operands[0])), ptr \(first), i64 \(count), i1 false)")
+                line("br label %\(after)")
+                continueAt(after)
+                return
+            }
+
+            case "array_append_raw" => {
+                let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
+                siteForRuntime()
+                line("call void @sable_array_append_raw(ptr \(operands[0]), ptr \(arrayMetadataOf(arrayType)), ptr \(rawAddress(operands[1])), i64 \(operands[2]))")
+                return
+            }
+
+            // The slice made the only reference to its run first, as a
+            // write of its first byte would.
+            case "bytes_from_raw" => {
+                let type = (builtin.operands[0].type as! AddressType).pointee as! SliceType
+                let empty = fresh()
+                let someLabel = newLabel("bytes")
+                let after = newLabel("after")
+                line("\(empty) = icmp eq i64 \(operands[3]), 0")
+                line("br i1 \(empty), label %\(after), label %\(someLabel)")
+                continueAt(someLabel)
+                let first = sliceMutableElement(operands[0], operands[1], type)
+                line("call void @llvm.memcpy.p0.p0.i64(ptr \(first), ptr \(rawAddress(operands[2])), i64 \(operands[3]), i1 false)")
+                line("br label %\(after)")
+                continueAt(after)
+                return
+            }
+
+            // A value at an address: copied out (retained), moved out (as
+            // it is), or moved in. An opaque one through its buffer, by its
+            // value witnesses. Aligned as its type is, or to a byte.
+            case "raw_load", "raw_load_unaligned", "raw_take" => {
+                let at = rawAddress(operands[0])
+                if LlvmEmitter.held(builtin.type) {
+                    let buffer = opaqueBuffer(builtin.type)
+                    names[builtin] = buffer
+                    if builtin.name == "raw_take" {
+                        opaqueMove(builtin.type, buffer, at)
+                    } else {
+                        opaqueWitness(builtin.type, LlvmEmitter.copyWitness, [buffer, at])
+                    }
+
+                    return
+                }
+
+                let align = builtin.name == "raw_load_unaligned" ? 1 : TypeLayout.align(builtin.type).max(other: 1)
+                let value = result()
+                line("\(value) = load \(LlvmEmitter.type(builtin.type)), ptr \(at), align \(align)")
+                if builtin.name != "raw_take" {
+                    own(true, builtin.type, value)
+                }
+
+                return
+            }
+
+            case "raw_init", "raw_init_unaligned" => {
+                let at = rawAddress(operands[0])
+                let type = builtin.operands[1].type
+                // Whose the memory is, and which threads reach it, no one knows: shared.
+                if !type.isTrivial {
+                    share(type, operands[1])
+                }
+
+                if LlvmEmitter.held(type) {
+                    opaqueMove(type, at, operands[1])
+                    return
+                }
+
+                let align = builtin.name == "raw_init_unaligned" ? 1 : TypeLayout.align(type).max(other: 1)
+                line("store \(LlvmEmitter.type(type)) \(operands[1]), ptr \(at), align \(align)")
+                return
+            }
+
+            // Actors: where the running task is, by identity (an actor
+            // object's address, 1 for the main actor, 0 for anywhere), and
+            // a hop to one — a place the task may suspend.
+            case "address_to_int" => {
+                line("\(result()) = ptrtoint ptr \(operands[0]) to i64")
+                return
+            }
+
+            // Where a value, an array's elements or a slice's are, for C,
+            // and the end of it: for the passes, not for the machine.
+            case "address_begin" => {
+                line("\(result()) = ptrtoint ptr \(operands[0]) to i64")
+                return
+            }
+
+            case "address_end", "slice_end", "forget" => {
+                return
+            }
+
+            case "enum_take_payload" => {
+                names[builtin] = operands[0]
+                return
+            }
+
+            case "array_address" => {
+                let addressed = (builtin.operands[0].type as! AddressType).pointee as! SliceType
+                line("call void @sable_slice_make_unique(ptr \(operands[0]), ptr \(arrayMetadataOf(ArrayType(addressed.element))))")
+                let slice = fresh()
+                let elements = fresh()
+                let first = fresh()
+                line("\(slice) = load \(LlvmEmitter.type(addressed)), ptr \(operands[0])")
+                line("\(elements) = call ptr @sable_buffer_elements(ptr \(slicePart(slice, addressed, 0)))")
+                line("\(first) = \(elementAt(addressed.element, elements, slicePart(slice, addressed, 1)))")
+                line("\(result()) = ptrtoint ptr \(first) to i64")
+                return
+            }
+
+            case "slice_address" => {
+                let addressed = builtin.operands[0].type as! SliceType
+                let elements = fresh()
+                let first = fresh()
+                line("\(elements) = call ptr @sable_buffer_elements(ptr \(slicePart(operands[0], addressed, 0)))")
+                line("\(first) = \(elementAt(addressed.element, elements, slicePart(operands[0], addressed, 1)))")
+                line("\(result()) = ptrtoint ptr \(first) to i64")
+                return
+            }
+
+            // A function's C entry: emitted with the exported functions'.
+            case "c_address" => {
+                let entry = (builtin.operands[0] as! FunctionRefInst).function
+                emitter.cEntries.insert(entry)
+                line("\(result()) = ptrtoint ptr @\(LlvmEmitter.cEntry(entry)) to i64")
+                return
+            }
+
+            case "task_actor_current" => {
+                let actorPointer = fresh()
+                line("\(actorPointer) = call ptr @sable_actor_current()")
+                line("\(result()) = ptrtoint ptr \(actorPointer) to i64")
+                return
+            }
+
+            case "async_hop" => {
+                let actorPointer = fresh()
+                line("\(actorPointer) = inttoptr i64 \(operands[0]) to ptr")
+                line("\(result()) = call zeroext i1 @sable_actor_hop(ptr \(actorPointer))")
+                return
+            }
+
+            // Locks and conditions, by handle (runtime/locks.c).
+            case "lock_new", "rwlock_new", "condition_new" => {
+                let made = fresh()
+                line("\(made) = call ptr @sable_\(builtin.name)()")
+                line("\(result()) = ptrtoint ptr \(made) to i64")
+                return
+            }
+
+            case "lock_free", "lock_acquire", "lock_acquire_later", "lock_release", "condition_free", "condition_signal", "condition_broadcast", "rwlock_free", "rwlock_write", "rwlock_write_done" => {
+                line("call void @sable_\(builtin.name)(ptr \(rawAddress(operands[0])))")
+                return
+            }
+
+            case "lock_try_acquire" => {
+                line("\(result()) = call zeroext i1 @sable_lock_try_acquire(ptr \(rawAddress(operands[0])))")
+                return
+            }
+
+            // Epochs (runtime/epochs.c): what a lock-free collection reads its
+            // shared pointers under, and frees what it unlinked through.
+            case "epoch_pin", "epoch_unpin" => {
+                line("call void @sable_\(builtin.name)()")
+                return
+            }
+
+            case "epoch_retire" => {
+                line("call void @sable_epoch_retire(ptr \(rawAddress(operands[0])))")
+                return
+            }
+
+            case "epoch_advance" => {
+                line("\(result()) = call i64 @sable_epoch_advance()")
+                return
+            }
+
+            case "rwlock_read" => {
+                let counted = fresh()
+                line("\(counted) = call ptr @sable_rwlock_read(ptr \(rawAddress(operands[0])))")
+                line("\(result()) = ptrtoint ptr \(counted) to i64")
+                return
+            }
+
+            case "rwlock_read_done" => {
+                line("call void @sable_rwlock_read_done(ptr \(rawAddress(operands[0])), ptr \(rawAddress(operands[1])))")
+                return
+            }
+
+            case "condition_wait" => {
+                line("call void @sable_condition_wait(ptr \(rawAddress(operands[0])), ptr \(rawAddress(operands[1])), i64 \(operands[2]))")
+                return
+            }
+
+            // Wait lists, by handle: what a channel's receivers park in.
+            case "task_waitlist_new" => {
+                let list = fresh()
+                line("\(list) = call ptr @sable_waitlist_new()")
+                line("\(result()) = ptrtoint ptr \(list) to i64")
+                return
+            }
+
+            case "task_waitlist_free", "task_waitlist_wake", "task_waitlist_wake_one", "task_waitlist_grant" => {
+                let list = fresh()
+                line("\(list) = inttoptr i64 \(operands[0]) to ptr")
+                line("call void @sable_\(builtin.name.slice(from: 5, to: builtin.name.count))(ptr \(list))")
+                return
+            }
+
+            // A socket to be ready (the reactor), and work on the blocking pool.
+            case "async_io_wait" => {
+                line("\(result()) = call zeroext i1 @sable_task_io_wait(i64 \(operands[0]), i1 zeroext \(operands[1]))")
+                return
+            }
+
+            case "async_blocking" => {
+                line("\(result()) = call zeroext i1 @sable_task_blocking(ptr \(operands[0]), ptr \(operands[1]))")
+                return
+            }
+
+            // Sockets (runtime/net.c), by handle: each builtin the runtime's
+            // function of its name, a slice its buffer, start and count,
+            // and an array given the metadata to make it with. And threads
+            // (runtime/parallel.c), and their and tasks' locals.
+            case "thread_local_find" => {
+                findThreadLocal(operands[0], result)
+                return
+            }
+
+            // A call site's callee counted (SIL's CallProfile.cs): a closure by its code.
+            case "profile_count" => {
+                line("call void @sable_profile_count(ptr @sable_profile_table, i64 \(operands[0]), ptr \(code(builtin.operands[1], operands[1])))")
+                return
+            }
+
+            case "function_is" => {
+                line("\(result()) = icmp eq ptr \(code(builtin.operands[0], operands[0])), \(operands[1])")
+                return
+            }
+
+            case "closure_context_borrowed" => {
+                line("\(result()) = extractvalue { ptr, ptr } \(operands[0]), 1")
+                return
+            }
+
+            case "closure_context" => {
+                let context = result()
+                line("\(context) = extractvalue { ptr, ptr } \(operands[0]), 1")
+                own(true, SilType.object, context)
+                return
+            }
+
+            // Freed here: none remembered is found again (FindThreadLocal).
+            case "thread_local_free" => {
+                line("store i64 0, ptr \(threadLocalCache().key)")
+                line("call void @sable_thread_local_free(i64 \(operands[0]))")
+                return
+            }
+
+            // A call into the runtime and no more: its C function, given
+            // the operands, an address as a pointer.
+            case let runtimeCall where SilBuiltins.runtimeCall(runtimeCall) != none => {
+                let (callResult, callParameters) = SilBuiltins.runtimeCall(runtimeCall)!
+                var passed: String[>..] = []
+                var i = 0
+                for kind in callParameters {
+                    passed.append(kind == 'p' ? "ptr \(rawAddress(operands[i]))" : "\(LlvmEmitter.runtimeCallType(kind, parameter: true)) \(operands[i])")
+                    i += 1
+                }
+
+                let call = "@sable_\(runtimeCall)(\(passed.joined(separator: ", ")))"
+                match callResult {
+                    case 'v' => line("call void \(call)")
+                    case 'p' => {
+                        let pointer = fresh()
+                        line("\(pointer) = call ptr \(call)")
+                        line("\(result()) = ptrtoint ptr \(pointer) to i64")
+                    }
+
+                    default => line("\(result()) = call \(LlvmEmitter.runtimeCallType(callResult)) \(call)")
+                }
+
+                return
+            }
+
+            case let net where net.hasPrefix("net_") || net.hasPrefix("thread_") || net.hasPrefix("task_local_") => {
+                var passed: String[>..] = []
+                for i in 0..<operands.count {
+                    let type = builtin.operands[i].type
+                    if let slice = type as? SliceType {
+                        passed.append("ptr \(slicePart(operands[i], slice, 0))")
+                        passed.append("i64 \(slicePart(operands[i], slice, 1))")
+                        passed.append("i64 \(slicePart(operands[i], slice, 2))")
+                    } else {
+                        passed.append((type == SilType.int ? "i64 " : type == SilType.bool ? "i1 zeroext " : "ptr ") + operands[i])
+                    }
+                }
+
+                if let made = builtin.type as? ArrayType {
+                    passed.append("ptr \(emitter.arrayMetadata(made))")
+                }
+
+                let call = "@sable_\(net)(\(passed.joined(separator: ", ")))"
+                if builtin.type == SilType.unit {
+                    line("call void \(call)")
+                } else if builtin.type == SilType.int {
+                    line("\(result()) = call i64 \(call)")
+                } else if builtin.type == SilType.bool {
+                    line("\(result()) = call zeroext i1 \(call)")
+                } else {
+                    line("\(result()) = call ptr \(call)")
+                }
+
+                return
+            }
+
+            case "async_park" => {
+                let list = fresh()
+                line("\(list) = inttoptr i64 \(operands[0]) to ptr")
+                line("\(result()) = call zeroext i1 @sable_task_park(ptr \(list))")
+                return
+            }
+
+            case "async_park_cancellable" => {
+                let list = fresh()
+                line("\(list) = inttoptr i64 \(operands[0]) to ptr")
+                line("\(result()) = call zeroext i1 @sable_task_park_cancellable(ptr \(list), i64 \(operands[1]))")
+                return
+            }
+
+            case "task_waitlist_ticket" => {
+                let list = fresh()
+                line("\(list) = inttoptr i64 \(operands[0]) to ptr")
+                line("\(result()) = call i64 @sable_waitlist_ticket(ptr \(list))")
+                return
+            }
+
+            // Coverage.Builtin.
+            case "coverage_hit" => {
+                line("call void @sable_coverage_hit(i64 \(operands[0]))")
+                return
+            }
+
+            default => { }
+        }
+
+        // Asked of the registry: each protocol's descriptor, looked up
+        // in the records of the object's class and its superclasses.
+        if metadataBuiltin(builtin, operands) {
+            return
+        }
+
+        if builtin.name.hasPrefix("class_conforms:") {
+            var all: String? = none
+            for protocolName in builtin.name.slice(from: "class_conforms:".count, to: builtin.name.count).split(separator: '&') {
+                let conforms = fresh()
+                line("\(conforms) = call zeroext i1 @sable_conforms(ptr \(operands[0]), ptr \(emitter.protocolDescriptor(protocolName)))")
+                if let sofar = all {
+                    let both = fresh()
+                    line("\(both) = and i1 \(sofar), \(conforms)")
+                    all = both
+                } else {
+                    all = conforms
+                }
+            }
+
+            names[builtin] = all!
+            return
+        }
+
+        if builtin.name.hasPrefix("class_is:") {
+            let target = function.owningModule!.findType(builtin.name.slice(from: "class_is:".count, to: builtin.name.count))! as! ClassType
+            let metadata = fresh()
+            line("\(metadata) = load ptr, ptr \(operands[0])")
+
+            // A class nothing in the whole program inherits from is its
+            // object's class exactly, or not: one comparison, which a
+            // speculatively devirtualised call is guarded by.
+            if emitter.isLeaf(target) {
+                line("\(result()) = icmp eq ptr \(metadata), \(emitter.classMetadata(target))")
+            } else {
+                line("\(result()) = call zeroext i1 @sable_class_is(ptr \(metadata), ptr \(emitter.classMetadata(target)))")
+            }
+
+            return
+        }
+
+        // Exclusivity markers: kept in checked builds, gone in the others.
+        if builtin.name.hasPrefix("access_") {
+            if emitter.checkExclusivity && builtin.name.hasPrefix("access_check_") {
+                checkAccess(builtin.operands[0], builtin.name == "access_check_modify")
+            } else if emitter.checkExclusivity && builtin.name == "access_end" {
+                endAccess(operands[0])
+            } else if emitter.checkExclusivity {
+                beginAccess(builtin.operands[0], operands[0], builtin.name == "access_begin_modify")
+            }
+
+            return
+        }
+
+        match builtin.name {
+            case "add_Int", "sub_Int", "mul_Int" => {
+                let op = builtin.name.slice(from: 0, to: 3)
+                let intrinsic = op == "add" ? "sadd" : op == "sub" ? "ssub" : "smul"
+                overflowing(intrinsic, operands[0], operands[1], result())
+                return
+            }
+
+            case "neg_Int" => {
+                overflowing("ssub", "0", operands[0], result())
+                return
+            }
+
+            case "wrapping_add_Int", "wrapping_sub_Int", "wrapping_mul_Int" => {
+                line("\(result()) = \(builtin.name.slice(from: 9, to: 12)) i64 \(operands[0]), \(operands[1])")
+                return
+            }
+
+            // The iteration, when this one overflowed and it is the first:
+            // a select and a min, which vectorise. The overflow is worked
+            // out in plain arithmetic, as the vectoriser takes no
+            // with.overflow intrinsic: a sum overflowed when it has the
+            // sign of neither operand, a difference when the operands'
+            // signs differ and it has the second's; a product is made in
+            // 128 bits and must fit back in 64; an I32's in 64 bits, back in 32.
+            case let overflowAt where overflowAt.hasPrefix("overflow_at_") => {
+                let overflowed = fresh()
+                let t = LlvmEmitter.type(builtin.operands[0].type)
+                let op = builtin.name.slice(from: 12, to: 15)
+                let outside = op == "mul" ? byPowerOfTwo(builtin, operands) : none
+                if let outside = outside {
+                    line("\(overflowed) = icmp ne \(t) \(outside), 0")
+                } else if op == "mul" {
+                    let w = "i\(SilType.integerInfo(builtin.operands[0].type)!.bits * 2)"
+                    let left = fresh()
+                    let right = fresh()
+                    let wide = fresh()
+                    let narrow = fresh()
+                    let back = fresh()
+                    line("\(left) = sext \(t) \(operands[0]) to \(w)")
+                    line("\(right) = sext \(t) \(operands[1]) to \(w)")
+                    line("\(wide) = mul \(w) \(left), \(right)")
+                    line("\(narrow) = trunc \(w) \(wide) to \(t)")
+                    line("\(back) = sext \(t) \(narrow) to \(w)")
+                    line("\(overflowed) = icmp ne \(w) \(back), \(wide)")
+                } else {
+                    line("\(overflowed) = icmp slt \(t) \(overflowBits(op == "add", t, operands[0], operands[1])), 0")
+                }
+
+                let at = fresh()
+                line("\(at) = select i1 \(overflowed), i64 \(operands[2]), i64 9223372036854775807")
+                line("\(result()) = call i64 @llvm.smin.i64(i64 \(operands[3]), i64 \(at))")
+                return
+            }
+
+            // Whether an operation overflowed so far, as a running 'or' in
+            // its own width, which vectorises in lanes no wider than the
+            // operation's: of a sum or a difference, the bits whose sign
+            // says so (above); of a product, its high half made in twice
+            // the width, which is its low half's sign where it fits, xor
+            // that sign: not zero where it overflowed. Of a product by a
+            // power of two, the high bits of an addition (ByPowerOfTwo),
+            // as no vector unit multiplies 64-bit lanes into 128 bits.
+            case let running where running.hasPrefix("overflowed_") => {
+                let t = LlvmEmitter.type(builtin.operands[0].type)
+                let op = builtin.name.slice(from: 11, to: 14)
+                var bits: String
+                let outside = op == "mul" ? byPowerOfTwo(builtin, operands) : none
+                if let outside = outside {
+                    bits = outside
+                } else if op == "mul" {
+                    let n = SilType.integerInfo(builtin.operands[0].type)!.bits
+                    let w = "i\(n * 2)"
+                    let left = fresh()
+                    let right = fresh()
+                    let wide = fresh()
+                    let shifted = fresh()
+                    let high = fresh()
+                    let low = fresh()
+                    let sign = fresh()
+                    bits = fresh()
+                    line("\(left) = sext \(t) \(operands[0]) to \(w)")
+                    line("\(right) = sext \(t) \(operands[1]) to \(w)")
+                    line("\(wide) = mul \(w) \(left), \(right)")
+                    line("\(shifted) = lshr \(w) \(wide), \(n)")
+                    line("\(high) = trunc \(w) \(shifted) to \(t)")
+                    line("\(low) = trunc \(w) \(wide) to \(t)")
+                    line("\(sign) = ashr \(t) \(low), \(n - 1)")
+                    line("\(bits) = xor \(t) \(high), \(sign)")
+                } else {
+                    bits = overflowBits(op == "add", t, operands[0], operands[1])
+                }
+
+                line("\(result()) = or \(t) \(operands[2]), \(bits)")
+                return
+            }
+
+            // [in_bounds]: the divisor was checked before the loop, neither 0 nor -1 (VersionLoops).
+            case let divide where (divide == "div_Int" || divide == "rem_Int") && builtin.inBounds => {
+                line("\(result()) = \(builtin.name.hasPrefix("div") ? "sdiv" : "srem") i64 \(operands[0]), \(operands[1])")
+                return
+            }
+
+            case "div_Int", "rem_Int" => {
+                let zero = fresh()
+                line("\(zero) = icmp eq i64 \(operands[1]), 0")
+                trapIf(zero, "division by zero")
+
+                // Int.min / -1 does not fit.
+                let isMin = fresh()
+                let isMinusOne = fresh()
+                let both = fresh()
+                line("\(isMin) = icmp eq i64 \(operands[0]), -9223372036854775808")
+                line("\(isMinusOne) = icmp eq i64 \(operands[1]), -1")
+                line("\(both) = and i1 \(isMin), \(isMinusOne)")
+                trapIf(both, "integer overflow")
+
+                let op = builtin.name.hasPrefix("div") ? "sdiv" : "srem"
+                line("\(result()) = \(op) i64 \(operands[0]), \(operands[1])")
+                return
+            }
+
+            case "shl_Int", "shr_Int" => {
+                let outside = fresh()
+                line("\(outside) = icmp uge i64 \(operands[1]), 64")
+                trapIf(outside, "shift out of range")
+                let op = builtin.name.hasPrefix("shl") ? "shl" : "ashr"
+                line("\(result()) = \(op) i64 \(operands[0]), \(operands[1])")
+                return
+            }
+
+            // Which is never made a branch of: said to be one no guess would serve.
+            case "select_Int" => {
+                line("\(result()) = select i1 \(operands[0]), i64 \(operands[1]), i64 \(operands[2]), !unpredictable \(LlvmEmitter.unpredictable)")
+                return
+            }
+
+            case "and_Int", "or_Int", "xor_Int" => {
+                line("\(result()) = \(builtin.name.slice(from: 0, to: builtin.name.indexOf(character: '_')!)) i64 \(operands[0]), \(operands[1])")
+                return
+            }
+
+            case "not_Int" => {
+                line("\(result()) = xor i64 \(operands[0]), -1")
+                return
+            }
+
+            case "and_Bool", "or_Bool", "xor_Bool" => {
+                line("\(result()) = \(builtin.name.slice(from: 0, to: builtin.name.indexOf(character: '_')!)) i1 \(operands[0]), \(operands[1])")
+                return
+            }
+
+            case "not_Bool" => {
+                line("\(result()) = xor i1 \(operands[0]), true")
+                return
+            }
+
+            case "add_F64", "sub_F64", "mul_F64", "div_F64", "rem_F64" => {
+                line("\(result()) = f\(builtin.name.slice(from: 0, to: 3))\(builtin.reassociate ? " reassoc" : "") double \(operands[0]), \(operands[1])")
+                return
+            }
+
+            case "neg_F64" => {
+                line("\(result()) = fneg double \(operands[0])")
+                return
+            }
+
+            case "print_String" => {
+                line("call void @sable_print_string(ptr \(operands[0]))")
+                return
+            }
+
+            case "cmp_eq_String", "cmp_ne_String" => {
+                // The same object, or lengths that differ, decide it without a call.
+                let equal = builtin.name.hasPrefix("cmp_eq") ? result() : fresh()
+                let same = fresh()
+                let leftLength = fresh()
+                let rightLength = fresh()
+                let leftField = fresh()
+                let rightField = fresh()
+                let lengths = fresh()
+                let start = currentLabel
+                let measure = newLabel("lengths")
+                let bytes = newLabel("bytes")
+                let decided = newLabel("compared")
+                line("\(same) = icmp eq ptr \(operands[0]), \(operands[1])")
+                line("br i1 \(same), label %\(decided), label %\(measure)")
+                continueAt(measure)
+                line("\(leftField) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i32 0, i32 1")
+                line("\(rightField) = getelementptr inbounds %SableStringHeader, ptr \(operands[1]), i32 0, i32 1")
+                line("\(leftLength) = load i64, ptr \(leftField)")
+                line("\(rightLength) = load i64, ptr \(rightField)")
+                line("\(lengths) = icmp eq i64 \(leftLength), \(rightLength)")
+                line("br i1 \(lengths), label %\(bytes), label %\(decided)")
+                continueAt(bytes)
+                let called = fresh()
+                line("\(called) = call zeroext i1 @sable_string_equal(ptr \(operands[0]), ptr \(operands[1]))")
+                line("br label %\(decided)")
+                continueAt(decided)
+                line("\(equal) = phi i1 [ true, %\(start) ], [ false, %\(measure) ], [ \(called), %\(bytes) ]")
+                if builtin.name.hasPrefix("cmp_ne") {
+                    line("\(result()) = xor i1 \(equal), true")
+                }
+
+                return
+            }
+
+            case "string_concat" => {
+                line("\(result()) = call ptr @sable_string_concat(ptr \(operands[0]), ptr \(operands[1]))")
+                return
+            }
+
+            // Each object an '@immortal' global holds.
+            case "make_immortal" => {
+                emitter.ownership(output, "  ", Witnessing.Immortal, builtin.operands[0].type, operands[0], dbg: dbg)
+                return
+            }
+
+            case "ref_identical" => {
+                line("\(result()) = icmp eq ptr \(operands[0]), \(operands[1])")
+                return
+            }
+
+            case "object_address" => {
+                line("\(result()) = ptrtoint ptr \(operands[0]) to i64")
+                return
+            }
+
+            // An empty assembly statement given the slot, that may read
+            // and write any memory: LLVM must store the value before and
+            // load it after, knowing nothing of either. (SilBuiltins.blackBox.)
+            case "black_box" => {
+                line("call void asm sideeffect \"\", \"r,~{memory}\"(ptr \(operands[0]))")
+                return
+            }
+
+            // An empty assembly statement whose result is its operand, in a
+            // register: nothing is stored, and LLVM knows nothing of it.
+            case "value_barrier" => {
+                line("\(result()) = call i64 asm \"\", \"=r,0\"(i64 \(operands[0]))")
+                return
+            }
+
+            // The condition, expected false: LLVM weights the branches on
+            // it, so that what it guards is laid out and allocated cold.
+            case "unlikely" => {
+                line("\(result()) = call i1 @llvm.expect.i1(i1 \(operands[0]), i1 false)")
+                return
+            }
+
+            // An array's buffer, the only reference to it: the empty
+            // array, which has none, is. (Otherwise, below: the only
+            // reference, and not immortal: free to change in place.)
+            case "ref_is_unique" => {
+                if let address = builtin.operands[0].type as? AddressType, address.pointee is ArrayType {
+                    refIsUniqueArray(builtin, operands, result)
+                    return
+                }
+
+                refIsUnique(builtin, operands, result)
+                return
+            }
+
+            // The pieces in an array in the frame, joined by one call.
+            case "string_concat_many" => {
+                let pieces = scratch("[\(operands.count) x ptr]")
+                for i in 0..<operands.count {
+                    let at = fresh()
+                    line("\(at) = getelementptr inbounds [\(operands.count) x ptr], ptr \(pieces), i64 0, i64 \(i)")
+                    line("store ptr \(operands[i]), ptr \(at)")
+                }
+
+                line("\(result()) = call ptr @sable_string_concat_many(i64 \(operands.count), ptr \(pieces))")
+                return
+            }
+
+            case "string_count" => {
+                line("\(result()) = call i64 @sable_string_count(ptr \(operands[0]))")
+                return
+            }
+
+            case "string_join" => {
+                line("\(result()) = call ptr @sable_string_join(ptr \(operands[0]), ptr \(operands[1]))")
+                return
+            }
+
+            case "string_hash" => {
+                line("\(result()) = call i64 @sable_string_hash(ptr \(operands[0]), i64 \(operands[1]))")
+                return
+            }
+
+            // The process's seed, set as the runtime starts: a load, not a
+            // call, since every Hasher made reads it.
+            case "hash_seed" => {
+                line("\(result()) = load i64, ptr @sable_hash_seed")
+                return
+            }
+
+            // Bits, or bytes, from the operating system's random source:
+            // the runtime traps rather than give weak ones.
+            case "random_bits" => {
+                line("\(result()) = call i64 @sable_random_bits()")
+                return
+            }
+
+            case "raw_random", "raw_secure_zero" => {
+                let called = builtin.name == "raw_random" ? "random_fill" : "secure_zero"
+                line("call void @sable_\(called)(ptr \(rawAddress(operands[0])), i64 \(operands[1]))")
+                return
+            }
+
+            // The same over a slice of bytes, made the only reference to
+            // its run first, as a write of its first byte would.
+            case "bytes_random", "bytes_secure_zero" => {
+                let type = (builtin.operands[0].type as! AddressType).pointee as! SliceType
+                let called = builtin.name == "bytes_random" ? "random_fill" : "secure_zero"
+                let slice = fresh()
+                let empty = fresh()
+                let anyLabel = newLabel("bytes")
+                let after = newLabel("after")
+                line("\(slice) = load \(LlvmEmitter.type(type)), ptr \(operands[0])")
+                let count = slicePart(slice, type, 2)
+                line("\(empty) = icmp eq i64 \(count), 0")
+                line("br i1 \(empty), label %\(after), label %\(anyLabel)")
+                continueAt(anyLabel)
+                let first = sliceMutableElement(operands[0], "0", type)
+                line("call void @sable_\(called)(ptr \(first), i64 \(count))")
+                line("br label %\(after)")
+                continueAt(after)
+                return
+            }
+
+            // Bytes read from a socket into a slice, made the only
+            // reference to its run first: none read into an empty one.
+            case "bytes_net_read", "bytes_net_receive", "bytes_net_receive_many" => {
+                let type = (builtin.operands[0].type as! AddressType).pointee as! SliceType
+                let slice = fresh()
+                let empty = fresh()
+                let anyLabel = newLabel("bytes")
+                let after = newLabel("after")
+                let read = fresh()
+                let noneLabel = newLabel("none")
+                line("\(slice) = load \(LlvmEmitter.type(type)), ptr \(operands[0])")
+                let count = slicePart(slice, type, 2)
+                line("\(empty) = icmp eq i64 \(count), 0")
+                line("br i1 \(empty), label %\(noneLabel), label %\(anyLabel)")
+                continueAt(anyLabel)
+                let first = sliceMutableElement(operands[0], "0", type)
+                let called = builtin.name == "bytes_net_read" ? "sable_net_read_into"
+                    : builtin.name == "bytes_net_receive" ? "sable_net_receive_into"
+                    : "sable_net_receive_many"
+                let slot = builtin.name == "bytes_net_receive_many" ? ", i64 \(operands[2])" : ""
+                line("\(read) = call i64 @\(called)(i64 \(operands[1]), ptr \(first), i64 \(count)\(slot))")
+                let from = currentLabel
+                line("br label %\(after)")
+                continueAt(noneLabel)
+                line("br label %\(after)")
+                continueAt(after)
+                line("\(result()) = phi i64 [ \(read), %\(from) ], [ 0, %\(noneLabel) ]")
+                return
+            }
+
+            // Whole blocks of a hash worked into the state at an address,
+            // by the processor's instructions where it has them.
+            case "crypto_blocks" => {
+                let type = builtin.operands[2].type as! SliceType
+                let buffer = slicePart(operands[2], type, 0)
+                let start = slicePart(operands[2], type, 1)
+                let count = slicePart(operands[2], type, 2)
+                line("\(result()) = call zeroext i1 @sable_crypto_blocks(i64 \(operands[0]), ptr \(rawAddress(operands[1])), ptr \(buffer), i64 \(start), i64 \(count))")
+                return
+            }
+
+            // Blocks of Base64 or Hex, from a slice of bytes or a range of a
+            // string's, to a slice from an index on, made the only reference
+            // to its run, or to a string being written: how many bytes of
+            // the source were done.
+            case "codec_bytes_bytes", "codec_string_bytes" => {
+                let fromString = builtin.name == "codec_string_bytes"
+                let index = operands[operands.count - 1]
+                let type = (builtin.operands[0].type as! AddressType).pointee as! SliceType
+                let first = sliceMutableElement(operands[0], index, type)
+                let slice = fresh()
+                let room = fresh()
+                line("\(slice) = load \(LlvmEmitter.type(type)), ptr \(operands[0])")
+                let count = slicePart(slice, type, 2)
+                line("\(room) = sub i64 \(count), \(index)")
+                if fromString {
+                    line("\(result()) = call i64 @sable_codec_string(i64 \(operands[1]), ptr \(operands[2]), i64 \(operands[3]), i64 \(operands[4]), ptr \(first), i64 \(room))")
+                } else {
+                    let sourceType = builtin.operands[2].type as! SliceType
+                    let buffer = slicePart(operands[2], sourceType, 0)
+                    let start = slicePart(operands[2], sourceType, 1)
+                    let length = slicePart(operands[2], sourceType, 2)
+                    line("\(result()) = call i64 @sable_codec_bytes(i64 \(operands[1]), ptr \(buffer), i64 \(start), i64 \(length), ptr \(first), i64 \(room))")
+                }
+
+                return
+            }
+
+            // UTF-8 as UTF-16 or the other way, from a slice to another from
+            // an index on, made the only reference to its run.
+            case "utf8_to_utf16", "utf16_to_utf8" => {
+                let type = (builtin.operands[0].type as! AddressType).pointee as! SliceType
+                let first = sliceMutableElement(operands[0], operands[2], type)
+                let slice = fresh()
+                let room = fresh()
+                line("\(slice) = load \(LlvmEmitter.type(type)), ptr \(operands[0])")
+                let count = slicePart(slice, type, 2)
+                line("\(room) = sub i64 \(count), \(operands[2])")
+                let sourceType = builtin.operands[1].type as! SliceType
+                let buffer = slicePart(operands[1], sourceType, 0)
+                let start = slicePart(operands[1], sourceType, 1)
+                let length = slicePart(operands[1], sourceType, 2)
+                line("\(result()) = call i64 @sable_\(builtin.name)(ptr \(buffer), i64 \(start), i64 \(length), ptr \(first), i64 \(room))")
+                return
+            }
+
+            case "codec_bytes_raw" => {
+                let sourceType = builtin.operands[1].type as! SliceType
+                let buffer = slicePart(operands[1], sourceType, 0)
+                let start = slicePart(operands[1], sourceType, 1)
+                let length = slicePart(operands[1], sourceType, 2)
+                line("\(result()) = call i64 @sable_codec_bytes(i64 \(operands[0]), ptr \(buffer), i64 \(start), i64 \(length), ptr \(rawAddress(operands[2])), i64 \(operands[3]))")
+                return
+            }
+
+            // A slice of bytes put through a cipher, with another of associated
+            // data, over the first bytes of a third, or over itself, which is
+            // made the only reference to its run.
+            case "crypto_cipher", "crypto_cipher_in_place" => {
+                let inPlace = builtin.name == "crypto_cipher_in_place"
+                let type = (builtin.operands[0].type as! AddressType).pointee as! SliceType
+                let slice = fresh()
+                let empty = fresh()
+                let anyLabel = newLabel("bytes")
+                let before = newLabel("before")
+                let after = newLabel("after")
+                line("\(slice) = load \(LlvmEmitter.type(type)), ptr \(operands[0])")
+                line("\(empty) = icmp eq i64 \(slicePart(slice, type, 2)), 0")
+                line("br label %\(before)")
+                continueAt(before)
+                line("br i1 \(empty), label %\(after), label %\(anyLabel)")
+                continueAt(anyLabel)
+                let first = sliceMutableElement(operands[0], "0", type)
+                line("br label %\(after)")
+                continueAt(after)
+                let written = fresh()
+                line("\(written) = phi ptr [ null, %\(before) ], [ \(first), %\(anyLabel) ]")
+                var parts: String[>..] = []
+                for i in 4..<operands.count {
+                    let read = builtin.operands[i].type as! SliceType
+                    parts.append("ptr \(slicePart(operands[i], read, 0)), i64 \(slicePart(operands[i], read, 1)), i64 \(slicePart(operands[i], read, 2))")
+                }
+
+                // In place, the input is where the output is.
+                if inPlace {
+                    parts.append("ptr null, i64 -1, i64 \(slicePart(slice, type, 2))")
+                }
+
+                line("\(result()) = call zeroext i1 @sable_crypto_cipher(i64 \(operands[1]), ptr \(rawAddress(operands[2])), ptr \(rawAddress(operands[3])), \(parts.joined(separator: ", ")), ptr \(written))")
+                return
+            }
+
+            case "crypto_cipher_raw" => {
+                line("\(result()) = call zeroext i1 @sable_cipher(i64 \(operands[0]), ptr \(rawAddress(operands[1])), ptr \(rawAddress(operands[2])), ptr null, i64 0, ptr \(rawAddress(operands[3])), ptr \(rawAddress(operands[4])), i64 \(operands[5]))")
+                return
+            }
+
+            case "crc_update" => {
+                line("\(result()) = call i64 @sable_crc_update(i64 \(operands[0]), i64 \(operands[1]), ptr \(rawAddress(operands[2])), i64 \(operands[3]))")
+                return
+            }
+
+            case "crc_available" => {
+                line("\(result()) = call zeroext i1 @sable_crc_available()")
+                return
+            }
+
+            // Each build of a '@vectorised' function its own registers' size.
+            case "vector_bytes" => {
+                line("\(result()) = add i64 0, \(LlvmEmitter.vectorBytes(suffix))")
+                return
+            }
+
+            case "crypto_blocks_raw" => {
+                line("\(result()) = call zeroext i1 @sable_crypto_blocks_raw(i64 \(operands[0]), ptr \(rawAddress(operands[1])), ptr \(rawAddress(operands[2])), i64 \(operands[3]))")
+                return
+            }
+
+            case "trust_load" => {
+                line("\(result()) = call i64 @sable_trust_load()")
+                return
+            }
+
+            case "trust_free" => {
+                line("call void @sable_trust_free(i64 \(operands[0]))")
+                return
+            }
+
+            // Only an x86-64 processor has kernels to be asked for: elsewhere
+            // the calls are not there.
+            case "vector_available" => {
+                if emitter.target.triple.hasPrefix("x86_64") {
+                    line("\(result()) = call zeroext i1 @sable_vector_available()")
+                } else {
+                    line("\(result()) = and i1 false, false")
+                }
+
+                return
+            }
+
+            case "vector_reduce_F32", "vector_reduce_F64" => {
+                let type = builtin.operands[1].type as! SliceType
+                let parts = vectorOperands(operands[1], operands[2], type)
+                line("\(result()) = call \(LlvmEmitter.type(type.element)) @sable_\(builtin.name)(i64 \(operands[0]), \(parts))")
+                return
+            }
+
+            // To a slice made the only reference to its run first, as a
+            // write of its first element would.
+            case "vector_map_F32", "vector_map_F64" => {
+                let type = builtin.operands[2].type as! SliceType
+                let empty = fresh()
+                let anyLabel = newLabel("elements")
+                let after = newLabel("after")
+                line("\(empty) = icmp eq i64 \(slicePart(operands[2], type, 2)), 0")
+                line("br i1 \(empty), label %\(after), label %\(anyLabel)")
+                continueAt(anyLabel)
+                let first = sliceMutableElement(operands[0], "0", type)
+                line("call void @sable_\(builtin.name)(ptr \(first), i64 \(operands[1]), \(vectorOperands(operands[2], operands[3], type)))")
+                line("br label %\(after)")
+                continueAt(after)
+                return
+            }
+
+            case "string_find" => {
+                line("\(result()) = call i64 @sable_string_find(ptr \(operands[0]), ptr \(operands[1]), i64 \(operands[2]))")
+                return
+            }
+
+            case "string_compare" => {
+                line("\(result()) = call i64 @sable_string_compare(ptr \(operands[0]), ptr \(operands[1]))")
+                return
+            }
+
+            case "string_hash_range" => {
+                line("\(result()) = call i64 @sable_string_hash_range(ptr \(operands[0]), i64 \(operands[1]), i64 \(operands[2]), i64 \(operands[3]))")
+                return
+            }
+
+            case "string_count_range" => {
+                line("\(result()) = call i64 @sable_string_count_range(ptr \(operands[0]), i64 \(operands[1]), i64 \(operands[2]))")
+                return
+            }
+
+            case "string_compare_range", "string_utf8_find_range", "string_utf8_find_last_range" => {
+                line("\(result()) = call i64 @sable_\(builtin.name)(ptr \(operands[0]), i64 \(operands[1]), i64 \(operands[2]), ptr \(operands[3]), i64 \(operands[4]), i64 \(operands[5]))")
+                return
+            }
+
+            case "string_utf8_find_any" => {
+                line("\(result()) = call i64 @sable_string_utf8_find_any(ptr \(operands[0]), i64 \(operands[1]), i64 \(operands[2]), ptr \(operands[3]))")
+                return
+            }
+
+            case "string_at" => {
+                siteForRuntime()
+                line("\(result()) = call i32 @sable_string_at(ptr \(operands[0]), i64 \(operands[1]))")
+                return
+            }
+
+            case "string_slice" => {
+                siteForRuntime()
+                line("\(result()) = call ptr @sable_string_slice(ptr \(operands[0]), i64 \(operands[1]), i64 \(operands[2]))")
+                return
+            }
+
+            case "string_contains" => {
+                line("\(result()) = call zeroext i1 @sable_string_contains(ptr \(operands[0]), i32 \(operands[1]))")
+                return
+            }
+
+            case "string_index_of" => {
+                line("\(result()) = call i64 @sable_string_index_of(ptr \(operands[0]), i32 \(operands[1]))")
+                return
+            }
+
+            case "string_cursor_end" => {
+                line("\(result()) = call i64 @sable_string_cursor_end(ptr \(operands[0]))")
+                return
+            }
+
+            case "string_cursor_scalar", "string_cursor_next" => {
+                asciiOrCall(builtin, operands, result, true)
+                return
+            }
+
+            case "string_cursor_previous" => {
+                line("\(result()) = call i64 @sable_string_cursor_previous(ptr \(operands[0]), i64 \(operands[1]))")
+                return
+            }
+
+            // The UTF-8 length is the header's: no call.
+            case "string_utf8_count" => {
+                let lengthField = fresh()
+                line("\(lengthField) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i32 0, i32 1")
+                line("\(result()) = load i64, ptr \(lengthField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmEmitter.lengthFacts)")
+                return
+            }
+
+            // A byte of the text, read in place after the length is
+            // checked, as an array's element is: what the Unicode tables,
+            // kept as string literals, are read with, many times a lookup.
+            case "string_utf8_at" => {
+                let lengthField = fresh()
+                let length = fresh()
+                let outside = fresh()
+                let bytes = fresh()
+                let at = fresh()
+                line("\(lengthField) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i32 0, i32 1")
+                line("\(length) = load i64, ptr \(lengthField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmEmitter.lengthFacts)")
+                line("\(outside) = icmp uge i64 \(operands[1]), \(length)")
+                trapIf(outside, "string index out of range")
+                line("\(bytes) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i64 1")
+                line("\(at) = getelementptr inbounds i8, ptr \(bytes), i64 \(operands[1])")
+                line("\(result()) = load i8, ptr \(at)")
+                return
+            }
+
+            case "string_index_scalar", "string_index_after" => {
+                asciiOrCall(builtin, operands, result, false)
+                return
+            }
+
+            // Eight bytes of the text as one number, the first the lowest.
+            case "string_utf8_load_U64" => {
+                let lengthField = fresh()
+                let length = fresh()
+                let negative = fresh()
+                let end = fresh()
+                let past = fresh()
+                let outside = fresh()
+                let bytes = fresh()
+                let at = fresh()
+                line("\(lengthField) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i32 0, i32 1")
+                line("\(length) = load i64, ptr \(lengthField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmEmitter.lengthFacts)")
+                line("\(end) = add i64 \(operands[1]), 8")
+                line("\(negative) = icmp slt i64 \(operands[1]), 0")
+                line("\(past) = icmp ugt i64 \(end), \(length)")
+                line("\(outside) = or i1 \(negative), \(past)")
+                trapIf(outside, "string index out of range")
+                line("\(bytes) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i64 1")
+                line("\(at) = getelementptr inbounds i8, ptr \(bytes), i64 \(operands[1])")
+                line("\(result()) = load i64, ptr \(at), align 1")
+                return
+            }
+
+            // The last eight bytes, or all of them where there are fewer: a
+            // load that ends where they do, and starts in the header before
+            // them, what it read of which is shifted out.
+            case "string_utf8_last_U64" => {
+                let lengthField = fresh()
+                let length = fresh()
+                let bytes = fresh()
+                let from = fresh()
+                let at = fresh()
+                let loaded = fresh()
+                let missing = fresh()
+                let isShort = fresh()
+                let missingBits = fresh()
+                let shift = fresh()
+                let shifted = fresh()
+                let isEmpty = fresh()
+                line("\(lengthField) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i32 0, i32 1")
+                line("\(length) = load i64, ptr \(lengthField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmEmitter.lengthFacts)")
+                line("\(bytes) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i64 1")
+                line("\(from) = sub i64 \(length), 8")
+                line("\(at) = getelementptr i8, ptr \(bytes), i64 \(from)")
+                line("\(loaded) = load i64, ptr \(at), align 1")
+                line("\(missing) = sub i64 8, \(length)")
+                line("\(isShort) = icmp slt i64 \(length), 8")
+                line("\(missingBits) = and i64 \(missing), 7")
+                let bits = fresh()
+                line("\(bits) = shl i64 \(missingBits), 3")
+                line("\(shift) = select i1 \(isShort), i64 \(bits), i64 0")
+                line("\(shifted) = lshr i64 \(loaded), \(shift)")
+                line("\(isEmpty) = icmp eq i64 \(length), 0")
+                line("\(result()) = select i1 \(isEmpty), i64 0, i64 \(shifted)")
+                return
+            }
+
+            // The rest of the switch, from 'string_buffer_make' on, and what
+            // follows it: FunctionEmitterBuiltinsMore.sb.
+            default => {
+                builtinMore(builtin, operands, result)
+                return
+            }
+        }
+    }
+
+    /// The C#'s 'case "ref_is_unique" when builtin.Operands[0].Type is
+    /// AddressType { Pointee: ArrayType }': an array's buffer, the only
+    /// reference to it: the empty array, which has none, is.
+    fn refIsUniqueArray(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) {
+        let array = fresh()
+        let isNull = fresh()
+        let empty = newLabel("unique.empty")
+        let check = newLabel("unique.check")
+        let done = newLabel("unique.done")
+        line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+        line("\(isNull) = icmp eq ptr \(array), null")
+        line("br i1 \(isNull), label %\(empty), label %\(check)")
+        continueAt(empty)
+        line("br label %\(done)")
+        continueAt(check)
+        let strongField = fresh()
+        let strong = fresh()
+        let flagsField = fresh()
+        let flags = fresh()
+        let immortal = fresh()
+        let sole = fresh()
+        let mortal = fresh()
+        let both = fresh()
+        line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(array), i32 0, i32 1")
+        line("\(strong) = load atomic i32, ptr \(strongField) acquire, align 4")
+        line("\(flagsField) = getelementptr inbounds %SableObjectHeader, ptr \(array), i32 0, i32 2")
+        line("\(flags) = load atomic i32, ptr \(flagsField) monotonic, align 4")
+        line("\(immortal) = and i32 \(flags), 1")
+        line("\(mortal) = icmp eq i32 \(immortal), 0")
+        line("\(sole) = icmp eq i32 \(strong), 1")
+        line("\(both) = and i1 \(sole), \(mortal)")
+        line("br label %\(done)")
+        continueAt(done)
+        line("\(result()) = phi i1 [ true, %\(empty) ], [ \(both), %\(check) ]")
+    }
+
+    /// The C#'s plain 'case "ref_is_unique"': the only reference, and not
+    /// immortal: free to change in place.
+    fn refIsUnique(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) {
+        var objectPointer = fresh()
+        let strongField = fresh()
+        let strong = fresh()
+        let flagsField = fresh()
+        let flags = fresh()
+        let immortal = fresh()
+        let sole = fresh()
+        let mortal = fresh()
+        line("\(objectPointer) = load ptr, ptr \(operands[0])")
+        // An empty array holds no buffer: it is read as a header of its own, counted once.
+        if let address = builtin.operands[0].type as? AddressType, let held = address.pointee as? StructType, held.fields.count == 1, held.fields[0].type is ArrayType {
+            let alone = scratch("%SableObjectHeader", align: 8)
+            let aloneStrong = fresh()
+            line("\(aloneStrong) = getelementptr inbounds %SableObjectHeader, ptr \(alone), i32 0, i32 1")
+            line("store i32 1, ptr \(aloneStrong)")
+            let aloneFlags = fresh()
+            line("\(aloneFlags) = getelementptr inbounds %SableObjectHeader, ptr \(alone), i32 0, i32 2")
+            line("store i32 0, ptr \(aloneFlags)")
+            let isNone = fresh()
+            line("\(isNone) = icmp eq ptr \(objectPointer), null")
+            let buffer = fresh()
+            line("\(buffer) = select i1 \(isNone), ptr \(alone), ptr \(objectPointer)")
+            objectPointer = buffer
+        }
+
+        line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(objectPointer), i32 0, i32 1")
+        line("\(strong) = load atomic i32, ptr \(strongField) acquire, align 4")
+        line("\(flagsField) = getelementptr inbounds %SableObjectHeader, ptr \(objectPointer), i32 0, i32 2")
+        line("\(flags) = load atomic i32, ptr \(flagsField) monotonic, align 4")
+        line("\(immortal) = and i32 \(flags), 1")
+        line("\(mortal) = icmp eq i32 \(immortal), 0")
+        line("\(sole) = icmp eq i32 \(strong), 1")
+        line("\(result()) = and i1 \(sole), \(mortal)")
+    }
+}

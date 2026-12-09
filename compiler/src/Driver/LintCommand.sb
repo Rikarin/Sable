@@ -1,0 +1,524 @@
+module Main
+
+// src/Sable.Driver/Commands/LintCommand.cs, 'sable lint'; FixCommand.cs,
+// 'sable fix'; and LintFixer.cs, the loop of 'sable fix'. The lints
+// themselves are compiler/src/Symbols/Lints.sb and the files beside it.
+//
+// A package's lints are LintCommand.LintPackage, and its fixes
+// PackageBuilder.Fix (PackageCheck.sb).
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+
+extension ManifestLints {
+    /// The levels as a lint configuration (Manifest.Lints): the default
+    /// set, each lint the table names at its level.
+    var configuration: LintConfiguration {
+        get {
+            var configuration = LintConfiguration.`default`
+            for (name, level) in levels {
+                if let parsed = LintConfiguration.parseLevel(level), let leveled = configuration.with(name, parsed) {
+                    configuration = leveled
+                }
+            }
+
+            return configuration
+        }
+    }
+}
+
+struct LintCommand {
+    /// Reads the lint options 'sable fix' takes for loose files: the
+    /// levels, and the paths. None when they are all right; otherwise the
+    /// exit code, having said what is wrong.
+    static fn readOptions(_ arguments: String[>..], _ command: String, _ paths: inout String[>..], _ configuration: inout LintConfiguration) -> Int? {
+        paths = []
+        configuration = LintConfiguration.`default`
+
+        var i = 0
+        while i < arguments.count {
+            let argument = arguments[i]
+            if (argument == "--allow" || argument == "--warn" || argument == "--error") && i + 1 < arguments.count {
+                let level = LintConfiguration.parseLevel(String(argument.dropFirst(2)))!
+                i += 1
+                let name = arguments[i]
+                if configuration.find(name) == none {
+                    Lines.error("sable \(command): no lint named '\(name)'; 'sable lint --list' lists them")
+                    return 2
+                }
+
+                configuration = configuration.with(name, level)!
+                i += 1
+                continue
+            }
+
+            if argument.hasPrefix("-") {
+                Lines.error("sable \(command): unknown option '\(argument)'")
+                return 2
+            }
+
+            paths.append(argument)
+            i += 1
+        }
+
+        return none
+    }
+
+    static fn run(_ arguments: String[>..]) -> Int {
+        var levels: (name: String, level: LintLevel)[>..] = []
+        var paths: String[>..] = []
+        var member: String? = none
+
+        let known = LintConfiguration.`default`
+        if arguments.contains("--list") {
+            for lint in known.all {
+                Lines.out("\(LintCommand.padded(lint.name, 20)) \(LintCommand.padded(lint.defaultLevel.name.lowercased(), 6)) \(lint.code.id)  \(lint.description)")
+            }
+
+            return 0
+        }
+
+        var i = 0
+        while i < arguments.count {
+            let argument = arguments[i]
+            if (argument == "--allow" || argument == "--warn" || argument == "--error") && i + 1 < arguments.count {
+                let level = LintConfiguration.parseLevel(String(argument.dropFirst(2)))!
+                i += 1
+                let name = arguments[i]
+                if known.find(name) == none {
+                    Lines.error("sable lint: no lint named '\(name)'; 'sable lint --list' lists them")
+                    return 2
+                }
+
+                levels.append((name: name, level: level))
+                i += 1
+                continue
+            }
+
+            if (argument == "-p" || argument == "--package") && i + 1 < arguments.count {
+                i += 1
+                member = arguments[i]
+                i += 1
+                continue
+            }
+
+            if argument.hasPrefix("-") {
+                return ToolCommands.badUsage("lint")
+            }
+
+            paths.append(argument)
+            i += 1
+        }
+
+        if paths.isEmpty && Workspace.findManifestDirectory(".") != none {
+            return PackageCommand.guard({ try LintCommand.lintPackage(member, levels) })
+        }
+
+        if member != none {
+            return ToolCommands.badUsage("lint")
+        }
+
+        let files = FmtCommand.sourceFiles(paths.isEmpty ? ["."] : paths)
+        if files.isEmpty {
+            Lines.error("sable lint: no .sb files")
+            return 1
+        }
+
+        var trees: SourceFile[>..] = []
+        for file in files {
+            trees.append(LintCommand.parse(file, file))
+        }
+
+        var configuration = LintConfiguration.`default`
+        for (name, level) in levels {
+            configuration = configuration.with(name, level)!
+        }
+
+        guard let outcome = LintCommand.lint(trees, trees, configuration) else {
+            Lines.error("sable lint: the files do not compile; fix the errors first")
+            return 1
+        }
+
+        return LintCommand.summarise(outcome.0, outcome.1)
+    }
+
+    /// The lints of each selected member, over its own files, compiled
+    /// with its dependencies, at its '[lints]' levels with the command
+    /// line's over them. LintCommand.LintPackage.
+    static fn lintPackage(_ packageName: String?, _ levels: (name: String, level: LintLevel)[>..]) throws(PackageError) -> Int {
+        let workspace = try PackageCommand.loadWorkspace()
+        var request = BuildRequest()
+        request.packageName = packageName
+        let graph = try PackageBuilder.resolve(workspace, request)
+        var found = 0
+        var failed = 0
+        for member in try PackageBuilder.selected(workspace, packageName) {
+            var configuration = member.manifest.lints.configuration
+            for (name, level) in levels {
+                if let leveled = configuration.with(name, level) {
+                    configuration = leveled
+                }
+            }
+
+            var targets: BinTarget?[>..] = []
+            if !member.librarySources().isEmpty {
+                targets.append(none)
+            }
+
+            for bin in member.bins {
+                targets.append(bin)
+            }
+
+            // As 'sable check' lints: the library's files with the library,
+            // a binary's entry file with the binary, each file once. What
+            // their generators write is compiled with them, and not linted.
+            let generated = PackageGenerators.run(graph, member.name, optimise: false)
+            for target in targets {
+                let program = try PackageBuilder.program(graph, member.name, target, generated)
+                let written = try PackageBuilder.program(graph, member.name, target, GeneratedSources.nothing)
+                let count = target == none ? member.librarySources().count : 1
+                var own = Set<String>()
+                for i in 0..<(count < written.count ? count : written.count) {
+                    own.insert(written[i].path)
+                }
+
+                guard let outcome = LintCommand.lint(program, program.filter { own.contains($0.path) }, configuration) else {
+                    Lines.error("error: could not lint \(member.name): it does not compile; fix the errors first")
+                    return 1
+                }
+
+                found += outcome.0
+                failed += outcome.1
+            }
+        }
+
+        return LintCommand.summarise(found, failed)
+    }
+
+    /// A file parsed as SyntaxTree.Parse parses it: ParseOptions.Default,
+    /// for the host with no symbol defined, named as given.
+    static fn parse(_ path: String, _ name: String) -> SourceFile {
+        let options = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch())
+        return SourceFile(name, ParsedFile.parse(Library.source(path), options))
+    }
+
+    /// The program compiled with what the library's generators write for
+    /// it and the library it imports ('libraryOfExpanded': the library of
+    /// the program with what the generators wrote, as 'sable lint' finds
+    /// it, else of the program as written, as 'sable fix' does); its
+    /// errors, each with its file. Compilation.Create with
+    /// ParseOptions.Default and GetAllDiagnosticsByFile.
+    static fn compile(_ program: SourceFile[>..], libraryOfExpanded: Bool) -> (compilation: Compilation, errors: (diagnostic: SableDiagnostic, tree: SourceFile)[>..]) {
+        let options = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch())
+        let (expanded, _, _) = LibraryGenerators.expand(program)
+        var files = expanded
+        files.append(contentsOf: Library.forProgram(libraryOfExpanded ? expanded : program, options))
+        let compilation = Compilation(files, options)
+        var errors: (diagnostic: SableDiagnostic, tree: SourceFile)[>..] = []
+        for (diagnostic, placed) in compilation.getAllDiagnosticsByFile() {
+            if diagnostic.severity == .Error, let tree = placed {
+                errors.append((diagnostic: diagnostic, tree: tree))
+            }
+        }
+
+        return (compilation: compilation, errors: errors)
+    }
+
+    /// Compiles a program and prints the lints of 'linted'; none, having
+    /// printed the errors, when it does not compile.
+    static fn lint(_ program: SourceFile[>..], _ linted: SourceFile[>..], _ configuration: LintConfiguration) -> (Int, Int)? {
+        let (compilation, errors) = LintCommand.compile(program, libraryOfExpanded: true)
+        for (error, tree) in errors {
+            Lines.error(LibraryGenerators.format(error, tree))
+        }
+
+        if !errors.isEmpty {
+            return none
+        }
+
+        let found = Lints.runByFile(compilation, configuration, linted)
+        var failed = 0
+        for (diagnostic, tree) in found {
+            Lines.out(LibraryGenerators.format(diagnostic, tree))
+            Lines.out("   = 'sable explain \(diagnostic.id)' for more")
+            if diagnostic.severity == .Error {
+                failed += 1
+            }
+        }
+
+        return (found.count, failed)
+    }
+
+    static fn summarise(_ found: Int, _ failed: Int) -> Int {
+        if found > 0 {
+            Lines.out("\(found) lint(s), \(failed) of them error(s)")
+        }
+
+        return failed > 0 ? 1 : 0
+    }
+
+    /// '{text,-width}'.
+    static fn padded(_ text: String, _ width: Int) -> String {
+        var padded = text
+        while padded.count < width {
+            padded += " "
+        }
+
+        return padded
+    }
+}
+
+/// 'sable fix': applies the fixes the lints carry (docs/05 §5.7): 'var' to
+/// 'let', an unused import removed, 'x = x' deleted, to the loose files
+/// named.
+struct FixCommand {
+    static fn run(_ arguments: String[>..]) -> Int {
+        let check = arguments.contains("--check")
+        var rest: String[>..] = []
+        for argument in arguments {
+            if argument != "--check" {
+                rest.append(argument)
+            }
+        }
+
+        let packageOptions = ["-p", "--package", "--features", "-F", "--no-default-features", "--all-features", "--locked"]
+        if rest.contains(where: { packageOptions.contains($0) }) {
+            var ignored: String[>..] = []
+            let parsed = PackageCommand.parseBuildRequest(rest, &ignored, takesProgramArguments: false)
+            guard let selected = parsed else {
+                return ToolCommands.badUsage("fix")
+            }
+
+            return PackageCommand.guard({ try PackageBuilder.fix(try PackageCommand.loadWorkspace(), selected, check) })
+        }
+
+        var paths: String[>..] = []
+        var configuration = LintConfiguration.`default`
+        if let failure = LintCommand.readOptions(rest, "fix", &paths, &configuration) {
+            return failure
+        }
+
+        // Paths, or lint options only loose files take, or no package here: loose files.
+        if paths.isEmpty && rest.isEmpty && Workspace.findManifestDirectory(".") != none {
+            return PackageCommand.guard({ try PackageBuilder.fix(try PackageCommand.loadWorkspace(), BuildRequest(), check) })
+        }
+
+        var files: String[>..] = []
+        for file in FmtCommand.sourceFiles(paths.isEmpty ? ["."] : paths) {
+            files.append(FixCommand.fullPath(file))
+        }
+
+        if files.isEmpty {
+            Lines.error("sable fix: no .sb files")
+            return 1
+        }
+
+        // Named as the user would write them; written back by their full path.
+        let current = FixCommand.fullPath(".")
+        var names: String[>..] = []
+        var byName: Dictionary<String, String> = [:]
+        for file in files {
+            let name = FixCommand.relative(current, file)
+            if byName[name] == none {
+                names.append(name)
+            }
+
+            byName[name] = file
+        }
+
+        return LintFixer.run({
+            var trees: SourceFile[>..] = []
+            for name in names {
+                trees.append(LintCommand.parse(byName[name]!, name))
+            }
+
+            return trees
+        }, { $0 }, { byName[$0.path]! }, configuration, check)
+    }
+
+    /// Path.GetFullPath: the system's separators.
+    static fn fullPath(_ path: String) -> String {
+        let full = NativeBuild.fullPath(path)
+        #if os(windows)
+        return full.replacing("/", with: "\\")
+        #else
+        return full
+        #endif
+    }
+
+    /// Path.GetRelativePath: '.' for the directory itself.
+    static fn relative(_ base: String, _ path: String) -> String {
+        guard let found = Path.relative(path, to: base) else {
+            return path
+        }
+
+        let text = found.isEmpty ? "." : found
+        #if os(windows)
+        return text.replacing("/", with: "\\")
+        #else
+        return text
+        #endif
+    }
+}
+
+/// The loop of 'sable fix': compile, lint, apply the fixes the lints
+/// carry, and again over what that gives (a fix can leave something else
+/// to fix, as a deleted assignment leaves a 'var' that never changes)
+/// until nothing more is fixed.
+struct LintFixer {
+    /// Rounds before giving up on reaching a file the lints are done with.
+    static let maxRounds: Int = 8
+
+    /// Fixes the files of a program. 'parse' reads the program as it is on
+    /// disk, each time; 'linted' picks the files to lint and fix out of it,
+    /// and 'pathOf' says where each is. With 'check', nothing is written:
+    /// what would change is said, and a change makes it fail. Returns the
+    /// exit code.
+    static fn run(
+        _ parse: () -> SourceFile[>..],
+        _ linted: (SourceFile[>..]) -> SourceFile[>..],
+        _ pathOf: (SourceFile) -> String,
+        _ configuration: LintConfiguration,
+        _ check: Bool,
+        toError: Bool = false
+    ) -> Int {
+        // What the C# writes to its 'output': standard error for a package's fixes.
+        let say = { (line: String) in
+            if toError {
+                Lines.error(line)
+            } else {
+                Lines.out(line)
+            }
+        }
+
+        var fixedNames: String[>..] = []
+        var fixedCount: Dictionary<String, Int> = [:]
+        var beforePaths: String[>..] = []
+        var before: Dictionary<String, String> = [:]
+        var round = 0
+        while round < LintFixer.maxRounds {
+            let program = parse()
+            let (compilation, found) = LintCommand.compile(program, libraryOfExpanded: false)
+            var errors: (diagnostic: SableDiagnostic, tree: SourceFile)[>..] = []
+            for error in found {
+                if !Lints.isCoreLibrary(error.tree) {
+                    errors.append(error)
+                }
+            }
+
+            if !errors.isEmpty {
+                var shown = 0
+                for (diagnostic, tree) in errors {
+                    if shown == 10 {
+                        break
+                    }
+
+                    shown += 1
+                    if diagnostic.span.end <= tree.text.utf8Count {
+                        Lines.error(LibraryGenerators.format(diagnostic, tree))
+                    } else {
+                        Lines.error("error[\(diagnostic.id)]: \(diagnostic.message)")
+                    }
+                }
+
+                if round == 0 {
+                    Lines.error("sable fix: the program does not compile; fix the errors first")
+                    return 1
+                }
+
+                // A fix should never break a program; if one did, the files
+                // go back as they were.
+                for path in beforePaths {
+                    LintFixer.write(path, before[path]!)
+                }
+
+                Lines.error("sable fix: the fixes left the program not compiling, so the files are as they were before them; please report this")
+                return 1
+            }
+
+            // By file, in the order each first reports (GroupBy).
+            var groups: (tree: SourceFile, diagnostics: SableDiagnostic[>..])[>..] = []
+            for (diagnostic, tree) in Lints.runByFile(compilation, configuration, linted(program)) {
+                if let at = groups.firstIndex(where: { $0.tree === tree }) {
+                    groups[at].diagnostics.append(diagnostic)
+                } else {
+                    groups.append((tree: tree, diagnostics: [diagnostic]))
+                }
+            }
+
+            var changed = 0
+            for (tree, diagnostics) in groups {
+                let original = tree.text
+                let (text, applied) = LintFixes.apply(original, diagnostics)
+                if applied == 0 {
+                    continue
+                }
+
+                let path = pathOf(tree)
+                if check {
+                    say("\(tree.path): \(applied) fix(es) to make")
+                    for diagnostic in diagnostics {
+                        if diagnostic.fixes.isEmpty {
+                            continue
+                        }
+
+                        let line = LintFixer.lineOf(original, diagnostic.span.start)
+                        say("  \(line): \(diagnostic.fixes[0].title) (\(diagnostic.message))")
+                    }
+                } else {
+                    if before[path] == none {
+                        beforePaths.append(path)
+                        before[path] = original
+                    }
+
+                    LintFixer.write(path, text)
+                }
+
+                if fixedCount[tree.path] == none {
+                    fixedNames.append(tree.path)
+                    fixedCount[tree.path] = 0
+                }
+
+                fixedCount[tree.path] = fixedCount[tree.path]! + applied
+                changed += applied
+            }
+
+            if changed == 0 || check {
+                break
+            }
+
+            round += 1
+        }
+
+        fixedNames.sort()
+        var total = 0
+        for file in fixedNames {
+            total += fixedCount[file]!
+            if !check {
+                say("    Fixed \(fixedCount[file]!) in \(file)")
+            }
+        }
+
+        if check {
+            return total > 0 ? 1 : 0
+        }
+
+        say(total == 0 ? "    Nothing to fix" : "    Fixed \(total) lint(s) in \(fixedNames.count) file(s)")
+        return 0
+    }
+
+    /// File.WriteAllText: UTF-8, no byte order mark.
+    static fn write(_ path: String, _ text: String) {
+        do {
+            try File.write(path, text)
+        } catch {
+            Lines.error("sable fix: cannot write '\(path)'")
+        }
+    }
+
+    /// The 1-based line of a position, as SourceText counts lines.
+    static fn lineOf(_ text: String, _ position: Int) -> Int => SourceLines(text).linePosition(position).line
+}

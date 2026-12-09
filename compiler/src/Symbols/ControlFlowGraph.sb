@@ -1,0 +1,1198 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/ControlFlowGraph.cs: the control-flow graph of a bound
+// body, basic blocks of reads, writes and declarations joined by every way
+// control can go.
+//
+// The C# keeps sets of blocks (HashSet<BasicBlock>); here each block has
+// its ordinal, its index in 'blocks', and a set of blocks is a 'Bool[>..]'
+// indexed by it. The builder's 'Action' callbacks (InLoop, SideBranch) are
+// written out at each use: what runs before the body, the body, what runs
+// after.
+
+import Compiler.Syntax
+import Sable.Syntax
+
+/// What one step of a basic block does.
+public enum FlowOpKind {
+    /// A statement starts here; marks where it is, for reachability.
+    Statement
+
+    /// A binding's value is read.
+    Read
+
+    /// A binding is given a value.
+    Write
+
+    /// A binding comes into scope with no value, as on each pass round a loop.
+    Declare
+}
+
+/// One step: what happens, to which binding, and the bound node it came from.
+public struct FlowOp {
+    public let kind: FlowOpKind
+    public let symbol: Symbol?
+    public let node: BoundNode
+
+    public init(_ kind: FlowOpKind, _ symbol: Symbol?, _ node: BoundNode) {
+        self.kind = kind
+        self.symbol = symbol
+        self.node = node
+    }
+}
+
+/// An op with where it is: its block and its index there.
+public struct FlowOpAt {
+    public let block: BasicBlock
+    public let index: Int
+    public let op: FlowOp
+
+    public init(_ block: BasicBlock, _ index: Int, _ op: FlowOp) {
+        self.block = block
+        self.index = index
+        self.op = op
+    }
+}
+
+/// What an initialiser is building: the type, and the stored fields its
+/// body has to give a value — those without an initial value of their own —
+/// and, for a subclass, the superclass whose part of the object
+/// 'super.init(…)' has to build.
+public final class InitializedSelf {
+    public let type: NamedTypeSymbol
+    public let fields: FieldSymbol[>..]
+
+    /// For an initialiser of a type with no fields to set one by one — a
+    /// built-in type's, an enum's or a union's, in an extension — self as a
+    /// whole, tracked as a field is: given its value by 'self = …' or
+    /// 'self.init(…)'. The symbol is the initialiser's own.
+    public let whole: Symbol?
+
+    /// The superclass, for a class that has one: tracked as a field is,
+    /// written by 'super.init(…)' or 'self.init(…)'.
+    public let superclass: NamedTypeSymbol?
+
+    /// The superclass is made with the implicit 'init()', which only gives
+    /// its fields their initial values: a body that never calls 'super.init'
+    /// has it called for it.
+    public let superclassInitIsImplicit: Bool
+
+    public init(_ type: NamedTypeSymbol, _ fields: FieldSymbol[>..], superclass: NamedTypeSymbol? = none, superclassInitIsImplicit: Bool = false, whole: Symbol? = none) {
+        self.type = type
+        self.fields = fields
+        self.superclass = superclass
+        self.superclassInitIsImplicit = superclassInitIsImplicit
+        self.whole = whole
+    }
+
+    /// The field as tracked, if it is one the body has to set; a generic
+    /// type's own fields are read through its constructed self.
+    public fn tracked(_ field: FieldSymbol) -> FieldSymbol? {
+        for candidate in fields {
+            if candidate === field {
+                return candidate
+            }
+
+            if candidate.name == field.name, let owner = field.containingSymbol as? NamedTypeSymbol, owner.originalDefinition === type.originalDefinition {
+                return candidate
+            }
+        }
+
+        return none
+    }
+}
+
+/// A straight run of steps, entered only at the top and left only at the
+/// bottom.
+public final class BasicBlock {
+    /// The block's index in the graph's 'blocks'.
+    public let ordinal: Int
+    public var ops: FlowOp[>..] = []
+    public var successors: BasicBlock[>..] = []
+    public var predecessors: BasicBlock[>..] = []
+
+    public init(_ ordinal: Int) {
+        self.ordinal = ordinal
+    }
+
+    public var description: String => "B\(ordinal)"
+}
+
+/// The control-flow graph of a bound body: basic blocks of reads, writes and
+/// declarations, joined by every way control can go.
+///
+/// docs/04 §1.3 asks for definite assignment, reachability and definite
+/// return on the bound tree before SIL exists. This is the one place control
+/// flow is worked out — loops with back edges, labelled jumps, 'throw' to the
+/// nearest 'catch', short-circuit operators, 'try' fallbacks — and the
+/// analyses are ordinary data-flow problems over it.
+///
+/// A closure or local function body is a side branch at the point it is
+/// defined: control may go through it or round it, and its own 'return'
+/// leads back rather than out. That is how it reads what is assigned where it
+/// is written, and how what it writes counts as maybe-written afterwards.
+public final class ControlFlowGraph {
+    public let entry: BasicBlock
+
+    /// Where control arrives by falling off the end of the body.
+    public let end: BasicBlock
+
+    /// Where a 'return' goes.
+    public let returnBlock: BasicBlock
+
+    /// Where an error no 'catch' in the body handles goes.
+    public let throwBlock: BasicBlock
+
+    /// Where a 'break' or 'continue' to a loop outside the body goes.
+    public let escape: BasicBlock
+
+    /// Every block, each at its ordinal.
+    public let blocks: BasicBlock[>..]
+
+    /// The jumps that leave the body: returns, uncaught throws, and breaks
+    /// and continues to loops outside it.
+    public let exitingJumps: BoundStatement[>..]
+
+    init(entry: BasicBlock, end: BasicBlock, returnBlock: BasicBlock, throwBlock: BasicBlock, escape: BasicBlock, blocks: BasicBlock[>..], exitingJumps: BoundStatement[>..]) {
+        self.entry = entry
+        self.end = end
+        self.returnBlock = returnBlock
+        self.throwBlock = throwBlock
+        self.escape = escape
+        self.blocks = blocks
+        self.exitingJumps = exitingJumps
+    }
+
+    // The blocks hold one another both ways, and around every loop: the
+    // graph owns them, and lets go of their edges as it goes.
+    deinit {
+        for block in blocks {
+            block.successors = []
+            block.predecessors = []
+        }
+    }
+
+    /// The bound node of every op, so a region can ask which ops are its own.
+    public fn allOps() -> FlowOpAt[>..] {
+        var all: FlowOpAt[>..] = []
+        for block in blocks {
+            var i = 0
+            while i < block.ops.count {
+                all.append(FlowOpAt(block, i, block.ops[i]))
+                i += 1
+            }
+        }
+
+        return all
+    }
+
+    /// The blocks control can reach from the entry, by ordinal.
+    public fn reachable() -> Bool[>..] {
+        var seen = Bool[>..](repeating: false, count: blocks.count)
+        seen[entry.ordinal] = true
+        var pending: BasicBlock[>..] = [entry]
+
+        while !pending.isEmpty {
+            for next in pending.removeLast().successors {
+                if !seen[next.ordinal] {
+                    seen[next.ordinal] = true
+                    pending.append(next)
+                }
+            }
+        }
+
+        return seen
+    }
+
+    /// True when control can fall off the end of the body.
+    public var endIsReachable: Bool => reachable()[end.ordinal]
+
+    public static fn build(_ body: BoundStatement, parameters: Symbol[>..] = [], initialized: InitializedSelf? = none) -> ControlFlowGraph {
+        return ControlFlowGraphBuilder(initialized).build(body, parameters)
+    }
+}
+
+/// A loop, or a 'switch', which a 'break' leaves but a 'continue' passes
+/// through: its continue target is none.
+struct FlowLoop {
+    let label: String?
+    let breakTarget: BasicBlock
+    let continueTarget: BasicBlock?
+
+    init(_ label: String?, _ breakTarget: BasicBlock, _ continueTarget: BasicBlock?) {
+        self.label = label
+        self.breakTarget = breakTarget
+        self.continueTarget = continueTarget
+    }
+}
+
+/// ControlFlowGraph.Builder.
+final class ControlFlowGraphBuilder {
+    var blocks: BasicBlock[>..] = []
+    var exiting: BoundStatement[>..] = []
+
+    var current: BasicBlock
+    var returnTarget: BasicBlock
+    var escape: BasicBlock
+    var throwExit: BasicBlock
+    let entry: BasicBlock
+    let end: BasicBlock
+
+    /// The 'catch' dispatches in scope, innermost last.
+    var throwTargets: BasicBlock[>..] = []
+
+    /// The loops in scope, innermost last.
+    var loops: FlowLoop[>..] = []
+
+    /// Above zero inside a closure or local function, whose jumps do not
+    /// leave the body.
+    var nestedBodies: Int = 0
+
+    /// The cases a 'fallthrough' goes to, innermost 'switch' last: none in a
+    /// last case, where the binder has reported it.
+    var fallthroughs: BasicBlock?[>..] = []
+
+    /// In an initialiser's body: the stored fields it must set, whose reads
+    /// and writes are steps too.
+    let initialized: InitializedSelf?
+
+    init(_ initialized: InitializedSelf?) {
+        self.initialized = initialized
+        entry = BasicBlock(0)
+        end = BasicBlock(1)
+        returnTarget = BasicBlock(2)
+        throwExit = BasicBlock(3)
+        escape = BasicBlock(4)
+        current = entry
+        blocks = [entry, end, returnTarget, throwExit, escape]
+    }
+
+    fn build(_ body: BoundStatement, _ parameters: Symbol[>..]) -> ControlFlowGraph {
+        for parameter in parameters {
+            op(.Write, parameter, body)
+        }
+
+        statement(body)
+        ControlFlowGraphBuilder.edge(current, end)
+
+        return ControlFlowGraph(entry: entry, end: end, returnBlock: returnTarget, throwBlock: throwExit, escape: escape, blocks: blocks, exitingJumps: exiting)
+    }
+
+    fn newBlock() -> BasicBlock {
+        let block = BasicBlock(blocks.count)
+        blocks.append(block)
+        return block
+    }
+
+    static fn edge(_ from: BasicBlock, _ to: BasicBlock) {
+        from.successors.append(to)
+        to.predecessors.append(from)
+    }
+
+    fn op(_ kind: FlowOpKind, _ symbol: Symbol?, _ node: BoundNode) {
+        current.ops.append(FlowOp(kind, symbol, node))
+    }
+
+    /// Control leaves for 'target'; what follows is unreachable until
+    /// something jumps to it.
+    fn jump(_ target: BasicBlock) {
+        ControlFlowGraphBuilder.edge(current, target)
+        current = newBlock()
+    }
+
+    // -----------------------------------------------------------------------
+    // Statements
+    // -----------------------------------------------------------------------
+
+    fn statement(_ statement: BoundStatement) {
+        op(.Statement, none, statement)
+
+        if let block = statement as? BoundBlock {
+            for child in block.statements {
+                self.statement(child)
+            }
+
+            return
+        }
+
+        if let declaration = statement as? BoundLocalDeclaration {
+            op(.Declare, declaration.local, declaration)
+            if let initializer = declaration.initializer {
+                expression(initializer)
+                op(.Write, declaration.local, declaration)
+            }
+
+            return
+        }
+
+        if let declaration = statement as? BoundPatternDeclaration {
+            expression(declaration.initializer)
+            patternWrites(declaration.pattern)
+            return
+        }
+
+        if let expressionStatement = statement as? BoundExpressionStatement {
+            expression(expressionStatement.expression)
+            return
+        }
+
+        if let ifStatement = statement as? BoundIf {
+            branch(ifStatement)
+            return
+        }
+
+        if let loop = statement as? BoundWhile {
+            let header = newBlock()
+            let body = newBlock()
+            let after = newBlock()
+            ControlFlowGraphBuilder.edge(current, header)
+
+            current = header
+            condition(loop.condition, body, after, fold: true)
+
+            current = body
+            loops.append(FlowLoop(ControlFlowGraphBuilder.labelOf(loop), after, header))
+            self.statement(loop.body)
+            _ = loops.removeLast()
+            ControlFlowGraphBuilder.edge(current, header)
+
+            current = after
+            return
+        }
+
+        if let loop = statement as? BoundRepeat {
+            let body = newBlock()
+            let test = newBlock()
+            let after = newBlock()
+            ControlFlowGraphBuilder.edge(current, body)
+
+            current = body
+            loops.append(FlowLoop(ControlFlowGraphBuilder.labelOf(loop), after, test))
+            self.statement(loop.body)
+            _ = loops.removeLast()
+            ControlFlowGraphBuilder.edge(current, test)
+
+            current = test
+            condition(loop.condition, body, after, fold: true)
+
+            current = after
+            return
+        }
+
+        if let loop = statement as? BoundForEach {
+            expression(loop.sequence)
+
+            let header = newBlock()
+            let body = newBlock()
+            let after = newBlock()
+            ControlFlowGraphBuilder.edge(current, header)
+            ControlFlowGraphBuilder.edge(header, body)
+            ControlFlowGraphBuilder.edge(header, after)
+
+            current = body
+            if let element = loop.element {
+                op(.Write, element, loop)
+            }
+
+            if let filter = loop.filter {
+                // 'for x in xs where f(x)': a failed filter skips to the next element.
+                let filtered = newBlock()
+                condition(filter, filtered, header)
+                current = filtered
+            }
+
+            loops.append(FlowLoop(ControlFlowGraphBuilder.labelOf(loop), after, header))
+            self.statement(loop.body)
+            _ = loops.removeLast()
+            ControlFlowGraphBuilder.edge(current, header)
+
+            current = after
+            return
+        }
+
+        if let returnStatement = statement as? BoundReturn {
+            if let value = returnStatement.value {
+                expression(value)
+            }
+
+            if nestedBodies == 0 {
+                exiting.append(returnStatement)
+            }
+
+            jump(returnTarget)
+            return
+        }
+
+        // The body pauses with the value, and goes on from here when asked
+        // for the next.
+        if let yieldStatement = statement as? BoundYield {
+            expression(yieldStatement.value)
+            return
+        }
+
+        if let throwStatement = statement as? BoundThrow {
+            expression(throwStatement.value)
+            if throwTargets.isEmpty && nestedBodies == 0 {
+                exiting.append(throwStatement)
+            }
+
+            jump(throwTarget)
+            return
+        }
+
+        if let breakStatement = statement as? BoundBreak {
+            if let loop = findLoop(breakStatement.label, breakStatement) {
+                jump(loop.breakTarget)
+            } else {
+                jump(escape)
+            }
+
+            return
+        }
+
+        if let continueStatement = statement as? BoundContinue {
+            if let loop = findLoop(continueStatement.label, continueStatement, continues: true), let target = loop.continueTarget {
+                jump(target)
+            } else {
+                jump(escape)
+            }
+
+            return
+        }
+
+        if statement is BoundFallthrough {
+            if !fallthroughs.isEmpty, let nextCase = fallthroughs[fallthroughs.count - 1] {
+                jump(nextCase)
+            }
+
+            return
+        }
+
+        if let deferred = statement as? BoundDefer {
+            // It runs when the scope ends, with what holds then. Taken here
+            // as a branch that may or may not run, which is what the code
+            // after it can rely on.
+            let after = sideBranchStart()
+            self.statement(deferred.body)
+            sideBranchEnd(after)
+            return
+        }
+
+        if let doStatement = statement as? BoundDo {
+            doCatch(doStatement)
+            return
+        }
+
+        if let switchStatement = statement as? BoundSwitch {
+            switchCases(switchStatement)
+            return
+        }
+
+        if let scoped = statement as? BoundScopedBlock {
+            if let source = scoped.source {
+                expression(source)
+            }
+
+            if let name = scoped.name {
+                op(.Write, name, scoped)
+            }
+
+            self.statement(scoped.body)
+            return
+        }
+
+        if let function = statement as? BoundLocalFunction {
+            if let functionBody = function.body {
+                nestedBody(function.symbol.parameters, functionBody, function)
+            }
+
+            return
+        }
+
+        children(statement)
+    }
+
+    var throwTarget: BasicBlock => throwTargets.isEmpty ? throwExit : throwTargets[throwTargets.count - 1]
+
+    /// The loop a jump leaves, or none when it is outside the body — and so
+    /// leaves the body too.
+    fn findLoop(_ label: String?, _ jump: BoundStatement, continues: Bool = false) -> FlowLoop? {
+        var i = loops.count - 1
+        while i >= 0 {
+            let loop = loops[i]
+            i -= 1
+            if continues && loop.continueTarget == none {
+                continue
+            }
+
+            if label == none || loop.label == label {
+                return loop
+            }
+        }
+
+        if nestedBodies == 0 {
+            exiting.append(jump)
+        }
+
+        return none
+    }
+
+    static fn labelOf(_ loop: BoundStatement) -> String? {
+        guard let parent = loop.syntax.parent, let labeled = LabeledStatementSyntax.cast(parent) else {
+            return none
+        }
+
+        let label = labeled.label.text
+        return label.isEmpty ? none : label
+    }
+
+    /// BoundIf: C#'s If.
+    fn branch(_ ifStatement: BoundIf) {
+        let after = newBlock()
+
+        // 'guard c else { body }': the body runs when c is false, and the way
+        // on is with it true.
+        if GuardStatementSyntax.cast(ifStatement.syntax) != none {
+            let elseBody = newBlock()
+            condition(ifStatement.condition, after, elseBody)
+            current = elseBody
+            statement(ifStatement.consequence)
+            ControlFlowGraphBuilder.edge(current, after)
+            current = after
+            return
+        }
+
+        let consequence = newBlock()
+        let alternative = ifStatement.alternative == none ? after : newBlock()
+        condition(ifStatement.condition, consequence, alternative)
+
+        current = consequence
+        statement(ifStatement.consequence)
+        ControlFlowGraphBuilder.edge(current, after)
+
+        if let otherwise = ifStatement.alternative {
+            current = alternative
+            statement(otherwise)
+            ControlFlowGraphBuilder.edge(current, after)
+        }
+
+        current = after
+    }
+
+    /// BoundDo: C#'s Do.
+    fn doCatch(_ doStatement: BoundDo) {
+        let dispatch = newBlock()
+        let after = newBlock()
+
+        throwTargets.append(dispatch)
+        statement(doStatement.body)
+        _ = throwTargets.removeLast()
+        ControlFlowGraphBuilder.edge(current, after)
+
+        // Each catch is tried in turn; one that cannot match, or whose guard
+        // fails, passes the error on to the next.
+        current = dispatch
+        for clause in doStatement.catches {
+            let handlerBlock = newBlock()
+            let next = newBlock()
+            ControlFlowGraphBuilder.edge(current, handlerBlock)
+            if clause.pattern != none || clause.guardExpression != none {
+                ControlFlowGraphBuilder.edge(current, next)
+            }
+
+            current = handlerBlock
+            if let error = clause.errorLocal {
+                op(.Write, error, doStatement)
+            }
+
+            if let pattern = clause.pattern {
+                patternWrites(pattern)
+            }
+
+            if let guardExpression = clause.guardExpression {
+                let guarded = newBlock()
+                condition(guardExpression, guarded, next)
+                current = guarded
+            }
+
+            statement(clause.body)
+            ControlFlowGraphBuilder.edge(current, after)
+            current = next
+        }
+
+        // Nothing caught it: on to whatever is outside.
+        jump(throwTarget)
+        current = after
+    }
+
+    /// BoundSwitch: C#'s Switch.
+    fn switchCases(_ switchStatement: BoundSwitch) {
+        expression(switchStatement.subject)
+
+        // The values are tested in order, each after the last; any of them,
+        // or 'default' after all of them, chooses a case.
+        let after = newBlock()
+        var bodies: BasicBlock[>..] = []
+        for _ in switchStatement.cases {
+            bodies.append(newBlock())
+        }
+
+        var defaultBody: BasicBlock? = none
+        var i = 0
+        while i < switchStatement.cases.count {
+            let switchCase = switchStatement.cases[i]
+            if switchCase.values.isEmpty {
+                defaultBody = bodies[i]
+            }
+
+            for value in switchCase.values {
+                expression(value)
+                ControlFlowGraphBuilder.edge(current, bodies[i])
+            }
+
+            i += 1
+        }
+
+        jump(defaultBody ?? after)
+
+        // A 'break' leaves the switch; a 'continue' goes on to the loop
+        // around it.
+        loops.append(FlowLoop(none, after, none))
+        i = 0
+        while i < switchStatement.cases.count {
+            current = bodies[i]
+            fallthroughs.append(i + 1 < bodies.count ? bodies[i + 1] : none)
+            for child in switchStatement.cases[i].statements {
+                statement(child)
+            }
+
+            _ = fallthroughs.removeLast()
+            ControlFlowGraphBuilder.edge(current, after)
+            i += 1
+        }
+
+        _ = loops.removeLast()
+        current = after
+    }
+
+    // -----------------------------------------------------------------------
+    // Conditions: lowered to branches, so '&&', '||' and '!' short-circuit
+    // and a binding is set only on the edge where it matched.
+    // -----------------------------------------------------------------------
+
+    /// A literal 'true' or 'false' is folded only for a loop ('fold'):
+    /// 'while true' ends only by a jump, which is what makes code after it
+    /// unreachable. An 'if true' is checked as if either branch could run, so
+    /// the code is right whichever way the condition is later edited.
+    fn condition(_ condition: BoundExpression, _ whenTrue: BasicBlock, _ whenFalse: BasicBlock, fold: Bool = false) {
+        if fold, let value = ControlFlowGraphBuilder.literalBool(condition) {
+            ControlFlowGraphBuilder.edge(current, value ? whenTrue : whenFalse)
+            return
+        }
+
+        if let binary = condition as? BoundBinaryOperator {
+            if binary.operatorKind == .LogicalAnd {
+                let right = newBlock()
+                self.condition(binary.left, right, whenFalse)
+                current = right
+                self.condition(binary.right, whenTrue, whenFalse)
+                return
+            }
+
+            if binary.operatorKind == .LogicalOr {
+                let right = newBlock()
+                self.condition(binary.left, whenTrue, right)
+                current = right
+                self.condition(binary.right, whenTrue, whenFalse)
+                return
+            }
+        }
+
+        if let negation = condition as? BoundUnaryOperator, negation.operatorKind == .Not {
+            self.condition(negation.operand, whenFalse, whenTrue)
+            return
+        }
+
+        if let binding = condition as? BoundConditionBinding {
+            expression(binding.source)
+            let matched = newBlock()
+            ControlFlowGraphBuilder.edge(current, matched)
+            ControlFlowGraphBuilder.edge(current, whenFalse)
+
+            current = matched
+            if let local = binding.local {
+                op(.Write, local, binding)
+            }
+
+            if let pattern = binding.pattern {
+                patternWrites(pattern)
+            }
+
+            ControlFlowGraphBuilder.edge(current, whenTrue)
+            return
+        }
+
+        expression(condition)
+        ControlFlowGraphBuilder.edge(current, whenTrue)
+        ControlFlowGraphBuilder.edge(current, whenFalse)
+    }
+
+    /// The value of a literal 'true' or 'false'; none for anything else.
+    static fn literalBool(_ expression: BoundExpression) -> Bool? {
+        guard let literal = expression as? BoundLiteral, let value = literal.value else {
+            return none
+        }
+
+        match value {
+            case .Token(let token) =>
+                match token {
+                case .Boolean(let flag) => return flag
+                default                 => return none
+            }
+            default => return none
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Expressions, in evaluation order
+    // -----------------------------------------------------------------------
+
+    fn expression(_ expression: BoundExpression) {
+        expressionCore(expression)
+
+        // An expression of type 'Never' does not come back: 'abort(...)',
+        // 'unreachable()', a call to a function declared '-> Never'.
+        if let named = expression.type as? NamedTypeSymbol, named.name == "Never", named.typeKind == .Builtin {
+            current = newBlock()
+        }
+    }
+
+    fn expressionCore(_ expression: BoundExpression) {
+        if let throwExpression = expression as? BoundThrowExpression {
+            statement(throwExpression.body)
+            return
+        }
+
+        if let access = expression as? BoundLocalAccess {
+            op(.Read, access.local, access)
+            return
+        }
+
+        if let access = expression as? BoundParameterAccess {
+            op(.Read, access.parameter, access)
+            return
+        }
+
+        if let assignment = expression as? BoundAssignment {
+            assign(assignment)
+            return
+        }
+
+        if let binary = expression as? BoundBinaryOperator {
+            if binary.operatorKind == .LogicalAnd || binary.operatorKind == .LogicalOr {
+                let after = newBlock()
+                condition(expression, after, after)
+                current = after
+                return
+            }
+
+            if binary.operatorKind == .Coalesce {
+                // The right side runs only when the left is none.
+                self.expression(binary.left)
+                let after = sideBranchStart()
+                self.expression(binary.right)
+                sideBranchEnd(after)
+                return
+            }
+        }
+
+        if let conditional = expression as? BoundConditional {
+            let whenTrue = newBlock()
+            let whenFalse = newBlock()
+            let after = newBlock()
+            condition(conditional.condition, whenTrue, whenFalse)
+
+            current = whenTrue
+            self.expression(conditional.whenTrue)
+            ControlFlowGraphBuilder.edge(current, after)
+
+            current = whenFalse
+            self.expression(conditional.whenFalse)
+            ControlFlowGraphBuilder.edge(current, after)
+
+            current = after
+            return
+        }
+
+        if expression is BoundConditionBinding {
+            let after = newBlock()
+            condition(expression, after, after)
+            current = after
+            return
+        }
+
+        // 'parse(s, out n)': the call writes n, without reading it.
+        if let call = expression as? BoundCall, call.function.parameters.contains(where: { $0.modifier == .Out }) {
+            callWithOut(call)
+            return
+        }
+
+        if let tryExpression = expression as? BoundTry {
+            tryCatch(tryExpression)
+            return
+        }
+
+        if let matchExpression = expression as? BoundMatch {
+            matchArms(matchExpression)
+            return
+        }
+
+        if let initialized = initialized {
+            // In an initialiser, a stored field of self is read on its own;
+            // one with an initial value always has it.
+            if let access = expression as? BoundFieldAccess, let receiver = access.receiver, receiver is BoundSelfAccess, !access.field.isComputed {
+                if let read = initialized.tracked(access.field) {
+                    op(.Read, read, access)
+                }
+
+                return
+            }
+
+            // Any other use of self — a method called on it, a computed
+            // property, self passed on — may read any field.
+            if expression is BoundSelfAccess || expression is BoundSuperAccess {
+                op(.Read, initialized.type, expression)
+                return
+            }
+
+            if let call = expression as? BoundCall {
+                // 'self.init(...)' sets every field; 'super.init(...)' sets
+                // the superclass's, which are not this initialiser's to check.
+                if call.function.functionKind == .Initializer, let receiver = call.receiver, receiver is BoundSelfAccess || receiver is BoundSuperAccess {
+                    for argument in call.arguments {
+                        self.expression(argument)
+                    }
+
+                    if receiver is BoundSelfAccess {
+                        writeEveryField(initialized, call)
+                    }
+
+                    if let superclass = initialized.superclass {
+                        op(.Write, superclass, call)
+                    }
+
+                    return
+                }
+
+                // 'describe()' with self left implicit uses self as much as
+                // 'self.describe()'.
+                if ControlFlowGraphBuilder.callsImplicitSelf(call) {
+                    children(call)
+                    op(.Read, initialized.type, call)
+                    return
+                }
+            }
+        }
+
+        if let closure = expression as? BoundClosure {
+            for capture in closure.captures {
+                if let value = capture.initializer {
+                    self.expression(value)
+                    if let copied = capture.symbol as? LocalSymbol {
+                        op(.Write, copied, closure)
+                    }
+                }
+            }
+
+            nestedBody(closure.symbol.parameters, closure.body, closure)
+            return
+        }
+
+        children(expression)
+    }
+
+    /// BoundAssignment: the value, then the target written.
+    fn assign(_ assignment: BoundAssignment) {
+        expression(assignment.value)
+        let target = assignment.target
+
+        if let local = target as? BoundLocalAccess {
+            op(.Write, local.local, local)
+            return
+        }
+
+        if let parameter = target as? BoundParameterAccess {
+            op(.Write, parameter.parameter, parameter)
+            return
+        }
+
+        if let initialized = initialized {
+            // 'self.name = name' in an initialiser: the field gets its value.
+            // One with an initial value had it.
+            if let access = target as? BoundFieldAccess, let receiver = access.receiver, receiver is BoundSelfAccess, !access.field.isComputed {
+                if let field = initialized.tracked(access.field) {
+                    op(.Write, field, access)
+                }
+
+                return
+            }
+
+            // 'self = other' in a struct's initialiser sets every field.
+            if target is BoundSelfAccess {
+                writeEveryField(initialized, target)
+                return
+            }
+        }
+
+        // 'q.x = 1' changes q: its receiver chain is evaluated, and q is
+        // written in part.
+        expression(target)
+        if let owner = ControlFlowGraphBuilder.baseBinding(target) {
+            op(.Write, owner, target)
+        }
+    }
+
+    /// A call with an 'out' argument, which it writes without reading.
+    fn callWithOut(_ call: BoundCall) {
+        if let receiver = call.receiver {
+            expression(receiver)
+        }
+
+        let parameters = call.function.parameters
+        var written: BoundExpression[>..] = []
+        var i = 0
+        while i < call.arguments.count {
+            let argument = ControlFlowGraphBuilder.unconverted(call.arguments[i])
+            if i < parameters.count && parameters[i].modifier == .Out && (argument is BoundLocalAccess || argument is BoundParameterAccess) {
+                written.append(argument)
+            } else {
+                expression(call.arguments[i])
+            }
+
+            i += 1
+        }
+
+        // A method of self called with self left implicit, in an initialiser.
+        if let initialized = initialized, ControlFlowGraphBuilder.callsImplicitSelf(call) {
+            op(.Read, initialized.type, call)
+        }
+
+        for target in written {
+            if let local = target as? BoundLocalAccess {
+                op(.Write, local.local, target)
+            } else if let parameter = target as? BoundParameterAccess {
+                op(.Write, parameter.parameter, target)
+            }
+        }
+    }
+
+    /// A call of an instance method with no receiver written: self is implicit.
+    static fn callsImplicitSelf(_ call: BoundCall) -> Bool {
+        let function = call.function
+        if call.receiver != none || function.isStatic || function.functionKind != .Ordinary {
+            return false
+        }
+
+        let container = function.containingSymbol
+        return container is NamedTypeSymbol || container is ExtensionSymbol
+    }
+
+    static fn unconverted(_ expression: BoundExpression) -> BoundExpression {
+        if let conversion = expression as? BoundConversion, conversion.conversionKind == .Identity || conversion.conversionKind == .Reference {
+            return ControlFlowGraphBuilder.unconverted(conversion.operand)
+        }
+
+        return expression
+    }
+
+    fn writeEveryField(_ initialized: InitializedSelf, _ node: BoundNode) {
+        for field in initialized.fields {
+            op(.Write, field, node)
+        }
+
+        if let whole = initialized.whole {
+            op(.Write, whole, node)
+        }
+    }
+
+    /// BoundTry: C#'s Try.
+    fn tryCatch(_ tryExpression: BoundTry) {
+        expression(tryExpression.expression)
+
+        // 'try e' may leave for the nearest catch, or the caller. The block
+        // ends here, so that what comes after the 'try' is not on the way to
+        // the catch: edges leave from a block's end.
+        if tryExpression.tryKind == .Propagate {
+            let next = newBlock()
+            ControlFlowGraphBuilder.edge(current, throwTarget)
+            ControlFlowGraphBuilder.edge(current, next)
+            current = next
+            return
+        }
+
+        // 'try e catch { fallback }': the fallback runs instead, from
+        // wherever in e the error came.
+        if tryExpression.tryKind == .Fallback, let fallback = tryExpression.fallback {
+            let after = newBlock()
+            let handlerBlock = newBlock()
+            ControlFlowGraphBuilder.edge(current, after)
+            ControlFlowGraphBuilder.edge(current, handlerBlock)
+
+            current = handlerBlock
+            if let error = tryExpression.errorLocal {
+                op(.Write, error, tryExpression)
+            }
+
+            if let body = tryExpression.fallbackBody {
+                statement(body)
+            }
+
+            expression(fallback)
+            ControlFlowGraphBuilder.edge(current, after)
+            current = after
+        }
+    }
+
+    /// BoundMatch: C#'s Match.
+    fn matchArms(_ matchExpression: BoundMatch) {
+        expression(matchExpression.subject)
+
+        let after = newBlock()
+        var test = current
+
+        for arm in matchExpression.arms {
+            let armBlock = newBlock()
+            let next = newBlock()
+            ControlFlowGraphBuilder.edge(test, armBlock)
+            ControlFlowGraphBuilder.edge(test, next)
+
+            current = armBlock
+            for pattern in arm.patterns {
+                patternWrites(pattern)
+            }
+
+            if let guardExpression = arm.guardExpression {
+                let guarded = newBlock()
+                condition(guardExpression, guarded, next)
+                current = guarded
+            }
+
+            if let body = arm.body as? BoundStatement {
+                statement(body)
+            } else if let value = arm.body as? BoundExpression {
+                expression(value)
+            }
+
+            ControlFlowGraphBuilder.edge(current, after)
+            test = next
+        }
+
+        // No arm matched. Exhaustiveness is checked elsewhere, and a match it
+        // rejects is already an error, so this way out is not taken: a
+        // missing-return error on top would only repeat it.
+        current = after
+    }
+
+    /// A closure or local function: a side branch with its own returns,
+    /// loops and throws.
+    fn nestedBody(_ parameters: ParameterSymbol[>..], _ body: BoundBlock, _ owner: BoundNode) {
+        let savedReturn = returnTarget
+        let savedLoops = loops
+        let savedFallthroughs = fallthroughs
+        let savedThrows = throwTargets
+
+        let after = sideBranchStart()
+        let end = newBlock()
+        returnTarget = end
+        loops = []
+        fallthroughs = []
+        throwTargets = [end]
+        nestedBodies += 1
+
+        for parameter in parameters {
+            op(.Write, parameter, owner)
+        }
+
+        statement(body)
+        ControlFlowGraphBuilder.edge(current, end)
+        current = end
+
+        nestedBodies -= 1
+        throwTargets = savedThrows
+        loops = savedLoops
+        fallthroughs = savedFallthroughs
+        returnTarget = savedReturn
+        sideBranchEnd(after)
+    }
+
+    /// Code that may or may not run here: control goes through it or round
+    /// it. C#'s SideBranch, its body written between this and
+    /// 'sideBranchEnd' with the block this returns.
+    fn sideBranchStart() -> BasicBlock {
+        let start = newBlock()
+        let after = newBlock()
+        ControlFlowGraphBuilder.edge(current, start)
+        ControlFlowGraphBuilder.edge(current, after)
+
+        current = start
+        return after
+    }
+
+    fn sideBranchEnd(_ after: BasicBlock) {
+        ControlFlowGraphBuilder.edge(current, after)
+        current = after
+    }
+
+    fn children(_ node: BoundNode) {
+        for child in node.children {
+            if let statement = child as? BoundStatement {
+                self.statement(statement)
+            } else if let value = child as? BoundExpression {
+                expression(value)
+            }
+        }
+    }
+
+    fn patternWrites(_ pattern: BoundPattern) {
+        if let binding = pattern as? BoundBindingPattern {
+            op(.Write, binding.local, binding)
+        } else if let typeTest = pattern as? BoundTypeTestPattern, let tested = typeTest.local {
+            op(.Write, tested, pattern)
+        }
+
+        for child in pattern.children {
+            if let nested = child as? BoundPattern {
+                patternWrites(nested)
+            }
+        }
+    }
+
+    /// The binding a member or element access ultimately reads from.
+    static fn baseBinding(_ expression: BoundExpression) -> Symbol? {
+        if let local = expression as? BoundLocalAccess {
+            return local.local
+        }
+
+        if let parameter = expression as? BoundParameterAccess {
+            return parameter.parameter
+        }
+
+        if let field = expression as? BoundFieldAccess {
+            if let receiver = field.receiver {
+                return ControlFlowGraphBuilder.baseBinding(receiver)
+            }
+
+            return none
+        }
+
+        if let index = expression as? BoundIndexAccess {
+            return ControlFlowGraphBuilder.baseBinding(index.receiver)
+        }
+
+        if let tuple = expression as? BoundTupleElementAccess {
+            return ControlFlowGraphBuilder.baseBinding(tuple.receiver)
+        }
+
+        return none
+    }
+}

@@ -1,0 +1,767 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/NativeTarget.cs: the triple, the architecture and
+// the platform, the host, a triple parsed, the oldest version built for,
+// clang's flags and what clang says of the target (its data layout and
+// triple); the sysroots of other targets (Apple's SDKs, Android's NDK) and
+// what a build and a run need to know of a target.
+//
+// The C# record, copied with 'with', is a struct here. Its per-triple
+// cache of descriptions is a static Dictionary: the compiler asks on one
+// thread. The host's architecture is the one the compiler was built for
+// (#if arch), as .NET's RuntimeInformation.OSArchitecture says it for a
+// native process.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Text
+
+/// The systems a program can be built for.
+public enum NativePlatform {
+    MacOS,
+    Linux,
+    Windows,
+    Wasi,
+    Browser,
+    IOS,
+    Android,
+    Other,
+}
+
+/// What LLVM is told about a target in the program's IR, as clang tells it
+/// for C: the triple, as clang normalises it; how the target lays data out
+/// (pointer and integer sizes and alignments); and the 'target-cpu' and
+/// 'target-features' clang gives a C function there.
+public struct NativeTargetDescription {
+    public let triple: String
+    public let dataLayout: String
+    public let functionAttributes: String?
+
+    public init(_ triple: String, _ dataLayout: String, _ functionAttributes: String?) {
+        self.triple = triple
+        self.dataLayout = dataLayout
+        self.functionAttributes = functionAttributes
+    }
+
+    /// The module's header: its data layout and triple, which every unit of
+    /// the program shares with the runtime.
+    public var header: String => "target datalayout = \"\(dataLayout)\"\ntarget triple = \"\(triple)\"\n"
+}
+
+/// What a program is built for: an LLVM target triple, and what the
+/// compiler needs to know about it — the architecture and operating system
+/// '#if arch(...)' and '#if os(...)' test, the C calling convention, how
+/// the platform links (docs/04 §2.3, docs/05 §5.1).
+///
+/// The triple is the one clang is given with '--target='; the host's is
+/// the one clang builds for when it is given none. What LLVM needs to lay
+/// data out for the target — its 'target datalayout', and the CPU and
+/// features clang gives a C function there — is asked of clang once per
+/// triple ('describe'), so that the program's IR says exactly what the
+/// runtime, which clang compiles, was compiled for.
+public struct NativeTarget {
+    init(_ triple: String, _ arch: String, _ platform: NativePlatform, isHost: Bool) {
+        self.triple = triple
+        self.given = triple
+        self.arch = arch
+        self.platform = platform
+        self.isHost = isHost
+    }
+
+    /// The triple as given, or for the host the one clang reports; for
+    /// macOS, with the oldest version built for, as clang's
+    /// 'arm64-apple-macosx13.0' has it — which LLVM writes into each
+    /// object's build version ('LC_BUILD_VERSION') and the linker into the
+    /// program's.
+    public var triple: String
+
+    /// The triple as '--target' wrote it, or the host's as clang reports it,
+    /// without the version the minimum adds: what the output directory,
+    /// 'target/<triple>/', and a sysroot are named for.
+    public let given: String
+
+    /// The oldest version of the system the program is built for (docs/05
+    /// §5.2.12): what '@available' is checked against and '#available'
+    /// folds by. None for a system with no versions.
+    public var minimumOs: OsVersion? = none
+
+    /// Whether the triple, as written, named the version:
+    /// 'arm64-apple-macosx14.0'.
+    public var namesMinimumOs: Bool = false
+
+    /// This target, for the oldest version 'minimum' of its system; none
+    /// for the system's default. A system with no versions is as it was.
+    public fn withMinimumOs(_ minimum: OsVersion?) -> NativeTarget {
+        if !OsVersions.hasVersions(os) {
+            return self
+        }
+
+        let oldest = minimum ?? OsVersions.defaultMinimum(os)!
+        var made = self
+        made.minimumOs = oldest
+        made.triple = match platform {
+            case .MacOS, .IOS => NativeTarget.appleTriple(triple, oldest, platform, isSimulator)
+            case .Android     => NativeTarget.androidTriple(triple, oldest)
+            default           => triple
+        }
+
+        return made
+    }
+
+    /// A macOS triple with its version: 'arm64-apple-macosx13.0', as clang's
+    /// '-mmacosx-version-min=13.0' makes it. A Darwin version,
+    /// 'darwin24.1.0', is the host's kernel, not a version to build for.
+    ///
+    /// iOS's is 'arm64-apple-ios17.0', and the simulator's
+    /// 'arm64-apple-ios17.0-simulator'.
+    static fn appleTriple(_ triple: String, _ minimum: OsVersion, _ platform: NativePlatform, _ simulator: Bool) -> String {
+        let parts = triple.split(separator: '-')
+        let build = minimum.build > 0 ? ".\(minimum.build)" : ""
+        let version = "\(minimum.major).\(minimum.minor)\(build)"
+        if platform == .IOS {
+            let suffix = simulator ? "-simulator" : ""
+            return "\(parts[0])-apple-ios\(version)\(suffix)"
+        }
+
+        let vendor = parts.count > 2 ? parts[1] : "apple"
+        return "\(parts[0])-\(vendor)-macosx\(version)"
+    }
+
+    /// An Android triple with its API level, as the NDK's clangs are named:
+    /// 'aarch64-linux-android28', the level Bionic's headers declare each
+    /// function from ('__ANDROID_API__').
+    static fn androidTriple(_ triple: String, _ minimum: OsVersion) -> String {
+        var parts: String[>..] = []
+        for part in triple.split(separator: '-') {
+            parts.append(part.hasPrefix("android") ? "android\(minimum.major)" : part)
+        }
+
+        return parts.joined(separator: "-")
+    }
+
+    /// The version a triple names its system with, 'macosx14.0', 'macos14',
+    /// 'ios17.0', or Android's API level, 'android28'; none for none.
+    static fn tripleVersion(_ rest: String[>..]) -> OsVersion? {
+        for part in rest {
+            var name: String? = none
+            if part.hasPrefix("macosx") {
+                name = part.trimmingPrefix("macosx")
+            } else if part.hasPrefix("macos") {
+                name = part.trimmingPrefix("macos")
+            } else if part.hasPrefix("ios") {
+                name = part.trimmingPrefix("ios")
+            } else if part.hasPrefix("android") {
+                name = part.trimmingPrefix("android")
+            }
+
+            if let text = name, !text.isEmpty {
+                if let version = OsVersions.parse(text) {
+                    return version
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// Whether it is iOS's simulator ('arm64-apple-ios-simulator'), which
+    /// runs on this Mac, not on a device.
+    public var isSimulator: Bool = false
+
+    /// The system it builds and links as: macOS for iOS (Mach-O, Apple's
+    /// linker, dyld), Linux for Android (ELF, lld, the Linux kernel), and
+    /// otherwise its own. What differs between the two of a family is asked
+    /// of 'platform'.
+    public var family: NativePlatform => NativeTarget.familyOf(platform)
+
+    public static fn familyOf(_ platform: NativePlatform) -> NativePlatform {
+        return match platform {
+            case .IOS     => NativePlatform.MacOS
+            case .Android => NativePlatform.Linux
+            case .Browser => NativePlatform.Wasi
+            default       => platform
+        }
+    }
+
+    /// The architecture, as '#if arch(...)' names it: 'arm64', 'x86_64' or
+    /// 'wasm32'.
+    public let arch: String
+
+    public let platform: NativePlatform
+
+    /// Whether a program for it is run by something else than this
+    /// machine's system (DeviceRun): iOS's (installed in a booted simulator
+    /// with 'simctl'), Android's (pushed to a device or an emulator with
+    /// 'adb'), WASI's (a module wasmtime runs) and the browser's (a module
+    /// Node runs, standing in for the page).
+    public var runsOnDevice: Bool => platform == .IOS || platform == .Android || platform == .Wasi || platform == .Browser
+
+    /// Whether the runtime can be built for it, and so an executable
+    /// linked: the runtime's platform layer (threads, a trap's backtrace,
+    /// files, processes) is POSIX on macOS and Linux, Win32 on Windows, and
+    /// WASI's on WebAssembly, with one thread unless it has 'hasThreads', no
+    /// processes, and sockets only for 'wasm32-wasip2', a component, whose
+    /// wasi-libc has wasi:sockets' TCP (runtime/platform_wasi.c). The
+    /// browser's is WASI's too, with what the page's loader answers.
+    ///
+    /// iOS's and Android's are POSIX's, with what their systems keep from
+    /// an app — another program started, POSIX shared memory on Android —
+    /// reported unsupported, as WASI reports what it has not.
+    public var hasRuntime: Bool {
+        get {
+            return match platform {
+                case .MacOS, .Linux, .Windows, .Wasi, .IOS, .Android, .Browser => true
+                default                                                        => false
+            }
+        }
+    }
+
+    /// Where a sysroot for this target is kept for Sable to find:
+    /// '$SABLE_HOME/sysroots/<triple>', the triple as written.
+    public var sysrootHome: String => Path.join(Path.join(NativeBuild.sableHome, "sysroots"), given)
+
+    /// The sysroot a build for this target uses when none is given: the
+    /// first of 'sysrootCandidates' that is there. None for the host, whose
+    /// C library clang knows, and when there is none — clang may still know
+    /// of one (a Linux system's cross libraries under '/usr/<triple>',
+    /// wasi-sdk's clang its own).
+    public fn findSysroot() -> String? {
+        if isHost {
+            return none
+        }
+
+        for candidate in sysrootCandidates() {
+            if Directory.exists(candidate) {
+                return candidate
+            }
+        }
+
+        return none
+    }
+
+    /// Where a sysroot for this target is looked for, in order:
+    /// 'sysrootHome'; and for WASI, '$WASI_SYSROOT', wasi-sdk's
+    /// ('$WASI_SDK_PATH', '/opt/wasi-sdk'), and wasi-libc's as Homebrew and
+    /// Debian install it.
+    public fn sysrootCandidates() -> String[>..] {
+        var candidates: String[>..] = [sysrootHome]
+        if platform == .IOS {
+            // The SDK Xcode has for it: iPhoneSimulator.sdk, or iPhoneOS.sdk for a device.
+            if let appleSdk = NativeTarget.appleSdk(isSimulator ? "iphonesimulator" : "iphoneos") {
+                candidates.append(appleSdk)
+            }
+
+            return candidates
+        }
+
+        if platform == .Android {
+            for ndk in NativeTarget.androidNdks() {
+                candidates.append(Path.join(Path.join(Path.join(Path.join(Path.join(ndk, "toolchains"), "llvm"), "prebuilt"), NativeTarget.ndkHostTag), "sysroot"))
+            }
+
+            return candidates
+        }
+
+        if family != .Wasi {
+            return candidates
+        }
+
+        if let sysroot = Environment.variable("WASI_SYSROOT"), !sysroot.isEmpty {
+            candidates.append(sysroot)
+        }
+
+        if let sdk = Environment.variable("WASI_SDK_PATH"), !sdk.isEmpty {
+            candidates.append(Path.join(Path.join(sdk, "share"), "wasi-sysroot"))
+        }
+
+        candidates.append(contentsOf: ["/opt/wasi-sdk/share/wasi-sysroot", "/opt/homebrew/share/wasi-sysroot", "/usr/local/share/wasi-sysroot", "/usr/share/wasi-sysroot"])
+        return candidates
+    }
+
+    /// Each SDK asked for: any thread building may ask (the C#'s
+    /// ConcurrentDictionary).
+    static let appleSdks: Mutex<Dictionary<String, String?>> = Mutex([:])
+
+    /// The path of an Apple SDK, as 'xcrun --sdk <name> --show-sdk-path'
+    /// says it; none without Xcode's tools.
+    static fn appleSdk(_ name: String) -> String? {
+        if let known = NativeTarget.appleSdks.withLock({ $0[name] }) {
+            return known
+        }
+
+        var found: String? = none
+        #if os(macos)
+        if let (exitCode, output) = NativeTarget.run("xcrun", ["--sdk", name, "--show-sdk-path"]) {
+            let path = output.trimmed()
+            if exitCode == 0 && !path.isEmpty && Directory.exists(path) {
+                found = path
+            }
+        }
+        #endif
+        _ = NativeTarget.appleSdks.withLock({ $0.updateValue(found, forKey: name) })
+        return found
+    }
+
+    /// The Android NDKs on this machine, the newest of each place first:
+    /// '$ANDROID_NDK_HOME', '$ANDROID_NDK_ROOT', then those in an SDK's
+    /// 'ndk/' ('$ANDROID_HOME', '$ANDROID_SDK_ROOT', and where Android
+    /// Studio puts the SDK: '~/Library/Android/sdk', '~/Android/Sdk',
+    /// '%LOCALAPPDATA%\Android\Sdk').
+    public static fn androidNdks() -> String[>..] {
+        var ndks: String[>..] = []
+        for name in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"] {
+            if let ndk = Environment.variable(name), !ndk.isEmpty {
+                ndks.append(ndk)
+            }
+        }
+
+        let home = Environment.homeDirectory.map { "\($0)" } ?? ""
+        let local = Environment.variable("LOCALAPPDATA") ?? Path.join(Path.join(home, "AppData"), "Local")
+        let sdks: String?[>..] = [
+            Environment.variable("ANDROID_HOME"), Environment.variable("ANDROID_SDK_ROOT"),
+            Path.join(Path.join(Path.join(home, "Library"), "Android"), "sdk"), Path.join(Path.join(home, "Android"), "Sdk"),
+            Path.join(Path.join(local, "Android"), "Sdk"),
+        ]
+        for given in sdks {
+            guard let sdk = given, !sdk.isEmpty else {
+                continue
+            }
+
+            let under = Path.join(sdk, "ndk")
+            if !Directory.exists(under) {
+                continue
+            }
+
+            var found: (version: Int[>..], path: String)[>..] = []
+            do {
+                for entry in try Directory.list(under) {
+                    let path = Path.join(under, entry)
+                    if Directory.exists(path) {
+                        found.append((version: NativeTarget.versionOf(entry), path: path))
+                    }
+                }
+            } catch {
+                continue
+            }
+
+            // Newest first; a name that is no version, as 0.0.
+            found.sort(by: { a, b in NativeTarget.isNewer(a.version, b.version) })
+            for ndk in found {
+                ndks.append(ndk.path)
+            }
+        }
+
+        return ndks
+    }
+
+    /// A directory's name read as a version ('26.1.10909125'), as .NET's
+    /// Version.TryParse reads one; '0.0' when it is none.
+    static fn versionOf(_ name: String) -> Int[>..] {
+        let parts = name.split(separator: '.')
+        if parts.count < 2 || parts.count > 4 {
+            return [0, 0]
+        }
+
+        var version: Int[>..] = []
+        for part in parts {
+            guard let number = try? Int.parse(String(part)), number >= 0 else {
+                return [0, 0]
+            }
+
+            version.append(number)
+        }
+
+        return version
+    }
+
+    static fn isNewer(_ a: Int[>..], _ b: Int[>..]) -> Bool {
+        var i = 0
+        while i < a.count || i < b.count {
+            let x = i < a.count ? a[i] : -1
+            let y = i < b.count ? b[i] : -1
+            if x != y {
+                return x > y
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+
+    /// The NDK's name for this machine's prebuilt toolchain:
+    /// 'darwin-x86_64' on every Mac, whose binaries are universal.
+    static var ndkHostTag: String {
+        get {
+            #if os(macos)
+            return "darwin-x86_64"
+            #elseif os(windows)
+            return "windows-x86_64"
+            #else
+            return "linux-x86_64"
+            #endif
+        }
+    }
+
+    /// For Android, the NDK's toolchain a sysroot is part of: its 'ld.lld',
+    /// which links for Android as this machine's linker cannot, and its
+    /// clang's resource directory, whose compiler-rt builtins and libunwind
+    /// the link takes (as the NDK's clang links them). None for another
+    /// target, or a sysroot not in an NDK.
+    public static fn androidToolchain(_ sysroot: String) -> (linker: String, resourceDirectory: String?)? {
+        let toolchain = Path.directory(NativeBuild.fullPath(sysroot))
+        #if os(windows)
+        let linker = Path.join(Path.join(toolchain, "bin"), "ld.lld.exe")
+        #else
+        let linker = Path.join(Path.join(toolchain, "bin"), "ld.lld")
+        #endif
+        if !File.exists(linker) {
+            return none
+        }
+
+        let clang = Path.join(Path.join(toolchain, "lib"), "clang")
+        var resource: String? = none
+        if Directory.exists(clang) {
+            do {
+                var names = try Directory.list(clang)
+                names.sort()
+                for name in names.reversed() {
+                    let path = Path.join(clang, name)
+                    if Directory.exists(path) {
+                        resource = path
+                        break
+                    }
+                }
+            } catch {
+                resource = none
+            }
+        }
+
+        return (linker: linker, resourceDirectory: resource)
+    }
+
+    /// What an executable's file name ends with on the target.
+    public var executableSuffix: String {
+        get {
+            return match platform {
+                case .Windows        => ".exe"
+                case .Wasi, .Browser => ".wasm"
+                default              => ""
+            }
+        }
+    }
+
+    /// The machine running the compiler, for which clang needs no '--target'.
+    public let isHost: Bool
+
+    /// The operating system, as '#if os(...)' names it.
+    public var os: String => NativeTarget.osName(platform)
+
+    /// The bits in a pointer: what LLVM lays addresses out with.
+    public var pointerBits: Int => arch == "wasm32" ? 32 : 64
+
+    /// Whether a program runs more than one thread: everywhere but WASI
+    /// without its threads, 'wasm32-wasip1-threads' (WASI's
+    /// 'wasi_thread_spawn' under wasi-libc's pthreads), which is compiled
+    /// with atomics and linked with a shared memory the module imports, as
+    /// an engine with threads gives each thread's instance.
+    public var hasThreads: Bool {
+        get {
+            if family != .Wasi {
+                return true
+            }
+
+            if platform != .Wasi {
+                return false
+            }
+
+            let parts = given.lowercased().split(separator: '-')
+            for i in 1..<parts.count {
+                if parts[i] == "threads" {
+                    return true
+                }
+            }
+
+            return false
+        }
+    }
+
+    /// What clang is told when it compiles our IR: not to warn that the IR
+    /// names its own target, and, for Apple's arm64, not to use GlobalISel,
+    /// which it does at -O0 alone. A small struct passed on the stack,
+    /// '{ i8 }', takes a byte there as GlobalISel has it and four as
+    /// SelectionDAG has it, which compiles the functions GlobalISel gives up
+    /// on and everything optimised: a caller and a callee would find its
+    /// arguments in different places. C's calls are clang's to lay out, and
+    /// are not affected.
+    public var irFlags: String[>..] {
+        get {
+            var flags: String[>..] = ["-Wno-override-module"]
+            if family == .MacOS && arch == "arm64" {
+                flags.append("-fno-global-isel")
+            }
+
+            return flags
+        }
+    }
+
+    /// What clang is told so that it builds for this target: its triple, but
+    /// for the host. On Windows, the C runtime is the DLL, as Microsoft's
+    /// compiler links it by default: the Universal C Runtime is the system's,
+    /// and a program carries none of it.
+    ///
+    /// On macOS the triple says the oldest version to build for, so it is
+    /// given for the host too. The browser's module is WASI's to clang
+    /// ('browserClangTriple'). WASI with threads is '-pthread', which a newer
+    /// clang implies by the triple: atomics and bulk memory in what it
+    /// compiles, and a shared memory where it links.
+    public var clangFlags: String[>..] {
+        get {
+            var flags: String[>..] = []
+            if !(isHost && platform != .MacOS) {
+                flags.append("--target=" + (platform == .Browser ? NativeTarget.browserClangTriple : triple))
+            }
+
+            if platform == .Windows {
+                flags.append("-fms-runtime-lib=dll")
+            }
+
+            if platform == .Wasi && hasThreads {
+                flags.append("-pthread")
+            }
+
+            return flags
+        }
+    }
+
+    public var description: String => triple
+
+    /// Made once, by whichever thread asks first (the C#'s Lazy).
+    static let hostMade: OnceCell<NativeTarget> = OnceCell()
+
+    /// The machine running the compiler.
+    public static var host: NativeTarget => NativeTarget.hostMade.getOrInit({ NativeTarget.makeHost() })
+
+    static fn makeHost() -> NativeTarget {
+        #if arch(arm64)
+        let arch = "arm64"
+        #elseif arch(x86_64)
+        let arch = "x86_64"
+        #elseif arch(wasm32)
+        let arch = "wasm32"
+        #else
+        let arch = "unknown"
+        #endif
+        #if os(macos)
+        let platform = NativePlatform.MacOS
+        #elseif os(linux)
+        let platform = NativePlatform.Linux
+        #elseif os(windows)
+        let platform = NativePlatform.Windows
+        #else
+        let platform = NativePlatform.Other
+        #endif
+
+        // The triple clang builds for by default, when it can be asked; a
+        // plausible one otherwise, since without a compiler nothing is built.
+        var triple = "\(arch)-unknown-unknown"
+        if let asked = NativeTarget.hostTriple() {
+            triple = asked
+        } else if platform == .MacOS {
+            triple = "\(arch)-apple-macosx"
+        } else if platform == .Linux {
+            triple = (arch == "arm64" ? "aarch64" : arch) + "-unknown-linux-gnu"
+        } else if platform == .Windows {
+            triple = (arch == "arm64" ? "aarch64" : arch) + "-pc-windows-msvc"
+        }
+
+        return NativeTarget(triple, arch, platform, isHost: true).withMinimumOs(none)
+    }
+
+    static fn hostTriple() -> String? {
+        guard let (exitCode, output) = NativeTarget.run(NativeBuild.compilerPath, ["-print-target-triple"]) else {
+            return none
+        }
+
+        let triple = output.trimmed()
+        return exitCode == 0 && !triple.isEmpty && !triple.contains(character: ' ') ? triple : none
+    }
+
+    /// The target a triple names: '<arch>-<vendor>-<os>[-<environment>]', as
+    /// clang takes it — 'aarch64-unknown-linux-gnu', 'x86_64-apple-darwin',
+    /// 'x86_64-pc-windows-msvc', 'wasm32-wasi'. With why, for one the
+    /// compiler does not know how to build for.
+    public static fn parse(_ triple: String) -> (target: NativeTarget?, error: String?) {
+        let parts = triple.trimmed().lowercased().split(separator: '-')
+        if parts.count < 2 || parts.contains(where: { $0.isEmpty }) {
+            return (target: none, error: "'\(triple)' is not a target triple: it is <arch>-<vendor>-<os>[-<environment>], such as aarch64-unknown-linux-gnu")
+        }
+
+        var arch: String? = none
+        if parts[0] == "aarch64" || parts[0] == "arm64" {
+            arch = "arm64"
+        } else if parts[0] == "x86_64" || parts[0] == "amd64" || parts[0] == "x86-64" {
+            arch = "x86_64"
+        } else if parts[0] == "wasm32" {
+            arch = "wasm32"
+        }
+
+        guard let known = arch else {
+            return (target: none, error: "the target '\(triple)' has an architecture the compiler does not build for: it knows aarch64 (arm64), x86_64 and wasm32")
+        }
+
+        var rest: String[>..] = []
+        for i in 1..<parts.count {
+            rest.append(parts[i])
+        }
+
+        var platform: NativePlatform? = none
+        if rest.contains("browser") {
+            platform = .Browser
+        } else if rest.contains(where: { $0.hasPrefix("ios") }) {
+            platform = .IOS
+        } else if rest.contains(where: { $0.hasPrefix("darwin") || $0.hasPrefix("macos") }) {
+            platform = .MacOS
+        } else if rest.contains(where: { $0.hasPrefix("android") }) {
+            platform = .Android
+        } else if rest.contains("linux") {
+            platform = .Linux
+        } else if rest.contains(where: { $0.hasPrefix("windows") || $0 == "win32" }) {
+            platform = .Windows
+        } else if rest.contains(where: { $0.hasPrefix("wasi") }) || known == "wasm32" {
+            platform = .Wasi
+        }
+
+        guard let system = platform else {
+            return (target: none, error: "the target '\(triple)' has an operating system the compiler does not build for: it knows darwin (macOS), ios, linux, android, windows, wasi and browser")
+        }
+
+        // Android is built for arm64 and x86_64, its emulator's on an x86-64 host's KVM.
+        if system == .IOS && known != "arm64" {
+            return (target: none, error: "the target '\(triple)' is ios on \(known): the compiler builds for ios on arm64 (aarch64) alone")
+        }
+
+        if (known == "wasm32") != (NativeTarget.familyOf(system) == .Wasi) {
+            return (target: none, error: "the target '\(triple)' pairs \(known) with \(NativeTarget.osName(system)): WebAssembly is built for WASI or a browser, and those only for WebAssembly")
+        }
+
+        // The host's own triple is the host, built without '--target'.
+        let host = NativeTarget.host
+        let isHost = triple.trimmed().lowercased() == host.triple.lowercased()
+        let named = NativeTarget.tripleVersion(rest)
+        var made = NativeTarget(triple.trimmed(), known, system, isHost: isHost)
+        made.isSimulator = system == .IOS && rest.contains(where: { $0.hasSuffix("simulator") })
+        made = made.withMinimumOs(named)
+        made.namesMinimumOs = named != none
+        return (target: made, error: none)
+    }
+
+    /// What clang builds the browser's module as: WASI's preview 1, whose
+    /// wasi-libc the runtime is compiled with; the page's loader answers its
+    /// imports ('wasi_snapshot_preview1').
+    public static var browserClangTriple: String => "wasm32-wasip1"
+
+    /// The target a triple names, or the host for none.
+    public static fn of(_ triple: String?) -> NativeTarget {
+        guard let named = triple else {
+            return NativeTarget.host
+        }
+
+        let (target, error) = NativeTarget.parse(named)
+        guard let found = target else {
+            fatalError(error ?? "")
+        }
+
+        return found
+    }
+
+    static fn osName(_ platform: NativePlatform) -> String {
+        return match platform {
+            case .MacOS   => "macos"
+            case .Linux   => "linux"
+            case .Windows => "windows"
+            case .Wasi    => "wasi"
+            case .Browser => "browser"
+            case .IOS     => "ios"
+            case .Android => "android"
+            default       => "unknown"
+        }
+    }
+
+    // =======================================================================
+    // What clang says about the target
+    // =======================================================================
+
+    /// Each target's description, by its triple: any thread building may
+    /// ask, and each is probed once (the C#'s ConcurrentDictionary of Lazy).
+    static let descriptions: Mutex<Dictionary<String, OnceCell<NativeTargetDescription?>>> = Mutex([:])
+
+    /// What clang says about this target, from the IR of a one-line C
+    /// function it compiles for it — needing no headers or libraries, so it
+    /// works for any target clang was built with. None when clang cannot be
+    /// run or does not know the target. Asked once per process.
+    public fn describe() -> NativeTargetDescription? {
+        let cell = NativeTarget.descriptions.withLock({ descriptions in
+            descriptions.orInsertWith(triple, { OnceCell() })
+        })
+
+        return cell.getOrInit({ NativeTarget.probe(self) })
+    }
+
+    static fn probe(_ target: NativeTarget) -> NativeTargetDescription? {
+        do {
+            let directory = try Temp.directory(startingWith: "sable-probe-")
+            let probe = directory.path.appending("probe.c")
+            let output = directory.path.appending("probe.ll")
+            try File.write(probe, "int sable_probe(int x) { return x + 1; }\n")
+            var arguments = target.clangFlags
+            arguments.append(contentsOf: ["-O2", "-S", "-emit-llvm", probe.string ?? "", "-o", output.string ?? ""])
+            guard let (exitCode, _) = NativeTarget.run(NativeBuild.compilerPath, arguments) else {
+                return none
+            }
+
+            if exitCode != 0 {
+                return none
+            }
+
+            let text = try File.read(output)
+            let layout = try Regex("^target datalayout = \"([^\"]*)\"", options: .Multiline).captures(in: text)
+            let triple = try Regex("^target triple = \"([^\"]*)\"", options: .Multiline).captures(in: text)
+            guard let layoutFound = layout, let tripleFound = triple else {
+                return none
+            }
+
+            let cpu = try Regex("\"target-cpu\"=\"[^\"]*\"").firstMatch(in: text)
+            let features = try Regex("\"target-features\"=\"[^\"]*\"").firstMatch(in: text)
+            var attributes: String? = none
+            if let cpuFound = cpu {
+                attributes = String(cpuFound.text)
+                if let featuresFound = features {
+                    attributes = String(cpuFound.text) + " " + String(featuresFound.text)
+                }
+            }
+
+            guard let tripleText = tripleFound[group: 1], let layoutText = layoutFound[group: 1] else {
+                return none
+            }
+
+            return NativeTargetDescription(String(tripleText), String(layoutText), attributes)
+        } catch {
+            return none
+        }
+    }
+
+    /// A program run to its end: its exit code and its output and errors;
+    /// none when it cannot be started.
+    static fn run(_ program: String, _ arguments: String[>..]) -> (Int, String)? {
+        do {
+            let done = try Process.run(program, arguments)
+            return (done.status.code ?? -1, done.output + done.errors)
+        } catch {
+            return none
+        }
+    }
+}

@@ -1,0 +1,152 @@
+module Main
+
+// src/Sable.Driver/Packages/ResolutionCache.cs: a resolution kept for the
+// next build. When the workspace's manifests, its lock file and the
+// request are what they were, the graph is the one resolution gave last
+// time, and the resolver need not run again. Only a graph of local
+// packages (members and path dependencies) is kept. The key carries the
+// compiler's identity, so the C#'s 'target/resolution.txt' and this one's
+// differ in their first line, and neither reads the other's.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+extension PackageGraph {
+    static var resolutionVersion: String => "sable-resolution-3"
+
+    /// Resolves as 'resolve' does, reusing the last resolution when nothing
+    /// it read has changed.
+    static fn resolveCached(_ workspace: Workspace, _ options: ResolveOptions) throws(PackageError) -> PackageGraph {
+        // Never with an update asked for: that is a request to resolve afresh.
+        if options.update != none {
+            return try PackageGraph.resolve(workspace, options)
+        }
+
+        let locals = try workspace.localPackages()
+        let key = PackageGraph.resolutionKey(workspace, locals.packages, options)
+        let path = Path.join(workspace.targetDirectory, "resolution.txt")
+        if let restored = try PackageGraph.restore(workspace, locals.packages, key, path, options.target) {
+            return restored
+        }
+
+        let graph = try PackageGraph.resolve(workspace, options)
+        var allLocal = true
+        for (_, pkg) in graph.packages {
+            if !pkg.isLocal {
+                allLocal = false
+            }
+        }
+
+        if allLocal {
+            PackageGraph.save(graph, PackageGraph.resolutionKey(workspace, (try workspace.localPackages()).packages, options), path)
+        }
+
+        return graph
+    }
+
+    /// A hash of everything a resolution of local packages reads: every
+    /// local package's manifest and directory, the lock file, the request.
+    static fn resolutionKey(_ workspace: Workspace, _ locals: Dictionary<String, LocalPackage>, _ options: ResolveOptions) -> String {
+        let text = TextBuilder(PackageGraph.resolutionVersion)
+        text.append("\n")
+        text.append(CompilerIdentity.current)
+        text.append("\n")
+        text.append(workspace.root)
+        text.append("\n")
+        text.append(ManifestFiles.text(workspace.root))
+        text.append("\n")
+        text.append(File.exists(workspace.lockPath) ? Library.source(workspace.lockPath) : "<no lock>")
+        text.append("\n")
+        var names: String[>..] = []
+        for (name, _) in locals {
+            names.append(name)
+        }
+
+        names.sort()
+        for name in names {
+            let pkg = locals[name]!
+            text.append("\(name) \(pkg.directory)\n")
+            text.append(ManifestFiles.text(pkg.directory))
+            text.append("\n")
+        }
+
+        let features = options.features ?? FeatureRequest()
+        text.append("features=\(features.features.joined(separator: ",")) none=\(PackageGraph.flag(features.noDefaultFeatures)) all=\(PackageGraph.flag(features.allFeatures)) locked=\(PackageGraph.flag(options.locked))\n")
+        text.append("packages=\((options.packages ?? []).joined(separator: ","))\n")
+        text.append("target=\(options.target?.os ?? Library.hostOs())/\(options.target?.arch ?? Library.hostArch())\n")
+        return CacheKey.checksum(text.build())
+    }
+
+    /// A Boolean as .NET writes one.
+    static fn flag(_ value: Bool) -> String => value ? "True" : "False"
+
+    static fn save(_ graph: PackageGraph, _ key: String, _ path: String) {
+        let text = TextBuilder(key)
+        text.append("\n")
+        var names: String[>..] = []
+        for (name, _) in graph.packages {
+            names.append(name)
+        }
+
+        names.sort()
+        for name in names {
+            let pkg = graph.packages[name]!
+            text.append(pkg.name)
+            text.append("\t")
+            text.append(pkg.features.joined(separator: ","))
+            text.append("\t")
+            text.append(pkg.dependencies.joined(separator: ","))
+            text.append("\t")
+            text.append(pkg.devDependencies.joined(separator: ","))
+            text.append("\t")
+            text.append(pkg.buildDependencies.joined(separator: ","))
+            text.append("\t")
+            text.append(pkg.tools.joined(separator: ","))
+            text.append("\n")
+        }
+
+        _ = try? Directory.create(Path.directory(path), recursive: true)
+        let temporary = path + ".tmp"
+        if (try? File.write(temporary, text.build())) != none {
+            _ = try? File.move(from: temporary, to: path, overwrite: true)
+        }
+    }
+
+    static fn list(_ field: String) -> String[>..] => field.isEmpty ? [] : SemVersion.splitAll(field, ',')
+
+    static fn restore(_ workspace: Workspace, _ locals: Dictionary<String, LocalPackage>, _ key: String, _ path: String, _ target: BuildTargetName?) throws(PackageError) -> PackageGraph? {
+        if !File.exists(path) {
+            return none
+        }
+
+        var lines = SemVersion.splitAll(Library.source(path).replacing("\r\n", with: "\n"), '\n')
+        if !lines.isEmpty && lines[lines.count - 1].isEmpty {
+            _ = lines.removeLast()
+        }
+
+        if lines.isEmpty || lines[0] != key {
+            return none
+        }
+
+        var packages: Dictionary<String, ResolvedPackage> = [:]
+        for i in 1..<lines.count {
+            let fields = SemVersion.splitAll(lines[i], '\t')
+            guard fields.count == 6, let local = locals[fields[0]] else {
+                return none
+            }
+
+            let pkg = ResolvedPackage(local, true, none, PackageGraph.list(fields[1]), PackageGraph.list(fields[2]), PackageGraph.list(fields[3]))
+            pkg.buildDependencies = PackageGraph.list(fields[4])
+            pkg.tools = PackageGraph.list(fields[5])
+            packages[fields[0]] = pkg
+        }
+
+        guard let lockFile = try LockFile.load(workspace.lockPath) else {
+            return none
+        }
+
+        return PackageGraph(workspace, packages, lockFile, target)
+    }
+}

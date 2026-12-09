@@ -1,0 +1,728 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Binder.cs, BindPatternDeclaration (1743-1792) and
+// BindPattern to the end (11695-12409): 'let (a, b) = e', the patterns of
+// 'if case', 'for', 'match' and destructuring, and 'match' itself.
+//
+
+import Compiler.Syntax
+import Sable.Syntax
+
+extension Binder {
+    fn bindPatternDeclaration(_ declaration: LocalDeclarationStatementSyntax, _ declarator: VariableDeclaratorSyntax, _ isMutable: Bool) -> BoundStatement {
+        var declaredType: TypeSymbol? = none
+        if let annotation = declarator.typeAnnotation {
+            declaredType = sub(compilation.typeBinder.bindType(annotation.type, containingSymbol, scope))
+        }
+
+        var initializer: BoundExpression
+        if let initSyntax = declarator.initializer {
+            initializer = bindExpression(initSyntax.value, expectedType: declaredType)
+            if let declared = declaredType {
+                initializer = convert(initializer, declared, initSyntax.value.node)
+            }
+        } else {
+            error(.ERR_CannotInferType, declarator.pattern.node.span, "a pattern takes a value apart, so it needs one: add '= ...'")
+            initializer = BoundError(declarator.node)
+        }
+
+        let saved = declaringMutable
+        declaringMutable = isMutable
+        let pattern = bindPattern(declarator.pattern, declaredType ?? initializer.type)
+        declaringMutable = saved
+
+        if !pattern.isIrrefutable && !Binder.containsErrorPattern(pattern) && !initializer.hasError {
+            error(.ERR_RefutablePatternInDeclaration, declarator.pattern.node.span, "this pattern might not match, so it cannot declare names here; use 'if case' or 'guard case'")
+        }
+
+        let result = BoundPatternDeclaration(declaration.node, pattern, initializer)
+        record(declaration.node, result)
+        return result
+    }
+
+    static fn containsErrorPattern(_ pattern: BoundPattern) -> Bool {
+        if pattern is BoundErrorPattern {
+            return true
+        }
+
+        if let fields = pattern as? BoundRecordPattern, fields.isIncomplete {
+            return true
+        }
+
+        for child in pattern.children {
+            if let nested = child as? BoundPattern, Binder.containsErrorPattern(nested) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    fn bindPattern(_ pattern: PatternSyntax, _ inputType: TypeSymbol) -> BoundPattern {
+        let result = bindPatternCore(pattern, inputType)
+        record(pattern.node, result)
+        return result
+    }
+
+    /// 'is IoError' or 'let e as IoError': of an optional, asked of the
+    /// value it holds.
+    static fn typeTestPattern(_ syntax: SyntaxNode, _ inputType: TypeSymbol, _ tested: TypeSymbol, _ local: LocalSymbol?) -> BoundPattern {
+        guard let optional = inputType as? OptionalTypeSymbol, !(tested is OptionalTypeSymbol), !tested.isError else {
+            return BoundTypeTestPattern(syntax, inputType, tested, local)
+        }
+
+        // 'let n as Int' of an 'Int?': the value, whatever it is.
+        if !optional.underlyingType.equals(tested) {
+            return BoundSomePattern(syntax, optional, Binder.typeTestPattern(syntax, optional.underlyingType, tested, local))
+        }
+
+        if let named = local {
+            return BoundSomePattern(syntax, optional, BoundBindingPattern(syntax, tested, named))
+        }
+
+        return BoundSomePattern(syntax, optional, BoundWildcardPattern(syntax, tested))
+    }
+
+    fn bindPatternCore(_ pattern: PatternSyntax, _ inputType: TypeSymbol) -> BoundPattern {
+        let node = pattern.node
+        if WildcardPatternSyntax.cast(node) != none {
+            return BoundWildcardPattern(node, inputType)
+        }
+
+        if let parenthesized = ParenthesizedPatternSyntax.cast(node) {
+            return bindPattern(parenthesized.pattern, inputType)
+        }
+
+        if let binding = BindingPatternSyntax.cast(node) {
+            var mutable = declaringMutable
+            if let keyword = binding.letOrVarKeyword {
+                mutable = keyword.kind == SableKind.VarKeyword.raw
+            }
+
+            let local = LocalSymbol(binding.identifier.text, containingSymbol, node, mutable)
+            local.typeResolver = { inputType }
+            declare(local.name, local)
+            return BoundBindingPattern(node, inputType, local)
+        }
+
+        if let literal = LiteralPatternSyntax.cast(node) {
+            return bindLiteralPattern(literal, inputType)
+        }
+
+        if let range = RangePatternSyntax.cast(node) {
+            let lower = range.left.map { bindPattern($0, inputType) }
+            let upper = range.right.map { bindPattern($0, inputType) }
+            return BoundRangePattern(node, inputType, lower, upper)
+        }
+
+        if let tuple = TuplePatternSyntax.cast(node) {
+            return bindTuplePattern(tuple, inputType)
+        }
+
+        if let unionCase = UnionCasePatternSyntax.cast(node) {
+            return bindUnionCasePattern(unionCase, inputType)
+        }
+
+        if let fields = RecordPatternSyntax.cast(node) {
+            return bindRecordPattern(fields, inputType)
+        }
+
+        if let array = ArrayPatternSyntax.cast(node) {
+            return bindArrayPattern(array, inputType)
+        }
+
+        if let test = TypeTestPatternSyntax.cast(node) {
+            let tested = sub(compilation.typeBinder.bindType(test.type, containingSymbol, scope))
+            return Binder.typeTestPattern(node, inputType, tested, none)
+        }
+
+        if let test = BindingTypeTestPatternSyntax.cast(node) {
+            let tested = sub(compilation.typeBinder.bindType(test.type, containingSymbol, scope))
+            let local = LocalSymbol(test.identifier.text, containingSymbol, node, test.letOrVarKeyword.kind == SableKind.VarKeyword.raw)
+            local.typeResolver = { tested }
+            declare(local.name, local)
+            return Binder.typeTestPattern(node, inputType, tested, local)
+        }
+
+        if let either = OrPatternSyntax.cast(node) {
+            let left = bindPattern(either.left, inputType)
+            let right = bindPattern(either.right, inputType)
+            return BoundOrPattern(node, inputType, left, right)
+        }
+
+        if RestPatternSyntax.cast(node) != none {
+            return BoundWildcardPattern(node, inputType)
+        }
+
+        if let optional = OptionalPatternSyntax.cast(node) {
+            if let optionalType = inputType as? OptionalTypeSymbol {
+                return BoundSomePattern(node, optionalType, bindPattern(optional.pattern, optionalType.underlyingType))
+            }
+
+            if !inputType.isError {
+                error(.ERR_PatternTypeMismatch, optional.questionToken.span, "'\(inputType.toDisplayString())' is not optional, so '?' has nothing to unwrap")
+            }
+
+            _ = bindPattern(optional.pattern, inputType)
+            return BoundErrorPattern(node)
+        }
+
+        return BoundErrorPattern(node)
+    }
+
+    fn bindLiteralPattern(_ pattern: LiteralPatternSyntax, _ inputType: TypeSymbol) -> BoundPattern {
+        let token = pattern.token
+        let kind = token.kind
+
+        // 'none' is the optional with no value, and nothing else: on a value
+        // that is not optional it would match nothing, and where the type has
+        // a case of that name ('`none`'), that case is '.none'.
+        if kind == SableKind.NoneKeyword.raw && !(inputType is OptionalTypeSymbol) && !inputType.isError {
+            var hint = ""
+            if let named = inputType as? NamedTypeSymbol, named.members(named: "none").contains(where: { $0 is EnumCaseSymbol || $0 is UnionCaseSymbol }) {
+                hint = "; its case 'none' is '.none'"
+            }
+
+            error(.ERR_PatternTypeMismatch, pattern.node.span, "'\(inputType.toDisplayString())' is not optional, so 'none' cannot match it\(hint)")
+            return BoundErrorPattern(pattern.node)
+        }
+
+        var literalType: TypeSymbol = ErrorTypeSymbol.instance
+        if kind == SableKind.IntegerLiteralToken.raw {
+            literalType = core.int
+        } else if kind == SableKind.FloatLiteralToken.raw {
+            literalType = core.f64
+        } else if kind == SableKind.CharLiteralToken.raw {
+            literalType = core.char
+        } else if kind == SableKind.StringLiteralToken.raw || kind == SableKind.MultilineStringLiteralToken.raw || kind == SableKind.RawStringLiteralToken.raw {
+            literalType = core.string
+        } else if kind == SableKind.TrueKeyword.raw || kind == SableKind.FalseKeyword.raw {
+            literalType = core.bool
+        } else if kind == SableKind.NoneKeyword.raw {
+            literalType = inputType
+        }
+
+        if !inputType.isError && !literalType.isError && !conversions.hasImplicitConversion(literalType, inputType, sourceIsLiteral: true) {
+            error(.ERR_PatternTypeMismatch, pattern.node.span, "a '\(literalType.toDisplayString())' pattern cannot match '\(inputType.toDisplayString())'")
+        }
+
+        return BoundLiteralPattern(pattern.node, inputType, token.green.value.map { LiteralValue.Token($0) }, pattern.minusToken != none)
+    }
+
+    fn bindTuplePattern(_ pattern: TuplePatternSyntax, _ inputType: TypeSymbol) -> BoundPattern {
+        var elementTypes: TypeSymbol[>..] = []
+        if let tuple = inputType as? TupleTypeSymbol {
+            elementTypes = tuple.elementTypes
+        }
+
+        let written = pattern.elements.toArray()
+        if !(inputType is TupleTypeSymbol) && !inputType.isError {
+            error(.ERR_PatternTypeMismatch, pattern.node.span, "'\(inputType.toDisplayString())' is not a tuple")
+        } else if !elementTypes.isEmpty && elementTypes.count != written.count {
+            error(.ERR_PatternTypeMismatch, pattern.node.span, "this tuple has \(elementTypes.count) element(s), but the pattern has \(written.count)")
+        }
+
+        var elements: BoundPattern[>..] = []
+        for (i, element) in written.enumerated() {
+            let elementType: TypeSymbol = i < elementTypes.count ? elementTypes[i] : ErrorTypeSymbol.instance
+            elements.append(bindPattern(element, elementType))
+        }
+
+        return BoundTuplePattern(pattern.node, inputType, elements)
+    }
+
+    fn bindUnionCasePattern(_ pattern: UnionCasePatternSyntax, _ inputType: TypeSymbol) -> BoundPattern {
+        let name = pattern.identifier.text
+
+        // A qualifier names the union explicitly; otherwise the input type
+        // does.
+        var owner = inputType
+        if let qualifier = pattern.qualifier {
+            owner = sub(compilation.typeBinder.bindType(qualifier, containingSymbol, scope))
+        }
+
+        // An optional is 'union { Some(T), None }' (SYNTAX.md §4), so its two
+        // cases can be spelled out as well as written 'let v?' and 'none'.
+        if let optional = owner as? OptionalTypeSymbol {
+            return bindOptionalCasePattern(pattern, optional)
+        }
+
+        guard let named = owner as? NamedTypeSymbol else {
+            if !owner.isError {
+                error(.ERR_PatternTypeMismatch, pattern.node.span, "'\(owner.toDisplayString())' has no cases to match")
+            }
+
+            return BoundErrorPattern(pattern.node)
+        }
+
+        // A qualifier names the input's own type or nothing it can match: a
+        // case of another union shares no tag with the input, and one of the
+        // same name and a different payload would be taken for the input's.
+        if pattern.qualifier != none && !named.isError {
+            var sameType = false
+            if let input = inputType as? NamedTypeSymbol {
+                sameType = input.originalDefinition.equals(named.originalDefinition)
+            }
+
+            if !sameType {
+                if !inputType.isError {
+                    error(.ERR_PatternTypeMismatch, pattern.node.span, "'\(named.toDisplayString()).\(name)' is a case of '\(named.toDisplayString())', not of '\(inputType.toDisplayString())'")
+                }
+
+                // Its bindings are still declared, so the arm does not report
+                // them unknown too.
+                var nested: BoundPattern[>..] = []
+                if let mismatched = pattern.argumentList {
+                    for argument in mismatched.arguments {
+                        nested.append(bindPattern(argument.pattern, ErrorTypeSymbol.instance))
+                    }
+                }
+
+                return BoundErrorPattern(pattern.node, nested)
+            }
+        }
+
+        let member = named.members(named: name).first
+
+        if let enumCase = member as? EnumCaseSymbol {
+            // An enum case carries nothing, so there is nothing to name.
+            if let enumArguments = pattern.argumentList {
+                error(.ERR_WrongPayloadCount, pattern.node.span, "'\(name)' is an enum case and carries no values, but the pattern names \(enumArguments.arguments.count)")
+            }
+
+            return BoundEnumCasePattern(pattern.node, inputType, enumCase)
+        }
+
+        guard let unionCase = member as? UnionCaseSymbol else {
+            error(.ERR_UnknownUnionCase, pattern.identifier.span, "'\(named.toDisplayString())' has no case named '\(name)'")
+            return BoundErrorPattern(pattern.node)
+        }
+
+        let substitution = TypeSubstitution.forType(inputType)
+        var payload: BoundPattern[>..] = []
+        if let arguments = pattern.argumentList {
+            let written = arguments.arguments.toArray()
+            if written.count != unionCase.payload.count {
+                error(.ERR_WrongPayloadCount, pattern.node.span, "'\(name)' carries \(unionCase.payload.count) value(s), but the pattern names \(written.count)")
+            }
+
+            for (i, argument) in written.enumerated() {
+                let fieldType: TypeSymbol = i < unionCase.payload.count ? substitution.apply(unionCase.payload[i].type) : ErrorTypeSymbol.instance
+                payload.append(bindPattern(argument.pattern, fieldType))
+            }
+        } else if unionCase.hasPayload {
+            error(.ERR_WrongPayloadCount, pattern.node.span, "'\(name)' carries \(unionCase.payload.count) value(s), but the pattern names none")
+        }
+
+        return BoundUnionCasePattern(pattern.node, inputType, unionCase, payload)
+    }
+
+    /// '.Some(p)' and '.None', against an optional.
+    fn bindOptionalCasePattern(_ pattern: UnionCasePatternSyntax, _ optional: OptionalTypeSymbol) -> BoundPattern {
+        let name = pattern.identifier.text
+        let arguments = pattern.argumentList.map { $0.arguments.toArray() }
+        if name == "None" {
+            if let extra = arguments {
+                error(.ERR_WrongPayloadCount, pattern.node.span, "'None' carries no values, but the pattern names \(extra.count)")
+            }
+
+            return BoundLiteralPattern(pattern.node, optional, none, false)
+        }
+
+        if name == "Some" {
+            guard let one = arguments, one.count == 1 else {
+                error(.ERR_WrongPayloadCount, pattern.node.span, "'Some' carries 1 value, but the pattern names \(arguments.map { $0.count } ?? 0)")
+                for argument in arguments ?? [] {
+                    _ = bindPattern(argument.pattern, ErrorTypeSymbol.instance)
+                }
+
+                return BoundErrorPattern(pattern.node)
+            }
+
+            return BoundSomePattern(pattern.node, optional, bindPattern(one[0].pattern, optional.underlyingType))
+        }
+
+        // The optional's cases are never looked through: '.none' on a 'Mode?'
+        // is not the 'Mode' case, which is '.Some(.none)'.
+        var wrapped = ""
+        if let underlying = optional.underlyingType as? NamedTypeSymbol, underlying.members(named: name).contains(where: { $0 is EnumCaseSymbol || $0 is UnionCaseSymbol }) {
+            wrapped = "; the '\(optional.underlyingType.toDisplayString())' case is '.Some(.\(name))'"
+        }
+
+        error(.ERR_UnknownUnionCase, pattern.identifier.span, "'\(optional.toDisplayString())' has no case named '\(name)': an optional is '.Some' or '.None'\(wrapped)")
+        return BoundErrorPattern(pattern.node)
+    }
+
+    fn bindRecordPattern(_ pattern: RecordPatternSyntax, _ inputType: TypeSymbol) -> BoundPattern {
+        var owner = inputType
+        if let typeSyntax = pattern.type {
+            owner = sub(compilation.typeBinder.bindType(typeSyntax, containingSymbol, scope))
+        }
+
+        var fields: BoundRecordPatternField[>..] = []
+        var incomplete = false
+
+        guard let named = owner as? NamedTypeSymbol else {
+            if !owner.isError {
+                error(.ERR_PatternTypeMismatch, pattern.node.span, "'\(owner.toDisplayString())' has no fields to match")
+            }
+
+            return BoundErrorPattern(pattern.node)
+        }
+
+        for field in pattern.fields {
+            let name = field.nameToken.text
+            var member: FieldSymbol? = none
+            for candidate in named.members(named: name) {
+                if let found = candidate as? FieldSymbol {
+                    member = found
+                    break
+                }
+            }
+
+            guard let matched = member else {
+                error(.ERR_NameNotFound, field.nameToken.span, "'\(named.toDisplayString())' has no field named '\(name)'")
+                incomplete = true
+                continue
+            }
+
+            if let sub = field.pattern {
+                fields.append(BoundRecordPatternField(matched, bindPattern(sub, matched.type)))
+                continue
+            }
+
+            // '{ name }' binds the field to a local of the same name.
+            let local = LocalSymbol(name, containingSymbol, field.node, declaringMutable)
+            local.typeResolver = { matched.type }
+            declare(name, local)
+            fields.append(BoundRecordPatternField(matched, BoundBindingPattern(field.node, matched.type, local)))
+        }
+
+        // Naming the input's own type, or none, tests nothing; naming a
+        // narrower one is a type test and can fail.
+        let result = BoundRecordPattern(pattern.node, inputType, fields)
+        result.testsType = !owner.equals(inputType)
+        result.isIncomplete = incomplete
+        return result
+    }
+
+    fn bindArrayPattern(_ pattern: ArrayPatternSyntax, _ inputType: TypeSymbol) -> BoundPattern {
+        var elementType: TypeSymbol = ErrorTypeSymbol.instance
+        if let array = inputType as? ArrayTypeSymbol {
+            elementType = array.elementType
+        } else if !inputType.isError {
+            error(.ERR_PatternTypeMismatch, pattern.node.span, "'\(inputType.toDisplayString())' is not an array")
+        }
+
+        var elements: BoundPattern[>..] = []
+        var restIndex = -1
+
+        for (i, element) in pattern.elements.toArray().enumerated() {
+            if let rest = RestPatternSyntax.cast(element.node) {
+                restIndex = i
+                if let identifier = rest.identifier {
+                    let restType = ArrayTypeSymbol(elementType, .Slice)
+                    let local = LocalSymbol(identifier.text, containingSymbol, rest.node, false)
+                    local.typeResolver = { restType }
+                    declare(local.name, local)
+                    elements.append(BoundBindingPattern(rest.node, restType, local))
+                    continue
+                }
+
+                elements.append(BoundWildcardPattern(rest.node, elementType))
+                continue
+            }
+
+            elements.append(bindPattern(element, elementType))
+        }
+
+        return BoundArrayPattern(pattern.node, inputType, elements, restIndex)
+    }
+
+    // -----------------------------------------------------------------------
+    // match
+    // -----------------------------------------------------------------------
+
+    fn bindMatch(_ syntax: MatchExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        let subject = bindExpression(syntax.expression)
+        var arms: BoundMatchArm[>..] = []
+
+        var resultType = expectedType
+        var sawValue = false
+
+        // What the arms so far have left of the subject: a bare binding binds
+        // that, so 'case let v' after 'case none' is the value.
+        var remaining = subject.type
+
+        for armSyntax in syntax.arms {
+            pushScope()
+
+            var patterns: BoundPattern[>..] = []
+            var guardExpression: BoundExpression? = none
+
+            if let arm = MatchArmSyntax.cast(armSyntax) {
+                for pattern in arm.patterns {
+                    patterns.append(bindArmPattern(pattern, subject.type, remaining))
+                }
+
+                if let clause = arm.whereClause {
+                    guardExpression = convert(bindExpression(clause.condition, expectedType: core.bool), core.bool, clause.condition.node)
+                }
+
+                var body: BoundNode
+                if let block = BlockSyntax.cast(arm.body) {
+                    body = bindBlock(block)
+                } else if let expression = ExpressionSyntax.cast(arm.body) {
+                    var value = bindExpression(expression, expectedType: resultType)
+
+                    // An arm that never comes back, 'throw e' or 'fatal("…")',
+                    // gives no value, so it says nothing of the match's type.
+                    if value.type.equals(core.never) {
+                        body = value
+                    } else {
+                        let wanted = resultType ?? value.type
+                        resultType = wanted
+                        sawValue = true
+
+                        if !value.type.equals(wanted) {
+                            // An array literal bends as a number does: '[1, 0]'
+                            // is the 'F64[2]' wanted.
+                            if conversions.hasImplicitConversion(value.type, wanted, sourceIsLiteral: Binder.isLiteral(value)) {
+                                value = convert(value, wanted, expression.node)
+                            } else {
+                                error(.ERR_MatchArmTypesDiffer, expression.node.span, "this arm gives '\(value.type.toDisplayString())' but earlier arms gave '\(wanted.toDisplayString())'")
+                                resultType = ErrorTypeSymbol.instance
+                            }
+                        }
+
+                        body = value
+                    }
+                } else {
+                    body = BoundError(arm.node)
+                }
+
+                arms.append(BoundMatchArm(arm.node, patterns, guardExpression, body))
+            } else if let caseBlock = MatchCaseBlockSyntax.cast(armSyntax) {
+                for pattern in caseBlock.patterns {
+                    patterns.append(bindArmPattern(pattern, subject.type, remaining))
+                }
+
+                if let clause = caseBlock.whereClause {
+                    guardExpression = convert(bindExpression(clause.condition, expectedType: core.bool), core.bool, clause.condition.node)
+                }
+
+                var statements: BoundStatement[>..] = []
+                for statement in caseBlock.statements {
+                    statements.append(bindStatement(statement))
+                }
+
+                arms.append(BoundMatchArm(caseBlock.node, patterns, guardExpression, BoundBlock(caseBlock.node, [], statements)))
+            }
+
+            popScope()
+
+            if guardExpression == none {
+                remaining = Binder.remaining(remaining, patterns)
+            }
+        }
+
+        // One whose every arm leaves, '_ => throw e', leaves.
+        var leaves = false
+        if !sawValue && arms.contains(where: { $0.body is BoundExpression }) {
+            leaves = arms.allSatisfy { arm in
+                if let left = arm.body as? BoundExpression {
+                    return left.type.equals(core.never)
+                }
+
+                if let statement = arm.body as? BoundStatement {
+                    return FlowAnalysis.alwaysExits(statement)
+                }
+
+                return false
+            }
+        }
+
+        var type: TypeSymbol = core.void
+        if sawValue {
+            type = resultType ?? core.void
+        } else if leaves {
+            type = core.never
+        }
+
+        let bound = BoundMatch(syntax.node, type, subject, arms)
+
+        // When the match is a value, an arm whose body is a block has to
+        // produce one too — or leave, which a 'throw' or 'return' does.
+        if sawValue && !type.equals(core.void) && !type.isError {
+            for arm in bound.arms {
+                guard let statement = arm.body as? BoundStatement else {
+                    continue
+                }
+
+                if FlowAnalysis.alwaysExits(statement) {
+                    continue
+                }
+
+                error(.ERR_MatchArmTypesDiffer, arm.syntax.span, "this arm gives nothing, but earlier arms gave '\(type.toDisplayString())'")
+            }
+        }
+
+        checkExhaustive(bound)
+        return bound
+    }
+
+    /// One of an arm's patterns. A bare 'let v', after arms that took some
+    /// of the subject's values, binds what is left: the value after 'none',
+    /// as '.Some(let v)' would; the last case of a union after the others,
+    /// as 'let v as T' would.
+    fn bindArmPattern(_ pattern: PatternSyntax, _ subject: TypeSymbol, _ remaining: TypeSymbol) -> BoundPattern {
+        // Only a single type is narrowed to: a binding of it reads it
+        // straight out of the subject, where several left would be a union
+        // of their own, which the subject would have to be converted to.
+        // '(let v)' is 'let v'.
+        var inner = pattern.node
+        while let parenthesized = ParenthesizedPatternSyntax.cast(inner) {
+            inner = parenthesized.pattern.node
+        }
+
+        if BindingPatternSyntax.cast(inner) == none || remaining.equals(subject) || remaining.isError || remaining is StructuralUnionTypeSymbol {
+            return bindPattern(pattern, subject)
+        }
+
+        let binding = bindPattern(pattern, remaining) as! BoundBindingPattern
+        if let optional = subject as? OptionalTypeSymbol, remaining.equals(optional.underlyingType) {
+            return BoundSomePattern(pattern.node, optional, binding)
+        }
+
+        return BoundTypeTestPattern(pattern.node, subject, remaining, binding.local)
+    }
+
+    /// What of 'type' an unguarded arm leaves for the arms after it: an
+    /// optional without 'none', a union without the cases it tested for.
+    static fn remaining(_ type: TypeSymbol, _ patterns: BoundPattern[>..]) -> TypeSymbol {
+        var left = type
+        var alternatives: BoundPattern[>..] = []
+        for pattern in patterns {
+            Binder.alternatives(pattern, &alternatives)
+        }
+
+        for pattern in alternatives {
+            if let optional = left as? OptionalTypeSymbol, let literal = pattern as? BoundLiteralPattern, literal.value == none {
+                left = optional.underlyingType
+            } else if let test = pattern as? BoundTypeTestPattern, let cases = StructuralUnionTypeSymbol.of(left), cases.cases.contains(where: { $0.equals(test.testedType) }) {
+                left = StructuralUnionTypeSymbol.create(cases.cases.filter { !$0.equals(test.testedType) })
+            }
+        }
+
+        return left
+    }
+
+    static fn alternatives(_ pattern: BoundPattern, _ into: inout BoundPattern[>..]) {
+        if let either = pattern as? BoundOrPattern {
+            Binder.alternatives(either.left, &into)
+            Binder.alternatives(either.right, &into)
+            return
+        }
+
+        into.append(pattern)
+    }
+
+    /// Reports a match that does not cover its subject, with values it
+    /// misses, and an arm that earlier arms already cover.
+    ///
+    /// Both are Maranget's usefulness question, asked by Exhaustiveness: an
+    /// arm is redundant when none of its patterns is useful after the arms
+    /// before it, and the match is exhaustive when a wildcard is not useful
+    /// after all of them. A guard can fail, so a guarded arm is checked for
+    /// redundancy but covers nothing.
+    fn checkExhaustive(_ matched: BoundMatch) {
+        let subject = matched.subject.type
+        if subject.isError {
+            return
+        }
+
+        let checker = Exhaustiveness(core)
+        checker.home = scope.moduleSymbol
+        var rows: LoweredPattern[>..] = []
+
+        for arm in matched.arms {
+            var patterns: LoweredPattern[>..] = []
+            if arm.isDefault {
+                patterns.append(checker.lower(BoundWildcardPattern(arm.syntax, subject)))
+            } else {
+                for pattern in arm.patterns {
+                    patterns.append(checker.lower(pattern))
+                }
+            }
+
+            var useful = false
+            for pattern in patterns {
+                if checker.isUseful(rows, pattern, subject) {
+                    useful = true
+                    break
+                }
+            }
+
+            if !useful && !checker.gaveUp {
+                reportCovered(arm)
+            }
+
+            if arm.guardExpression == none {
+                rows.append(contentsOf: patterns)
+            }
+        }
+
+        let missing = checker.missing(rows, subject)
+        if missing.isEmpty || checker.gaveUp || checker.hasErrors {
+            return
+        }
+
+        // Every case named, of a union that may gain more: only 'default'
+        // covers those.
+        // The fix covers every case left out, not just those the message
+        // names.
+        let covered = rows
+        let fixed = { (diagnostic: SableDiagnostic) -> SableDiagnostic in
+            guard let syntax = MatchExpressionSyntax.cast(matched.syntax) else {
+                return diagnostic
+            }
+
+            let all = checker.missing(covered, subject, Int.max)
+            var named: String[>..] = []
+            for each in all {
+                if each != Exhaustiveness.laterCase {
+                    named.append(each)
+                }
+            }
+
+            return QuickFixes.missingArms(diagnostic, syntax, named, all.contains(Exhaustiveness.laterCase))
+        }
+
+        if missing.count == 1 && missing[0] == Exhaustiveness.laterCase {
+            diagnosticBag.add(fixed(SableDiagnostic.error(.ERR_MatchNotExhaustive, matched.syntax.span, "match is not exhaustive: '\(subject.toDisplayString())' is another module's, and not '@frozen', so it may gain cases; add 'default => ...' for them")))
+            return
+        }
+
+        var witness: String
+        if missing.count == 1 {
+            witness = "'\(missing[0])'"
+        } else {
+            var shown: String[>..] = []
+            for each in missing {
+                if shown.count == 3 {
+                    break
+                }
+
+                shown.append(each)
+            }
+
+            witness = "'\(shown.joined(separator: "', '"))'" + (missing.count > 3 ? " and more" : "")
+        }
+
+        diagnosticBag.add(fixed(SableDiagnostic.error(.ERR_MatchNotExhaustive, matched.syntax.span, "match is not exhaustive: \(witness) not covered")))
+    }
+
+    fn reportCovered(_ arm: BoundMatchArm) {
+        diagnosticBag.add(SableDiagnostic.warning(.WRN_PatternAlreadyCovered, arm.syntax.span, "earlier arms already cover this one, so it can never run"))
+    }
+}

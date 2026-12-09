@@ -1,0 +1,208 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Lints/Lints.cs: the lint set of 'sable check' (docs/05
+// §5.7) and the entry point that runs it.
+
+import Compiler.Syntax
+import Sable.Diagnostics
+import Sable.Syntax
+
+/// The lint set of 'sable check', and the entry point that runs it.
+public struct Lints {
+    static let builtIn: OnceCell<Lint[>..]> = OnceCell()
+
+    /// Every built-in lint, by name.
+    public static var all: Lint[>..] => Lints.builtIn.getOrInit { Lints.make() }
+
+    static fn make() -> Lint[>..] {
+        return [
+            UnusedLocalLint(),
+            UnusedParameterLint(),
+            UnusedImportLint(),
+            VarNeverMutatedLint(),
+            ShadowedParameterLint(),
+            UnusedResultLint(),
+            LetDiscardLint(),
+            ShadowedLocalLint(),
+            SelfAssignmentLint(),
+            UnusedPrivateLint(),
+            ConstantArithmeticLint(),
+        ]
+    }
+
+    public static fn find(_ name: String) -> Lint? {
+        for lint in Lints.all {
+            if lint.name == name {
+                return lint
+            }
+        }
+
+        return none
+    }
+
+    /// The names of the lints a configuration runs, as a message lists them.
+    static fn names(_ configuration: LintConfiguration) -> String {
+        var names: String[>..] = []
+        for lint in configuration.all {
+            names.append(lint.name)
+        }
+
+        return names.joined(separator: ", ")
+    }
+
+    /// The attributes that set a lint's level for a declaration and
+    /// everything inside it.
+    static fn levelAttribute(_ name: String) -> LintLevel? {
+        return match name {
+            case "allow" => .Allow
+            case "warn"  => .Warn
+            default      => none
+        }
+    }
+
+    /// True for one of Sable.Core's own files, which the lints leave alone
+    /// (CoreLibrary.Contains: the library's are read from 'lib/Sable.Core/'
+    /// in the workspace 'sable', Library.sb).
+    public static fn isCoreLibrary(_ tree: SourceFile) -> Bool {
+        return tree.workspace == "sable" && tree.path.hasPrefix("lib/Sable.Core/")
+    }
+
+    /// The files the lints look at when given none: all but the core
+    /// library's.
+    static fn programTrees(_ compilation: Compilation) -> SourceFile[>..] {
+        var trees: SourceFile[>..] = []
+        for tree in compilation.syntaxTrees {
+            if !Lints.isCoreLibrary(tree) {
+                trees.append(tree)
+            }
+        }
+
+        return trees
+    }
+
+    /// Runs every lint over the compilation's files — all but the core
+    /// library's, or just those given — and returns what they report at the
+    /// level the configuration and the attributes give it.
+    public static fn run(_ compilation: Compilation, _ configuration: LintConfiguration, _ trees: SourceFile[>..]? = none) -> SableDiagnostic[>..] {
+        var found: SableDiagnostic[>..] = []
+        for (diagnostic, _) in Lints.runByFile(compilation, configuration, trees) {
+            found.append(diagnostic)
+        }
+
+        return found
+    }
+
+    /// The same, each diagnostic with the file it is in, in the order of
+    /// their spans' starts.
+    public static fn runByFile(_ compilation: Compilation, _ configuration: LintConfiguration, _ trees: SourceFile[>..]? = none) -> (diagnostic: SableDiagnostic, tree: SourceFile)[>..] {
+        let lints = configuration.all
+        var found: (diagnostic: SableDiagnostic, tree: SourceFile)[>..] = []
+        for tree in trees ?? Lints.programTrees(compilation) {
+            if CompilationUnitSyntax.cast(tree.root) == none {
+                continue
+            }
+
+            for unknown in Lints.unknownLintNames(tree, configuration) {
+                found.append((diagnostic: unknown, tree: tree))
+            }
+
+            let context = LintContext(compilation, tree)
+            for lint in lints {
+                lint.check(context)
+                for report in context.takeReports() {
+                    let level = Lints.localLevel(report.node, lint.name) ?? configuration.levelOf(lint)
+                    if level == .Allow {
+                        continue
+                    }
+
+                    let severity: Severity = level == .Error ? .Error : .Warning
+                    var diagnostic = SableDiagnostic(lint.code, severity, report.node.span, "\(report.message) [\(lint.name)]")
+                    if let fix = report.fix {
+                        diagnostic.fixes = [fix]
+                    }
+
+                    found.append((diagnostic: diagnostic, tree: tree))
+                }
+            }
+        }
+
+        // List<T>.Sort, which is not stable: equal starts are left in the
+        // order its introspective sort leaves them (NetSort.sb).
+        NetSort.sort(&found, { a, b in
+            a.diagnostic.span.start < b.diagnostic.span.start ? -1 : a.diagnostic.span.start > b.diagnostic.span.start ? 1 : 0
+        })
+
+        return found
+    }
+
+    /// The level the innermost '@allow' / '@warn' naming the lint around a
+    /// node sets, if any.
+    static fn localLevel(_ node: SyntaxNode, _ lint: String) -> LintLevel? {
+        var at: SyntaxNode? = node
+        while let current = at {
+            at = current.parent
+            if DeclarationSyntax.cast(current) == none {
+                continue
+            }
+
+            for attribute in Compilation.attributesOf(current) {
+                guard let level = Lints.levelAttribute(Compilation.attributeName(attribute)) else {
+                    continue
+                }
+
+                for (name, _) in Lints.namesIn(attribute) {
+                    if name == lint {
+                        return level
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// The names an attribute's arguments give: identifiers, or strings.
+    static fn namesIn(_ attribute: AttributeSyntax) -> (name: String, syntax: SyntaxNode)[>..] {
+        guard let arguments = attribute.argumentList else {
+            return []
+        }
+
+        var names: (name: String, syntax: SyntaxNode)[>..] = []
+        for argument in arguments.arguments {
+            let text = argument.expression.node.text.trimmed()
+            let quoted = text.count >= 2 && text.hasPrefix("\"") && text.hasSuffix("\"")
+            names.append((name: quoted ? text.slice(from: 1, to: text.count - 1) : text, syntax: argument.node))
+        }
+
+        return names
+    }
+
+    /// '@allow(nonsense)': a name no lint has, which would otherwise
+    /// silently do nothing.
+    static fn unknownLintNames(_ tree: SourceFile, _ configuration: LintConfiguration) -> SableDiagnostic[>..] {
+        var found: SableDiagnostic[>..] = []
+        for node in tree.root.descendantNodes() {
+            guard let attribute = AttributeSyntax.cast(node) else {
+                continue
+            }
+
+            let written = Compilation.attributeName(attribute)
+            if Lints.levelAttribute(written) == none {
+                continue
+            }
+
+            let names = Lints.namesIn(attribute)
+            if names.isEmpty {
+                found.append(SableDiagnostic.warning(.LNT_UnknownLint, attribute.node.span, "'@\(written)' names no lint; write the lint's name, as '@allow(unused_local)'"))
+            }
+
+            for (name, syntax) in names {
+                if configuration.find(name) == none {
+                    found.append(SableDiagnostic.warning(.LNT_UnknownLint, syntax.span, "no lint named '\(name)'; the lints are \(Lints.names(configuration))"))
+                }
+            }
+        }
+
+        return found
+    }
+}

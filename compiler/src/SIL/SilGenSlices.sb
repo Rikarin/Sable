@@ -1,0 +1,624 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Slices.cs, lines 1-540: slices, 'T[:]' (SYNTAX.md
+// §11, docs/02 §2.5), an array of any kind viewed as one, with no copy of
+// its elements.
+//
+// A slice is '[T:]' — the array's buffer, where its run starts and how
+// many elements it has. Viewing an array retains the buffer, so the slice
+// is a value like any other: it may be stored and returned, and outlives
+// the array it was taken from. The array copies its buffer on its next
+// write while a slice shares it, as it does for another copy of itself;
+// what a slice sees never changes under it. The reads — count, element, a
+// range, a loop — are the array operations, which take a slice as they
+// take an array, the index and the range checked against the slice's own
+// count.
+//
+// A 'List<SilValue>' of borrows a callee adds to is passed 'inout'; one it
+// only reads, by value. The C#'s '(SilValue From, SilValue To)?' is a
+// tuple 'from', 'to'.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// Among a call's borrows: code to emit just before the call, once every
+/// argument is evaluated, when its accesses begin
+/// (src/Sable.SIL/SilGen.Slices.cs:486).
+final class DeferredStep: SilValue {
+    var done: Bool = false
+    let step: () -> Void
+
+    init(_ run: @escaping () -> Void) {
+        step = run
+        super.init()
+    }
+
+    fn run() {
+        step()
+    }
+
+    public override var type: SilType => SilType.unit
+}
+
+extension FunctionLowering {
+    /// An array of another kind where a slice of it is wanted: the binder
+    /// records it as an identity conversion, as the types are alike to it,
+    /// but the slice is a value of its own here.
+    fn isArrayView(_ expression: BoundExpression) -> Bool {
+        guard let conversion = expression as? BoundConversion, conversion.conversionKind == .Identity else {
+            return false
+        }
+
+        guard let target = sub(conversion.type) as? ArrayTypeSymbol, target.arrayKind == .Slice else {
+            return false
+        }
+
+        guard let source = sub(conversion.operand.type) as? ArrayTypeSymbol else {
+            return false
+        }
+
+        return source.arrayKind != .Slice
+    }
+
+    /// 'sum(xs)' of a 'sum(_: Int[:])': the whole of the array, viewed.
+    fn arrayView(_ view: BoundConversion) -> SilValue? {
+        if isInlineArray(view.operand) {
+            return inlineArrayAsSlice(view.operand)
+        }
+
+        guard let array = borrow(view.operand) else {
+            return none
+        }
+
+        // An inline array (#304), lent where nothing keeps the slice (LendInlineArrays).
+        guard let element = ArrayType.elementOf(array.type), !(array.type is SliceType) else {
+            end(array)
+            return missing(view, "'\(view.operand.type.toDisplayString())' as a slice")
+        }
+
+        let slice = emit(BuiltinInst("slice_of", SliceType(element), [array]))
+        end(array)
+        return slice
+    }
+
+    /// An owned array, given up for a slice of the whole of it.
+    fn wholeSlice(_ array: SilValue) -> SilValue {
+        let slice = emit(BuiltinInst("slice_of", SliceType((array.type as! ArrayType).element), [array]))
+        destroy(array)
+        return slice
+    }
+
+    /// A receiver passed to a member of 'Element[:]', which every kind of
+    /// array has: the array, viewed, held with the call's borrows; anything
+    /// else as it is.
+    fn asSliceReceiver(_ receiver: SilValue, _ wanted: SilType, _ borrows: inout SilValue[>..]) -> SilValue {
+        // An inline array (#304), whose borrow among the call's ends after
+        // the slice's: lent where it is, where nothing keeps the slice.
+        if let inline = receiver.type as? FixedArrayType, wanted is SliceType {
+            let view = hold(emit(BuiltinInst("slice_of", SliceType(inline.element), [receiver])))
+            borrows.append(view)
+            return view
+        }
+
+        guard let arrayType = receiver.type as? ArrayType, wanted is SliceType else {
+            return receiver
+        }
+
+        let slice = hold(emit(BuiltinInst("slice_of", SliceType(arrayType.element), [receiver])))
+        borrows.append(slice)
+        return slice
+    }
+
+    /// The place of an array passed to a 'mutating' member of 'Element[:]'
+    /// — 'xs.swapAt(0, 1)', 'xs.sort()' — which changes the array where it
+    /// is. The array is moved out of its place and viewed whole, in a slot
+    /// of the call's own; once the call's borrows end, the slice is the
+    /// array again and is moved back. The view is the only reference to the
+    /// buffer (the array gave its own up), so a write through it changes
+    /// the buffer in place rather than copying it, and the buffer comes back
+    /// as it went, with nothing copied; a buffer the array shared is copied
+    /// by the first write, as the array's own write would. A slice cannot
+    /// change its count, so the array keeps its own.
+    fn asMutableSliceReceiver(_ call: BoundCall, _ place: SilValue, _ wanted: SilType, _ borrows: inout SilValue[>..]) -> SilValue? {
+        guard let wantedAddress = wanted as? AddressType, wantedAddress.pointee is SliceType else {
+            return place
+        }
+
+        guard let placeAddress = place.type as? AddressType else {
+            return missing(call, "'\(FunctionLowering.describe(call.syntax))', a mutating member of a slice on an inline array")
+        }
+
+        if placeAddress.pointee is SliceType {
+            return place
+        }
+
+        if placeAddress.pointee is FixedArrayType {
+            return lendForChange(place, wanted, &borrows)
+        }
+
+        guard let arrayType = placeAddress.pointee as? ArrayType else {
+            return missing(call, "'\(FunctionLowering.describe(call.syntax))', a mutating member of a slice on an inline array")
+        }
+
+        // Taken once every argument is evaluated, as an inout access begins
+        // then: 'xs.swapAt(0, xs.count - 1)' reads the array whole. The take
+        // comes before the access to the array begins and the array is put
+        // back after it ends, so that the access covers the call alone, as
+        // it would the array passed inout. A member compiled once for every
+        // element type (#297) is given the slot of the array's own slice,
+        // seen as its own. The array is made the only reference to its
+        // buffer first, once, and moved into the view and back, the buffer
+        // neither retained nor released: a write through the view changes
+        // the buffer in place with no check of its own once nothing else can
+        // share it (HoistUniqueness, 'bytes_store_unique_').
+        let view = newSlot(SliceType(arrayType.element))
+        borrows.append(DeferredStep({
+            _ = emit(BuiltinInst("array_make_unique", SilType.unit, [place]))
+            _ = emit(StoreInst(builtin("slice_of_take", SliceType(arrayType.element), emit(LoadInst(place, .Take))), view, .Init))
+        }))
+
+        borrows.append(WriteBack({
+            _ = emit(StoreInst(builtin("array_of_slice_take", arrayType, emit(LoadInst(view, .Take))), place, .Init))
+        }))
+        beginAccess(place, modify: true, &borrows)
+        return view.type == wanted ? view : emit(BuiltinInst("opaque_cast", wanted, [view]))
+    }
+
+    /// The place of an inline array (#304) lent whole as a slice to change
+    /// — to a mutating member of 'Element[:]', or as an inout slice — in a
+    /// slot of the call's own: the array lends itself (docs/02 §2.5), the
+    /// slice a view of its storage where nothing keeps it longer than the
+    /// call (LendInlineArrays), so a write through it changes the array
+    /// where it is; after the call, what is in the slot is given back
+    /// ('fixed_restore'), nothing to do for the view, and stored over the
+    /// array's elements for anything the callee put in its place, of the
+    /// same count or a trap. The access to the array spans the call.
+    fn lendForChange(_ place: SilValue, _ wanted: SilType, _ borrows: inout SilValue[>..]) -> SilValue {
+        let element = ((place.type as! AddressType).pointee as! FixedArrayType).element
+        let sliceType = SliceType(element)
+        let view = newSlot(sliceType, "$slice")
+        borrows.append(DeferredStep({
+            _ = emit(StoreInst(builtin("fixed_lend_mut_copy", sliceType, place), view, .Init))
+        }))
+        borrows.append(WriteBack({
+            _ = builtin("fixed_restore", SilType.unit, place, emit(LoadInst(view, .Take)))
+        }))
+        beginAccess(place, modify: true, &borrows)
+        return view.type == wanted || !(wanted is AddressType) ? view : emit(BuiltinInst("opaque_cast", wanted, [view]))
+    }
+
+    /// Where an inout argument is, its access begun among the call's: its
+    /// own place, or, for an array where a slice of it is wanted, the array
+    /// viewed whole.
+    ///
+    /// 'others': the call's other arguments, evaluated while the access is
+    /// held: part of what a subscript's 'modify' gives is referred to where
+    /// it is only when they cannot reach it ('leavesAlone'); none, it is
+    /// read out and set back.
+    fn inoutArgument(_ argument: BoundExpression, _ borrows: inout SilValue[>..], _ others: BoundExpression[>..]? = none) -> SilValue? {
+        if let view = argument as? BoundConversion, isArrayView(argument), !isInlineArray(view.operand) {
+            return wholeArrayInout(view, &borrows)
+        }
+
+        // A range of an array, lent once every argument is evaluated, as the
+        // access begins then: 'f(&xs[0..<2], xs.count)'.
+        lendAsCallBegins = false
+        if let sliced = argument as? BoundIndexAccess, slicingRange(sliced) != none {
+            lendAsCallBegins = true
+        }
+
+        var found: SilValue? = none
+        if let rest = others {
+            found = placeOf(argument, &borrows, rest)
+        } else {
+            found = address(argument, &borrows)
+        }
+
+        lendAsCallBegins = false
+        guard let place = found else {
+            return none
+        }
+
+        beginAccess(place, modify: true, &borrows)
+        return place
+    }
+
+    /// The whole of an array passed as an inout slice, 'sortAll(&xs)' of a
+    /// 'sortAll(_: inout Int[:])': changed where it is, as by a mutating
+    /// member of a slice ('asMutableSliceReceiver'). What a range passed
+    /// inout is held to, it is held to: the slice that comes back has the
+    /// array's count, or the call traps.
+    fn wholeArrayInout(_ view: BoundConversion, _ borrows: inout SilValue[>..]) -> SilValue? {
+        let operand = address(view.operand, &borrows)
+        if let inlinePlace = operand, SilGen.isFixedArrayAddress(inlinePlace.type), let wantedSlice = lowerType(view.type) {
+            return lendForChange(inlinePlace, wantedSlice, &borrows)
+        }
+
+        guard let place = operand, let placeAddress = place.type as? AddressType, let arrayType = placeAddress.pointee as? ArrayType else {
+            return missing(view, "'\(FunctionLowering.describe(view.syntax))' as a slice to change")
+        }
+
+        let sliceType = SliceType(arrayType.element)
+        let slot = newSlot(sliceType, "$slice")
+        var before: SilValue? = none
+
+        fn count(_ at: SilValue) -> SilValue {
+            let slice = emit(LoadBorrowInst(at))
+            let counted = builtin("array_count", SilType.int, slice)
+            _ = emit(EndBorrowInst(slice))
+            return counted
+        }
+
+        borrows.append(DeferredStep({
+            _ = emit(BuiltinInst("array_make_unique", SilType.unit, [place]))
+            _ = emit(StoreInst(builtin("slice_of_take", sliceType, emit(LoadInst(place, .Take))), slot, .Init))
+            before = count(slot)
+        }))
+
+        borrows.append(WriteBack({
+            let same = builtin("cmp_eq_Int", SilType.bool, count(slot), before!)
+            _ = emit(CondFailInst(builtin("not_Bool", SilType.bool, same), "a slice of another count given back for the whole of an array"))
+            _ = emit(StoreInst(builtin("array_of_slice_take", arrayType, emit(LoadInst(slot, .Take))), place, .Init))
+        }))
+
+        beginAccess(place, modify: true, &borrows)
+        return slot
+    }
+
+    /// The range of an array's own slicing, 'xs[1..<3]' or, as a place,
+    /// 'xs[1..<^1]': a range of integers of any shape, or one counted from
+    /// the end. None for any other indexing.
+    fn slicingRange(_ index: BoundIndexAccess) -> BoundExpression? {
+        guard index.subscriptFunction == none, index.indices.count == 1, sub(index.receiver.type) is ArrayTypeSymbol else {
+            return none
+        }
+
+        let range = index.indices[0]
+        guard let rangeType = sub(range.type) as? NamedTypeSymbol else {
+            return none
+        }
+
+        if core.isAnyRange(rangeType) {
+            return range
+        }
+
+        if let relative = core.relativeRange, rangeType.equals(relative) {
+            return range
+        }
+
+        return none
+    }
+
+    /// The positions a range of an array names, from the first to the one
+    /// past the last; 'count' gives the array's count, asked for only when a
+    /// bound is left out or counted from the end. Whether they are within
+    /// the array is the slicing's to check ('array_slice',
+    /// 'array_store_slice'), except a range counted from the end, which its
+    /// own 'offsets(in:)' checks, saying so.
+    fn rangeBounds(_ rangeIndex: BoundExpression, _ count: () -> SilValue) -> (from: SilValue, to: SilValue)? {
+        if let relative = core.relativeRange, sub(rangeIndex.type).equals(relative) {
+            var found: FunctionSymbol? = none
+            for member in relative.members(named: "offsets") {
+                if let function = member as? FunctionSymbol {
+                    found = function
+                    break
+                }
+            }
+
+            guard let offsets = found else {
+                _ = missing(rangeIndex, "a range counted from the end, with no 'RelativeRange.offsets(in:)'")
+                return none
+            }
+
+            guard let range = expression(rangeIndex) else {
+                return none
+            }
+
+            let held = temporary(range, rangeIndex.syntax, rangeIndex.type, "$range")
+            let counted = temporary(count(), rangeIndex.syntax, core.int, "$count")
+            guard let pair = expression(BoundCall(rangeIndex.syntax, held, offsets, [counted])) else {
+                return none
+            }
+
+            return (from: emit(TupleExtractInst(pair, 0)), to: emit(TupleExtractInst(pair, 1)))
+        }
+
+        var from: SilValue? = none
+        var to: SilValue? = none
+        var inclusive = false
+        if let written = rangeIndex as? BoundRange {
+            if let lower = written.lower {
+                from = expression(lower)
+            } else {
+                from = emit(IntegerLiteralInst(SilType.int, 0))
+            }
+
+            if let upper = written.upper {
+                to = expression(upper)
+            } else {
+                to = count()
+            }
+
+            inclusive = written.isInclusive && written.upper != none
+        } else {
+            guard let range = expression(rangeIndex), let rangeType = range.type as? StructType else {
+                return none
+            }
+
+            // A one-sided range held in a variable has only one of the
+            // fields: the start, or the array's count, stands in for the other.
+            let lowerIndex = rangeType.fieldIndex("lowerBound")
+            from = lowerIndex >= 0 ? emit(StructExtractInst(range, lowerIndex)) : emit(IntegerLiteralInst(SilType.int, 0))
+            let upperIndex = rangeType.fieldIndex("upperBound")
+            to = upperIndex >= 0 ? emit(StructExtractInst(range, upperIndex)) : count()
+            let definition = (sub(rangeIndex.type) as! NamedTypeSymbol).originalDefinition
+            var closed = false
+            if let closedRange = core.closedRange, definition === closedRange {
+                closed = true
+            }
+
+            if let through = core.partialRangeThrough, definition === through {
+                closed = true
+            }
+
+            inclusive = upperIndex >= 0 && closed
+        }
+
+        guard let start = from, var past = to else {
+            return none
+        }
+
+        if inclusive {
+            past = emit(BuiltinInst("add_Int", SilType.int, [past, emit(IntegerLiteralInst(SilType.int, 1))]))
+        }
+
+        return (from: start, to: past)
+    }
+
+    /// A value made already, kept in a slot of its own and read as a local
+    /// is: an operand of a call built here.
+    fn temporary(_ value: SilValue, _ syntax: SyntaxNode, _ type: TypeSymbol, _ name: String) -> BoundLocalAccess {
+        let slot = newSlot(value.type, name)
+        _ = emit(StoreInst(owned(value), slot, .Init))
+        let local = LocalSymbol(name, core.unit, none, false)
+        slots[local] = slot
+        return BoundLocalAccess(syntax, local, narrowed: type)
+    }
+
+    /// The positions a range names in the array or slice at 'place'.
+    fn placeBounds(_ place: SilValue, _ rangeIndex: BoundExpression) -> (from: SilValue, to: SilValue)? {
+        return rangeBounds(rangeIndex, {
+            let array = emit(LoadInst(place))
+            let count = emit(BuiltinInst("array_count", SilType.int, [array]))
+            destroy(array)
+            return count
+        })
+    }
+
+    /// A range of an array's elements as a place — 'f(&xs[1..<3])',
+    /// 'xs[2...].sort()', 'xs[..<2][0] = v' (SYNTAX.md §5, "A range of an
+    /// array as a place"): a slice in a slot of its own, which is changed
+    /// instead, and given back once the caller ends 'borrows'. A heap array
+    /// is made the only reference to its buffer, once, and lent
+    /// ('array_lend_range'): the view's reference to the buffer is the
+    /// array's own for the call, so that a write through it changes the
+    /// array where it is, with no copy; given back ('array_return_range'),
+    /// the view is the array's reference again, and anything the callee put
+    /// in its place is stored over the range. An inline array lends the
+    /// range as it lends itself whole ('fixed_lend_mut_copy' of the range,
+    /// a view of its elements where LendInlineArrays proves it, and
+    /// 'fixed_restore'). A slice lends its range as an array does
+    /// ('slice_lend_range', 'slice_return_range'). Of anything else, the
+    /// range is read out as a view sharing the storage, which a write
+    /// copies, and stored back over the range ('array_store_slice'); a slice
+    /// nothing wrote is still the view, and is not stored. The slice must
+    /// come back with the range's count, or the call traps: the callee was
+    /// given a slice, which never changes its count, and only replacing it
+    /// whole can. The array is accessed for the call, as it is for an
+    /// element passed inout.
+    ///
+    /// (The C#'s first SliceForWriteBack overload: 'sliceForWriteBack'
+    /// below is its second, which Sable cannot tell from this one by its
+    /// labels alone, so this one has a suffix.)
+    fn sliceForWriteBackOfIndex(_ sliced: BoundIndexAccess, _ rangeIndex: BoundExpression, _ borrows: inout SilValue[>..]) -> SilValue? {
+        // The argument's own range alone: one it is a range of is reached,
+        // and lent, first.
+        let asCallBegins = lendAsCallBegins
+        lendAsCallBegins = false
+        guard let place = address(sliced.receiver, &borrows), let placeAddress = place.type as? AddressType else {
+            return none
+        }
+
+        guard let element = ArrayType.elementOf(placeAddress.pointee) else {
+            return missing(sliced, "'\(FunctionLowering.describe(sliced.syntax))' as a place")
+        }
+
+        guard let bounds = placeBounds(place, rangeIndex) else {
+            return none
+        }
+
+        return sliceForWriteBack(place, element, bounds.from, bounds.to, &borrows, asCallBegins)
+    }
+
+    /// The whole of an array where an 'inout T[:]' is wanted —
+    /// 'generator.fill(bytes: &xs)' — as '&xs[0...]' is.
+    fn arrayForWriteBack(_ view: BoundConversion, _ borrows: inout SilValue[>..]) -> SilValue? {
+        guard let place = address(view.operand, &borrows), let placeAddress = place.type as? AddressType else {
+            return none
+        }
+
+        guard let element = ArrayType.elementOf(placeAddress.pointee) else {
+            return missing(view, "'\(FunctionLowering.describe(view.syntax))' as a place")
+        }
+
+        let array = emit(LoadInst(place))
+        let count = emit(BuiltinInst("array_count", SilType.int, [array]))
+        destroy(array)
+        return sliceForWriteBack(place, element, emit(IntegerLiteralInst(SilType.int, 0)), count, &borrows)
+    }
+
+    /// The elements from one position to another, read out as a slice and
+    /// stored back when 'borrows' end.
+    fn sliceForWriteBack(_ place: SilValue, _ element: SilType, _ from: SilValue, _ to: SilValue, _ borrows: inout SilValue[>..], _ asCallBegins: Bool = false) -> SilValue {
+        let pointee = (place.type as? AddressType)?.pointee
+        if pointee is ArrayType {
+            let sliceType = SliceType(element)
+            let lent = newSlot(sliceType, "$slice")
+            fn lend() {
+                _ = emit(StoreInst(builtin("array_lend_range", sliceType, place, from, to), lent, .Init))
+            }
+
+            if asCallBegins {
+                borrows.append(DeferredStep(lend))
+            } else {
+                lend()
+            }
+
+            borrows.append(WriteBack({
+                _ = builtin("array_return_range", SilType.unit, place, from, to, emit(LoadInst(lent, .Take)))
+            }))
+            beginAccess(place, modify: true, &borrows)
+            return lent
+        }
+
+        // An inline array lends the range as it lends itself whole
+        // ('lendForChange'): a view of its elements where they are, where
+        // nothing keeps it longer than the call (LendInlineArrays), else a
+        // copy; given back over the range after.
+        if pointee is FixedArrayType {
+            let sliceType = SliceType(element)
+            let lentInline = newSlot(sliceType, "$slice")
+            fn lendInline() {
+                _ = emit(StoreInst(builtin("fixed_lend_mut_copy", sliceType, place, from, to), lentInline, .Init))
+            }
+
+            if asCallBegins {
+                borrows.append(DeferredStep(lendInline))
+            } else {
+                lendInline()
+            }
+
+            borrows.append(WriteBack({
+                _ = builtin("fixed_restore", SilType.unit, place, from, to, emit(LoadInst(lentInline, .Take)))
+            }))
+            beginAccess(place, modify: true, &borrows)
+            return lentInline
+        }
+
+        // A slice lends its range as an array does ('slice_lend_range'):
+        // made the only reference to its buffer, which is a view an array
+        // lent it as often as not, its reference the view's for the call;
+        // the lenders before it kept for the return.
+        if pointee is SliceType {
+            let sliceType = SliceType(element)
+            let lentSlice = newSlot(sliceType, "$slice")
+            let lenders = newSlot(SilType.int, "$lenders")
+            fn lendSlice() {
+                _ = emit(StoreInst(builtin("slice_lend_range", sliceType, place, from, to, lenders), lentSlice, .Init))
+            }
+
+            if asCallBegins {
+                borrows.append(DeferredStep(lendSlice))
+            } else {
+                lendSlice()
+            }
+
+            borrows.append(WriteBack({
+                _ = builtin("slice_return_range", SilType.unit, place, from, to, emit(LoadInst(lenders)), emit(LoadInst(lentSlice, .Take)))
+            }))
+            beginAccess(place, modify: true, &borrows)
+            return lentSlice
+        }
+
+        let array = emit(LoadInst(place))
+        let view = emit(BuiltinInst("array_slice", SliceType(element), [array, from, to]))
+        destroy(array)
+        let slot = newSlot(view.type, "$slice")
+        _ = emit(StoreInst(view, slot, .Init))
+
+        // Written back after the access ends, as a mutating member of a
+        // slice puts the array back ('asMutableSliceReceiver').
+        borrows.append(WriteBack({
+            let changed = emit(LoadInst(slot, .Take))
+            _ = emit(BuiltinInst("array_store_slice", SilType.unit, [place, from, to, changed]))
+            destroy(changed)
+        }))
+
+        beginAccess(place, modify: true, &borrows)
+        return slot
+    }
+
+    /// 'xs[1..<3] = v', of an array that does not replace a range (a
+    /// growable one does, through its RangeReplaceableCollection
+    /// subscript), or of a slice: the elements stored over the range's, the
+    /// value as many as the range has, or a trap.
+    fn rangeStore(_ target: BoundIndexAccess, _ rangeIndex: BoundExpression, _ value: SilValue) -> SilValue? {
+        var ends: SilValue[>..] = []
+        guard let place = address(target.receiver, &ends), let placeAddress = place.type as? AddressType else {
+            endAll(ends)
+            return none
+        }
+
+        beginDeferred(ends)
+        let element = ArrayType.elementOf(placeAddress.pointee)
+        guard element != none, let bounds = placeBounds(place, rangeIndex) else {
+            endAll(ends)
+            return element == none ? missing(target, "storing to '\(FunctionLowering.describe(target.syntax))'") : none
+        }
+
+        _ = unhold(value)
+        let stored = value.type is ArrayType ? wholeSlice(value) : value
+        _ = emit(BuiltinInst("array_store_slice", SilType.unit, [place, bounds.from, bounds.to, stored]))
+        destroy(stored)
+        endAll(ends)
+        return UnitValue.instance
+    }
+
+    /// An array field of an '@inline_layout' struct as a slice: its
+    /// elements are bytes in the block, laid out for it rather than as a
+    /// buffer's, so they are copied out — each element read from the view,
+    /// as a loop over the field reads it — into a buffer the slice is the
+    /// whole of.
+    fn inlineArrayAsSlice(_ field: BoundExpression) -> SilValue? {
+        var ends: SilValue[>..] = []
+        guard let array = view(field, &ends), let pointer = array.type as? InlinePointerType, let inlineArray = pointer.pointee as? InlineArrayType else {
+            endAll(ends)
+            return missing(field, "'\(FunctionLowering.describe(field.syntax))' as a slice")
+        }
+
+        let element = inlineArray.element
+        let read = FunctionLowering.inlineOf(element) != none ? "inline_copy" : "inline_load"
+        let arrayType = ArrayType(element)
+        let elementPointer = InlinePointerType(element)
+        let copy = newSlot(arrayType)
+        _ = emit(StoreInst(builtin("array_empty", arrayType), copy, .Init))
+
+        let count = builtin("inline_count", SilType.int, array)
+        let counter = newSlot(SilType.int)
+        _ = emit(StoreInst(emit(IntegerLiteralInst(SilType.int, 0)), counter, .Init))
+        let cursor = newSlot(elementPointer)
+        _ = emit(StoreInst(builtin("inline_first", elementPointer, array), cursor, .Init))
+
+        let header = function.addBlock()
+        let body = function.addBlock()
+        let after = function.addBlock()
+        branch(header)
+
+        current = header
+        jump(CondBranchInst(builtin("cmp_lt_Int", SilType.bool, emit(LoadInst(counter)), count), body, [], after, []))
+
+        current = body
+        let at = emit(LoadInst(cursor))
+        _ = builtin("array_append", SilType.unit, copy, builtin(read, element, at))
+        _ = emit(StoreInst(builtin("inline_next", elementPointer, array, emit(LoadInst(cursor))), cursor, .Init))
+        let one = emit(IntegerLiteralInst(SilType.int, 1))
+        _ = emit(StoreInst(builtin("add_Int", SilType.int, emit(LoadInst(counter)), one), counter, .Init))
+        branch(header)
+
+        current = after
+        endAll(ends)
+        return wholeSlice(emit(LoadInst(copy, .Take)))
+    }
+}

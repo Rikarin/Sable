@@ -39,6 +39,7 @@ sable repl                         interactive, backed by the const evaluator
 sable lsp                          language server (stdio)
 sable explain <S1234>              print the full documentation for a diagnostic
 sable diag <counters|trace|heap> <pid>  a running program's counters, events and heap (§6.4, "Runtime diagnostics")
+sable dump <layer> <file>          a layer's output as text — tree, diagnostics, interface, SIL, IR — for comparing compilers (#496)
 sable toolchain <install|list|default|pin|uninstall>  manage toolchain versions
 sable target <add|list|remove>     provide another machine's C library (§5.2.14)
 sable completions <bash|zsh|fish>  print a shell completion script
@@ -247,7 +248,8 @@ counted: a function changed since the profile was made, or built with other
 options (another level, `-g`, `--exclusivity`), has no sites the profile
 names, and is built as without one, so a stale profile is ignored, never
 wrong. Both need an optimised build of a file; a package's build takes
-neither yet. (SIL's `CallProfile.cs`, and the runtime's `profile.c`.)
+neither yet. (`compiler/src/SIL/CallProfile.sb`, and the runtime's
+`profile.c`.)
 
 `sable fuzz` fuzzes a `@fuzz` function — one that takes the fuzzer's bytes,
 `U8[:]`, or up to four values made of them, and fails by trapping or throwing
@@ -289,11 +291,10 @@ reads its source. `@fuzz(mutator: f)` names a function of the module,
 `f(_ input: U8[:], _ seed: U64) -> U8[>..]`, that makes another input of one:
 three inputs in four are its, the others libFuzzer's own. The mutator for Sable
 source edits whole nodes of the syntax tree — replaces one by another that can
-stand there, deletes, copies, trades, wraps or unwraps it — and is written in
-C# (`SyntaxMutator`), where the compiler is: a function of an input and a seed
-and nothing else, so that the compiler written in Sable has it as a
-`@fuzz(mutator:)` function. Until then the compiler's C# fuzzers use it
-(CONTRIBUTING.md).
+stand there, deletes, copies, trades, wraps or unwraps it — and was written in
+the C# compiler (`SyntaxMutator`): a function of an input and a seed and
+nothing else, so that the compiler written in Sable has it as a
+`@fuzz(mutator:)` function, with the compiler's other fuzzers (#692).
 
 *Sanitizers.* AddressSanitizer instruments the Sable code as well as the C:
 each function of the program's IR is marked `sanitize_address`, and the
@@ -441,7 +442,9 @@ to `../toolchains/<version>/sable`, written beside the old one and moved over
 it as `install.sh` writes it, so an interrupted switch leaves the old one. On
 Windows, where a link needs developer mode or an administrator, it is
 `bin\sable.cmd`, a script that never changes and runs the toolchain
-`$SABLE_HOME\default-toolchain` names, a file replaced the same way.
+`$SABLE_HOME\default-toolchain` names, a file replaced the same way;
+`bin/sable` beside it does the same in `sh`, for Git Bash, MSYS2 and
+Cygwin, which run no `.cmd` by its bare name.
 `uninstall` refuses the default, which would leave `bin/sable` running
 nothing. `pin` writes `sable-toolchain` at the workspace root, after which
 the `sable` on the path hands every command there to the pinned toolchain —
@@ -796,24 +799,21 @@ migration step; `sable new` and `init` write `package.sb`, and a directory
 with both kinds is an error, so there is never a question which one applies.
 
 The driver reads it, and `sable.lock`, with a TOML reader of its own
-(`src/Sable.Driver/Packages/Toml.cs`) and not with the library's
+(`compiler/src/Driver/Packages/Toml.sb`) and not with the library's
 (Sable.Serialize's `Toml`). The plan to use the library's is dropped, for what
 it was to bring has gone and what it would cost has not:
 
 - No manifest is edited as TOML. `sable add` and `remove` edit `package.sb`,
   through the syntax tree (§5.2.7), and what a manifest evaluates to is written
   anew; that was what a parser that keeps comments was for.
-- The driver is C#, so the library's parser would run in the SIL interpreter:
-  bound, lowered and run for each manifest and lock file read, where all that
-  is wanted is a table. A manifest must be read before there is a program to
-  compile, by the language server as it starts and for every package of a
-  graph, archives included.
-- The C# reader is what a compiler written in Sable would not bring along: it
-  would use the library's.
+- The driver's reader is small and does what a manifest and a lock file
+  need; the compiler, written in Sable, could link the library's instead,
+  and may, when what it reads grows.
 
-What matters is that the two never read one file differently.
-`TomlAgreementTests` holds them to the same texts being TOML and to the same
-values.
+What matters is that the two never read one file differently. The C#
+compiler's `TomlAgreementTests` held them to the same texts being TOML and
+to the same values; its successor is among the tests ported after the C#
+went (#695).
 
 ### 5.2.10 Not built yet
 
@@ -858,7 +858,7 @@ error.
 | `opt-level` | `0` / `3` | clang's `-O0`…`-O3`, `-Os`, `-Oz`, and the SIL passes below |
 | `debug` | `true` / `false` | DWARF (`-g`) at any level; optimised, the SIL passes still run |
 | `lto` | `"thin"` | `-flto=thin` or `-flto` in an optimised build: `"thin"` compiles each package apart, cached, and inlines across them as they link; `"fat"` compiles the program whole; the runtime compiled to bitcode with it so that its small functions inline; on Linux and Windows through lld, and without, where clang cannot link with lld (a warning when the profile wrote `lto`) |
-| `codegen-units` | — | `1` compiles the program whole even in a dev build; the units are otherwise the packages, so another count is warned about |
+| `codegen-units` | — | `1` compiles the program whole even in a dev build; the units are otherwise the packages (a workspace package's cut into units of about 2 MB of source, §5.4), so another count is warned about |
 | `incremental` | `true` | `false` compiles the program whole each time, keeping no unit's object; an unchanged build is still skipped |
 | `panic` | `"abort"` | a trap always aborts; `"unwind"` is warned about |
 | `strip` | `"none"` | `"debuginfo"` or `"symbols"`: the link's `--strip-debug`/`--strip-all` on Linux, `-S`/`-S -x` on macOS; `"local"`, the symbols nothing needs by name — every one of the program's own, which are hidden (§5.4, "Symbols") — and not the debug information, `--discard-all` (and `objcopy --discard-all` after it, as GNU ld keeps the symbols it made local itself) and `-x`, which a backtrace and the debugger name functions by; a warning on Windows |
@@ -1040,18 +1040,16 @@ into Sable, the same library with more exports.
 
 *CI.* iOS needs a macOS runner with Xcode and an iOS simulator runtime,
 which GitHub's macOS images have: ci.yml's `ios` job boots one, runs
-MobileTests with `SABLE_MOBILE_TESTS=ios` (they fail rather than pass
-without a simulator) and `sable test tests/lib/Sable.Core --target
-arm64-apple-ios-simulator`. An arm64 Android emulator needs an arm64 host
+`tests/compiler/codegen/mobile-tests.sb` and `sable test
+tests/lib/Sable.Core --target arm64-apple-ios-simulator`. An arm64 Android emulator needs an arm64 host
 with hardware virtualisation, which no hosted runner gives (the arm64 macOS
 runners have no nested virtualisation); GitHub's x86-64 Linux runners have
 KVM, which runs an x86_64 system image. So ci.yml's `android` job installs
 the emulator and an x86_64 image with the SDK's `sdkmanager`, makes a
 device with `avdmanager create avd`, boots it (`emulator -avd <name>
 -no-window -no-audio -gpu swiftshader_indirect`, then `adb wait-for-device`
-and `sys.boot_completed`), and runs MobileTests with
-`SABLE_MOBILE_TESTS=android`, `sable test tests/lib/Sable.Core --target
-x86_64-linux-android`, Sable.Math.Geometry's exact predicate and Delaunay
+and `sys.boot_completed`), and runs `tests/compiler/codegen/mobile-tests.sb`,
+`sable test tests/lib/Sable.Core --target x86_64-linux-android`, Sable.Math.Geometry's exact predicate and Delaunay
 tests (#320) and `tools/android/apk.sh`'s app there, with the
 image's NDK. `aarch64-linux-android` is built there, not run.
 
@@ -1078,8 +1076,8 @@ on). The packages are the release pocket's, which is never changed, from
 `pool/main/…`). Linking needs lld (`-fuse-ld=lld`), which LLVM's releases
 carry; on Windows the runtime's archive is made by LLVM's `llvm-ar`.
 
-How a sysroot is made (`Sable.Driver.Sysroots`), which every provided target
-follows:
+How a sysroot is made (`compiler/src/Driver/Sysroots.sb`), which every
+provided target follows:
 
 - **A pin.** `Sysroots.Pinned` lists, for each triple, the release it is
   from, the archive and each package's path and SHA-256 — those of the
@@ -1251,10 +1249,11 @@ the page: `run.mjs`, carried beside the loader, loads it with the loader,
 gives it the arguments and `--env` variables, and exits with what `main`
 returns; the harness runs its tests in the one process, as for WASI. A
 JavaScript function no page is there to give stops the program when it is
-called, naming it. In CI the WASI job installs Node, runs `BrowserTests` —
-the example built, and called back a frame at a time from a stand-in for
-`requestAnimationFrame`, the pixels read where the program says they are —
-and Sable.Math's fixed-point tests under Node.
+called, naming it. In CI the selfhost-browser job installs Node and runs
+`tests/compiler/cli/browser-tests.sb` — the example built, and called back
+a frame at a time from a stand-in for `requestAnimationFrame`, the pixels
+read where the program says they are — and the WASI job Sable.Math's
+fixed-point tests under Node.
 
 *Not done yet.* A module with threads (wasm32-wasip1-threads' shared memory
 and a page's workers, which need cross-origin isolation); WASI's files over
@@ -1354,12 +1353,11 @@ selection, run in `lib/`: each directory of `tests/lib/` is a program, and
 the compiler and the runtime (`../src/`, `../runtime/`) are inputs of every
 test, until the compiler is written in Sable and is units of the graph
 (#496). `tools/affected-tests.py` takes the library's part of its plan from
-`sable test --affected --list --json`, and CI's doc-examples job runs only
-the doc examples a pull request reaches.
+`sable test --affected --list --json`.
 
-*Not done yet* (#629): CI's test and CodeGen jobs, whose shards and systems
-are not yet built from the selection — the library's tests are run by C#
-test classes there; the lock file diffed by package rather than as a whole;
+*Not done yet* (#629): CI's selfhost-tests and library-tests jobs, whose
+shards are not yet built from the selection; the lock file diffed by package
+rather than as a whole;
 the self-hosted compiler's units (#496), with the end-to-end set run only
 for a change code generation depends on.
 
@@ -1472,7 +1470,10 @@ therefore does not invalidate downstream modules.
 
 The first implementation (docs/04, "Incremental builds, as implemented")
 is a fingerprint-keyed cache rather than the query engine: the unit is the
-package's library (and a binary's entry file), each compiled to an object
+package's library (and a binary's entry file) — a workspace package's cut
+into runs of its files of about 2 MB of source each, as clang's memory and
+stack on a unit grow with it (the compiler in Sable's 9.6 MB as one unit
+was 450 MB of IR at `-O0 -g`, which took clang about 10 GB) — each compiled to an object
 from a compilation of the whole program and cached in
 `target/<profile>/cache` under `(toolchain, profile, target, fingerprint)`,
 where the fingerprint is the unit's content and the interfaces of the units
@@ -2276,6 +2277,28 @@ Of a body edit, parsing fell from 0.37–0.59 s to 0.15–0.30 s (496 of the
 501 files are parsed from interfaces) and binding from 1.1–2.3 s to
 0.5–0.9 s. `IncrementalTests` counts the units each kind of edit compiles.
 
+### The library of a checkout: `SABLE_LIBRARY_SOURCE`
+
+A compiler carries its standard library and runtime, as `#embed` constants
+(the C# compiler, up to 0.9.3, as resources of its assemblies). With
+`SABLE_LIBRARY_SOURCE=<root>` set, it reads a checkout's instead (the C#
+did too, from 0.9.3):
+`<root>/lib/**` (the library's source, `lib/package.sb` among it, and its
+generators) and `<root>/runtime/*` (the C, and `runtime/browser/`'s modules),
+from disk, under the names the embedded copies have. One place
+decides where they come from, and every reader goes through it
+(`LibrarySource`, `compiler/src/Symbols/LibrarySource.sb`). A library
+read so is used as source, never as a built interface or `std.symbols`
+(as `SABLE_LIBRARY_SYMBOLS=source`), and its files, by name and content,
+are hashed into the compiler's identity, with a mark that it reads a
+checkout: nothing the build cache holds from the embedded library is used
+with it, and two runs over the same files share their entries. A root that
+is not a directory, has no `lib/package.sb`, `lib/Sable.Core` or
+`runtime/sable_runtime.c`, or cannot be read is an error (exit status 2),
+never the embedded library instead. It is what lets a released compiler
+build `compiler/` against the checkout's library (docs/selfhost.md,
+Bootstrapping).
+
 ### Dependencies by name (#182, stage 9)
 
 Keying a unit by the whole interfaces of the units it depends on compiles
@@ -2358,7 +2381,7 @@ call on; one running finishes in its old body.
 - *Through slots, not patched code.* A program built with `--hot` calls each
   function its own units own through a stub of its name, which jumps to what
   a slot holds — the body, at first — so every call, closure, vtable and
-  witness table reaches it through the slot (src/Sable.CodeGen/LlvmEmitter.Hot.cs).
+  witness table reaches it through the slot (compiler/src/CodeGen/LlvmEmitterHot.sb).
   A reload writes another body's address there: data, which every platform
   lets a program write, where code patched in place is refused on macOS.
 - *A patch is the unit compiled again* (`--emit patch`), as a plugin is
@@ -2606,10 +2629,8 @@ the declarations but cannot read, write or run anything.
   `[lints]`, with `@allow(...)` / `@warn(...)` attributes for local override.
   `sable check --deny-warnings` fails on a warning too, a lint's or the
   compiler's (§5.1): what a CI job runs to keep a package free of them.
-- Third-party lints are packages that implement a `Lint` protocol against the
-  `SemanticModel` API, loaded as plugins by `sable check`. This only works
-  because the semantic layer was designed as a product in Phase 1.
-  Today a plugin is a .NET assembly of `Sable.Symbols.Lint` subclasses,
-  named by `[lints] plugins = [...]` or `sable lint --plugin`.
+- The lints are built into the compiler. Third-party lints, as packages
+  implementing a `Lint` protocol against the `SemanticModel` API, are not
+  offered: the .NET plugins the C# compiler loaded went with it (#496).
 - `sable fix` applies the fixes lints carry (`var` to `let`, an unused import
   removed, ...), and `sable fix --check` says what it would change.

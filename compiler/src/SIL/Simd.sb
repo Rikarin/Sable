@@ -1,0 +1,282 @@
+module Compiler.SIL
+
+// src/Sable.SIL/Simd.cs. The C#'s switch over the operation with property
+// patterns is a chain of 'if's, one per case, each giving none where its
+// pattern does not hold, so that the lane-wise fallback is reached only for
+// the operations the C#'s switch has no case for.
+
+import Sable.Collections
+
+/// '@simd(T, N)': 'N' lanes of a number or a Bool, side by side — what
+/// Sable.Core's 'SIMD<T, N>' (and, of Bools, 'SIMDMask<N>') lowers to. A
+/// value with no ownership to track, natively LLVM's vector type
+/// '<N x T>', held in registers; in the interpreter, its lanes.
+public final class VectorType: SilType {
+    public let element: SilType
+    public let count: Int
+
+    public init(_ element: SilType, _ count: Int) {
+        self.element = element
+        self.count = count
+        super.init()
+    }
+
+    public override var description: String => "@simd(\(element.description), \(count))"
+
+    /// What a lane may be: an integer of up to 64 bits, a float, or a Bool (a mask's).
+    public static fn isLane(_ type: SilType) -> Bool {
+        if type == SilType.bool || SilType.isFloat(type) {
+            return true
+        }
+
+        if let info = SilType.integerInfo(type) {
+            return info.bits <= 64
+        }
+
+        return false
+    }
+}
+
+/// The SIMD builtins ('simd_…'), each on VectorTypes: declared in
+/// 'lib/Sable.Core/SIMD.sb', natively a vector instruction or a few, in the
+/// interpreter computed lane by lane with the scalar builtin of the same
+/// name, so that the two agree.
+///
+/// A lane-wise builtin is a scalar one by its name: 'simd_add' on two
+/// '@simd(I32, 4)' is 'add_I32' in each lane, and does what it does — an
+/// integer's sum traps on overflow (if any lane overflows),
+/// 'simd_wrapping_add' keeps the low bits, a comparison gives a lane of
+/// Bool. The rest move lanes about, load and store them, reduce them to
+/// one, or convert them.
+///
+/// Their signatures follow the vectors they are given: what a declaration of
+/// one says, its parameters and result, the builtin must agree with where
+/// it is used, once the types are known (SilGenBuiltins).
+public struct SimdBuiltins {
+    public static let namePrefix: String = "simd_"
+
+    /// Whether a builtin is a 'simd_' one.
+    public static fn isSimd(_ name: String) -> Bool => name.hasPrefix(SimdBuiltins.namePrefix)
+
+    /// The scalar builtins that work lane by lane: 'simd_' and one of these
+    /// is that builtin in each lane.
+    public static let laneWise: Set<String> = Set<String>([
+        "add", "sub", "mul", "div", "rem", "neg", "abs", "min", "max",
+        "and", "or", "xor", "not", "shl", "shr",
+        "wrapping_add", "wrapping_sub", "wrapping_mul", "wrapping_neg",
+        "add_saturating", "sub_saturating",
+        "cmp_eq", "cmp_ne", "cmp_lt", "cmp_le", "cmp_gt", "cmp_ge",
+        "sqrt", "floor", "ceil", "trunc", "round", "round_even", "fma", "copysign", "minimum", "maximum",
+    ])
+
+    /// The reductions: every lane combined into one value.
+    public static let reductions: Set<String> = Set<String>(["reduce_add", "reduce_min", "reduce_max", "reduce_and", "reduce_or", "reduce_xor"])
+
+    static fn elementOf(_ array: SilType) -> SilType {
+        if let slice = array as? SliceType {
+            return slice.element
+        }
+
+        return (array as! ArrayType).element
+    }
+
+    /// The bits of a lane of a number.
+    public static fn laneBits(_ element: SilType) -> Int {
+        if let bits = SilType.floatBits(element) {
+            return bits
+        }
+
+        return SilType.integerInfo(element)!.bits
+    }
+
+    /// The operation of a 'simd_' builtin: 'add' of 'simd_add'.
+    public static fn op(_ name: String) -> String => name.slice(from: SimdBuiltins.namePrefix.count, to: name.count)
+
+    /// The scalar builtin a lane-wise one is in each lane of vectors of this element.
+    public static fn scalarOf(_ name: String, _ element: SilType) -> String => "\(SimdBuiltins.op(name))_\(element.description)"
+
+    /// Whether a builtin neither traps nor has an effect: what may be
+    /// removed when unused, or computed once for two uses.
+    public static fn isPure(_ name: String, _ operands: SilType[>..]) -> Bool {
+        let op = SimdBuiltins.op(name)
+        switch op {
+            case "splat", "select", "concat", "low_half", "high_half", "zip_low", "zip_high", "unzip_even", "unzip_odd", "convert", "reinterpret", "lookup", "mask_bits",
+                "multiply_add_adjacent", "sum_absolute_differences":
+                    return true
+            default:
+                break
+        }
+
+        if SimdBuiltins.reductions.contains(op) {
+            return true
+        }
+
+        if !SimdBuiltins.laneWise.contains(op) || operands.isEmpty {
+            return false
+        }
+
+        guard let vector = operands[0] as? VectorType else {
+            return false
+        }
+
+        // An integer's arithmetic that can trap does; the rest of it, and a float's, never.
+        if !SilType.isInteger(vector.element) {
+            return true
+        }
+
+        switch op {
+            case "add", "sub", "mul", "div", "rem", "neg", "abs", "shl", "shr":
+                return false
+            default:
+                return true
+        }
+    }
+
+    /// The signature of the builtin on operands of these types, or none
+    /// where it does not apply. The splat, a load and a conversion take
+    /// their vector's type from the result they are declared to give.
+    public static fn resolve(_ name: String, _ operands: SilType[>..], _ result: SilType?) -> SilBuiltins.Signature? {
+        let op = SimdBuiltins.op(name)
+        let n = operands.count
+        let first: SilType? = n > 0 ? operands[0] : none
+        let firstVector = first as? VectorType
+        let resultVector = result as? VectorType
+
+        // Every lane the one value.
+        if op == "splat", n == 1, let vector = resultVector, vector.element == operands[0] {
+            return SilBuiltins.Signature([operands[0]], vector)
+        }
+
+        // N elements from the index on; traps unless all are in the slice.
+        if op == "load", n == 2, let slice = first as? SliceType, operands[1] == SilType.int, let vector = resultVector,
+            vector.element == slice.element, slice.element != SilType.bool {
+            return SilBuiltins.Signature([slice, SilType.int], vector)
+        }
+
+        // The lanes written over N elements from the index on, of an array or
+        // a slice where it is, made the only reference to its elements first;
+        // traps unless all are in it. A 'store_unique' is of one already made
+        // the only reference (HoistUniqueness).
+        if op == "store" || op == "store_unique", n == 3, let address = first as? AddressType, address.pointee is SliceType || address.pointee is ArrayType,
+            let vector = operands[1] as? VectorType, operands[2] == SilType.int, vector.element == SimdBuiltins.elementOf(address.pointee),
+            vector.element != SilType.bool {
+            return SilBuiltins.Signature([address, vector, SilType.int], SilType.unit)
+        }
+
+        // One lane, read or replaced; an index outside 0..<N traps.
+        if op == "extract", n == 2, let vector = firstVector, operands[1] == SilType.int {
+            return SilBuiltins.Signature([vector, SilType.int], vector.element)
+        }
+
+        if op == "insert", n == 3, let vector = firstVector, operands[2] == SilType.int, operands[1] == vector.element {
+            return SilBuiltins.Signature([vector, vector.element, SilType.int], vector)
+        }
+
+        // Each lane from the first vector where the mask's is true, else from the second.
+        if op == "select", n == 3, let mask = firstVector, let chosen = operands[1] as? VectorType,
+            mask.element == SilType.bool, mask.count == chosen.count, operands[2] == chosen {
+            return SilBuiltins.Signature([mask, chosen, chosen], chosen)
+        }
+
+        // Lanes picked by index — an Int, or a byte — as many as there are
+        // indices: each index outside 0..<N traps.
+        if op == "swizzle", n == 2, let vector = firstVector, let indices = operands[1] as? VectorType,
+            indices.element == SilType.int || indices.element == SilType.u8 {
+            return SilBuiltins.Signature([vector, indices], VectorType(vector.element, indices.count))
+        }
+
+        // Bytes looked up in a table of them: a byte outside the table is zero.
+        if op == "lookup", n == 2, let table = firstVector, let indices = operands[1] as? VectorType,
+            table.element == SilType.u8, indices.element == SilType.u8, (table.count & (table.count - 1)) == 0 {
+            return SilBuiltins.Signature([table, indices], VectorType(SilType.u8, indices.count))
+        }
+
+        // Each two neighbouring lanes' products added, in lanes twice as wide
+        // and half as many (x86's pmaddwd and pmaddubsw): I16 by I16 to I32,
+        // its sum wrapping (only -32768 times itself, twice, overflows), or U8
+        // by I8 to I16, its sum saturating.
+        if op == "multiply_add_adjacent", n == 2, let left = firstVector, let right = operands[1] as? VectorType,
+            right.count == left.count, left.count % 2 == 0, left.count >= 4,
+            (left.element == SilType.i16 && right.element == SilType.i16) || (left.element == SilType.u8 && right.element == SilType.i8) {
+            return SilBuiltins.Signature([left, right], VectorType(left.element == SilType.i16 ? SilType.i32 : SilType.i16, left.count / 2))
+        }
+
+        // Of each eight bytes, the sum of their absolute differences, a U64
+        // lane each (x86's psadbw).
+        if op == "sum_absolute_differences", n == 2, let vector = firstVector, operands[1] == vector,
+            vector.element == SilType.u8, vector.count % 8 == 0, vector.count >= 16 {
+            return SilBuiltins.Signature([vector, vector], VectorType(SilType.u64, vector.count / 8))
+        }
+
+        // A mask's lanes as bits, lane i's at bit i, the rest zero.
+        if op == "mask_bits", n == 1, let mask = firstVector, mask.element == SilType.bool {
+            return SilBuiltins.Signature([mask], SilType.u64)
+        }
+
+        // The first vector's lanes, then the second's.
+        if op == "concat", n == 2, let vector = firstVector, operands[1] == vector {
+            return SilBuiltins.Signature([vector, vector], VectorType(vector.element, vector.count * 2))
+        }
+
+        if op == "low_half" || op == "high_half", n == 1, let whole = firstVector, whole.count % 2 == 0 {
+            return SilBuiltins.Signature([whole], VectorType(whole.element, whole.count / 2))
+        }
+
+        // Interleaved: zip_low is a0 b0 a1 b1 … of the low halves, zip_high of
+        // the high ones; unzip_even is the even lanes of a then of b,
+        // unzip_odd the odd ones — each the other's inverse.
+        if op == "zip_low" || op == "zip_high" || op == "unzip_even" || op == "unzip_odd", n == 2, let vector = firstVector,
+            operands[1] == vector, vector.count % 2 == 0 {
+            return SilBuiltins.Signature([vector, vector], vector)
+        }
+
+        // Each lane converted as 'unchecked as' converts it: an integer keeps
+        // its low bits; a float to an integer goes toward zero and
+        // saturates, NaN giving zero; to a float rounds to the nearest.
+        if op == "convert", n == 1, let source = firstVector, let target = resultVector,
+            target.count == source.count, source.element != SilType.bool, target.element != SilType.bool {
+            return SilBuiltins.Signature([source], target)
+        }
+
+        // The same bits as lanes of another type, as many as the bits make:
+        // the first lane's least significant byte the first.
+        if op == "reinterpret", n == 1, let whole = firstVector, let view = resultVector,
+            whole.element != SilType.bool, view.element != SilType.bool,
+            whole.count * SimdBuiltins.laneBits(whole.element) == view.count * SimdBuiltins.laneBits(view.element) {
+            return SilBuiltins.Signature([whole], view)
+        }
+
+        // An integer's sum wraps; a float's is added in halves, pairwise (lane
+        // i with lane i + N/2, and so on down), which natively and in the
+        // interpreter alike is the order it is computed in.
+        if op == "reduce_add" || op == "reduce_min" || op == "reduce_max", n == 1, let vector = firstVector, vector.element != SilType.bool {
+            return SilBuiltins.Signature([vector], vector.element)
+        }
+
+        if op == "reduce_and" || op == "reduce_or" || op == "reduce_xor", n == 1, let vector = firstVector, !SilType.isFloat(vector.element) {
+            return SilBuiltins.Signature([vector], vector.element)
+        }
+
+        guard SimdBuiltins.laneWise.contains(op), let lead = firstVector else {
+            return none
+        }
+
+        for operand in operands {
+            guard let vector = operand as? VectorType, vector.count == lead.count else {
+                return none
+            }
+        }
+
+        guard let laneSignature = SilBuiltins.find("\(op)_\(lead.element.description)"), laneSignature.operands.count == n else {
+            return none
+        }
+
+        for i in 0..<n {
+            if (operands[i] as! VectorType).element != laneSignature.operands[i] {
+                return none
+            }
+        }
+
+        return SilBuiltins.Signature(operands, VectorType(laneSignature.result, lead.count))
+    }
+}

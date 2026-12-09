@@ -1,0 +1,749 @@
+module Main
+
+// The Sable compiler written in Sable (#496), as far as it is ported:
+//
+//     sable dump tokens|tree <file.sb|directory>... [-O]
+//
+// writes what 'sable dump' of the C# compiler writes, byte for byte, which
+// tools/selfhost/compare.py checks.
+//
+//     sable dump symbols <file.sb|directory>... [-O]
+//
+// what declaring makes of each file, with the library it imports.
+//
+//     sable dump bound <file.sb|directory>... [-O]
+//
+// what binding makes of each body and initializer of each file.
+//
+//     sable dump diagnostics <file.sb|directory>... [-O]
+//
+// what 'sable check <file>' reports of each file, errors then warnings
+// (PipelineCheck.sb).
+//
+//     sable dump roundtrip <file.sb|directory>... [-O]
+//
+// nothing for each file whose tree gives back its text and whose spans
+// tile it; the first place where not, and exit status 1.
+//
+//     sable dump interface <module>... [-O]
+//
+// a module of the standard library's interface, as the C# compiler's
+// 'sable dump interface' writes it (InterfaceDump.sb).
+//
+//     sable dump reparse <file.sb|directory>... [-O]
+//
+// makes edits all over each file and reparses it incrementally after each,
+// and says where the tree or the diagnostics differ from a full parse's.
+//
+//     sable dump sil <file.sb> [--each-pass] [-O<level>]
+//
+// the SIL the program lowers to, as the C# compiler's 'sable dump sil'
+// writes it: after the passes of the opt-level (-O0, the default, to -Oz;
+// -O is -O2), or after lowering and after each pass.
+//
+//     sable dump ir <file.sb> [-O<level>]
+//
+// the LLVM IR the program compiles to for this machine, as the C#
+// compiler's 'sable dump ir' writes it.
+//
+//     sable build <file.sb> [-o <output>] [--emit sil|llvm-ir|obj|staticlib|dylib] [-O<level>] [-g] [--target <triple>] ...
+//     sable run <file.sb> [-O<level>] [-g] [-- <arguments>]
+//
+// the program built (by default at -O2, for this machine) with the
+// runtime, and run (BuildCommand.sb); without a file, the package in this
+// directory or the nearest above it (PackageCommand.sb).
+//
+//     sable test [--bless]
+//
+// the generator snapshot cases of the package in this directory or the
+// nearest above it (TestCommand.sb); its tests are not run yet.
+//
+//     sable interpret <file.sb> [--steps <limit>] [-- <arguments>]
+//
+// the program run in the SIL interpreter (InterpretCommand.sb).
+//
+//     sable bindgen [--objc] <header.h>... [-o <file.sb>] [--module <name>] ...
+//     sable bindgen --cpp <header>... [-o <file.sb>] [--shim <file.cpp>] ...
+//
+// Sable declarations for C (or C++) headers, as clang reads them
+// (Driver/Bindgen).
+//
+//     sable fmt|explain|completions|doc|lint|fix|diag|tree ...
+//
+// the source tools, the lints and their fixes (LintCommand.sb), a running
+// program's diagnostics (DiagCommand.sb) and the package graph
+// (ToolCommands.sb), and 'sable --help', 'sable help <command>' and 'sable
+// --version' as the C#'s Program.cs answers them. The options every
+// command takes (-q, -v, --color, --message-format, -j, --offline) are
+// taken first, from anywhere (GlobalOptions.sb, ConsoleOutput.sb).
+//
+//     sable lsp [--stdio]
+//
+// the language server, over standard input and output (LanguageServer/).
+//
+//     sable cache list|prune [--max-age <days>]|clean|warm ...
+//     sable clean
+//
+// the package and build cache, and the package's target directory
+// (CacheCommand.sb).
+//
+//     sable check [<file.sb>|<directory>] [-p <package>]
+//
+// type-checks a file, a directory's files as one program, or the package
+// in this directory, as the C# compiler's 'sable check' does (CheckCommand.sb).
+//
+//     sable repl|debug|toolchain|target|tool ...
+//
+// the session (Driver/Repl), lldb on a program (DebugCommand.sb), the
+// toolchains and sysroots installed (ToolchainCommand.sb, TargetCommand.sb)
+// and a package's tools (ToolCommand.sb).
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+import Sable.Text
+
+/// Tells the runtime the compiler is a tool (runtime/leaks.c): its own
+/// objects are not tracked for SABLE_CHECK_LEAKS nor counted for
+/// SABLE_STATS, which are the programs' it builds and runs, and which they
+/// are given. The C# driver is .NET, which neither reaches.
+@extern("c", "sable_runtime_tool")
+fn runtimeIsTool()
+
+fn main() -> Int {
+    runtimeIsTool()
+    // The options every command takes, from anywhere before '--'
+    // (GlobalOptions.sb).
+    let (global, given, badOption) = GlobalOptions.parse(Environment.arguments())
+    guard let globalOptions = global else {
+        printFailure("sable: \(badOption ?? "")")
+        return 2
+    }
+
+    let (arguments, badGenerics) = GlobalOptions.takeGenerics(given)
+    if let problem = badGenerics {
+        printFailure("sable: \(problem)")
+        return 2
+    }
+
+    GlobalOptions.apply(globalOptions)
+
+    // 'SABLE_LIBRARY_SOURCE=<root>': the library and runtime of a checkout,
+    // read from disk; one that cannot be is an error, never the embedded ones.
+    if let problem = LibrarySource.problem() {
+        printFailure("sable: \(problem)")
+        return 2
+    }
+
+    // What the options' writers hold back is written when the command is
+    // done.
+    let code = runCommand(arguments)
+    GlobalOptions.finish()
+    // Ended as an exit, not a return: what the compiler still holds is no
+    // leak, and SABLE_CHECK_LEAKS, which a test sets for the program 'sable
+    // run' starts, is not the compiler's to report (the C# driver's is not).
+    Runtime.exit(code)
+}
+
+fn runCommand(_ arguments: String[:]) -> Int {
+    if let code = ToolCommands.dispatch(arguments) {
+        return code
+    }
+
+    if arguments.count >= 1 && arguments[0] == "run" {
+        var rest: String[>..] = []
+        for i in 1..<arguments.count {
+            rest.append(arguments[i])
+        }
+
+        return RunCommand.run(rest)
+    }
+
+    // '--deny-warnings' (#580), in the commands that take it (WarningCounter).
+    if arguments.count >= 1 && (arguments[0] == "build" || arguments[0] == "check" || arguments[0] == "test") {
+        var given: String[>..] = []
+        for i in 1..<arguments.count {
+            given.append(arguments[i])
+        }
+
+        let rest = WarningCounter.take(given)
+        let code = arguments[0] == "build" ? BuildCommand.run(rest) : arguments[0] == "check" ? CheckCommand.run(rest) : TestCommand.run(rest)
+        return WarningCounter.finish(code)
+    }
+
+    if arguments.count >= 1 && (arguments[0] == "bench" || arguments[0] == "fuzz") {
+        var rest: String[>..] = []
+        for i in 1..<arguments.count {
+            rest.append(arguments[i])
+        }
+
+        return arguments[0] == "bench" ? BenchCommand.run(rest) : FuzzCommand.run(rest)
+    }
+
+    if arguments.count >= 1 && (arguments[0] == "cache" || arguments[0] == "clean") {
+        var rest: String[>..] = []
+        for i in 1..<arguments.count {
+            rest.append(arguments[i])
+        }
+
+        return arguments[0] == "cache" ? CacheCommand.run(rest) : CleanCommand.run(rest)
+    }
+
+    if arguments.count >= 1 && arguments[0] == "interpret" {
+        var rest: String[>..] = []
+        for i in 1..<arguments.count {
+            rest.append(arguments[i])
+        }
+
+        return InterpretCommand.run(rest)
+    }
+
+    if arguments.count >= 1 && arguments[0] == "bindgen" {
+        var rest: String[>..] = []
+        for i in 1..<arguments.count {
+            rest.append(arguments[i])
+        }
+
+        return BindgenCommand.run(rest)
+    }
+
+    if arguments.count >= 1 && arguments[0] == "lsp" {
+        var rest: String[>..] = []
+        for i in 1..<arguments.count {
+            rest.append(arguments[i])
+        }
+
+        return LspCommand.run(rest)
+    }
+
+    if arguments.count >= 1 && (arguments[0] == "repl" || arguments[0] == "debug" || arguments[0] == "toolchain" || arguments[0] == "target" || arguments[0] == "tool") {
+        var rest: String[>..] = []
+        for i in 1..<arguments.count {
+            rest.append(arguments[i])
+        }
+
+        return match arguments[0] {
+            case "repl"      => ReplCommand.run(rest)
+            case "debug"     => DebugCommand.run(rest)
+            case "toolchain" => ToolchainCommand.run(rest)
+            case "target"    => TargetCommand.run(rest)
+            case _           => ToolCommand.run(rest)
+        }
+    }
+
+    if arguments.isEmpty || arguments[0] != "dump" {
+        return usage()
+    }
+
+    // DumpCommand.Run: what it does not take is answered with its usage.
+    if arguments.count < 3 {
+        return ToolCommands.badUsage("dump")
+    }
+
+    let layer = arguments[1]
+    var inputs: String[>..] = []
+    var level: String? = none
+    var eachPass = false
+    var functions: String[>..] = []
+    var triple: String? = none
+    var i = 2
+    while i < arguments.count {
+        let argument = arguments[i]
+        if argument == "-O" {
+            level = "2"
+        } else if argument == "-O0" || argument == "-O1" || argument == "-O2" || argument == "-O3" || argument == "-Os" || argument == "-Oz" {
+            level = String(argument.dropFirst(2))
+        } else if argument == "--each-pass" && layer == "sil" {
+            eachPass = true
+        } else if argument == "--function" && (layer == "sil" || layer == "ir") && i + 1 < arguments.count {
+            i += 1
+            functions.append(arguments[i])
+        } else if argument == "--target" && i + 1 < arguments.count {
+            i += 1
+            triple = arguments[i]
+        } else if argument.hasPrefix("-") {
+            return ToolCommands.badUsage("dump")
+        } else if layer != "interface" && Directory.exists(argument) {
+            // A directory: every file under it, in ordinal order.
+            var found: String[>..] = []
+            do {
+                for try entry in try Directory.glob(argument, "**/*.sb") {
+                    found.append((entry.path.string ?? "").replacing("\\", with: "/"))
+                }
+            } catch {
+                printFailure("sable: cannot read '\(argument)'")
+                return 1
+            }
+
+            found.sort()
+            inputs.append(contentsOf: found)
+        } else {
+            inputs.append(argument)
+        }
+
+        i += 1
+    }
+
+    var target = NativeTarget.host
+    if let given = triple {
+        let (parsed, error) = NativeTarget.parse(given)
+        guard let found = parsed else {
+            printFailure("sable: \(error ?? "")")
+            return 2
+        }
+
+        target = found
+    }
+
+    let optimise = level != none && level != "0"
+    for input in inputs {
+        if layer != "interface" && !File.exists(input) {
+            printFailure("sable: no such file '\(input)'")
+            return 1
+        }
+    }
+
+    let options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>([optimise ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
+    let output = TextBuilder()
+    var status = 0
+    if layer == "tokens" {
+        for input in inputs {
+            if inputs.count > 1 {
+                output.append("=== \(input.replacing("\\", with: "/"))\n")
+            }
+
+            let (tokens, diagnostics) = Lexer.tokenize(Library.source(input), options)
+            output.append(SyntaxDump.tokens(tokens, diagnostics))
+        }
+    } else if layer == "tree" {
+        for input in inputs {
+            if inputs.count > 1 {
+                output.append("=== \(input.replacing("\\", with: "/"))\n")
+            }
+
+            let file = ParsedFile.parse(Library.source(input), options)
+            output.append(SyntaxDump.tree(file.root, file.diagnostics))
+        }
+    } else if layer == "roundtrip" {
+        for input in inputs {
+            if inputs.count > 1 {
+                output.append("=== \(input.replacing("\\", with: "/"))\n")
+            }
+
+            if let problem = roundTrip(Library.source(input), options) {
+                output.append(problem + "\n")
+                status = 1
+            }
+        }
+    } else if layer == "reparse" {
+        // A line as each file is done: a large corpus takes a while.
+        var failed = false
+        var stdout = StandardOutput()
+        for input in inputs {
+            let (edits, differing) = reparse(Library.source(input), options)
+            var line = "\(input.replacing("\\", with: "/")): \(edits) edits"
+            if let first = differing {
+                line += ", differs after \(first)"
+                failed = true
+            }
+
+            stdout.write(line + "\n")
+        }
+
+        return failed ? 1 : 0
+    } else if layer == "interface" {
+        for input in inputs {
+            if inputs.count > 1 {
+                output.append("=== " + input.replacing("\\", with: "/") + "\n")
+            }
+
+            guard let written = InterfaceDump.of(input, options) else {
+                Lines.error("sable: '" + input + "' is not a module of the standard library, or does not compile")
+                status = 1
+                continue
+            }
+
+            output.append(written)
+        }
+    } else if layer == "symbols" {
+        for input in inputs {
+            if inputs.count > 1 {
+                output.append("=== \(input.replacing("\\", with: "/"))\n")
+            }
+
+            output.append(symbols(input, options))
+        }
+    } else if layer == "bound" {
+        for input in inputs {
+            if inputs.count > 1 {
+                output.append("=== \(input.replacing("\\", with: "/"))\n")
+            }
+
+            output.append(bound(input, options))
+        }
+    } else if layer == "diagnostics" {
+        for input in inputs {
+            if inputs.count > 1 {
+                output.append("=== \(input.replacing("\\", with: "/"))\n")
+            }
+
+            let text = Library.source(input)
+            let tree = SourceFile(input.replacing("\\", with: "/"), ParsedFile.parse(text, options), directory: BuildCommand.directoryOf(input))
+            let (errors, warnings) = Pipeline.diagnose([tree])
+            var all = errors
+            all.append(contentsOf: warnings)
+            for diagnostic in all {
+                output.append(diagnostic)
+                output.append("\n\n")
+            }
+        }
+    } else if layer == "sil" && inputs.count == 1 {
+        let (text, _, failed) = sil(inputs[0], options, eachPass, level ?? "0")
+        if failed {
+            output.append(text)
+            var stdout = StandardOutput()
+            stdout.write(output.build())
+            return 1
+        }
+
+        status = onlyFunctions(output, text, false, functions)
+    } else if layer == "ir" && inputs.count == 1 {
+        // The program's IR after the passes of its opt-level, as 'sable
+        // build --emit llvm-ir' writes it: no debug information, the
+        // target's header first (DumpCommand).
+        let (_, compiled, failed) = sil(inputs[0], options, false, level ?? "0", printing: false)
+        if failed {
+            return 1
+        }
+
+        if let silModule = compiled {
+            status = onlyFunctions(output, NativeBuild.withTargetHeader(LlvmEmitter.emit(silModule, target: target), target), true, functions)
+        }
+    } else {
+        return ToolCommands.badUsage("dump")
+    }
+
+    var stdout = StandardOutput()
+    stdout.write(output.build())
+    return status
+}
+
+/// Whether the file's tree gives back its text, and each node's slots and
+/// each token's trivia and text take its width from end to end (docs/04
+/// §0.5): none, or the first place where not. DumpCommand.RoundTrip.
+fn roundTrip(_ text: String, _ options: ParseOptions) -> String? {
+    let file = ParsedFile.parse(text, options)
+    let full = file.root.fullText
+    if full != text {
+        let a = full.utf8Bytes()
+        let b = text.utf8Bytes()
+        var at = 0
+        while at < a.count && at < b.count && a[at] == b[at] {
+            at += 1
+        }
+
+        return "the tree's text differs from the file's at byte \(at)"
+    }
+
+    var nodes: GreenNode[>..] = [file.root]
+    var positions: Int[>..] = [0]
+    while !nodes.isEmpty {
+        let node = nodes.removeLast()
+        let position = positions.removeLast()
+        if node.isToken {
+            var width = node.text.utf8Count
+            for piece in node.leadingTrivia {
+                width += piece.width
+            }
+
+            for piece in node.trailingTrivia {
+                width += piece.width
+            }
+
+            if width != node.width {
+                return "\(SyntaxDump.kindName(node.kind)) at \(position): its trivia and text take \(width) of its \(node.width)"
+            }
+
+            continue
+        }
+
+        var at = position
+        for i in 0..<node.slotCount {
+            if let slot = node.slot(i) {
+                nodes.append(slot)
+                positions.append(at)
+                at += slot.width
+            }
+        }
+
+        if at != position + node.width {
+            return "\(SyntaxDump.kindName(node.kind)) \(position)..\(position + node.width): its children end at \(at)"
+        }
+    }
+
+    return none
+}
+
+/// Edits all over the text, each reparsed incrementally from the tree
+/// before it and from the text alone; how many, and the first whose two
+/// parses differ. Each edit is undone again, incrementally too.
+fn reparse(_ text: String, _ options: ParseOptions) -> (Int, String?) {
+    let bytes = text.utf8Bytes()
+    let original = ParsedFile.parse(text, options)
+    let insertions: String[:] = [" ", "\n", "{", "}", "(", "#", "\"", "/", "x", "let "]
+    var edits = 0
+    var at = 0
+    var round = 0
+    while at <= bytes.count {
+        // Only at a scalar's start.
+        if at < bytes.count && (bytes[at] & 0xC0) == 0x80 {
+            at += 1
+            continue
+        }
+
+        var end = at + 1
+        while end < bytes.count && (bytes[end] & 0xC0) == 0x80 {
+            end += 1
+        }
+
+        var changes: TextChange[>..] = [TextChange(TextSpan(start: at, length: 0), insertions[round % insertions.count])]
+        if at < bytes.count {
+            changes.append(TextChange(TextSpan(from: at, to: end), ""))
+        }
+
+        for change in changes {
+            let edited = original.withChange(change)
+            let full = ParsedFile.parse(edited.text, options)
+            edits += 1
+            if SyntaxDump.tree(edited.root, edited.diagnostics) != SyntaxDump.tree(full.root, full.diagnostics) {
+                return (edits, "replacing \(change.span.start)..\(change.span.start + change.span.length) with \"\(change.newText)\"")
+            }
+
+            // And back, from the edited tree.
+            let removed = Lexer.slice(text, change.span.start, change.span.start + change.span.length)
+            let undone = edited.withChange(TextChange(TextSpan(start: change.span.start, length: change.newText.utf8Count), removed))
+            edits += 1
+            if SyntaxDump.tree(undone.root, undone.diagnostics) != SyntaxDump.tree(original.root, original.diagnostics) {
+                return (edits, "undoing the replacement of \(change.span.start)..\(change.span.start + change.span.length) with \"\(change.newText)\"")
+            }
+        }
+
+        round += 1
+        at += 41
+    }
+
+    return (edits, none)
+}
+
+/// What declaring makes of a file, with what it imports of the library and
+/// what the library's generators write for it: the symbols of its module,
+/// then every diagnostic of the compilation, those of other files by their
+/// message alone. DumpCommand.Symbols.
+fn symbols(_ path: String, _ options: ParseOptions) -> String {
+    let text = Library.source(path)
+    let tree = SourceFile(path.replacing("\\", with: "/"), ParsedFile.parse(text, options), directory: BuildCommand.directoryOf(path))
+    let output = TextBuilder()
+    let (program, reported, _) = LibraryGenerators.expand([tree])
+    if !reported.isEmpty {
+        for error in reported {
+            output.append(error)
+            output.append("\n\n")
+        }
+
+        return output.build()
+    }
+
+    var files = program
+    files.append(contentsOf: Library.forProgram(program, options))
+    let compilation = Compilation(files, options)
+    output.append(SymbolWriter.write([compilation.getFileScope(tree).moduleSymbol], context: compilation.modules))
+    writeDiagnostics(output, compilation.getDiagnostics(), text)
+    return output.build()
+}
+
+/// What binding makes of each body and initializer of the file, with the
+/// library it imports and the library's generators run first, a node a
+/// line, then the diagnostics of declaring and binding. DumpCommand.Bound.
+fn bound(_ path: String, _ options: ParseOptions) -> String {
+    let text = Library.source(path)
+    let tree = SourceFile(path.replacing("\\", with: "/"), ParsedFile.parse(text, options), directory: BuildCommand.directoryOf(path))
+    let output = TextBuilder()
+    let (program, reported, _) = LibraryGenerators.expand([tree])
+    if !reported.isEmpty {
+        for error in reported {
+            output.append(error)
+            output.append("\n\n")
+        }
+
+        return output.build()
+    }
+
+    var files = program
+    files.append(contentsOf: Library.forProgram(program, options))
+    let compilation = Compilation(files, options)
+    let model = SemanticModel(compilation, tree)
+    output.append(BoundDump.of(model))
+    var diagnostics = compilation.getDiagnostics()
+    diagnostics.append(contentsOf: model.getDiagnostics())
+    writeDiagnostics(output, diagnostics, text)
+    return output.build()
+}
+
+/// The program lowered to SIL and through the passes of the opt-level
+/// ('Pipeline.compile'), the file as given its name.
+fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool, _ optLevel: String, printing: Bool = true) -> (String, SilModule?, Bool) {
+    let text = Library.source(path)
+    let tree = SourceFile(path.replacing("\\", with: "/"), ParsedFile.parse(text, options), directory: BuildCommand.directoryOf(path))
+    return Pipeline.compile([tree], eachPass, optLevel: optLevel, printing: printing, again: true)
+}
+
+/// Of a SIL or IR dump, the functions of the names given, each from its
+/// first line ('sil @name', 'define ... @name(') to its closing brace and a
+/// blank line, with each '// after' line of '--each-pass'; or all of it when
+/// no name is given. An IR function is named as in SIL, or with the
+/// 'sable.' its symbol has. Returns the exit status: 1 when a name is of no
+/// function. DumpCommand.OnlyFunctions.
+fn onlyFunctions(_ output: TextBuilder, _ text: String, _ ir: Bool, _ names: String[>..]) -> Int {
+    if names.isEmpty {
+        output.append(text)
+        return 0
+    }
+
+    var found = Set<String>()
+    let lines = text.split("\n")
+    var i = 0
+    while i < lines.count {
+        let line = lines[i]
+        if line.hasPrefix("// after ") {
+            output.append(line)
+            output.append("\n")
+            i += 1
+            continue
+        }
+
+        var wanted: String? = none
+        if let name = functionName(line, ir) {
+            for given in names {
+                if wanted == none && (given == name || (ir && "sable." + given == name)) {
+                    wanted = given
+                }
+            }
+        }
+
+        guard let chosen = wanted else {
+            i += 1
+            continue
+        }
+
+        found.insert(chosen)
+        while i < lines.count {
+            output.append(lines[i])
+            output.append("\n")
+            if lines[i] == "}" {
+                break
+            }
+
+            i += 1
+        }
+
+        output.append("\n")
+        i += 1
+    }
+
+    var status = 0
+    for name in names {
+        if !found.contains(name) {
+            printFailure("sable: no function '\(name)' in the \(ir ? "IR" : "SIL")")
+            status = 1
+        }
+    }
+
+    return status
+}
+
+/// The name a line declares a function of: 'sil @name :', or 'define ...
+/// @name(' or '@"name"('; none for another line. DumpCommand.FunctionName.
+fn functionName(_ line: String, _ ir: Bool) -> String? {
+    var symbol = ""
+    if !ir {
+        if !line.hasPrefix("sil @") {
+            return none
+        }
+
+        symbol = String(line.dropFirst(5))
+    } else {
+        guard line.hasPrefix("define "), let at = line.firstRange(of: " @") else {
+            return none
+        }
+
+        symbol = String(line[at.upperBound...])
+    }
+
+    if symbol.hasPrefix("\"") {
+        let rest = String(symbol.dropFirst(1))
+        guard let close = rest.firstRange(of: "\"") else {
+            return none
+        }
+
+        return String(rest[..<close.lowerBound])
+    }
+
+    if !ir {
+        guard let space = symbol.firstRange(of: " ") else {
+            return symbol
+        }
+
+        return String(symbol[..<space.lowerBound])
+    }
+
+    guard let paren = symbol.firstRange(of: "(") else {
+        return none
+    }
+
+    return String(symbol[..<paren.lowerBound])
+}
+
+/// The diagnostics in the order 'sable dump' writes them: by place, then
+/// by id and message.
+fn writeDiagnostics(_ output: TextBuilder, _ found: SableDiagnostic[>..], _ text: String) {
+    var diagnostics = found
+    diagnostics.sort(by: { a, b in
+        if a.span.start != b.span.start {
+            return a.span.start < b.span.start
+        }
+
+        if a.span.length != b.span.length {
+            return a.span.length < b.span.length
+        }
+
+        if a.id != b.id {
+            return a.id < b.id
+        }
+
+        return a.message < b.message
+    })
+
+    for diagnostic in diagnostics {
+        if diagnostic.span.start + diagnostic.span.length <= text.utf8Count {
+            output.append(SyntaxDump.diagnostic(diagnostic))
+        } else {
+            let severity = diagnostic.severity == .Error ? "error" : diagnostic.severity == .Warning ? "warning" : "info"
+            output.append("\(severity) \(diagnostic.id) elsewhere \(diagnostic.message)")
+        }
+
+        output.append("\n")
+    }
+}
+
+fn usage() -> Int {
+    printFailure("usage: sable dump tokens|tree|symbols|bound|diagnostics|roundtrip|reparse <file.sb|directory>... [-O] | sable dump interface <module>... | sable dump sil <file.sb> [--each-pass] [-O<level>] | sable dump ir <file.sb> [-O<level>] | sable build|run [<file.sb>] ... | sable lsp [--stdio]")
+    return 2
+}
+
+fn printFailure(_ message: String) {
+    Lines.error(message)
+}

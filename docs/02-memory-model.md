@@ -642,8 +642,8 @@ thread that came by the object properly — a lock, a queue, an actor's hand-ove
 — sees it.
 
 Every way a reference is put where another thread may find it keeps it
-(`ShareStores`, src/Sable.SIL, over the code as it is built; after every pass,
-so nothing is stored later):
+(`ShareStores`, compiler/src/SIL/ShareStores.sb, over the code as it is
+built; after every pass, so nothing is stored later):
 
 - *A store* into an object's field, an array's element or an existential's box,
   by an address whose owner the code shows, shares the value first, if the
@@ -690,7 +690,8 @@ when the object is shared, and by compiled code only when it is not — a shared
 array is the runtime's to look at.
 
 `SABLE_CHECK_SHARED=1` holds a program to the invariant: a shared object that
-goes while it holds one counted by one thread stops the program.
+goes while it holds one counted by one thread stops the program. `sable test`
+runs every test with it set, `--release` too.
 
 ---
 

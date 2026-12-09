@@ -1,0 +1,787 @@
+module Main
+
+// src/Sable.LanguageServer/Analysis.cs: one compilation over the loose files
+// of one workspace snapshot, with the library modules they import, as
+// 'sable check' compiles it, and the analyses kept between requests
+// (AnalysisCache). And the part of src/Sable.Driver/Library.cs and
+// CoreLibrary.cs the server needs: a program's library trees, a file of the
+// library the program has of its own standing in for the embedded one
+// (CoreLibrary.Brought), the library's trees parsed once. A file's
+// diagnostics are bound member by member, as the C#'s are; the C# takes its
+// gate for each so that a completion waits for one member at most, where
+// the round, on the loop, gives way between members. An analysis is built
+// on a thread of its own and handed to the loop, which alone uses it after.
+
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+/// The library's trees, parsed once for the life of the server, by module:
+/// what the C# embeds and parses once. The loop and the threads that build
+/// analyses ask for them.
+struct LspLibrary {
+    static let modules: Mutex<Dictionary<String, SourceFile[>..]>> = Mutex([:])
+
+    static fn module(_ name: String) -> SourceFile[>..] {
+        return LspLibrary.modules.withLock({ modules in
+            if let known = modules[name] {
+                return known
+            }
+
+            let files = Library.module(name, LspWorkspace.options)
+            modules[name] = files
+            return files
+        })
+    }
+
+    static let coreKnown: OnceCell<SourceFile[>..]> = OnceCell()
+
+    static var core: SourceFile[>..] => LspLibrary.coreKnown.getOrInit { LspLibrary.module(CoreLibrary.moduleName) }
+
+    /// Whether a tree is one of the embedded Sable.Core's (CoreLibrary.Contains).
+    static fn isCore(_ tree: SourceFile) -> Bool => LspLibrary.core.contains(where: { $0 === tree })
+
+    /// The library's trees a program needs, transitively, Sable.Core's not
+    /// among them (Library.For): a file of the library the program has of
+    /// its own stands in for the embedded file of its name.
+    static fn forProgram(_ program: SourceFile[>..]) -> SourceFile[>..] {
+        let brought = CoreLibrary.brought(program, { LspLibrary.module($0) })
+        var needed: SourceFile[>..] = []
+        var seen = Set<String>([CoreLibrary.moduleName])
+        var pending: String[>..] = []
+        for file in program {
+            pending.append(contentsOf: Library.importsOf(file))
+        }
+
+        for entry in brought.entries {
+            pending.append(entry.module)
+        }
+
+        var next = 0
+        while next < pending.count {
+            let name = pending[next]
+            next += 1
+            if seen.contains(name) {
+                continue
+            }
+
+            seen.insert(name)
+            for file in LspLibrary.module(name) {
+                if CoreLibrary.isBrought(file, brought) {
+                    continue
+                }
+
+                needed.append(file)
+                pending.append(contentsOf: Library.importsOf(file))
+            }
+        }
+
+        return needed
+    }
+}
+
+/// A diagnostic as the C#'s record compares it: by code, severity, span
+/// and message.
+fn sameDiagnostic(_ a: SableDiagnostic, _ b: SableDiagnostic) -> Bool {
+    return a.code == b.code && a.severity == b.severity && a.span.start == b.span.start && a.span.length == b.span.length && a.message == b.message
+}
+
+/// The diagnostics with each repeat left out, in their order (LINQ's Distinct).
+fn distinctDiagnostics(_ all: SableDiagnostic[>..]) -> SableDiagnostic[>..] {
+    var kept: SableDiagnostic[>..] = []
+    var seen = Set<String>()
+    for diagnostic in all {
+        let key = "\(diagnostic.id)\n\(diagnostic.severity == .Error ? 0 : diagnostic.severity == .Warning ? 1 : 2)\n\(diagnostic.span.start)\n\(diagnostic.span.length)\n\(diagnostic.message)"
+        if seen.insert(key) {
+            kept.append(diagnostic)
+        }
+    }
+
+    return kept
+}
+
+/// The diagnostics ordered by where they start, the order of those that
+/// start together kept (LINQ's OrderBy).
+fn byStart(_ all: SableDiagnostic[>..]) -> SableDiagnostic[>..] {
+    var indexed: (index: Int, diagnostic: SableDiagnostic)[>..] = []
+    for (i, diagnostic) in all.enumerated() {
+        indexed.append((index: i, diagnostic: diagnostic))
+    }
+
+    indexed.sort(by: { a, b in
+        if a.diagnostic.span.start != b.diagnostic.span.start {
+            return a.diagnostic.span.start < b.diagnostic.span.start
+        }
+
+        return a.index < b.index
+    })
+
+    return indexed.map({ $0.diagnostic })
+}
+
+/// One compilation over one package of one workspace snapshot: its
+/// documents, its dependencies' files, and the library modules they import,
+/// as 'sable check' compiles it. Files in no package are compiled together,
+/// as one loose program.
+final class Analysis {
+    let snapshot: LspSnapshot
+    let key: String
+    let compilation: Compilation
+
+    /// The level of each lint in this package: its manifest's '[lints]'.
+    var lintConfiguration: LintConfiguration = LintConfiguration.`default`
+
+    /// The dependencies' files that are no document of the snapshot, what
+    /// the generators wrote among them.
+    var dependencies: SourceFile[>..] = []
+
+    /// The snapshot's documents in this compilation, by URI.
+    var documents: LspDocument[>..] = []
+    var documentsByRoot: Dictionary<SyntaxNode, LspDocument> = [:]
+    var library: SourceFile[>..] = []
+    var generatedTrees: SourceFile[>..] = []
+    var generatorDiagnostics: Dictionary<SourceFile, SableDiagnostic[>..]> = [:]
+    var diagnostics: Dictionary<SourceFile, SableDiagnostic[>..]> = [:]
+    var lints: Dictionary<SourceFile, SableDiagnostic[>..]> = [:]
+    var unplaced: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] = []
+    var boundTrees = Set<SourceFile>()
+
+    /// A file's diagnostics a round gave way in the middle of: those found,
+    /// its members, and the next to bind.
+    var partial: Dictionary<SourceFile, (found: SableDiagnostic[>..], members: SyntaxNode[>..], next: Int)> = [:]
+
+    /// Whether its package's generators wrote some of its trees: an edit
+    /// anywhere may change what they write.
+    var generated: Bool = false
+
+    /// The files compiled with the package that are not the workspace's to
+    /// show and do not compile: each one's first error (#284).
+    var failures: (tree: SourceFile, error: SableDiagnostic)[>..] = []
+
+    init(_ snapshot: LspSnapshot, _ key: String, _ compilation: Compilation) {
+        self.snapshot = snapshot
+        self.key = key
+        self.compilation = compilation
+    }
+
+    /// Builds the compilation of one package — its documents, what its
+    /// generators write for them, then its dependencies' trees, and the
+    /// library they import — and binds every signature.
+    static fn build(
+        _ snapshot: LspSnapshot, _ key: String, _ given: SourceFile[>..], _ generate: ((SourceFile[>..], SourceFile[>..]) -> GeneratedTrees)?,
+        _ lints: LintConfiguration
+    ) -> Analysis {
+        var trees: SourceFile[>..] = []
+        for (_, document) in snapshot.documents {
+            if snapshot.keyOf(document) == key {
+                trees.append(document.file)
+            }
+        }
+
+        trees.sort(by: { compareText($0.path, $1.path) < 0 })
+
+        // What the package's generators write for its documents, as they
+        // are now (docs/08 §8.7): compiled with them, as a dependency's
+        // files are.
+        var generated = GeneratedTrees.nothing
+        if let run = generate {
+            generated = run(trees, given)
+        }
+
+        var dependencies = given
+        if !generated.trees.isEmpty {
+            dependencies = generated.trees
+            dependencies.append(contentsOf: given)
+        }
+
+        var own = trees
+        for file in dependencies {
+            if !own.contains(where: { $0 === file }) {
+                own.append(file)
+            }
+        }
+
+        // A library file the workspace has its own of — the compiler's
+        // repository, its lib/ read from disk — is that file: the embedded
+        // copy would declare everything in it a second time.
+        // As the C# does, a module's embedded files are those some tree
+        // needs (Library.For, which leaves out the ones brought), and the
+        // core's: a module none of whose needed files the workspace has
+        // under their names is brought whole.
+        var neededBy: SourceFile[>..][>..] = []
+        var embedded: SourceFile[>..] = []
+        for tree in own {
+            let needed = LspLibrary.forProgram([tree])
+            neededBy.append(needed)
+            for file in needed {
+                if !embedded.contains(where: { $0 === file }) {
+                    embedded.append(file)
+                }
+            }
+        }
+
+        for file in LspLibrary.core {
+            if !embedded.contains(where: { $0 === file }) {
+                embedded.append(file)
+            }
+        }
+
+        let brought = CoreLibrary.brought(own.filter({ !LspLibrary.isCore($0) }), { name in
+            embedded.filter({ CoreLibrary.moduleOf($0) == name })
+        })
+
+        var library: SourceFile[>..] = []
+        for needs in neededBy {
+            for needed in needs {
+                if CoreLibrary.isBrought(needed, brought) {
+                    continue
+                }
+
+                if !library.contains(where: { $0 === needed }) {
+                    library.append(needed)
+                }
+            }
+        }
+
+        // Sable.Core comes with every compilation, after the files given; a
+        // file that declares Sable.Core itself stands in for the embedded
+        // file of its name (Compilation.cs).
+        var files = own
+        files.append(contentsOf: library)
+        let coreBrought = CoreLibrary.brought(files.filter({ !LspLibrary.isCore($0) }), { $0 == CoreLibrary.moduleName ? LspLibrary.core : [] })
+        for tree in LspLibrary.core {
+            if !CoreLibrary.isBrought(tree, coreBrought) {
+                files.append(tree)
+            }
+        }
+
+        let compilation = Compilation(files, LspWorkspace.options)
+        let analysis = Analysis(snapshot, key, compilation)
+        analysis.lintConfiguration = lints
+        analysis.generated = generate != none
+        analysis.generatedTrees = generated.trees
+        for (diagnostic, tree) in generated.diagnostics {
+            analysis.generatorDiagnostics[tree, default: []].append(diagnostic)
+        }
+
+        for tree in library {
+            analysis.library.append(tree)
+        }
+
+        for tree in LspLibrary.core {
+            analysis.library.append(tree)
+        }
+
+        for (_, document) in snapshot.documents {
+            if compilation.treeOf(document.file.root) === document.file {
+                analysis.documentsByRoot[document.file.root] = document
+            }
+        }
+
+        var documents: LspDocument[>..] = []
+        for (_, document) in analysis.documentsByRoot {
+            documents.append(document)
+        }
+
+        documents.sort(by: { compareText($0.uri, $1.uri) < 0 })
+        analysis.documents = documents
+        for tree in dependencies {
+            if analysis.documentsByRoot[tree.root] == none {
+                analysis.dependencies.append(tree)
+            }
+        }
+
+        // Binding every signature reports the declarations' problems too.
+        analysis.unplaced = compilation.getDeclarationDiagnosticsByFile()
+        analysis.failures = analysis.findFailures()
+        return analysis
+    }
+
+    fn findFailures() -> (tree: SourceFile, error: SableDiagnostic)[>..] {
+        var failures: (tree: SourceFile, error: SableDiagnostic)[>..] = []
+        for tree in compilation.syntaxTrees {
+            if documentsByRoot[tree.root] != none || !isLibrary(tree) && !isDependencyFile(tree) {
+                continue
+            }
+
+            var error: SableDiagnostic? = tree.diagnostics.first(where: { $0.severity == .Error })
+            if error == none {
+                for placed in unplaced {
+                    if placed.diagnostic.severity == .Error, let file = placed.tree, file === tree {
+                        error = placed.diagnostic
+                        break
+                    }
+                }
+            }
+
+            if let found = error {
+                failures.append((tree: tree, error: found))
+            }
+        }
+
+        return failures
+    }
+
+    /// The workspace document a node belongs to, or none for the library's.
+    fn documentOf(_ node: SyntaxNode) -> LspDocument? => documentsByRoot[node.root]
+
+    /// The tree a node belongs to, the library's included.
+    fn treeOf(_ node: SyntaxNode) -> SourceFile? => compilation.treeOf(node)
+
+    fn isLibrary(_ tree: SourceFile) -> Bool => library.contains(where: { $0 === tree })
+
+    /// Whether the tree is a dependency's file read from disk, not a
+    /// document of the snapshot.
+    fn isDependencyFile(_ tree: SourceFile) -> Bool => dependencies.contains(where: { $0 === tree })
+
+    /// Whether the tree is the package's own: a document, or what its
+    /// generators wrote — not the standard library's, nor a dependency's
+    /// file read from disk.
+    fn isOwn(_ tree: SourceFile) -> Bool => !isLibrary(tree) && (!isDependencyFile(tree) || generatedTrees.contains(where: { $0 === tree }))
+
+    /// Whether this analysis is the one a later snapshot would build: the
+    /// same packages, and the same text for every file it compiles — an
+    /// edit in another package does not make this one out of date. A
+    /// dependency's file read from disk is compared by text, as the
+    /// snapshot would give it.
+    fn isCurrentIn(_ later: LspSnapshot) -> Bool {
+        // What generators write depends on their programs too, which are
+        // other files: such a package is built again.
+        if generated || later.layout !== snapshot.layout {
+            return false
+        }
+
+        for document in documents {
+            guard let now = later.find(document.uri), now.file === document.file else {
+                return false
+            }
+        }
+
+        for tree in dependencies {
+            if let document = later.documents[LspWorkspace.fullPath(tree.path)], document.text != tree.parsed.text {
+                return false
+            }
+        }
+
+        // Nothing added to the package: as many files as it compiles.
+        var own = 0
+        for (_, document) in later.documents {
+            if later.keyOf(document) == key {
+                own += 1
+            }
+        }
+
+        var counted = 0
+        for document in documents {
+            if snapshot.keyOf(document) == key {
+                counted += 1
+            }
+        }
+
+        return own == counted
+    }
+
+    /// Whether a package would be compiled from the same files in both
+    /// snapshots — its own documents and its dependencies' — so that a
+    /// build of it that failed in one would fail again in the other.
+    static fn sameSources(_ before: LspSnapshot, _ now: LspSnapshot, _ key: String) -> Bool {
+        if before.layout !== now.layout {
+            return false
+        }
+
+        var dependencies = Set<String>()
+        if let project = now.layout.projects.first(where: { $0.directory == key }) {
+            if project.generate != none {
+                return false
+            }
+
+            for file in project.dependencies {
+                dependencies.insert(LspWorkspace.fullPath(file.path))
+            }
+        }
+
+        for (path, document) in now.documents {
+            if now.keyOf(document) == key || dependencies.contains(path) {
+                guard let was = before.documents[path], was.file === document.file else {
+                    return false
+                }
+            }
+        }
+
+        for (path, document) in before.documents {
+            if (before.keyOf(document) == key || dependencies.contains(path)) && now.documents[path] == none {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// What the lints (docs/05 §5.7) report in a file, at the levels the
+    /// package's '[lints]' and the file's '@allow' / '@warn' give them. 'sable check' lints only a
+    /// program that type-checks; here a file is linted once it has no
+    /// errors of its own, so its warnings do not wait for every other file
+    /// to be right, while a lint over code that does not bind would only
+    /// add noise.
+    fn lintsOf(_ tree: SourceFile) -> SableDiagnostic[>..] {
+        if diagnosticsOf(tree).contains(where: { $0.severity == .Error }) {
+            return []
+        }
+
+        if let known = lints[tree] {
+            return known
+        }
+
+        let found = Lints.run(compilation, lintConfiguration, [tree])
+        lints[tree] = found
+        return found
+    }
+
+    /// Every member declaration of a file a member model can bind, in
+    /// document order: what binding the whole file binds.
+    static fn membersOf(_ container: SyntaxNode) -> SyntaxNode[>..] {
+        var members: SyntaxNode[>..] = []
+        if let unit = CompilationUnitSyntax.cast(container) {
+            members = LanguageServer.nodesOf(unit.members)
+        } else if let type = StructDeclarationSyntax.cast(container) {
+            members = LanguageServer.nodesOf(type.members)
+        } else if let type = ClassDeclarationSyntax.cast(container) {
+            members = LanguageServer.nodesOf(type.members)
+        } else if let type = ActorDeclarationSyntax.cast(container) {
+            members = LanguageServer.nodesOf(type.members)
+        } else if let type = ProtocolDeclarationSyntax.cast(container) {
+            members = LanguageServer.nodesOf(type.members)
+        } else if let type = UnionDeclarationSyntax.cast(container) {
+            members = LanguageServer.nodesOf(type.members)
+        } else if let type = EnumDeclarationSyntax.cast(container) {
+            members = LanguageServer.nodesOf(type.members)
+        } else if let type = ExtensionDeclarationSyntax.cast(container) {
+            members = LanguageServer.nodesOf(type.members)
+        }
+
+        var found: SyntaxNode[>..] = []
+        for member in members {
+            if SemanticModel.isBindableMember(member) {
+                found.append(member)
+            } else {
+                found.append(contentsOf: Analysis.membersOf(member))
+            }
+        }
+
+        return found
+    }
+
+    /// The semantic model of a tree of this compilation.
+    fn model(_ tree: SourceFile) -> SemanticModel => compilation.getSemanticModel(tree)
+
+    /// A document's diagnostics: the parser's, the generators', each
+    /// member's binding, and those of declarations and signatures that fall
+    /// in this file.
+    fn diagnosticsOf(_ tree: SourceFile) -> SableDiagnostic[>..] {
+        return diagnosticsOf(tree, givingWayTo: none)!
+    }
+
+    /// As 'diagnosticsOf', giving way between members when 'stop' says so:
+    /// none then, the members bound so far kept for the next ask. The C#
+    /// takes its gate member by member, so that a completion waits for one
+    /// member at most; the round, on the loop here, gives way instead.
+    fn diagnosticsOf(_ tree: SourceFile, givingWayTo stop: (() -> Bool)?) -> SableDiagnostic[>..]? {
+        if let known = diagnostics[tree] {
+            return known
+        }
+
+        var all: SableDiagnostic[>..] = []
+        var members: SyntaxNode[>..] = []
+        var next = 0
+        if let resumed = partial[tree] {
+            all = resumed.found
+            members = resumed.members
+            next = resumed.next
+        } else {
+            all = tree.diagnostics
+            if let generated = generatorDiagnostics[tree] {
+                all.append(contentsOf: generated)
+            }
+
+            members = Analysis.membersOf(tree.root)
+        }
+
+        let fileModel = model(tree)
+        while next < members.count {
+            if let wanted = stop, wanted() {
+                partial[tree] = (found: all, members: members, next: next)
+                return none
+            }
+
+            all.append(contentsOf: fileModel.getMemberModel(members[next]).getDiagnostics())
+            next += 1
+        }
+
+        partial[tree] = none
+
+        // A signature bound lazily while binding a body reports into the
+        // compilation's bag too: read it again.
+        let now = compilation.getDeclarationDiagnosticsByFile()
+        if now.count != unplaced.count {
+            unplaced = now
+        }
+
+        // Where the compilation knows the file, that is the answer; only
+        // the rest is placed by looking.
+        for placed in unplaced {
+            if let file = placed.tree {
+                if file === tree {
+                    all.append(placed.diagnostic)
+                }
+            } else if Analysis.belongsTo(placed.diagnostic, tree) {
+                all.append(placed.diagnostic)
+            }
+        }
+
+        let result = byStart(distinctDiagnostics(all))
+        diagnostics[tree] = result
+        boundTrees.insert(tree)
+        return result
+    }
+
+    /// Whether a diagnostic that came without a file is this file's: a
+    /// guess, for those the compilation could not place itself. A span
+    /// that ends past the text cannot be this file's; one that starts
+    /// mid-token cannot either; and a message that quotes a name must find
+    /// it under the span.
+    static fn belongsTo(_ diagnostic: SableDiagnostic, _ tree: SourceFile) -> Bool {
+        let span = diagnostic.span
+        if span.end > tree.length {
+            return false
+        }
+
+        guard let token = SemanticModel.findToken(tree.root, span.start), token.span.start == span.start else {
+            return false
+        }
+
+        if let name = Analysis.quotedName(diagnostic.message), span.length > 0 {
+            // The whole name: 'n' is not under '@escaping'.
+            return Analysis.containsWord(span.of(tree.parsed.text), name)
+        }
+
+        return true
+    }
+
+    static fn isWordByte(_ b: U8) -> Bool {
+        return b >= 0x30 && b <= 0x39 || b >= 0x41 && b <= 0x5A || b >= 0x61 && b <= 0x7A || b == 0x5F || b >= 0x80
+    }
+
+    /// The first name in quotes in a message: "'([A-Za-z_][A-Za-z0-9_]*)'".
+    static fn quotedName(_ message: String) -> String? {
+        let bytes = message.utf8Bytes()
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x27 {
+                var j = i + 1
+                if j < bytes.count && (bytes[j] >= 0x41 && bytes[j] <= 0x5A || bytes[j] >= 0x61 && bytes[j] <= 0x7A || bytes[j] == 0x5F) {
+                    j += 1
+                    while j < bytes.count && (bytes[j] >= 0x30 && bytes[j] <= 0x39 || bytes[j] >= 0x41 && bytes[j] <= 0x5A || bytes[j] >= 0x61 && bytes[j] <= 0x7A || bytes[j] == 0x5F) {
+                        j += 1
+                    }
+
+                    if j < bytes.count && bytes[j] == 0x27 {
+                        var name: U8[>..] = []
+                        for k in i + 1..<j {
+                            name.append(bytes[k])
+                        }
+
+                        return String.fromUtf8Lossy(name)
+                    }
+                }
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    /// Whether the text has the name as a whole word: Regex '\bname\b'.
+    static fn containsWord(_ text: String, _ name: String) -> Bool {
+        let bytes = text.utf8Bytes()
+        let wanted = name.utf8Bytes()
+        if wanted.isEmpty || wanted.count > bytes.count {
+            return false
+        }
+
+        for start in 0...bytes.count - wanted.count {
+            var same = true
+            for k in 0..<wanted.count {
+                if bytes[start + k] != wanted[k] {
+                    same = false
+                    break
+                }
+            }
+
+            if !same {
+                continue
+            }
+
+            let before = start == 0 || !Analysis.isWordByte(bytes[start - 1])
+            let after = start + wanted.count == bytes.count || !Analysis.isWordByte(bytes[start + wanted.count])
+            if before && after {
+                return true
+            }
+        }
+
+        return false
+    }
+}
+
+/// What a thread building an analysis is given: what the loop worked out
+/// for it, handed over through a Mutex, which makes it shareable.
+struct AnalysisInput {
+    let snapshot: LspSnapshot
+    let key: String
+    let dependencies: SourceFile[>..]
+    let generate: ((SourceFile[>..], SourceFile[>..]) -> GeneratedTrees)?
+    let lints: LintConfiguration
+}
+
+/// An analysis being built on a thread of its own (the C#'s Task.Run in
+/// GetAsync): what it is of, and what it ends with — the analysis, or the
+/// panic it raised — once it has.
+final class AnalysisBuild {
+    let snapshot: LspSnapshot
+    let key: String
+    let started: Int
+    let outcome: Mutex<(done: Bool, analysis: Analysis?, panic: PanicInfo?)> = Mutex((done: false, analysis: none, panic: none))
+    var thread: JoinHandle<Void, Never>? = none
+
+    init(_ snapshot: LspSnapshot, _ key: String) {
+        self.snapshot = snapshot
+        self.key = key
+        self.started = Runtime.monotonicNanoseconds()
+    }
+
+    var generation: Int => snapshot.generation
+    var isDone: Bool => outcome.withLock({ $0.done })
+}
+
+/// The analyses the server has built, for each package: the latest, the
+/// warm one, with the most of its files bound, and those being built.
+final class AnalysisCache {
+    var latest: Dictionary<String, Analysis> = [:]
+    var warm: Dictionary<String, Analysis> = [:]
+    var built: Int = 0
+
+    /// The builds under way, oldest first; and the last each package's
+    /// ended with, by the generation it is of (the C#'s _building, whose
+    /// task stays there once done).
+    var building: AnalysisBuild[>..] = []
+    var finished: Dictionary<String, (generation: Int, analysis: Analysis)> = [:]
+
+    /// At most this many built at once: each holds a compilation of its own.
+    static let concurrentBuilds: Int = 4
+
+    /// A build that panicked, by package: it panics again until a file it
+    /// compiles changes, as each request, each round, would otherwise try
+    /// it anew (the C#'s _failed).
+    var failed: Dictionary<String, (snapshot: LspSnapshot, panic: PanicInfo)> = [:]
+
+    /// The newest analysis of a package built, of whatever snapshot.
+    fn latestOf(_ key: String) -> Analysis? => latest[key]
+
+    /// The analysis of a package with the most of its files bound, of
+    /// whatever snapshot: what a search of every file is quickest over,
+    /// since binding them is most of a search's work.
+    fn warmOf(_ key: String) -> Analysis? => warm[key]
+
+    /// Says an analysis has more of its files bound: it becomes the warm
+    /// one if it has as many bound as that, or is newer and has more.
+    fn bound(_ analysis: Analysis) {
+        if let known = warm[analysis.key], known !== analysis, analysis.boundTrees.count < known.boundTrees.count {
+            return
+        }
+
+        warm[analysis.key] = analysis
+    }
+
+    /// Lets go of a warm analysis that no longer answers for the
+    /// workspace, so that it can be freed.
+    fn cold(_ analysis: Analysis) {
+        if let known = warm[analysis.key], known === analysis {
+            warm[analysis.key] = none
+        }
+    }
+
+    /// The analysis of a package in exactly this snapshot if it is built;
+    /// none while it is being built, which 'start' begins if no one has
+    /// (GetAsync). A build that panicked has its panic raised again, for
+    /// the request or the round to catch (Analysis.cs 509 rethrows the
+    /// exception).
+    fn ready(_ snapshot: LspSnapshot, _ key: String, _ start: (LspSnapshot, String) -> AnalysisBuild) -> Analysis? {
+        if let known = latest[key], known.snapshot.generation == snapshot.generation || known.isCurrentIn(snapshot) {
+            return known
+        }
+
+        if let done = finished[key], done.generation == snapshot.generation {
+            return done.analysis
+        }
+
+        if building.contains(where: { $0.key == key && $0.generation == snapshot.generation }) {
+            return none
+        }
+
+        if let failure = failed[key], Analysis.sameSources(failure.snapshot, snapshot, key) {
+            fatalError(failure.panic.message)
+        }
+
+        if building.count < AnalysisCache.concurrentBuilds {
+            built += 1
+            building.append(start(snapshot, key))
+        }
+
+        return none
+    }
+
+    /// The builds that have ended, taken from those under way, their
+    /// threads joined; and each kept: the analysis as its package's latest
+    /// unless a newer one is, a panic as its package's failure.
+    fn ended(_ log: (String) -> Void) -> Bool {
+        var endedAny = false
+        var going: AnalysisBuild[>..] = []
+        for build in building {
+            if !build.isDone {
+                going.append(build)
+                continue
+            }
+
+            endedAny = true
+            _ = build.thread?.join()
+            let (_, made, panic) = build.outcome.withLock({ $0 })
+            let name = build.key.isEmpty ? "the loose files" : build.key
+            guard let analysis = made else {
+                if let raised = panic {
+                    failed[build.key] = (snapshot: build.snapshot, panic: raised)
+                }
+
+                continue
+            }
+
+            failed[build.key] = none
+            log("compiled \(name) in \((Runtime.monotonicNanoseconds() - build.started) / 1000000) ms")
+            finished[build.key] = (generation: build.generation, analysis: analysis)
+            if let known = latest[build.key], known.snapshot.generation > build.generation {
+                continue
+            }
+
+            latest[build.key] = analysis
+        }
+
+        building = going
+        return endedAny
+    }
+}

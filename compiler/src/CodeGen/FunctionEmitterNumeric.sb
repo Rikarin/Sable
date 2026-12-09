@@ -1,0 +1,1527 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/LlvmEmitter.cs, lines 8232-9642: FunctionEmitter's
+// inline-layout builtins (Inline), the numeric builtins (NumericIntrinsic,
+// Numeric, Convert, Wrap and their helpers) and the arrays' and slices'
+// fast paths (AppendSlot, LastSlot, MutableElement, ...).
+//
+// The C#'s local functions in Inline (Pointee, RootOf, BytesOf) are
+// methods here, named for it ('inlinePointee', 'inlineRoot',
+// 'inlineBytesOf'). C#'s BigInteger is Sable.Math's BigInt; a double's
+// 'X16' is its IEEE bits as 16 upper-case hexadecimal digits. The C#'s
+// LastIndexOf and int.Parse of a builtin's name are 'numericLastIndex' and
+// 'numericParse', as the interpreter's are not visible from here.
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Math
+import Sable.Text
+
+extension FunctionEmitter {
+    /// A block's header, length and capacity: where its bytes start.
+    static var inlineBytesOffset: Int => 32
+
+    /// What an inline view points at.
+    static fn inlinePointee(_ value: SilValue) -> SilType => (value.type as! InlinePointerType).pointee
+
+    /// The struct a slot of one holds.
+    static fn inlineRoot(_ slot: SilValue) -> StructType => (slot.type as! AddressType).pointee as! StructType
+
+    /// Where an element or a value to copy is: a view as it is, a block's bytes.
+    fn inlineBytesOf(_ value: SilValue, _ name: String) -> String {
+        if value.type is InlinePointerType {
+            return name
+        }
+
+        let bytes = fresh()
+        line("\(bytes) = getelementptr inbounds i8, ptr \(name), i64 \(FunctionEmitter.inlineBytesOffset)")
+        return bytes
+    }
+
+    /// Where a character last is in a name, or -1: the C#'s LastIndexOf.
+    static fn numericLastIndex(_ c: Char, _ name: String) -> Int {
+        var found = -1
+        var i = 0
+        for scalar in name {
+            if scalar == c {
+                found = i
+            }
+
+            i += 1
+        }
+
+        return found
+    }
+
+    /// A name's decimal digits as an Int: the C#'s int.Parse.
+    static fn numericParse(_ text: String) -> Int {
+        var value = 0
+        for b in text.utf8Bytes() {
+            value = value * 10 + (Int(b) - 0x30)
+        }
+
+        return value
+    }
+
+    /// The inline-layout builtins: views are byte pointers; fixed fields
+    /// are reached by offset, the rest by the runtime's walk.
+    fn inline(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) {
+        let bytesOffset = FunctionEmitter.inlineBytesOffset
+        let name = builtin.name
+        if name.hasPrefix("inline_field.") {
+            let owner = FunctionEmitter.inlinePointee(builtin.operands[0]) as! StructType
+            let layout = InlineLayout.of(owner)
+            let slot = layout.slotOf(FunctionEmitter.numericParse(name.slice(from: "inline_field.".count, to: name.count)))
+            if layout.slots[slot].isFixed {
+                line("\(result()) = getelementptr inbounds i8, ptr \(operands[0]), i64 \(layout.slots[slot].offset)")
+            } else {
+                line("\(result()) = call ptr \(emitter.fieldFunction(owner, slot))(ptr \(operands[0]))")
+            }
+
+            return
+        }
+
+        // The only reference all its life (SoleBlockSlots): its bytes, its header unread.
+        if name == "inline_unique" && soleBlockSlots.contains(builtin.operands[0]) {
+            let block = fresh()
+            line("\(block) = load ptr, ptr \(operands[0])")
+            line("\(result()) = getelementptr inbounds i8, ptr \(block), i64 \(bytesOffset)")
+            return
+        }
+
+        match name {
+            case "inline_new" => {
+                line("\(result()) = call ptr @sable_inline_new(ptr \(emitter.inlineLayoutGlobal(builtin.type as! StructType)))")
+                return
+            }
+
+            // A block in the frame, with room to grow before it must move to the heap.
+            // Aligned as a heap block is: its header's counts are read
+            // atomically, which arm64 refuses at an address less aligned
+            // than the count, and an array of bytes is aligned to 1.
+            case "inline_new_stack" => {
+                let room = 96
+                let layout = InlineLayout.of(builtin.type as! StructType)
+
+                // One only its slot holds (SoleBlocks): its header, length
+                // and empty value written here, as the runtime would, but
+                // with the frame block's type, which nothing counts. One
+                // whose empty value does not fit starts on the heap.
+                if soleBlocks.contains(builtin) {
+                    if layout.emptySize > room {
+                        line("\(result()) = call ptr @sable_inline_new(ptr \(emitter.inlineLayoutGlobal(builtin.type as! StructType)))")
+                        return
+                    }
+
+                    let frame = scratch("[\(bytesOffset + room) x i8]", align: 16)
+                    let strong = fresh()
+                    let flags = fresh()
+                    let length = fresh()
+                    let capacity = fresh()
+                    line("store ptr @sable_frame_block_metadata, ptr \(frame), align 16")
+                    line("\(strong) = getelementptr inbounds i8, ptr \(frame), i64 8")
+                    line("store i32 1, ptr \(strong), align 8")
+                    line("\(flags) = getelementptr inbounds i8, ptr \(frame), i64 12")
+                    line("store i32 8, ptr \(flags), align 4") // SABLE_STACK
+                    line("\(length) = getelementptr inbounds i8, ptr \(frame), i64 16")
+                    line("store i64 \(layout.emptySize), ptr \(length), align 16")
+                    line("\(capacity) = getelementptr inbounds i8, ptr \(frame), i64 24")
+                    line("store i64 \(room), ptr \(capacity), align 8")
+                    if layout.emptySize > 0 {
+                        let bytes = fresh()
+                        line("\(bytes) = getelementptr inbounds i8, ptr \(frame), i64 \(bytesOffset)")
+                        line("call void @llvm.memset.p0.i64(ptr align 16 \(bytes), i8 0, i64 \(layout.emptySize), i1 false)")
+                    }
+
+                    names[builtin] = frame
+                    return
+                }
+
+                let memory = scratch("[\(bytesOffset + room) x i8]", align: 16)
+                line("\(result()) = call ptr @sable_inline_new_stack(ptr \(memory), ptr \(emitter.inlineLayoutGlobal(builtin.type as! StructType)), i64 \(room))")
+                return
+            }
+
+            case "inline_base" => {
+                line("\(result()) = getelementptr inbounds i8, ptr \(operands[0]), i64 \(bytesOffset)")
+                return
+            }
+
+            // Already the only reference, and not immortal: its bytes, with no call.
+            case "inline_unique" => {
+                let block = fresh()
+                let strongField = fresh()
+                let strong = fresh()
+                let flagsField = fresh()
+                let flags = fresh()
+                let immortal = fresh()
+                let isImmortal = fresh()
+                let sole = fresh()
+                let fast = fresh()
+                let start = newLabel("sole")
+                let slow = newLabel("copy")
+                let done = newLabel("unique")
+                line("\(block) = load ptr, ptr \(operands[0])")
+                line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(block), i32 0, i32 1")
+                line("\(strong) = load atomic i32, ptr \(strongField) acquire, align 4")
+                line("\(flagsField) = getelementptr inbounds %SableObjectHeader, ptr \(block), i32 0, i32 2")
+                line("\(flags) = load atomic i32, ptr \(flagsField) monotonic, align 4")
+                line("\(immortal) = and i32 \(flags), 1")
+                line("\(isImmortal) = icmp ne i32 \(immortal), 0")
+                line("\(sole) = icmp eq i32 \(strong), 1")
+                let ok = fresh()
+                let notImmortal = fresh()
+                line("\(notImmortal) = xor i1 \(isImmortal), true")
+                line("\(ok) = and i1 \(sole), \(notImmortal)")
+                line("br i1 \(ok), label %\(start), label %\(slow)")
+                continueAt(start)
+                line("\(fast) = getelementptr inbounds i8, ptr \(block), i64 \(bytesOffset)")
+                line("br label %\(done)")
+                continueAt(slow)
+                let called = fresh()
+                line("\(called) = call ptr @sable_inline_unique(ptr \(operands[0]))")
+                line("br label %\(done)")
+                continueAt(done)
+                line("\(result()) = phi ptr [ \(fast), %\(start) ], [ \(called), %\(slow) ]")
+                return
+            }
+
+            case "inline_copy" => {
+                line("\(result()) = call ptr @sable_inline_copy(ptr \(emitter.inlineLayoutGlobal(builtin.type as! StructType)), ptr \(operands[0]))")
+                return
+            }
+
+            case "inline_load" => {
+                let type = builtin.type
+                if type == SilType.bool {
+                    let b = fresh()
+                    line("\(b) = load i8, ptr \(operands[0]), align 1")
+                    line("\(result()) = trunc i8 \(b) to i1")
+                } else {
+                    line("\(result()) = load \(LlvmEmitter.type(type)), ptr \(operands[0]), align 1")
+                }
+
+                return
+            }
+
+            case "inline_store" => {
+                let type = builtin.operands[1].type
+                if type == SilType.bool {
+                    let b = fresh()
+                    line("\(b) = zext i1 \(operands[1]) to i8")
+                    line("store i8 \(b), ptr \(operands[0]), align 1")
+                } else {
+                    line("store \(LlvmEmitter.type(type)) \(operands[1]), ptr \(operands[0]), align 1")
+                }
+
+                return
+            }
+
+            case "inline_count", "inline_first" => {
+                let head = fresh()
+                line("\(head) = call { i64, ptr } \(emitter.inlineHead(FunctionEmitter.inlinePointee(builtin.operands[0]) as! InlineArrayType))(ptr \(operands[0]))")
+                line("\(result()) = extractvalue { i64, ptr } \(head), \(name == "inline_count" ? 0 : 1)")
+                return
+            }
+
+            case "inline_next" => {
+                names[builtin] = emitter.inlineNext(FunctionEmitter.inlinePointee(builtin.operands[0]) as! InlineArrayType, operands[1], { self.fresh() }, { text in self.line(text) })
+                return
+            }
+
+            case "inline_at" => {
+                siteForRuntime()
+                line("\(result()) = call ptr @sable_inline_at(ptr \(emitter.inlineArrayGlobal(FunctionEmitter.inlinePointee(builtin.operands[0]) as! InlineArrayType)), ptr \(operands[0]), i64 \(operands[1]))")
+                return
+            }
+
+            case "inline_append" => {
+                let array = FunctionEmitter.inlinePointee(builtin.operands[1]) as! InlineArrayType
+                let element = builtin.operands[2]
+                var pointer = ""
+                var size = 0
+                if let scalar = InlineLayout.scalar(element.type) {
+                    // A scalar is stored as its bytes: through memory.
+                    pointer = scratch(element.type == SilType.bool ? "i8" : LlvmEmitter.type(element.type))
+                    if element.type == SilType.bool {
+                        let b = fresh()
+                        line("\(b) = zext i1 \(operands[2]) to i8")
+                        line("store i8 \(b), ptr \(pointer), align 1")
+                    } else {
+                        line("store \(LlvmEmitter.type(element.type)) \(operands[2]), ptr \(pointer), align 1")
+                    }
+
+                    size = scalar.width
+                } else {
+                    pointer = inlineBytesOf(element, operands[2])
+                    size = -1
+                }
+
+                // The element's size, and where the array ends, found by the walkers made for these layouts.
+                if size < 0 {
+                    let after = fresh()
+                    let start = fresh()
+                    let end = fresh()
+                    line("\(after) = call ptr \(emitter.skipFunction(array.element as! StructType))(ptr \(pointer))")
+                    line("\(start) = ptrtoint ptr \(pointer) to i64")
+                    line("\(end) = ptrtoint ptr \(after) to i64")
+                    let measured = fresh()
+                    line("\(measured) = sub i64 \(end), \(start)")
+                    let arrayEnd = fresh()
+                    line("\(arrayEnd) = call ptr \(emitter.arraySkipFunction(array))(ptr \(operands[1]))")
+                    siteForRuntime()
+                    line("call void @sable_inline_append_at(ptr \(operands[0]), ptr \(emitter.inlineLayoutGlobal(FunctionEmitter.inlineRoot(builtin.operands[0]))), ptr \(emitter.inlineArrayGlobal(array)), ptr \(operands[1]), ptr \(arrayEnd), ptr \(pointer), i64 \(measured))")
+                } else {
+                    let arrayEnd = fresh()
+                    line("\(arrayEnd) = call ptr \(emitter.arraySkipFunction(array))(ptr \(operands[1]))")
+                    siteForRuntime()
+                    line("call void @sable_inline_append_at(ptr \(operands[0]), ptr \(emitter.inlineLayoutGlobal(FunctionEmitter.inlineRoot(builtin.operands[0]))), ptr \(emitter.inlineArrayGlobal(array)), ptr \(operands[1]), ptr \(arrayEnd), ptr \(pointer), i64 \(size))")
+                }
+
+                return
+            }
+
+            case "inline_assign_string" => {
+                siteForRuntime()
+                line("call void @sable_inline_assign_string(ptr \(operands[0]), ptr \(emitter.inlineLayoutGlobal(FunctionEmitter.inlineRoot(builtin.operands[0]))), ptr \(emitter.inlineArrayGlobal(FunctionEmitter.inlinePointee(builtin.operands[1]) as! InlineArrayType)), ptr \(operands[1]), ptr \(operands[2]))")
+                return
+            }
+
+            case "inline_assign" => {
+                siteForRuntime()
+                line("call void @sable_inline_assign(ptr \(operands[0]), ptr \(emitter.inlineLayoutGlobal(FunctionEmitter.inlineRoot(builtin.operands[0]))), ptr \(emitter.inlineLayoutGlobal(FunctionEmitter.inlinePointee(builtin.operands[1]) as! StructType)), ptr \(operands[1]), ptr \(inlineBytesOf(builtin.operands[2], operands[2])))")
+                return
+            }
+
+            case "inline_ref_get" => {
+                line("\(result()) = call ptr @sable_inline_ref_get(ptr \(operands[0]), i32 \((FunctionEmitter.inlinePointee(builtin.operands[0]) as! RelativeReferenceType).width))")
+                return
+            }
+
+            case "inline_is_null" => {
+                line("\(result()) = icmp eq ptr \(operands[0]), null")
+                return
+            }
+
+            case "inline_ref_set" => {
+                siteForRuntime()
+                line("call void @sable_inline_ref_set(ptr \(operands[0]), ptr \(operands[1]), i32 \((FunctionEmitter.inlinePointee(builtin.operands[1]) as! RelativeReferenceType).width), ptr \(operands[2]))")
+                return
+            }
+
+            case "inline_ref_clear" => {
+                line("store i\((FunctionEmitter.inlinePointee(builtin.operands[0]) as! RelativeReferenceType).width * 8) 0, ptr \(operands[0]), align 1")
+                return
+            }
+
+            case "inline_to_string" => {
+                line("\(result()) = call ptr @sable_inline_to_string(ptr \(emitter.inlineArrayGlobal(FunctionEmitter.inlinePointee(builtin.operands[0]) as! InlineArrayType)), ptr \(operands[0]))")
+                return
+            }
+
+            case "inline_bytes" => {
+                line("\(result()) = call ptr @sable_inline_bytes(ptr \(emitter.inlineLayoutGlobal(FunctionEmitter.inlinePointee(builtin.operands[0]) as! StructType)), ptr \(operands[0]), ptr \(emitter.arrayMetadata(ArrayType(SilType.u8))))")
+                return
+            }
+
+            case "inline_from" => {
+                line("\(result()) = call ptr @sable_inline_from(ptr \(operands[0]))")
+                return
+            }
+
+            case "inline_invalid" => {
+                line("\(result()) = call ptr @sable_inline_invalid(ptr \(emitter.inlineLayoutGlobal(builtin.operands[0].type as! StructType)), ptr \(operands[0]))")
+                return
+            }
+
+            default => { }
+        }
+
+        fatalError("no LLVM lowering for builtin \"\(name)\"")
+    }
+
+    /// A float's or a double's IEEE 754-2019 minimum or maximum on x86-64,
+    /// which has no instruction for it below AVX-512: LLVM 18 tests the
+    /// signs in general registers and branches on them, many times x86's
+    /// own min or max. This is that instruction both ways round, 'minss a,
+    /// b' ('a < b ? a : b') and 'minss b, a', whose results differ only
+    /// where they are zeros of each sign or where one is NaN, which one of
+    /// them then is. Their bits or'd are the minimum: -0 of the zeros, and
+    /// a NaN where either is. The maximum is the or's but for the sign,
+    /// which is the and's: +0 of the zeros, and a NaN still where either is.
+    ///
+    /// Where either is a constant once LLVM has inlined and folded
+    /// ('llvm.is.constant'), the intrinsic is kept: LLVM sees a constant is
+    /// no NaN and no zero, and makes it one instruction, as in a clamp.
+    fn x86Extremum(_ minimum: Bool, _ t: String, _ bitsType: String, _ floatBits: Int, _ a: String, _ b: String, _ result: String) {
+        let isConstant = intrinsic("llvm.is.constant.f\(floatBits)", "i1", [t])
+        let aConstant = fresh()
+        let bConstant = fresh()
+        let constant = fresh()
+        let known = fresh()
+        line("\(aConstant) = call i1 \(isConstant)(\(t) \(a))")
+        line("\(bConstant) = call i1 \(isConstant)(\(t) \(b))")
+        line("\(constant) = or i1 \(aConstant), \(bConstant)")
+        line("\(known) = call \(t) @llvm.\(minimum ? "minimum" : "maximum").f\(floatBits)(\(t) \(a), \(t) \(b))")
+        let compare = minimum ? "olt" : "ogt"
+        let ab = fresh()
+        let ba = fresh()
+        let first = fresh()
+        let second = fresh()
+        let firstBits = fresh()
+        let secondBits = fresh()
+        let either = fresh()
+        line("\(ab) = fcmp \(compare) \(t) \(a), \(b)")
+        line("\(first) = select i1 \(ab), \(t) \(a), \(t) \(b)")
+        line("\(ba) = fcmp \(compare) \(t) \(b), \(a)")
+        line("\(second) = select i1 \(ba), \(t) \(b), \(t) \(a)")
+        line("\(firstBits) = bitcast \(t) \(first) to \(bitsType)")
+        line("\(secondBits) = bitcast \(t) \(second) to \(bitsType)")
+        line("\(either) = or \(bitsType) \(firstBits), \(secondBits)")
+        var bits = either
+        if !minimum {
+            let both = fresh()
+            let sign = fresh()
+            bits = fresh()
+            let magnitude = floatBits == 32 ? "2147483647" : "9223372036854775807"
+            line("\(both) = and \(bitsType) \(firstBits), \(secondBits)")
+            line("\(sign) = or \(bitsType) \(both), \(magnitude)")
+            line("\(bits) = and \(bitsType) \(either), \(sign)")
+        }
+
+        let expanded = fresh()
+        line("\(expanded) = bitcast \(bitsType) \(bits) to \(t)")
+        line("\(result) = select i1 \(constant), \(t) \(known), \(t) \(expanded)")
+    }
+
+    /// The numeric protocols' builtins (SilBuiltins.IsNumericIntrinsic), at
+    /// every width: each an LLVM intrinsic or a few instructions. Also a
+    /// number converted to its own type, which is itself.
+    fn numericIntrinsic(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) -> Bool {
+        let name = builtin.name
+        if (name.hasPrefix("wrap_") || name.hasPrefix("convert_")) && builtin.operands[0].type == builtin.type {
+            names[builtin] = operands[0]
+            return true
+        }
+
+        if !SilBuiltins.isNumericIntrinsic(name) {
+            return false
+        }
+
+        let separator = FunctionEmitter.numericLastIndex('_', name)
+        let op = name.slice(from: 0, to: separator)
+        let typeName = name.slice(from: separator + 1, to: name.count)
+        let type = SilType.numbers.first(where: { $0.description == typeName })!
+        let t = LlvmEmitter.type(type)
+
+        if type == SilType.bf16 {
+            return bf16Intrinsic(op, builtin, operands)
+        }
+
+        if let floatBits = SilType.floatBits(type) {
+            let suffix = "f\(floatBits)"
+            let bitsType = "i\(floatBits)"
+            if (op == "minimum" || op == "maximum") && (floatBits == 32 || floatBits == 64) && emitter.target.triple.hasPrefix("x86_64") {
+                x86Extremum(op == "minimum", t, bitsType, floatBits, operands[0], operands[1], result())
+                return true
+            }
+
+            match op {
+                case "sqrt", "floor", "ceil", "trunc", "round" => {
+                    line("\(result()) = call \(t) @llvm.\(op).\(suffix)(\(t) \(operands[0]))")
+                    return true
+                }
+
+                // To nearest, ties to even: 'nearbyint', which rounds by
+                // the current mode, and Sable never changes it from that.
+                // Not 'roundeven': where the machine has no instruction for
+                // it (x86-64 before SSE4.1) it is a call to C's roundeven,
+                // which Microsoft's C runtime does not have; nearbyint it has.
+                case "round_even" => {
+                    line("\(result()) = call \(t) @llvm.nearbyint.\(suffix)(\(t) \(operands[0]))")
+                    return true
+                }
+
+                case "copysign", "minimum", "maximum" => {
+                    line("\(result()) = call \(t) @llvm.\(op).\(suffix)(\(t) \(operands[0]), \(t) \(operands[1]))")
+                    return true
+                }
+
+                case "fma" => {
+                    line("\(result()) = call \(t) @llvm.fma.\(suffix)(\(t) \(operands[0]), \(t) \(operands[1]), \(t) \(operands[2]))")
+                    return true
+                }
+
+                // libm's, for a double or a float; a half's through the
+                // float it widens to exactly, the remainder exact in either.
+                case "remainder" => {
+                    if floatBits == 64 {
+                        line("\(result()) = call double @remainder(double \(operands[0]), double \(operands[1]))")
+                        return true
+                    }
+
+                    var left = operands[0]
+                    var right = operands[1]
+                    if floatBits == 16 {
+                        left = fresh()
+                        right = fresh()
+                        line("\(left) = fpext half \(operands[0]) to float")
+                        line("\(right) = fpext half \(operands[1]) to float")
+                    }
+
+                    let remainder = floatBits == 16 ? fresh() : result()
+                    line("\(remainder) = call float @remainderf(float \(left), float \(right))")
+                    if floatBits == 16 {
+                        line("\(result()) = fptrunc float \(remainder) to half")
+                    }
+
+                    return true
+                }
+
+                // The power is clamped to what moves any float from its
+                // least to beyond its greatest, so that it fits an i32.
+                //
+                // A half's is scaled as the float it widens to exactly,
+                // then narrowed: LLVM 18 expands a half's ldexp, where the
+                // machine has no half arithmetic (AArch64 without FP16),
+                // into a 16-bit shift of the exponent its instruction
+                // selection cannot select, as it does a half's frexp. The
+                // float's range holds any half scaled into the half's, so
+                // the one rounding is the narrowing's, as the half's own.
+                case "scale" => {
+                    let low = fresh()
+                    let clamped = fresh()
+                    let power = fresh()
+                    line("\(low) = call i64 @llvm.smax.i64(i64 \(operands[1]), i64 -100000)")
+                    line("\(clamped) = call i64 @llvm.smin.i64(i64 \(low), i64 100000)")
+                    line("\(power) = trunc i64 \(clamped) to i32")
+                    if floatBits == 16 {
+                        let wide = fresh()
+                        let scaled = fresh()
+                        line("\(wide) = fpext half \(operands[0]) to float")
+                        line("\(scaled) = call float @llvm.ldexp.f32.i32(float \(wide), i32 \(power))")
+                        line("\(result()) = fptrunc float \(scaled) to half")
+                        return true
+                    }
+
+                    line("\(result()) = call \(t) @llvm.ldexp.\(suffix).i32(\(t) \(operands[0]), i32 \(power))")
+                    return true
+                }
+
+                // frexp's significand is in [0.5, 1); its exponent, one
+                // less, is the one for [1, 2). A zero, an infinity or a
+                // NaN has none: Int.min for a zero and Int.max for the
+                // others, as C's 'ilogb' and .NET's 'ILogB' say.
+                //
+                // A half's is the float's it widens to exactly: LLVM 18
+                // expands a half's frexp, where the machine has no half
+                // arithmetic (AArch64 without FP16), into a 16-bit shift
+                // its instruction selection cannot then select.
+                case "exponent" => {
+                    let parts = fresh()
+                    let exponent = fresh()
+                    let less = fresh()
+                    let wide = fresh()
+                    let magnitude = fresh()
+                    let finite = fresh()
+                    let isZero = fresh()
+                    let unlessZero = fresh()
+                    var frexpType = t
+                    var frexpSuffix = suffix
+                    var frexpOperand = operands[0]
+                    if floatBits == 16 {
+                        frexpOperand = fresh()
+                        frexpType = "float"
+                        frexpSuffix = "f32"
+                        line("\(frexpOperand) = fpext half \(operands[0]) to float")
+                    }
+
+                    line("\(parts) = call { \(frexpType), i32 } @llvm.frexp.\(frexpSuffix).i32(\(frexpType) \(frexpOperand))")
+                    line("\(exponent) = extractvalue { \(frexpType), i32 } \(parts), 1")
+                    line("\(less) = sub i32 \(exponent), 1")
+                    line("\(wide) = sext i32 \(less) to i64")
+                    line("\(magnitude) = call \(t) @llvm.fabs.\(suffix)(\(t) \(operands[0]))")
+                    line("\(finite) = fcmp olt \(t) \(magnitude), \(FunctionEmitter.floatInfinity)")
+                    line("\(isZero) = fcmp oeq \(t) \(magnitude), \(FunctionEmitter.floatZero)")
+                    line("\(unlessZero) = select i1 \(finite), i64 \(wide), i64 \(Int.max)")
+                    line("\(result()) = select i1 \(isZero), i64 \(Int.min), i64 \(unlessZero)")
+                    return true
+                }
+
+                // The next float up: a NaN or +infinity is itself, a zero
+                // of either sign the least positive float, and otherwise
+                // the bits counted one away from zero for a positive
+                // value, one toward it for a negative.
+                case "next_up" => {
+                    let bits = fresh()
+                    let up = fresh()
+                    let down = fresh()
+                    let positive = fresh()
+                    let stepped = fresh()
+                    let isZero = fresh()
+                    let fromZero = fresh()
+                    let isStuck = fresh()
+                    let value = fresh()
+                    line("\(bits) = bitcast \(t) \(operands[0]) to \(bitsType)")
+                    line("\(up) = add \(bitsType) \(bits), 1")
+                    line("\(down) = sub \(bitsType) \(bits), 1")
+                    line("\(positive) = fcmp ogt \(t) \(operands[0]), \(FunctionEmitter.floatZero)")
+                    line("\(stepped) = select i1 \(positive), \(bitsType) \(up), \(bitsType) \(down)")
+                    line("\(isZero) = fcmp oeq \(t) \(operands[0]), \(FunctionEmitter.floatZero)")
+                    line("\(fromZero) = select i1 \(isZero), \(bitsType) 1, \(bitsType) \(stepped)")
+                    line("\(value) = bitcast \(bitsType) \(fromZero) to \(t)")
+                    line("\(isStuck) = fcmp ueq \(t) \(operands[0]), \(FunctionEmitter.floatInfinity)")
+                    line("\(result()) = select i1 \(isStuck), \(t) \(operands[0]), \(t) \(value)")
+                    return true
+                }
+
+                default => { }
+            }
+
+            return false
+        }
+
+        let info = SilType.integerInfo(type)!
+        let bitWidth = info.bits
+        let signed = info.signed
+        let s = signed ? "s" : "u"
+        match op {
+            case "count_leading_zeros", "count_trailing_zeros", "count_ones" => {
+                let intrinsicName = op == "count_leading_zeros" ? "ctlz" : op == "count_trailing_zeros" ? "cttz" : "ctpop"
+                let counted = bitWidth == 64 ? result() : fresh()
+                line(intrinsicName == "ctpop"
+                    ? "\(counted) = call \(t) @llvm.ctpop.\(t)(\(t) \(operands[0]))"
+                    : "\(counted) = call \(t) @llvm.\(intrinsicName).\(t)(\(t) \(operands[0]), i1 false)")
+                if bitWidth != 64 {
+                    line("\(result()) = \(bitWidth < 64 ? "zext" : "trunc") \(t) \(counted) to i64")
+                }
+
+                return true
+            }
+
+            case "byte_swap", "bit_reverse" => {
+                // A byte has nothing to swap with.
+                if op == "byte_swap" && bitWidth == 8 {
+                    names[builtin] = operands[0]
+                    return true
+                }
+
+                line("\(result()) = call \(t) @llvm.\(op == "byte_swap" ? "bswap" : "bitreverse").\(t)(\(t) \(operands[0]))")
+                return true
+            }
+
+            // A funnel shift of the value with itself, which takes the
+            // count modulo the width: the Int's low bits, as the width
+            // is a power of two, whatever its sign.
+            case "rotate_left", "rotate_right" => {
+                var count = operands[1]
+                if bitWidth != 64 {
+                    count = fresh()
+                    line("\(count) = \(bitWidth < 64 ? "trunc" : "zext") i64 \(operands[1]) to \(t)")
+                }
+
+                line("\(result()) = call \(t) @llvm.\(op == "rotate_left" ? "fshl" : "fshr").\(t)(\(t) \(operands[0]), \(t) \(operands[0]), \(t) \(count))")
+                return true
+            }
+
+            case "add_overflow", "sub_overflow", "mul_overflow" => {
+                let pair = fresh()
+                let value = fresh()
+                let overflowed = fresh()
+                line("\(pair) = call { \(t), i1 } \(FunctionEmitter.overflowFunction(s + op.slice(from: 0, to: 3), t))(\(t) \(operands[0]), \(t) \(operands[1]))")
+                line("\(value) = extractvalue { \(t), i1 } \(pair), 0")
+                line("\(overflowed) = extractvalue { \(t), i1 } \(pair), 1")
+                let tuple = builtin.type as! TupleType
+                let layout = LlvmEmitter.layoutOf(tuple)
+                let first = fresh()
+                line("\(first) = insertvalue \(LlvmEmitter.type(tuple)) \(layout.explicit ? "zeroinitializer" : "poison"), \(t) \(value), \(layout.slots[0])")
+                line("\(result()) = insertvalue \(LlvmEmitter.type(tuple)) \(first), i1 \(overflowed), \(layout.slots[1])")
+                return true
+            }
+
+            case "add_saturating", "sub_saturating" => {
+                line("\(result()) = call \(t) @llvm.\(s)\(op.slice(from: 0, to: 3)).sat.\(t)(\(t) \(operands[0]), \(t) \(operands[1]))")
+                return true
+            }
+
+            // The product at twice the width, shifted down by one.
+            case "mul_high" => {
+                let wide = "i\(bitWidth * 2)"
+                let left = fresh()
+                let right = fresh()
+                let product = fresh()
+                let high = fresh()
+                let extend = signed ? "sext" : "zext"
+                line("\(left) = \(extend) \(t) \(operands[0]) to \(wide)")
+                line("\(right) = \(extend) \(t) \(operands[1]) to \(wide)")
+                line("\(product) = mul \(wide) \(left), \(right)")
+                line("\(high) = \(signed ? "ashr" : "lshr") \(wide) \(product), \(bitWidth)")
+                line("\(result()) = trunc \(wide) \(high) to \(t)")
+                return true
+            }
+
+            default => { }
+        }
+
+        return false
+    }
+
+    /// The sized integers and F32 (Int and F64 have their own cases):
+    /// arithmetic that traps on overflow, as Int's does, comparisons by
+    /// signedness, and conversions between any two numeric types that trap
+    /// when the value does not fit.
+    fn numeric(_ builtin: BuiltinInst, _ operands: String[>..], _ makeResult: () -> String) -> Bool {
+        let name = builtin.name
+        if name.hasPrefix("convert_") {
+            if name == "convert_Int_F64" || name == "convert_F64_Int" {
+                return false
+            }
+
+            convert(builtin.operands[0].type, builtin.type, operands[0], makeResult())
+            return true
+        }
+
+        if name.hasPrefix("wrap_") {
+            wrap(builtin.operands[0].type, builtin.type, operands[0], makeResult())
+            return true
+        }
+
+        // overflow-checks = false: LLVM's own arithmetic, which wraps.
+        if name.hasPrefix(SilBuiltins.wrappingPrefix) {
+            let wt = LlvmEmitter.type(builtin.type)
+            let wresult = makeResult()
+            let arithmetic = name.slice(from: SilBuiltins.wrappingPrefix.count, to: FunctionEmitter.numericLastIndex('_', name))
+            match arithmetic {
+                case "neg" => line("\(wresult) = sub \(wt) 0, \(operands[0])")
+
+                case "abs" => {
+                    let negated = fresh()
+                    let negative = fresh()
+                    line("\(negated) = sub \(wt) 0, \(operands[0])")
+                    line("\(negative) = icmp slt \(wt) \(operands[0]), 0")
+                    line("\(wresult) = select i1 \(negative), \(wt) \(negated), \(wt) \(operands[0])")
+                }
+
+                default => line("\(wresult) = \(arithmetic)\(builtin.noOverflow ? " nsw" : "") \(wt) \(operands[0]), \(operands[1])")
+            }
+
+            return true
+        }
+
+        let separator = FunctionEmitter.numericLastIndex('_', name)
+        if separator < 0 {
+            return false
+        }
+
+        let op = name.slice(from: 0, to: separator)
+        let typeName = name.slice(from: separator + 1, to: name.count)
+        guard let type = SilType.numbers.first(where: { $0.description == typeName }) else {
+            return false
+        }
+
+        if type == SilType.int || type == SilType.f64 {
+            return false
+        }
+
+        let t = LlvmEmitter.type(type)
+        let result = makeResult()
+
+        // A BF16 is computed as the float it widens to exactly and
+        // narrowed back, as the interpreter computes it: a float has room
+        // enough that the two roundings never disagree.
+        if type == SilType.bf16 {
+            match op {
+                case "add", "sub", "mul", "div", "rem", "min", "max" => {
+                    let a = bf16ToFloat(operands[0])
+                    let b = bf16ToFloat(operands[1])
+                    let computed = fresh()
+                    line(op == "min" || op == "max"
+                        ? "\(computed) = call float @llvm.\(op == "min" ? "minnum" : "maxnum").f32(float \(a), float \(b))"
+                        : "\(computed) = f\(op) float \(a), \(b)")
+                    floatToBf16(computed, result)
+                    return true
+                }
+
+                case "neg", "abs" => {
+                    let a = bf16ToFloat(operands[0])
+                    let computed = fresh()
+                    line(op == "neg" ? "\(computed) = fneg float \(a)" : "\(computed) = call float @llvm.fabs.f32(float \(a))")
+                    floatToBf16(computed, result)
+                    return true
+                }
+
+                case "print", "string_from" => {
+                    let a = bf16ToFloat(operands[0])
+                    line(op == "print"
+                        ? "call void @sable_print_bf16(float \(a))"
+                        : "\(result) = call ptr @sable_string_from_bf16(float \(a))")
+                    return true
+                }
+
+                default => { }
+            }
+
+            if op.hasPrefix("cmp_") {
+                let a = bf16ToFloat(operands[0])
+                let b = bf16ToFloat(operands[1])
+                let predicate = FunctionEmitter.floatPredicate(op.slice(from: 4, to: op.count))
+                line("\(result) = fcmp \(predicate) float \(a), \(b)")
+                return true
+            }
+
+            return false
+        }
+
+        if let floatBits = SilType.floatBits(type) {
+            let suffix = "f\(floatBits)"
+            match op {
+                case "add", "sub", "mul", "div", "rem" => {
+                    line("\(result) = f\(op)\(builtin.reassociate ? " reassoc" : "") \(t) \(operands[0]), \(operands[1])")
+                    return true
+                }
+
+                case "neg" => {
+                    line("\(result) = fneg \(t) \(operands[0])")
+                    return true
+                }
+
+                case "abs" => {
+                    line("\(result) = call \(t) @llvm.fabs.\(suffix)(\(t) \(operands[0]))")
+                    return true
+                }
+
+                case "min", "max" => {
+                    line("\(result) = call \(t) @llvm.\(op == "min" ? "minnum" : "maxnum").\(suffix)(\(t) \(operands[0]), \(t) \(operands[1]))")
+                    return true
+                }
+
+                // The runtime takes an F16 as the float it widens to
+                // exactly, and writes the digits an F16 needs.
+                case "print", "string_from" => {
+                    var value = operands[0]
+                    if type == SilType.f16 {
+                        value = fresh()
+                        line("\(value) = fpext half \(operands[0]) to float")
+                    }
+
+                    line(op == "print"
+                        ? "call void @sable_print_\(suffix)(float \(value))"
+                        : "\(result) = call ptr @sable_string_from_\(suffix)(float \(value))")
+                    return true
+                }
+
+                default => { }
+            }
+
+            if op.hasPrefix("cmp_") {
+                let predicate = FunctionEmitter.floatPredicate(op.slice(from: 4, to: op.count))
+                line("\(result) = fcmp \(predicate) \(t) \(operands[0]), \(operands[1])")
+                return true
+            }
+
+            return false
+        }
+
+        let info = SilType.integerInfo(type)!
+        let bits = info.bits
+        let signed = info.signed
+        let s = signed ? "s" : "u"
+        let min = signed ? -(BigInt(1) << (bits - 1)) : BigInt(0)
+        match op {
+            case "add", "sub", "mul" => {
+                checked(s + op, t, operands[0], operands[1], result)
+                return true
+            }
+
+            case "neg" => {
+                checked("\(s)sub", t, "0", operands[0], result)
+                return true
+            }
+
+            case "div", "rem" => {
+                // [in_bounds]: the divisor was checked before the loop, neither 0 nor -1 (VersionLoops).
+                if builtin.inBounds {
+                    line("\(result) = \(s)\(op) \(t) \(operands[0]), \(operands[1])")
+                    return true
+                }
+
+                let zero = fresh()
+                line("\(zero) = icmp eq \(t) \(operands[1]), 0")
+                trapIf(zero, "division by zero")
+                if signed {
+                    let isMin = fresh()
+                    let isMinusOne = fresh()
+                    let both = fresh()
+                    line("\(isMin) = icmp eq \(t) \(operands[0]), \(min)")
+                    line("\(isMinusOne) = icmp eq \(t) \(operands[1]), -1")
+                    line("\(both) = and i1 \(isMin), \(isMinusOne)")
+                    trapIf(both, "integer overflow")
+                }
+
+                line("\(result) = \(s)\(op) \(t) \(operands[0]), \(operands[1])")
+                return true
+            }
+
+            case "shl", "shr" => {
+                let outside = fresh()
+                line("\(outside) = icmp uge \(t) \(operands[1]), \(bits)")
+                trapIf(outside, "shift out of range")
+                let instruction = op == "shl" ? "shl" : signed ? "ashr" : "lshr"
+                line("\(result) = \(instruction) \(t) \(operands[0]), \(operands[1])")
+                return true
+            }
+
+            case "and", "or", "xor" => {
+                line("\(result) = \(op) \(t) \(operands[0]), \(operands[1])")
+                return true
+            }
+
+            case "not" => {
+                line("\(result) = xor \(t) \(operands[0]), -1")
+                return true
+            }
+
+            case "abs" => {
+                let isMin = fresh()
+                line("\(isMin) = icmp eq \(t) \(operands[0]), \(min)")
+                trapIf(isMin, "integer overflow")
+                let negated = fresh()
+                let negative = fresh()
+                line("\(negated) = sub \(t) 0, \(operands[0])")
+                line("\(negative) = icmp slt \(t) \(operands[0]), 0")
+                line("\(result) = select i1 \(negative), \(t) \(negated), \(t) \(operands[0])")
+                return true
+            }
+
+            case "min", "max" => {
+                let less = fresh()
+                line("\(less) = icmp \(s)lt \(t) \(operands[0]), \(operands[1])")
+                let whenLess = op == "min" ? operands[0] : operands[1]
+                let otherwise = op == "min" ? operands[1] : operands[0]
+                line("\(result) = select i1 \(less), \(t) \(whenLess), \(t) \(otherwise)")
+                return true
+            }
+
+            case "print", "string_from" => {
+                // 128 bits go to the runtime as two halves, low first.
+                if bits == 128 {
+                    let low = fresh()
+                    let shifted = fresh()
+                    let high = fresh()
+                    line("\(low) = trunc i128 \(operands[0]) to i64")
+                    line("\(shifted) = lshr i128 \(operands[0]), 64")
+                    line("\(high) = trunc i128 \(shifted) to i64")
+                    let function = "\(op == "print" ? "sable_print" : "sable_string_from")_\(signed ? "i128" : "u128")"
+                    line(op == "print"
+                        ? "call void @\(function)(i64 \(low), i64 \(high))"
+                        : "\(result) = call ptr @\(function)(i64 \(low), i64 \(high))")
+                    return true
+                }
+
+                let wide = widen(t, bits, signed, operands[0])
+                let unsignedWide = !signed && bits == 64
+                if op == "print" {
+                    line("call void @sable_print_\(unsignedWide ? "uint" : "int")(i64 \(wide))")
+                } else {
+                    line("\(result) = call ptr @sable_string_from_\(unsignedWide ? "uint" : "int")(i64 \(wide))")
+                }
+
+                return true
+            }
+
+            default => { }
+        }
+
+        if op.hasPrefix("cmp_") {
+            let relation = op.slice(from: 4, to: op.count)
+            let predicate = relation == "eq" || relation == "ne" ? relation : s + relation
+            line("\(result) = icmp \(predicate) \(t) \(operands[0]), \(operands[1])")
+            return true
+        }
+
+        return false
+    }
+
+    /// A float comparison's predicate, by the relation in its builtin's name.
+    static fn floatPredicate(_ relation: String) -> String {
+        match relation {
+            case "eq" => return "oeq"
+            case "ne" => return "une"
+            case "lt" => return "olt"
+            case "le" => return "ole"
+            case "gt" => return "ogt"
+            default   => return "oge"
+        }
+    }
+
+    fn widen(_ t: String, _ bits: Int, _ signed: Bool, _ value: String) -> String {
+        if bits == 64 {
+            return value
+        }
+
+        let wide = fresh()
+        line("\(wide) = \(signed ? "sext" : "zext") \(t) \(value) to i64")
+        return wide
+    }
+
+    /// The function a checked operation calls: LLVM's intrinsic, except a
+    /// signed I128 multiply, which LLVM lowers to compiler-rt's
+    /// '__muloti4', a function libgcc on AArch64 Linux does not have; it
+    /// calls 'sable_smul_overflow_i128', defined in every module over an
+    /// unsigned multiply of the sizes, which LLVM writes out. (Not a
+    /// multiply checked by a division back: LLVM sees what that is, and
+    /// calls '__muloti4' for it.)
+    static fn overflowFunction(_ intrinsic: String, _ t: String) -> String =>
+        intrinsic == "smul" && t == "i128" ? "@sable_smul_overflow_i128" : "@llvm.\(intrinsic).with.overflow.\(t)"
+
+    /// Checked arithmetic at any width.
+    fn checked(_ intrinsic: String, _ t: String, _ left: String, _ right: String, _ result: String) {
+        let pair = fresh()
+        let overflowed = fresh()
+        line("\(pair) = call { \(t), i1 } \(FunctionEmitter.overflowFunction(intrinsic, t))(\(t) \(left), \(t) \(right))")
+        line("\(overflowed) = extractvalue { \(t), i1 } \(pair), 1")
+        trapIf(overflowed, "integer overflow")
+        line("\(result) = extractvalue { \(t), i1 } \(pair), 0")
+    }
+
+    /// A numeric conversion: trapping when the value does not fit the target.
+    fn convert(_ from: SilType, _ to: SilType, _ value: String, _ result: String) {
+        let fromType = LlvmEmitter.type(from)
+        let toType = LlvmEmitter.type(to)
+        let fromInteger = SilType.integerInfo(from)
+        let toInteger = SilType.integerInfo(to)
+
+        // A BF16 is converted as the double it widens to exactly, and
+        // to one through a double, rounded once from there (an integer
+        // past a double's 53 bits rounded twice, as the interpreter does):
+        // nothing is asked of the machine's bfloat but the conversions.
+        if from == SilType.bf16 && to != SilType.bf16 {
+            if to == SilType.f64 {
+                line("\(result) = fpext float \(bf16ToFloat(value)) to double")
+                return
+            }
+
+            let wide = bf16ToDouble(value)
+            convert(SilType.f64, to, wide, result)
+            return
+        }
+
+        if to == SilType.bf16 && from != SilType.bf16 {
+            var wide = value
+            if from != SilType.f64 {
+                wide = fresh()
+                convert(from, SilType.f64, value, wide)
+            }
+
+            doubleToBf16(wide, result)
+            return
+        }
+
+        if let source = fromInteger, let target = toInteger {
+            // Through i129, which holds every value of every type here,
+            // a U128's as well as an I128's.
+            let wide = fresh()
+            line("\(wide) = \(source.signed ? "sext" : "zext") \(fromType) \(value) to i129")
+            let (low, high) = FunctionEmitter.bounds(target.bits, target.signed)
+            let under = fresh()
+            let over = fresh()
+            let outside = fresh()
+            line("\(under) = icmp slt i129 \(wide), \(low)")
+            line("\(over) = icmp sgt i129 \(wide), \(high)")
+            line("\(outside) = or i1 \(under), \(over)")
+            trapIf(outside, "\(from.description) does not fit in \(to.description)")
+            line("\(result) = trunc i129 \(wide) to \(toType)")
+            return
+        }
+
+        // A 128-bit integer to a half is a call to compiler-rt's
+        // '__floattihf', which not every C library has. An F16 overflows
+        // past 65520, so a value of up to 2^17 either way goes through an
+        // i32 and a float, both exact, and is rounded once; any other is
+        // as far past the F16's greatest value, an infinity of its sign.
+        if let source = fromInteger, source.bits == 128, to == SilType.f16 {
+            let signedWide = source.signed
+            let small = fresh()
+            let narrow = fresh()
+            let asFloat = fresh()
+            let rounded = fresh()
+            let negative = fresh()
+            let infinite = fresh()
+            if signedWide {
+                let biased = fresh()
+                line("\(biased) = add i128 \(value), 131072")
+                line("\(small) = icmp ule i128 \(biased), 262144")
+            } else {
+                line("\(small) = icmp ule i128 \(value), 131072")
+            }
+
+            line("\(narrow) = trunc i128 \(value) to i32")
+            line("\(asFloat) = \(signedWide ? "sitofp" : "uitofp") i32 \(narrow) to float")
+            line("\(rounded) = fptrunc float \(asFloat) to half")
+            line("\(negative) = icmp slt i128 \(value), 0")
+            line("\(infinite) = select i1 \(signedWide ? negative : "false"), half 0xHFC00, half 0xH7C00")
+            line("\(result) = select i1 \(small), half \(rounded), half \(infinite)")
+            return
+        }
+
+        if let source = fromInteger, toInteger == none {
+            line("\(result) = \(source.signed ? "sitofp" : "uitofp") \(fromType) \(value) to \(toType)")
+            return
+        }
+
+        if fromInteger == none, let target = toInteger {
+            // Out of range, or NaN, has no integer; fptosi would give poison.
+            let (low, high) = FunctionEmitter.bounds(target.bits, target.signed)
+            let lowFloat = FunctionEmitter.floatBound(low, from)
+            let highFloat = FunctionEmitter.floatBound(high + BigInt(1), from)
+            let aboveLow = fresh()
+            let belowHigh = fresh()
+            let inside = fresh()
+            let outside = fresh()
+            line("\(aboveLow) = fcmp oge \(fromType) \(value), \(lowFloat)")
+            line("\(belowHigh) = fcmp olt \(fromType) \(value), \(highFloat)")
+            line("\(inside) = and i1 \(aboveLow), \(belowHigh)")
+            line("\(outside) = xor i1 \(inside), true")
+            trapIf(outside, "\(from.description) does not fit in \(to.description)")
+            line("\(result) = \(target.signed ? "fptosi" : "fptoui") \(fromType) \(value) to \(toType)")
+            return
+        }
+
+        line("\(result) = \(SilType.floatBits(from)! < SilType.floatBits(to)! ? "fpext" : "fptrunc") \(fromType) \(value) to \(toType)")
+    }
+
+    /// 'unchecked as': an integer keeps its low bits, extended by its own
+    /// sign when it widens; a float to an integer goes toward zero and
+    /// saturates at the target's bounds, NaN giving zero. The other
+    /// conversions cannot fail, and are the checked ones.
+    fn wrap(_ from: SilType, _ to: SilType, _ given: String, _ result: String) {
+        var value = given
+        let fromType = LlvmEmitter.type(from)
+        let toType = LlvmEmitter.type(to)
+        let fromInteger = SilType.integerInfo(from)
+        let toInteger = SilType.integerInfo(to)
+
+        // A BF16 is converted as the double it widens to exactly, and
+        // to one through a double, rounded once from there (an integer
+        // past a double's 53 bits rounded twice, as the interpreter does):
+        // nothing is asked of the machine's bfloat but the conversions.
+        if from == SilType.bf16 && to != SilType.bf16 {
+            if to == SilType.f64 {
+                line("\(result) = fpext float \(bf16ToFloat(value)) to double")
+                return
+            }
+
+            let wide = bf16ToDouble(value)
+            wrap(SilType.f64, to, wide, result)
+            return
+        }
+
+        if to == SilType.bf16 && from != SilType.bf16 {
+            var wide = value
+            if from != SilType.f64 {
+                wide = fresh()
+                wrap(from, SilType.f64, value, wide)
+            }
+
+            doubleToBf16(wide, result)
+            return
+        }
+
+        if let source = fromInteger, let target = toInteger {
+            let op = target.bits < source.bits ? "trunc" : target.bits > source.bits ? (source.signed ? "sext" : "zext") : "bitcast"
+            line("\(result) = \(op) \(fromType) \(value) to \(toType)")
+            return
+        }
+
+        if fromInteger == none, let target = toInteger {
+            // LLVM's saturating conversion, which is this: one instruction
+            // where the machine's saturates so (AArch64's fcvtzs), and
+            // elsewhere the compares it would be written with. A half is
+            // widened first, exactly, as a vector of them is.
+            var source = from
+            if from == SilType.f16 {
+                source = SilType.f32
+                let widened = fresh()
+                line("\(widened) = fpext half \(value) to float")
+                value = widened
+            }
+
+            let sourceType = LlvmEmitter.type(source)
+            let callee = intrinsic("llvm.\(target.signed ? "fptosi" : "fptoui").sat.i\(target.bits).\(FunctionEmitter.elementSuffix(source))", toType, [sourceType])
+            line("\(result) = call \(toType) \(callee)(\(sourceType) \(value))")
+            return
+        }
+
+        convert(from, to, value, result)
+    }
+
+    static fn bounds(_ bits: Int, _ signed: Bool) -> (low: BigInt, high: BigInt) {
+        let one = BigInt(1)
+        if signed {
+            return (low: -(one << (bits - 1)), high: (one << (bits - 1)) - one)
+        }
+
+        return (low: BigInt(0), high: (one << bits) - one)
+    }
+
+    /// A double's IEEE bits as LLVM writes a float constant: '0x' and 16
+    /// upper-case hexadecimal digits.
+    static fn hex(_ value: F64) -> String {
+        let digits: Char[>..] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+        let bits = value.bits
+        var text = "0x"
+        var shift = 60
+        while shift >= 0 {
+            text += "\(digits[Int.truncating((bits >> U64(shift)) & 15)])"
+            shift -= 4
+        }
+
+        return text
+    }
+
+    /// An integer bound, a power of two, as a constant of the float type
+    /// compared with it: an infinity of its sign where the type cannot
+    /// reach it (an F16 past 65504, an F32 at 2^128), which compares with
+    /// every finite value of the type as the bound would.
+    static var floatZero: String => FunctionEmitter.hex(0.0)
+
+    static var floatInfinity: String => FunctionEmitter.hex(F64.infinity)
+
+    static fn floatBound(_ bound: BigInt, _ type: SilType) -> String {
+        let value = F64.converting(bound)
+        let largest: F64 = type == SilType.f16 ? 65504.0 : type == SilType.f32 ? 3.4028234663852886e38 : F64.greatestFiniteMagnitude
+        let magnitude = value < 0.0 ? -value : value
+        return FunctionEmitter.hex(magnitude > largest ? value < 0.0 ? -F64.infinity : F64.infinity : value)
+    }
+
+    /// An array's count, read through 'headed': the empty array's, null, is
+    /// its constant header's 0, which LLVM folds where it knows the array is
+    /// empty. Every count of an array — a test's, a write's, an append's, a
+    /// pop's — is read in these words, so that LLVM reads it once and knows
+    /// an index a probe checked is in range for the write after it (#366).
+    fn count(_ array: String) -> String => countOf(headed(array))
+
+    /// The count in the header 'headed' gave, frozen: a plain load would be
+    /// merged with a load on another arm — the inline count of 'if spilled
+    /// { heap.count } else { inline.count }' — into one load through a
+    /// select of the two addresses, which reads from memory a count LLVM
+    /// knew on that arm (small-vec, #366). A freeze costs no instruction
+    /// and is the same value for every read of the same count.
+    fn countOf(_ headed: String) -> String {
+        let field = fresh()
+        let stored = fresh()
+        let count = fresh()
+        line("\(field) = getelementptr inbounds %SableArrayHeader, ptr \(headed), i32 0, i32 1")
+        line("\(stored) = load i64, ptr \(field), !tbaa \(LlvmEmitter.tbaaHeader)")
+        line("\(count) = freeze i64 \(stored)")
+        return count
+    }
+
+    /// An array's header to read, without a branch: its own, or for the
+    /// empty array, which is null, a constant one whose count, capacity and
+    /// strong count are 0 — which no fast path takes. The same words
+    /// wherever an array is asked of, so that LLVM reads a count once for a
+    /// test and a change of it (#179).
+    fn headed(_ array: String) -> String {
+        let isNull = fresh()
+        let safe = fresh()
+        line("\(isNull) = icmp eq ptr \(array), null")
+        line("\(safe) = select i1 \(isNull), ptr @sable_empty_array_count, ptr \(array)")
+        return safe
+    }
+
+    /// Room for one more element: in place when the array is the only
+    /// reference to a buffer with room left, through the runtime — which
+    /// copies or grows it — otherwise.
+    fn appendSlot(_ slot: String, _ arrayType: ArrayType) -> String => appendSlot(slot, arrayType, none, none)
+
+    /// The same, with what 'place' does with the room done on each path,
+    /// and 'afterGrowing' after it on the runtime's: the room is then not
+    /// returned.
+    fn appendSlot(_ slot: String, _ arrayType: ArrayType, _ place: ((String) -> ())?, _ afterGrowing: (() -> ())?) -> String {
+        let loaded = fresh()
+        line("\(loaded) = load ptr, ptr \(slot), !tbaa \(LlvmEmitter.tbaaReference)")
+        let fast = newLabel("append")
+        let slow = newLabel("grow")
+        let done = newLabel("appended")
+
+        // The empty array, null, is the runtime's, by a branch LLVM folds
+        // where it knows the array (a new one, empty, appended to at
+        // once: shapes, date-time) and weighted 1 in 11, so that the
+        // append to an array that has elements stays the straight path
+        // (stack). A heavier weight, 1 in 1001, laid out text-search's
+        // split worse (+0.47%); none at all, small-vec's appends (#366).
+        let isNull = fresh()
+        let check = newLabel("room")
+        line("\(isNull) = icmp eq ptr \(loaded), null")
+        line("br i1 \(isNull), label %\(slow), label %\(check), !prof !{!\"branch_weights\", i32 1, i32 10}")
+        continueAt(check)
+
+        // The count read as every count is (Count), through the header Headed gives, which LLVM folds to the array's own here.
+        let array = headed(loaded)
+        let count = countOf(array)
+        let countField = fresh()
+        let capacityField = fresh()
+        let capacity = fresh()
+        let strongField = fresh()
+        let room = fresh()
+        line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 1")
+        line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 2")
+        line("\(capacity) = load i64, ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmEmitter.lengthFacts)")
+        line("\(room) = icmp ult i64 \(count), \(capacity)")
+        line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(array), i32 0, i32 1")
+        branchIfSole(room, strongField, fast, slow, false)
+
+        continueAt(fast)
+        let elementsField = fresh()
+        let elements = fresh()
+        let direct = fresh()
+        let grown = fresh()
+        line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 3")
+        line("\(elements) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
+        line("\(direct) = \(elementAt(arrayType.element, elements, count))")
+        line("\(grown) = add nuw i64 \(count), 1")
+        line("store i64 \(grown), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
+        if let placeAt = place {
+            placeAt(direct)
+        }
+
+        line("br label %\(done)")
+
+        continueAt(slow)
+        let called = fresh()
+        line("\(called) = call ptr @sable_array_append_slot(ptr \(slot), ptr \(arrayMetadataOf(arrayType)))")
+        if let placeAt = place {
+            placeAt(called)
+        }
+
+        if let grew = afterGrowing {
+            grew()
+        }
+
+        line("br label %\(done)")
+
+        continueAt(done)
+        if place != none {
+            return ""
+        }
+
+        let element = fresh()
+        line("\(element) = phi ptr [ \(direct), %\(fast) ], [ \(called), %\(slow) ]")
+        return element
+    }
+
+    /// The last element, moved out, for 'removeLast': the count lowered in
+    /// place when the array is the only reference to a buffer that is not
+    /// empty, through the runtime — which copies it, or traps — otherwise.
+    /// A stack's pop is then a few instructions, as an append is.
+    fn lastSlot(_ slot: String, _ arrayType: ArrayType, share: (() -> ())? = none) -> String {
+        let loaded = fresh()
+        line("\(loaded) = load ptr, ptr \(slot), !tbaa \(LlvmEmitter.tbaaReference)")
+        let fast = newLabel("pop")
+        let slow = newLabel("popslow")
+        let done = newLabel("popped")
+
+        // The empty array's constant header holds none: the runtime's, which traps.
+        let array = headed(loaded)
+        let count = countOf(array)
+        let countField = fresh()
+        let strongField = fresh()
+        let nonEmpty = fresh()
+        line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 1")
+        line("\(nonEmpty) = icmp sgt i64 \(count), 0")
+        line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(array), i32 0, i32 1")
+        branchIfSole(nonEmpty, strongField, fast, slow, false)
+
+        continueAt(fast)
+        let elementsField = fresh()
+        let elements = fresh()
+        let lowered = fresh()
+        let direct = fresh()
+        line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 3")
+        line("\(elements) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
+        line("\(lowered) = sub nsw i64 \(count), 1")
+        line("store i64 \(lowered), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
+        line("\(direct) = \(elementAt(arrayType.element, elements, lowered))")
+        line("br label %\(done)")
+
+        continueAt(slow)
+        let called = fresh()
+        siteForRuntime()
+        line("\(called) = call ptr @sable_array_remove_last(ptr \(slot), ptr \(arrayMetadataOf(arrayType)))")
+        if let shared = share {
+            shared()
+        }
+
+        let from = currentLabel
+        line("br label %\(done)")
+
+        continueAt(done)
+        let element = fresh()
+        line("\(element) = phi ptr [ \(direct), %\(fast) ], [ \(called), %\(from) ]")
+        return element
+    }
+
+    /// A buffer retained, unless it is an array literal's, which is immortal and is never counted.
+    fn retainBuffer(_ buffer: String) {
+        if !buffer.hasPrefix("@.array.") {
+            line("call void @sable_retain(ptr \(buffer))")
+        }
+    }
+
+    /// Part of a slice: 0 its buffer, 1 where its run starts, 2 its count.
+    fn slicePart(_ slice: String, _ type: SliceType, _ part: Int) -> String {
+        let value = fresh()
+        line("\(value) = extractvalue \(LlvmEmitter.type(type)) \(slice), \(part)")
+        return value
+    }
+
+    /// A slice of its parts.
+    fn makeSlice(_ type: SliceType, _ buffer: String, _ start: String, _ count: String) -> String {
+        let llvmType = LlvmEmitter.type(type)
+        let withBuffer = fresh()
+        let withStart = fresh()
+        let whole = fresh()
+        line("\(withBuffer) = insertvalue \(llvmType) undef, ptr \(buffer), 0")
+        line("\(withStart) = insertvalue \(llvmType) \(withBuffer), i64 \(start), 1")
+        line("\(whole) = insertvalue \(llvmType) \(withStart), i64 \(count), 2")
+        return whole
+    }
+
+    /// A slice's element's address, the index checked against the slice's
+    /// count — not its buffer's — inline, with no call. A slice with
+    /// elements has a buffer.
+    fn sliceElement(_ slice: String, _ index: String, _ type: SliceType, check: Bool = true, elements: Int = 1) -> String {
+        let buffer = slicePart(slice, type, 0)
+        let start = slicePart(slice, type, 1)
+        if check {
+            indexTraps(index, slicePart(slice, type, 2), elements)
+        }
+
+        let elementsField = fresh()
+        let first = fresh()
+        let position = fresh()
+        let element = fresh()
+        line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(buffer), i32 0, i32 3")
+        line("\(first) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
+        line("\(position) = add i64 \(start), \(index)")
+        line("\(element) = \(elementAt(type.element, first, position))")
+        return element
+    }
+
+    /// A slice's element's address to write: the runtime makes the slice
+    /// the only reference to its run first, and checks the index.
+    fn vectorOperands(_ x: String, _ y: String, _ type: SliceType) -> String =>
+        "ptr \(slicePart(x, type, 0)), i64 \(slicePart(x, type, 1)), i64 \(slicePart(x, type, 2)), ptr \(slicePart(y, type, 0)), i64 \(slicePart(y, type, 1))"
+
+    fn sliceMutableElement(_ slot: String, _ index: String, _ type: SliceType) -> String {
+        let element = fresh()
+        siteForRuntime()
+        line("\(element) = call ptr @sable_slice_mutable_element(ptr \(slot), ptr \(arrayMetadataOf(ArrayType(type.element))), i64 \(index))")
+        return element
+    }
+
+    /// An array's place made the only reference to its buffer, the check
+    /// inline — the empty array, or an array of its own kind whose buffer
+    /// has one reference, is unique already — and the call only for the
+    /// rest: a shared buffer, which it copies, or a mapped file's bytes,
+    /// which are never the array's.
+    fn makeUnique(_ slot: String, _ arrayType: ArrayType) {
+        let metadata = arrayMetadataOf(arrayType)
+        let array = fresh()
+        let isNull = fresh()
+        line("\(array) = load ptr, ptr \(slot), !tbaa \(LlvmEmitter.tbaaReference)")
+        line("\(isNull) = icmp eq ptr \(array), null")
+        let check = newLabel("shared")
+        let copy = newLabel("copy")
+        let done = newLabel("unique")
+        line("br i1 \(isNull), label %\(done), label %\(check)")
+        continueAt(check)
+        let typeField = fresh()
+        let type = fresh()
+        let strongField = fresh()
+        let own = fresh()
+        line("\(typeField) = getelementptr inbounds %SableObjectHeader, ptr \(array), i32 0, i32 0")
+        line("\(type) = load ptr, ptr \(typeField), !tbaa \(LlvmEmitter.tbaaHeader)")
+        line("\(own) = icmp eq ptr \(type), \(metadata)")
+        line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(array), i32 0, i32 1")
+        branchIfSole(own, strongField, done, copy, false)
+        continueAt(copy)
+        line("call void @sable_array_make_unique(ptr \(slot), ptr \(metadata))")
+        line("br label %\(done)")
+        continueAt(done)
+    }
+
+    /// An element's address, its index checked against the count — inline, with no call.
+    fn inlineElement(_ array: String, _ index: String, _ elementType: SilType, check: Bool = true, elements: Int = 1) -> String {
+        // An index proved in range is not checked again: an array with an
+        // element in range is not the empty one, null.
+        if check {
+            indexTraps(index, count(array), elements)
+        }
+
+        let elementsField = fresh()
+        let first = fresh()
+        let element = fresh()
+        line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 3")
+        line("\(first) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
+        line("\(element) = \(elementAt(elementType, first, index))")
+        return element
+    }
+
+    /// An element's address to write: in place when the array is the only
+    /// reference to its buffer and the index is in range, the runtime's
+    /// copy-on-write otherwise. The count is read as 'array_count' reads it
+    /// ('count'), through the empty array's constant header, whose strong
+    /// count of 0 no fast path takes, so that LLVM reads it once for a probe
+    /// and the write after it, and knows the probe's index is in range.
+    fn mutableElement(_ slot: String, _ index: String, _ arrayType: ArrayType, share: (() -> ())? = none) -> String {
+        let loaded = fresh()
+        line("\(loaded) = load ptr, ptr \(slot), !tbaa \(LlvmEmitter.tbaaReference)")
+        let fast = newLabel("inplace")
+        let slow = newLabel("cow")
+        let done = newLabel("element")
+        let array = headed(loaded)
+        let count = countOf(array)
+        let strongField = fresh()
+        let inRange = fresh()
+        line("\(inRange) = icmp ult i64 \(index), \(count)")
+        line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(array), i32 0, i32 1")
+        branchIfSole(inRange, strongField, fast, slow, true)
+
+        continueAt(fast)
+        let elementsField = fresh()
+        let elements = fresh()
+        let direct = fresh()
+        line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 3")
+        line("\(elements) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
+        line("\(direct) = \(elementAt(arrayType.element, elements, index))")
+        line("br label %\(done)")
+
+        continueAt(slow)
+        let copied = fresh()
+        siteForRuntime()
+        line("\(copied) = call ptr @sable_array_mutable_element(ptr \(slot), ptr \(arrayMetadataOf(arrayType)), i64 \(index))")
+        if let shared = share {
+            shared()
+        }
+
+        let from = currentLabel
+        line("br label %\(done)")
+
+        continueAt(done)
+        let element = fresh()
+        line("\(element) = phi ptr [ \(direct), %\(fast) ], [ \(copied), %\(from) ]")
+        return element
+    }
+
+    /// Checked arithmetic: the intrinsic, then a trap on its overflow flag.
+    fn overflowing(_ intrinsic: String, _ left: String, _ right: String, _ result: String) {
+        let pair = fresh()
+        let overflowed = fresh()
+        line("\(pair) = call { i64, i1 } @llvm.\(intrinsic).with.overflow.i64(i64 \(left), i64 \(right))")
+        line("\(overflowed) = extractvalue { i64, i1 } \(pair), 1")
+        trapIf(overflowed, "integer overflow")
+        line("\(result) = extractvalue { i64, i1 } \(pair), 0")
+    }
+}

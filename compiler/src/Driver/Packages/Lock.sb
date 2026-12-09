@@ -1,0 +1,143 @@
+module Main
+
+// src/Sable.Driver/Packages/Lock.cs: 'sable.lock', the exact version of
+// every package a workspace uses, and each registry package's checksum.
+// Written deterministically — sorted, nothing that depends on the machine
+// or the time — so the same resolution always writes the same bytes.
+
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+/// One package a lock file pins.
+struct LockedPackage {
+    let name: String
+    let version: SemVersion
+
+    /// "registry"; "path+<dir>" relative to the workspace root; or
+    /// "git+<url>[?tag=…|?branch=…|?rev=…]#<commit>".
+    let source: String
+
+    /// For a registry package, the sha256 of its archive.
+    let checksum: String?
+
+    /// The packages it depends on, as "name version".
+    let dependencies: String[>..]
+
+    var isRegistry: Bool => source == "registry"
+}
+
+final class LockFile {
+    static var formatVersion: Int => 1
+
+    let packages: LockedPackage[>..]
+
+    init(_ given: LockedPackage[>..]) {
+        // By name, then version, stably, as LINQ's OrderBy and ThenBy are.
+        var sorted: LockedPackage[>..] = []
+        for pkg in given {
+            var at = sorted.count
+            while at > 0 && LockFile.after(sorted[at - 1], pkg) {
+                at -= 1
+            }
+
+            sorted.insert(pkg, at: at)
+        }
+
+        packages = sorted
+    }
+
+    static fn after(_ a: LockedPackage, _ b: LockedPackage) -> Bool {
+        if a.name != b.name {
+            return a.name > b.name
+        }
+
+        return a.version.compare(b.version) > 0
+    }
+
+    fn find(_ name: String) -> LockedPackage? => packages.first(where: { $0.name == name })
+
+    fn write() -> String {
+        let builder = TextBuilder()
+        builder.append("# sable.lock: written by sable, to be read by sable. Do not edit it by hand.\n")
+        builder.append("version = \(LockFile.formatVersion)\n")
+        for pkg in packages {
+            builder.append("\n[[package]]\n")
+            builder.append("name = \(TomlText.quote(pkg.name))\n")
+            builder.append("version = \(TomlText.quote(pkg.version.description))\n")
+            builder.append("source = \(TomlText.quote(pkg.source))\n")
+            if let checksum = pkg.checksum {
+                builder.append("checksum = \(TomlText.quote(checksum))\n")
+            }
+
+            if !pkg.dependencies.isEmpty {
+                builder.append("dependencies = [\n")
+                var dependencies = pkg.dependencies
+                dependencies.sort()
+                for dependency in dependencies {
+                    builder.append("    \(TomlText.quote(dependency)),\n")
+                }
+
+                builder.append("]\n")
+            }
+        }
+
+        return builder.build()
+    }
+
+    /// The lock file 'text' says; or that it cannot be read.
+    static fn parse(_ text: String, _ file: String = "sable.lock") throws(PackageError) -> LockFile {
+        var root = TomlValue.table(TomlPosition(line: 1, column: 1))
+        do {
+            root = try Toml.parse(text, file)
+        } catch {
+            throw PackageError("the lock file is damaged: \(error.message)")
+        }
+
+        guard let version = root.get("version"), version.isInteger && version.integer == LockFile.formatVersion else {
+            throw PackageError("\(file): a lock file of a format this sable does not read; delete it and build again")
+        }
+
+        var packages: LockedPackage[>..] = []
+        if let array = root.get("package"), array.isArray && array.isArrayOfTables {
+            for table in array.items {
+                let name = try LockFile.required(table, "name", file)
+                let versionText = try LockFile.required(table, "version", file)
+                let source = try LockFile.required(table, "source", file)
+                let (parsed, problem) = SemVersion.parse(versionText)
+                guard let packageVersion = parsed else {
+                    throw PackageError("\(file): the lock file is damaged: \(problem)")
+                }
+
+                var dependencies: String[>..] = []
+                if let listed = table.get("dependencies"), listed.isArray {
+                    for item in listed.items {
+                        if item.isString {
+                            dependencies.append(item.text)
+                        }
+                    }
+                }
+
+                packages.append(LockedPackage(name: name, version: packageVersion, source: source, checksum: table.string("checksum"), dependencies: dependencies))
+            }
+        }
+
+        return LockFile(packages)
+    }
+
+    static fn required(_ table: TomlValue, _ key: String, _ file: String) throws(PackageError) -> String {
+        guard let value = table.string(key) else {
+            throw PackageError("\(file):\(table.position.line): a locked package needs '\(key)'")
+        }
+
+        return value
+    }
+
+    static fn load(_ path: String) throws(PackageError) -> LockFile? {
+        if !File.exists(path) {
+            return none
+        }
+
+        return try LockFile.parse(Library.source(path), path)
+    }
+}

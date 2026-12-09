@@ -1,0 +1,470 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Unspecialised.cs:3046-3385: reabstraction — a
+// closure given where the generic convention is wanted, and the conversion
+// thunk under it — error erasers, and describers. The fields of this part
+// are SilGen's (SilGen.sb).
+//
+// A reabstraction thunk is named for the first 16 hexadecimal digits of the
+// SHA-256 of its pair, as the C#'s Convert.ToHexStringLower gives them:
+// Sable.Crypto's Sha256 writes its digest so.
+//
+// ConvertError and AnyErrorType (SilGen.cs:2937, 3284) are called as the C#
+// calls them: they are SilGenErrors.sb's.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Crypto
+import Sable.Syntax
+
+extension SilGen {
+    // -----------------------------------------------------------------------
+    // Reabstraction: a closure given where the generic convention is wanted
+    // -----------------------------------------------------------------------
+
+    /// A thunk that calls a closure of one convention as one of another
+    /// wants to be called (#297): a function of a type parameter's values,
+    /// called in the generic convention — each such value the address of its
+    /// caller's storage, a result of one written where the caller says —
+    /// over a closure of the types the code that made it knows, '(Int) ->
+    /// Int', or of another function's type parameters. Its context holds
+    /// the closure. None for a pair it cannot convert.
+    fn reabstraction(_ source: ThickFunctionType, _ target: ThickFunctionType) -> (thunk: String, context: ClassType)? {
+        let key = "\(source.description) as \(target.description)"
+        if let known = reabstractions[key] {
+            return known
+        }
+
+        if unreabstractable.contains(key) {
+            return none
+        }
+
+        let made = SilGen.reabstract(silModule, source, target)
+        if let thunk = made {
+            reabstractions[key] = thunk
+        } else {
+            _ = unreabstractable.insert(key)
+        }
+
+        return made
+    }
+
+    /// The thunk of a pair ('reabstraction'), made in the module unless it
+    /// has it.
+    static fn reabstract(_ silModule: SilModule, _ source: ThickFunctionType, _ target: ThickFunctionType) -> (thunk: String, context: ClassType)? {
+        // Named for the pair, so that every unit that makes one makes the
+        // same.
+        let pair = "\(source.description) as \(target.description)"
+        let digest = "\(Sha256.hash(utf8: pair))"
+        let name = "$reabstract$\(String(digest.prefix(16)))"
+        if silModule.find(name) != none, let context = silModule.findType("\(name)$context") as? ClassType {
+            return (thunk: name, context: context)
+        }
+
+        return SilGen.makeReabstraction(silModule, source.signature, target.signature, name, source)
+    }
+
+    static fn makeReabstraction(_ silModule: SilModule, _ source: FunctionType, _ target: FunctionType, _ name: String, _ closure: ThickFunctionType) -> (thunk: String, context: ClassType)? {
+        let context = ClassType("\(name)$context")
+        context.fields.append((name: "function", type: closure as SilType))
+        let made = SilGen.makeConversion(silModule, source, target, name, ThickFunctionType(target).implementation, 1, { entry, _ in
+            let holder = entry.append(UncheckedRefCastInst(entry.arguments[entry.arguments.count - 1], context))
+            let function: SilValue = entry.append(LoadBorrowInst(entry.append(RefElementAddrInst(holder, 0))))
+            return (function: function, before: [], after: [])
+        }, selfless: true)
+
+        if made == none {
+            return none
+        }
+
+        _ = silModule.addType(context)
+        return (thunk: name, context: context)
+    }
+
+    /// A function that converts: of the type 'whole', which is 'target''s
+    /// parameters after its self (unless 'selfless') and before 'hidden'
+    /// more, it calls what 'callee' says, of 'source''s type between what it
+    /// passes before and after, with each argument, the result and the error
+    /// as that has them. None when one cannot be.
+    static fn makeConversion(
+        _ silModule: SilModule, _ source: FunctionType, _ target: FunctionType, _ name: String, _ whole: FunctionType, _ hidden: Int,
+        _ callee: (SilBlock, SilValue) -> (function: SilValue, before: SilValue[>..], after: SilValue[>..])?, selfless: Bool = false
+    ) -> String? {
+        // A result written where the caller says, on either side: the last
+        // parameter. After it, where an error goes that is thrown as its
+        // address.
+        fn writesError(_ type: FunctionType) -> Bool {
+            guard let error = type.thrown as? AddressType, let last = type.parameters.last else {
+                return false
+            }
+
+            return last == error
+        }
+
+        fn writesResult(_ type: FunctionType) -> Bool {
+            if type.result != SilType.unit {
+                return false
+            }
+
+            var candidate: SilType? = none
+            if writesError(type) {
+                if type.parameters.count >= 2 {
+                    candidate = type.parameters[type.parameters.count - 2]
+                }
+            } else {
+                candidate = type.parameters.last
+            }
+
+            guard let written = candidate as? AddressType else {
+                return false
+            }
+
+            return SilType.isIndirect(written.pointee)
+        }
+
+        let outError = writesError(target)
+        let inError = writesError(source)
+        let own = target.parameters.count - (outError ? 1 : 0)
+        let taken = source.parameters.count - (inError ? 1 : 0)
+        let outResult = writesResult(target) && own == taken + 1
+        let inResult = !outResult && writesResult(source) && taken == own + 1
+
+        // One that throws a type parameter's error, called where it is
+        // 'Never' ('throws(E)' with E = Never, which the type has as not
+        // throwing): it cannot throw, and its error has nowhere to go.
+        var never = false
+        if let thrown = source.thrown, SilType.mentionsOpaque(thrown), target.thrown == none {
+            never = true
+        }
+
+        var sameThrown = source.thrown == none && target.thrown == none
+        if let left = source.thrown, let right = target.thrown {
+            sameThrown = left == right
+        }
+
+        if own - (outResult ? 1 : 0) != taken - (inResult ? 1 : 0) || target.isAsync != source.isAsync
+            || source.thrown != none && !sameThrown && !never && (target.thrown == none || !outError && !inError) {
+            return none
+        }
+
+        let thunk = SilFunction(name, whole)
+        let entry = thunk.addBlock()
+        for parameter in whole.parameters {
+            _ = entry.addArgument(parameter)
+        }
+
+        var given: SilValue[>..] = []
+        var at = selfless ? 0 : 1
+        while at < entry.arguments.count - hidden {
+            given.append(entry.arguments[at])
+            at += 1
+        }
+
+        guard let called = callee(entry, entry.arguments[0]) else {
+            return none
+        }
+
+        let function = called.function
+        let before = called.before
+        let after = called.after
+
+        // Each argument as the closure takes it: where the caller holds it,
+        // seen as the type it is.
+        var arguments: SilValue[>..] = []
+        var ends: SilValue[>..] = []
+        var slots: AllocStackInst[>..] = []
+        fn slot(_ held: SilType, _ unmanaged: Bool) -> AllocStackInst {
+            let made = AllocStackInst(held)
+            made.block = entry
+            made.unmanaged = unmanaged
+            entry.instructions.insert(made, at: slots.count)
+            slots.append(made)
+            return made
+        }
+
+        var i = 0
+        while i < taken - (inResult ? 1 : 0) {
+            let wanted = source.parameters[i]
+            let value = given[i]
+            i += 1
+            if wanted == value.type {
+                arguments.append(value)
+            } else if value.type is AddressType && wanted is AddressType && (SilType.mentionsOpaque(value.type) || SilType.mentionsOpaque(wanted)) {
+                arguments.append(entry.append(BuiltinInst("opaque_cast", wanted, [value])))
+            } else if SilType.sameErasingOpaque(value.type, wanted) || SilType.isIndirect(value.type) && SilType.isIndirect(wanted)
+                || !SilType.isIndirect(value.type) && !SilType.isIndirect(wanted) && !(value.type is ThickFunctionType) && SilType.sameErasingOpaque(value.type, wanted, opaqueOnly: true) {
+                // The last: an array or a slice of them, a generic type that
+                // holds them behind a reference — the same bits.
+                arguments.append(entry.append(BuiltinInst("opaque_borrow_as", wanted, [value])))
+            } else if SilType.isIndirect(wanted) && !(value.type is AddressType) && !SilType.isIndirect(value.type) {
+                // A value the caller passes as it is, where the closure takes
+                // it by address: in a slot that holds it unowned.
+                let held = slot(value.type, true)
+                _ = entry.append(StoreInst(value, held, .Assign))
+                let lent = entry.append(LoadBorrowInst(entry.append(BuiltinInst("opaque_cast", SilType.address(wanted), [held]))))
+                arguments.append(lent)
+                ends.append(lent)
+            } else if SilType.isIndirect(value.type) && !(wanted is AddressType) && !(wanted is ThickFunctionType) {
+                let address = entry.append(BuiltinInst("opaque_address", SilType.address(wanted), [value]))
+                if wanted.isTrivial {
+                    arguments.append(entry.append(LoadInst(address, .Trivial)))
+                } else {
+                    let borrowed = entry.append(LoadBorrowInst(address))
+                    arguments.append(borrowed)
+                    ends.append(borrowed)
+                }
+            } else {
+                return none
+            }
+        }
+
+        let resultType = source.result
+        var made: AllocStackInst? = none
+        if inResult {
+            let resultSlot = slot(target.result, false)
+            made = resultSlot
+            arguments.append(entry.append(BuiltinInst("opaque_cast", source.parameters[taken - 1], [resultSlot])))
+        }
+
+        // Where the closure writes its error: where this one's caller says,
+        // or a slot it is taken from.
+        var failure: AllocStackInst? = none
+        if inError {
+            var errorAt: SilValue
+            if outError {
+                errorAt = given[own]
+            } else {
+                let errorSlot = slot(target.thrown ?? SilType.unit, false)
+                failure = errorSlot
+                errorAt = errorSlot
+            }
+
+            let last = source.parameters[source.parameters.count - 1]
+            if errorAt.type == last {
+                arguments.append(errorAt)
+            } else {
+                arguments.append(entry.append(BuiltinInst("opaque_cast", last, [errorAt])))
+            }
+        }
+
+        fn free(_ block: SilBlock) {
+            var j = slots.count - 1
+            while j >= 0 {
+                _ = block.append(DeallocStackInst(slots[j]))
+                j -= 1
+            }
+        }
+
+        fn finish(_ block: SilBlock, _ produced: SilValue?) {
+            var result = produced
+            var j = ends.count - 1
+            while j >= 0 {
+                _ = block.append(EndBorrowInst(ends[j]))
+                j -= 1
+            }
+
+            if function is LoadBorrowInst {
+                _ = block.append(EndBorrowInst(function))
+            }
+
+            if outResult && resultType != SilType.unit, let written = result {
+                let into = given[own - 1]
+                var stored: SilValue = into
+                if (into.type as! AddressType).pointee != resultType {
+                    stored = block.append(BuiltinInst("opaque_cast", SilType.address(resultType), [into]))
+                }
+
+                _ = block.append(StoreInst(written, stored, .Init))
+                result = none
+            }
+
+            if let resultSlot = made {
+                result = block.append(LoadInst(resultSlot, target.result.isTrivial ? LoadKind.Trivial : LoadKind.Take))
+            }
+
+            if !outResult, let value = result, value.type != target.result {
+                result = block.append(BuiltinInst("opaque_take_as", target.result, [value]))
+            }
+
+            free(block)
+            _ = block.append(ReturnInst(outResult || target.result == SilType.unit ? none : result))
+        }
+
+        if !outResult && !inResult && resultType != target.result && !SilType.sameErasingOpaque(resultType, target.result)
+            && (SilType.isIndirect(resultType) || SilType.isIndirect(target.result) || resultType is ThickFunctionType
+                || !SilType.sameErasingOpaque(resultType, target.result, opaqueOnly: true)) {
+            return none
+        }
+
+        if outResult && SilType.isIndirect(resultType) {
+            return none
+        }
+
+        var all: SilValue[>..] = before
+        all.append(contentsOf: arguments)
+        all.append(contentsOf: after)
+        if let thrownType = source.thrown {
+            let normal = thunk.addBlock()
+            var result: SilValue? = none
+            if resultType != SilType.unit {
+                result = normal.addArgument(resultType)
+            }
+
+            let failed = thunk.addBlock()
+            let error = failed.addArgument(thrownType)
+            _ = entry.append(TryApplyInst(function, resultType, all, normal, failed))
+            finish(normal, result)
+            var j = ends.count - 1
+            while j >= 0 {
+                _ = failed.append(EndBorrowInst(ends[j]))
+                j -= 1
+            }
+
+            if function is LoadBorrowInst {
+                _ = failed.append(EndBorrowInst(function))
+            }
+
+            if never {
+                free(failed)
+                _ = failed.append(UnreachableInst())
+            } else {
+                var raised: SilValue = error
+                if outError {
+                    if !inError {
+                        _ = failed.append(StoreInst(error, failed.append(BuiltinInst("opaque_cast", SilType.address(error.type), [given[own]])), .Init))
+                    }
+
+                    raised = given[own]
+                } else if let errorSlot = failure {
+                    raised = failed.append(LoadInst(errorSlot, errorSlot.elementType.isTrivial ? LoadKind.Trivial : LoadKind.Take))
+                }
+
+                free(failed)
+                _ = failed.append(ThrowInst(raised))
+            }
+        } else {
+            let applied = entry.append(ApplyInst(function, resultType, all))
+            var result: SilValue? = none
+            if resultType != SilType.unit {
+                result = applied
+            }
+
+            finish(entry, result)
+        }
+
+        _ = silModule.add(thunk)
+        return name
+    }
+
+    // -----------------------------------------------------------------------
+    // Error erasers: an error unspecialised code knows by its metadata, as
+    // 'any Error'
+    // -----------------------------------------------------------------------
+
+    /// Boxes an error of a type unspecialised code is given as 'any Error',
+    /// as code that knows the type does ('opaque_erase_error'): a function
+    /// given where the value is and its metadata, which copies it into its
+    /// type's box. Made where the type is known, with the type's table of
+    /// its conformance to Error.
+    fn errorEraser(_ value: SilType) {
+        if SilType.mentionsOpaque(value) || silModule.errorErasers[value.description] != none {
+            return
+        }
+
+        let anyError = anyErrorType()
+        let name = "$erase$\(SilGen.sanitise(value.description))"
+        let opaque = OpaqueType("E")
+        let parameters: SilType[>..] = [opaque, SilType.metadata]
+        let function = SilFunction(name, FunctionType(parameters, anyError))
+        function.parameterNames.append("$error")
+        function.parameterNames.append("$metadata.E")
+        var block = function.addBlock()
+        let given = block.addArgument(opaque)
+        _ = block.addArgument(SilType.metadata)
+        let address = block.append(BuiltinInst("opaque_address", SilType.address(value), [given]))
+        let copy = block.append(LoadInst(address, value.isTrivial ? LoadKind.Trivial : LoadKind.Copy))
+        guard let boxed = convertError(function, &block, copy, anyError) else {
+            return
+        }
+
+        _ = block.append(ReturnInst(boxed))
+        _ = silModule.add(function)
+        silModule.errorErasers[value.description] = (type: value, function: name)
+    }
+
+    // -----------------------------------------------------------------------
+    // Describers: what '"\(x)"' writes for a value of a type parameter's type
+    // -----------------------------------------------------------------------
+
+    /// Writes out a value of a type unspecialised code is given, as an
+    /// interpolation in code that knows the type would ('generic_describe'):
+    /// a function given the value and its metadata. Made the first time code
+    /// that knows the type hands its metadata to unspecialised code: 'value'
+    /// is the type of that metadata, which the describer is found by — a
+    /// '@flags' enum's its own ('metadataType').
+    fn describer(_ type: TypeSymbol, _ value: SilType, _ at: SyntaxNode, debug: Bool = false) {
+        guard let print = printSymbol(), !print.declarations.isEmpty, let source = sourceOf(print.declarations[0]) else {
+            return
+        }
+
+        let syntax = print.declarations[0]
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        map[print.typeParameters[0]] = type
+        let substitution = TypeSubstitution(map)
+        let parameters: SilType[>..] = [OpaqueType(print.typeParameters[0].name), SilType.metadata]
+        let describerType = FunctionType(parameters, SilType.string)
+        var opaqueParameters = Set<ParameterSymbol>()
+        _ = opaqueParameters.insert(print.parameters[0])
+
+        // And, for code that writes one out with '?', what writes it as
+        // '"\(x:?)"' would.
+        if debug && debugDescribed.insert(value) {
+            let debugName = "$debugdescribe$\(SilGen.sanitise(value.description))"
+            let made = SilFunction(debugName, describerType)
+            made.sourceFile = source.fileName
+            made.line = source.text.linePosition(syntax.span.start).line
+            let debugLowering = FunctionLowering(self, print, made, source.text, substitution)
+            debugLowering.bridged = Bridge(false, opaqueParameters, false, describes: at, debug: true)
+            diagnosticBag.suppress()
+            debugLowering.lower(BoundBlock(syntax, [], []))
+            diagnosticBag.unsuppress()
+            if !debugLowering.failed {
+                made.removeUnreachableBlocks()
+                _ = silModule.add(made)
+                silModule.debugDescribers[value.description] = (type: value, function: debugName)
+            }
+        }
+
+        if !described.insert(value) {
+            return
+        }
+
+        let name = "$describe$\(SilGen.sanitise(value.description))"
+        let function = SilFunction(name, describerType)
+        function.sourceFile = source.fileName
+        function.line = source.text.linePosition(syntax.span.start).line
+        let lowering = FunctionLowering(self, print, function, source.text, substitution)
+        lowering.bridged = Bridge(false, opaqueParameters, false, describes: at)
+        diagnosticBag.suppress()
+        lowering.lower(BoundBlock(syntax, [], []))
+        diagnosticBag.unsuppress()
+        if lowering.failed {
+            return
+        }
+
+        function.removeUnreachableBlocks()
+        _ = silModule.add(function)
+        silModule.describers[value.description] = (type: value, function: name)
+    }
+
+    /// What '?' in a hole says, and nothing else: '"\(x:?)"'.
+    static var debugFormat: FormatSpecifier {
+        get {
+            var format = FormatSpecifier()
+            format.kind = "Debug"
+            format.kindLetter = '?'
+            return format
+        }
+    }
+}

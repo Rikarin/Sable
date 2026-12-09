@@ -1,0 +1,925 @@
+//@ env: SABLE_CHECK_LEAKS=1
+//=== interpreted
+//@ nightly: the suite interpreted
+//@ run: interpret --steps 700000000
+//@ timeout: 900
+// The interpreter, which runs the portable code, with every check of the
+// program but the kernels' (too slow to interpret); the native cases below
+// print the same and then the kernels' hash.
+module C
+import Sable.Crypto
+
+fn message(_ count: Int) -> U8[>..] {
+    var bytes: U8[>..] = []
+    var i = 0
+    while i < count {
+        bytes.append(U8((i * 7 + 3) & 0xFF))
+        i += 1
+    }
+    return bytes
+}
+
+// EveryWayOfHashingGivesWhatDotNetDoes: .NET's digests, in the .out.
+fn hashes() {
+    for length in [0, 1, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129, 300, 511, 512, 640, 1000] {
+        print("\(Sha256.hash(message(length)))")
+        print("\(Sha384.hash(message(length)))")
+        print("\(Sha512.hash(message(length)))")
+        print("\(Insecure.Md5.hash(message(length)))")
+        print("\(Insecure.Sha1.hash(message(length)))")
+    }
+}
+
+// TheSpongesAndTheBlakesGiveTheirStandardsVectors: FIPS 202's, SP 800-185's,
+// RFC 7693's and BLAKE3's.
+fn sponges() {
+    print("\(Sha3_256.hash(utf8: "abc"))")
+    print("\(Sha3_512.hash(utf8: "abc"))")
+    print("\(Digest(Shake128.hash(utf8: "abc", count: 10)))")
+    var key: U8[>..] = []
+    var i = 0x40
+    while i < 0x60 {
+        key.append(U8(i))
+        i += 1
+    }
+    print("\(Kmac128.authenticationCode(for: [0, 1, 2, 3], using: SymmetricKey(key)))")
+    print("\(Blake2b.hash(utf8: "abc"))")
+    print("\(Blake3.hash(utf8: "abc"))")
+}
+
+// CodesAndDerivedKeysAreWhatDotNetGives.
+fn codes() {
+    print("\(Hmac<Sha256>.authenticationCode(for: message(100), using: SymmetricKey(message(70))))")
+    print("\(Hmac<Sha512>.authenticationCode(for: message(100), using: SymmetricKey(message(130))))")
+    print("\(Digest((try! Hkdf<Sha256>.deriveKey(from: SymmetricKey(message(20)), salt: message(5), info: message(6), byteCount: 70)).bytes()))")
+    print("\(Digest((try! Pbkdf2<Sha256>.deriveKey(from: SymmetricKey(message(9)), salt: message(16), iterations: 5, byteCount: 40)).bytes()))")
+    print("\(Digest((try! Pbkdf2<Sha512>.deriveKey(from: SymmetricKey(message(9)), salt: message(16), iterations: 5, byteCount: 40)).bytes()))")
+}
+
+// Argon2idAndScryptGiveTheirStandardsVectors: RFC 9106's case, and RFC 7914's smallest.
+fn derived() {
+    let argon2 = try! Argon2id(memoryKiB: 32, iterations: 3, parallelism: 4)
+    let key = try! argon2.deriveKey(
+        from: SymmetricKey(U8[>..](repeating: 1, count: 32)),
+        salt: U8[>..](repeating: 2, count: 16),
+        byteCount: 32,
+        secret: SymmetricKey(U8[>..](repeating: 3, count: 8)),
+        associatedData: U8[>..](repeating: 4, count: 12)
+    )
+    print("\(Digest(key.bytes()))")
+    let scrypt = try! Scrypt(cost: 16, blockSize: 1, parallelism: 1)
+    print("\(Digest((try! scrypt.deriveKey(from: SymmetricKey([]), salt: [], byteCount: 64)).bytes()))")
+}
+
+// RandomBytesAndZeroedOnesAreTheArraysOwn.
+fn random() {
+    var bytes = SecureRandom.bytes(1000)
+    let before = bytes
+    SecureRandom.fill(&bytes)
+    let differs = bytes != before
+    let count = bytes.count
+    secureZero(&bytes)
+    var part = message(4)
+    secureZero(&part[1..<3])
+    print("\(count) \(differs) \(bytes[0] | bytes[999]) \(part[1] | part[2]) \(part[0])")
+}
+
+// CiphersGiveWhatDotNetDoes.
+fn ciphers() {
+    let gcm = try! AesGcm(key: SymmetricKey(message(32)))
+    let chaCha = try! ChaCha20Poly1305(key: SymmetricKey(message(32)))
+    let cbc = try! Hazmat.AesCbc(key: SymmetricKey(message(24)))
+    let ecb = try! Hazmat.AesEcb(key: SymmetricKey(message(24)))
+    let cfb = try! Hazmat.AesCfb(key: SymmetricKey(message(16)), feedback: .Byte)
+    for length in [0, 1, 15, 16, 17, 64, 127, 128, 129, 191, 192, 193, 256, 300] {
+        let text = message(length)
+        let box = try! gcm.seal(text, nonce: message(12), associatedData: message(length % 37))
+        assert((try! gcm.open(box, associatedData: message(length % 37))) == text)
+        print("\(Digest(box.combined))")
+        let other = try! chaCha.seal(text, nonce: message(12), associatedData: message(length % 37))
+        assert((try! chaCha.open(other, associatedData: message(length % 37))) == text)
+        print("\(Digest(other.combined))")
+        print("\(Digest(try! cbc.encrypt(text, iv: message(16))))")
+        print("\(Digest(try! ecb.encrypt(text, padding: .Pkcs7)))")
+        print("\(Digest(try! cfb.encrypt(text, iv: message(16))))")
+        assert((try! cfb.decrypt(try! cfb.encrypt(text, iv: message(16)), iv: message(16))) == text)
+        assert((try! cbc.decrypt(try! cbc.encrypt(text, iv: message(16)), iv: message(16))) == text)
+    }
+}
+
+// ASignatureIsCheckedTheSameInterpreted: a signature .NET made (RSA, 1024 bits,
+// PKCS #1 v1.5 of SHA-256), and the same with a bit changed.
+fn signature() {
+    let key = try! RsaPublicKey(modulus: [199, 135, 202, 241, 110, 29, 36, 55, 181, 60, 124, 245, 17, 48, 46, 135, 203, 176, 78, 67, 32, 208, 188, 127, 187, 236, 41, 174, 38, 57, 76, 244, 128, 10, 142, 8, 13, 16, 119, 162, 15, 178, 167, 114, 120, 38, 14, 248, 201, 25, 82, 38, 164, 225, 177, 30, 183, 29, 123, 47, 161, 47, 147, 31, 82, 89, 135, 246, 143, 252, 39, 115, 168, 176, 121, 132, 53, 208, 91, 55, 178, 42, 121, 236, 108, 169, 188, 214, 74, 43, 39, 51, 95, 23, 81, 28, 254, 95, 26, 55, 244, 113, 220, 80, 27, 7, 100, 84, 90, 19, 211, 129, 165, 72, 145, 211, 239, 116, 91, 30, 206, 101, 246, 136, 236, 35, 178, 193], exponent: 65537)
+    var signature: U8[>..] = [47, 193, 99, 185, 246, 78, 202, 187, 54, 183, 80, 92, 92, 222, 86, 245, 31, 139, 119, 132, 184, 87, 145, 83, 49, 234, 74, 150, 254, 233, 240, 62, 32, 158, 230, 212, 136, 0, 43, 242, 71, 148, 91, 21, 13, 60, 147, 230, 129, 90, 228, 153, 145, 88, 130, 125, 123, 251, 211, 87, 168, 219, 18, 181, 199, 15, 125, 180, 209, 46, 250, 105, 109, 237, 92, 147, 230, 144, 193, 164, 148, 194, 16, 84, 160, 185, 61, 72, 242, 46, 82, 129, 172, 0, 118, 74, 64, 190, 150, 225, 239, 81, 165, 115, 125, 94, 138, 10, 177, 184, 93, 174, 12, 110, 143, 201, 23, 227, 38, 10, 197, 102, 183, 98, 102, 85, 7, 73]
+    print(key.isValid(signature, for: message(50), padding: .Pkcs1(.Sha256)))
+    signature[50] = signature[50] ^ 1
+    print(key.isValid(signature, for: message(50), padding: .Pkcs1(.Sha256)))
+}
+
+@main
+fn main() {
+    hashes()
+    sponges()
+    codes()
+    derived()
+    random()
+    ciphers()
+    signature()
+}
+//=== native
+//@ run: run
+module C
+import Sable.Crypto
+
+fn message(_ count: Int) -> U8[>..] {
+    var bytes: U8[>..] = []
+    var i = 0
+    while i < count {
+        bytes.append(U8((i * 7 + 3) & 0xFF))
+        i += 1
+    }
+    return bytes
+}
+
+// EveryWayOfHashingGivesWhatDotNetDoes: .NET's digests, in the .out.
+fn hashes() {
+    for length in [0, 1, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129, 300, 511, 512, 640, 1000] {
+        print("\(Sha256.hash(message(length)))")
+        print("\(Sha384.hash(message(length)))")
+        print("\(Sha512.hash(message(length)))")
+        print("\(Insecure.Md5.hash(message(length)))")
+        print("\(Insecure.Sha1.hash(message(length)))")
+    }
+}
+
+// TheSpongesAndTheBlakesGiveTheirStandardsVectors: FIPS 202's, SP 800-185's,
+// RFC 7693's and BLAKE3's.
+fn sponges() {
+    print("\(Sha3_256.hash(utf8: "abc"))")
+    print("\(Sha3_512.hash(utf8: "abc"))")
+    print("\(Digest(Shake128.hash(utf8: "abc", count: 10)))")
+    var key: U8[>..] = []
+    var i = 0x40
+    while i < 0x60 {
+        key.append(U8(i))
+        i += 1
+    }
+    print("\(Kmac128.authenticationCode(for: [0, 1, 2, 3], using: SymmetricKey(key)))")
+    print("\(Blake2b.hash(utf8: "abc"))")
+    print("\(Blake3.hash(utf8: "abc"))")
+}
+
+// CodesAndDerivedKeysAreWhatDotNetGives.
+fn codes() {
+    print("\(Hmac<Sha256>.authenticationCode(for: message(100), using: SymmetricKey(message(70))))")
+    print("\(Hmac<Sha512>.authenticationCode(for: message(100), using: SymmetricKey(message(130))))")
+    print("\(Digest((try! Hkdf<Sha256>.deriveKey(from: SymmetricKey(message(20)), salt: message(5), info: message(6), byteCount: 70)).bytes()))")
+    print("\(Digest((try! Pbkdf2<Sha256>.deriveKey(from: SymmetricKey(message(9)), salt: message(16), iterations: 5, byteCount: 40)).bytes()))")
+    print("\(Digest((try! Pbkdf2<Sha512>.deriveKey(from: SymmetricKey(message(9)), salt: message(16), iterations: 5, byteCount: 40)).bytes()))")
+}
+
+// Argon2idAndScryptGiveTheirStandardsVectors: RFC 9106's case, and RFC 7914's smallest.
+fn derived() {
+    let argon2 = try! Argon2id(memoryKiB: 32, iterations: 3, parallelism: 4)
+    let key = try! argon2.deriveKey(
+        from: SymmetricKey(U8[>..](repeating: 1, count: 32)),
+        salt: U8[>..](repeating: 2, count: 16),
+        byteCount: 32,
+        secret: SymmetricKey(U8[>..](repeating: 3, count: 8)),
+        associatedData: U8[>..](repeating: 4, count: 12)
+    )
+    print("\(Digest(key.bytes()))")
+    let scrypt = try! Scrypt(cost: 16, blockSize: 1, parallelism: 1)
+    print("\(Digest((try! scrypt.deriveKey(from: SymmetricKey([]), salt: [], byteCount: 64)).bytes()))")
+}
+
+// RandomBytesAndZeroedOnesAreTheArraysOwn.
+fn random() {
+    var bytes = SecureRandom.bytes(1000)
+    let before = bytes
+    SecureRandom.fill(&bytes)
+    let differs = bytes != before
+    let count = bytes.count
+    secureZero(&bytes)
+    var part = message(4)
+    secureZero(&part[1..<3])
+    print("\(count) \(differs) \(bytes[0] | bytes[999]) \(part[1] | part[2]) \(part[0])")
+}
+
+// CiphersGiveWhatDotNetDoes.
+fn ciphers() {
+    let gcm = try! AesGcm(key: SymmetricKey(message(32)))
+    let chaCha = try! ChaCha20Poly1305(key: SymmetricKey(message(32)))
+    let cbc = try! Hazmat.AesCbc(key: SymmetricKey(message(24)))
+    let ecb = try! Hazmat.AesEcb(key: SymmetricKey(message(24)))
+    let cfb = try! Hazmat.AesCfb(key: SymmetricKey(message(16)), feedback: .Byte)
+    for length in [0, 1, 15, 16, 17, 64, 127, 128, 129, 191, 192, 193, 256, 300] {
+        let text = message(length)
+        let box = try! gcm.seal(text, nonce: message(12), associatedData: message(length % 37))
+        assert((try! gcm.open(box, associatedData: message(length % 37))) == text)
+        print("\(Digest(box.combined))")
+        let other = try! chaCha.seal(text, nonce: message(12), associatedData: message(length % 37))
+        assert((try! chaCha.open(other, associatedData: message(length % 37))) == text)
+        print("\(Digest(other.combined))")
+        print("\(Digest(try! cbc.encrypt(text, iv: message(16))))")
+        print("\(Digest(try! ecb.encrypt(text, padding: .Pkcs7)))")
+        print("\(Digest(try! cfb.encrypt(text, iv: message(16))))")
+        assert((try! cfb.decrypt(try! cfb.encrypt(text, iv: message(16)), iv: message(16))) == text)
+        assert((try! cbc.decrypt(try! cbc.encrypt(text, iv: message(16)), iv: message(16))) == text)
+    }
+}
+
+// ASignatureIsCheckedTheSameInterpreted: a signature .NET made (RSA, 1024 bits,
+// PKCS #1 v1.5 of SHA-256), and the same with a bit changed.
+fn signature() {
+    let key = try! RsaPublicKey(modulus: [199, 135, 202, 241, 110, 29, 36, 55, 181, 60, 124, 245, 17, 48, 46, 135, 203, 176, 78, 67, 32, 208, 188, 127, 187, 236, 41, 174, 38, 57, 76, 244, 128, 10, 142, 8, 13, 16, 119, 162, 15, 178, 167, 114, 120, 38, 14, 248, 201, 25, 82, 38, 164, 225, 177, 30, 183, 29, 123, 47, 161, 47, 147, 31, 82, 89, 135, 246, 143, 252, 39, 115, 168, 176, 121, 132, 53, 208, 91, 55, 178, 42, 121, 236, 108, 169, 188, 214, 74, 43, 39, 51, 95, 23, 81, 28, 254, 95, 26, 55, 244, 113, 220, 80, 27, 7, 100, 84, 90, 19, 211, 129, 165, 72, 145, 211, 239, 116, 91, 30, 206, 101, 246, 136, 236, 35, 178, 193], exponent: 65537)
+    var signature: U8[>..] = [47, 193, 99, 185, 246, 78, 202, 187, 54, 183, 80, 92, 92, 222, 86, 245, 31, 139, 119, 132, 184, 87, 145, 83, 49, 234, 74, 150, 254, 233, 240, 62, 32, 158, 230, 212, 136, 0, 43, 242, 71, 148, 91, 21, 13, 60, 147, 230, 129, 90, 228, 153, 145, 88, 130, 125, 123, 251, 211, 87, 168, 219, 18, 181, 199, 15, 125, 180, 209, 46, 250, 105, 109, 237, 92, 147, 230, 144, 193, 164, 148, 194, 16, 84, 160, 185, 61, 72, 242, 46, 82, 129, 172, 0, 118, 74, 64, 190, 150, 225, 239, 81, 165, 115, 125, 94, 138, 10, 177, 184, 93, 174, 12, 110, 143, 201, 23, 227, 38, 10, 197, 102, 183, 98, 102, 85, 7, 73]
+    print(key.isValid(signature, for: message(50), padding: .Pkcs1(.Sha256)))
+    signature[50] = signature[50] ^ 1
+    print(key.isValid(signature, for: message(50), padding: .Pkcs1(.Sha256)))
+}
+
+// EveryKernelDoesWhatThePortableCodeDoes: every cipher on random messages, of
+// every length to past the widest kernel's stride and some long ones: what
+// each made, hashed, the same in every width of kernel and in the portable code.
+fn kernels() {
+    var random = SeededRandomNumberGenerator(seed: 68)
+    fn bytes(_ count: Int, _ random: inout SeededRandomNumberGenerator) -> U8[>..] {
+        var made = U8[>..](repeating: 0, count: count)
+        random.fill(bytes: &made)
+        return made
+    }
+    var all = Sha256()
+    var length = 0
+    while length < 200_000 {
+        let key = SymmetricKey(bytes(length % 3 * 8 + 16, &random))
+        let long = SymmetricKey(bytes(32, &random))
+        let text = bytes(length, &random)
+        let data = bytes(Int.random(in: 0...600, using: &random), &random)
+        let block = bytes(16, &random)
+        let gcm = try! AesGcm(key: key)
+        let other = try! AesGcm(key: key, nonceByteCount: 16)
+        let ccm = try! AesCcm(key: key)
+        let chaCha = try! ChaCha20Poly1305(key: long)
+        let xChaCha = try! XChaCha20Poly1305(key: long)
+        let boxes = [
+            try! gcm.seal(text, nonce: block[..<12], associatedData: data),
+            try! other.seal(text, nonce: block, associatedData: data),
+            try! ccm.seal(text, nonce: block[..<12], associatedData: data),
+            try! chaCha.seal(text, nonce: block[..<12], associatedData: data),
+            try! xChaCha.seal(text, nonce: data.count < 24 ? U8[>..](repeating: 1, count: 24) : data[..<24].toArray(), associatedData: data),
+        ]
+        for box in boxes {
+            all.update(box.combined)
+        }
+        assert((try! gcm.open(boxes[0], associatedData: data)) == text)
+        assert((try! other.open(boxes[1], associatedData: data)) == text)
+        assert((try! ccm.open(boxes[2], associatedData: data)) == text)
+        assert((try! chaCha.open(boxes[3], associatedData: data)) == text)
+        assert((try! xChaCha.open(boxes[4], associatedData: data)) == text)
+        let cbc = try! Hazmat.AesCbc(key: key)
+        let ecb = try! Hazmat.AesEcb(key: key)
+        let cfb = try! Hazmat.AesCfb(key: key)
+        let ctr = try! Hazmat.AesCtr(key: key)
+        let chained = try! cbc.encrypt(text, iv: block)
+        let apart = try! ecb.encrypt(text, padding: .Pkcs7)
+        let fed = try! cfb.encrypt(text, iv: block)
+        all.update(chained)
+        all.update(apart)
+        all.update(fed)
+        all.update(try! ctr.apply(text, counterBlock: block))
+        all.update(try! ecb.decrypt(chained))
+        assert((try! cbc.decrypt(chained, iv: block)) == text)
+        assert((try! ecb.decrypt(apart, padding: .Pkcs7)) == text)
+        assert((try! cfb.decrypt(fed, iv: block)) == text)
+        if length < 1200 {
+            let byte = try! Hazmat.AesCfb(key: key, feedback: .Byte)
+            all.update(try! byte.encrypt(text, iv: block))
+            all.update(try! byte.decrypt(text, iv: block))
+            all.update(try! (try! AesKeyWrap(key: key)).wrapPadded(SymmetricKey(block[..<(length % 16 + 1)])))
+        }
+        length += length < 600 ? 1 : length < 1100 ? 7 : 41_235
+    }
+    print("\(all.finalize())")
+}
+
+@main
+fn main() {
+    hashes()
+    sponges()
+    codes()
+    derived()
+    random()
+    ciphers()
+    signature()
+    kernels()
+}
+//=== native-portable
+//@ run: run
+//@ env: SABLE_CRYPTO_PORTABLE=1
+module C
+import Sable.Crypto
+
+fn message(_ count: Int) -> U8[>..] {
+    var bytes: U8[>..] = []
+    var i = 0
+    while i < count {
+        bytes.append(U8((i * 7 + 3) & 0xFF))
+        i += 1
+    }
+    return bytes
+}
+
+// EveryWayOfHashingGivesWhatDotNetDoes: .NET's digests, in the .out.
+fn hashes() {
+    for length in [0, 1, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129, 300, 511, 512, 640, 1000] {
+        print("\(Sha256.hash(message(length)))")
+        print("\(Sha384.hash(message(length)))")
+        print("\(Sha512.hash(message(length)))")
+        print("\(Insecure.Md5.hash(message(length)))")
+        print("\(Insecure.Sha1.hash(message(length)))")
+    }
+}
+
+// TheSpongesAndTheBlakesGiveTheirStandardsVectors: FIPS 202's, SP 800-185's,
+// RFC 7693's and BLAKE3's.
+fn sponges() {
+    print("\(Sha3_256.hash(utf8: "abc"))")
+    print("\(Sha3_512.hash(utf8: "abc"))")
+    print("\(Digest(Shake128.hash(utf8: "abc", count: 10)))")
+    var key: U8[>..] = []
+    var i = 0x40
+    while i < 0x60 {
+        key.append(U8(i))
+        i += 1
+    }
+    print("\(Kmac128.authenticationCode(for: [0, 1, 2, 3], using: SymmetricKey(key)))")
+    print("\(Blake2b.hash(utf8: "abc"))")
+    print("\(Blake3.hash(utf8: "abc"))")
+}
+
+// CodesAndDerivedKeysAreWhatDotNetGives.
+fn codes() {
+    print("\(Hmac<Sha256>.authenticationCode(for: message(100), using: SymmetricKey(message(70))))")
+    print("\(Hmac<Sha512>.authenticationCode(for: message(100), using: SymmetricKey(message(130))))")
+    print("\(Digest((try! Hkdf<Sha256>.deriveKey(from: SymmetricKey(message(20)), salt: message(5), info: message(6), byteCount: 70)).bytes()))")
+    print("\(Digest((try! Pbkdf2<Sha256>.deriveKey(from: SymmetricKey(message(9)), salt: message(16), iterations: 5, byteCount: 40)).bytes()))")
+    print("\(Digest((try! Pbkdf2<Sha512>.deriveKey(from: SymmetricKey(message(9)), salt: message(16), iterations: 5, byteCount: 40)).bytes()))")
+}
+
+// Argon2idAndScryptGiveTheirStandardsVectors: RFC 9106's case, and RFC 7914's smallest.
+fn derived() {
+    let argon2 = try! Argon2id(memoryKiB: 32, iterations: 3, parallelism: 4)
+    let key = try! argon2.deriveKey(
+        from: SymmetricKey(U8[>..](repeating: 1, count: 32)),
+        salt: U8[>..](repeating: 2, count: 16),
+        byteCount: 32,
+        secret: SymmetricKey(U8[>..](repeating: 3, count: 8)),
+        associatedData: U8[>..](repeating: 4, count: 12)
+    )
+    print("\(Digest(key.bytes()))")
+    let scrypt = try! Scrypt(cost: 16, blockSize: 1, parallelism: 1)
+    print("\(Digest((try! scrypt.deriveKey(from: SymmetricKey([]), salt: [], byteCount: 64)).bytes()))")
+}
+
+// RandomBytesAndZeroedOnesAreTheArraysOwn.
+fn random() {
+    var bytes = SecureRandom.bytes(1000)
+    let before = bytes
+    SecureRandom.fill(&bytes)
+    let differs = bytes != before
+    let count = bytes.count
+    secureZero(&bytes)
+    var part = message(4)
+    secureZero(&part[1..<3])
+    print("\(count) \(differs) \(bytes[0] | bytes[999]) \(part[1] | part[2]) \(part[0])")
+}
+
+// CiphersGiveWhatDotNetDoes.
+fn ciphers() {
+    let gcm = try! AesGcm(key: SymmetricKey(message(32)))
+    let chaCha = try! ChaCha20Poly1305(key: SymmetricKey(message(32)))
+    let cbc = try! Hazmat.AesCbc(key: SymmetricKey(message(24)))
+    let ecb = try! Hazmat.AesEcb(key: SymmetricKey(message(24)))
+    let cfb = try! Hazmat.AesCfb(key: SymmetricKey(message(16)), feedback: .Byte)
+    for length in [0, 1, 15, 16, 17, 64, 127, 128, 129, 191, 192, 193, 256, 300] {
+        let text = message(length)
+        let box = try! gcm.seal(text, nonce: message(12), associatedData: message(length % 37))
+        assert((try! gcm.open(box, associatedData: message(length % 37))) == text)
+        print("\(Digest(box.combined))")
+        let other = try! chaCha.seal(text, nonce: message(12), associatedData: message(length % 37))
+        assert((try! chaCha.open(other, associatedData: message(length % 37))) == text)
+        print("\(Digest(other.combined))")
+        print("\(Digest(try! cbc.encrypt(text, iv: message(16))))")
+        print("\(Digest(try! ecb.encrypt(text, padding: .Pkcs7)))")
+        print("\(Digest(try! cfb.encrypt(text, iv: message(16))))")
+        assert((try! cfb.decrypt(try! cfb.encrypt(text, iv: message(16)), iv: message(16))) == text)
+        assert((try! cbc.decrypt(try! cbc.encrypt(text, iv: message(16)), iv: message(16))) == text)
+    }
+}
+
+// ASignatureIsCheckedTheSameInterpreted: a signature .NET made (RSA, 1024 bits,
+// PKCS #1 v1.5 of SHA-256), and the same with a bit changed.
+fn signature() {
+    let key = try! RsaPublicKey(modulus: [199, 135, 202, 241, 110, 29, 36, 55, 181, 60, 124, 245, 17, 48, 46, 135, 203, 176, 78, 67, 32, 208, 188, 127, 187, 236, 41, 174, 38, 57, 76, 244, 128, 10, 142, 8, 13, 16, 119, 162, 15, 178, 167, 114, 120, 38, 14, 248, 201, 25, 82, 38, 164, 225, 177, 30, 183, 29, 123, 47, 161, 47, 147, 31, 82, 89, 135, 246, 143, 252, 39, 115, 168, 176, 121, 132, 53, 208, 91, 55, 178, 42, 121, 236, 108, 169, 188, 214, 74, 43, 39, 51, 95, 23, 81, 28, 254, 95, 26, 55, 244, 113, 220, 80, 27, 7, 100, 84, 90, 19, 211, 129, 165, 72, 145, 211, 239, 116, 91, 30, 206, 101, 246, 136, 236, 35, 178, 193], exponent: 65537)
+    var signature: U8[>..] = [47, 193, 99, 185, 246, 78, 202, 187, 54, 183, 80, 92, 92, 222, 86, 245, 31, 139, 119, 132, 184, 87, 145, 83, 49, 234, 74, 150, 254, 233, 240, 62, 32, 158, 230, 212, 136, 0, 43, 242, 71, 148, 91, 21, 13, 60, 147, 230, 129, 90, 228, 153, 145, 88, 130, 125, 123, 251, 211, 87, 168, 219, 18, 181, 199, 15, 125, 180, 209, 46, 250, 105, 109, 237, 92, 147, 230, 144, 193, 164, 148, 194, 16, 84, 160, 185, 61, 72, 242, 46, 82, 129, 172, 0, 118, 74, 64, 190, 150, 225, 239, 81, 165, 115, 125, 94, 138, 10, 177, 184, 93, 174, 12, 110, 143, 201, 23, 227, 38, 10, 197, 102, 183, 98, 102, 85, 7, 73]
+    print(key.isValid(signature, for: message(50), padding: .Pkcs1(.Sha256)))
+    signature[50] = signature[50] ^ 1
+    print(key.isValid(signature, for: message(50), padding: .Pkcs1(.Sha256)))
+}
+
+// EveryKernelDoesWhatThePortableCodeDoes: every cipher on random messages, of
+// every length to past the widest kernel's stride and some long ones: what
+// each made, hashed, the same in every width of kernel and in the portable code.
+fn kernels() {
+    var random = SeededRandomNumberGenerator(seed: 68)
+    fn bytes(_ count: Int, _ random: inout SeededRandomNumberGenerator) -> U8[>..] {
+        var made = U8[>..](repeating: 0, count: count)
+        random.fill(bytes: &made)
+        return made
+    }
+    var all = Sha256()
+    var length = 0
+    while length < 200_000 {
+        let key = SymmetricKey(bytes(length % 3 * 8 + 16, &random))
+        let long = SymmetricKey(bytes(32, &random))
+        let text = bytes(length, &random)
+        let data = bytes(Int.random(in: 0...600, using: &random), &random)
+        let block = bytes(16, &random)
+        let gcm = try! AesGcm(key: key)
+        let other = try! AesGcm(key: key, nonceByteCount: 16)
+        let ccm = try! AesCcm(key: key)
+        let chaCha = try! ChaCha20Poly1305(key: long)
+        let xChaCha = try! XChaCha20Poly1305(key: long)
+        let boxes = [
+            try! gcm.seal(text, nonce: block[..<12], associatedData: data),
+            try! other.seal(text, nonce: block, associatedData: data),
+            try! ccm.seal(text, nonce: block[..<12], associatedData: data),
+            try! chaCha.seal(text, nonce: block[..<12], associatedData: data),
+            try! xChaCha.seal(text, nonce: data.count < 24 ? U8[>..](repeating: 1, count: 24) : data[..<24].toArray(), associatedData: data),
+        ]
+        for box in boxes {
+            all.update(box.combined)
+        }
+        assert((try! gcm.open(boxes[0], associatedData: data)) == text)
+        assert((try! other.open(boxes[1], associatedData: data)) == text)
+        assert((try! ccm.open(boxes[2], associatedData: data)) == text)
+        assert((try! chaCha.open(boxes[3], associatedData: data)) == text)
+        assert((try! xChaCha.open(boxes[4], associatedData: data)) == text)
+        let cbc = try! Hazmat.AesCbc(key: key)
+        let ecb = try! Hazmat.AesEcb(key: key)
+        let cfb = try! Hazmat.AesCfb(key: key)
+        let ctr = try! Hazmat.AesCtr(key: key)
+        let chained = try! cbc.encrypt(text, iv: block)
+        let apart = try! ecb.encrypt(text, padding: .Pkcs7)
+        let fed = try! cfb.encrypt(text, iv: block)
+        all.update(chained)
+        all.update(apart)
+        all.update(fed)
+        all.update(try! ctr.apply(text, counterBlock: block))
+        all.update(try! ecb.decrypt(chained))
+        assert((try! cbc.decrypt(chained, iv: block)) == text)
+        assert((try! ecb.decrypt(apart, padding: .Pkcs7)) == text)
+        assert((try! cfb.decrypt(fed, iv: block)) == text)
+        if length < 1200 {
+            let byte = try! Hazmat.AesCfb(key: key, feedback: .Byte)
+            all.update(try! byte.encrypt(text, iv: block))
+            all.update(try! byte.decrypt(text, iv: block))
+            all.update(try! (try! AesKeyWrap(key: key)).wrapPadded(SymmetricKey(block[..<(length % 16 + 1)])))
+        }
+        length += length < 600 ? 1 : length < 1100 ? 7 : 41_235
+    }
+    print("\(all.finalize())")
+}
+
+@main
+fn main() {
+    hashes()
+    sponges()
+    codes()
+    derived()
+    random()
+    ciphers()
+    signature()
+    kernels()
+}
+//=== native-narrow
+//@ run: run
+//@ env: SABLE_CRYPTO_NARROW=1
+module C
+import Sable.Crypto
+
+fn message(_ count: Int) -> U8[>..] {
+    var bytes: U8[>..] = []
+    var i = 0
+    while i < count {
+        bytes.append(U8((i * 7 + 3) & 0xFF))
+        i += 1
+    }
+    return bytes
+}
+
+// EveryWayOfHashingGivesWhatDotNetDoes: .NET's digests, in the .out.
+fn hashes() {
+    for length in [0, 1, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129, 300, 511, 512, 640, 1000] {
+        print("\(Sha256.hash(message(length)))")
+        print("\(Sha384.hash(message(length)))")
+        print("\(Sha512.hash(message(length)))")
+        print("\(Insecure.Md5.hash(message(length)))")
+        print("\(Insecure.Sha1.hash(message(length)))")
+    }
+}
+
+// TheSpongesAndTheBlakesGiveTheirStandardsVectors: FIPS 202's, SP 800-185's,
+// RFC 7693's and BLAKE3's.
+fn sponges() {
+    print("\(Sha3_256.hash(utf8: "abc"))")
+    print("\(Sha3_512.hash(utf8: "abc"))")
+    print("\(Digest(Shake128.hash(utf8: "abc", count: 10)))")
+    var key: U8[>..] = []
+    var i = 0x40
+    while i < 0x60 {
+        key.append(U8(i))
+        i += 1
+    }
+    print("\(Kmac128.authenticationCode(for: [0, 1, 2, 3], using: SymmetricKey(key)))")
+    print("\(Blake2b.hash(utf8: "abc"))")
+    print("\(Blake3.hash(utf8: "abc"))")
+}
+
+// CodesAndDerivedKeysAreWhatDotNetGives.
+fn codes() {
+    print("\(Hmac<Sha256>.authenticationCode(for: message(100), using: SymmetricKey(message(70))))")
+    print("\(Hmac<Sha512>.authenticationCode(for: message(100), using: SymmetricKey(message(130))))")
+    print("\(Digest((try! Hkdf<Sha256>.deriveKey(from: SymmetricKey(message(20)), salt: message(5), info: message(6), byteCount: 70)).bytes()))")
+    print("\(Digest((try! Pbkdf2<Sha256>.deriveKey(from: SymmetricKey(message(9)), salt: message(16), iterations: 5, byteCount: 40)).bytes()))")
+    print("\(Digest((try! Pbkdf2<Sha512>.deriveKey(from: SymmetricKey(message(9)), salt: message(16), iterations: 5, byteCount: 40)).bytes()))")
+}
+
+// Argon2idAndScryptGiveTheirStandardsVectors: RFC 9106's case, and RFC 7914's smallest.
+fn derived() {
+    let argon2 = try! Argon2id(memoryKiB: 32, iterations: 3, parallelism: 4)
+    let key = try! argon2.deriveKey(
+        from: SymmetricKey(U8[>..](repeating: 1, count: 32)),
+        salt: U8[>..](repeating: 2, count: 16),
+        byteCount: 32,
+        secret: SymmetricKey(U8[>..](repeating: 3, count: 8)),
+        associatedData: U8[>..](repeating: 4, count: 12)
+    )
+    print("\(Digest(key.bytes()))")
+    let scrypt = try! Scrypt(cost: 16, blockSize: 1, parallelism: 1)
+    print("\(Digest((try! scrypt.deriveKey(from: SymmetricKey([]), salt: [], byteCount: 64)).bytes()))")
+}
+
+// RandomBytesAndZeroedOnesAreTheArraysOwn.
+fn random() {
+    var bytes = SecureRandom.bytes(1000)
+    let before = bytes
+    SecureRandom.fill(&bytes)
+    let differs = bytes != before
+    let count = bytes.count
+    secureZero(&bytes)
+    var part = message(4)
+    secureZero(&part[1..<3])
+    print("\(count) \(differs) \(bytes[0] | bytes[999]) \(part[1] | part[2]) \(part[0])")
+}
+
+// CiphersGiveWhatDotNetDoes.
+fn ciphers() {
+    let gcm = try! AesGcm(key: SymmetricKey(message(32)))
+    let chaCha = try! ChaCha20Poly1305(key: SymmetricKey(message(32)))
+    let cbc = try! Hazmat.AesCbc(key: SymmetricKey(message(24)))
+    let ecb = try! Hazmat.AesEcb(key: SymmetricKey(message(24)))
+    let cfb = try! Hazmat.AesCfb(key: SymmetricKey(message(16)), feedback: .Byte)
+    for length in [0, 1, 15, 16, 17, 64, 127, 128, 129, 191, 192, 193, 256, 300] {
+        let text = message(length)
+        let box = try! gcm.seal(text, nonce: message(12), associatedData: message(length % 37))
+        assert((try! gcm.open(box, associatedData: message(length % 37))) == text)
+        print("\(Digest(box.combined))")
+        let other = try! chaCha.seal(text, nonce: message(12), associatedData: message(length % 37))
+        assert((try! chaCha.open(other, associatedData: message(length % 37))) == text)
+        print("\(Digest(other.combined))")
+        print("\(Digest(try! cbc.encrypt(text, iv: message(16))))")
+        print("\(Digest(try! ecb.encrypt(text, padding: .Pkcs7)))")
+        print("\(Digest(try! cfb.encrypt(text, iv: message(16))))")
+        assert((try! cfb.decrypt(try! cfb.encrypt(text, iv: message(16)), iv: message(16))) == text)
+        assert((try! cbc.decrypt(try! cbc.encrypt(text, iv: message(16)), iv: message(16))) == text)
+    }
+}
+
+// ASignatureIsCheckedTheSameInterpreted: a signature .NET made (RSA, 1024 bits,
+// PKCS #1 v1.5 of SHA-256), and the same with a bit changed.
+fn signature() {
+    let key = try! RsaPublicKey(modulus: [199, 135, 202, 241, 110, 29, 36, 55, 181, 60, 124, 245, 17, 48, 46, 135, 203, 176, 78, 67, 32, 208, 188, 127, 187, 236, 41, 174, 38, 57, 76, 244, 128, 10, 142, 8, 13, 16, 119, 162, 15, 178, 167, 114, 120, 38, 14, 248, 201, 25, 82, 38, 164, 225, 177, 30, 183, 29, 123, 47, 161, 47, 147, 31, 82, 89, 135, 246, 143, 252, 39, 115, 168, 176, 121, 132, 53, 208, 91, 55, 178, 42, 121, 236, 108, 169, 188, 214, 74, 43, 39, 51, 95, 23, 81, 28, 254, 95, 26, 55, 244, 113, 220, 80, 27, 7, 100, 84, 90, 19, 211, 129, 165, 72, 145, 211, 239, 116, 91, 30, 206, 101, 246, 136, 236, 35, 178, 193], exponent: 65537)
+    var signature: U8[>..] = [47, 193, 99, 185, 246, 78, 202, 187, 54, 183, 80, 92, 92, 222, 86, 245, 31, 139, 119, 132, 184, 87, 145, 83, 49, 234, 74, 150, 254, 233, 240, 62, 32, 158, 230, 212, 136, 0, 43, 242, 71, 148, 91, 21, 13, 60, 147, 230, 129, 90, 228, 153, 145, 88, 130, 125, 123, 251, 211, 87, 168, 219, 18, 181, 199, 15, 125, 180, 209, 46, 250, 105, 109, 237, 92, 147, 230, 144, 193, 164, 148, 194, 16, 84, 160, 185, 61, 72, 242, 46, 82, 129, 172, 0, 118, 74, 64, 190, 150, 225, 239, 81, 165, 115, 125, 94, 138, 10, 177, 184, 93, 174, 12, 110, 143, 201, 23, 227, 38, 10, 197, 102, 183, 98, 102, 85, 7, 73]
+    print(key.isValid(signature, for: message(50), padding: .Pkcs1(.Sha256)))
+    signature[50] = signature[50] ^ 1
+    print(key.isValid(signature, for: message(50), padding: .Pkcs1(.Sha256)))
+}
+
+// EveryKernelDoesWhatThePortableCodeDoes: every cipher on random messages, of
+// every length to past the widest kernel's stride and some long ones: what
+// each made, hashed, the same in every width of kernel and in the portable code.
+fn kernels() {
+    var random = SeededRandomNumberGenerator(seed: 68)
+    fn bytes(_ count: Int, _ random: inout SeededRandomNumberGenerator) -> U8[>..] {
+        var made = U8[>..](repeating: 0, count: count)
+        random.fill(bytes: &made)
+        return made
+    }
+    var all = Sha256()
+    var length = 0
+    while length < 200_000 {
+        let key = SymmetricKey(bytes(length % 3 * 8 + 16, &random))
+        let long = SymmetricKey(bytes(32, &random))
+        let text = bytes(length, &random)
+        let data = bytes(Int.random(in: 0...600, using: &random), &random)
+        let block = bytes(16, &random)
+        let gcm = try! AesGcm(key: key)
+        let other = try! AesGcm(key: key, nonceByteCount: 16)
+        let ccm = try! AesCcm(key: key)
+        let chaCha = try! ChaCha20Poly1305(key: long)
+        let xChaCha = try! XChaCha20Poly1305(key: long)
+        let boxes = [
+            try! gcm.seal(text, nonce: block[..<12], associatedData: data),
+            try! other.seal(text, nonce: block, associatedData: data),
+            try! ccm.seal(text, nonce: block[..<12], associatedData: data),
+            try! chaCha.seal(text, nonce: block[..<12], associatedData: data),
+            try! xChaCha.seal(text, nonce: data.count < 24 ? U8[>..](repeating: 1, count: 24) : data[..<24].toArray(), associatedData: data),
+        ]
+        for box in boxes {
+            all.update(box.combined)
+        }
+        assert((try! gcm.open(boxes[0], associatedData: data)) == text)
+        assert((try! other.open(boxes[1], associatedData: data)) == text)
+        assert((try! ccm.open(boxes[2], associatedData: data)) == text)
+        assert((try! chaCha.open(boxes[3], associatedData: data)) == text)
+        assert((try! xChaCha.open(boxes[4], associatedData: data)) == text)
+        let cbc = try! Hazmat.AesCbc(key: key)
+        let ecb = try! Hazmat.AesEcb(key: key)
+        let cfb = try! Hazmat.AesCfb(key: key)
+        let ctr = try! Hazmat.AesCtr(key: key)
+        let chained = try! cbc.encrypt(text, iv: block)
+        let apart = try! ecb.encrypt(text, padding: .Pkcs7)
+        let fed = try! cfb.encrypt(text, iv: block)
+        all.update(chained)
+        all.update(apart)
+        all.update(fed)
+        all.update(try! ctr.apply(text, counterBlock: block))
+        all.update(try! ecb.decrypt(chained))
+        assert((try! cbc.decrypt(chained, iv: block)) == text)
+        assert((try! ecb.decrypt(apart, padding: .Pkcs7)) == text)
+        assert((try! cfb.decrypt(fed, iv: block)) == text)
+        if length < 1200 {
+            let byte = try! Hazmat.AesCfb(key: key, feedback: .Byte)
+            all.update(try! byte.encrypt(text, iv: block))
+            all.update(try! byte.decrypt(text, iv: block))
+            all.update(try! (try! AesKeyWrap(key: key)).wrapPadded(SymmetricKey(block[..<(length % 16 + 1)])))
+        }
+        length += length < 600 ? 1 : length < 1100 ? 7 : 41_235
+    }
+    print("\(all.finalize())")
+}
+
+@main
+fn main() {
+    hashes()
+    sponges()
+    codes()
+    derived()
+    random()
+    ciphers()
+    signature()
+    kernels()
+}
+//=== native-narrower
+//@ run: run
+//@ env: SABLE_CRYPTO_NARROW=2
+module C
+import Sable.Crypto
+
+fn message(_ count: Int) -> U8[>..] {
+    var bytes: U8[>..] = []
+    var i = 0
+    while i < count {
+        bytes.append(U8((i * 7 + 3) & 0xFF))
+        i += 1
+    }
+    return bytes
+}
+
+// EveryWayOfHashingGivesWhatDotNetDoes: .NET's digests, in the .out.
+fn hashes() {
+    for length in [0, 1, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129, 300, 511, 512, 640, 1000] {
+        print("\(Sha256.hash(message(length)))")
+        print("\(Sha384.hash(message(length)))")
+        print("\(Sha512.hash(message(length)))")
+        print("\(Insecure.Md5.hash(message(length)))")
+        print("\(Insecure.Sha1.hash(message(length)))")
+    }
+}
+
+// TheSpongesAndTheBlakesGiveTheirStandardsVectors: FIPS 202's, SP 800-185's,
+// RFC 7693's and BLAKE3's.
+fn sponges() {
+    print("\(Sha3_256.hash(utf8: "abc"))")
+    print("\(Sha3_512.hash(utf8: "abc"))")
+    print("\(Digest(Shake128.hash(utf8: "abc", count: 10)))")
+    var key: U8[>..] = []
+    var i = 0x40
+    while i < 0x60 {
+        key.append(U8(i))
+        i += 1
+    }
+    print("\(Kmac128.authenticationCode(for: [0, 1, 2, 3], using: SymmetricKey(key)))")
+    print("\(Blake2b.hash(utf8: "abc"))")
+    print("\(Blake3.hash(utf8: "abc"))")
+}
+
+// CodesAndDerivedKeysAreWhatDotNetGives.
+fn codes() {
+    print("\(Hmac<Sha256>.authenticationCode(for: message(100), using: SymmetricKey(message(70))))")
+    print("\(Hmac<Sha512>.authenticationCode(for: message(100), using: SymmetricKey(message(130))))")
+    print("\(Digest((try! Hkdf<Sha256>.deriveKey(from: SymmetricKey(message(20)), salt: message(5), info: message(6), byteCount: 70)).bytes()))")
+    print("\(Digest((try! Pbkdf2<Sha256>.deriveKey(from: SymmetricKey(message(9)), salt: message(16), iterations: 5, byteCount: 40)).bytes()))")
+    print("\(Digest((try! Pbkdf2<Sha512>.deriveKey(from: SymmetricKey(message(9)), salt: message(16), iterations: 5, byteCount: 40)).bytes()))")
+}
+
+// Argon2idAndScryptGiveTheirStandardsVectors: RFC 9106's case, and RFC 7914's smallest.
+fn derived() {
+    let argon2 = try! Argon2id(memoryKiB: 32, iterations: 3, parallelism: 4)
+    let key = try! argon2.deriveKey(
+        from: SymmetricKey(U8[>..](repeating: 1, count: 32)),
+        salt: U8[>..](repeating: 2, count: 16),
+        byteCount: 32,
+        secret: SymmetricKey(U8[>..](repeating: 3, count: 8)),
+        associatedData: U8[>..](repeating: 4, count: 12)
+    )
+    print("\(Digest(key.bytes()))")
+    let scrypt = try! Scrypt(cost: 16, blockSize: 1, parallelism: 1)
+    print("\(Digest((try! scrypt.deriveKey(from: SymmetricKey([]), salt: [], byteCount: 64)).bytes()))")
+}
+
+// RandomBytesAndZeroedOnesAreTheArraysOwn.
+fn random() {
+    var bytes = SecureRandom.bytes(1000)
+    let before = bytes
+    SecureRandom.fill(&bytes)
+    let differs = bytes != before
+    let count = bytes.count
+    secureZero(&bytes)
+    var part = message(4)
+    secureZero(&part[1..<3])
+    print("\(count) \(differs) \(bytes[0] | bytes[999]) \(part[1] | part[2]) \(part[0])")
+}
+
+// CiphersGiveWhatDotNetDoes.
+fn ciphers() {
+    let gcm = try! AesGcm(key: SymmetricKey(message(32)))
+    let chaCha = try! ChaCha20Poly1305(key: SymmetricKey(message(32)))
+    let cbc = try! Hazmat.AesCbc(key: SymmetricKey(message(24)))
+    let ecb = try! Hazmat.AesEcb(key: SymmetricKey(message(24)))
+    let cfb = try! Hazmat.AesCfb(key: SymmetricKey(message(16)), feedback: .Byte)
+    for length in [0, 1, 15, 16, 17, 64, 127, 128, 129, 191, 192, 193, 256, 300] {
+        let text = message(length)
+        let box = try! gcm.seal(text, nonce: message(12), associatedData: message(length % 37))
+        assert((try! gcm.open(box, associatedData: message(length % 37))) == text)
+        print("\(Digest(box.combined))")
+        let other = try! chaCha.seal(text, nonce: message(12), associatedData: message(length % 37))
+        assert((try! chaCha.open(other, associatedData: message(length % 37))) == text)
+        print("\(Digest(other.combined))")
+        print("\(Digest(try! cbc.encrypt(text, iv: message(16))))")
+        print("\(Digest(try! ecb.encrypt(text, padding: .Pkcs7)))")
+        print("\(Digest(try! cfb.encrypt(text, iv: message(16))))")
+        assert((try! cfb.decrypt(try! cfb.encrypt(text, iv: message(16)), iv: message(16))) == text)
+        assert((try! cbc.decrypt(try! cbc.encrypt(text, iv: message(16)), iv: message(16))) == text)
+    }
+}
+
+// ASignatureIsCheckedTheSameInterpreted: a signature .NET made (RSA, 1024 bits,
+// PKCS #1 v1.5 of SHA-256), and the same with a bit changed.
+fn signature() {
+    let key = try! RsaPublicKey(modulus: [199, 135, 202, 241, 110, 29, 36, 55, 181, 60, 124, 245, 17, 48, 46, 135, 203, 176, 78, 67, 32, 208, 188, 127, 187, 236, 41, 174, 38, 57, 76, 244, 128, 10, 142, 8, 13, 16, 119, 162, 15, 178, 167, 114, 120, 38, 14, 248, 201, 25, 82, 38, 164, 225, 177, 30, 183, 29, 123, 47, 161, 47, 147, 31, 82, 89, 135, 246, 143, 252, 39, 115, 168, 176, 121, 132, 53, 208, 91, 55, 178, 42, 121, 236, 108, 169, 188, 214, 74, 43, 39, 51, 95, 23, 81, 28, 254, 95, 26, 55, 244, 113, 220, 80, 27, 7, 100, 84, 90, 19, 211, 129, 165, 72, 145, 211, 239, 116, 91, 30, 206, 101, 246, 136, 236, 35, 178, 193], exponent: 65537)
+    var signature: U8[>..] = [47, 193, 99, 185, 246, 78, 202, 187, 54, 183, 80, 92, 92, 222, 86, 245, 31, 139, 119, 132, 184, 87, 145, 83, 49, 234, 74, 150, 254, 233, 240, 62, 32, 158, 230, 212, 136, 0, 43, 242, 71, 148, 91, 21, 13, 60, 147, 230, 129, 90, 228, 153, 145, 88, 130, 125, 123, 251, 211, 87, 168, 219, 18, 181, 199, 15, 125, 180, 209, 46, 250, 105, 109, 237, 92, 147, 230, 144, 193, 164, 148, 194, 16, 84, 160, 185, 61, 72, 242, 46, 82, 129, 172, 0, 118, 74, 64, 190, 150, 225, 239, 81, 165, 115, 125, 94, 138, 10, 177, 184, 93, 174, 12, 110, 143, 201, 23, 227, 38, 10, 197, 102, 183, 98, 102, 85, 7, 73]
+    print(key.isValid(signature, for: message(50), padding: .Pkcs1(.Sha256)))
+    signature[50] = signature[50] ^ 1
+    print(key.isValid(signature, for: message(50), padding: .Pkcs1(.Sha256)))
+}
+
+// EveryKernelDoesWhatThePortableCodeDoes: every cipher on random messages, of
+// every length to past the widest kernel's stride and some long ones: what
+// each made, hashed, the same in every width of kernel and in the portable code.
+fn kernels() {
+    var random = SeededRandomNumberGenerator(seed: 68)
+    fn bytes(_ count: Int, _ random: inout SeededRandomNumberGenerator) -> U8[>..] {
+        var made = U8[>..](repeating: 0, count: count)
+        random.fill(bytes: &made)
+        return made
+    }
+    var all = Sha256()
+    var length = 0
+    while length < 200_000 {
+        let key = SymmetricKey(bytes(length % 3 * 8 + 16, &random))
+        let long = SymmetricKey(bytes(32, &random))
+        let text = bytes(length, &random)
+        let data = bytes(Int.random(in: 0...600, using: &random), &random)
+        let block = bytes(16, &random)
+        let gcm = try! AesGcm(key: key)
+        let other = try! AesGcm(key: key, nonceByteCount: 16)
+        let ccm = try! AesCcm(key: key)
+        let chaCha = try! ChaCha20Poly1305(key: long)
+        let xChaCha = try! XChaCha20Poly1305(key: long)
+        let boxes = [
+            try! gcm.seal(text, nonce: block[..<12], associatedData: data),
+            try! other.seal(text, nonce: block, associatedData: data),
+            try! ccm.seal(text, nonce: block[..<12], associatedData: data),
+            try! chaCha.seal(text, nonce: block[..<12], associatedData: data),
+            try! xChaCha.seal(text, nonce: data.count < 24 ? U8[>..](repeating: 1, count: 24) : data[..<24].toArray(), associatedData: data),
+        ]
+        for box in boxes {
+            all.update(box.combined)
+        }
+        assert((try! gcm.open(boxes[0], associatedData: data)) == text)
+        assert((try! other.open(boxes[1], associatedData: data)) == text)
+        assert((try! ccm.open(boxes[2], associatedData: data)) == text)
+        assert((try! chaCha.open(boxes[3], associatedData: data)) == text)
+        assert((try! xChaCha.open(boxes[4], associatedData: data)) == text)
+        let cbc = try! Hazmat.AesCbc(key: key)
+        let ecb = try! Hazmat.AesEcb(key: key)
+        let cfb = try! Hazmat.AesCfb(key: key)
+        let ctr = try! Hazmat.AesCtr(key: key)
+        let chained = try! cbc.encrypt(text, iv: block)
+        let apart = try! ecb.encrypt(text, padding: .Pkcs7)
+        let fed = try! cfb.encrypt(text, iv: block)
+        all.update(chained)
+        all.update(apart)
+        all.update(fed)
+        all.update(try! ctr.apply(text, counterBlock: block))
+        all.update(try! ecb.decrypt(chained))
+        assert((try! cbc.decrypt(chained, iv: block)) == text)
+        assert((try! ecb.decrypt(apart, padding: .Pkcs7)) == text)
+        assert((try! cfb.decrypt(fed, iv: block)) == text)
+        if length < 1200 {
+            let byte = try! Hazmat.AesCfb(key: key, feedback: .Byte)
+            all.update(try! byte.encrypt(text, iv: block))
+            all.update(try! byte.decrypt(text, iv: block))
+            all.update(try! (try! AesKeyWrap(key: key)).wrapPadded(SymmetricKey(block[..<(length % 16 + 1)])))
+        }
+        length += length < 600 ? 1 : length < 1100 ? 7 : 41_235
+    }
+    print("\(all.finalize())")
+}
+
+@main
+fn main() {
+    hashes()
+    sponges()
+    codes()
+    derived()
+    random()
+    ciphers()
+    signature()
+    kernels()
+}
+//=== a-modules-value-may-be-made-of-the-librarys-constants
+//@ run: run -O0
+//@ timeout: 900
+module C332
+
+import Sable.Crypto
+
+// A module-level value that calls the library is set after the library's
+// constants its call reads (#332).
+let key: EcdsaPrivateKey<P256> = EcdsaPrivateKey<P256>.generate()
+
+@main
+fn main() {
+    print(key.publicKey == key.publicKey)
+}
+//=== a-modules-value-may-be-made-of-the-librarys-constants-optimised
+//@ run: run
+module C332
+
+import Sable.Crypto
+
+let key: EcdsaPrivateKey<P256> = EcdsaPrivateKey<P256>.generate()
+
+@main
+fn main() {
+    print(key.publicKey == key.publicKey)
+}
+//=== zeroing-what-is-not-read-again-is-kept
+//@ run: dump ir -O --target x86_64-unknown-linux-gnu
+//@ view: grep call void @sable_secure_zero\(
+//@ check: clean
+// A secret zeroed as the last thing done with it: the call is there in what
+// LLVM optimises, and opaque to it.
+module C
+import Sable.Crypto
+@main
+fn main() {
+    var secret = SecureRandom.bytes(32)
+    print("\(secret.count)")
+    secureZero(&secret)
+}

@@ -1,0 +1,341 @@
+module Main
+
+// src/Sable.Driver/Generators/GeneratorSet.cs: a package's generator
+// program, and the generators it declares.
+//
+// The key (GeneratorSet.cs:62) is of the compiler's identity
+// (CompilerIdentity, where the C# takes its assembly's ModuleVersionId),
+// the generator library's source and the files.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.IO
+import Sable.Syntax
+import Sable.Text
+
+/// What a generator is given: one declaration a run, or the package's all at once (docs/08 §8.1).
+enum SourceGeneratorKind {
+    Declaration
+    Package
+}
+
+/// A function marked '@generator("name")', and where it is.
+final class GeneratorFunction {
+    let name: String
+    let moduleName: String
+    let function: String
+    let tree: SourceFile
+    let declaration: FunctionDeclarationSyntax
+    let attribute: AttributeSyntax
+
+    init(_ name: String, _ moduleName: String, _ function: String, _ tree: SourceFile, _ declaration: FunctionDeclarationSyntax, _ attribute: AttributeSyntax) {
+        self.name = name
+        self.moduleName = moduleName
+        self.function = function
+        self.tree = tree
+        self.declaration = declaration
+        self.attribute = attribute
+    }
+
+    /// What it is given, by its first parameter's type as written; the
+    /// signature is checked against the symbols when the program compiles.
+    var kind: SourceGeneratorKind {
+        get {
+            let parameters = declaration.parameters.parameters
+            if parameters.count > 0 {
+                let written = parameters[0].type.node.text.trimmed()
+                if written == "Package" || written == "Sable.Generators.Package" {
+                    return .Package
+                }
+            }
+
+            return .Declaration
+        }
+    }
+
+    /// 'always: true': a package generator that runs even for a package with no declaration for it.
+    var always: Bool {
+        get {
+            guard let argument = GeneratorSet.argument(attribute, "always"), let literal = LiteralExpressionSyntax.cast(argument.node) else {
+                return false
+            }
+
+            return literal.token.kind == SableKind.TrueKeyword.raw
+        }
+    }
+
+    /// The attributes it reads on members and parameters: its 'members:'.
+    var members: String[>..] => GeneratorSet.names(attribute, "members")
+
+    /// The attributes of the declarations a package generator is given
+    /// beside its own, and runs for: its 'with:'.
+    var with: String[>..] => GeneratorSet.names(attribute, "with")
+}
+
+/// A package's generator program (docs/08 §8.1): the files under its
+/// 'generators/' directory, but its 'tests/', and the generators they
+/// declare.
+final class GeneratorSet {
+    /// Whether it is the standard library's own (LibraryGenerators), and so the compiler's.
+    var isLibrary: Bool = false
+
+    /// The package the generators are in.
+    let packageName: String
+
+    /// The generator program's files.
+    let files: SourceFile[>..]
+
+    /// The functions marked '@generator', in the order the files declare them.
+    let generators: GeneratorFunction[>..]
+
+    /// What a cache of anything the program computes is keyed by.
+    let key: String
+
+    init(_ packageName: String, _ files: SourceFile[>..]) {
+        self.packageName = packageName
+        self.files = files
+        var generators: GeneratorFunction[>..] = []
+        for tree in files {
+            guard let unit = CompilationUnitSyntax.cast(tree.root) else {
+                continue
+            }
+
+            var moduleName = ""
+            if let declaration = unit.moduleName {
+                moduleName = declaration.name.node.text.trimmed()
+            }
+
+            for member in unit.members {
+                guard let function = FunctionDeclarationSyntax.cast(member) else {
+                    continue
+                }
+
+                for attribute in function.attributes {
+                    if attribute.name.node.text.trimmed() == "generator" {
+                        generators.append(GeneratorFunction(GeneratorSet.generatorName(attribute) ?? "", moduleName, function.identifier.text, tree, function, attribute))
+                    }
+                }
+            }
+        }
+
+        self.generators = generators
+        let text = TextBuilder()
+        text.append(CompilerIdentity.current)
+        text.append("\n")
+        text.append(GeneratorSet.librarySource)
+        text.append("\n")
+        for tree in files {
+            text.append(tree.path)
+            text.append("\n")
+            text.append(tree.text)
+            text.append("\n")
+        }
+
+        key = CacheKey.checksum(text.build())
+    }
+
+    static let librarySourceKnown: OnceCell<String> = OnceCell()
+
+    /// The generator library's source (Library.Source of Sable.Generators),
+    /// its files' text one after another in their order: what the program
+    /// is compiled with besides its own files.
+    static var librarySource: String {
+        get {
+            return GeneratorSet.librarySourceKnown.getOrInit {
+                let text = TextBuilder()
+                for file in Library.module(SourceGenerators.libraryModule, ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch())) {
+                    text.append(file.text)
+                }
+
+                return text.build()
+            }
+        }
+    }
+
+    /// The attributes the generators answer to, and read on members: what a file that can see them may write.
+    var attributes: (types: String[>..], members: String[>..]) {
+        get {
+            var types: String[>..] = []
+            var members: String[>..] = []
+            for generator in generators {
+                var names: String[>..] = [generator.name]
+                names.append(contentsOf: generator.with)
+                for name in names {
+                    if name.utf8Count > 0 && !types.contains(name) {
+                        types.append(name)
+                    }
+                }
+
+                members.append(contentsOf: generator.members)
+            }
+
+            return (types: types, members: members)
+        }
+    }
+
+    /// The directory of a package's generator snapshot tests (docs/08 §8.8).
+    static fn testsDirectory(_ packageDirectory: String) -> String => Path.join(Path.join(packageDirectory, SourceGenerators.directoryName), "tests")
+
+    /// The generators of the package in 'directory', each file named as
+    /// 'nameOf' says; none when it has no 'generators/' directory, or
+    /// nothing in it.
+    static fn load(_ packageName: String, _ directory: String, _ nameOf: (String) -> String) -> GeneratorSet? {
+        let generators = Path.join(directory, SourceGenerators.directoryName)
+        if !Directory.exists(generators) {
+            return none
+        }
+
+        let tests = NativeBuild.fullPath(GeneratorSet.testsDirectory(directory))
+        var paths: String[>..] = []
+        do {
+            for try entry in try Directory.glob(generators, "**/*.sb") {
+                let full = NativeBuild.fullPath("\(entry.path)")
+                if !full.hasPrefix(tests + "/") && !full.hasPrefix(tests + "\\") {
+                    paths.append(full)
+                }
+            }
+        } catch {
+            return none
+        }
+
+        if paths.isEmpty {
+            return none
+        }
+
+        paths.sort()
+        var files: (name: String, text: String)[>..] = []
+        for path in paths {
+            files.append((name: nameOf(path), text: Library.source(path)))
+        }
+
+        return GeneratorSet.fromSources(packageName, files)
+    }
+
+    /// A generator program from trees already parsed: the editor's
+    /// documents, so that what is said about them is said about those.
+    static fn fromTrees(_ packageName: String, _ files: SourceFile[>..]) -> GeneratorSet => GeneratorSet(packageName, files)
+
+    /// A generator program from its files' names and text.
+    static fn fromSources(_ packageName: String, _ files: (name: String, text: String)[>..]) -> GeneratorSet {
+        var trees: SourceFile[>..] = []
+        for file in files {
+            trees.append(SourceFile(file.name, ParsedFile.parse(file.text, ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch()))))
+        }
+
+        return GeneratorSet(packageName, trees)
+    }
+
+    /// One of the standard library's, by the module it is part of.
+    static fn ofLibrary(_ moduleName: String, _ files: (name: String, text: String)[>..]) -> GeneratorSet {
+        let generatorSet = GeneratorSet.fromSources(moduleName, files)
+        generatorSet.isLibrary = true
+        return generatorSet
+    }
+
+    /// The name in '@generator("name")', if it is written as a string
+    /// literal, with nothing else but 'members:', 'with:' and 'always:'.
+    static fn generatorName(_ attribute: AttributeSyntax) -> String? {
+        guard let list = attribute.argumentList else {
+            return none
+        }
+
+        let arguments = list.arguments
+        if arguments.count == 0 || arguments[0].nameToken != none {
+            return none
+        }
+
+        guard let name = GeneratorSet.stringValue(arguments[0].expression) else {
+            return none
+        }
+
+        var labels: String[>..] = []
+        for i in 1..<arguments.count {
+            let argument = arguments[i]
+            let label = argument.nameToken?.text ?? ""
+            if labels.contains(label) {
+                return none
+            }
+
+            labels.append(label)
+            if label == "members" || label == "with" {
+                if GeneratorSet.names(argument.expression) == none {
+                    return none
+                }
+            } else if label == "always" {
+                guard let literal = LiteralExpressionSyntax.cast(argument.expression.node) else {
+                    return none
+                }
+
+                if literal.token.kind != SableKind.TrueKeyword.raw && literal.token.kind != SableKind.FalseKeyword.raw {
+                    return none
+                }
+            } else {
+                return none
+            }
+        }
+
+        return name
+    }
+
+    static fn argument(_ attribute: AttributeSyntax, _ label: String) -> ExpressionSyntax? {
+        guard let list = attribute.argumentList else {
+            return none
+        }
+
+        for argument in list.arguments {
+            if (argument.nameToken?.text ?? "") == label {
+                return argument.expression
+            }
+        }
+
+        return none
+    }
+
+    /// The names in 'members: ["rename", "skip"]', or another argument that lists attributes.
+    static fn names(_ attribute: AttributeSyntax, _ label: String) -> String[>..] {
+        guard let names = GeneratorSet.argument(attribute, label) else {
+            return []
+        }
+
+        return GeneratorSet.names(names) ?? []
+    }
+
+    static fn names(_ expression: ExpressionSyntax) -> String[>..]? {
+        guard let array = ArrayExpressionSyntax.cast(expression.node) else {
+            return none
+        }
+
+        var names: String[>..] = []
+        for element in array.elements {
+            guard let name = GeneratorSet.stringValue(element) else {
+                return none
+            }
+
+            names.append(name)
+        }
+
+        return names
+    }
+
+    /// The value of a string literal of any form, one-line, multi-line or raw, without interpolation.
+    static fn stringValue(_ expression: ExpressionSyntax) -> String? {
+        guard let literal = LiteralExpressionSyntax.cast(expression.node) else {
+            return none
+        }
+
+        let kind = literal.token.kind
+        if kind != SableKind.StringLiteralToken.raw && kind != SableKind.MultilineStringLiteralToken.raw && kind != SableKind.RawStringLiteralToken.raw {
+            return none
+        }
+
+        guard let value = literal.token.green.value else {
+            return none
+        }
+
+        match value {
+            case .Text(let text) => return text
+            default              => return none
+        }
+    }
+}

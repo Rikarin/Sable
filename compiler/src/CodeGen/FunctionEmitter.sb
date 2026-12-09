@@ -1,0 +1,2170 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/LlvmEmitter.cs, lines 2392-4140: the C#'s nested
+// LlvmEmitter.FunctionEmitter, top level here, with every field its partial
+// files declare (LlvmEmitter.cs, .Metadata.cs, .InlineArrays.cs, .Simd.cs),
+// and its members up to Instruction (FunctionEmitterInstructions.sb).
+//
+// The C#'s primary-constructor parameter 'module' is 'emitter' ('module' is
+// a keyword), and '_out' is 'output'. A field whose name a method has is
+// renamed: '_accessState' is 'accessStateMade', '_opaqueMetadata'
+// 'opaqueMetadataFound', '_threadLocalCache' 'threadLocalCacheMade'; and
+// C#'s Continue is 'continueAt' ('continue' is a keyword). The C#'s
+// '_scope' is 'scope' and its 'Debug' 'debug'.
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Text
+
+/// Writes one SIL function as an LLVM function.
+public final class FunctionEmitter {
+    let emitter: LlvmEmitter
+    let function: SilFunction
+    let suffix: String
+    let copy: Bool
+
+    /// What each SIL value is called, or its constant text.
+    var names: Dictionary<SilValue, String> = [:]
+
+    var labels: Dictionary<SilBlock, String> = [:]
+
+    /// The instructions of each SIL block, already written, keyed by the block.
+    var bodies: Dictionary<SilBlock, TextBuilder> = [:]
+
+    /// For each block argument, the values that reach it and the label each comes from.
+    var incoming: Dictionary<SilArgument, (value: String, from: String)[>..]> = [:]
+
+    /// Blocks created while writing: edge blocks and trap blocks.
+    let extra: TextBuilder = TextBuilder()
+
+    /// Scratch slots, allocated once in the entry block so that a loop does not grow the stack.
+    let entryAllocas: TextBuilder = TextBuilder()
+
+    /// The slots whose lifetimes are marked where they are used (LlvmLifetimes).
+    var lifetimeSlots: String[>..] = []
+
+    /// Of those, the ones that start empty, and the line that empties each.
+    var clearedSlots: Dictionary<String, String> = [:]
+
+    /// The running thread's accesses in progress, once found ('accessState()').
+    var accessStateMade: String? = none
+
+    /// The instruction after the one being written, in its block, or none after the last.
+    var next: SilInstruction? = none
+
+    /// Instructions an earlier one has written already, as part of its own.
+    var folded: Set<SilInstruction> = Set<SilInstruction>()
+
+    /// The arrays, by address, that an 'array_set' earlier in the block made
+    /// the only reference to their buffers, with nothing since that could
+    /// share one ('keepsSole'): a write to one again needs its index
+    /// checked, not its count of references (#366).
+    var sole: SilValue[>..] = []
+
+    var headerlessMade: HeaderlessObjects? = none
+
+    var frameArraysMade: HeaderlessArrays? = none
+
+    var soleBlockSlotsMade: Set<SilValue>? = none
+
+    var soleBlocksMade: Set<SilInstruction>? = none
+
+    var threadLocalCacheMade: (key: String, cell: String)? = none
+
+    /// Each type parameter's metadata, by name ('$metadata.T'), in unspecialised code.
+    var opaqueMetadataFound: Dictionary<String, String> = [:]
+
+    var opaqueSizes: Dictionary<String, String> = [:]
+
+    var hiddenFields: Dictionary<String, String> = [:]
+
+    var runtimeMetadata: Dictionary<String, String> = [:]
+
+    var opaqueStrides: Dictionary<String, String> = [:]
+
+    var opaqueArrays: Dictionary<String, String> = [:]
+
+    var output: TextBuilder = TextBuilder()
+    var currentLabel: String = ""
+    var temporaries: Int = 0
+    var extraBlocks: Int = 0
+
+    /// The function's subprogram, when there is debug information.
+    var scope: String? = none
+
+    /// The '!dbg' attachment for what is being written now.
+    var dbg: String = ""
+
+    /// The trap site the runtime is told of before a call that may trap.
+    var site: String = "null"
+
+    var writeBacks: String[>..] = []
+
+    /// The witness tables found in this function, by protocol and type (LlvmEmitter.Metadata.cs).
+    var knownTables: Dictionary<String, String> = [:]
+
+    // Fields other parts added.
+
+    public init(_ emitter: LlvmEmitter, _ function: SilFunction, suffix: String = "", copy: Bool = false) {
+        self.emitter = emitter
+        self.function = function
+        self.suffix = suffix
+        self.copy = copy
+    }
+}
+
+extension FunctionEmitter {
+    /// Whether what an instruction does leaves an array that was the only
+    /// reference to its buffer so: it computes, reads without a copy, or
+    /// stores a number. A call, a copy of a value that may be an array, a
+    /// store of one, or a destroy — which may run a deinit — may share or
+    /// replace it. An 'array_set' says for itself.
+    static fn keepsSole(_ instruction: SilInstruction) -> Bool {
+        if instruction is IntegerLiteralInst || instruction is FloatLiteralInst || instruction is MetadataInst || instruction is FunctionRefInst || instruction is GlobalAddrInst || instruction is CondFailInst {
+            return true
+        }
+
+        if instruction is StructElementAddrInst || instruction is TupleElementAddrInst || instruction is RefElementAddrInst {
+            return true
+        }
+
+        if instruction is LoadBorrowInst || instruction is EndBorrowInst || instruction is StructExtractInst || instruction is TupleExtractInst {
+            return true
+        }
+
+        if let load = instruction as? LoadInst {
+            return load.kind == .Trivial
+        }
+
+        if let store = instruction as? StoreInst {
+            return store.value.type.isTrivial
+        }
+
+        if instruction is StructInst || instruction is TupleInst || instruction is EnumInst {
+            return instruction.type.isTrivial
+        }
+
+        if let builtin = instruction as? BuiltinInst {
+            match builtin.name {
+                case "array_set", "array_count", "array_get", "array_get_borrowed" => return true
+                default                                                            => return Simplify.onlyComputes(builtin.name)
+            }
+        }
+
+        return false
+    }
+
+    /// The objects this function makes in its frame with no header. A
+    /// debugger reads an object's header for its type and count, so a build
+    /// with debug information keeps every one.
+    var headerless: HeaderlessObjects {
+        get {
+            if let made = headerlessMade {
+                return made
+            }
+
+            let emitter = self.emitter
+            let made = emitter.debug == none ? StackHeaders.find(function, { emitter.headerReaders }) : HeaderlessObjects.empty
+            headerlessMade = made
+            return made
+        }
+    }
+
+    /// The array literals this function makes in its frame with no header, which a debugger, too, would read.
+    var frameArrays: HeaderlessArrays {
+        get {
+            if let made = frameArraysMade {
+                return made
+            }
+
+            let emitter = self.emitter
+            let made = emitter.debug == none ? StackHeaders.findArrays(function, { emitter.headerReaders }) : HeaderlessArrays.empty
+            frameArraysMade = made
+            return made
+        }
+    }
+
+    /// The slots destroyed uncounted (PromoteToStack): each holds only
+    /// objects made here that nothing copies. An inline block in one is its
+    /// only reference all its life — made in the frame, or on the heap when
+    /// it outgrew the frame or did not fit — and never immortal: unique,
+    /// with no header read to know it.
+    var soleBlockSlots: Set<SilValue> {
+        get {
+            if let made = soleBlockSlotsMade {
+                return made
+            }
+
+            var made = Set<SilValue>()
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let destroy = instruction as? DestroyAddrInst, destroy.uncounted,
+                        let slot = destroy.address as? AllocStackInst, !slot.unmanaged, slot.elementType is StructType {
+                        _ = made.insert(destroy.address)
+                    }
+                }
+            }
+
+            soleBlockSlotsMade = made
+            return made
+        }
+    }
+
+    /// The blocks made in the frame that go only into such slots: made by
+    /// the code here as a frame block (the runtime's
+    /// sable_frame_block_metadata), with no call and nothing for the leak
+    /// check to count, as the slot's uncounted destroy passes over it.
+    var soleBlocks: Set<SilInstruction> {
+        get {
+            if let made = soleBlocksMade {
+                return made
+            }
+
+            let made = soleBlocksOf()
+            soleBlocksMade = made
+            return made
+        }
+    }
+
+    fn soleBlocksOf() -> Set<SilInstruction> {
+        var made = Set<SilInstruction>()
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let builtin = instruction as? BuiltinInst, builtin.name == "inline_new_stack" {
+                    _ = made.insert(instruction)
+                }
+            }
+        }
+
+        if made.isEmpty {
+            return made
+        }
+
+        for block in function.blocks {
+            for user in block.instructions {
+                for operand in user.operands {
+                    if let madeBlock = operand as? SilInstruction, made.contains(madeBlock) {
+                        var kept = false
+                        if let store = user as? StoreInst, store.value === madeBlock, soleBlockSlots.contains(store.address) {
+                            kept = true
+                        }
+
+                        if !kept {
+                            _ = made.remove(madeBlock)
+                        }
+                    }
+                }
+            }
+        }
+
+        return made
+    }
+
+    /// The uncounted destroy of an object made in the frame: an inline block
+    /// made as a frame block ('soleBlocks') is passed over, with no call;
+    /// any other, the runtime's.
+    fn destroyUncounted(_ type: SilType, _ pointer: String) {
+        guard let structType = type as? StructType, structType.isInline else {
+            line("call void @sable_destroy_uncounted(ptr \(pointer))")
+            return
+        }
+
+        let check = newLabel("blockframe")
+        let destroy = newLabel("blockdestroy")
+        let done = newLabel("blockdone")
+        let empty = fresh()
+        line("\(empty) = icmp eq ptr \(pointer), null")
+        line("br i1 \(empty), label %\(done), label %\(check)")
+        continueAt(check)
+        let metadata = fresh()
+        let inFrame = fresh()
+        line("\(metadata) = load ptr, ptr \(pointer)")
+        line("\(inFrame) = icmp eq ptr \(metadata), @sable_frame_block_metadata")
+        line("br i1 \(inFrame), label %\(done), label %\(destroy)")
+        continueAt(destroy)
+        line("call void @sable_destroy_uncounted(ptr \(pointer))")
+        line("br label %\(done)")
+        continueAt(done)
+    }
+
+    /// The headerless array literal a value is, or a slot holds: its elements alone, as many as its operands.
+    fn frameArray(_ value: SilValue) -> BuiltinInst? => frameArrays.holders[value]
+
+    /// The layout of a headerless array lent to a function: a header, of which that function reads the count and the elements' address, and the elements.
+    fn lentArrayType(_ literal: BuiltinInst) -> String => "{ %SableArrayHeader, [\(frameCapacity(literal)) x \(LlvmEmitter.type((literal.type as! ArrayType).element))] }"
+
+    /// The elements a headerless array has room for: its own, and one for each append to it.
+    fn frameCapacity(_ literal: BuiltinInst) -> Int => literal.operands.count + (frameArrays.appended[literal] ?? 0)
+
+    /// The layout of a headerless array appended to: its count, and its
+    /// elements with room for as many more as it is appended to.
+    fn countedArrayType(_ literal: BuiltinInst) -> String => "{ i64, [\(frameCapacity(literal)) x \(LlvmEmitter.type((literal.type as! ArrayType).element))] }"
+
+    /// The elements of a headerless array, where the value or a slot holding
+    /// it points: past its header, for one lent, or its count, for one
+    /// appended to.
+    fn frameElements(_ literal: BuiltinInst, _ array: String) -> String {
+        var layout: String
+        if frameArrays.lent.contains(literal) {
+            layout = lentArrayType(literal)
+        } else if frameArrays.appended[literal] != none {
+            layout = countedArrayType(literal)
+        } else {
+            return array
+        }
+
+        let elements = fresh()
+        line("\(elements) = getelementptr inbounds \(layout), ptr \(array), i32 0, i32 1")
+        return elements
+    }
+
+    /// The count of a headerless array: the literal's, or for one appended to, what it holds.
+    fn frameCount(_ literal: BuiltinInst, _ array: String) -> String {
+        if frameArrays.appended[literal] == none {
+            return "\(literal.operands.count)"
+        }
+
+        let count = fresh()
+        line("\(count) = load i64, ptr \(frameCountAddress(literal, array)), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmEmitter.lengthFacts)")
+        return count
+    }
+
+    /// Where a headerless array appended to keeps its count: first, or in the header of one lent.
+    fn frameCountAddress(_ literal: BuiltinInst, _ array: String) -> String {
+        if !frameArrays.lent.contains(literal) {
+            return array
+        }
+
+        let field = fresh()
+        line("\(field) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 1")
+        return field
+    }
+
+    /// An element's address in a headerless array: its index checked against the literal's count, unless proved in range.
+    fn frameElement(_ literal: BuiltinInst, _ array: String, _ index: String, _ check: Bool) -> String {
+        let element = (literal.type as! ArrayType).element
+        let elements = frameElements(literal, array)
+        if check {
+            indexTraps(index, frameCount(literal, array), 1)
+        }
+
+        let address = fresh()
+        line("\(address) = \(elementAt(element, elements, index))")
+        return address
+    }
+
+    /// The address of an element of the headerless array a slot holds.
+    fn frameSlotElement(_ literal: BuiltinInst, _ slot: String, _ index: String, _ check: Bool) -> String {
+        let elements = fresh()
+        line("\(elements) = load ptr, ptr \(slot), !tbaa \(LlvmEmitter.tbaaReference)")
+        return frameElement(literal, elements, index, check)
+    }
+
+    /// The elements of a headerless array released, each where it is.
+    fn destroyFrameArray(_ literal: BuiltinInst, _ array: String, _ mayBeNull: Bool) {
+        let element = (literal.type as! ArrayType).element
+        if element.isTrivial {
+            return
+        }
+
+        let done: String? = mayBeNull ? newLabel("arraydone") : none
+        if let done = done {
+            let empty = fresh()
+            let release = newLabel("arrayrelease")
+            line("\(empty) = icmp eq ptr \(array), null")
+            line("br i1 \(empty), label %\(done), label %\(release)")
+            continueAt(release)
+        }
+
+        let elements = frameElements(literal, array)
+        if frameArrays.appended[literal] != none {
+            // As many as it holds: a loop over them.
+            let count = frameCount(literal, array)
+            let entry = currentLabel
+            let head = newLabel("releasehead")
+            let body = newLabel("releasebody")
+            let after = newLabel("released")
+            line("br label %\(head)")
+            continueAt(head)
+            let index = fresh()
+            let next = fresh()
+            let more = fresh()
+            line("\(index) = phi i64 [ 0, %\(entry) ], [ \(next), %\(body) ]")
+            line("\(more) = icmp slt i64 \(index), \(count)")
+            line("br i1 \(more), label %\(body), label %\(after)")
+            continueAt(body)
+            let at = fresh()
+            let value = fresh()
+            line("\(at) = \(elementAt(element, elements, index))")
+            line("\(value) = load \(LlvmEmitter.type(element)), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
+            own(false, element, value)
+            line("\(next) = add nuw nsw i64 \(index), 1")
+            line("br label %\(head)")
+            continueAt(after)
+        } else {
+            for i in 0..<literal.operands.count {
+                let at = fresh()
+                let value = fresh()
+                line("\(at) = \(elementAt(element, elements, "\(i)"))")
+                line("\(value) = load \(LlvmEmitter.type(element)), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
+                own(false, element, value)
+            }
+        }
+
+        if let done = done {
+            line("br label %\(done)")
+            continueAt(done)
+        }
+    }
+
+    /// Whether an object made with no header is its fields alone: not when a callee is handed it, which expects the object whole.
+    fn fieldsAlone(_ alloc: AllocRefInst) -> Bool {
+        guard let lent = headerless.objects[alloc] else {
+            return false
+        }
+
+        return !lent && LlvmEmitter.canBeFieldsAlone(alloc.classType)
+    }
+
+    /// What a read in a loop is told of the array the loop writes, which it is not: ', !noalias' and the array's scope, or nothing.
+    fn noAlias(_ read: BuiltinInst) -> String => read.aliasScope > 0 ? ", !noalias \(emitter.aliasScopeList(function, read.aliasScope))" : ""
+
+    /// The uncounted destroy of a closure: of the object its context is, which nothing else holds.
+    fn destroyContext(_ destroy: SilInstruction, _ closure: String) {
+        let context = fresh()
+        line("\(context) = extractvalue { ptr, ptr } \(closure), 1")
+        if !destroyHeaderless(destroy, context) {
+            line("call void @sable_destroy_uncounted(ptr \(context))")
+        }
+    }
+
+    /// The uncounted destroy of an object with no header: its deinits and its fields', in place.
+    fn destroyHeaderless(_ destroy: SilInstruction, _ pointer: String) -> Bool {
+        // A headerless array: its elements released, where it may be in a
+        // slot that never held it.
+        if let array = frameArrays.destroys[destroy] {
+            destroyFrameArray(array, pointer, destroy is DestroyAddrInst)
+            return true
+        }
+
+        guard let alloc = headerless.destroys[destroy] else {
+            return false
+        }
+
+        if let helper = emitter.headerlessDestroy(alloc.classType, fieldsAlone(alloc)) {
+            line("call void \(helper)(ptr \(pointer))")
+        }
+
+        return true
+    }
+
+    /// The 'share_into_at' that follows a change to an array in an object's
+    /// field, of that field: taken, to be written where the runtime changed
+    /// the array — after an appended element is stored, as sharing the
+    /// buffer walks its elements. Changed in place, the buffer is the one
+    /// the field held, which is shared if the object is — what a shared
+    /// object reaches is — and in place means it is not: there is nothing
+    /// to share.
+    fn shareAfterSlowPath(_ slot: SilValue) -> (() -> ())? {
+        guard let share = next as? BuiltinInst, share.name == "share_into_at", share.operands.count == 2 else {
+            return none
+        }
+
+        let owner = share.operands[0]
+        let at = share.operands[1]
+        if at !== slot || owner.type is AddressType {
+            return none
+        }
+
+        _ = folded.insert(share)
+        let ownerName = name(owner)
+        let slotName = name(slot)
+        return {
+            self.shareInto(ownerName, { self.share(FunctionEmitter.shareable(share), self.shareValue(share, slotName)) }, false)
+        }
+    }
+
+    /// The running thread's accesses in progress (runtime/exclusivity.c),
+    /// found once, where the function starts — a function runs on one
+    /// thread from its entry to its return, an async one's resume too —
+    /// rather than at each access: on macOS each is a call (#346). Asked of
+    /// the runtime, not read as a thread-local here, which LLVM would find
+    /// again in every block that uses it.
+    fn accessState() -> String {
+        if let state = accessStateMade {
+            return state
+        }
+
+        let state = fresh()
+        accessStateMade = state
+        entryAllocas.append("  \(state) = call ptr @sable_access_state_here()\n")
+        return state
+    }
+
+    /// The code a function value calls: itself, or a closure's first half.
+    fn code(_ value: SilValue, _ name: String) -> String {
+        if !(value.type is ThickFunctionType) {
+            return name
+        }
+
+        let code = fresh()
+        line("\(code) = extractvalue { ptr, ptr } \(name), 0")
+        return code
+    }
+
+    /// The same storage: the same address, or the same field of the same object or of the same storage.
+    static fn sameAddress(_ first: SilValue, _ second: SilValue) -> Bool {
+        if first === second {
+            return true
+        }
+
+        if let a = first as? RefElementAddrInst, let b = second as? RefElementAddrInst, a.fieldIndex == b.fieldIndex, a.reference === b.reference {
+            return true
+        }
+
+        if let c = first as? StructElementAddrInst, let d = second as? StructElementAddrInst, c.fieldIndex == d.fieldIndex {
+            return FunctionEmitter.sameAddress(c.address, d.address)
+        }
+
+        return false
+    }
+
+    fn threadLocalCache() -> (key: String, cell: String) {
+        if let cache = threadLocalCacheMade {
+            return cache
+        }
+
+        let cache = (key: fresh(), cell: fresh())
+        entryAllocas.append("  \(cache.key) = alloca i64, align 8\n  \(cache.cell) = alloca i64, align 8\n  store i64 0, ptr \(cache.key)\n")
+        threadLocalCacheMade = cache
+        return cache
+    }
+
+    /// Where this thread's value of a thread-local is: the latest found in
+    /// this function remembered, key and cell, so that a `value += x`, or
+    /// one in a loop, asks the runtime once (#179). A cell does not move
+    /// while its thread-local lives, whatever is made or freed in the
+    /// thread's table, and a function runs on one thread from its entry to
+    /// its return (an async one's resume too); a key is never made again
+    /// (its generation, runtime/parallel.c), so a freed one is never found
+    /// here. None found (0) is not remembered: what makes the value is then
+    /// to run once.
+    fn findThreadLocal(_ key: String, _ result: () -> String) {
+        let cache = threadLocalCache()
+        let keySlot = cache.key
+        let cellSlot = cache.cell
+
+        let known = fresh()
+        let same = fresh()
+        let remembered = fresh()
+        let found = fresh()
+        let present = fresh()
+        let kept = fresh()
+        let hit = newLabel("thread_local_known")
+        let call = newLabel("thread_local_find")
+        let done = newLabel("thread_local_found")
+        line("\(known) = load i64, ptr \(keySlot)")
+        line("\(same) = icmp eq i64 \(known), \(key)")
+        line("br i1 \(same), label %\(hit), label %\(call), !prof !{!\"branch_weights\", i32 2000, i32 1}")
+        continueAt(hit)
+        line("\(remembered) = load i64, ptr \(cellSlot)")
+        line("br label %\(done)")
+        continueAt(call)
+        line("\(found) = call i64 @sable_thread_local_find(i64 \(key))")
+        line("\(present) = icmp ne i64 \(found), 0")
+        line("\(kept) = select i1 \(present), i64 \(key), i64 0")
+        line("store i64 \(kept), ptr \(keySlot)")
+        line("store i64 \(found), ptr \(cellSlot)")
+        line("br label %\(done)")
+        continueAt(done)
+        line("\(result()) = phi i64 [ \(remembered), %\(hit) ], [ \(found), %\(call) ]")
+    }
+
+    /// The metadata of a type unspecialised code holds indirectly: a type
+    /// parameter's as the function is given it; an optional's or a tuple's
+    /// made at run time from its parts' where the function starts
+    /// ('sable_aggregate_type', 'sable_tuple_type'), once per instance and
+    /// kept at the call that asks.
+    fn opaqueMetadata(_ type: SilType) -> String {
+        // A union of opaque types: made at run time from its members'.
+        if let unionType = type as? OpaqueType, unionType.name.contains(SilGen.unionName) {
+            let unionName = unionType.name
+            if let joined = opaqueMetadataFound[unionName] {
+                return joined
+            }
+
+            var members: String[>..] = []
+            for member in unionName.split(SilGen.unionName) {
+                members.append(opaqueMetadata(OpaqueType(String(member))))
+            }
+
+            let array = fresh()
+            entryAllocas.append("  \(array) = alloca [\(members.count) x ptr], align 8\n")
+            for i in 0..<members.count {
+                let at = fresh()
+                entryAllocas.append("  \(at) = getelementptr inbounds [\(members.count) x ptr], ptr \(array), i32 0, i32 \(i)\n")
+                entryAllocas.append("  store ptr \(members[i]), ptr \(at)\n")
+            }
+
+            let joined = fresh()
+            entryAllocas.append("  \(joined) = call ptr @sable_structural_union_type(i64 \(members.count), ptr \(array))\n")
+            opaqueMetadataFound[unionName] = joined
+            return joined
+        }
+
+        if let opaque = type as? OpaqueType {
+            if let metadata = opaqueMetadataFound[opaque.name] {
+                return metadata
+            }
+
+            if let associated = function.associatedMetadata.first(where: { $0.name == opaque.name }) {
+                return associatedMetadata(associated)
+            }
+
+            fatalError("\(function.name) has no metadata for \(type.description)\n\(SilPrinter.print(function))")
+        }
+
+        let key = type.description
+        if let made = runtimeMetadata[key] {
+            return made
+        }
+
+        var parts: String[>..] = []
+        if let tuple = type as? TupleType {
+            for element in tuple.elements {
+                parts.append(partMetadata(element))
+            }
+        } else if let enumType = type as? EnumType {
+            for enumCase in enumType.cases {
+                if let payload = enumCase.payload {
+                    parts.append(partMetadata(payload))
+                } else {
+                    parts.append("null")
+                }
+            }
+
+            for argument in enumType.typeArguments {
+                parts.append(partMetadata(argument))
+            }
+        } else if let structType = type as? StructType {
+            for structField in structType.fields {
+                parts.append(partMetadata(structField.type))
+            }
+
+            for argument in structType.typeArguments {
+                parts.append(partMetadata(argument))
+            }
+        } else if let classType = type as? ClassType {
+            for classField in classType.fields {
+                parts.append(fieldMetadata(classField.type))
+            }
+
+            for argument in classType.typeArguments {
+                parts.append(partMetadata(argument))
+            }
+        } else {
+            fatalError("no metadata made at run time for \(type.description) in \(function.name)")
+        }
+
+        let list = fresh()
+        entryAllocas.append("  \(list) = alloca [\(parts.count) x ptr], align 8\n")
+        for i in 0..<parts.count {
+            let at = fresh()
+            entryAllocas.append("  \(at) = getelementptr inbounds [\(parts.count) x ptr], ptr \(list), i32 0, i32 \(i)\n")
+            entryAllocas.append("  store ptr \(parts[i]), ptr \(at)\n")
+        }
+
+        let made = fresh()
+        let cache = emitter.runtimeCache()
+        if type is TupleType {
+            entryAllocas.append("  \(made) = call ptr @sable_tuple_type(ptr \(cache), i64 \(parts.count), ptr \(list))\n")
+        } else if type is ClassType {
+            entryAllocas.append("  \(made) = call ptr @sable_class_type(ptr \(cache), ptr \(emitter.aggregateShape(type as! NominalType)), ptr \(list))\n")
+        } else {
+            entryAllocas.append("  \(made) = call ptr @sable_aggregate_type(ptr \(cache), ptr \(emitter.aggregateShape(type as! NominalType)), ptr \(list))\n")
+        }
+
+        runtimeMetadata[key] = made
+        return made
+    }
+
+    /// An associated type's metadata, found where the function starts: from
+    /// the table of its base's conformance — one the function is given,
+    /// through its bases, or the registry's — as its conformer binds it.
+    fn associatedMetadata(_ associated: SilAssociatedMetadata) -> String {
+        let baseMetadata = opaqueMetadata(OpaqueType(associated.base))
+        var table: String
+        if let given = associated.table, let passed = hidden(given) {
+            table = passed
+            for step in associated.path {
+                table = entryTableEntry(table, LlvmEmitter.witnessTableBases, step)
+            }
+        } else {
+            table = fresh()
+            entryAllocas.append("  \(table) = call ptr @sable_witness_table_cached(ptr \(emitter.witnessCache()), ptr \(baseMetadata), ptr \(emitter.protocolDescriptor(associated.protocolName)))\n")
+        }
+
+        let made = entryTableEntry(table, LlvmEmitter.witnessTableAssociated, associated.index)
+        opaqueMetadataFound[associated.name] = made
+        return made
+    }
+
+    /// A hidden parameter by its name ('$metadata.T', a table): the
+    /// function's own, or, for an unspecialised async function's resume and
+    /// drop functions, its frame's field of that name, read where the
+    /// function starts.
+    fn hidden(_ name: String) -> String? {
+        if let at = function.parameterNames.firstIndex(of: name), at < function.entry.arguments.count, function.hiddenFrame == none {
+            return "%p\(at)"
+        }
+
+        guard let frame = function.hiddenFrame else {
+            return none
+        }
+
+        let frameField = frame.fieldIndex(name)
+        if frameField < 0 {
+            return none
+        }
+
+        if let loaded = hiddenFields[name] {
+            return loaded
+        }
+
+        let address = fresh()
+        let loaded = fresh()
+        entryAllocas.append("  \(address) = getelementptr inbounds \(LlvmEmitter.objectType(frame)), ptr %p0, i32 0, i32 \(LlvmEmitter.objectSlot(frame, frameField))\n")
+        entryAllocas.append("  \(loaded) = load ptr, ptr \(address)\n")
+        hiddenFields[name] = loaded
+        return loaded
+    }
+
+    /// An entry of a witness table's array, read where the function starts.
+    fn entryTableEntry(_ table: String, _ tableField: Int, _ index: Int) -> String {
+        let at = fresh()
+        let array = fresh()
+        let slot = fresh()
+        let entry = fresh()
+        entryAllocas.append("  \(at) = getelementptr inbounds \(emitter.witnessTableRecord), ptr \(table), i32 0, i32 \(tableField)\n")
+        entryAllocas.append(emitter.loadRef(array, at))
+        entryAllocas.append("  \(slot) = getelementptr inbounds \(emitter.refType), ptr \(array), i64 \(index)\n")
+        entryAllocas.append(emitter.loadRef(entry, slot))
+        return entry
+    }
+
+    /// A class's field's metadata, for a class's made at run time: as a
+    /// part's, but a reference to an object of a generic class of another
+    /// generic type ('Log<Repo<T>>', in Repo<T>) is any reference, as making
+    /// that one's would lead back here.
+    fn fieldMetadata(_ part: SilType) -> String {
+        let isGeneric = { (type: SilType) -> Bool in
+            guard SilType.mentionsOpaque(type), let nominal = type as? NominalType else {
+                return false
+            }
+
+            return !nominal.typeArguments.isEmpty
+        }
+
+        if let classType = part as? ClassType, !classType.typeArguments.isEmpty, classType.typeArguments.contains(where: isGeneric) {
+            return emitter.typeMetadataGlobal(SilType.object)
+        }
+
+        return partMetadata(part)
+    }
+
+    /// A part's metadata, for one made at run time: an indirect one's, an array of them's, or a constant.
+    fn partMetadata(_ part: SilType) -> String {
+        if !SilType.mentionsOpaque(part) {
+            return emitter.typeMetadataGlobal(part)
+        }
+
+        if part is ArrayType || part is SliceType {
+            let of = partMetadata(ArrayType.elementOf(part)!)
+            let made = fresh()
+            entryAllocas.append("  \(made) = call ptr @sable_\(part is SliceType ? "slice" : "array")_type(ptr \(emitter.runtimeCache()), ptr \(of))\n")
+            return made
+        }
+
+        // A function, of any type: two words, the second counted.
+        if part is ThickFunctionType {
+            return emitter.typeMetadataGlobal(ThickFunctionType(FunctionType([], SilType.unit)))
+        }
+
+        return opaqueMetadata(part)
+    }
+
+    /// The size of an opaque type's values, read from its metadata where the function starts.
+    fn opaqueSize(_ type: SilType) -> String {
+        // One held in memory whose layout is known: a constant.
+        if !SilType.isIndirect(type) {
+            return "ptrtoint (ptr getelementptr (\(LlvmEmitter.type(type)), ptr null, i32 1) to i64)"
+        }
+
+        if let size = opaqueSizes[type.description] {
+            return size
+        }
+
+        let of = opaqueMetadata(type)
+        let at = fresh()
+        let size = fresh()
+        entryAllocas.append("  \(at) = getelementptr inbounds %SableTypeMetadata, ptr \(of), i32 0, i32 \(LlvmEmitter.metadataSizeField)\n")
+        entryAllocas.append("  \(size) = load i64, ptr \(at)\n")
+        opaqueSizes[type.description] = size
+        return size
+    }
+
+    /// A buffer for an opaque value, of its metadata's size, made where the
+    /// function starts — one for each value, which a loop reuses, so the
+    /// frame does not grow as it runs.
+    fn opaqueBuffer(_ type: SilType) -> String {
+        // One whose layout is known: storage of its type, live where it
+        // is used (LlvmLifetimes): a struct a call returns, or one made
+        // to pass by value, shares memory with others never live with it.
+        if !SilType.isIndirect(type) {
+            let storage = fresh()
+            entryAllocas.append("  \(storage) = alloca \(LlvmEmitter.type(type)), align \(16.max(other: LlvmEmitter.align(type)))\n")
+            lifetimeSlots.append(storage)
+            return storage
+        }
+
+        let size = opaqueSize(type)
+        let buffer = fresh()
+        entryAllocas.append("  \(buffer) = alloca i8, i64 \(size), align 16\n")
+        return buffer
+    }
+
+    /// The stride of an opaque type's values in an array, read from its metadata where the function starts.
+    fn opaqueStride(_ type: SilType) -> String {
+        if let stride = opaqueStrides[type.description] {
+            return stride
+        }
+
+        let of = opaqueMetadata(type)
+        let at = fresh()
+        let stride = fresh()
+        entryAllocas.append("  \(at) = getelementptr inbounds %SableTypeMetadata, ptr \(of), i32 0, i32 \(LlvmEmitter.metadataStrideField)\n")
+        entryAllocas.append("  \(stride) = load i64, ptr \(at)\n")
+        opaqueStrides[type.description] = stride
+        return stride
+    }
+
+    /// An array's object metadata: a constant for a type known here; for an
+    /// opaque element, the runtime's, made from the element's metadata the
+    /// first time any code asks ('sable_array_metadata'), found where the
+    /// function starts.
+    fn arrayMetadataOf(_ type: ArrayType) -> String {
+        if !SilType.isIndirect(type.element) {
+            return emitter.arrayMetadata(type)
+        }
+
+        let element = type.element
+        if let metadata = opaqueArrays[element.description] {
+            return metadata
+        }
+
+        let cache = emitter.runtimeCache()
+        let of = opaqueMetadata(element)
+        let metadata = fresh()
+        entryAllocas.append("  \(metadata) = call ptr @sable_array_metadata(ptr \(cache), ptr \(of))\n")
+        opaqueArrays[element.description] = metadata
+        return metadata
+    }
+
+    /// The address of an element of an array's buffer, by its index: by the stride, for an opaque one.
+    fn elementAt(_ element: SilType, _ elements: String, _ index: String) -> String {
+        if !SilType.isIndirect(element) {
+            return "getelementptr inbounds \(LlvmEmitter.type(element)), ptr \(elements), i64 \(index)"
+        }
+
+        let offset = fresh()
+        line("\(offset) = mul nsw i64 \(index), \(opaqueStride(element))")
+        return "getelementptr inbounds i8, ptr \(elements), i64 \(offset)"
+    }
+
+    /// A value stored into an element's place: an opaque one moved there.
+    fn storeElement(_ element: SilType, _ value: String, _ at: String) {
+        if LlvmEmitter.held(element) {
+            opaqueMove(element, at, value)
+        } else {
+            line("store \(LlvmEmitter.type(element)) \(value), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
+        }
+    }
+
+    /// A BF16 is lowered to its bits, an i16, and widened and narrowed by
+    /// integer arithmetic alone: LLVM's own bfloat is selected on some
+    /// targets not at all (AArch64 without +bf16, LLVM 18) and narrowed
+    /// from a double on others through a float, rounding twice. This is the
+    /// float a BF16 widens to exactly: its bits, the float's top sixteen.
+    fn bf16ToFloat(_ value: String) -> String {
+        let wide = fresh()
+        let shifted = fresh()
+        let result = fresh()
+        line("\(wide) = zext i16 \(value) to i32")
+        line("\(shifted) = shl i32 \(wide), 16")
+        line("\(result) = bitcast i32 \(shifted) to float")
+        return result
+    }
+
+    /// The double a BF16 widens to exactly.
+    fn bf16ToDouble(_ value: String) -> String {
+        let result = fresh()
+        line("\(result) = fpext float \(bf16ToFloat(value)) to double")
+        return result
+    }
+
+    /// The float rounded to the nearest BF16, ties to even, as
+    /// 'BFloat16.FromSingle': a NaN stays one, made quiet.
+    fn floatToBf16(_ value: String, _ result: String) {
+        let bits = fresh()
+        let high = fresh()
+        let odd = fresh()
+        let bias = fresh()
+        let rounded = fresh()
+        let roundedHigh = fresh()
+        let quiet = fresh()
+        let isNaN = fresh()
+        let chosen = fresh()
+        line("\(bits) = bitcast float \(value) to i32")
+        line("\(high) = lshr i32 \(bits), 16")
+        line("\(odd) = and i32 \(high), 1")
+        line("\(bias) = add i32 \(odd), 32767")
+        line("\(rounded) = add i32 \(bits), \(bias)")
+        line("\(roundedHigh) = lshr i32 \(rounded), 16")
+        line("\(quiet) = or i32 \(high), 64")
+        line("\(isNaN) = fcmp uno float \(value), \(value)")
+        line("\(chosen) = select i1 \(isNaN), i32 \(quiet), i32 \(roundedHigh)")
+        line("\(result) = trunc i32 \(chosen) to i16")
+    }
+
+    /// The double rounded once to the nearest BF16, as
+    /// 'BFloat16.FromDouble': through a float rounded to odd, its last bit
+    /// set where anything was cut off, so the second rounding never lands
+    /// on a tie the first made. A NaN is the quiet one.
+    fn doubleToBf16(_ value: String, _ result: String) {
+        let single = fresh()
+        let back = fresh()
+        let inexact = fresh()
+        let magnitude = fresh()
+        let finite = fresh()
+        let adjust = fresh()
+        let bits = fresh()
+        let backMagnitude = fresh()
+        let valueMagnitude = fresh()
+        let away = fresh()
+        let down = fresh()
+        let towardZero = fresh()
+        let odd = fresh()
+        let adjusted = fresh()
+        let oddSingle = fresh()
+        let narrowed = fresh()
+        let isNaN = fresh()
+        line("\(single) = fptrunc double \(value) to float")
+        line("\(back) = fpext float \(single) to double")
+        line("\(inexact) = fcmp one double \(back), \(value)")
+        line("\(magnitude) = call float @llvm.fabs.f32(float \(single))")
+        line("\(finite) = fcmp one float \(magnitude), 0x7FF0000000000000")
+        line("\(adjust) = and i1 \(inexact), \(finite)")
+        line("\(bits) = bitcast float \(single) to i32")
+        line("\(backMagnitude) = call double @llvm.fabs.f64(double \(back))")
+        line("\(valueMagnitude) = call double @llvm.fabs.f64(double \(value))")
+        line("\(away) = fcmp ogt double \(backMagnitude), \(valueMagnitude)")
+        line("\(down) = sub i32 \(bits), 1")
+        line("\(towardZero) = select i1 \(away), i32 \(down), i32 \(bits)")
+        line("\(odd) = or i32 \(towardZero), 1")
+        line("\(adjusted) = select i1 \(adjust), i32 \(odd), i32 \(bits)")
+        line("\(oddSingle) = bitcast i32 \(adjusted) to float")
+        floatToBf16(oddSingle, narrowed)
+        line("\(isNaN) = fcmp uno double \(value), \(value)")
+        line("\(result) = select i1 \(isNaN), i16 32704, i16 \(narrowed)")
+    }
+
+    /// A BF16's intrinsic: on the double it widens to exactly, then narrowed
+    /// once — as the interpreter computes it, and with nothing asked of the
+    /// machine's bfloat support but the two conversions. Its next value up,
+    /// and its exponent, from its bits and the float it widens to.
+    fn bf16Intrinsic(_ op: String, _ builtin: BuiltinInst, _ operands: String[>..]) -> Bool {
+        let widened = { (index: Int) -> String in
+            if builtin.operands[index].type != SilType.bf16 {
+                return operands[index]
+            }
+
+            return self.bf16ToDouble(operands[index])
+        }
+
+        let narrowed = { (wide: String) -> String in
+            let name = self.fresh()
+            self.names[builtin] = name
+            self.doubleToBf16(wide, name)
+            return name
+        }
+
+        match op {
+            case "sqrt", "floor", "ceil", "trunc", "round", "round_even" => {
+                let x = widened(0)
+                let computed = fresh()
+                line("\(computed) = call double @llvm.\(op == "round_even" ? "nearbyint" : op).f64(double \(x))")
+                _ = narrowed(computed)
+                return true
+            }
+
+            case "copysign", "minimum", "maximum" => {
+                let x = widened(0)
+                let y = widened(1)
+                let computed = fresh()
+                line("\(computed) = call double @llvm.\(op).f64(double \(x), double \(y))")
+                _ = narrowed(computed)
+                return true
+            }
+
+            case "remainder" => {
+                let x = widened(0)
+                let y = widened(1)
+                let computed = fresh()
+                line("\(computed) = call double @remainder(double \(x), double \(y))")
+                _ = narrowed(computed)
+                return true
+            }
+
+            case "fma" => {
+                let x = widened(0)
+                let y = widened(1)
+                let z = widened(2)
+                let computed = fresh()
+                line("\(computed) = call double @llvm.fma.f64(double \(x), double \(y), double \(z))")
+                _ = narrowed(computed)
+                return true
+            }
+
+            case "scale" => {
+                let x = widened(0)
+                let low = fresh()
+                let clamped = fresh()
+                let power = fresh()
+                let computed = fresh()
+                line("\(low) = call i64 @llvm.smax.i64(i64 \(operands[1]), i64 -100000)")
+                line("\(clamped) = call i64 @llvm.smin.i64(i64 \(low), i64 100000)")
+                line("\(power) = trunc i64 \(clamped) to i32")
+                line("\(computed) = call double @llvm.ldexp.f64.i32(double \(x), i32 \(power))")
+                _ = narrowed(computed)
+                return true
+            }
+
+            case "exponent" => {
+                let x = widened(0)
+                let parts = fresh()
+                let exponent = fresh()
+                let less = fresh()
+                let wide = fresh()
+                let magnitude = fresh()
+                let finite = fresh()
+                let isZero = fresh()
+                let unlessZero = fresh()
+                line("\(parts) = call { double, i32 } @llvm.frexp.f64.i32(double \(x))")
+                line("\(exponent) = extractvalue { double, i32 } \(parts), 1")
+                line("\(less) = sub i32 \(exponent), 1")
+                line("\(wide) = sext i32 \(less) to i64")
+                line("\(magnitude) = call double @llvm.fabs.f64(double \(x))")
+                line("\(finite) = fcmp olt double \(magnitude), \(FunctionEmitter.floatInfinity)")
+                line("\(isZero) = fcmp oeq double \(magnitude), \(FunctionEmitter.floatZero)")
+                line("\(unlessZero) = select i1 \(finite), i64 \(wide), i64 \(Int.max)")
+                let result = fresh()
+                names[builtin] = result
+                line("\(result) = select i1 \(isZero), i64 \(Int.min), i64 \(unlessZero)")
+                return true
+            }
+
+            // As any float's: the bits one away from zero, or toward it.
+            case "next_up" => {
+                let x = widened(0)
+                let bits = fresh()
+                let up = fresh()
+                let down = fresh()
+                let positive = fresh()
+                let stepped = fresh()
+                let isZero = fresh()
+                let fromZero = fresh()
+                let isStuck = fresh()
+                let value = fresh()
+                line("\(bits) = or i16 \(operands[0]), 0")
+                line("\(up) = add i16 \(bits), 1")
+                line("\(down) = sub i16 \(bits), 1")
+                line("\(positive) = fcmp ogt double \(x), \(FunctionEmitter.floatZero)")
+                line("\(stepped) = select i1 \(positive), i16 \(up), i16 \(down)")
+                line("\(isZero) = fcmp oeq double \(x), \(FunctionEmitter.floatZero)")
+                line("\(fromZero) = select i1 \(isZero), i16 1, i16 \(stepped)")
+                line("\(value) = or i16 \(fromZero), 0")
+                line("\(isStuck) = fcmp ueq double \(x), \(FunctionEmitter.floatInfinity)")
+                let result = fresh()
+                names[builtin] = result
+                line("\(result) = select i1 \(isStuck), i16 \(operands[0]), i16 \(value)")
+                return true
+            }
+
+            default => {
+                return false
+            }
+        }
+    }
+
+    /// An atomic operation on the value at a raw address. Its memory
+    /// ordering is an Int, 0 relaxed to 4 sequentially consistent, and a
+    /// branch for each is emitted, joined after: LLVM folds them to the one
+    /// a constant names, as every call through Atomic's members has once
+    /// they are inlined. An ordering an instruction cannot take is the
+    /// nearest one it can (the library refuses such a one before it gets
+    /// here). A Bool is a byte in memory.
+    fn atomic(_ builtin: BuiltinInst, _ operands: String[>..], _ result: @escaping () -> String) {
+        let orderings: String[>..] = ["monotonic", "acquire", "release", "acq_rel", "seq_cst"]
+        if builtin.name == "atomic_fence" {
+            // A relaxed fence orders nothing: it is no instruction at all.
+            ordered(operands[0], none, { ordering in
+                if ordering != 0 {
+                    self.line("fence \(orderings[ordering])")
+                }
+
+                return none
+            })
+
+            return
+        }
+
+        let (head, typeName) = builtin.name.splitLastOnce("_")!
+        let op = String(head.dropFirst(7))
+        let type = SilType.atomicTypes.first(where: { $0.description == typeName })!
+        let isBool = type == SilType.bool
+        let stored = isBool ? "i8" : LlvmEmitter.type(type)
+        let align = TypeLayout.size(type)
+        let signed = SilType.integerInfo(type)?.signed ?? false
+        let at = rawAddress(operands[0])
+
+        let widened = { (value: String) -> String in
+            if !isBool {
+                return value
+            }
+
+            let wide = self.fresh()
+            self.line("\(wide) = zext i1 \(value) to i8")
+            return wide
+        }
+
+        let narrowed = { (value: String) -> String in
+            if !isBool {
+                return value
+            }
+
+            let narrow = self.fresh()
+            self.line("\(narrow) = icmp ne i8 \(value), 0")
+            return narrow
+        }
+
+        match op {
+            case "load" => {
+                ordered(operands[1], LlvmEmitter.type(type), { ordering in
+                    let loaded = self.fresh()
+                    let taken = ordering == 2 ? 0 : ordering == 3 ? 1 : ordering
+                    self.line("\(loaded) = load atomic \(stored), ptr \(at) \(orderings[taken]), align \(align)")
+                    return narrowed(loaded)
+                }, result: result)
+            }
+
+            case "store" => {
+                let value = widened(operands[1])
+                ordered(operands[2], none, { ordering in
+                    let taken = ordering == 1 ? 0 : ordering == 3 ? 2 : ordering
+                    self.line("store atomic \(stored) \(value), ptr \(at) \(orderings[taken]), align \(align)")
+                    return none
+                })
+            }
+
+            case "compare_exchange", "compare_exchange_weak" => {
+                let expected = widened(operands[1])
+                let desired = widened(operands[2])
+                let tupleType = LlvmEmitter.type(builtin.type)
+                ordered(operands[3], tupleType, { ordering in
+                    let failure = ordering == 2 ? 0 : ordering == 3 ? 1 : ordering
+                    let pair = self.fresh()
+                    let old = self.fresh()
+                    let swapped = self.fresh()
+                    let first = self.fresh()
+                    let both = self.fresh()
+                    self.line("\(pair) = cmpxchg \(op == "compare_exchange_weak" ? "weak " : "")ptr \(at), \(stored) \(expected), \(stored) \(desired) \(orderings[ordering]) \(orderings[failure]), align \(align)")
+                    self.line("\(old) = extractvalue { \(stored), i1 } \(pair), 0")
+                    self.line("\(swapped) = extractvalue { \(stored), i1 } \(pair), 1")
+                    self.line("\(first) = insertvalue \(tupleType) undef, \(LlvmEmitter.type(type)) \(narrowed(old)), 0")
+                    self.line("\(both) = insertvalue \(tupleType) \(first), i1 \(swapped), 1")
+                    return both
+                }, result: result)
+            }
+
+            default => {
+                var rmw = op
+                if op == "exchange" {
+                    rmw = "xchg"
+                } else if op == "min" {
+                    rmw = signed ? "min" : "umin"
+                } else if op == "max" {
+                    rmw = signed ? "max" : "umax"
+                }
+
+                let operand = widened(operands[1])
+                ordered(operands[2], LlvmEmitter.type(type), { ordering in
+                    let found = self.fresh()
+                    self.line("\(found) = atomicrmw \(rmw) ptr \(at), \(stored) \(operand) \(orderings[ordering]), align \(align)")
+                    return narrowed(found)
+                }, result: result)
+            }
+        }
+    }
+
+    /// A branch for each memory ordering, 0 to 4, of the Int given —
+    /// anything else taken as 4 — each emitted by 'body', and their values,
+    /// of the type given, joined in the result.
+    fn ordered(_ ordering: String, _ type: String?, _ body: (Int) -> String?, result: (() -> String)? = none) {
+        let join = newLabel("ordered")
+        var orderingLabels: String[>..] = []
+        for i in 0..<5 {
+            orderingLabels.append(newLabel("ordering\(i)"))
+        }
+
+        line("switch i64 \(ordering), label %\(orderingLabels[4]) [ i64 0, label %\(orderingLabels[0]) i64 1, label %\(orderingLabels[1]) i64 2, label %\(orderingLabels[2]) i64 3, label %\(orderingLabels[3]) ]")
+        var reaching: (value: String, label: String)[>..] = []
+        for i in 0..<5 {
+            continueAt(orderingLabels[i])
+            if let value = body(i) {
+                reaching.append((value: value, label: currentLabel))
+            }
+
+            line("br label %\(join)")
+        }
+
+        continueAt(join)
+        if let type = type, let result = result {
+            var phis: String[>..] = []
+            for v in reaching {
+                phis.append("[ \(v.value), %\(v.label) ]")
+            }
+
+            line("\(result()) = phi \(type) \(phis.joined(separator: ", "))")
+        }
+    }
+
+    /// A raw address, an Int, as a pointer.
+    fn rawAddress(_ address: String) -> String {
+        let pointer = fresh()
+        line("\(pointer) = inttoptr i64 \(address) to ptr")
+        return pointer
+    }
+
+    /// An opaque value moved from one place to another: its bits, as every type's take is.
+    fn opaqueMove(_ type: SilType, _ destination: String, _ source: String) {
+        line("call void @llvm.memmove.p0.p0.i64(ptr \(destination), ptr \(source), i64 \(opaqueSize(type)), i1 false)")
+    }
+
+    /// One of an opaque type's value witnesses, called on its values' addresses and its metadata.
+    fn opaqueWitness(_ type: SilType, _ witness: Int, _ addresses: String[>..]) {
+        // One whose layout is known (an inline array, or what holds one):
+        // its bits moved, and what it holds copied or destroyed in place.
+        if !SilType.isIndirect(type) {
+            if witness == LlvmEmitter.copyWitness {
+                opaqueMove(type, addresses[0], addresses[1])
+                own(true, type, addresses[0])
+                return
+            } else if witness == LlvmEmitter.takeWitness {
+                opaqueMove(type, addresses[0], addresses[1])
+                return
+            } else if witness == LlvmEmitter.assignWitness {
+                own(true, type, addresses[1])
+                own(false, type, addresses[0])
+                opaqueMove(type, addresses[0], addresses[1])
+                return
+            } else if witness == LlvmEmitter.assignWithTakeWitness {
+                own(false, type, addresses[0])
+                opaqueMove(type, addresses[0], addresses[1])
+                return
+            } else if witness == LlvmEmitter.destroyWitness {
+                own(false, type, addresses[0])
+                return
+            }
+        }
+
+        let metadata = opaqueMetadata(type)
+        let witnesses = fresh()
+        let table = fresh()
+        let at = fresh()
+        let code = fresh()
+        line("\(witnesses) = getelementptr inbounds %SableTypeMetadata, ptr \(metadata), i32 0, i32 \(LlvmEmitter.metadataWitnessesField)")
+        line("\(table) = load ptr, ptr \(witnesses)\(LlvmEmitter.invariantLoad)")
+        line("\(at) = getelementptr inbounds %SableValueWitnesses, ptr \(table), i32 0, i32 \(witness)")
+        line("\(code) = load ptr, ptr \(at)\(LlvmEmitter.invariantLoad)")
+        var passed: String[>..] = []
+        for address in addresses {
+            passed.append("ptr \(address)")
+        }
+
+        line("call void \(code)(\(passed.joined(separator: ", ")), ptr \(metadata))")
+    }
+
+    /// A slot made where the function starts, its lifetime marked where
+    /// it is used (LlvmLifetimes), so that scratch never live at once
+    /// shares memory.
+    fn scratch(_ type: String, align: Int = 0) -> String {
+        let name = fresh()
+        entryAllocas.append("  ")
+        entryAllocas.append(name)
+        entryAllocas.append(" = alloca ")
+        entryAllocas.append(type)
+        entryAllocas.append(align > 0 ? ", align \(align)" : "")
+        entryAllocas.append("\n")
+        lifetimeSlots.append(name)
+        return name
+    }
+
+    /// The node for a lexical scope of the function (DebugInfo.scope).
+    fn scopeNode(_ scope: Int) -> String => debug!.scope(function, scope, suffix)
+
+    var debug: DebugInfo? => emitter.debug
+
+    /// What a parameter's pointer is known to point to for the whole call:
+    /// storage the caller lends, or an object it keeps alive. Read before it
+    /// is known to be needed, it faults no more than when it is: what lets
+    /// LLVM load an array's buffer once before a loop that may not go round.
+    static fn dereferenceable(_ argument: SilArgument) -> String {
+        var size = 0
+        var align = 1
+        if let address = argument.type as? AddressType, !SilType.isIndirect(address.pointee), !SilType.mentionsOpaque(address.pointee) {
+            size = TypeLayout.size(address.pointee)
+            align = TypeLayout.align(address.pointee)
+        } else if let held = argument.type as? ClassType, !held.isCoroutineFrame, !SilType.mentionsOpaque(held), SilVerifier.ownershipOf(argument) == .Guaranteed {
+            size = TypeLayout.object(held).size
+            align = TypeLayout.pointerBytes
+        }
+
+        return size > 0 ? " dereferenceable(\(size)) align \(align.min(other: LlvmEmitter.heapAlign))" : ""
+    }
+
+    public fn emit() -> String {
+        // Every function has a subprogram; one the compiler made, with no
+        // source of its own, is artificial, its code all at line 0.
+        if let info = debug {
+            scope = info.subprogram(function, suffix)
+            dbg = entryLocation
+        }
+
+        for i in 0..<function.blocks.count {
+            labels[function.blocks[i]] = "bb\(i)"
+        }
+
+        // Parameters are the entry block's arguments, after where a result
+        // or an error held in memory is to be written.
+        var parameters: String[>..] = []
+        if LlvmEmitter.returnsInMemory(function.type) {
+            parameters.append("ptr noalias %result.place")
+        }
+
+        if LlvmEmitter.throwsInMemory(function.type) {
+            parameters.append("ptr noalias %error.place")
+        }
+
+        for i in 0..<function.entry.arguments.count {
+            let argument = function.entry.arguments[i]
+            names[argument] = "%p\(i)"
+
+            // An inout or ref parameter is exclusive for the call (docs/02
+            // §2.3): nothing else the callee can reach is the same storage.
+            // That is LLVM's noalias, and what lets it keep an array's buffer
+            // and count in registers across writes to elements.
+            // A reference that is never null is said so, and not undefined (LlvmEmitterFacts.sb).
+            parameters.append(argument.type is AddressType ? "ptr noalias\(FunctionEmitter.dereferenceable(argument)) %p\(i)" : "\(LlvmEmitter.parameterType(argument.type))\(LlvmEmitter.valueAttributes(argument.type))\(FunctionEmitter.dereferenceable(argument)) %p\(i)")
+
+            // A wide mask comes as its bits (MaskBits): its lanes again, first.
+            if let bits = LlvmEmitter.maskBits(argument.type) {
+                names[argument] = "%p\(i).lanes"
+                entryAllocas.append("  %p\(i).lanes = bitcast i\(bits) %p\(i) to <\(bits) x i1>\n")
+            }
+        }
+
+        // Unspecialised code's metadata (#297): what its opaque values are
+        // sized and copied by — in an async function's resume and drop
+        // functions, as its frame keeps them.
+        if let hiddenFrame = function.hiddenFrame {
+            for frameField in hiddenFrame.fields {
+                if frameField.name.hasPrefix("$metadata.") {
+                    opaqueMetadataFound[String(frameField.name.dropFirst(10))] = hidden(frameField.name)!
+                }
+            }
+        } else {
+            var i = 0
+            while i < function.parameterNames.count && i < function.entry.arguments.count {
+                if function.parameterNames[i].hasPrefix("$metadata.") {
+                    opaqueMetadataFound[String(function.parameterNames[i].dropFirst(10))] = "%p\(i)"
+                }
+
+                i += 1
+            }
+        }
+
+        for b in 1..<function.blocks.count {
+            for argument in function.blocks[b].arguments {
+                // A block's opaque argument is a buffer of its own, which each edge moves the value into.
+                if LlvmEmitter.held(argument.type) {
+                    names[argument] = opaqueBuffer(argument.type)
+                    continue
+                }
+
+                names[argument] = fresh()
+                incoming[argument] = []
+            }
+        }
+
+        // Written in reverse postorder, where every definition comes before
+        // its uses; printed in the function's own order.
+        for block in FunctionEmitter.reversePostorder(function) {
+            output = TextBuilder()
+            bodies[block] = output
+            currentLabel = labels[block]!
+            sole.removeAll()
+            let instructions = block.instructions
+            for i in 0..<instructions.count {
+                next = i + 1 < instructions.count ? instructions[i + 1] : none
+                if !FunctionEmitter.keepsSole(instructions[i]) {
+                    sole.removeAll()
+                }
+
+                if !folded.remove(instructions[i]) {
+                    instruction(instructions[i])
+                }
+            }
+        }
+
+        for block in function.blocks {
+            if bodies[block] == none {
+                bodies[block] = TextBuilder("  unreachable\n")
+            }
+        }
+
+        let text = TextBuilder()
+        // Sable has no unwinding: an error is a returned value and a trap
+        // ends the program. Said, LLVM needs no unwind paths for calls.
+        var linkage = emitter.linkage(function.name)
+        if !suffix.isEmpty && linkage == LlvmEmitter.ownedLinkage {
+            linkage = "internal "
+        }
+
+        let symbol = LlvmEmitter.global(function.name + suffix)
+        let inlining = function.inline == .Always ? " alwaysinline" : function.inline == .Never ? " noinline" : ""
+        var attributes: String
+        if copy {
+            attributes = inlining + " " + (suffix == LlvmEmitter.widestSuffix ? LlvmEmitter.widestTarget : LlvmEmitter.wideTarget)
+        } else if suffix == LlvmEmitter.baselineSuffix {
+            attributes = " alwaysinline"
+        } else if suffix == LlvmEmitter.wideSuffix {
+            attributes = " " + LlvmEmitter.wideAttributes
+        } else if suffix == LlvmEmitter.widestSuffix {
+            attributes = " " + LlvmEmitter.widestAttributes
+        } else {
+            attributes = inlining
+        }
+
+        text.append("define ")
+        text.append(linkage)
+        text.append(LlvmEmitter.resultAttributes(function.type))
+        text.append(LlvmEmitter.returnType(function.type))
+        text.append(" @")
+        text.append(symbol)
+        text.append("(")
+        text.append(parameters.joined(separator: ", "))
+        text.append(") nounwind")
+        text.append(attributes)
+        text.append(emitter.comdat("@" + symbol, linkage).isEmpty ? "" : " comdat")
+        if let subprogram = scope {
+            text.append(" !dbg ")
+            text.append(subprogram)
+        }
+
+        text.append(" {\n")
+
+        // The parameters, for the debugger: each stored in a slot of its
+        // own, as clang does at -O0, so that it can be read anywhere in the
+        // function and not only while its register still holds it.
+        if let subprogram = scope, let info = debug {
+            let file = info.fileOf(function)
+            let line = function.sourceFile == none ? 0 : function.line
+            for i in 0..<function.entry.arguments.count {
+                let argument = function.entry.arguments[i]
+                if argument.type == SilType.unit {
+                    continue
+                }
+
+                let slot = "%p\(i).debug"
+                var declarations: (variable: String?, expression: String)[>..] = []
+                let pointee = (argument.type as? AddressType)?.pointee ?? argument.type
+                if argument.type == SilType.object, let frame = contextType(argument), frame.isCoroutineFrame {
+                    // An async function's resume function is given its
+                    // frame, where its parameters and locals live across its
+                    // awaits (AsyncLowering): each shown by its own name — a
+                    // local's field is the name and a number — through the
+                    // box of one a closure captures.
+                    for (fieldName, fieldType, offset) in LlvmEmitter.objectFields(frame) {
+                        if fieldName.hasPrefix("$") && !fieldName.hasPrefix("$metadata.") || fieldType == SilType.unit {
+                            continue
+                        }
+
+                        let shown = FunctionEmitter.shownName(fieldName)
+                        // One whose type only metadata knows: its address is in the frame.
+                        if let address = fieldType as? AddressType, SilType.isIndirect(address.pointee) {
+                            let at = fresh()
+                            let loaded = fresh()
+                            entryAllocas.append("  \(at) = getelementptr inbounds i8, ptr %p\(i), i64 \(offset)\n  \(loaded) = load ptr, ptr \(at)\n")
+                            declareDynamic("%p\(i).\(offset).debug", loaded, address.pointee, shown, subprogram, file, line, 0, entryLocation)
+                            continue
+                        }
+
+                        if let inner = LlvmEmitter.boxedType(fieldType), !SilType.isIndirect(inner) {
+                            declarations.append((variable: info.variable(shown, subprogram, file, line, inner), expression: "DW_OP_deref, DW_OP_plus_uconst, \(offset), DW_OP_deref, DW_OP_plus_uconst, \(LlvmEmitter.objectHeaderSize)"))
+                        } else {
+                            declarations.append((variable: info.variable(shown, subprogram, file, line, fieldType), expression: "DW_OP_deref, DW_OP_plus_uconst, \(offset)"))
+                        }
+                    }
+                } else if i < function.parameterNames.count && SilType.isIndirect(pointee) {
+                    // A value whose type only metadata knows, and an inout
+                    // parameter of one: given by address either way.
+                    if !function.parameterNames[i].hasPrefix("$") {
+                        declareDynamic(slot, names[argument]!, pointee, function.parameterNames[i], subprogram, file, line, i + 1, entryLocation)
+                    }
+                } else if i < function.parameterNames.count, let inoutAddress = argument.type as? AddressType, inoutAddress.pointee is StructType || inoutAddress.pointee is ArrayType || inoutAddress.pointee is SliceType, SilType.mentionsOpaque(inoutAddress) {
+                    // So is an inout parameter whose type's name has a type
+                    // parameter in it, shown as the value.
+                    declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, inoutAddress.pointee, i + 1), expression: "DW_OP_deref"))
+                } else if i < function.parameterNames.count && SilType.isInMemory(argument.type) {
+                    // A value held in memory is given by its address.
+                    declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, argument.type, i + 1), expression: "DW_OP_deref"))
+                } else if i < function.parameterNames.count {
+                    declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, argument.type, i + 1), expression: ""))
+                } else if argument.type == SilType.object, let context = contextType(argument) {
+                    if let boxed = LlvmEmitter.boxedType(context), !SilType.isIndirect(boxed) {
+                        // A protocol witness's context is the box an
+                        // existential keeps its value in: that value is its self.
+                        declarations.append((variable: info.variable("self", subprogram, file, line, boxed, i + 1), expression: "DW_OP_deref, DW_OP_plus_uconst, \(LlvmEmitter.objectHeaderSize)"))
+                    } else if context.name.hasSuffix("$context") {
+                        // A closure's: what it captured, each by its own
+                        // name, as if a local — through the box of one
+                        // captured by reference.
+                        for (fieldName, fieldType, offset) in LlvmEmitter.objectFields(context) {
+                            // One whose type only metadata knows is a local of the closure's own code, read from here.
+                            if let array = fieldType as? ArrayType, SilType.isIndirect(array.element), FunctionEmitter.declaresLocal(function, fieldName, array.element) {
+                                continue
+                            }
+
+                            if let inner = LlvmEmitter.boxedType(fieldType), !SilType.isIndirect(inner) {
+                                declarations.append((variable: info.variable(fieldName, subprogram, file, line, inner), expression: "DW_OP_deref, DW_OP_plus_uconst, \(offset), DW_OP_deref, DW_OP_plus_uconst, \(LlvmEmitter.objectHeaderSize)"))
+                            } else {
+                                declarations.append((variable: info.variable(fieldName, subprogram, file, line, fieldType), expression: "DW_OP_deref, DW_OP_plus_uconst, \(offset)"))
+                            }
+                        }
+                    }
+                }
+
+                declarations = declarations.filter { $0.variable != none }
+                if declarations.isEmpty {
+                    continue
+                }
+
+                entryAllocas.append(SilType.isInMemory(argument.type) ? "  \(slot) = alloca ptr\n" : "  \(slot) = alloca \(LlvmEmitter.type(argument.type))\(LlvmEmitter.storageAlign(argument.type))\n")
+                entryAllocas.append("  store \(LlvmEmitter.valueType(argument.type)) \(names[argument]!), ptr \(slot)\n")
+                for (variable, expression) in declarations {
+                    entryAllocas.append("  call void @llvm.dbg.declare(metadata ptr \(slot), metadata \(variable!), metadata !DIExpression(\(expression)))\(entryLocation)\n")
+                }
+            }
+        }
+
+        let body = TextBuilder()
+        for block in function.blocks {
+            body.append(labels[block]!)
+            body.append(":\n")
+            if block == function.entry {
+                body.append(entryAllocas.build())
+            }
+
+            for argument in block.arguments {
+                // A block given nothing — a case's payload of Never, laid out as nothing — has no phi.
+                guard let reaching = incoming[argument], argument.type != SilType.unit else {
+                    continue
+                }
+
+                var phis: String[>..] = []
+                for edge in reaching {
+                    phis.append("[ \(edge.value), %\(edge.from) ]")
+                }
+
+                body.append("  ")
+                body.append(names[argument]!)
+                body.append(" = phi ")
+                body.append(LlvmEmitter.type(argument.type))
+                body.append(" ")
+                body.append(phis.joined(separator: ", "))
+                body.append("\n")
+            }
+
+            body.append(bodies[block]!.build())
+        }
+
+        body.append(extra.build())
+        text.append(LlvmLifetimes.mark(body.build(), lifetimeSlots, clearedSlots))
+        text.append("}\n")
+        return text.build()
+    }
+
+    fn fresh() -> String {
+        let name = "%t\(temporaries)"
+        temporaries += 1
+        return name
+    }
+
+    /// Of a product by a constant 2^k (1 <= k <= n - 2) of n-bit integers,
+    /// bits not zero where it overflowed: the other operand x fits when
+    /// -2^(n-1-k) <= x < 2^(n-1-k), that is when x + 2^(n-1-k), wrapped, has
+    /// none of its top k bits set. An addition and a logical shift, which
+    /// SSE2 has for 64-bit lanes; the product made in twice the width is
+    /// taken apart into scalar multiplications on every vector unit, and
+    /// its test after is a 64-bit comparison, which SSE2 has not. None for
+    /// any other product.
+    fn byPowerOfTwo(_ builtin: BuiltinInst, _ operands: String[>..]) -> String? {
+        let n = SilType.integerInfo(builtin.operands[0].type)!.bits
+        for side in 0..<2 {
+            guard let literal = builtin.operands[side] as? IntegerLiteralInst else {
+                continue
+            }
+
+            let c = literal.value
+            if c > 1 && (c & (c - 1)) == 0 {
+                let k = c.trailingZeroCount
+                if k <= n - 2 {
+                    let t = LlvmEmitter.type(builtin.operands[0].type)
+                    let biased = fresh()
+                    let high = fresh()
+                    // The C#'s '1L << s' shifts by s mod 64.
+                    let shift = (n - 1 - k) & 63
+                    let bias = shift == 63 ? Int.min : 1 << shift
+                    line("\(biased) = add \(t) \(operands[1 - side]), \(bias)")
+                    line("\(high) = lshr \(t) \(biased), \(n - k)")
+                    return high
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// Bits of a signed sum or difference whose sign is set where it
+    /// overflowed: a sum overflowed when it has the sign of neither operand,
+    /// a difference when the operands' signs differ and it has the second's.
+    fn overflowBits(_ add: Bool, _ type: String, _ left: String, _ right: String) -> String {
+        let result = fresh()
+        let first = fresh()
+        let second = fresh()
+        let both = fresh()
+        line("\(result) = \(add ? "add" : "sub") \(type) \(left), \(right)")
+        line("\(first) = xor \(type) \(left), \(result)")
+        line("\(second) = xor \(type) \(add ? right : left), \(add ? result : right)")
+        line("\(both) = and \(type) \(first), \(second)")
+        return both
+    }
+
+    /// Declares, where the function starts, a variable whose type only
+    /// metadata knows: a slot holding the value's address and its type's
+    /// metadata, so that a debugger reads both at any place in the
+    /// function. The metadata is null where it is not known without asking
+    /// the registry, which a debugger's slot is no reason to.
+    fn declareDynamic(_ slot: String, _ address: String, _ type: SilType, _ variable: String, _ scope: String, _ file: String, _ line: Int, _ argument: Int, _ location: String) {
+        let metadata = (type is OpaqueType || function.sourceFile != none) && metadataAtHand(type, Set<String>()) ? opaqueMetadata(type) : "null"
+        let node = debug!.dynamicVariable(variable, scope, file, line, type, argument)
+        entryAllocas.append("  \(slot) = alloca { ptr, ptr }, align 8\n")
+        entryAllocas.append("  \(slot).metadata = getelementptr inbounds { ptr, ptr }, ptr \(slot), i32 0, i32 1\n")
+        entryAllocas.append("  store ptr \(address), ptr \(slot)\n")
+        entryAllocas.append("  store ptr \(metadata), ptr \(slot).metadata\n")
+        entryAllocas.append("  call void @llvm.dbg.declare(metadata ptr \(slot), metadata \(node), metadata !DIExpression())\(location)\n")
+    }
+
+    /// Whether a type's metadata is had or made from what the function has already, asking nothing of the registry.
+    fn metadataAtHand(_ type: SilType, _ inside: Set<String>) -> Bool {
+        if !SilType.mentionsOpaque(type) {
+            return true
+        }
+
+        if let opaque = type as? OpaqueType {
+            if opaqueMetadataFound[opaque.name] != none {
+                return true
+            }
+
+            guard let associated = function.associatedMetadata.first(where: { $0.name == opaque.name }), let table = associated.table, hidden(table) != none else {
+                return false
+            }
+
+            return metadataAtHand(OpaqueType(associated.base), inside)
+        }
+
+        if runtimeMetadata[type.description] != none {
+            return true
+        }
+
+        if type is ArrayType || type is SliceType {
+            return metadataAtHand(ArrayType.elementOf(type)!, inside)
+        }
+
+        if let tuple = type as? TupleType {
+            for element in tuple.elements {
+                if !metadataAtHand(element, inside) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        if let nominal = type as? NominalType, !inside.contains(nominal.name) {
+            var within = inside
+            _ = within.insert(nominal.name)
+            var parts: SilType[>..] = []
+            if let enumType = nominal as? EnumType {
+                for enumCase in enumType.cases {
+                    if let payload = enumCase.payload {
+                        parts.append(payload)
+                    }
+                }
+            } else if let structType = nominal as? StructType {
+                for structField in structType.fields {
+                    parts.append(structField.type)
+                }
+            } else if let classType = nominal as? ClassType {
+                for classField in classType.fields {
+                    parts.append(classField.type)
+                }
+            }
+
+            parts.append(contentsOf: nominal.typeArguments)
+            for part in parts {
+                if !metadataAtHand(part, within) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        return false
+    }
+
+    /// The '!dbg' attachment for the function's prologue: its own line.
+    var entryLocation: String => function.sourceFile == none
+        ? ", !dbg \(debug!.location(0, 0, scope!))"
+        : ", !dbg \(debug!.location(function.line, 1, scope!))"
+
+    /// The variable a field of an async function's frame is: a local's
+    /// field is its name, '$' and a number.
+    static fn shownName(_ fieldName: String) -> String {
+        let bytes = fieldName.utf8Bytes()
+        var cut = bytes.count - 1
+        while cut >= 0 && bytes[cut] != 0x24 {
+            cut -= 1
+        }
+
+        if cut <= 0 {
+            return fieldName
+        }
+
+        for i in (cut + 1)..<bytes.count {
+            if bytes[i] < 0x30 || bytes[i] > 0x39 {
+                return fieldName
+            }
+        }
+
+        return String.fromUtf8Lossy(bytes[0..<cut])
+    }
+
+    /// Whether the function has a slot of 'element' for its local 'name'.
+    static fn declaresLocal(_ function: SilFunction, _ name: String, _ element: SilType) -> Bool {
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let alloc = instruction as? AllocStackInst, alloc.variableName == name, alloc.elementType == element {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// The class a closure's context is, from the cast its code starts with; or none.
+    fn contextType(_ context: SilArgument) -> ClassType? {
+        for instruction in function.entry.instructions {
+            if let cast = instruction as? UncheckedRefCastInst, cast.value == context {
+                return cast.type as? ClassType
+            }
+        }
+
+        return none
+    }
+
+    static fn reversePostorder(_ function: SilFunction) -> SilBlock[>..] {
+        var visited = Set<SilBlock>()
+        var postorder: SilBlock[>..] = []
+
+        // Iterative, so that a long chain of blocks cannot overflow the
+        // stack. The C#'s stack of (block, successor enumerator): each block
+        // with its successors and how many of them have been taken.
+        _ = visited.insert(function.entry)
+        var stackBlocks: SilBlock[>..] = [function.entry]
+        var stackSuccessors: SilBlock[>..][>..] = [function.entry.successors]
+        var stackNext: Int[>..] = [0]
+        while !stackBlocks.isEmpty {
+            let top = stackBlocks.count - 1
+            if stackNext[top] < stackSuccessors[top].count {
+                let successor = stackSuccessors[top][stackNext[top]]
+                stackNext[top] += 1
+                if visited.insert(successor) {
+                    stackBlocks.append(successor)
+                    stackSuccessors.append(successor.successors)
+                    stackNext.append(0)
+                }
+
+                continue
+            }
+
+            postorder.append(stackBlocks.removeLast())
+            _ = stackSuccessors.removeLast()
+            _ = stackNext.removeLast()
+        }
+
+        postorder.reverse()
+        return postorder
+    }
+
+    fn name(_ value: SilValue) -> String {
+        guard let name = names[value] else {
+            fatalError("a value used before it was written")
+        }
+
+        return name
+    }
+
+    fn line(_ text: String) {
+        output.append("  ")
+        output.append(text)
+        output.append(dbg)
+        output.append("\n")
+    }
+
+    /// Instructions as they are written, a line each (LlvmEmitter.loadRef).
+    fn raw(_ lines: String) {
+        output.append(lines)
+    }
+
+    /// The object an optional class reference holds, or null: what a weak reference is made from.
+    fn weakTarget(_ optional: EnumType, _ value: String) -> String {
+        if LlvmEmitter.isNullable(optional) {
+            return value
+        }
+
+        let type = LlvmEmitter.type(optional)
+        let tag = fresh()
+        let word = fresh()
+        let pointer = fresh()
+        let present = fresh()
+        let target = fresh()
+        line("\(tag) = extractvalue \(type) \(value), 0")
+        line("\(word) = extractvalue \(type) \(value), 1, 0")
+        line("\(pointer) = inttoptr i64 \(word) to ptr")
+        line("\(present) = icmp eq \(LlvmEmitter.tagType(optional)) \(tag), \(optional.caseIndex("Some"))")
+        line("\(target) = select i1 \(present), ptr \(pointer), ptr null")
+        return target
+    }
+
+    /// An object a weak reference held, or null, as the optional it reads as.
+    fn weakOptional(_ optional: EnumType, _ target: String) -> String {
+        if LlvmEmitter.isNullable(optional) {
+            return target
+        }
+
+        let type = LlvmEmitter.type(optional)
+        let absent = fresh()
+        let tag = fresh()
+        let word = fresh()
+        let tagged = fresh()
+        let name = fresh()
+        line("\(absent) = icmp eq ptr \(target), null")
+        line("\(tag) = select i1 \(absent), \(LlvmEmitter.tagType(optional)) \(optional.caseIndex("None")), \(LlvmEmitter.tagType(optional)) \(optional.caseIndex("Some"))")
+        line("\(word) = ptrtoint ptr \(target) to i64")
+        line("\(tagged) = insertvalue \(type) zeroinitializer, \(LlvmEmitter.tagType(optional)) \(tag), 0")
+        line("\(name) = insertvalue \(type) \(tagged), i64 \(word), 1, 0")
+        return name
+    }
+
+    /// A retain (copy) or release (destroy) of a value, as its type needs.
+    ///
+    /// A struct of several references, copied or destroyed by a call of its
+    /// witness, calls it only when one of them is counted: each is tested
+    /// first, here, for empty or immortal, which a retain or release would
+    /// leave as it is (#526). A large struct whose fields are mostly empty
+    /// arrays is then copied for the price of a test a field.
+    fn own(_ copy: Bool, _ type: SilType, _ value: String) {
+        let inMemory = SilType.isInMemory(type)
+        let found = value == "null" ? none : emitter.countedReferences(type)
+        guard let references = found, !references.isEmpty, inMemory || references.count >= 3 else {
+            emitter.ownership(output, "  ", copy, type, value, dbg: dbg)
+            return
+        }
+
+        let llvmType = LlvmEmitter.type(type)
+        var counted: String? = none
+        for path in references {
+            var indices: String[>..] = []
+            var steps: String[>..] = []
+            for index in path {
+                indices.append("\(index)")
+                steps.append("i32 \(index)")
+            }
+
+            let reference = fresh()
+            if inMemory {
+                let at = fresh()
+                line("\(at) = getelementptr inbounds \(llvmType), ptr \(value), i32 0, \(steps.joined(separator: ", "))")
+                line("\(reference) = load ptr, ptr \(at)")
+            } else {
+                line("\(reference) = extractvalue \(llvmType) \(value), \(indices.joined(separator: ", "))")
+            }
+
+            let quiet = fresh()
+            line("\(quiet) = call i1 @sable.quiet(ptr \(reference))")
+            if let before = counted {
+                let both = fresh()
+                line("\(both) = and i1 \(before), \(quiet)")
+                counted = both
+            } else {
+                counted = quiet
+            }
+        }
+
+        let witness = newLabel("own")
+        let done = newLabel("owned")
+        line("br i1 \(counted!), label %\(done), label %\(witness)")
+        continueAt(witness)
+        emitter.ownership(output, "  ", copy, type, value, dbg: dbg)
+        line("br label %\(done)")
+        continueAt(done)
+    }
+
+    /// Starts a new LLVM block inside the current SIL block: after a check, the code that runs when it passes.
+    fn continueAt(_ label: String) {
+        output.append(label)
+        output.append(":\n")
+        currentLabel = label
+    }
+
+    fn newLabel(_ stem: String) -> String {
+        let label = "\(stem)\(extraBlocks)"
+        extraBlocks += 1
+        return label
+    }
+
+    /// Traps unless the index, and the elements after it, as many as are
+    /// wanted in all, are in range: one comparison, of the index with the
+    /// first that has too few from it on — none has enough, and that is 0,
+    /// in an array of fewer.
+    fn indexTraps(_ index: String, _ count: String, _ elements: Int) {
+        var limit = count
+        if elements > 1 {
+            limit = fresh()
+            line("\(limit) = call i64 @llvm.usub.sat.i64(i64 \(count), i64 \(elements - 1))")
+        }
+
+        let outside = fresh()
+        line("\(outside) = icmp uge i64 \(index), \(limit)")
+        trapIf(outside, "array index out of range")
+    }
+
+    /// An offset into bytes below zero traps, as an index out of range.
+    fn negativeOffsetTraps(_ offset: String) {
+        let negative = fresh()
+        line("\(negative) = icmp slt i64 \(offset), 0")
+        trapIf(negative, "array index out of range")
+    }
+
+    /// The scalar at a byte of a string, or where the next starts: an ASCII
+    /// byte's read in place, any other's a call — which is also where an
+    /// offset not known to be in range traps.
+    fn asciiOrCall(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String, _ inRange: Bool) {
+        let call = newLabel("wide")
+        let done = newLabel("scalar")
+        if !inRange {
+            let lengthAt = fresh()
+            let length = fresh()
+            let inside = fresh()
+            let read = newLabel("inside")
+            line("\(lengthAt) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i32 0, i32 1")
+            line("\(length) = load i64, ptr \(lengthAt), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmEmitter.lengthFacts)")
+            line("\(inside) = icmp ult i64 \(operands[1]), \(length)")
+            line("br i1 \(inside), label %\(read), label %\(call)")
+            continueAt(read)
+        }
+
+        let bytes = fresh()
+        let at = fresh()
+        let value = fresh()
+        let ascii = fresh()
+        let fast = fresh()
+        let slow = fresh()
+        let narrow = newLabel("ascii")
+        line("\(bytes) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i64 1")
+        line("\(at) = getelementptr inbounds i8, ptr \(bytes), i64 \(operands[1])")
+        line("\(value) = load i8, ptr \(at)")
+        line("\(ascii) = icmp sgt i8 \(value), -1")
+        line("br i1 \(ascii), label %\(narrow), label %\(call)")
+        continueAt(narrow)
+        let scalar = builtin.name.hasSuffix("_scalar")
+        line(scalar ? "\(fast) = zext i8 \(value) to i32" : "\(fast) = add i64 \(operands[1]), 1")
+        line("br label %\(done)")
+        continueAt(call)
+        if !inRange {
+            siteForRuntime()
+        }
+
+        line("\(slow) = call \(scalar ? "i32" : "i64") @sable_\(builtin.name)(ptr \(operands[0]), i64 \(operands[1]))")
+        line("br label %\(done)")
+        continueAt(done)
+        line("\(result()) = phi \(scalar ? "i32" : "i64") [ \(fast), %\(narrow) ], [ \(slow), %\(call) ]")
+    }
+
+    /// Branches to a trap with this message when the condition holds, and carries on otherwise.
+    fn trapIf(_ condition: String, _ message: String) {
+        let trap = newLabel("trap")
+        let ok = newLabel("ok")
+        line("br i1 \(condition), label %\(trap), label %\(ok)")
+        extra.append(trap)
+        extra.append(":\n")
+        extra.append("  call void @sable_trap_at(ptr ")
+        extra.append(emitter.trapMessage(message))
+        extra.append(", ptr ")
+        extra.append(site)
+        extra.append(")")
+        extra.append(dbg)
+        extra.append("\n")
+        extra.append("  unreachable\n")
+        continueAt(ok)
+    }
+
+    /// Before a call into the runtime that can trap: tells it where the call
+    /// is, so that its trap names the line (the runtime's
+    /// 'sable_trap_site').
+    fn siteForRuntime() {
+        line("store ptr \(site), ptr @sable_trap_site")
+    }
+
+    /// The size of what an address holds, in bytes, as LLVM lays it out.
+    fn storageSize(_ address: SilValue) -> String => "ptrtoint (ptr getelementptr (\(LlvmEmitter.type((address.type as! AddressType).pointee)), ptr null, i32 1) to i64)"
+
+    /// An access begun (runtime/exclusivity.c's list, the running thread's):
+    /// inline where none is in progress and the list has room, as nearly
+    /// always — nothing to check it against, and one record to write — else
+    /// in the runtime, which checks it and grows the list. The trap's place
+    /// is given, not stored for the runtime in a thread-local, which on
+    /// macOS is a call (#346).
+    fn beginAccess(_ address: SilValue, _ storage: String, _ modify: Bool) {
+        let state = accessState()
+        let countAt = fresh()
+        let count = fresh()
+        let capacityAt = fresh()
+        let capacity = fresh()
+        let empty = fresh()
+        let room = fresh()
+        let alone = fresh()
+        let inlineLabel = newLabel("access_alone")
+        let call = newLabel("access_call")
+        let done = newLabel("access_begun")
+        line("\(countAt) = getelementptr inbounds { ptr, i64, i64 }, ptr \(state), i32 0, i32 1")
+        line("\(count) = load i64, ptr \(countAt)")
+        line("\(capacityAt) = getelementptr inbounds { ptr, i64, i64 }, ptr \(state), i32 0, i32 2")
+        line("\(capacity) = load i64, ptr \(capacityAt)")
+        line("\(empty) = icmp eq i64 \(count), 0")
+        line("\(room) = icmp sgt i64 \(capacity), 0")
+        line("\(alone) = and i1 \(empty), \(room)")
+        line("br i1 \(alone), label %\(inlineLabel), label %\(call), !prof !{!\"branch_weights\", i32 2000, i32 1}")
+        continueAt(inlineLabel)
+        let list = fresh()
+        line("\(list) = load ptr, ptr \(state)")
+        let sizeAt = fresh()
+        let modifyAt = fresh()
+        line("store ptr \(storage), ptr \(list)")
+        line("\(sizeAt) = getelementptr inbounds { ptr, i64, i32 }, ptr \(list), i32 0, i32 1")
+        line("store i64 \(storageSize(address)), ptr \(sizeAt)")
+        line("\(modifyAt) = getelementptr inbounds { ptr, i64, i32 }, ptr \(list), i32 0, i32 2")
+        line("store i32 \(modify ? 1 : 0), ptr \(modifyAt)")
+        line("store i64 1, ptr \(countAt)")
+        line("br label %\(done)")
+        continueAt(call)
+        line("call void @sable_access_begin(ptr \(state), ptr \(storage), i64 \(storageSize(address)), i32 \(modify ? 1 : 0), ptr \(site))")
+        line("br label %\(done)")
+        continueAt(done)
+    }
+
+    /// An access ended: inline where it is the latest, as accesses nest; else in the runtime, which finds it.
+    fn endAccess(_ storage: String) {
+        let state = accessState()
+        let countAt = fresh()
+        let count = fresh()
+        let pending = fresh()
+        let look = newLabel("access_last")
+        let call = newLabel("access_find")
+        let done = newLabel("access_ended")
+        line("\(countAt) = getelementptr inbounds { ptr, i64, i64 }, ptr \(state), i32 0, i32 1")
+        line("\(count) = load i64, ptr \(countAt)")
+        line("\(pending) = icmp sgt i64 \(count), 0")
+        line("br i1 \(pending), label %\(look), label %\(call), !prof !{!\"branch_weights\", i32 2000, i32 1}")
+        continueAt(look)
+        let list = fresh()
+        let last = fresh()
+        let at = fresh()
+        let latest = fresh()
+        let same = fresh()
+        let pop = newLabel("access_pop")
+        line("\(list) = load ptr, ptr \(state)")
+        line("\(last) = sub i64 \(count), 1")
+        line("\(at) = getelementptr inbounds { ptr, i64, i32 }, ptr \(list), i64 \(last), i32 0")
+        line("\(latest) = load ptr, ptr \(at)")
+        line("\(same) = icmp eq ptr \(latest), \(storage)")
+        line("br i1 \(same), label %\(pop), label %\(call), !prof !{!\"branch_weights\", i32 2000, i32 1}")
+        continueAt(pop)
+        line("store i64 \(last), ptr \(countAt)")
+        line("br label %\(done)")
+        continueAt(call)
+        line("call void @sable_access_end(ptr \(state), ptr \(storage))")
+        line("br label %\(done)")
+        continueAt(done)
+    }
+
+    /// A plain read or write of shared storage, in a checked build: a trap
+    /// if it overlaps an access in progress. Inline, the check is whether
+    /// any access is in progress at all; the runtime looks further only
+    /// when one is.
+    fn checkAccess(_ address: SilValue, _ modify: Bool) {
+        // Storage of nothing, a Void a generic type holds: no access can
+        // overlap it.
+        if LlvmEmitter.type((address.type as! AddressType).pointee) == "void" {
+            return
+        }
+
+        let state = accessState()
+        let at = fresh()
+        let count = fresh()
+        let busy = fresh()
+        let check = newLabel("access")
+        let free = newLabel("unaccessed")
+        line("\(at) = getelementptr inbounds { ptr, i64, i64 }, ptr \(state), i32 0, i32 1")
+        line("\(count) = load i64, ptr \(at)")
+        line("\(busy) = icmp ne i64 \(count), 0")
+        line("br i1 \(busy), label %\(check), label %\(free), !prof !{!\"branch_weights\", i32 1, i32 2000}")
+        continueAt(check)
+        line("call void @sable_access_check(ptr \(state), ptr \(name(address)), i64 \(storageSize(address)), i32 \(modify ? 1 : 0), ptr \(site))")
+        line("br label %\(free)")
+        continueAt(free)
+    }
+}

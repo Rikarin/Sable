@@ -1,0 +1,389 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilInterpreter.InlineArrays.cs: inline arrays interpreted
+// (#304): a value of 'T[k]' is an array of its k elements, of 'T[..k]' one
+// of k places and then its count — a value like a struct's fields, held
+// where it is and copied whole, an element's address the place in it
+// (Element). A slice of one is its elements copied into a buffer, counted as
+// an allocation as natively, unless lent ('fixed_lend'): then the buffer is
+// the frame's, as natively the lent header is, and counts nothing.
+
+import Sable.Collections
+
+extension SilInterpreter {
+    /// How many elements an inline array value has: a fixed one's count, a
+    /// bounded one's last place.
+    static fn inlineCount(_ type: FixedArrayType, _ value: AnyValue[>..]) -> Int => type.isBounded ? value[type.count]! as! Int : type.count
+
+    /// An inline array value's places: k, and a bounded one's count after
+    /// them.
+    static fn newInline(_ type: FixedArrayType, _ count: Int) -> AnyValue[>..] {
+        var made = AnyValue[>..](repeating: none, count: type.isBounded ? type.count + 1 : type.count)
+        if type.isBounded {
+            made[type.count] = count
+        }
+
+        return made
+    }
+
+    /// The inline array value at an address, or one with nothing in it yet.
+    static fn inlineAt(_ type: FixedArrayType, _ address: StorageReference) throws(SilTrap) -> AnyValue[>..] {
+        if let value = try address.peek() as? AnyValue[>..] {
+            return value
+        }
+
+        return SilInterpreter.newInline(type, 0)
+    }
+
+    /// Its elements in a buffer of their own, each copied; one lent to change
+    /// is the frame's, and counts no allocation. One lent to read
+    /// ('borrowed') holds them as they are, without a count of its own:
+    /// nothing destroys it, as nothing destroys the header natively.
+    fn inlineBuffer(_ type: FixedArrayType, _ value: AnyValue[>..], _ from: Int, _ count: Int, _ lent: Bool, borrowed: Bool = false) throws(SilTrap) -> HeapArray {
+        var elements: AnyValue[>..] = []
+        elements.reserveCapacity(count)
+        for i in 0..<count {
+            if !borrowed {
+                try retain(type.element, value[from + i])
+            }
+
+            elements.append(value[from + i])
+        }
+
+        let buffer = HeapArray(ArrayType(type.element), elements)
+        if borrowed {
+            buffer.immortal = true
+            buffer.onStack = true
+            return buffer
+        }
+
+        return allocate(buffer, onStack: lent)
+    }
+
+    /// The builtins of an inline array; none for any other.
+    fn inlineArrayBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[>..], _ depth: Int) throws(SilTrap) -> Answer? {
+        if let made = builtin.type as? FixedArrayType {
+            match builtin.name {
+                case "array_literal", "array_empty" => {
+                    var value = SilInterpreter.newInline(made, operands.count)
+                    for i in 0..<operands.count {
+                        value[i] = operands[i]
+                    }
+
+                    return Answer(value)
+                }
+
+                case "fixed_repeating" => {
+                    var value = SilInterpreter.newInline(made, made.count)
+                    for i in 0..<made.count {
+                        try retain(made.element, operands[0])
+                        value[i] = operands[0]
+                    }
+
+                    return Answer(value)
+                }
+
+                default => { }
+            }
+        }
+
+        if builtin.operands.isEmpty {
+            return none
+        }
+
+        let first = builtin.operands[0].type
+        if let place = first as? AddressType, let placeType = place.pointee as? FixedArrayType {
+            let address = operands[0]! as! StorageReference
+            let element = placeType.element
+            match builtin.name {
+                case "array_set", "array_set_unique" => {
+                    let value = try SilInterpreter.inlineAt(placeType, address)
+                    let at = try SilInterpreter.checkedIndex(SilInterpreter.integer(operands[1]), SilInterpreter.inlineCount(placeType, value))
+                    var changed = value
+                    let old = changed[at]
+                    changed[at] = operands[2]
+                    try address.set(changed)
+                    try release(element, old, depth)
+                    return Answer(none)
+                }
+
+                case "array_element_addr", "array_element_addr_unique" => {
+                    let value = try SilInterpreter.inlineAt(placeType, address)
+                    return Answer(Element(address, try SilInterpreter.checkedIndex(SilInterpreter.integer(operands[1]), SilInterpreter.inlineCount(placeType, value)), value.count))
+                }
+
+                case "array_make_unique" => return Answer(none)
+
+                case "array_append" => {
+                    let value = try SilInterpreter.inlineAt(placeType, address)
+                    let count = SilInterpreter.inlineCount(placeType, value)
+                    if count >= placeType.count {
+                        throw SilTrap("inline array is full")
+                    }
+
+                    var changed = value
+                    changed[count] = operands[1]
+                    changed[placeType.count] = count + 1
+                    try address.set(changed)
+                    return Answer(none)
+                }
+
+                case "array_remove_last" => {
+                    let value = try SilInterpreter.inlineAt(placeType, address)
+                    let count = SilInterpreter.inlineCount(placeType, value)
+                    if count == 0 {
+                        throw SilTrap("removeLast of an empty array")
+                    }
+
+                    var changed = value
+                    let result = changed[count - 1]
+                    changed[count - 1] = none
+                    changed[placeType.count] = count - 1
+                    try address.set(changed)
+                    return Answer(result)
+                }
+
+                case "array_clear", "array_truncate" => {
+                    let value = try SilInterpreter.inlineAt(placeType, address)
+                    let count = SilInterpreter.inlineCount(placeType, value)
+                    let keep = builtin.name == "array_clear" ? 0 : SilInterpreter.integer(operands[1])
+                    if keep < 0 || keep > count {
+                        throw SilTrap("cannot keep more elements than the array has")
+                    }
+
+                    var changed = value
+                    var i = keep
+                    while i < count {
+                        try release(element, changed[i], depth)
+                        changed[i] = none
+                        i += 1
+                    }
+
+                    changed[placeType.count] = keep
+                    try address.set(changed)
+                    return Answer(none)
+                }
+
+                case "array_rotate" => {
+                    let value = try SilInterpreter.inlineAt(placeType, address)
+                    let count = SilInterpreter.inlineCount(placeType, value)
+                    let from = SilInterpreter.integer(operands[1])
+                    let to = SilInterpreter.integer(operands[2])
+                    let by = SilInterpreter.integer(operands[3])
+                    if from < 0 || to > count || from > to {
+                        throw SilTrap("array slice out of range")
+                    }
+
+                    let length = to - from
+                    let shift = length == 0 ? 0 : ((by % length) + length) % length
+                    if shift != 0 {
+                        var changed = value
+                        for i in 0..<length {
+                            changed[from + i] = value[from + (i + shift) % length]
+                        }
+
+                        try address.set(changed)
+                    }
+
+                    return Answer(none)
+                }
+
+                case "array_store_slice" => {
+                    let value = try SilInterpreter.inlineAt(placeType, address)
+                    let count = SilInterpreter.inlineCount(placeType, value)
+                    let from = SilInterpreter.integer(operands[1])
+                    let to = SilInterpreter.integer(operands[2])
+                    if from < 0 || to > count || from > to {
+                        throw SilTrap("array slice out of range")
+                    }
+
+                    let run = try SilInterpreter.elementsOf(operands[3])
+                    if run.count != to - from {
+                        throw SilTrap("a slice of count \(run.count) stored over a range of count \(to - from)")
+                    }
+
+                    try storeRun(placeType, address, value, from, run.buffer, run.start, run.count, depth)
+                    return Answer(none)
+                }
+
+                // Lent to change: a buffer of the elements, the frame's; what
+                // comes back is stored over them, as natively.
+                // Of a range, 'f(&xs[1..<3])': its elements alone (#355).
+                case "fixed_lend_mut", "fixed_lend_mut_copy" => {
+                    let value = try SilInterpreter.inlineAt(placeType, address)
+                    var from = 0
+                    var count = SilInterpreter.inlineCount(placeType, value)
+                    if operands.count == 3 {
+                        let start = SilInterpreter.integer(operands[1])
+                        let end = SilInterpreter.integer(operands[2])
+                        if start < 0 || end > count || start > end {
+                            throw SilTrap("array slice out of range")
+                        }
+
+                        from = start
+                        count = end - start
+                    }
+
+                    if count == 0 {
+                        return Answer(SliceValue.empty)
+                    }
+
+                    return Answer(SliceValue(try inlineBuffer(placeType, value, from, count, builtin.name == "fixed_lend_mut"), 0, count))
+                }
+
+                case "fixed_restore" => {
+                    let value = try SilInterpreter.inlineAt(placeType, address)
+                    let back = operands.count - 1
+                    var from = 0
+                    var count = SilInterpreter.inlineCount(placeType, value)
+                    if operands.count == 4 {
+                        from = SilInterpreter.integer(operands[1])
+                        count = SilInterpreter.integer(operands[2]) - SilInterpreter.integer(operands[1])
+                    }
+
+                    let run = try SilInterpreter.elementsOf(operands[back])
+                    if run.count != count {
+                        throw SilTrap("a slice of count \(run.count) stored over a range of count \(count)")
+                    }
+
+                    try storeRun(placeType, address, value, from, run.buffer, run.start, run.count, depth)
+                    try release(builtin.operands[back].type, operands[back], depth)
+                    return Answer(none)
+                }
+
+                default => { }
+            }
+
+            return none
+        }
+
+        guard let type = first as? FixedArrayType else {
+            return none
+        }
+
+        let array = operands[0]! as! AnyValue[>..]
+        match builtin.name {
+            case "array_count" => return Answer(SilInterpreter.inlineCount(type, array))
+
+            case "array_capacity" => return Answer(type.count)
+
+            case "array_get", "array_get_borrowed" => {
+                let element = array[try SilInterpreter.checkedIndex(SilInterpreter.integer(operands[1]), SilInterpreter.inlineCount(type, array))]
+                if builtin.name == "array_get" {
+                    try retain(builtin.type, element)
+                }
+
+                return Answer(element)
+            }
+
+            // Its elements copied out into a buffer the slice is the whole
+            // of; lent, a buffer of the frame's.
+            case "slice_of", "slice_of_borrowed", "fixed_lend" => {
+                let count = SilInterpreter.inlineCount(type, array)
+                if count == 0 {
+                    return Answer(SliceValue.empty)
+                }
+
+                let lent = builtin.name == "fixed_lend"
+                return Answer(SliceValue(try inlineBuffer(type, array, 0, count, lent, borrowed: lent), 0, count))
+            }
+
+            case "array_slice", "fixed_lend_slice" => {
+                let from = SilInterpreter.integer(operands[1])
+                let to = SilInterpreter.integer(operands[2])
+                if from < 0 || to > SilInterpreter.inlineCount(type, array) || from > to {
+                    throw SilTrap("array slice out of range")
+                }
+
+                let count = to - from
+                if count == 0 {
+                    return Answer(SliceValue.empty)
+                }
+
+                let lent = builtin.name == "fixed_lend_slice"
+                return Answer(SliceValue(try inlineBuffer(type, array, from, count, lent, borrowed: lent), 0, count))
+            }
+
+            case "array_of_slice" => {
+                let count = SilInterpreter.inlineCount(type, array)
+                if count == 0 {
+                    return Answer(none)
+                }
+
+                return Answer(try inlineBuffer(type, array, 0, count, false))
+            }
+
+            case "array_shares" => return Answer(false)
+
+            case "array_mismatch" => {
+                if !SilBuiltins.comparesByBits(type.element) {
+                    return Answer(-1)
+                }
+
+                var other: HeapArray? = none
+                var otherStart = 0
+                var otherCount = 0
+                var otherInline: AnyValue[>..] = []
+                if let otherType = builtin.operands[1].type as? FixedArrayType {
+                    otherInline = operands[1]! as! AnyValue[>..]
+                    otherCount = SilInterpreter.inlineCount(otherType, otherInline)
+                } else {
+                    let run = try SilInterpreter.elementsOf(operands[1])
+                    other = run.buffer
+                    otherStart = run.start
+                    otherCount = run.count
+                }
+
+                let count = SilInterpreter.inlineCount(type, array)
+                let shorter = count < otherCount ? count : otherCount
+                var at = 0
+                while at < shorter {
+                    var theirs: AnyValue = none
+                    if let buffer = other {
+                        theirs = buffer.elements[otherStart + at]
+                    } else {
+                        theirs = otherInline[at]
+                    }
+
+                    if !SilInterpreter.same(array[at], theirs) {
+                        break
+                    }
+
+                    at += 1
+                }
+
+                return Answer(at)
+            }
+
+            default => return none
+        }
+    }
+
+    /// An index checked against a count, as an element's is.
+    static fn checkedIndex(_ index: Int, _ count: Int) throws(SilTrap) -> Int {
+        if index < 0 || index >= count {
+            throw SilTrap("array index out of range")
+        }
+
+        return index
+    }
+
+    /// A run of a slice's elements stored over an inline array's from a
+    /// place, each replaced: nothing when they are the same values.
+    fn storeRun(_ type: FixedArrayType, _ address: StorageReference, _ value: AnyValue[>..], _ from: Int, _ source: HeapArray?, _ start: Int, _ count: Int, _ depth: Int) throws(SilTrap) {
+        if count == 0 {
+            return
+        }
+
+        var changed = value
+        for i in 0..<count {
+            let stored = source!.elements[start + i]
+            try retain(type.element, stored)
+            let old = changed[from + i]
+            changed[from + i] = stored
+            try release(type.element, old, depth)
+        }
+
+        try address.set(changed)
+    }
+}

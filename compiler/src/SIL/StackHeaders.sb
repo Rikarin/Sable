@@ -1,0 +1,893 @@
+module Compiler.SIL
+
+// src/Sable.SIL/StackHeaders.cs.
+//
+// The C#'s summaries are arrays shared by reference, changed in place; here
+// a summary changed is written back into the table. Its Flow class is
+// StackHeadersFlow. HeaderlessObjects.None and HeaderlessArrays.None are
+// 'empty' ('none' is a keyword).
+
+import Sable.Collections
+
+/// docs/04 §3.7: which objects made in the frame need no header. An
+/// object's header — its metadata, count and flags — is read by a counted
+/// retain or release, a call through its vtable, the runtime's destroy
+/// (which finds the deinit through the metadata, and checks the count), a
+/// deinit that tests whether the initialiser finished, and any callee that
+/// does one of these to a parameter. An object promoted to the stack that
+/// nothing copies (PromoteToStack) and whose every use is none of these —
+/// its fields reached, it borrowed, kept in a local slot, handed to callees
+/// that only reach its fields, destroyed uncounted — is made without one:
+/// its fields alone, when no callee is handed it; otherwise its usual
+/// layout, the header never written.
+///
+/// Which parameters' headers a function may read is a summary per function,
+/// computed for the whole module to a fixed point, as escape summaries are;
+/// a callee not known here reads them.
+public struct StackHeaders {
+    /// For every function, which of its parameters' headers it may read: of
+    /// an object, any of it; of an array of elements held in registers, more
+    /// than its count and the address of its elements, which is all a
+    /// function that only counts and reads it reads ('followArray').
+    public static fn summarise(_ silModule: SilModule) -> Dictionary<String, Bool[>..]> {
+        var summaries: Dictionary<String, Bool[>..]> = [:]
+        for function in silModule.functions {
+            var summary: Bool[>..] = []
+            for p in function.type.parameters {
+                summary.append(function.blocks.isEmpty || !StackHeaders.isReference(p) && !(p is ThickFunctionType) && !StackHeaders.inRegisters(p))
+            }
+
+            summaries[function.name] = summary
+        }
+
+        var uses: Dictionary<SilFunction, Uses> = [:]
+        var changed = true
+        while changed {
+            changed = false
+            for function in silModule.functions {
+                if function.blocks.isEmpty {
+                    continue
+                }
+
+                var summary = summaries[function.name]!
+                var i = 0
+                while i < summary.count && i < function.entry.arguments.count {
+                    if summary[i] {
+                        i += 1
+                        continue
+                    }
+
+                    var functionUses: Uses
+                    if let known = uses[function] {
+                        functionUses = known
+                    } else {
+                        functionUses = Uses(function)
+                        uses[function] = functionUses
+                    }
+
+                    let argument = function.entry.arguments[i]
+                    let reads = argument.type is ArrayType ? StackHeaders.followArray(argument, functionUses, summaries).reads : StackHeaders.follow(argument, functionUses, summaries).reads
+                    if reads {
+                        summary[i] = true
+                        summaries[function.name] = summary
+                        changed = true
+                    }
+
+                    i += 1
+                }
+            }
+        }
+
+        return summaries
+    }
+
+    /// The objects a function makes in its frame with no header, by what it knows of its callees.
+    public static fn find(_ function: SilFunction, _ summarise: () -> Dictionary<String, Bool[>..]>) -> HeaderlessObjects {
+        if function.owningModule == none {
+            return HeaderlessObjects.empty
+        }
+
+        var allocs: AllocRefInst[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let alloc = instruction as? AllocRefInst, alloc.onStack {
+                    allocs.append(alloc)
+                }
+            }
+        }
+
+        if allocs.isEmpty {
+            return HeaderlessObjects.empty
+        }
+
+        let summaries = summarise()
+        let uses = Uses(function)
+        var flows: (alloc: AllocRefInst, flow: StackHeadersFlow)[>..] = []
+        for alloc in allocs {
+            flows.append((alloc: alloc, flow: StackHeaders.follow(alloc, uses, summaries)))
+        }
+
+        // A value or slot two objects may reach is left to the header.
+        var owner: Dictionary<SilValue, AllocRefInst> = [:]
+        var shared = Set<AllocRefInst>()
+        for (alloc, flow) in flows {
+            for holder in flow.holders {
+                if let other = owner[holder] {
+                    _ = shared.insert(alloc)
+                    _ = shared.insert(other)
+                } else {
+                    owner[holder] = alloc
+                }
+            }
+        }
+
+        let result = HeaderlessObjects()
+        for (alloc, flow) in flows {
+            if flow.reads || shared.contains(alloc)
+                || alloc.classType.isCoroutineFrame || alloc.classType.isLaidOutAtRunTime
+                || alloc.classType.isGenericInstance && SilType.mentionsOpaque(alloc.classType) {
+                continue
+            }
+
+            result.objects[alloc] = flow.lent
+            for value in flow.values {
+                result.holders[value] = alloc
+            }
+
+            for destroy in flow.destroys {
+                result.destroys[destroy] = alloc
+            }
+        }
+
+        return result
+    }
+
+    /// How many elements past its own an array literal in the frame, which
+    /// keeps its header, is given room for: one for each append to a slot it
+    /// is stored in, when none of them is in a loop and so they are counted,
+    /// within 'bytes' in all. Grown so, it appends where it is, with no call
+    /// and nothing moved to the heap; grown past them, the runtime moves its
+    /// elements as before.
+    public static fn room(_ literal: BuiltinInst, _ elementSize: Int, bytes: Int = 256) -> Int {
+        guard let function = literal.block?.function else {
+            return 0
+        }
+
+        if elementSize <= 0 {
+            return 0
+        }
+
+        let uses = Uses(function)
+        var appends = 0
+        for user in uses.of(literal) {
+            guard let store = user as? StoreInst, let slot = store.address as? AllocStackInst, store.value === literal else {
+                continue
+            }
+
+            for use in uses.of(slot) {
+                if let append = use as? BuiltinInst, append.name == "array_append", append.operands[0] === slot {
+                    if StackHeaders.cycles(append.block!) {
+                        return 0
+                    }
+
+                    appends += 1
+                }
+            }
+        }
+
+        return appends * elementSize <= bytes ? appends : 0
+    }
+
+    /// Whether a block can be reached again from itself.
+    static fn cycles(_ block: SilBlock) -> Bool {
+        var seen = Set<SilBlock>()
+        var pending: SilBlock[>..] = []
+        for successor in block.successors {
+            pending.append(successor)
+        }
+
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            if next === block {
+                return true
+            }
+
+            if seen.insert(next) {
+                for successor in next.successors {
+                    pending.append(successor)
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// The array literals a function makes in its frame with no header: its
+    /// elements alone, the count a constant. An array's header — its
+    /// metadata, count, capacity, the address of its elements, and the flags
+    /// that say it is in the frame — is read by the runtime's every operation
+    /// on it (an append, a copy, a release, a slice, a callee's anything) and
+    /// by the emitter's inline ones; of those, a count, a read, a write in
+    /// place and the uncounted destroy of one nothing copies (PromoteToStack)
+    /// need none: it is the only reference to its elements, which never grow
+    /// or move, so its count is the literal's, its elements are where it made
+    /// them, and a write is in place, the element it replaces released; its
+    /// destroy releases its elements. An array of elements held in registers
+    /// is so made when it, the slots it is kept in, and what is borrowed or
+    /// taken out of one are used for only these. A loop over it borrows it
+    /// (BorrowLets), into a slot that only reads it. Appended to a counted
+    /// number of times, none in a loop, it is its count and room for as many
+    /// elements more: the count the one piece of the header that changes,
+    /// written by the append in place, which can never need more room than
+    /// that.
+    public static fn findArrays(_ function: SilFunction, _ summarise: () -> Dictionary<String, Bool[>..]>) -> HeaderlessArrays {
+        var literals: BuiltinInst[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let builtin = instruction as? BuiltinInst, builtin.name == "array_literal_stack", StackHeaders.inRegisters(builtin.type) {
+                    literals.append(builtin)
+                }
+            }
+        }
+
+        if literals.isEmpty || function.owningModule == none {
+            return HeaderlessArrays.empty
+        }
+
+        let summaries = summarise()
+        let uses = Uses(function)
+        var flows: (literal: BuiltinInst, flow: StackHeadersFlow)[>..] = []
+        for literal in literals {
+            flows.append((literal: literal, flow: StackHeaders.followArray(literal, uses, summaries)))
+        }
+
+        // A value or slot two arrays may reach is left to the header.
+        var owner: Dictionary<SilValue, BuiltinInst> = [:]
+        var shared = Set<BuiltinInst>()
+        for (literal, flow) in flows {
+            for holder in flow.holders {
+                if let other = owner[holder] {
+                    _ = shared.insert(literal)
+                    _ = shared.insert(other)
+                } else {
+                    owner[holder] = literal
+                }
+            }
+        }
+
+        let result = HeaderlessArrays()
+        for (literal, flow) in flows {
+            if flow.reads || shared.contains(literal) {
+                continue
+            }
+
+            // Appended to: its count is run-time state, kept before its
+            // elements (in the header a callee reads, for one lent). One that
+            // would grow past what the frame gives it keeps the runtime's.
+            if flow.appends > StackHeaders.mostAppends {
+                continue
+            }
+
+            _ = result.arrays.insert(literal)
+            if flow.lent {
+                _ = result.lent.insert(literal)
+            }
+
+            if flow.appends > 0 {
+                result.appended[literal] = flow.appends
+            }
+
+            for holder in flow.holders {
+                result.holders[holder] = literal
+            }
+
+            for destroy in flow.destroys {
+                result.destroys[destroy] = literal
+            }
+        }
+
+        return result
+    }
+
+    /// The most appends a headerless array is given room for in the frame.
+    static let mostAppends: Int = 16
+
+    /// An array whose elements are held in registers: one that may be its elements alone.
+    static fn inRegisters(_ type: SilType) -> Bool {
+        guard let array = type as? ArrayType else {
+            return false
+        }
+
+        return !SilType.isIndirect(array.element) && !SilType.isInMemory(array.element)
+    }
+
+    /// Where an array goes — a literal, or a parameter, borrowed — and
+    /// whether anything there may read its header ('findArrays'). A callee
+    /// may be lent it where it only counts and reads it: it reads the count
+    /// and the elements' address of a header, and nothing else. A parameter
+    /// is only read: nothing written, stored over or let go of.
+    static fn followArray(_ root: SilValue, _ uses: Uses, _ summaries: Dictionary<String, Bool[>..]>) -> StackHeadersFlow {
+        let parameter = root is SilArgument
+        let flow = StackHeadersFlow()
+        var pending: SilValue[>..] = []
+        var arguments: SilArgument[>..] = []
+        var stores: StoreInst[>..] = []
+
+        fn push(_ value: SilValue) {
+            let added = value is AllocStackInst ? flow.insertSlot(value as! AllocStackInst) : flow.insertValue(value)
+            if added {
+                pending.append(value)
+            }
+        }
+
+        // The array is the first operand, and no other.
+        fn first(_ builtin: BuiltinInst, _ value: SilValue) -> Bool {
+            if builtin.operands.isEmpty || !(builtin.operands[0] === value) {
+                return false
+            }
+
+            for i in 1..<builtin.operands.count {
+                if builtin.operands[i] === value {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        fn slotOnly(_ slot: AllocStackInst) -> Bool {
+            for user in uses.of(slot) {
+                if let emptying = user as? StoreInst, !parameter && emptying.address === slot && PromoteToStack.emptying(emptying) {
+                    // A loop's array let go as the loop ends: its elements
+                    // released there, the slot left empty for its destroy.
+                    flow.destroys.append(emptying)
+                } else if let store = user as? StoreInst, store.address === slot && !(store.value === slot) {
+                    stores.append(store)
+                } else if user is LoadBorrowInst {
+                    push(user)
+                } else if let load = user as? LoadInst, load.kind == .Take {
+                    push(user)
+                } else if let destroy = user as? DestroyAddrInst, destroy.uncounted && !parameter {
+                    flow.destroys.append(destroy)
+                } else if user is DeallocStackInst { } else if let append = user as? BuiltinInst, append.name == "array_append", !parameter && first(append, slot) && !StackHeaders.cycles(append.block!) {
+                    // Appended to, outside any loop: counted, so that the
+                    // array is given room for them and grows where it is.
+                    flow.appends += 1
+                } else if let change = user as? BuiltinInst, change.name == "array_set" || change.name == "array_set_unique" || change.name == "array_element_addr" || change.name == "array_element_addr_unique" || change.name == "array_make_unique",
+                    !parameter && first(change, slot) {
+                    // Written or addressed in place: the only reference, its elements where they were made.
+                } else {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        // Each argument it is must be a parameter its function only counts and reads.
+        fn lend(_ callee: SilValue, _ passed: SilValue[>..], _ value: SilValue) -> Bool {
+            if callee === value {
+                return false
+            }
+
+            guard let reference = callee as? FunctionRefInst, let summary = summaries[reference.function] else {
+                return false
+            }
+
+            var i = 0
+            for argument in passed {
+                if argument === value {
+                    if i >= summary.count || summary[i] {
+                        return false
+                    }
+
+                    flow.lent = true
+                }
+
+                i += 1
+            }
+
+            return true
+        }
+
+        fn valueOnly(_ user: SilInstruction, _ value: SilValue) -> Bool {
+            if let read = user as? BuiltinInst, read.name == "array_count" || read.name == "array_get" || read.name == "array_get_borrowed", first(read, value) {
+                return true
+            }
+
+            if user is EndBorrowInst {
+                return true
+            }
+
+            if let destroy = user as? DestroyValueInst, destroy.uncounted && !parameter {
+                flow.destroys.append(destroy)
+                return true
+            }
+
+            if let store = user as? StoreInst, store.value === value, let slot = store.address as? AllocStackInst {
+                push(slot)
+                return true
+            }
+
+            // Lent to a function that only counts and reads it.
+            if let apply = user as? ApplyInst {
+                return lend(apply.callee, apply.arguments, value)
+            }
+
+            if let apply = user as? TryApplyInst {
+                return lend(apply.callee, apply.arguments, value)
+            }
+
+            if let branch = user as? BranchInst {
+                for i in 0..<branch.operands.count {
+                    if branch.operands[i] === value {
+                        push(branch.target.arguments[i])
+                    }
+                }
+
+                return true
+            }
+
+            if let condition = user as? CondBranchInst, !(condition.condition === value) {
+                let trueArguments = condition.trueArguments
+                let falseArguments = condition.falseArguments
+                for i in 0..<trueArguments.count {
+                    if trueArguments[i] === value {
+                        push(condition.whenTrue.arguments[i])
+                    }
+                }
+
+                for i in 0..<falseArguments.count {
+                    if falseArguments[i] === value {
+                        push(condition.whenFalse.arguments[i])
+                    }
+                }
+
+                return true
+            }
+
+            return false
+        }
+
+        push(root)
+        while !pending.isEmpty && !flow.reads {
+            let current = pending.removeLast()
+            if let slot = current as? AllocStackInst {
+                // An unmanaged slot holds a borrow of it (a loop's, BorrowLets): read, never released.
+                flow.reads = !(slot.elementType is ArrayType) || !slotOnly(slot)
+                continue
+            }
+
+            if let argument = current as? SilArgument {
+                arguments.append(argument)
+            }
+
+            for user in uses.of(current) {
+                if !valueOnly(user, current) {
+                    flow.reads = true
+                    break
+                }
+            }
+        }
+
+        if flow.reads || !StackHeaders.joins(arguments, flow) {
+            flow.reads = true
+            return flow
+        }
+
+        // A slot holds this array alone, and it is never stored over another, whose release would read that one's header.
+        for store in stores {
+            if !flow.values.contains(store.value) {
+                flow.reads = true
+                return flow
+            }
+
+            if store.kind == .Assign, let held = store.address as? AllocStackInst, !held.unmanaged, StackHeaders.mayHold(held, store) {
+                flow.reads = true
+                return flow
+            }
+        }
+
+        return flow
+    }
+
+    /// A block argument is only such a value when every branch to it brings one.
+    static fn joins(_ arguments: SilArgument[>..], _ flow: StackHeadersFlow) -> Bool {
+        for argument in arguments {
+            let index = argument.block.arguments.firstIndex(where: { $0 === argument })!
+            for block in argument.block.function.blocks {
+                if block.instructions.isEmpty || !block.successors.contains(where: { $0 === argument.block }) {
+                    continue
+                }
+
+                let last = block.instructions[block.instructions.count - 1]
+                if let branch = last as? BranchInst {
+                    if !flow.values.contains(branch.operands[index]) {
+                        return false
+                    }
+                } else if let condition = last as? CondBranchInst {
+                    if condition.whenTrue === argument.block && !flow.values.contains(condition.trueArguments[index]) {
+                        return false
+                    }
+
+                    if condition.whenFalse === argument.block && !flow.values.contains(condition.falseArguments[index]) {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+
+    /// A reference's type: a class's, or an object of a class not known (a closure's context).
+    static fn isReference(_ type: SilType) -> Bool => type is ClassType || type === SilType.object
+
+    /// Where an object — made here, or a parameter — goes in the function, and whether anything there may read its header.
+    static fn follow(_ root: SilValue, _ uses: Uses, _ summaries: Dictionary<String, Bool[>..]>) -> StackHeadersFlow {
+        let flow = StackHeadersFlow()
+        var pending: SilValue[>..] = []
+        var arguments: SilArgument[>..] = []
+        var stores: StoreInst[>..] = []
+
+        fn callee(_ calleeValue: SilValue, _ parameter: Int) -> Bool {
+            guard let reference = calleeValue as? FunctionRefInst, let summary = summaries[reference.function] else {
+                return false
+            }
+
+            return parameter < summary.count && !summary[parameter]
+        }
+
+        fn push(_ value: SilValue) {
+            let added = value is AllocStackInst ? flow.insertSlot(value as! AllocStackInst) : flow.insertValue(value)
+            if added {
+                pending.append(value)
+            }
+        }
+
+        // An object's deinits are handed it as it goes.
+        if let made = root as? AllocRefInst {
+            var level: ClassType? = made.classType
+            while let at = level {
+                if at.hasGenericDeinit {
+                    flow.reads = true
+                    return flow
+                }
+
+                if let deinitName = at.deinitFunction {
+                    var readsNone = false
+                    if let summary = summaries[deinitName], !summary.isEmpty, !summary[0] {
+                        readsNone = true
+                    }
+
+                    if !readsNone {
+                        flow.reads = true
+                        return flow
+                    }
+                }
+
+                flow.lent = flow.lent || at.deinitFunction != none
+                level = at.superclass
+            }
+        }
+
+        fn slotOnly(_ slot: AllocStackInst) -> Bool {
+            for user in uses.of(slot) {
+                if let store = user as? StoreInst, store.address === slot && !(store.value === slot) {
+                    stores.append(store)
+                } else if user is LoadBorrowInst {
+                    push(user)
+                } else if let load = user as? LoadInst, load.kind == .Take {
+                    push(user)
+                } else if let destroy = user as? DestroyAddrInst, slot.unmanaged || destroy.uncounted {
+                    flow.destroys.append(destroy)
+                } else if user is DeallocStackInst { } else {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        // Calling a closure hands its context to the closure's code alone:
+        // where the closure was made, that code was found to read no header.
+        fn call(_ calleeValue: SilValue, _ passed: SilValue[>..], _ value: SilValue) -> Bool {
+            if calleeValue === value && !(value.type is ThickFunctionType) {
+                return false
+            }
+
+            for i in 0..<passed.count {
+                if passed[i] === value {
+                    if !callee(calleeValue, i) {
+                        return false
+                    }
+
+                    flow.lent = true
+                }
+            }
+
+            return true
+        }
+
+        fn valueOnly(_ user: SilInstruction, _ value: SilValue) -> Bool {
+            if let element = user as? RefElementAddrInst {
+                if let classType = element.reference.type as? ClassType, classType.isLaidOutAtRunTime {
+                    return false
+                }
+
+                return true
+            }
+
+            if user is EndBorrowInst {
+                return true
+            }
+
+            if let destroy = user as? DestroyValueInst, destroy.uncounted {
+                flow.destroys.append(destroy)
+                return true
+            }
+
+            if user is UpcastInst || user is OwnedUpcastInst || user is UncheckedRefCastInst {
+                push(user)
+                return true
+            }
+
+            if let store = user as? StoreInst, store.value === value, let slot = store.address as? AllocStackInst {
+                push(slot)
+                return true
+            }
+
+            if let branch = user as? BranchInst {
+                for i in 0..<branch.operands.count {
+                    if branch.operands[i] === value {
+                        push(branch.target.arguments[i])
+                    }
+                }
+
+                return true
+            }
+
+            if let condition = user as? CondBranchInst, !(condition.condition === value) {
+                let trueArguments = condition.trueArguments
+                let falseArguments = condition.falseArguments
+                for i in 0..<trueArguments.count {
+                    if trueArguments[i] === value {
+                        push(condition.whenTrue.arguments[i])
+                    }
+                }
+
+                for i in 0..<falseArguments.count {
+                    if falseArguments[i] === value {
+                        push(condition.whenFalse.arguments[i])
+                    }
+                }
+
+                return true
+            }
+
+            // A closure made with it as its context, whose code only reaches the context's fields.
+            if let closure = user as? PartialApplyInst, let context = closure.context, context === value && !(closure.function === value) {
+                guard let code = closure.function as? FunctionRefInst, callee(code, (code.type as! FunctionType).parameters.count - 1) else {
+                    return false
+                }
+
+                flow.lent = true
+                push(closure)
+                return true
+            }
+
+            if let apply = user as? ApplyInst {
+                return call(apply.callee, apply.arguments, value)
+            }
+
+            if let apply = user as? TryApplyInst {
+                return call(apply.callee, apply.arguments, value)
+            }
+
+            return false
+        }
+
+        push(root)
+        while !pending.isEmpty && !flow.reads {
+            let current = pending.removeLast()
+            if let slot = current as? AllocStackInst {
+                flow.reads = !StackHeaders.isReference(slot.elementType) && !(slot.elementType is ThickFunctionType) || !slotOnly(slot)
+                continue
+            }
+
+            if let argument = current as? SilArgument, !(current === root) {
+                arguments.append(argument)
+            }
+
+            for user in uses.of(current) {
+                if !valueOnly(user, current) {
+                    flow.reads = true
+                    break
+                }
+            }
+        }
+
+        if flow.reads {
+            return flow
+        }
+
+        if !StackHeaders.joins(arguments, flow) {
+            flow.reads = true
+            return flow
+        }
+
+        // A slot holds such objects alone, and one is never stored over
+        // another, whose counted release would read its header.
+        for store in stores {
+            if !flow.values.contains(store.value) {
+                flow.reads = true
+                return flow
+            }
+
+            if store.kind == .Assign, let slot = store.address as? AllocStackInst, !slot.unmanaged, StackHeaders.mayHold(slot, store) {
+                flow.reads = true
+                return flow
+            }
+        }
+
+        return flow
+    }
+
+    /// Whether the slot may hold one of the objects where the store is: on some path from the function's entry, stored and not yet emptied.
+    static fn mayHold(_ slot: AllocStackInst, _ at: StoreInst) -> Bool {
+        let function = at.block!.function
+        var holdingOut: Dictionary<SilBlock, Bool> = [:]
+        fn walk(_ block: SilBlock, _ holdingIn: Bool, _ stop: SilInstruction?) -> Bool {
+            var holding = holdingIn
+            for instruction in block.instructions {
+                if let stopAt = stop, instruction === stopAt {
+                    return holding
+                }
+
+                if let store = instruction as? StoreInst, store.address === slot {
+                    holding = true
+                } else if let destroy = instruction as? DestroyAddrInst, destroy.address === slot {
+                    holding = false
+                } else if let load = instruction as? LoadInst, load.kind == .Take, load.address === slot {
+                    holding = false
+                }
+            }
+
+            return holding
+        }
+
+        // To a fixed point: what each block ends with, from what may reach it.
+        var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        for block in function.blocks {
+            predecessors[block] = []
+        }
+
+        for block in function.blocks {
+            for successor in block.successors {
+                predecessors[successor, default: []].append(block)
+            }
+        }
+
+        fn into(_ block: SilBlock) -> Bool {
+            if block === function.entry {
+                return false
+            }
+
+            return (predecessors[block] ?? []).contains(where: { holdingOut[$0] ?? false })
+        }
+
+        var changed = true
+        while changed {
+            changed = false
+            for block in function.blocks {
+                let after = walk(block, into(block), none)
+                if after && !(holdingOut[block] ?? false) {
+                    holdingOut[block] = true
+                    changed = true
+                }
+            }
+        }
+
+        return walk(at.block!, into(at.block!), at)
+    }
+}
+
+final class StackHeadersFlow {
+    var values: Set<SilValue> = Set<SilValue>()
+    var valueOrder: SilValue[>..] = []
+    var slots: Set<AllocStackInst> = Set<AllocStackInst>()
+    var slotOrder: AllocStackInst[>..] = []
+    var destroys: SilInstruction[>..] = []
+    var reads: Bool = false
+
+    /// A callee is handed the object: it needs its usual layout, though not its header.
+    var lent: Bool = false
+
+    /// The appends to a slot holding the array, none in a loop: how many
+    /// elements past its own it may come to hold.
+    var appends: Int = 0
+
+    init() { }
+
+    fn insertValue(_ value: SilValue) -> Bool {
+        if values.insert(value) {
+            valueOrder.append(value)
+            return true
+        }
+
+        return false
+    }
+
+    fn insertSlot(_ slot: AllocStackInst) -> Bool {
+        if slots.insert(slot) {
+            slotOrder.append(slot)
+            return true
+        }
+
+        return false
+    }
+
+    /// The values, then the slots, in the order they were found.
+    var holders: SilValue[>..] {
+        get {
+            var all: SilValue[>..] = []
+            for value in valueOrder {
+                all.append(value)
+            }
+
+            for slot in slotOrder {
+                all.append(slot)
+            }
+
+            return all
+        }
+    }
+}
+
+/// The objects a function makes in its frame with no header (StackHeaders):
+/// each with whether a callee is handed it, the values that are it, and its
+/// destroys.
+public final class HeaderlessObjects {
+    public static var empty: HeaderlessObjects => HeaderlessObjects()
+
+    /// Each such object, and true when a callee is handed it, so that it keeps its usual layout.
+    public var objects: Dictionary<AllocRefInst, Bool> = [:]
+
+    /// The values that are such an object, or a closure made with one as its context.
+    public var holders: Dictionary<SilValue, AllocRefInst> = [:]
+
+    /// The uncounted destroys of such an object, of a slot holding one, or of a closure made with one.
+    public var destroys: Dictionary<SilInstruction, AllocRefInst> = [:]
+
+    public init() { }
+}
+
+/// The array literals a function makes in its frame with no header
+/// (StackHeaders.findArrays): each its elements alone, the values and slots
+/// that are it, and its destroys, which release its elements.
+public final class HeaderlessArrays {
+    public static var empty: HeaderlessArrays => HeaderlessArrays()
+
+    /// Each such literal: its count is its operands'.
+    public var arrays: Set<BuiltinInst> = Set<BuiltinInst>()
+
+    /// Those lent to a function that only counts and reads them: laid out as
+    /// a header and the elements after it, of the header only the count, the
+    /// capacity and the elements' address written.
+    public var lent: Set<BuiltinInst> = Set<BuiltinInst>()
+
+    /// Those appended to, each with the number of appends, none in a loop:
+    /// laid out as their count and room for their elements and as many
+    /// more, the count read and written there.
+    public var appended: Dictionary<BuiltinInst, Int> = [:]
+
+    /// The values that are such an array, and the slots that hold one.
+    public var holders: Dictionary<SilValue, BuiltinInst> = [:]
+
+    /// Their uncounted destroys, each of the literal it destroys: its elements released, as many as its operands.
+    public var destroys: Dictionary<SilInstruction, BuiltinInst> = [:]
+
+    public init() { }
+}

@@ -1,0 +1,2039 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilVerifier.cs and SilVerifier.Objects.cs: the invariants
+// every SIL function must hold, after lowering and after every pass
+// (docs/04 §2.1: "a SIL verifier runs after every pass in debug builds.
+// Non-negotiable.").
+//
+// - Structure. Every block ends in exactly one terminator; the entry
+//   block's arguments are the function's parameters.
+// - SSA. Every use is dominated by its definition — an earlier
+//   instruction in the same block, or a block that dominates.
+// - Types. Every instruction's operands have the types it takes; branches
+//   pass what the target's arguments expect; returns return what the
+//   signature says; calls match the callee's type.
+// - Stack discipline. 'dealloc_stack' frees the most recent 'alloc_stack'
+//   still live; every path into a block arrives with the same allocations
+//   live; none is live at a 'return'.
+// - Ownership. Every owned value is consumed exactly once on every path
+//   that leaves the function — a path that ends in 'unreachable' is
+//   stopping the program, and may leak — and is not used after it is
+//   consumed. Only an owned value can be consumed. A guaranteed value, and
+//   an address into an object, is used only while the owned value it
+//   borrows from is still live.
+// - Accesses. Every dynamic access begun is ended, on every path that
+//   leaves the function, and every path into a block arrives with the same
+//   accesses in progress.
+// - Objects. A new object's references are all stored before it is used
+//   as a whole ('verifyObjects'); each class's vtable and deinit name
+//   functions of the right types.
+//
+// The C#'s two files of one partial class are this one struct, in their
+// order: SilVerifier.cs, then SilVerifier.Objects.cs.
+//
+// Where the C# differs from this:
+// - Its Action<SilBlock?, string> error callback is a closure here, and
+//   VerifyTypes, which appends to the module's list of errors, returns its
+//   own for 'verify' to append.
+// - Its OpaqueErased comparer, a call's argument types against its
+//   callee's parameters, is 'sameErasingOpaque' over the two lists.
+// - Its table of what each function stores of its self, a
+//   Dictionary<SilFunction, HashSet<int>?> shared by the functions of a
+//   module, is an 'InitialisedFields' object keyed by the function's name,
+//   with the functions for which that cannot be known kept apart.
+// - The ownership walk's table of what each borrowed value borrows from
+//   keeps the values that borrow from a parameter (a root of null) apart
+//   from those that borrow from a value.
+// - The values a message of the ownership walk lists — those live on one
+//   path into a block and not another, those never consumed at a return,
+//   the borrow a write overlaps — are in order of definition, by their
+//   '%' number; the C# lists them in its HashSet's order, which is the
+//   order they became live but for slots a removal freed.
+// - Renamed, for keywords: Required is 'requiredFields'.
+
+import Sable.Collections
+
+public struct SilVerifier {
+    public static fn verify(_ silModule: SilModule) -> String[>..] {
+        // Once its async functions are coroutines, a module holds values as
+        // bits across their suspensions, which ownership does not describe.
+        if silModule.asyncLowered {
+            return []
+        }
+
+        var errors: String[>..] = []
+        let initialised = InitialisedFields()
+        for function in silModule.functions {
+            errors.append(contentsOf: SilVerifier.verify(function, silModule, initialised))
+        }
+
+        errors.append(contentsOf: SilVerifier.verifyTypes(silModule))
+        return errors
+    }
+
+    public static fn verify(_ function: SilFunction, _ silModule: SilModule? = none) -> String[>..] => SilVerifier.verify(function, silModule, InitialisedFields())
+
+    static fn verify(_ function: SilFunction, _ silModule: SilModule?, _ initialised: InitialisedFields) -> String[>..] {
+        var errors: String[>..] = []
+        fn error(_ block: SilBlock?, _ message: String) {
+            if let at = block {
+                errors.append("@\(function.name) bb\(SilVerifier.indexOf(function, at)): \(message)")
+            } else {
+                errors.append("@\(function.name): \(message)")
+            }
+        }
+
+        if function.blocks.isEmpty {
+            error(none, "has no blocks")
+            return errors
+        }
+
+        // ---- Structure ----------------------------------------------------
+        let entry = function.entry
+        if entry.arguments.count != function.type.parameters.count
+            || !SilVerifier.same(entry.arguments.map({ $0.type }), function.type.parameters) {
+            error(entry, "the entry block's arguments must be the parameters (\(SilVerifier.typeList(function.type.parameters)))")
+        }
+
+        let blocks = Set<SilBlock>(function.blocks)
+        if function.blocks.contains(where: { $0.successors.contains(entry) }) {
+            // The entry block's arguments are the parameters; a branch to it
+            // would give them second values, which no backend can express.
+            error(entry, "the entry block cannot be branched to")
+        }
+
+        for block in function.blocks {
+            if block.terminator == none {
+                error(block, "does not end in a terminator")
+            }
+
+            var i = 0
+            while i < block.instructions.count - 1 {
+                if block.instructions[i].isTerminator {
+                    error(block, "has '\(block.instructions[i].opcode)' before its end")
+                }
+
+                i += 1
+            }
+
+            for successor in block.successors {
+                if !blocks.contains(successor) {
+                    error(block, "branches to a block outside the function")
+                }
+            }
+        }
+
+        if !errors.isEmpty {
+            return errors
+        }
+
+        // A block nothing branches to escapes every check below, which follow
+        // control from the entry; and nothing produces one on purpose — the
+        // lowering and the passes drop the blocks they strand.
+        let dominators = SilVerifier.dominators(function)
+        for block in function.blocks {
+            if dominators[block] == none {
+                error(block, "cannot be reached from the entry block")
+            }
+        }
+
+        if !errors.isEmpty {
+            return errors
+        }
+
+        // ---- SSA: definitions dominate uses ---------------------------------
+        var definedBlock: Dictionary<SilValue, SilBlock> = [:]
+        var definedIndex: Dictionary<SilValue, Int> = [:]
+        for block in function.blocks {
+            for argument in block.arguments {
+                definedBlock[argument] = block
+                definedIndex[argument] = -1
+            }
+
+            for i in 0..<block.instructions.count {
+                definedBlock[block.instructions[i]] = block
+                definedIndex[block.instructions[i]] = i
+            }
+        }
+
+        for block in function.blocks {
+            for i in 0..<block.instructions.count {
+                let instruction = block.instructions[i]
+                for operand in instruction.operands {
+                    guard let definition = definedBlock[operand], let index = definedIndex[operand] else {
+                        error(block, "'\(instruction.opcode)' uses a value defined outside the function")
+                        continue
+                    }
+
+                    let dominates = definition == block ? index < i : dominators[block]!.contains(definition)
+                    if !dominates {
+                        error(block, "'\(instruction.opcode)' uses a value whose definition does not dominate it")
+                    }
+                }
+            }
+        }
+
+        // ---- Types ----------------------------------------------------------
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let message = SilVerifier.typeError(instruction, function, silModule) {
+                    error(block, message)
+                }
+            }
+
+            for argument in block.arguments {
+                if argument.isGuaranteed && (block == entry || argument.type.isTrivial) {
+                    error(block, "only a non-trivial argument outside the entry block can be @guaranteed")
+                }
+            }
+        }
+
+        if !errors.isEmpty {
+            return errors
+        }
+
+        // ---- Stack discipline ------------------------------------------------
+        SilVerifier.verifyStack(function, error)
+        if !errors.isEmpty {
+            return errors
+        }
+
+        // ---- Accesses ---------------------------------------------------------
+        SilVerifier.verifyAccesses(function, error)
+        if !errors.isEmpty {
+            return errors
+        }
+
+        // ---- Ownership -------------------------------------------------------
+        SilVerifier.verifyOwnership(function, error)
+        if !errors.isEmpty {
+            return errors
+        }
+
+        // ---- Objects ----------------------------------------------------------
+        SilVerifier.verifyObjects(function, silModule, initialised, error)
+
+        return errors
+    }
+
+    /// The C#'s List.IndexOf: where the block is in its function, or -1.
+    static fn indexOf(_ function: SilFunction, _ block: SilBlock) -> Int => function.blocks.firstIndex(of: block) ?? -1
+
+    /// The C#'s SequenceEqual.
+    static fn same<T: Equatable>(_ a: T[>..], _ b: T[>..]) -> Bool {
+        if a.count != b.count {
+            return false
+        }
+
+        for i in 0..<a.count {
+            if !(a[i] == b[i]) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// A call's arguments against its callee's parameters: a callee's opaque
+    /// types are its own (OpaqueType). The C#'s OpaqueErased comparer.
+    static fn sameErasingOpaque(_ a: SilType[>..], _ b: SilType[>..]) -> Bool {
+        if a.count != b.count {
+            return false
+        }
+
+        for i in 0..<a.count {
+            if !SilType.sameErasingOpaque(a[i], b[i]) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn typeList(_ types: SilType[>..]) -> String => types.map({ $0.description }).joined(separator: ", ")
+
+    static fn types(_ values: SilValue[>..]) -> String => SilVerifier.typeList(values.map({ $0.type }))
+
+    /// What an address points to; none for anything else.
+    static fn pointee(_ type: SilType) -> SilType? {
+        if let address = type as? AddressType {
+            return address.pointee
+        }
+
+        return none
+    }
+
+    /// Whether a class reference of one type inherits from the other, the class an upcast names.
+    static fn inherits(_ from: SilType, _ to: SilType) -> Bool {
+        if let fromClass = from as? ClassType {
+            return fromClass.isSubclassOf(to as! ClassType)
+        }
+
+        return false
+    }
+
+    /// Whether a cast goes from a class down to a subclass of it.
+    static fn castsDown(_ from: SilType, _ to: SilType) -> Bool {
+        if let fromClass = from as? ClassType, let toClass = to as? ClassType {
+            return toClass.isSubclassOf(fromClass)
+        }
+
+        return false
+    }
+
+    /// The C#'s 'EnumType { Cases: [("Some", ClassType), ("None", null)] }': an optional class reference.
+    static fn isOptionalClass(_ type: SilType) -> Bool {
+        guard let enumType = type as? EnumType, enumType.cases.count == 2 else {
+            return false
+        }
+
+        let someCase = enumType.cases[0]
+        let empty = enumType.cases[1]
+        guard let payload = someCase.payload else {
+            return false
+        }
+
+        return someCase.name == "Some" && payload is ClassType && empty.name == "None" && empty.payload == none
+    }
+
+    static fn loadKindName(_ kind: LoadKind) -> String {
+        match kind {
+            case .Trivial => return "trivial"
+            case .Copy    => return "copy"
+            case .Take    => return "take"
+        }
+    }
+
+    static fn typeError(_ instruction: SilInstruction, _ function: SilFunction, _ silModule: SilModule?) -> String? {
+        if let literal = instruction as? IntegerLiteralInst, !SilType.isInteger(literal.type) && literal.type != SilType.bool && literal.type != SilType.char {
+            return "integer_literal of type \(literal.type.description); only an integer, Bool and Char"
+        }
+
+        if let literal = instruction as? FloatLiteralInst, !SilType.isFloat(literal.type) {
+            return "float_literal of type \(literal.type.description); only F64 and F32"
+        }
+
+        if let literal = instruction as? IntegerLiteralInst, literal.type == SilType.char {
+            let value = literal.value
+            if value < 0 || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF) {
+                return "integer_literal $Char must be a Unicode scalar value, not \(value)"
+            }
+        }
+
+        if let literal = instruction as? IntegerLiteralInst, literal.type == SilType.bool, literal.value != 0 && literal.value != 1 {
+            return "integer_literal $Bool must be 0 or 1, not \(literal.value)"
+        }
+
+        if let builtin = instruction as? BuiltinInst {
+            let operandTypes = builtin.operands.map({ $0.type })
+            guard let signature = SilBuiltins.resolve(builtin.name, operandTypes, builtin.type) else {
+                if SilBuiltins.find(builtin.name) == none && !SilBuiltins.arrayOperations.contains(builtin.name) {
+                    return "no builtin named \"\(builtin.name)\" takes (\(SilVerifier.types(builtin.operands))) to \(builtin.type.description)"
+                }
+
+                return "builtin \"\(builtin.name)\" cannot take (\(SilVerifier.types(builtin.operands)))"
+            }
+
+            if !SilVerifier.same(operandTypes, signature.operands) {
+                return "builtin \"\(builtin.name)\" takes (\(SilVerifier.typeList(signature.operands))), "
+                    + "not (\(SilVerifier.types(builtin.operands)))"
+            }
+
+            if builtin.type == signature.result {
+                return none
+            }
+
+            return "builtin \"\(builtin.name)\" gives \(signature.result.description), not \(builtin.type.description)"
+        }
+
+        if let dealloc = instruction as? DeallocStackInst, !(dealloc.address is AllocStackInst) {
+            return "dealloc_stack must free an alloc_stack"
+        }
+
+        if let load = instruction as? LoadInst, !(load.address.type is AddressType) {
+            return "load needs an address, not \(load.address.type.description)"
+        }
+
+        if let weakInst = instruction as? LoadWeakInst, !(SilVerifier.pointee(weakInst.address.type) is WeakStorageType) {
+            return "load_weak needs the address of weak storage"
+        }
+
+        if let unownedInst = instruction as? LoadUnownedInst, !(SilVerifier.pointee(unownedInst.address.type) is UnownedStorageType) {
+            return "load_unowned needs the address of unowned storage"
+        }
+
+        if let weakInst = instruction as? StoreWeakInst, !SilVerifier.storesWeak(weakInst.address.type, weakInst.value.type) {
+            return "store_weak of \(weakInst.value.type.description) to \(weakInst.address.type.description)"
+        }
+
+        if let unownedInst = instruction as? StoreUnownedInst, !SilVerifier.storesUnowned(unownedInst.address.type, unownedInst.value.type) {
+            return "store_unowned of \(unownedInst.value.type.description) to \(unownedInst.address.type.description)"
+        }
+
+        if let weakInst = instruction as? WeakCopyValueInst, !SilVerifier.isOptionalClass(weakInst.value.type) {
+            return "weak_copy_value of \(weakInst.value.type.description), which is no optional class reference"
+        }
+
+        if let unownedInst = instruction as? UnownedCopyValueInst {
+            var wrong = !(unownedInst.value.type is ClassType)
+            if let storage = unownedInst.storage {
+                wrong = storage.value != unownedInst.value.type
+            }
+
+            if wrong {
+                return "unowned_copy_value of \(unownedInst.value.type.description), which is no class reference"
+            }
+        }
+
+        if let weakInst = instruction as? StrongCopyWeakValueInst, !(weakInst.value.type is WeakStorageType) {
+            return "strong_copy_weak_value of \(weakInst.value.type.description), which is not weak"
+        }
+
+        if let unownedInst = instruction as? StrongCopyUnownedValueInst, !(unownedInst.value.type is UnownedStorageType) {
+            return "strong_copy_unowned_value of \(unownedInst.value.type.description), which is not unowned"
+        }
+
+        if let unownedInst = instruction as? StrongCopyUnownedValueInst, unownedInst.borrowed, (unownedInst.value.type as? UnownedStorageType)?.isUnsafe != true {
+            return "strong_copy_unowned_value [borrowed] reads only unowned(unsafe) storage, which nothing counts"
+        }
+
+        if let load = instruction as? LoadInst, load.type is WeakStorageType || load.type is UnownedStorageType {
+            return "weak and unowned storage is read with load_weak and load_unowned"
+        }
+
+        if let borrow = instruction as? LoadBorrowInst, !(borrow.address.type is AddressType) || borrow.type.isTrivial {
+            return "load_borrow needs the address of a non-trivial value; a trivial one is loaded [trivial]"
+        }
+
+        if let end = instruction as? EndBorrowInst, !(end.borrowed is LoadBorrowInst) {
+            return "end_borrow ends a load_borrow"
+        }
+
+        if let load = instruction as? LoadInst, (load.kind == .Trivial) != load.type.isTrivial {
+            if load.kind == .Trivial {
+                return "load [trivial] of \(load.type.description), which is not trivial; it needs [copy] or [take]"
+            }
+
+            return "load [\(SilVerifier.loadKindName(load.kind))] of \(load.type.description), which is trivial"
+        }
+
+        if let copy = instruction as? CopyValueInst, copy.value.type.isTrivial {
+            return "\(instruction.opcode) of a trivial value, which has nothing to copy or destroy"
+        }
+
+        if let destroy = instruction as? DestroyValueInst, destroy.value.type.isTrivial {
+            return "\(instruction.opcode) of a trivial value, which has nothing to copy or destroy"
+        }
+
+        if let destroy = instruction as? DestroyAddrInst, !(destroy.address.type is AddressType) {
+            return "destroy_addr needs an address, not \(destroy.address.type.description)"
+        }
+
+        if let element = instruction as? RefElementAddrInst, !(element.reference.type is ClassType) {
+            return "ref_element_addr needs a class reference, not \(element.reference.type.description)"
+        }
+
+        if let store = instruction as? StoreInst, !SilVerifier.storesTo(store.address.type, store.value.type) {
+            return "store of \(store.value.type.description) to \(store.address.type.description)"
+        }
+
+        if let global = instruction as? GlobalAddrInst, let known = silModule {
+            if known.globals.contains(where: { $0.name == global.global && $0.type == global.valueType }) {
+                return none
+            }
+
+            return "global_addr names @\(global.global) : $\(global.valueType.description), which the module does not declare"
+        }
+
+        if let reference = instruction as? FunctionRefInst, let known = silModule {
+            // One unit of several may name what another unit defines.
+            var calleeType: FunctionType? = none
+            if let defined = known.find(reference.function) {
+                calleeType = defined.type
+            } else if let foreign = known.foreign[reference.function] {
+                calleeType = foreign.type
+            } else if let unit = known.unit, let external = unit.external[reference.function] {
+                calleeType = external
+            }
+
+            guard let callee = calleeType else {
+                return "function_ref names @\(reference.function), which the module does not define"
+            }
+
+            if callee == reference.type {
+                return none
+            }
+
+            return "function_ref @\(reference.function) is \(callee.description), not \(reference.type.description)"
+        }
+
+        if let structInst = instruction as? StructInst {
+            let fieldTypes = structInst.structType.fields.map({ $0.type })
+            if SilVerifier.same(structInst.operands.map({ $0.type }), fieldTypes) {
+                return none
+            }
+
+            return "struct \(structInst.structType.name) takes (\(SilVerifier.typeList(fieldTypes))), "
+                + "not (\(SilVerifier.types(structInst.operands)))"
+        }
+
+        if let extract = instruction as? StructExtractInst, !(extract.value.type is StructType) {
+            return "struct_extract needs a struct, not \(extract.value.type.description)"
+        }
+
+        if let take = instruction as? StructTakeInst, !StructTakeInst.canTake(take.value.type, take.fieldIndex) {
+            return "struct_extract [take] needs a struct with no deinit whose other fields are trivial, not \(take.value.type.description)"
+        }
+
+        if let element = instruction as? StructElementAddrInst, !(SilVerifier.pointee(element.address.type) is StructType) {
+            return "struct_element_addr needs a struct's address, not \(element.address.type.description)"
+        }
+
+        if let tuple = instruction as? TupleInst {
+            if SilVerifier.same(tuple.operands.map({ $0.type }), tuple.tupleType.elements) {
+                return none
+            }
+
+            return "tuple \(tuple.tupleType.description) is given (\(SilVerifier.types(tuple.operands)))"
+        }
+
+        if let extract = instruction as? TupleExtractInst, !SilVerifier.hasElement(extract.value.type, extract.element) {
+            return "tuple_extract \(extract.element) of \(extract.value.type.description)"
+        }
+
+        if let element = instruction as? TupleElementAddrInst, !SilVerifier.hasElement(SilVerifier.pointee(element.address.type), element.element) {
+            return "tuple_element_addr \(element.element) of \(element.address.type.description)"
+        }
+
+        if let payloadAddress = instruction as? EnumPayloadAddrInst, !SilVerifier.hasPayload(SilVerifier.pointee(payloadAddress.address.type), payloadAddress.caseIndex) {
+            return "enum_payload_addr needs an enum's address and a case with a payload, not \(payloadAddress.address.type.description) #\(payloadAddress.caseIndex)"
+        }
+
+        if let enumInst = instruction as? EnumInst {
+            let enumCase = enumInst.enumType.cases[enumInst.caseIndex]
+            guard let payload = enumCase.payload else {
+                return enumInst.payload == none ? none : "enum case #\(enumCase.name) carries nothing"
+            }
+
+            if let given = enumInst.payload, given.type == payload {
+                return none
+            }
+
+            return "enum case #\(enumCase.name) carries \(payload.description)"
+        }
+
+        if let switchEnum = instruction as? SwitchEnumInst {
+            return SilVerifier.switchEnumError(switchEnum)
+        }
+
+        if let condFail = instruction as? CondFailInst, condFail.condition.type != SilType.bool {
+            return "cond_fail needs a Bool, not \(condFail.condition.type.description)"
+        }
+
+        if let throwInst = instruction as? ThrowInst {
+            guard let thrown = function.type.thrown else {
+                return "throw in a function that does not throw"
+            }
+
+            if throwInst.error.type == thrown {
+                return none
+            }
+
+            return "throws \(throwInst.error.type.description) from a function throwing \(thrown.description)"
+        }
+
+        if let partial = instruction as? PartialApplyInst {
+            var fits = false
+            if let code = partial.function.type as? FunctionType {
+                fits = code == partial.thickType.implementation
+            }
+
+            if !fits {
+                return "partial_apply needs code of type \(partial.thickType.implementation.description), not \(partial.function.type.description)"
+            }
+
+            if let context = partial.context, !(context.type is ClassType) {
+                return "a closure's context is an object, not \(context.type.description)"
+            }
+
+            return none
+        }
+
+        if let upcast = instruction as? UpcastInst, !SilVerifier.inherits(upcast.value.type, upcast.type) {
+            return "upcast of \(upcast.value.type.description) to \(upcast.type.description), which it does not inherit from"
+        }
+
+        if let owned = instruction as? OwnedUpcastInst, !SilVerifier.inherits(owned.value.type, owned.type) {
+            return "upcast [owned] of \(owned.value.type.description) to \(owned.type.description), which it does not inherit from"
+        }
+
+        if let method = instruction as? ClassMethodInst {
+            guard let owner = method.reference.type as? ClassType else {
+                return "class_method needs an object, not \(method.reference.type.description)"
+            }
+
+            if owner.methodIndex(method.method) < 0 {
+                return "\(owner.name) has no method #\(method.method) in its vtable"
+            }
+
+            return none
+        }
+
+        // From an Object, or down from a class to a subclass of it (after a 'class_is' test).
+        if let cast = instruction as? UncheckedRefCastInst, cast.value.type != SilType.object && !SilVerifier.castsDown(cast.value.type, cast.type) {
+            return "unchecked_ref_cast is from an Object, or from a class to its subclass, not \(cast.value.type.description)"
+        }
+
+        if let tryApply = instruction as? TryApplyInst {
+            return SilVerifier.tryApplyError(tryApply)
+        }
+
+        if let apply = instruction as? ApplyInst {
+            guard let callee = SilVerifier.signature(apply.callee.type) else {
+                return "apply needs a function, not \(apply.callee.type.description)"
+            }
+
+            if callee.thrown != none {
+                return "apply of a throwing function; it needs try_apply"
+            }
+
+            if !SilVerifier.sameErasingOpaque(apply.arguments.map({ $0.type }), callee.parameters) {
+                return "apply passes (\(SilVerifier.types(apply.arguments))) to \(callee.description)"
+            }
+
+            if apply.type == callee.result {
+                return none
+            }
+
+            return "apply of \(callee.description) gives \(callee.result.description), not \(apply.type.description)"
+        }
+
+        if let branch = instruction as? BranchInst {
+            return SilVerifier.arguments(branch.target, branch.operands)
+        }
+
+        if let conditional = instruction as? CondBranchInst {
+            if conditional.condition.type != SilType.bool {
+                return "cond_br needs a Bool, not \(conditional.condition.type.description)"
+            }
+
+            return SilVerifier.arguments(conditional.whenTrue, conditional.trueArguments)
+                ?? SilVerifier.arguments(conditional.whenFalse, conditional.falseArguments)
+        }
+
+        if let returnInst = instruction as? ReturnInst {
+            let returned = returnInst.value?.type ?? SilType.unit
+            if returned == function.type.result {
+                return none
+            }
+
+            return "returns \(returned.description) from a function returning \(function.type.result.description)"
+        }
+
+        return none
+    }
+
+    /// The C#'s 'AddressType { Pointee: WeakStorageType storage } && storage.Optional == value'.
+    static fn storesWeak(_ address: SilType, _ value: SilType) -> Bool {
+        if let storage = SilVerifier.pointee(address) as? WeakStorageType {
+            return storage.optional == value
+        }
+
+        return false
+    }
+
+    /// The C#'s 'AddressType { Pointee: UnownedStorageType storage } && storage.Value == value'.
+    static fn storesUnowned(_ address: SilType, _ value: SilType) -> Bool {
+        if let storage = SilVerifier.pointee(address) as? UnownedStorageType {
+            return storage.value == value
+        }
+
+        return false
+    }
+
+    /// Whether a value of the type can be stored at the address: the address's pointee is it.
+    static fn storesTo(_ address: SilType, _ value: SilType) -> Bool {
+        if let pointee = SilVerifier.pointee(address) {
+            return pointee == value
+        }
+
+        return false
+    }
+
+    /// Whether the type is a tuple with the element.
+    static fn hasElement(_ type: SilType?, _ element: Int) -> Bool {
+        if let tupleType = type as? TupleType {
+            return element < tupleType.elements.count
+        }
+
+        return false
+    }
+
+    /// Whether the type is an enum whose case has a payload.
+    static fn hasPayload(_ type: SilType?, _ caseIndex: Int) -> Bool {
+        if let enumType = type as? EnumType, caseIndex < enumType.cases.count {
+            return enumType.cases[caseIndex].payload != none
+        }
+
+        return false
+    }
+
+    static fn switchEnumError(_ switchEnum: SwitchEnumInst) -> String? {
+        guard let enumType = switchEnum.value.type as? EnumType else {
+            return "switch_enum needs an enum, not \(switchEnum.value.type.description)"
+        }
+
+        var seen = Set<Int>()
+        for (caseIndex, target) in switchEnum.cases {
+            if !seen.insert(caseIndex) {
+                return "switch_enum names #\(enumType.cases[caseIndex].name) twice"
+            }
+
+            let payload = enumType.cases[caseIndex].payload
+            var expected: SilType[>..] = []
+            if let carried = payload {
+                expected.append(carried)
+            }
+
+            if !SilVerifier.same(target.arguments.map({ $0.type }), expected) {
+                return "switch_enum's block for #\(enumType.cases[caseIndex].name) must take (\(SilVerifier.typeList(expected)))"
+            }
+
+            // The payload is borrowed from the enum, which the switch does not consume — unless it takes it.
+            if let carried = payload, !carried.isTrivial, target.arguments[0].isGuaranteed == switchEnum.takes {
+                if switchEnum.takes {
+                    return "switch_enum [take]'s block for #\(enumType.cases[caseIndex].name) must take its payload owned"
+                }
+
+                return "switch_enum's block for #\(enumType.cases[caseIndex].name) must take its payload @guaranteed"
+            }
+        }
+
+        // What a taking switch's default stands for has nothing to destroy.
+        if switchEnum.takes && switchEnum.defaultTarget != none {
+            for i in 0..<enumType.cases.count {
+                if seen.contains(i) {
+                    continue
+                }
+
+                if let carried = enumType.cases[i].payload, !carried.isTrivial {
+                    return "switch_enum [take]'s default stands for #\(enumType.cases[i].name), whose payload it would leak"
+                }
+            }
+        }
+
+        if let fallback = switchEnum.defaultTarget, fallback.arguments.count > 0 {
+            return "switch_enum's default block takes nothing"
+        }
+
+        if switchEnum.defaultTarget == none && seen.count < enumType.cases.count {
+            return "switch_enum on \(enumType.name) covers \(seen.count) of \(enumType.cases.count) cases and has no default"
+        }
+
+        return none
+    }
+
+    static fn tryApplyError(_ tryApply: TryApplyInst) -> String? {
+        guard let callee = SilVerifier.signature(tryApply.callee.type), let calleeThrows = callee.thrown else {
+            return "try_apply needs a throwing function; call others with apply"
+        }
+
+        if !SilVerifier.sameErasingOpaque(tryApply.arguments.map({ $0.type }), callee.parameters) {
+            return "try_apply passes (\(SilVerifier.types(tryApply.arguments))) to \(callee.description)"
+        }
+
+        if tryApply.resultType != callee.result {
+            return "try_apply of \(callee.description) gives \(callee.result.description), not \(tryApply.resultType.description)"
+        }
+
+        var normal: SilType[>..] = []
+        if callee.result != SilType.unit {
+            normal.append(callee.result)
+        }
+
+        if !SilVerifier.same(tryApply.normal.arguments.map({ $0.type }), normal) {
+            return "try_apply's normal block must take the result"
+        }
+
+        if tryApply.normal.arguments.contains(where: { $0.isGuaranteed }) || tryApply.error.arguments.contains(where: { $0.isGuaranteed }) {
+            return "try_apply gives its blocks owned values, not @guaranteed ones"
+        }
+
+        if SilVerifier.same(tryApply.error.arguments.map({ $0.type }), [calleeThrows]) {
+            return none
+        }
+
+        return "try_apply's error block must take the \(calleeThrows.description)"
+    }
+
+    /// What calling a value of this type takes and gives: a function's own type, or a closure's.
+    static fn signature(_ type: SilType) -> FunctionType? {
+        if let function = type as? FunctionType {
+            return function
+        }
+
+        if let thick = type as? ThickFunctionType {
+            return thick.signature
+        }
+
+        return none
+    }
+
+    static fn arguments(_ target: SilBlock, _ arguments: SilValue[>..]) -> String? {
+        let passed = arguments.map({ $0.type })
+        let expected = target.arguments.map({ $0.type })
+        if SilVerifier.same(passed, expected) {
+            return none
+        }
+
+        return "branch passes (\(SilVerifier.typeList(passed))) to a block taking (\(SilVerifier.typeList(expected)))"
+    }
+
+    /// Walks the blocks from the entry carrying the live stack allocations,
+    /// which every path into a block must agree on.
+    static fn verifyStack(_ function: SilFunction, _ error: (SilBlock?, String) -> ()) {
+        var onEntry: Dictionary<SilBlock, AllocStackInst[>..]> = [:]
+        onEntry[function.entry] = []
+        let pending = Queue<SilBlock>()
+        pending.enqueue(function.entry)
+        var done = Set<SilBlock>()
+
+        while let block = pending.dequeue() {
+            if !done.insert(block) {
+                continue
+            }
+
+            var stack = onEntry[block]!
+            for instruction in block.instructions {
+                if let alloc = instruction as? AllocStackInst {
+                    stack.append(alloc)
+                    continue
+                }
+
+                if let dealloc = instruction as? DeallocStackInst {
+                    if stack.isEmpty || !(stack[stack.count - 1] == dealloc.address) {
+                        error(block, "dealloc_stack does not free the most recent live alloc_stack")
+                        return
+                    }
+
+                    _ = stack.removeLast()
+                    continue
+                }
+
+                if SilVerifier.usesDeadSlot(instruction, stack) {
+                    error(block, "'\(instruction.opcode)' uses stack storage that is not live")
+                    return
+                }
+
+                if (instruction is ReturnInst || instruction is ThrowInst) && stack.count > 0 {
+                    error(block, "leaves the function with \(stack.count) stack allocation(s) still live")
+                    return
+                }
+            }
+
+            for successor in block.successors {
+                if let existing = onEntry[successor] {
+                    if !SilVerifier.same(existing, stack) {
+                        error(successor, "is entered with different stack allocations live on different paths")
+                        return
+                    }
+
+                    continue
+                }
+
+                onEntry[successor] = stack
+                pending.enqueue(successor)
+            }
+        }
+    }
+
+    /// A load, store or destroy_addr of a stack slot not among those live.
+    static fn usesDeadSlot(_ instruction: SilInstruction, _ stack: AllocStackInst[>..]) -> Bool {
+        var address: SilValue? = none
+        if let load = instruction as? LoadInst {
+            address = load.address
+        } else if let store = instruction as? StoreInst {
+            address = store.address
+        } else if let destroy = instruction as? DestroyAddrInst {
+            address = destroy.address
+        }
+
+        if let slot = address as? AllocStackInst {
+            return !stack.contains(slot)
+        }
+
+        return false
+    }
+
+    // =======================================================================
+    // Ownership
+    // =======================================================================
+
+    /// How a value is held, by what defines it.
+    public static fn ownershipOf(_ value: SilValue) -> Ownership {
+        if value.type.isTrivial {
+            return .Trivial
+        }
+
+        if let argument = value as? SilArgument {
+            // A parameter is borrowed for the call, unless the function owns it.
+            if argument.block == argument.block.function.entry {
+                let index = argument.block.arguments.firstIndex(of: argument) ?? -1
+                return argument.block.function.type.isOwned(index) ? .Owned : .Guaranteed
+            }
+
+            return argument.isGuaranteed ? .Guaranteed : .Owned
+        }
+
+        if value is StructExtractInst || value is TupleExtractInst || value is UncheckedRefCastInst || value is UpcastInst || value is LoadBorrowInst {
+            return .Guaranteed
+        }
+
+        if let structInst = value as? StructInst, structInst.borrowed {
+            return .Guaranteed
+        }
+
+        if let unsafeRead = value as? StrongCopyUnownedValueInst, unsafeRead.borrowed {
+            return .Guaranteed
+        }
+
+        if let builtin = value as? BuiltinInst, SilVerifier.givesBorrowed(builtin.name) {
+            return .Guaranteed
+        }
+
+        return .Owned
+    }
+
+    /// The builtins whose result is borrowed from an operand.
+    static fn givesBorrowed(_ name: String) -> Bool {
+        match name {
+            case "array_get_borrowed", "slice_of_borrowed", "array_slice_borrowed", "fixed_lend", "fixed_lend_slice", "no_context", "closure_context_borrowed", "opaque_borrow_as", "box_project", "union_case_payload" => return true
+            default                                                                                                                                                                                                     => return false
+        }
+    }
+
+    /// The operands an instruction consumes; it borrows the rest.
+    ///
+    /// A 'cond_br''s depend on the edge taken, and are worked out per edge.
+    public static fn consumed(_ instruction: SilInstruction) -> Int[>..] {
+        if let store = instruction as? StoreInst {
+            // A slot that holds without owning takes nothing.
+            if let slot = store.address as? AllocStackInst, slot.unmanaged {
+                return []
+            }
+
+            // Nor does a context's field that holds what it captured without owning it.
+            if let field = store.address as? RefElementAddrInst, let context = field.reference.type as? ClassType, context.unmanagedFields.contains(field.fieldIndex) {
+                return []
+            }
+
+            return [0]
+        }
+
+        // Made of borrowed fields, it borrows them.
+        if let structInst = instruction as? StructInst, structInst.borrowed {
+            return []
+        }
+
+        if instruction is StructInst || instruction is TupleInst || instruction is EnumInst || instruction is ReturnInst || instruction is ThrowInst || instruction is DestroyValueInst {
+            return SilVerifier.indices(instruction.operands.count)
+        }
+
+        if let switchEnum = instruction as? SwitchEnumInst, switchEnum.takes {
+            return [0]
+        }
+
+        if instruction is OwnedUpcastInst || instruction is StructTakeInst {
+            return [0]
+        }
+
+        if let partial = instruction as? PartialApplyInst, partial.context != none {
+            return [1]
+        }
+
+        if let branch = instruction as? BranchInst {
+            var consumed: Int[>..] = []
+            for i in 0..<branch.operands.count {
+                if !branch.target.arguments[i].isGuaranteed {
+                    consumed.append(i)
+                }
+            }
+
+            return consumed
+        }
+
+        if let builtin = instruction as? BuiltinInst {
+            return SilBuiltins.resolve(builtin.name, builtin.operands.map({ $0.type }), builtin.type)?.consumed ?? []
+        }
+
+        // An argument for an owned parameter is handed over.
+        if instruction is ApplyInst || instruction is TryApplyInst, let callee = SilVerifier.signature(instruction.operands[0].type), !callee.owned.isEmpty {
+            var consumed: Int[>..] = []
+            for i in 0..<callee.parameters.count {
+                if callee.isOwned(i) {
+                    consumed.append(i + 1)
+                }
+            }
+
+            return consumed
+        }
+
+        return []
+    }
+
+    /// 0, 1, … up to the count: the C#'s Enumerable.Range(0, count).
+    static fn indices(_ count: Int) -> Int[>..] {
+        var all: Int[>..] = []
+        for i in 0..<count {
+            all.append(i)
+        }
+
+        return all
+    }
+
+    /// A forward walk carrying the owned values live at each point. Every
+    /// path into a block must arrive with the same ones live: a value live
+    /// on one path and not another was leaked on the first, or consumed
+    /// twice on the second.
+    static fn verifyOwnership(_ function: SilFunction, _ error: @escaping (SilBlock?, String) -> ()) {
+        let names = SilVerifier.valueNames(function)
+        fn describe(_ value: SilValue) -> String {
+            if let instruction = value as? SilInstruction {
+                return "\(names[value]!) (\(instruction.opcode))"
+            }
+
+            return "\(names[value]!) (argument)"
+        }
+
+        // What each borrowed value, and each address into an object, borrows
+        // from: an owned value, or — kept apart, in 'rootless' — none for a
+        // parameter, which outlives the call.
+        var roots: Dictionary<SilValue, SilValue> = [:]
+        var rootless = Set<SilValue>()
+        fn setRoot(_ value: SilValue, _ root: SilValue?) {
+            if let known = root {
+                roots[value] = known
+                _ = rootless.remove(value)
+            } else {
+                _ = roots.remove(value)
+                _ = rootless.insert(value)
+            }
+        }
+
+        fn hasRoot(_ value: SilValue) -> Bool => roots[value] != none || rootless.contains(value)
+
+        // A load_borrow is its own root, and is tracked like an owned value:
+        // live until its end_borrow, which every path must reach.
+        fn rootOf(_ value: SilValue) -> SilValue? {
+            if SilVerifier.ownershipOf(value) == .Owned {
+                return value
+            }
+
+            if value is LoadBorrowInst {
+                return value
+            }
+
+            return roots[value]
+        }
+
+        fn tracked(_ value: SilValue) -> Bool => SilVerifier.ownershipOf(value) != .Trivial || hasRoot(value)
+
+        let order = SilVerifier.reversePostorder(function)
+        var liveIn: Dictionary<SilBlock, Set<SilValue>> = [:]
+        liveIn[function.entry] = Set<SilValue>()
+        var reported = false
+
+        fn enter(_ from: SilBlock, _ target: SilBlock, _ live: Set<SilValue>, _ passed: SilValue[>..]) {
+            // A borrowed argument borrows from what the value passed to it did.
+            var i = 0
+            while i < target.arguments.count && i < passed.count {
+                let argument = target.arguments[i]
+                if argument.isGuaranteed {
+                    let root = rootOf(passed[i])
+                    if hasRoot(argument) {
+                        if !SilVerifier.sameRoot(roots[argument], root) {
+                            error(target, "a @guaranteed argument borrows from different values on different paths")
+                        }
+                    } else {
+                        setRoot(argument, root)
+                    }
+                }
+
+                i += 1
+            }
+
+            guard let expected = liveIn[target] else {
+                liveIn[target] = live
+                return
+            }
+
+            if !reported && !(expected == live) {
+                reported = true
+                let difference = SilVerifier.inDefinitionOrder(function, expected.symmetricDifference(live)).map(describe)
+                error(target, "is entered with different owned values live on different paths: \(difference.joined(separator: ", "))"
+                    + " — consumed on some paths into it and not others (from bb\(SilVerifier.indexOf(function, from)))")
+            }
+        }
+
+        for block in order {
+            guard let incoming = liveIn[block] else {
+                continue
+            }
+
+            var live = incoming
+            for argument in block.arguments {
+                if SilVerifier.ownershipOf(argument) == .Owned {
+                    _ = live.insert(argument)
+                }
+            }
+
+            for instruction in block.instructions {
+                // Every use needs what it uses alive.
+                for operand in instruction.operands {
+                    if !tracked(operand) {
+                        continue
+                    }
+
+                    if let root = rootOf(operand), !live.contains(root) {
+                        if SilVerifier.ownershipOf(operand) == .Owned {
+                            error(block, "'\(instruction.opcode)' uses \(describe(operand)), which is not live: it was consumed, or not on this path")
+                        } else {
+                            error(block, "'\(instruction.opcode)' uses \(describe(operand)), borrowed from \(describe(root)), which is no longer live")
+                        }
+
+                        return
+                    }
+                }
+
+                // What a use derives borrows from the same place.
+                if SilVerifier.derivesBorrow(instruction, tracked) {
+                    setRoot(instruction, rootOf(instruction.operands[0]))
+                } else if let switchEnum = instruction as? SwitchEnumInst {
+                    for (_, target) in switchEnum.cases {
+                        if target.arguments.count == 1 && target.arguments[0].isGuaranteed {
+                            setRoot(target.arguments[0], rootOf(switchEnum.value))
+                        }
+                    }
+                }
+
+                if let conditional = instruction as? CondBranchInst {
+                    let trueLive = SilVerifier.consume(live, conditional.trueArguments, conditional.whenTrue, block, error, describe)
+                    let falseLive = SilVerifier.consume(live, conditional.falseArguments, conditional.whenFalse, block, error, describe)
+                    guard let whenTrue = trueLive, let whenFalse = falseLive else {
+                        return
+                    }
+
+                    enter(block, conditional.whenTrue, whenTrue, conditional.trueArguments)
+                    enter(block, conditional.whenFalse, whenFalse, conditional.falseArguments)
+                    continue
+                }
+
+                // Nothing writes storage while a borrow of it is live.
+                if let written = SilVerifier.writtenSlot(instruction) {
+                    var borrows: SilValue[>..] = []
+                    for value in live {
+                        if let borrow = value as? LoadBorrowInst, let slot = SilVerifier.slotOf(borrow.address), slot == written {
+                            borrows.append(borrow)
+                        }
+                    }
+
+                    if !borrows.isEmpty {
+                        let borrowed = SilVerifier.inDefinitionOrder(function, Set<SilValue>(borrows))[0]
+                        error(block, "'\(instruction.opcode)' writes storage that \(describe(borrowed)) borrows")
+                        return
+                    }
+                }
+
+                if let end = instruction as? EndBorrowInst {
+                    _ = live.remove(end.borrowed)
+                    continue
+                }
+
+                let consumed = SilVerifier.consumed(instruction)
+                var distinct = Set<Int>()
+                for index in consumed {
+                    if !distinct.insert(index) {
+                        continue
+                    }
+
+                    let operand = instruction.operands[index]
+                    if operand.type.isTrivial {
+                        continue
+                    }
+
+                    if SilVerifier.ownershipOf(operand) != .Owned {
+                        error(block, "'\(instruction.opcode)' consumes \(describe(operand)), which is borrowed; it needs a copy_value")
+                        return
+                    }
+
+                    _ = live.remove(operand)
+                }
+
+                if let twice = SilVerifier.firstRepeatedOwned(instruction), consumed.count(where: { instruction.operands[$0] == twice }) > 1 {
+                    error(block, "'\(instruction.opcode)' consumes \(describe(twice)) twice")
+                    return
+                }
+
+                if instruction.hasResult && (SilVerifier.ownershipOf(instruction) == .Owned || instruction is LoadBorrowInst) {
+                    _ = live.insert(instruction)
+                }
+
+                if (instruction is ReturnInst || instruction is ThrowInst) && live.count > 0 {
+                    let never = SilVerifier.inDefinitionOrder(function, live).map(describe)
+                    error(block, "'\(instruction.opcode)' leaves the function with owned values never consumed: "
+                        + never.joined(separator: ", "))
+                    return
+                } else if let branch = instruction as? BranchInst {
+                    enter(block, branch.target, live, branch.operands)
+                } else if let switchEnum = instruction as? SwitchEnumInst {
+                    for (_, target) in switchEnum.cases {
+                        enter(block, target, live, [])
+                    }
+
+                    if let fallback = switchEnum.defaultTarget {
+                        enter(block, fallback, live, [])
+                    }
+                } else if let tryApply = instruction as? TryApplyInst {
+                    enter(block, tryApply.normal, live, [])
+                    enter(block, tryApply.error, live, [])
+                }
+            }
+        }
+    }
+
+    /// Whether what an instruction makes borrows from where its first
+    /// operand does: a part of a borrowed aggregate, a cast, an address
+    /// into tracked storage, an element lent from an array.
+    static fn derivesBorrow(_ instruction: SilInstruction, _ tracked: (SilValue) -> Bool) -> Bool {
+        if (instruction is StructExtractInst || instruction is TupleExtractInst) && !instruction.type.isTrivial {
+            return true
+        }
+
+        if instruction is UncheckedRefCastInst || instruction is UpcastInst {
+            return true
+        }
+
+        if (instruction is RefElementAddrInst || instruction is StructElementAddrInst || instruction is TupleElementAddrInst || instruction is EnumPayloadAddrInst) && tracked(instruction.operands[0]) {
+            return true
+        }
+
+        if let builtin = instruction as? BuiltinInst, SilVerifier.lendsElement(builtin.name), !instruction.type.isTrivial && tracked(instruction.operands[0]) {
+            return true
+        }
+
+        return false
+    }
+
+    static fn lendsElement(_ name: String) -> Bool {
+        match name {
+            case "array_get_borrowed", "slice_of_borrowed", "array_slice_borrowed", "fixed_lend", "fixed_lend_slice" => return true
+            default                                                                                                  => return false
+        }
+    }
+
+    /// The C#'s ReferenceEquals of two roots, either of which may be none.
+    static fn sameRoot(_ a: SilValue?, _ b: SilValue?) -> Bool {
+        if let first = a, let second = b {
+            return first == second
+        }
+
+        return a == none && b == none
+    }
+
+    /// The first owned operand that is an operand more than once: the C#'s
+    /// GroupBy over the owned operands, the first group of more than one.
+    static fn firstRepeatedOwned(_ instruction: SilInstruction) -> SilValue? {
+        let owned = instruction.operands.filter({ SilVerifier.ownershipOf($0) == .Owned })
+        for i in 0..<owned.count {
+            if owned.firstIndex(of: owned[i]) == i && owned.count(of: owned[i]) > 1 {
+                return owned[i]
+            }
+        }
+
+        return none
+    }
+
+    /// The values, in the order the function defines them.
+    static fn inDefinitionOrder(_ function: SilFunction, _ values: Set<SilValue>) -> SilValue[>..] {
+        var ordered: SilValue[>..] = []
+        for block in function.blocks {
+            for argument in block.arguments {
+                if values.contains(argument) {
+                    ordered.append(argument)
+                }
+            }
+
+            for instruction in block.instructions {
+                if values.contains(instruction) {
+                    ordered.append(instruction)
+                }
+            }
+        }
+
+        return ordered
+    }
+
+    /// The stack slot an address is in, through the fields and elements it reaches; none for any other storage.
+    static fn slotOf(_ address: SilValue) -> AllocStackInst? {
+        if let slot = address as? AllocStackInst {
+            return slot
+        }
+
+        if let element = address as? StructElementAddrInst {
+            return SilVerifier.slotOf(element.address)
+        }
+
+        if let element = address as? TupleElementAddrInst {
+            return SilVerifier.slotOf(element.address)
+        }
+
+        if let element = address as? EnumPayloadAddrInst {
+            return SilVerifier.slotOf(element.address)
+        }
+
+        return none
+    }
+
+    /// The stack slot an instruction may write, if it writes one.
+    static fn writtenSlot(_ instruction: SilInstruction) -> AllocStackInst? {
+        if let store = instruction as? StoreInst {
+            return SilVerifier.slotOf(store.address)
+        }
+
+        if let weakInst = instruction as? StoreWeakInst {
+            return SilVerifier.slotOf(weakInst.address)
+        }
+
+        if let unownedInst = instruction as? StoreUnownedInst {
+            return SilVerifier.slotOf(unownedInst.address)
+        }
+
+        if let destroy = instruction as? DestroyAddrInst {
+            return SilVerifier.slotOf(destroy.address)
+        }
+
+        if let take = instruction as? LoadInst, take.kind == .Take {
+            return SilVerifier.slotOf(take.address)
+        }
+
+        if instruction is BuiltinInst || instruction is ApplyInst || instruction is TryApplyInst {
+            for operand in instruction.operands {
+                if operand.type is AddressType, let slot = SilVerifier.slotOf(operand) {
+                    return slot
+                }
+            }
+        }
+
+        return none
+    }
+
+    static fn consume(
+        _ live: Set<SilValue>,
+        _ passed: SilValue[>..],
+        _ target: SilBlock,
+        _ block: SilBlock,
+        _ error: (SilBlock?, String) -> (),
+        _ describe: (SilValue) -> String,
+    ) -> Set<SilValue>? {
+        var after = live
+        var i = 0
+        for value in passed {
+            if !value.type.isTrivial && !target.arguments[i].isGuaranteed {
+                if SilVerifier.ownershipOf(value) != .Owned {
+                    error(block, "'cond_br' passes \(describe(value)), which is borrowed, to an owned argument; it needs a copy_value")
+                    return none
+                }
+
+                _ = after.remove(value)
+            }
+
+            i += 1
+        }
+
+        return after
+    }
+
+    /// The names SilPrinter gives values, for messages.
+    static fn valueNames(_ function: SilFunction) -> Dictionary<SilValue, String> {
+        var names: Dictionary<SilValue, String> = [:]
+        for block in function.blocks {
+            for argument in block.arguments {
+                names[argument] = "%\(names.count)"
+            }
+
+            for instruction in block.instructions {
+                if instruction.hasResult {
+                    names[instruction] = "%\(names.count)"
+                }
+            }
+        }
+
+        return names
+    }
+
+    /// The blocks reachable from the entry, in reverse postorder: a depth-
+    /// first walk of the successors, each block after all it leads to,
+    /// reversed.
+    public static fn reversePostorder(_ function: SilFunction) -> SilBlock[>..] {
+        var visited = Set<SilBlock>()
+        _ = visited.insert(function.entry)
+        var postorder: SilBlock[>..] = []
+
+        // The C#'s stack of (block, successor enumerator): each block with
+        // its successors and how many of them have been taken.
+        var stackBlocks: SilBlock[>..] = [function.entry]
+        var stackSuccessors: SilBlock[>..][>..] = [function.entry.successors]
+        var stackNext: Int[>..] = [0]
+        while !stackBlocks.isEmpty {
+            let top = stackBlocks.count - 1
+            if stackNext[top] < stackSuccessors[top].count {
+                let successor = stackSuccessors[top][stackNext[top]]
+                stackNext[top] += 1
+                if visited.insert(successor) {
+                    stackBlocks.append(successor)
+                    stackSuccessors.append(successor.successors)
+                    stackNext.append(0)
+                }
+
+                continue
+            }
+
+            postorder.append(stackBlocks.removeLast())
+            _ = stackSuccessors.removeLast()
+            _ = stackNext.removeLast()
+        }
+
+        postorder.reverse()
+        return postorder
+    }
+
+    /// For each block reachable from the entry, the blocks that dominate
+    /// it, itself included.
+    ///
+    /// Each block's immediate dominator first, by Cooper, Harvey and
+    /// Kennedy's iteration over the blocks in reverse postorder ("A Simple,
+    /// Fast Dominance Algorithm"), which settles in a pass or two; then
+    /// each block's set, its immediate dominator's with itself added.
+    /// Iterating on the sets themselves, every one starting as every block,
+    /// is quadratic in the blocks on every pass, which a large function —
+    /// and the verifier runs after every pass, on every function — makes
+    /// slow.
+    public static fn dominators(_ function: SilFunction) -> Dictionary<SilBlock, Set<SilBlock>> {
+        let (order, immediate) = SilVerifier.immediateDominators(function)
+        var dominators: Dictionary<SilBlock, Set<SilBlock>> = [:]
+        var first = Set<SilBlock>()
+        _ = first.insert(order[0])
+        dominators[order[0]] = first
+        for i in 1..<order.count {
+            var above = dominators[order[immediate[i]]]!
+            _ = above.insert(order[i])
+            dominators[order[i]] = above
+        }
+
+        return dominators
+    }
+
+    /// The blocks reachable from the entry in reverse postorder, and each
+    /// one's immediate dominator by its position in that order (the entry's
+    /// is itself, 0).
+    public static fn immediateDominators(_ function: SilFunction) -> (order: SilBlock[>..], immediate: Int[>..]) {
+        let order = SilVerifier.reversePostorder(function)
+        var index: Dictionary<SilBlock, Int> = [:]
+        for i in 0..<order.count {
+            index[order[i]] = i
+        }
+
+        var predecessors: Int[>..][>..] = []
+        for _ in 0..<order.count {
+            predecessors.append([])
+        }
+
+        for i in 0..<order.count {
+            for successor in order[i].successors {
+                predecessors[index[successor]!].append(i)
+            }
+        }
+
+        // By position in reverse postorder: the entry is 0, and a block's
+        // immediate dominator comes before it. -1 is not yet known.
+        var immediate = Int[>..](repeating: -1, count: order.count)
+        immediate[0] = 0
+        var changed = true
+        while changed {
+            changed = false
+            for i in 1..<order.count {
+                var found = -1
+                for predecessor in predecessors[i] {
+                    if immediate[predecessor] < 0 {
+                        continue
+                    }
+
+                    found = found < 0 ? predecessor : SilVerifier.intersect(immediate, predecessor, found)
+                }
+
+                if found != immediate[i] {
+                    immediate[i] = found
+                    changed = true
+                }
+            }
+        }
+
+        return (order: order, immediate: immediate)
+    }
+
+    static fn intersect(_ immediate: Int[>..], _ from: Int, _ to: Int) -> Int {
+        var a = from
+        var b = to
+        while a != b {
+            while a > b {
+                a = immediate[a]
+            }
+
+            while b > a {
+                b = immediate[b]
+            }
+        }
+
+        return a
+    }
+
+    // =======================================================================
+    // Accesses (SilVerifier.Objects.cs)
+    // =======================================================================
+
+    /// Every 'access_begin' is ended by an 'access_end' of the same address
+    /// on every path that leaves the function: one left open makes every
+    /// later access to that storage trap as a conflict, and an end with
+    /// nothing to end corrupts the runtime's record of what is open. A path
+    /// that ends in 'unreachable' is stopping the program.
+    static fn verifyAccesses(_ function: SilFunction, _ error: (SilBlock?, String) -> ()) {
+        var onEntry: Dictionary<SilBlock, SilValue[>..]> = [:]
+        onEntry[function.entry] = []
+        let pending = Queue<SilBlock>()
+        pending.enqueue(function.entry)
+        var done = Set<SilBlock>()
+
+        while let block = pending.dequeue() {
+            if !done.insert(block) {
+                continue
+            }
+
+            var inProgress = onEntry[block]!
+            for instruction in block.instructions {
+                if let builtin = instruction as? BuiltinInst, builtin.name == "access_begin_read" || builtin.name == "access_begin_modify" {
+                    inProgress.append(builtin.operands[0])
+                    continue
+                }
+
+                if let end = instruction as? BuiltinInst, end.name == "access_end" {
+                    guard let index = inProgress.lastIndex(of: end.operands[0]) else {
+                        error(block, "access_end ends an access that is not in progress")
+                        return
+                    }
+
+                    _ = inProgress.remove(at: index)
+                    continue
+                }
+
+                if (instruction is ReturnInst || instruction is ThrowInst) && inProgress.count > 0 {
+                    error(block, "leaves the function with \(inProgress.count) access(es) still in progress")
+                    return
+                }
+            }
+
+            for successor in block.successors {
+                if let existing = onEntry[successor] {
+                    if !SilVerifier.same(existing, inProgress) {
+                        error(successor, "is entered with different accesses in progress on different paths")
+                        return
+                    }
+
+                    continue
+                }
+
+                onEntry[successor] = inProgress
+                pending.enqueue(successor)
+            }
+        }
+    }
+
+    // =======================================================================
+    // Objects
+    // =======================================================================
+
+    /// A new object starts zeroed, and a zeroed reference is not a value:
+    /// followed, it is a crash. So every field holding a reference — every
+    /// non-trivial field but a weak one, whose empty is 'none' — is stored
+    /// before the object is used as a whole: returned, passed on, put in an
+    /// enum, called through. Storing a field, reading one already stored,
+    /// and passing the object as the 'self' of a function that stores
+    /// fields (an initialiser) are not uses as a whole; what such a
+    /// function stores on every path to its 'return' counts as stored.
+    static fn verifyObjects(
+        _ function: SilFunction,
+        _ silModule: SilModule?,
+        _ initialised: InitialisedFields,
+        _ error: (SilBlock?, String) -> (),
+    ) {
+        var names: Dictionary<SilValue, String>? = none
+        for block in function.blocks {
+            for instruction in block.instructions {
+                // An unassigned local's box is zero until the local is assigned.
+                guard let alloc = instruction as? AllocRefInst, !alloc.unassigned else {
+                    continue
+                }
+
+                let requiredFields = SilVerifier.requiredFields(alloc.classType)
+                if requiredFields.isEmpty {
+                    continue
+                }
+
+                guard let early = SilVerifier.firstEarlyUse(function, alloc, requiredFields, silModule, initialised) else {
+                    continue
+                }
+
+                let named = names ?? SilVerifier.valueNames(function)
+                names = named
+                let fieldName = alloc.classType.fields[early.fieldIndex].name
+                error(early.instruction.block, "'\(early.instruction.opcode)' uses \(named[alloc]!) (alloc_ref $\(alloc.classType.name)) before its field #\(fieldName) is stored")
+            }
+        }
+    }
+
+    /// The fields of a class that must be stored before its object is used,
+    /// in order.
+    static fn requiredFields(_ type: ClassType) -> Int[>..] {
+        var requiredFields: Int[>..] = []
+        for i in 0..<(type.emptyFrom ?? type.fields.count) {
+            let fieldType = type.fields[i].type
+            if !fieldType.isTrivial && !(fieldType is WeakStorageType) {
+                requiredFields.append(i)
+            }
+        }
+
+        return requiredFields
+    }
+
+    /// A forward walk from the allocation: the first instruction that uses
+    /// the object, or reads a field, before a field it needs is stored on
+    /// every path to it; none when there is none.
+    static fn firstEarlyUse(
+        _ function: SilFunction,
+        _ alloc: AllocRefInst,
+        _ requiredFields: Int[>..],
+        _ silModule: SilModule?,
+        _ initialised: InitialisedFields,
+    ) -> (instruction: SilInstruction, fieldIndex: Int)? {
+        var found: (instruction: SilInstruction, fieldIndex: Int)? = none
+        SilVerifier.walk(function, alloc, alloc.classType.fields.count, silModule, initialised, { instruction, stored, needed in
+            if found != none {
+                return
+            }
+
+            for index in needed ?? requiredFields {
+                if requiredFields.contains(index) && !stored.contains(index) {
+                    found = (instruction: instruction, fieldIndex: index)
+                    return
+                }
+            }
+        })
+
+        return found
+    }
+
+    /// The fields of its 'self', an object, that a function stores on every
+    /// path to its 'return'; none when that cannot be known — self is not
+    /// an object — or when no path returns.
+    static fn initialised(_ function: SilFunction, _ silModule: SilModule?, _ initialised: InitialisedFields) -> Set<Int>? {
+        if let known = initialised.known[function.name] {
+            return known
+        }
+
+        if initialised.unknown.contains(function.name) {
+            return none
+        }
+
+        if function.blocks.isEmpty || function.entry.arguments.isEmpty {
+            _ = initialised.unknown.insert(function.name)
+            return none
+        }
+
+        guard let selfType = function.entry.arguments[0].type as? ClassType else {
+            _ = initialised.unknown.insert(function.name)
+            return none
+        }
+
+        // Assumed to store nothing while it is worked out, so that an
+        // initialiser that calls itself ends.
+        initialised.known[function.name] = Set<Int>()
+        var atReturn: Set<Int>? = none
+        SilVerifier.walk(function, function.entry.arguments[0], selfType.fields.count, silModule, initialised, { instruction, stored, _ in
+            if instruction is ReturnInst {
+                if let sofar = atReturn {
+                    atReturn = sofar.intersection(stored)
+                } else {
+                    atReturn = stored
+                }
+            }
+        })
+
+        if let result = atReturn {
+            initialised.known[function.name] = result
+        } else {
+            _ = initialised.known.remove(function.name)
+            _ = initialised.unknown.insert(function.name)
+        }
+
+        return atReturn
+    }
+
+    /// Whether an instruction names its operand under another name: an
+    /// upcast, a copy, a cast back.
+    static fn isAlias(_ instruction: SilInstruction) -> Bool {
+        if instruction is UpcastInst || instruction is OwnedUpcastInst || instruction is CopyValueInst || instruction is UncheckedRefCastInst {
+            return true
+        }
+
+        if let builtin = instruction as? BuiltinInst {
+            return builtin.name == "opaque_borrow_as"
+        }
+
+        return false
+    }
+
+    /// An address of a part of what its operand addresses.
+    static fn isProjection(_ instruction: SilInstruction) -> Bool => instruction is StructElementAddrInst || instruction is TupleElementAddrInst || instruction is EnumPayloadAddrInst
+
+    /// Follows an object through a function: the fields stored on every
+    /// path to each instruction, which 'visit' is given with the fields
+    /// that instruction needs — none for all of them, as when it uses the
+    /// object as a whole. A return is visited too.
+    static fn walk(
+        _ function: SilFunction,
+        _ root: SilValue,
+        _ fields: Int,
+        _ silModule: SilModule?,
+        _ initialised: InitialisedFields,
+        _ visit: @escaping (SilInstruction, Set<Int>, Int[>..]?) -> (),
+    ) {
+        var everything = Set<Int>()
+        for i in 0..<fields {
+            _ = everything.insert(i)
+        }
+
+        let order = SilVerifier.reversePostorder(function)
+
+        // The object under other names: upcast, copied, cast back. And the
+        // address of each of its fields, and what is inside them.
+        var aliases = Set<SilValue>()
+        _ = aliases.insert(root)
+        var fieldOf: Dictionary<SilValue, Int> = [:]
+        for block in order {
+            for instruction in block.instructions {
+                if SilVerifier.isAlias(instruction) && aliases.contains(instruction.operands[0]) {
+                    _ = aliases.insert(instruction)
+                } else if let element = instruction as? RefElementAddrInst, aliases.contains(element.reference) {
+                    fieldOf[element] = element.fieldIndex
+                } else if SilVerifier.isProjection(instruction), let inside = fieldOf[instruction.operands[0]] {
+                    fieldOf[instruction] = inside
+                }
+            }
+        }
+
+        // Stored on every path in: everything, until the object is made.
+        var storedOut: Dictionary<SilBlock, Set<Int>> = [:]
+        var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        for block in order {
+            predecessors[block] = []
+        }
+
+        for block in order {
+            for successor in block.successors {
+                var list = predecessors[successor] ?? []
+                list.append(block)
+                predecessors[successor] = list
+            }
+        }
+
+        fn storedIn(_ block: SilBlock) -> Set<Int> {
+            if block == function.entry {
+                return root is SilArgument ? Set<Int>() : everything
+            }
+
+            var stored = everything
+            for predecessor in predecessors[block] ?? [] {
+                if let from = storedOut[predecessor] {
+                    stored.formIntersection(from)
+                }
+            }
+
+            return stored
+        }
+
+        fn step(_ instruction: SilInstruction, _ stored: inout Set<Int>, _ visiting: Bool) {
+            if instruction == root {
+                stored.removeAll() // a new object: nothing stored yet
+                return
+            }
+
+            if instruction is ReturnInst && visiting {
+                visit(instruction, stored, [])
+            }
+
+            // Storing a field whole — strong, weak or unowned — stores it;
+            // storing a part of one does not.
+            if instruction is StoreInst || instruction is StoreWeakInst || instruction is StoreUnownedInst, let storedField = fieldOf[instruction.operands[1]] {
+                if aliases.contains(instruction.operands[0]) && visiting {
+                    visit(instruction, stored, none)
+                }
+
+                if instruction.operands[1] is RefElementAddrInst {
+                    _ = stored.insert(storedField)
+                }
+
+                return
+            }
+
+            // Naming the object, or a field's address, uses neither.
+            if SilVerifier.isAlias(instruction) && aliases.contains(instruction) {
+                return
+            }
+
+            if (instruction is RefElementAddrInst || SilVerifier.isProjection(instruction)) && fieldOf[instruction] != none {
+                return
+            }
+
+            if let builtin = instruction as? BuiltinInst, SharedStorage.isMarker(builtin.name) {
+                return
+            }
+
+            // Destroying it destroys what is stored; an empty field is
+            // nothing to destroy. One whose initialiser threw is marked
+            // unmade first, with only some of its fields stored.
+            if instruction is DestroyValueInst {
+                return
+            }
+
+            if let builtin = instruction as? BuiltinInst, builtin.name == "object_unmade" {
+                return
+            }
+
+            // The object as an initialiser's self.
+            if (instruction is ApplyInst || instruction is TryApplyInst) && instruction.operands.count > 1 && aliases.contains(instruction.operands[1]) {
+                if visiting {
+                    for k in 2..<instruction.operands.count {
+                        if aliases.contains(instruction.operands[k]) {
+                            visit(instruction, stored, none)
+                            break
+                        }
+                    }
+                }
+
+                if let reference = instruction.operands[0] as? FunctionRefInst, let known = silModule {
+                    // Another unit's, or C's: what it stores cannot be seen.
+                    guard let callee = known.find(reference.function) else {
+                        stored.formUnion(everything)
+                        return
+                    }
+
+                    stored.formUnion(SilVerifier.initialised(callee, silModule, initialised) ?? everything)
+                    return
+                }
+
+                if visiting {
+                    visit(instruction, stored, none)
+                }
+
+                return
+            }
+
+            if !visiting {
+                return
+            }
+
+            for operand in instruction.operands {
+                if aliases.contains(operand) {
+                    visit(instruction, stored, none)
+                    return
+                }
+
+                if let read = fieldOf[operand] {
+                    visit(instruction, stored, [read])
+                }
+            }
+        }
+
+        // To a fixed point — the sets only shrink, so it is reached — and
+        // then once more, visiting.
+        var changed = true
+        while changed {
+            changed = false
+            for block in order {
+                var stored = storedIn(block)
+                for instruction in block.instructions {
+                    step(instruction, &stored, false)
+                }
+
+                if !SilVerifier.sameFields(storedOut[block], stored) {
+                    storedOut[block] = stored
+                    changed = true
+                }
+            }
+        }
+
+        for block in order {
+            var stored = storedIn(block)
+            for instruction in block.instructions {
+                step(instruction, &stored, true)
+            }
+        }
+    }
+
+    static fn sameFields(_ previous: Set<Int>?, _ stored: Set<Int>) -> Bool {
+        if let known = previous {
+            return known == stored
+        }
+
+        return false
+    }
+
+    // =======================================================================
+    // Types
+    // =======================================================================
+
+    /// Each class's vtable keeps its superclass's slots, in order, and
+    /// names, in each, a function the module defines that takes the class
+    /// (or one it inherits from) as self and otherwise has the slot's
+    /// signature; each deinit is a function that takes the type and
+    /// returns nothing. The code generator puts these in the metadata
+    /// unchecked, and a mismatch is a call with the wrong arguments.
+    static fn verifyTypes(_ silModule: SilModule) -> String[>..] {
+        var errors: String[>..] = []
+        fn signature(_ name: String) -> FunctionType? {
+            if let function = silModule.find(name) {
+                return function.type
+            }
+
+            if let unit = silModule.unit, let external = unit.external[name] {
+                return external
+            }
+
+            return none
+        }
+
+        fn checkDeinit(_ type: NominalType, _ deinitName: String) {
+            guard let deinitType = signature(deinitName) else {
+                errors.append("\(type.name): its deinit @\(deinitName) is not a function the module defines")
+                return
+            }
+
+            if deinitType.parameters.count != 1
+                || (deinitType.parameters[0] != type && !SilType.sameErasingOpaque(deinitType.parameters[0], type, opaqueOnly: true))
+                || deinitType.result != SilType.unit || deinitType.thrown != none {
+                errors.append("\(type.name): its deinit @\(deinitName) is \(deinitType.description), not (\(type.name)) -> ()")
+            }
+        }
+
+        for type in silModule.types {
+            if let structType = type as? StructType, let structDeinit = structType.deinitFunction {
+                checkDeinit(type, structDeinit)
+            }
+
+            guard let classType = type as? ClassType else {
+                continue
+            }
+
+            if let classDeinit = classType.deinitFunction {
+                checkDeinit(classType, classDeinit)
+            }
+
+            let inherited = classType.superclass?.vTable ?? []
+            for i in 0..<inherited.count {
+                if i >= classType.vTable.count || classType.vTable[i].method != inherited[i].method {
+                    errors.append("\(classType.name): vtable slot \(i) must be #\(inherited[i].method), as in \(classType.superclass!.name)")
+                }
+            }
+
+            for i in 0..<classType.vTable.count {
+                let method = classType.vTable[i].method
+                let function = classType.vTable[i].function
+                guard let methodType = signature(function) else {
+                    errors.append("\(classType.name): vtable slot #\(method) names @\(function), which the module does not define")
+                    continue
+                }
+
+                var takesSelf = false
+                if !methodType.parameters.isEmpty, let selfType = methodType.parameters[0] as? ClassType {
+                    takesSelf = classType.isSubclassOf(selfType) || SilVerifier.inheritsErasing(classType, selfType)
+                }
+
+                if !takesSelf {
+                    errors.append("\(classType.name): vtable slot #\(method) names @\(function) : \(methodType.description), which does not take a \(classType.name) as self")
+                    continue
+                }
+
+                if i < inherited.count && inherited[i].method == method, let slot = signature(inherited[i].function), !SilVerifier.overrides(methodType, slot) {
+                    errors.append("\(classType.name): vtable slot #\(method) names @\(function) : \(methodType.description), which does not match \(slot.description)")
+                }
+            }
+        }
+
+        return errors
+    }
+
+    /// True when a method can sit in its base's slot: the same parameters
+    /// after self, and a result the base's callers can take.
+    static fn overrides(_ method: FunctionType, _ slot: FunctionType) -> Bool {
+        if method.parameters.count != slot.parameters.count {
+            return false
+        }
+
+        var i = 1
+        while i < method.parameters.count {
+            if method.parameters[i] != slot.parameters[i] {
+                return false
+            }
+
+            i += 1
+        }
+
+        if method.thrown != slot.thrown {
+            return false
+        }
+
+        if method.result == slot.result {
+            return true
+        }
+
+        if let result = method.result as? ClassType, let expected = slot.result as? ClassType {
+            return result.isSubclassOf(expected)
+        }
+
+        return false
+    }
+
+    /// Whether a class inherits from an instance of the generic class a method compiled once takes as self (#297).
+    static fn inheritsErasing(_ type: ClassType, _ selfType: ClassType) -> Bool {
+        var at: ClassType? = type
+        while let current = at {
+            if SilType.sameErasingOpaque(current, selfType, opaqueOnly: true) {
+                return true
+            }
+
+            at = current.superclass
+        }
+
+        return false
+    }
+}
+
+/// What each function stores of its 'self', an object, on every path to
+/// its 'return', worked out once for all the functions of a module: by the
+/// function's name, and apart, the functions for which that cannot be
+/// known (the C#'s Dictionary<SilFunction, HashSet<int>?>).
+final class InitialisedFields {
+    var known: Dictionary<String, Set<Int>> = [:]
+    var unknown: Set<String> = Set<String>()
+
+    init() { }
+}

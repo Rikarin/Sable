@@ -1,0 +1,1114 @@
+module Compiler.Syntax
+
+// Parser.cs's types, closures, 'match' and patterns.
+
+import Sable.Syntax
+
+/// A parenthesised group of types, parsed once and shaped afterwards: a
+/// function's parameters, a tuple type, or a type in parentheses.
+struct ParenGroupType {
+    let openToken: GreenNode
+    let elements: GreenNode
+    let close: GreenNode
+    let simple: Bool
+    let inner: GreenNode?
+
+    fn asTuple() -> GreenNode {
+        return TupleTypeSyntax.make(openParenToken: openToken, elements: elements, closeParenToken: close)
+    }
+}
+
+/// An open parenthesis met while scanning a list of type arguments: whether
+/// what it holds could be a type so far, and how deep in '<' it opened.
+struct OpenParen {
+    var isType: Bool
+    let depth: Int
+}
+
+extension Parser {
+    // ---- Types ------------------------------------------------------------
+
+    public fn parseType(_ inExpression: Bool = false) -> GreenNode {
+        var left = parseIntersectionType(inExpression)
+        while at(.PipeToken) {
+            let pipe = eatToken()
+            left = UnionTypeSyntax.make(left: left, pipeToken: pipe, right: parseIntersectionType(inExpression))
+        }
+
+        return left
+    }
+
+    /// Whether a '?' or '??' continues the type: one that does is written
+    /// against it.
+    fn isOptionalSuffix(_ inExpression: Bool) -> Bool {
+        return match currentKind {
+            case .QuestionToken         => !inExpression || !hasSpaceBeforeCurrent
+            case .QuestionQuestionToken => !hasSpaceBeforeCurrent
+            default                     => false
+        }
+    }
+
+    /// Whether trivia separates the current token from the one before.
+    var hasSpaceBeforeCurrent: Bool => current.leadingTriviaWidth > 0 || (index > 0 && lexedTokenAt(index - 1).trailingTriviaWidth > 0)
+
+    fn parseIntersectionType(_ inExpression: Bool = false) -> GreenNode {
+        var left = parsePostfixType(inExpression)
+        while at(.AmpersandToken) && Parser.canFollowCompositionAmpersand(peekKind(1)) {
+            let ampersand = eatToken()
+            left = CompositionTypeSyntax.make(left: left, ampersandToken: ampersand, right: parsePostfixType(inExpression))
+        }
+
+        return left
+    }
+
+    fn parsePostfixType(_ inExpression: Bool = false) -> GreenNode {
+        var type = parsePrimaryType()
+        while true {
+            let kind = currentKind
+            if kind == .QuestionToken && isOptionalSuffix(inExpression) {
+                type = OptionalTypeSyntax.make(elementType: type, questionToken: eatToken())
+            } else if kind == .QuestionQuestionToken && isOptionalSuffix(inExpression) {
+                // 'Int??' is an optional of an optional, lexed as one token.
+                type = OptionalTypeSyntax.make(elementType: type, questionToken: splitLeadingCharacter(.QuestionToken, .QuestionToken))
+            } else if kind == .QuestionDotToken && (peekKind(1) == .SelfKeyword || (peekKind(1) == .IdentifierToken && peek(1).text == "Type")) {
+                // 'Int?.self': the '?' is the type's, the '.' the metatype's.
+                type = OptionalTypeSyntax.make(elementType: type, questionToken: splitLeadingCharacter(.QuestionToken, .DotToken))
+            } else if kind == .BangToken && !atStatementStart {
+                type = ImplicitlyUnwrappedTypeSyntax.make(elementType: type, bangToken: eatToken())
+            } else if kind == .AmpersandToken && !Parser.canFollowCompositionAmpersand(peekKind(1)) {
+                let ampersand = eatToken()
+                let spec: GreenNode? = at(.LessToken) ? parseRelativeReferenceSpec() : none
+                let question = tryEatToken(.QuestionToken)
+                type = ReferenceTypeSyntax.make(elementType: type, ampersandToken: ampersand, relativeSpec: spec, questionToken: question)
+            } else if kind == .OpenBracketToken && !atStatementStart {
+                type = parseArraySuffix(type)
+            } else if kind == .DotToken && peekKind(1) != .SelfKeyword {
+                let dot = eatToken()
+                type = QualifiedNameSyntax.make(left: type, dotToken: dot, right: parseSimpleNameType())
+            } else {
+                return type
+            }
+        }
+    }
+
+    fn parseRelativeReferenceSpec() -> GreenNode {
+        let less = eatToken(.LessToken)
+        let width = eatIdentifier()
+        let inKeyword = tryEatToken(.InKeyword)
+        let pool: GreenNode? = inKeyword == none ? none : eatIdentifier()
+        let greater = eatGreaterThan()
+        return RelativeReferenceSpecSyntax.make(lessThanToken: less, widthToken: width, inKeyword: inKeyword, poolToken: pool, greaterThanToken: greater)
+    }
+
+    fn parseArraySuffix(_ element: GreenNode) -> GreenNode {
+        let openToken = eatToken(.OpenBracketToken)
+
+        // T[]
+        if at(.CloseBracketToken) {
+            return FixedSizeArrayTypeSyntax.make(elementType: element, openBracketToken: openToken, size: none, closeBracketToken: eatToken())
+        }
+
+        // T[:]
+        if at(.ColonToken) {
+            let colon = eatToken()
+            return SliceTypeSyntax.make(elementType: element, openBracketToken: openToken, colonToken: colon, closeBracketToken: eatToken(.CloseBracketToken))
+        }
+
+        // T[..] and T[..k]
+        if at(.DotDotToken) {
+            let dotDot = eatToken()
+            let capacity: GreenNode? = at(.CloseBracketToken) ? none : parseExpression()
+            return InlineArrayTypeSyntax.make(elementType: element, openBracketToken: openToken, dotDotToken: dotDot, capacity: capacity, closeBracketToken: eatToken(.CloseBracketToken))
+        }
+
+        // T[>..] and T[>..<]: the shrink form lexes '..<' as one token.
+        if at(.GreaterToken) {
+            let greater = eatToken()
+            let range = currentKind == .DotDotToken || currentKind == .DotDotLessToken ? eatToken() : eatToken(.DotDotToken)
+            return GrowArrayTypeSyntax.make(elementType: element, openBracketToken: openToken, greaterThanToken: greater, rangeToken: range, closeBracketToken: eatToken(.CloseBracketToken))
+        }
+
+        // T[k]
+        let size = parseExpression()
+        return FixedSizeArrayTypeSyntax.make(elementType: element, openBracketToken: openToken, size: size, closeBracketToken: eatToken(.CloseBracketToken))
+    }
+
+    fn parsePrimaryType() -> GreenNode {
+        if tooDeep() {
+            return SimpleNameTypeSyntax.make(identifier: Tokens.missing(.IdentifierToken), typeArgumentList: none)
+        }
+
+        nesting += 1
+        defer {
+            nesting -= 1
+        }
+
+        return parsePrimaryTypeCore()
+    }
+
+    fn parsePrimaryTypeCore() -> GreenNode {
+        match currentKind {
+            case .CapitalSelfKeyword => return SelfTypeSyntax.make(selfKeyword: eatToken())
+            case .SomeKeyword => {
+                let someKeyword = eatToken()
+                return OpaqueTypeSyntax.make(someKeyword: someKeyword, constraintType: parseIntersectionType())
+            }
+            case .AnyKeyword => {
+                let anyKeyword = eatToken()
+                return ExistentialTypeSyntax.make(anyKeyword: anyKeyword, constraintType: parseIntersectionType())
+            }
+            // 'ref T' is not Sable: a reference is written after its type.
+            case .RefKeyword => {
+                let keyword = removedKeyword()
+                return readAsReference(parsePostfixType(), keyword, "a reference is written after its type")
+            }
+            // '~Copyable': parsed wherever a type is, bound only as a constraint.
+            case .TildeToken => return SuppressedTypeSyntax.make(tildeToken: eatToken(), constraintType: parsePostfixType())
+            // 'region' names the region type too (docs/02 §2.8).
+            case .RegionKeyword => return SimpleNameTypeSyntax.make(identifier: eatToken(), typeArgumentList: none)
+            case .AsyncKeyword => {
+                let asyncKeyword = eatToken()
+                return parseFunctionTypeTail(asyncKeyword)
+            }
+            case .OpenParenToken   => return parseParenthesizedOrTupleOrFunctionType(none)
+            case .OpenBracketToken => return parseDictionaryType()
+            default => {
+                if !at(.IdentifierToken) && !SyntaxFacts.isKeyword(currentKind) {
+                    diagnostics.error(.ERR_ExpectedType, currentSpan, "expected a type but found '\(describeCurrent())'")
+                    return SimpleNameTypeSyntax.make(identifier: Tokens.missing(.IdentifierToken), typeArgumentList: none)
+                }
+
+                return parseSimpleNameType()
+            }
+        }
+    }
+
+    fn parseFunctionTypeTail(_ asyncKeyword: GreenNode?) -> GreenNode {
+        let group = parseParenGroupType()
+        let throwsSpec = parseThrowsSpecOrNone()
+        let arrow = eatToken(.ArrowToken)
+        return FunctionTypeSyntax.make(asyncKeyword: asyncKeyword, parameters: group.asTuple(), throwsSpec: throwsSpec, arrowToken: arrow, returnType: parseType())
+    }
+
+    fn parseParenthesizedOrTupleOrFunctionType(_ asyncKeyword: GreenNode?) -> GreenNode {
+        let group = parseParenGroupType()
+        if at(.ArrowToken) || at(.ThrowsKeyword) || at(.RethrowsKeyword) {
+            let throwsSpec = parseThrowsSpecOrNone()
+            let arrow = eatToken(.ArrowToken)
+            return FunctionTypeSyntax.make(asyncKeyword: asyncKeyword, parameters: group.asTuple(), throwsSpec: throwsSpec, arrowToken: arrow, returnType: parseType())
+        }
+
+        if group.simple {
+            if let inner = group.inner {
+                return ParenthesizedTypeSyntax.make(openParenToken: group.openToken, type: inner, closeParenToken: group.close)
+            }
+        }
+
+        return group.asTuple()
+    }
+
+    fn parseParenGroupType() -> ParenGroupType {
+        let openToken = eatToken(.OpenParenToken)
+        var items: GreenNode[>..] = []
+        var simple = !at(.CloseParenToken)
+        var inner: GreenNode? = none
+        if !at(.CloseParenToken) {
+            while true {
+                var name: GreenNode? = none
+                var colon: GreenNode? = none
+                if isArgumentLabel() {
+                    name = eatToken()
+                    colon = eatToken(.ColonToken)
+                    simple = false
+                }
+
+                // '(inout Int) -> ()': a parameter changed in place.
+                let modifier = tryEatToken(.InoutKeyword)
+                if modifier != none {
+                    simple = false
+                }
+
+                // '(@escaping () -> Int) -> ()': a parameter it may keep.
+                var type: GreenNode
+                if at(.AtToken) {
+                    let attributes = parseAttributes(true)
+                    type = AttributedTypeSyntax.make(attributes: attributes, type: parseType())
+                    simple = false
+                } else {
+                    type = parseType()
+                }
+
+                if inner == none {
+                    inner = type
+                }
+
+                items.append(TupleTypeElementSyntax.make(nameToken: name, colonToken: colon, modifierToken: modifier, type: type))
+                guard let comma = tryEatToken(.CommaToken) else {
+                    break
+                }
+
+                items.append(comma)
+                simple = false
+                if at(.CloseParenToken) || at(.EndOfFile) {
+                    break
+                }
+            }
+        }
+
+        let close = eatToken(.CloseParenToken)
+        return ParenGroupType(openToken: openToken, elements: GreenNode.list(items), close: close, simple: simple, inner: inner)
+    }
+
+    fn parseThrowsSpecOrNone() -> GreenNode? {
+        // 'rethrows(E)': what the closures throw, and E as well.
+        if !at(.ThrowsKeyword) && !at(.RethrowsKeyword) {
+            return none
+        }
+
+        let throwsKeyword = eatToken()
+        if !at(.OpenParenToken) {
+            return ThrowsSpecSyntax.make(throwsKeyword: throwsKeyword, openParenToken: none, errorType: none, closeParenToken: none)
+        }
+
+        let openToken = eatToken()
+        let errorType = parseType()
+        let close = eatToken(.CloseParenToken)
+        return ThrowsSpecSyntax.make(throwsKeyword: throwsKeyword, openParenToken: openToken, errorType: errorType, closeParenToken: close)
+    }
+
+    fn parseDictionaryType() -> GreenNode {
+        let openToken = eatToken(.OpenBracketToken)
+        let key = parseType()
+        let colon = eatToken(.ColonToken)
+        let value = parseType()
+        let close = eatToken(.CloseBracketToken)
+        return DictionaryTypeSyntax.make(openBracketToken: openToken, keyType: key, colonToken: colon, valueType: value, closeBracketToken: close)
+    }
+
+    fn parseSimpleNameType() -> GreenNode {
+        let identifier = eatIdentifier()
+        let arguments: GreenNode? = at(.LessToken) ? parseTypeArgumentList() : none
+        return SimpleNameTypeSyntax.make(identifier: identifier, typeArgumentList: arguments)
+    }
+
+    /// A dotted type name without any suffixes.
+    fn parseTypeName() -> GreenNode {
+        var type = parseSimpleNameType()
+        while at(.DotToken) && peekKind(1) == .IdentifierToken {
+            let dot = eatToken()
+            type = QualifiedNameSyntax.make(left: type, dotToken: dot, right: parseSimpleNameType())
+        }
+
+        return type
+    }
+
+    fn parseTypeArgumentList() -> GreenNode {
+        let less = eatToken(.LessToken)
+        var arguments: GreenNode[>..] = []
+        if !isTypeArgumentListEnd() {
+            while true {
+                // 'Buf<Int, 4>': a value for a value generic parameter.
+                arguments.append(at(.IntegerLiteralToken) ? LiteralTypeSyntax.make(token: eatToken()) : parseType())
+                guard let comma = tryEatToken(.CommaToken) else {
+                    break
+                }
+
+                arguments.append(comma)
+                if isTypeArgumentListEnd() || at(.EndOfFile) {
+                    break
+                }
+            }
+        }
+
+        let greater = eatGreaterThan()
+        return TypeArgumentListSyntax.make(lessThanToken: less, arguments: GreenNode.list(arguments), greaterThanToken: greater)
+    }
+
+    fn isTypeArgumentListEnd() -> Bool {
+        let kind = currentKind
+        return kind == .GreaterToken || kind == .GreaterGreaterToken || kind == .GreaterEqualsToken || kind == .GreaterGreaterEqualsToken
+    }
+
+    /// What may follow the '&' of a protocol composition: only a named type
+    /// can be a protocol.
+    static fn canFollowCompositionAmpersand(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .IdentifierToken, .CapitalSelfKeyword => true
+            case .SomeKeyword, .AnyKeyword             => true
+            case .OpenParenToken                       => true
+            case .TildeToken                           => true
+            default                                    => false
+        }
+    }
+
+    static fn canStartType(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .IdentifierToken, .CapitalSelfKeyword  => true
+            case .SomeKeyword, .AnyKeyword, .RefKeyword => true
+            case .AsyncKeyword, .RegionKeyword          => true
+            case .OpenParenToken, .OpenBracketToken     => true
+            default                                     => false
+        }
+    }
+
+    /// Whether a '<' where an expression goes opens type arguments: a
+    /// balanced '>' followed by what may follow a generic name (the C# rule).
+    fn tryScanTypeArgumentList() -> Bool {
+        let start = index
+        defer {
+            index = start
+        }
+
+        var depth = 0
+        // Inside an array type's brackets, '>' and '..' spell its kind.
+        var brackets = 0
+        var parens: OpenParen[>..] = []
+        while true {
+            let kind = lexedTokenAt(index).syntaxKind
+            if brackets > 0 && (kind == .GreaterToken || kind == .DotDotToken || kind == .DotDotLessToken || kind == .IntegerLiteralToken) {
+                index += 1
+                continue
+            }
+
+            var plausible = true
+            match kind {
+                case .LessToken         => { depth += 1 }
+                case .OpenBracketToken  => { brackets += 1 }
+                case .CloseBracketToken => { brackets -= 1 }
+                case .GreaterToken => {
+                    depth -= 1
+                    if depth == 0 {
+                        return parens.isEmpty && Parser.isAfterTypeArgumentList(peekKind(1))
+                    }
+                }
+                case .GreaterGreaterToken => {
+                    depth -= 2
+                    if depth <= 0 {
+                        return parens.isEmpty && Parser.isAfterTypeArgumentList(peekKind(1))
+                    }
+                }
+                case .OpenParenToken => { parens.append(OpenParen(isType: peekKind(1) == .CloseParenToken, depth: depth)) }
+                case .CommaToken => {
+                    if !parens.isEmpty && parens[parens.count - 1].depth == depth {
+                        parens[parens.count - 1].isType = true
+                    }
+                }
+                case .CloseParenToken => {
+                    if parens.isEmpty {
+                        return false
+                    }
+
+                    let last = parens.removeLast()
+                    let after = peekKind(1)
+                    if !last.isType && after != .ArrowToken && after != .ThrowsKeyword && after != .RethrowsKeyword {
+                        return false
+                    }
+                }
+                // What is in parentheses with an arrow in it is a type.
+                case .ArrowToken => {
+                    let before = peekKind(-1)
+                    if before == .CloseParenToken || before == .ThrowsKeyword || before == .RethrowsKeyword {
+                        Parser.holds(&parens)
+                    } else {
+                        plausible = false
+                    }
+                }
+                // '(Int) throws -> Int', 'throws(E) -> Int'.
+                case .ThrowsKeyword, .RethrowsKeyword => {
+                    let after = peekKind(1)
+                    if peekKind(-1) == .CloseParenToken && (after == .ArrowToken || after == .OpenParenToken) {
+                        Parser.holds(&parens)
+                    } else {
+                        plausible = false
+                    }
+                }
+                // 'async (Int) -> Int': no expression has 'async' before '('.
+                case .AsyncKeyword => {
+                    if peekKind(1) == .OpenParenToken {
+                        Parser.holds(&parens)
+                    } else {
+                        plausible = false
+                    }
+                }
+                // 'Int??' written against its type, followed by what may follow
+                // a type.
+                case .QuestionQuestionToken => {
+                    let after = peekKind(1)
+                    plausible = !hasSpaceBeforeCurrent && (after == .GreaterToken || after == .GreaterGreaterToken || after == .CommaToken || after == .CloseParenToken || after == .CloseBracketToken || after == .QuestionToken || after == .AmpersandToken)
+                }
+                // 'Buf<Int, 4>': a value given to a value generic parameter.
+                case .IntegerLiteralToken => {
+                    let before = peekKind(-1)
+                    plausible = (before == .LessToken || before == .CommaToken) && (parens.isEmpty || parens[parens.count - 1].depth < depth)
+                }
+                case .IdentifierToken, .DotToken, .QuestionToken, .AmpersandToken, .PipeToken, .ColonToken, .RefKeyword, .CapitalSelfKeyword => { }
+                // Nor does an expression begin with 'any': '(any P)?'.
+                case .SomeKeyword, .AnyKeyword => { Parser.holds(&parens) }
+                default                        => { plausible = false }
+            }
+
+            if !plausible {
+                return false
+            }
+
+            if index >= tokens.count - 1 {
+                return false
+            }
+
+            index += 1
+        }
+    }
+
+    /// The innermost open parenthesis holds what can only be a type.
+    static fn holds(_ parens: inout OpenParen[>..]) {
+        if !parens.isEmpty {
+            parens[parens.count - 1].isType = true
+        }
+    }
+
+    static fn isAfterTypeArgumentList(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .OpenParenToken                                        => true
+            case .CloseParenToken, .CloseBracketToken, .CloseBraceToken => true
+            case .CommaToken, .SemicolonToken, .ColonToken              => true
+            case .DotToken                                              => true
+            // 'Gen<Int> { … }': nothing compares with a block.
+            case .OpenBraceToken => true
+            case .EndOfFile      => true
+            default              => false
+        }
+    }
+
+    // ---- Closures ---------------------------------------------------------
+
+    /// A brace right after an argument list is the call's last argument.
+    fn tryParseTrailingClosure() -> GreenNode? {
+        return canTakeTrailingClosure() ? parseBraceClosure(none) : none
+    }
+
+    /// 'both { 1 } onFail: { 2 }': after a trailing closure, more of them,
+    /// each labelled, on the line the one before ends on.
+    fn parseLabeledClosures(_ trailing: GreenNode?) -> GreenNode {
+        if trailing == none {
+            return GreenNode.list([])
+        }
+
+        var closures: GreenNode[>..] = []
+        while at(.IdentifierToken) && peekKind(1) == .ColonToken && peekKind(2) == .OpenBraceToken && !noBrace && !atStatementStart {
+            let name = eatToken()
+            let colon = eatToken()
+            closures.append(LabeledClosureSyntax.make(nameToken: name, colonToken: colon, closure: parseBraceClosure(none)))
+        }
+
+        return GreenNode.list(closures)
+    }
+
+    /// A brace on a new line is never a trailing closure.
+    fn canTakeTrailingClosure() -> Bool {
+        return !noBrace && at(.OpenBraceToken) && !atStatementStart && !isAccessorBlockAhead()
+    }
+
+    /// A subscript's 'modify': the identifier, in its accessor list.
+    static fn isModifyAccessor(_ token: GreenNode) -> Bool {
+        return token.isKind(.IdentifierToken) && token.text == SyntaxFacts.modifyAccessorName
+    }
+
+    /// Whether the brace here opens a property's accessors: an accessor word
+    /// followed by a body or another accessor.
+    fn isAccessorBlockAhead() -> Bool {
+        if !Parser.isAccessorKeyword(peekKind(1)) {
+            return false
+        }
+
+        var next = 2
+        if peekKind(next) == .OpenParenToken && peekKind(next + 1) == .IdentifierToken && peekKind(next + 2) == .CloseParenToken {
+            next += 3
+        }
+
+        let after = peekKind(next)
+        return after == .OpenBraceToken || after == .FatArrowToken || Parser.isAccessorKeyword(after)
+    }
+
+    static fn isAccessorKeyword(_ kind: SableKind) -> Bool {
+        return kind == .GetKeyword || kind == .SetKeyword || kind == .WillSetKeyword || kind == .DidSetKeyword
+    }
+
+    /// A contextual keyword that begins no expression, so is a name where an
+    /// expression is wanted: 'set(0)', 'convenience + 1'.
+    static fn isSoftKeyword(_ kind: SableKind) -> Bool {
+        if Parser.isAccessorKeyword(kind) {
+            return true
+        }
+
+        return match kind {
+            case .OpenKeyword, .AnyKeyword, .ConvenienceKeyword, .AssociatedtypeKeyword, .UncheckedKeyword, .ComptimeKeyword => true
+            default                                                                                                          => false
+        }
+    }
+
+    /// Whether a closure's capture list starts here: '[weak self] { ... }'.
+    fn looksLikeCaptureList() -> Bool {
+        let first = peekKind(1)
+        if first != .WeakKeyword && first != .UnownedKeyword && first != .SelfKeyword && first != .IdentifierToken {
+            return false
+        }
+
+        var depth = 0
+        for offset in 0..<64 {
+            let kind = peekKind(offset)
+            if kind == .OpenBracketToken {
+                depth += 1
+            } else if kind == .CloseBracketToken {
+                depth -= 1
+                if depth != 0 {
+                    continue
+                }
+
+                // Where a '{' opens a statement's body, the brackets before it
+                // are an array.
+                return match peekKind(offset + 1) {
+                    case .OpenBraceToken  => !noBrace
+                    case .OpenParenToken  => true
+                    case .IdentifierToken => peekKind(offset + 2) == .FatArrowToken
+                    default               => false
+                }
+            } else if kind == .EndOfFile || kind == .OpenBraceToken {
+                return false
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a balanced ')' followed by '=>' (or '->', 'throws') is ahead.
+    fn looksLikeArrowClosure() -> Bool {
+        var depth = 0
+        for offset in 0..<256 {
+            let kind = peekKind(offset)
+            if kind == .OpenParenToken {
+                depth += 1
+            } else if kind == .CloseParenToken {
+                depth -= 1
+                if depth == 0 {
+                    let after = peekKind(offset + 1)
+                    return after == .FatArrowToken || after == .ArrowToken || after == .ThrowsKeyword || after == .RethrowsKeyword
+                }
+            } else if kind == .EndOfFile {
+                return false
+            }
+        }
+
+        return false
+    }
+
+    fn parseCaptureListClosure() -> GreenNode {
+        let captures = parseCaptureList()
+        if at(.OpenBraceToken) {
+            return parseBraceClosure(captures)
+        }
+
+        return parseArrowClosure(captures)
+    }
+
+    fn parseCaptureList() -> GreenNode {
+        return withBracesAllowed({
+            let openToken = self.eatToken(.OpenBracketToken)
+            let items = self.parseSeparatedList(.CloseBracketToken, { self.parseCaptureItem() })
+            let close = self.eatToken(.CloseBracketToken)
+            return CaptureListSyntax.make(openBracketToken: openToken, items: items, closeBracketToken: close)
+        })
+    }
+
+    fn parseCaptureItem() -> GreenNode {
+        let specifier: GreenNode? = currentKind == .WeakKeyword || currentKind == .UnownedKeyword ? eatToken() : none
+        let identifier = at(.SelfKeyword) ? eatToken() : eatIdentifier()
+        let equals = tryEatToken(.EqualsToken)
+        let value: GreenNode? = equals == none ? none : parseExpression()
+        return CaptureItemSyntax.make(specifierToken: specifier, identifier: identifier, equalsToken: equals, expression: value)
+    }
+
+    fn parseArrowClosure(_ captures: GreenNode?) -> GreenNode {
+        let signature = parseClosureSignature()
+        let arrow = eatToken(.FatArrowToken)
+        let body = at(.OpenBraceToken) ? parseBlock() : withBracesAllowed({ self.parseExpression() })
+        return ClosureExpressionSyntax.make(captureList: captures, signature: signature, arrowToken: arrow, body: body)
+    }
+
+    fn parseClosureSignature() -> GreenNode {
+        if !at(.OpenParenToken) {
+            let parameter = ClosureParameterSyntax.make(identifier: eatIdentifier(), colonToken: none, modifierToken: none, type: none)
+            return ClosureSignatureSyntax.make(openParenToken: none, parameters: GreenNode.list([parameter]), closeParenToken: none, throwsSpec: none, arrowToken: none, returnType: none)
+        }
+
+        return withBracesAllowed({
+            let openToken = self.eatToken(.OpenParenToken)
+            let parameters = self.parseSeparatedList(.CloseParenToken, { self.parseClosureParameter() })
+            let close = self.eatToken(.CloseParenToken)
+            let throwsSpec = self.parseThrowsSpecOrNone()
+            var arrow: GreenNode? = none
+            var returnType: GreenNode? = none
+            if self.at(.ArrowToken) {
+                arrow = self.eatToken()
+                returnType = self.parseType()
+            }
+
+            return ClosureSignatureSyntax.make(openParenToken: openToken, parameters: parameters, closeParenToken: close, throwsSpec: throwsSpec, arrowToken: arrow, returnType: returnType)
+        })
+    }
+
+    fn parseClosureParameter() -> GreenNode {
+        // '_', of a value the closure is given and does not use.
+        let identifier = at(.UnderscoreToken) ? eatToken() : eatIdentifier()
+        let colon = tryEatToken(.ColonToken)
+        let modifier: GreenNode? = colon == none ? none : tryEatToken(.InoutKeyword)
+        var type: GreenNode? = none
+        if colon != none {
+            if at(.AtToken) {
+                let attributes = parseAttributes(true)
+                type = AttributedTypeSyntax.make(attributes: attributes, type: parseType())
+            } else {
+                type = parseType()
+            }
+        }
+
+        return ClosureParameterSyntax.make(identifier: identifier, colonToken: colon, modifierToken: modifier, type: type)
+    }
+
+    fn parseBraceClosure(_ captures: GreenNode?) -> GreenNode {
+        return withBracesAllowed({
+            let openToken = self.eatToken(.OpenBraceToken)
+            let header: GreenNode? = self.hasClosureHeader() ? self.parseClosureHeader() : none
+            let statements = self.parseStatements([.CloseBraceToken])
+            let close = self.eatToken(.CloseBraceToken)
+            return BraceClosureExpressionSyntax.make(captureList: captures, openBraceToken: openToken, header: header, statements: statements, closeBraceToken: close)
+        })
+    }
+
+    /// Whether the tokens after '{' are a parameter list ending in 'in'. The
+    /// scan stops at the first token no header has.
+    fn hasClosureHeader() -> Bool {
+        for offset in 0..<64 {
+            let kind = peekKind(offset)
+            if kind == .InKeyword {
+                // 'in:' is a label, of a call the body starts with.
+                return peekKind(offset + 1) != .ColonToken
+            }
+
+            if kind == .IntegerLiteralToken {
+                // 'U8[16]', 'Buf<Int, 4>'.
+                let before = peekKind(offset - 1)
+                if before == .OpenBracketToken || before == .DotDotToken || before == .CommaToken {
+                    continue
+                }
+
+                return false
+            }
+
+            if !Parser.canBeInClosureHeader(kind) {
+                return false
+            }
+        }
+
+        return false
+    }
+
+    static fn canBeInClosureHeader(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .IdentifierToken, .UnderscoreToken, .CommaToken, .ColonToken, .ArrowToken                     => true
+            case .OpenParenToken, .CloseParenToken, .DotToken, .LessToken, .GreaterToken, .GreaterGreaterToken => true
+            case .QuestionToken, .QuestionQuestionToken, .BangToken, .AmpersandToken, .PipeToken               => true
+            case .OpenBracketToken, .CloseBracketToken, .DotDotToken, .DotDotLessToken                         => true
+            case .AsyncKeyword, .SomeKeyword, .AnyKeyword, .RefKeyword, .InoutKeyword, .CapitalSelfKeyword     => true
+            case .ThrowsKeyword, .RethrowsKeyword, .AtToken                                                    => true
+            // '{ set in ... }': a contextual keyword names a parameter.
+            default => SyntaxFacts.isContextualKeyword(kind)
+        }
+    }
+
+    fn parseClosureHeader() -> GreenNode {
+        let openToken = tryEatToken(.OpenParenToken)
+        var items: GreenNode[>..] = []
+        while !at(.InKeyword) && !at(.ArrowToken) && !at(.ThrowsKeyword) && !at(.RethrowsKeyword) && !at(.CloseParenToken) && !at(.EndOfFile) {
+            items.append(parseClosureParameter())
+            guard let comma = tryEatToken(.CommaToken) else {
+                break
+            }
+
+            items.append(comma)
+        }
+
+        let close: GreenNode? = openToken == none ? none : tryEatToken(.CloseParenToken)
+        let throwsSpec = parseThrowsSpecOrNone()
+        var arrow: GreenNode? = none
+        var returnType: GreenNode? = none
+        if at(.ArrowToken) {
+            arrow = eatToken()
+            returnType = parseType()
+        }
+
+        let inKeyword = eatToken(.InKeyword)
+        return ClosureHeaderSyntax.make(openParenToken: openToken, parameters: GreenNode.list(items), closeParenToken: close, throwsSpec: throwsSpec, arrowToken: arrow, returnType: returnType, inKeyword: inKeyword)
+    }
+
+    // ---- match ------------------------------------------------------------
+
+    fn parseMatchExpression() -> GreenNode {
+        let matchKeyword = eatToken(.MatchKeyword)
+        let subject = withBracesSuppressed({ self.parseExpression() })
+        let openToken = eatToken(.OpenBraceToken)
+        var arms: GreenNode[>..] = []
+        while !at(.CloseBraceToken) && !at(.EndOfFile) {
+            let before = index
+            arms.append(parseMatchArm())
+            if index == before {
+                skipCurrentToken()
+            }
+        }
+
+        let close = eatToken(.CloseBraceToken)
+        return MatchExpressionSyntax.make(matchKeyword: matchKeyword, expression: subject, openBraceToken: openToken, arms: GreenNode.list(arms), closeBraceToken: close)
+    }
+
+    fn parseMatchArm() -> GreenNode {
+        var keyword: GreenNode
+        var patterns = GreenNode.list([])
+        if at(.DefaultKeyword) {
+            keyword = eatToken()
+        } else {
+            keyword = eatToken(.CaseKeyword)
+            var items: GreenNode[>..] = []
+            while true {
+                items.append(withBracesSuppressed({ self.parsePattern() }))
+                guard let comma = tryEatToken(.CommaToken) else {
+                    break
+                }
+
+                items.append(comma)
+                if at(.EndOfFile) {
+                    break
+                }
+            }
+
+            patterns = GreenNode.list(items)
+        }
+
+        var whereClause: GreenNode? = none
+        if at(.WhereKeyword) {
+            let whereKeyword = eatToken()
+            whereClause = PatternWhereClauseSyntax.make(whereKeyword: whereKeyword, condition: withArrowSuppressed({ self.parseExpression() }))
+        }
+
+        if at(.ColonToken) {
+            let colon = eatToken()
+            let statements = parseStatements([.CaseKeyword, .DefaultKeyword, .CloseBraceToken])
+            return MatchCaseBlockSyntax.make(caseOrDefaultKeyword: keyword, patterns: patterns, whereClause: whereClause, colonToken: colon, statements: statements)
+        }
+
+        let arrow = eatToken(.FatArrowToken)
+        // '=> return r', '=> break', '=> continue': a statement that leaves is
+        // an arm's body as a block of it alone would be.
+        var body: GreenNode
+        if at(.OpenBraceToken) {
+            body = parseBlock()
+        } else if at(.ReturnKeyword) || at(.BreakKeyword) || at(.ContinueKeyword) {
+            let statement = parseStatement()
+            body = BlockSyntax.make(openBraceToken: Tokens.missing(.OpenBraceToken), statements: GreenNode.list([statement]), closeBraceToken: Tokens.missing(.CloseBraceToken))
+        } else {
+            body = parseExpression()
+        }
+
+        return MatchArmSyntax.make(caseOrDefaultKeyword: keyword, patterns: patterns, whereClause: whereClause, arrowToken: arrow, body: body)
+    }
+
+    // ---- Patterns ---------------------------------------------------------
+
+    /// A pattern; forms as spec/SYNTAX.md §15 has them.
+    public fn parsePattern() -> GreenNode {
+        var left = parsePatternWithRange()
+        while at(.PipeToken) {
+            let pipe = eatToken()
+            left = OrPatternSyntax.make(left: left, pipeToken: pipe, right: parsePatternWithRange())
+        }
+
+        return left
+    }
+
+    fn parsePatternWithRange() -> GreenNode {
+        if Parser.isRangeOperator(currentKind) {
+            let prefixOp = eatToken()
+            return RangePatternSyntax.make(left: none, operatorToken: prefixOp, right: parsePrimaryPattern())
+        }
+
+        let pattern = parsePrimaryPattern()
+        if !Parser.isRangeOperator(currentKind) {
+            return pattern
+        }
+
+        let op = eatToken()
+        let right: GreenNode? = Parser.canStartPattern(currentKind) ? parsePrimaryPattern() : none
+
+        // '5...' runs to the end of the type; '5..<' would leave out a bound.
+        if right == none && op.isKind(.DotDotLessToken) {
+            diagnostics.error(.ERR_ExpectedPattern, currentSpan, "a half-open range needs an upper bound: write '5...' for one that runs to the end")
+        }
+
+        return RangePatternSyntax.make(left: pattern, operatorToken: op, right: right)
+    }
+
+    fn parsePrimaryPattern() -> GreenNode {
+        if tooDeep() {
+            return BindingPatternSyntax.make(letOrVarKeyword: none, identifier: Tokens.missing(.IdentifierToken))
+        }
+
+        nesting += 1
+        defer {
+            nesting -= 1
+        }
+
+        // 'let v?' is '.Some(let v)'.
+        var pattern = parsePrimaryPatternCore()
+        while at(.QuestionToken) {
+            pattern = OptionalPatternSyntax.make(pattern: pattern, questionToken: eatToken())
+        }
+
+        return pattern
+    }
+
+    fn parsePrimaryPatternCore() -> GreenNode {
+        match currentKind {
+            case .UnderscoreToken => return WildcardPatternSyntax.make(underscoreToken: eatToken())
+            case .LetKeyword, .VarKeyword => {
+                let keyword = eatToken()
+                let identifier = at(.SelfKeyword) ? eatToken() : eatIdentifier()
+                if !at(.AsKeyword) {
+                    return BindingPatternSyntax.make(letOrVarKeyword: keyword, identifier: identifier)
+                }
+
+                let asKeyword = eatToken()
+                return BindingTypeTestPatternSyntax.make(letOrVarKeyword: keyword, identifier: identifier, asKeyword: asKeyword, type: parseType())
+            }
+            case .IsKeyword => {
+                let isKeyword = eatToken()
+                return TypeTestPatternSyntax.make(isKeyword: isKeyword, type: parseType())
+            }
+            case .DotToken => {
+                let dot = eatToken()
+                let name = eatMemberName()
+                let arguments: GreenNode? = at(.OpenParenToken) ? parsePatternArgumentList() : none
+                return UnionCasePatternSyntax.make(qualifier: none, dotToken: dot, identifier: name, argumentList: arguments)
+            }
+            case .OpenParenToken   => return parseTupleOrParenthesizedPattern()
+            case .OpenBracketToken => return parseArrayPattern()
+            case .OpenBraceToken   => return parseRecordPattern(none)
+            case .MinusToken => {
+                let minus = eatToken()
+                return LiteralPatternSyntax.make(minusToken: minus, token: eatNumericLiteral())
+            }
+            case .IntegerLiteralToken, .FloatLiteralToken, .CharLiteralToken, .StringLiteralToken, .MultilineStringLiteralToken, .RawStringLiteralToken => return LiteralPatternSyntax.make(minusToken: none, token: eatToken())
+            case .TrueKeyword, .FalseKeyword, .NoneKeyword                                                                                              => return LiteralPatternSyntax.make(minusToken: none, token: eatToken())
+            case .IdentifierToken                                                                                                                       => return parseNamedPattern()
+            // 'for (_, set) in pairs': a contextual keyword is a name wherever
+            // a pattern binds one (spec/lexical.md §5).
+            case let other where SyntaxFacts.isContextualKeyword(other) => return parseNamedPattern()
+            default => {
+                diagnostics.error(.ERR_ExpectedPattern, currentSpan, "expected a pattern but found '\(describeCurrent())'")
+                return BindingPatternSyntax.make(letOrVarKeyword: none, identifier: Tokens.missing(.IdentifierToken))
+            }
+        }
+    }
+
+    fn eatNumericLiteral() -> GreenNode {
+        if currentKind == .IntegerLiteralToken || currentKind == .FloatLiteralToken {
+            return eatToken()
+        }
+
+        diagnostics.error(.ERR_ExpectedPattern, currentSpan, "a negated pattern must be a numeric literal")
+        return Tokens.missing(.IntegerLiteralToken)
+    }
+
+    /// An identifier starts a binding, a qualified union case or a record
+    /// pattern; the dots and the brace decide which.
+    fn parseNamedPattern() -> GreenNode {
+        let segments = countNameSegments()
+        if isRecordPatternBrace(segments * 2 - 1) {
+            return parseRecordPattern(parseTypeNameSegments(segments))
+        }
+
+        if segments == 1 {
+            return BindingPatternSyntax.make(letOrVarKeyword: none, identifier: eatToken())
+        }
+
+        // The last segment is the case name; everything before it qualifies it.
+        let qualifier = parseTypeNameSegments(segments - 1)
+        let dot = eatToken(.DotToken)
+        let name = eatMemberName()
+        let arguments: GreenNode? = at(.OpenParenToken) ? parsePatternArgumentList() : none
+        return UnionCasePatternSyntax.make(qualifier: qualifier, dotToken: dot, identifier: name, argumentList: arguments)
+    }
+
+    /// Whether the brace 'offset' tokens ahead, after a name, opens a record
+    /// pattern. Where a brace opens the statement's body, it is one only if
+    /// what follows its closing brace can follow a pattern there.
+    fn isRecordPatternBrace(_ offset: Int) -> Bool {
+        if peekKind(offset) != .OpenBraceToken {
+            return false
+        }
+
+        if !noBrace {
+            return true
+        }
+
+        var depth = 0
+        var at = offset
+        while true {
+            let token = peek(at)
+            let kind = token.syntaxKind
+            if kind == .EndOfFile {
+                return false
+            }
+
+            if kind == .OpenBraceToken {
+                depth += 1
+            } else if kind == .CloseBraceToken {
+                depth -= 1
+                if depth <= 0 {
+                    if token.terminatesStatement {
+                        return false
+                    }
+
+                    return match peekKind(at + 1) {
+                        case .OpenBraceToken, .WhereKeyword, .EqualsToken, .InKeyword, .CommaToken, .FatArrowToken, .ColonToken, .QuestionToken => true
+                        default                                                                                                                 => false
+                    }
+                }
+            }
+
+            at += 1
+        }
+    }
+
+    /// The identifiers in an 'ident ('.' ident)*' run.
+    fn countNameSegments() -> Int {
+        var count = 1
+        var offset = 1
+        while peekKind(offset) == .DotToken && peekKind(offset + 1) == .IdentifierToken {
+            count += 1
+            offset += 2
+        }
+
+        return count
+    }
+
+    fn parseTypeNameSegments(_ count: Int) -> GreenNode {
+        var type = SimpleNameTypeSyntax.make(identifier: eatIdentifier(), typeArgumentList: none)
+        for _ in 1..<count {
+            let dot = eatToken(.DotToken)
+            type = QualifiedNameSyntax.make(left: type, dotToken: dot, right: SimpleNameTypeSyntax.make(identifier: eatIdentifier(), typeArgumentList: none))
+        }
+
+        return type
+    }
+
+    fn parseRecordPattern(_ type: GreenNode?) -> GreenNode {
+        return withBracesAllowed({
+            let openToken = self.eatToken(.OpenBraceToken)
+            let fields = self.parseSeparatedList(.CloseBraceToken, { self.parseFieldPattern() })
+            let close = self.eatToken(.CloseBraceToken)
+            return RecordPatternSyntax.make(type: type, openBraceToken: openToken, fields: fields, closeBraceToken: close)
+        })
+    }
+
+    fn parseFieldPattern() -> GreenNode {
+        let name = eatIdentifier()
+        let colon = tryEatToken(.ColonToken)
+        let pattern: GreenNode? = colon == none ? none : parsePattern()
+        return FieldPatternSyntax.make(nameToken: name, colonToken: colon, pattern: pattern)
+    }
+
+    fn parseTupleOrParenthesizedPattern() -> GreenNode {
+        return withBracesAllowed({ self.parseTupleOrParenthesizedPatternCore() })
+    }
+
+    fn parseTupleOrParenthesizedPatternCore() -> GreenNode {
+        let openToken = eatToken(.OpenParenToken)
+        var items: GreenNode[>..] = []
+        var simple = !at(.CloseParenToken)
+        var only: GreenNode? = none
+        while !at(.CloseParenToken) && !at(.EndOfFile) {
+            let element = parsePattern()
+            if only == none {
+                only = element
+            }
+
+            items.append(element)
+            guard let comma = tryEatToken(.CommaToken) else {
+                break
+            }
+
+            items.append(comma)
+            simple = false
+        }
+
+        let close = eatToken(.CloseParenToken)
+        if simple && items.count == 1 {
+            if let only = only {
+                return ParenthesizedPatternSyntax.make(openParenToken: openToken, pattern: only, closeParenToken: close)
+            }
+        }
+
+        return TuplePatternSyntax.make(openParenToken: openToken, elements: GreenNode.list(items), closeParenToken: close)
+    }
+
+    fn parseArrayPattern() -> GreenNode {
+        return withBracesAllowed({
+            let openToken = self.eatToken(.OpenBracketToken)
+            let elements = self.parseSeparatedList(.CloseBracketToken, { self.parseArrayPatternElement() })
+            let close = self.eatToken(.CloseBracketToken)
+            return ArrayPatternSyntax.make(openBracketToken: openToken, elements: elements, closeBracketToken: close)
+        })
+    }
+
+    /// Inside an array pattern '...' is the rest element, not a range.
+    fn parseArrayPatternElement() -> GreenNode {
+        if !at(.DotDotDotToken) {
+            return parsePattern()
+        }
+
+        let dots = eatToken()
+        let letKeyword = tryEatToken(.LetKeyword)
+        let identifier: GreenNode? = at(.IdentifierToken) || current.isContextualKeywordToken ? eatToken() : none
+        return RestPatternSyntax.make(dotDotDotToken: dots, letKeyword: letKeyword, identifier: identifier)
+    }
+
+    fn parsePatternArgumentList() -> GreenNode {
+        return withBracesAllowed({
+            let openToken = self.eatToken(.OpenParenToken)
+            let arguments = self.parseSeparatedList(.CloseParenToken, { self.parseSubPattern() })
+            let close = self.eatToken(.CloseParenToken)
+            return PatternArgumentListSyntax.make(openParenToken: openToken, arguments: arguments, closeParenToken: close)
+        })
+    }
+
+    fn parseSubPattern() -> GreenNode {
+        var name: GreenNode? = none
+        var colon: GreenNode? = none
+        if isArgumentLabel() {
+            name = eatToken()
+            colon = eatToken(.ColonToken)
+        }
+
+        return SubPatternSyntax.make(nameToken: name, colonToken: colon, pattern: parsePattern())
+    }
+
+    static fn canStartPattern(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .IdentifierToken, .UnderscoreToken                                                                                                     => true
+            case .LetKeyword, .VarKeyword, .IsKeyword                                                                                                   => true
+            case .DotToken, .MinusToken                                                                                                                 => true
+            case .OpenParenToken, .OpenBracketToken, .OpenBraceToken                                                                                    => true
+            case .IntegerLiteralToken, .FloatLiteralToken, .CharLiteralToken, .StringLiteralToken, .MultilineStringLiteralToken, .RawStringLiteralToken => true
+            case .TrueKeyword, .FalseKeyword, .NoneKeyword                                                                                              => true
+            default                                                                                                                                     => SyntaxFacts.isContextualKeyword(kind)
+        }
+    }
+}

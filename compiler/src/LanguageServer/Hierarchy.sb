@@ -1,0 +1,343 @@
+module Main
+
+// src/Sable.LanguageServer/Hierarchy.cs: the types that conform to a
+// protocol or inherit from a class and the members that implement a
+// requirement, and the call and type hierarchies. Its type definition is
+// Navigation.sb's.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+extension LanguageServer {
+    /// 'textDocument/implementation': for a protocol or a class, the types
+    /// of the workspace that conform to it or inherit from it, however
+    /// indirectly; for a member of one, those types' members of that name.
+    fn implementation(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let (document, offset) = try locate(snapshot, parameters)
+        let analysis = try analysisOf(snapshot, document)
+        let model = analysis.model(document.file)
+        var locations: JsonValue[>..] = []
+        guard let symbol = model.getSymbolAt(offset) else {
+            return array(locations)
+        }
+
+        var type: NamedTypeSymbol? = none
+        var wanted: Symbol? = none
+        if let named = symbol as? NamedTypeSymbol {
+            type = named.originalDefinition
+        } else if symbol is FunctionSymbol || symbol is FieldSymbol, let owner = symbol.containingSymbol as? NamedTypeSymbol {
+            type = owner.originalDefinition
+            wanted = symbol
+        }
+
+        guard let base = type else {
+            return array(locations)
+        }
+
+        for subtype in LanguageServer.subtypes(analysis, base, transitively: true) {
+            guard let member = wanted else {
+                if let location = locationOf(analysis, subtype) {
+                    locations.append(location)
+                }
+
+                continue
+            }
+
+            for candidate in model.getMembersOf(subtype) {
+                if candidate.name == member.name && candidate.kind == member.kind && !SemanticModel.sameSymbol(candidate, member) && !candidate.declarations.isEmpty,
+                    let location = locationOf(analysis, candidate) {
+                    locations.append(location)
+                }
+            }
+        }
+
+        return array(locations)
+    }
+
+    /// The types a type conforms to or inherits from directly: its
+    /// declaration's, its extensions' and '@derive''s.
+    static fn supertypes(_ type: NamedTypeSymbol) -> NamedTypeSymbol[>..] {
+        let definition = type.originalDefinition
+        var all: TypeSymbol[>..] = definition.baseTypes
+        for extended in definition.extensions {
+            all.append(contentsOf: extended.conformances)
+        }
+
+        for derived in definition.derivedConformances {
+            all.append(derived)
+        }
+
+        var found: NamedTypeSymbol[>..] = []
+        for supertype in all {
+            if let named = supertype as? NamedTypeSymbol, !named.isError, !found.contains(where: { $0 === named.originalDefinition }) {
+                found.append(named.originalDefinition)
+            }
+        }
+
+        return found
+    }
+
+    /// The types declared in the analysis's documents that conform to or
+    /// inherit from a type — directly, or through one another.
+    static fn subtypes(_ analysis: Analysis, _ type: NamedTypeSymbol, transitively: Bool) -> NamedTypeSymbol[>..] {
+        let types = LanguageServer.declaredTypes(analysis)
+        var found: NamedTypeSymbol[>..] = []
+        var wanted: NamedTypeSymbol[>..] = [type.originalDefinition]
+        var grew = true
+        while grew {
+            grew = false
+            for candidate in types {
+                if wanted.contains(where: { $0 === candidate }) {
+                    continue
+                }
+
+                if LanguageServer.supertypes(candidate).contains(where: { supertype in
+                    wanted.contains(where: { $0 === supertype })
+                }) {
+                    found.append(candidate)
+                    grew = transitively
+                    wanted.append(candidate)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// Every type declared in the analysis's documents, nested ones included.
+    static fn declaredTypes(_ analysis: Analysis) -> NamedTypeSymbol[>..] {
+        var types: NamedTypeSymbol[>..] = []
+        for document in analysis.documents {
+            for node in document.file.root.descendantNodes() {
+                let declares = StructDeclarationSyntax.cast(node) != none || ClassDeclarationSyntax.cast(node) != none || ActorDeclarationSyntax.cast(node) != none
+                    || ProtocolDeclarationSyntax.cast(node) != none || UnionDeclarationSyntax.cast(node) != none || EnumDeclarationSyntax.cast(node) != none
+                if declares, let type = analysis.compilation.getDeclaredSymbol(node) as? NamedTypeSymbol {
+                    types.append(type.originalDefinition)
+                }
+            }
+        }
+
+        return types
+    }
+
+    // Hierarchy items
+    // -----------------------------------------------------------------------
+
+    /// A symbol as a call or type hierarchy item. Its data says where its
+    /// name is, so that a later request can find it again.
+    fn itemOf(_ analysis: Analysis, _ symbol: Symbol) -> JsonValue? {
+        if symbol.declarations.isEmpty {
+            return none
+        }
+
+        let declaration = symbol.declarations[0]
+        guard let (uri, lines) = fileOf(analysis, none, declaration) else {
+            return none
+        }
+
+        let selection = Symbol.nameTokenOf(symbol, declaration)?.span ?? declaration.span
+        var name = symbol.name
+        if let function = symbol as? FunctionSymbol, function.functionKind == .Initializer {
+            name = "init"
+        }
+
+        return object([
+            member("name", text(name)),
+            member("kind", integer(LanguageServer.itemKind(symbol))),
+            member("detail", text(LanguageServer.containerOf(symbol) ?? "")),
+            member("uri", text(uri)),
+            member("range", Lsp.range(lines.rangeOf(declaration.span))),
+            member("selectionRange", Lsp.range(lines.rangeOf(selection))),
+            member("data", object([member("uri", text(uri)), member("offset", integer(lines.unitsBefore(selection.start)))])),
+        ])
+    }
+
+    /// The protocol's 'SymbolKind' for a symbol.
+    static fn itemKind(_ symbol: Symbol) -> Int {
+        if let type = symbol as? NamedTypeSymbol {
+            return match type.typeKind {
+                case .Protocol     => 11
+                case .Struct       => 23
+                case .Enum, .Union => 10
+                default            => 5
+            }
+        }
+
+        if let function = symbol as? FunctionSymbol {
+            if function.functionKind == .Initializer {
+                return 9
+            }
+
+            return function.containingSymbol is NamedTypeSymbol || function.containingSymbol is ExtensionSymbol ? 6 : 12
+        }
+
+        return symbol is FieldSymbol ? 8 : 13
+    }
+
+    /// The symbol an item names, found again by its data in the snapshot,
+    /// with the analysis that has it; none for one that is no longer
+    /// there, or is not in a document of the workspace.
+    fn resolveItem(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> (analysis: Analysis, document: LspDocument, symbol: Symbol)? {
+        let data = Lsp.get(Lsp.get(parameters, "item"), "data")
+        guard let uri = Lsp.string(data, "uri"), let offset = Lsp.int(data, "offset"), let document = snapshot.find(uri) else {
+            return none
+        }
+
+        // The offset is in UTF-16 code units, as the C# writes it.
+        let analysis = try analysisOf(snapshot, document)
+        guard let symbol = analysis.model(document.file).getSymbolAt(document.lines.offsetOfUnits(offset)) else {
+            return none
+        }
+
+        return (analysis: analysis, document: document, symbol: symbol)
+    }
+
+    // Type hierarchy
+    // -----------------------------------------------------------------------
+
+    fn prepareTypeHierarchy(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let (document, offset) = try locate(snapshot, parameters)
+        let analysis = try analysisOf(snapshot, document)
+        let symbol = analysis.model(document.file).getSymbolAt(offset)
+        var type: NamedTypeSymbol? = symbol as? NamedTypeSymbol
+        if type == none, let extended = symbol as? ExtensionSymbol {
+            type = extended.extendedType
+        }
+
+        guard let found = type, let item = itemOf(analysis, found.originalDefinition) else {
+            return null()
+        }
+
+        return array([item])
+    }
+
+    fn supertypesOf(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        guard let (analysis, _, symbol) = try resolveItem(snapshot, parameters), let type = symbol as? NamedTypeSymbol else {
+            return array([])
+        }
+
+        var items: JsonValue[>..] = []
+        for supertype in LanguageServer.supertypes(type) {
+            if let item = itemOf(analysis, supertype) {
+                items.append(item)
+            }
+        }
+
+        return array(items)
+    }
+
+    fn subtypesOf(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        guard let (analysis, _, symbol) = try resolveItem(snapshot, parameters), let type = symbol as? NamedTypeSymbol else {
+            return array([])
+        }
+
+        var items: JsonValue[>..] = []
+        for subtype in LanguageServer.subtypes(analysis, type, transitively: false) {
+            if let item = itemOf(analysis, subtype) {
+                items.append(item)
+            }
+        }
+
+        return array(items)
+    }
+
+    // Call hierarchy
+    // -----------------------------------------------------------------------
+
+    fn prepareCallHierarchy(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let (document, offset) = try locate(snapshot, parameters)
+        let analysis = try analysisOf(snapshot, document)
+        guard let function = analysis.model(document.file).getSymbolAt(offset) as? FunctionSymbol, let item = itemOf(analysis, function) else {
+            return null()
+        }
+
+        return array([item])
+    }
+
+    /// 'callHierarchy/incomingCalls': the declarations whose bodies name
+    /// the function, each with where they do.
+    fn incomingCalls(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        guard let (analysis, document, symbol) = try resolveItem(snapshot, parameters), let function = symbol as? FunctionSymbol else {
+            return array([])
+        }
+
+        var callers: (caller: Symbol, document: LspDocument, spans: TextSpan[>..])[>..] = []
+        for found in LanguageServer.referencesOf(analysis, function, document) {
+            if found.isDeclaration {
+                continue
+            }
+
+            guard let declaration = SemanticModel.findMember(found.document.file.root, found.span.start), let caller = analysis.compilation.getDeclaredSymbol(declaration) else {
+                continue
+            }
+
+            if let known = callers.firstIndex(where: { $0.caller === caller }) {
+                callers[known].spans.append(found.span)
+            } else {
+                callers.append((caller: caller, document: found.document, spans: [found.span]))
+            }
+        }
+
+        var calls: JsonValue[>..] = []
+        for (caller, owner, spans) in callers {
+            if let item = itemOf(analysis, caller) {
+                calls.append(object([member("from", item), member("fromRanges", array(spans.map({ Lsp.range(owner.lines.rangeOf($0)) })))]))
+            }
+        }
+
+        return array(calls)
+    }
+
+    /// 'callHierarchy/outgoingCalls': the functions the function's body
+    /// calls, each with where it does.
+    fn outgoingCalls(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        guard let (analysis, _, symbol) = try resolveItem(snapshot, parameters), let function = symbol as? FunctionSymbol, !function.declarations.isEmpty,
+            let owner = analysis.documentOf(function.declarations[0]) else {
+            return array([])
+        }
+
+        let declaration = function.declarations[0]
+        let model = analysis.model(owner.file).getMemberModel(declaration)
+        var callees: (callee: FunctionSymbol, spans: TextSpan[>..])[>..] = []
+        for node in declaration.descendantNodes() {
+            guard let invocation = InvocationExpressionSyntax.cast(node), let bound = model.getBoundNode(node) else {
+                continue
+            }
+
+            var callee: FunctionSymbol? = none
+            if let call = bound as? BoundCall {
+                callee = call.function
+            } else if let conversion = bound as? BoundConversion, let call = conversion.operand as? BoundCall {
+                callee = call.function
+            }
+
+            guard let called = callee, !called.declarations.isEmpty else {
+                continue
+            }
+
+            var span = invocation.expression.node.span
+            if let access = MemberAccessExpressionSyntax.cast(invocation.expression.node) {
+                span = access.name.node.span
+            }
+
+            if let known = callees.firstIndex(where: { SemanticModel.sameSymbol($0.callee, called) }) {
+                callees[known].spans.append(span)
+            } else {
+                callees.append((callee: called, spans: [span]))
+            }
+        }
+
+        var calls: JsonValue[>..] = []
+        for (callee, spans) in callees {
+            if let item = itemOf(analysis, callee) {
+                calls.append(object([member("to", item), member("fromRanges", array(spans.map({ Lsp.range(owner.lines.rangeOf($0)) })))]))
+            }
+        }
+
+        return array(calls)
+    }
+}

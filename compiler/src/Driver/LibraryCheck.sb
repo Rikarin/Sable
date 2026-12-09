@@ -1,0 +1,224 @@
+module Main
+
+// src/Sable.Driver/Library.cs, "The library, checked once": whether a
+// program's standard library was found to check cleanly — its every body
+// bound, and every function lowered and verified, without a word — with a
+// program that could not change any of it (Compilation.reachesIntoLibrary),
+// so with any other such program too. Once it is known, a build checks only
+// the program's own bodies, and lowers only the library functions it
+// reaches (SilGen.lowerByFile's 'onDemand').
+//
+// It is learnt from a build that checked the library whole, and kept in
+// '$SABLE_HOME/cache/library-checked/<identity>/', under the compiler's
+// identity (CompilerIdentity), so that the next process need not learn it
+// again. With 'SABLE_CHECK_LIBRARY' set, nothing is known, and every program
+// has the library checked with it.
+//
+// It is kept for the process too, by the library's trees themselves, which
+// are parsed once and kept (Library.module). The standard library's files
+// are known by what they are parsed from — their names and the target and
+// profile — any other file, a dependency's, by its name, features and text:
+// a dependency edited, or another version of it, is another library.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+
+/// What is known of a compilation's library files: whether they check
+/// cleanly with any program that cannot change how they bind or lower.
+final class LibraryCheck {
+    let library: SourceFile[>..]
+
+    /// What the process knows the library by: its files of the standard
+    /// library by themselves, the others by their contents.
+    let key: String
+
+    /// The name of the record that says the library checks cleanly.
+    let lasting: String
+
+    init(_ library: SourceFile[>..], _ key: String, _ lasting: String) {
+        self.library = library
+        self.key = key
+        self.lasting = lasting
+    }
+
+    /// The directory of the build cache the records are in.
+    static var checkedDirectory: String => "library-checked"
+
+    /// Where this compiler's records are: '$SABLE_HOME/cache/library-checked/<identity>'.
+    static var records: String => Path.join(Path.join(Path.join(NativeBuild.sableHome, "cache"), LibraryCheck.checkedDirectory), CompilerIdentity.current)
+
+    /// The libraries known in this process to check cleanly, by 'key'
+    /// (Library.CheckedTrees).
+    static let checkedTrees: Mutex<Set<String>> = Mutex(Set<String>())
+
+    /// The binding options every compilation of the port's binds with, as
+    /// the C#'s record prints them.
+    static let bindOptions: String = "BindOptions { StepBudget = 10000 }"
+
+    /// What is known of the library files of 'compilation' — the standard
+    /// library's, and every other file that is not 'own': a dependency's,
+    /// which the language server compiles with a package — for a program
+    /// that cannot change how they bind or lower; none for any other
+    /// program, whose compilation checks and lowers them whole
+    /// (Library.CheckFor).
+    static fn checkFor(_ compilation: Compilation, _ own: SourceFile[>..]) -> LibraryCheck? {
+        if own.isEmpty {
+            return none
+        }
+
+        if let checking = Environment.variable("SABLE_CHECK_LIBRARY"), !checking.isEmpty {
+            return none
+        }
+
+        let options = own[0].options
+        var library: SourceFile[>..] = []
+        for tree in compilation.syntaxTrees {
+            if !own.contains(where: { $0 === tree }) {
+                library.append(tree)
+            }
+        }
+
+        if library.isEmpty || compilation.reachesIntoLibrary(own) {
+            return none
+        }
+
+        var embedded: SourceFile[>..] = []
+        var others: String[>..] = []
+        for tree in library {
+            if Library.isEmbedded(tree, options) {
+                embedded.append(tree)
+            } else {
+                others.append(LibraryCheck.contentOf(tree))
+            }
+        }
+
+        others.sort()
+        let key = "\(LibraryCheck.idsOf(embedded))|\(others.joined(separator: ","))|\(LibraryCheck.bindOptions)"
+        return LibraryCheck(library, key, LibraryCheck.lastingKey(embedded, others, options))
+    }
+
+    /// The numbers of the library's trees, in order, each its own for as
+    /// long as the tree lives: the library's are parsed once and kept.
+    static fn idsOf(_ trees: SourceFile[>..]) -> String {
+        var ids: Int[>..] = []
+        for tree in trees {
+            ids.append(tree.serial)
+        }
+
+        ids.sort()
+        var parts: String[>..] = []
+        for id in ids {
+            parts.append("\(id)")
+        }
+
+        return parts.joined(separator: ",")
+    }
+
+    /// A file that is not the standard library's, as a record of a library
+    /// checked knows it: its name, features and text.
+    static fn contentOf(_ tree: SourceFile) -> String {
+        var features: String[>..] = []
+        for feature in tree.options.features {
+            features.append(feature)
+        }
+
+        features.sort()
+        return "\(tree.path):\(features.joined(separator: ",")):\(CacheKey.checksum(tree.text))"
+    }
+
+    /// What the record of a library checked is named by: what the standard
+    /// library's files are parsed from — their names, the target and
+    /// profile — any other files' contents (contentOf), and the binding
+    /// options, under the compiler's identity (Library.LastingKey).
+    static fn lastingKey(_ library: SourceFile[>..], _ others: String[>..], _ options: ParseOptions) -> String {
+        var names: String[>..] = []
+        for tree in library {
+            names.append(tree.path)
+        }
+
+        names.sort()
+        var target = options.targetOs
+        if let minimum = options.minimumOsVersion {
+            target += OsVersions.display(minimum)
+        }
+
+        target += "-\(options.targetArch)"
+        var text = "sable-library-checked-2\n\(CompilerIdentity.current)\n\(target)\n\(CoreLibrary.profileOf(options))\n\(names.joined(separator: "\n"))\n\(LibraryCheck.bindOptions)\n\(SilGen.genericsMode)"
+        if !others.isEmpty {
+            text += "\nother files\n\(others.joined(separator: "\n"))"
+        }
+
+        return CacheKey.checksum(text)
+    }
+
+    /// The library's files, whose bodies are left alone, when it is known to
+    /// check cleanly; none when it is not known yet.
+    var skipped: ((SourceFile) -> Bool)? {
+        get {
+            if !isKnown() {
+                return none
+            }
+
+            let files = library
+            return { tree in
+                files.contains(where: { $0 === tree })
+            }
+        }
+    }
+
+    fn isKnown() -> Bool {
+        let known = key
+        if LibraryCheck.checkedTrees.withLock({ $0.contains(known) }) {
+            return true
+        }
+
+        if File.exists(Path.join(LibraryCheck.records, lasting)) {
+            _ = LibraryCheck.checkedTrees.withLock({ $0.insert(known) })
+            return true
+        }
+
+        return false
+    }
+
+    /// A build that checked and lowered the library whole with the program
+    /// succeeded: so the library checks cleanly. Kept for the next process,
+    /// or, if it cannot be written, learnt again. 'cache': the build cache
+    /// the record goes beside, '$SABLE_HOME/cache' unless said.
+    fn passed(cache: String? = none) {
+        let known = key
+        _ = LibraryCheck.checkedTrees.withLock({ $0.insert(known) })
+        let directory = cache.map({ Path.join(Path.join($0, LibraryCheck.checkedDirectory), CompilerIdentity.current) }) ?? LibraryCheck.records
+        _ = try? Directory.create(directory, recursive: true)
+        _ = try? File.write(Path.join(directory, lasting), "")
+    }
+
+    /// Records that the standard library's 'library' — Sable.Core and the
+    /// modules a program imported, parsed for 'options' — checks cleanly,
+    /// learnt otherwise than by 'passed': its unit is in the build cache
+    /// whose root is 'cache', its '.sbi' beside the archive, compiled with a
+    /// program that extends nothing — an entry written only once every body
+    /// of it bound and lowered without a word (Library.MarkChecked).
+    static fn markChecked(_ library: SourceFile[>..], _ options: ParseOptions, _ cache: String) {
+        if library.isEmpty {
+            return
+        }
+
+        if let checking = Environment.variable("SABLE_CHECK_LIBRARY"), !checking.isEmpty {
+            return
+        }
+
+        for tree in library {
+            if !Library.isEmbedded(tree, options) {
+                return
+            }
+        }
+
+        let key = "\(LibraryCheck.idsOf(library))||\(LibraryCheck.bindOptions)"
+        LibraryCheck(library, key, LibraryCheck.lastingKey(library, [], options)).passed(cache: cache)
+    }
+}

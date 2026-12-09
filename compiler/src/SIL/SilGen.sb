@@ -1,0 +1,1813 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.cs, lines 1-1008: the class, its state, its entry
+// points, LowerAll and what a unit records; then, in order, SilGenGlobals.sb
+// (1009-2249), SilGenTypes.sb (2250-2919, and the type helpers of
+// 3211-3271, 3985-4071 and 4700-4965), SilGenErrors.sb (2920-3210,
+// 3272-3427: 'any Error', its boxes and slots, ConvertError,
+// ConversionThunk), SilGenClosures.sb (3428-3984: existential
+// requirements, bound methods, local functions and captures, thunks),
+// SilGenWitnesses.sb (4072-4699: the members that meet requirements,
+// conforming types, existential casts), SilGenNotLowered.sb
+// (SilGen.NotLowered.cs), and one file for each other part of the C#
+// (SilGenConstants.sb, SilGenMetadata.sb, ...). The class's fields are all
+// here, each where the C# has it said beside it: an extension holds none.
+// So are the fields of the C#'s other parts that the entry points set
+// (SilGen.Decisions.cs's _markDecisions) or ported code reads
+// (SilGen.NotLowered.cs's, SilGen.Unspecialised.cs's); 'unionConformer'
+// is SilGen.Templates.cs:259, which the SIL model needs. SilGen.Unspecialised.cs
+// up to its witness tables (lines 1-2355) is SilGenUnspecialised.sb,
+// SilGenShapes.sb, SilGenSignatures.sb, SilGenShapeChecker.sb and
+// SilGenShapeCheckerUses.sb.
+//
+// The C#'s DiagnosticBag is Compiler.Symbols's, and its Diagnostic's own
+// anchor is the bag's anchor while the diagnostic is added. The file each
+// diagnostic is in (_files, keyed by reference) is kept by the
+// diagnostic's place in the bag. Dictionaries the C# keys by a TypeSymbol,
+// which compares types as types, are LoweredTypes (SilGenTypes.sb), as
+// types hash by identity here.
+//
+// Nothing of SilGen is left unported: each part's header says how it
+// differs from the C#.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Syntax
+
+/// How generic functions are compiled (#297).
+public enum GenericsMode {
+    /// A copy of each generic function for each set of type arguments it
+    /// is used with.
+    Specialised
+
+    /// One copy of each generic function that can be compiled once, taking
+    /// its type arguments' metadata and witness tables as hidden
+    /// parameters; the rest are still specialised.
+    Unspecialised
+}
+
+/// A function lowering may lower, where it is declared: its syntax, read
+/// from a library's file when that is first asked for when the library's
+/// declarations came from its interface.
+struct FunctionSource {
+    let symbol: FunctionSymbol
+    let declared: SyntaxNode?
+    let model: SemanticModel
+
+    init(_ symbol: FunctionSymbol, _ declared: SyntaxNode?, _ model: SemanticModel) {
+        self.symbol = symbol
+        self.declared = declared
+        self.model = model
+    }
+
+    var syntax: SyntaxNode => declared ?? symbol.declarations[0]
+
+    /// The syntax where it is known without reading a library's file for
+    /// it, which a place to report something of the library's is not
+    /// worth.
+    fn syntaxOr(_ other: SyntaxNode) -> SyntaxNode => declared ?? other
+}
+
+/// Lowers bound function bodies to SIL (docs/04 §2.2).
+///
+/// What lowers so far: 'Int', 'Bool', 'F64', 'Char'; strings, with
+/// interpolation and the core's string members; arrays and slices;
+/// dictionaries; structs, with their methods, 'mutating' methods,
+/// initialisers and computed properties; classes, with inheritance —
+/// methods through a vtable, 'super', 'deinit' — generics, by
+/// monomorphisation; closures; protocols, statically through generics and
+/// dynamically through 'any P', with default implementations; tuples;
+/// unions, enums and optionals, with 'match', 'if let', 'if case', '??' and
+/// '!'; 'throws', 'try', 'try?', 'try!', 'try … catch', 'do'/'catch' and
+/// 'throw'; 'defer'; 'if', 'guard', 'while', 'repeat', 'for' over a range
+/// or an array, labelled jumps. Anything else is reported as not lowered
+/// yet, by construct, rather than lowered wrong.
+///
+/// Every local gets a stack slot: 'alloc_stack' in the entry block,
+/// 'store' to write it, 'load' to read it, and 'dealloc_stack' for each, in
+/// reverse, wherever the function leaves. That is SIL's raw form, as
+/// Swift's SILGen produces it; promotion to SSA values is a pass of its own.
+///
+/// Ownership is naive and explicit (docs/04 §2.1, docs/02 §2.2): an
+/// expression's value is owned, +1; a parameter is borrowed, and copied
+/// where something must own it; a temporary is destroyed after its last
+/// use. A slot of a non-trivial type starts empty and is written with
+/// 'store [assign]', which destroys what it held, so a loop that declares a
+/// local releases the last iteration's value; every such slot is destroyed
+/// where the function leaves. Owned temporaries an expression holds while
+/// it evaluates the rest are kept on a stack, so that a 'throw' or 'return'
+/// partway through destroys them on its way out.
+///
+/// 'defer' is lowered by emitting each deferred body on every path that
+/// leaves its scope — falling off the end, 'return', 'throw', 'break',
+/// 'continue', an error on its way to a 'catch' — innermost first. Errors
+/// go to a handler: the nearest 'do''s catches, a 'try?' or 'try!' or
+/// 'try … catch', or the function's own 'throw'.
+public final class SilGen {
+    /// The conformer of a structural union's template tables: one table per
+    /// protocol serves every 'A | B' (SilGen.Templates.cs:259).
+    public static let unionConformer: OpaqueType = OpaqueType("union")
+
+    let compilation: Compilation
+    let diagnosticBag: Compiler.Syntax.DiagnosticBag = Compiler.Syntax.DiagnosticBag()
+    let silModule: SilModule = SilModule()
+    var names: Dictionary<FunctionSymbol, String> = [:]
+    var types: LoweredTypes = LoweredTypes()
+
+    // SilGen.Unspecialised.cs:101: how this lowering compiles generics.
+    let generics: GenericsMode = SilGen.genericsMode
+
+    // SilGen.Decisions.cs:19: whether the source's decisions are marked,
+    // for branch coverage.
+    var markDecisions: Bool = false
+
+    /// The file each diagnostic is in, where lowering knows it, by the
+    /// diagnostic's place in the bag: everything reported while a
+    /// function's body is lowered or checked is that function's file's. By
+    /// place, as two identical complaints in two files are two diagnostics.
+    var files: Dictionary<Int, SourceFile> = [:]
+
+    var entryOverride: FunctionSymbol? = none
+
+    /// Lowering only for what it reports ('check'): the globals are ordered
+    /// even with no entry point to set them up, so that a check says what a
+    /// build of the same files with one would (S3411).
+    var checking: Bool = false
+
+    var library: Bool = false
+
+    /// A hot-reload patch's unit (#324): the program's globals are live, so
+    /// it neither sets them up nor destroys them, and lowers no initialiser
+    /// of theirs.
+    var patch: Bool = false
+
+    var denyReflection: Bool = false
+
+    var lazyGlobals: Bool = false
+
+    var unit: SilUnit? = none
+    var program: SilProgram? = none
+
+    /// The files whose functions are lowered only where reached
+    /// ('lowerByFile'); none for none.
+    var onDemand: ((SourceFile) -> Bool)? = none
+
+    /// The functions of 'onDemand''s files not reached yet, by name.
+    var deferred: Dictionary<String, (symbol: FunctionSymbol, syntax: SyntaxNode, model: SemanticModel, type: FunctionType)> = [:]
+
+    /// For compile-time evaluation's generator, the files the lowering that
+    /// asked for it does not check ('bodyModel').
+    var uncheckedFiles: ((SourceFile) -> Bool)? = none
+
+    /// Functions other units define, by name, with how to work out the
+    /// signature each will have there — worked out only for those this unit
+    /// refers to, since a large program has thousands.
+    var externalSignatures: Dictionary<String, () -> FunctionType?> = [:]
+
+    var externalTypes: Dictionary<String, FunctionType?> = [:]
+
+    // ---- Globals (SilGen.cs:1009 on) ---------------------------------------
+
+    /// Module-level variables and types' static stored properties: one
+    /// storage each, for the whole program.
+    var globalFields: (field: FieldSymbol, name: String, model: SemanticModel)[>..] = []
+    var globalsByField: Dictionary<FieldSymbol, (name: String, type: SilType)> = [:]
+    var entrySymbol: FunctionSymbol? = none
+
+    /// The members of every type by name, for 'mayRun' (SilGenGlobalOrder.sb).
+    var typeMembers: Dictionary<String, FunctionSymbol[>..]>? = none
+
+    /// What each function reads and calls, worked out once for every global
+    /// that reaches it.
+    var referencesForOrder: Dictionary<FunctionSymbol, GlobalReferences> = [:]
+
+    /// Another unit's members as written, bound speculatively over the
+    /// declarations of its interface, by the member; 'writtenMembersTried'
+    /// holds those tried too, found or not ('asWritten').
+    var writtenMembers: Dictionary<SyntaxNode, SemanticModel> = [:]
+    var writtenMembersTried: Set<SyntaxNode> = Set<SyntaxNode>()
+
+    /// The globals of other units' files that this unit has not yet named,
+    /// each declared when its code first does ('globalOf').
+    ///
+    /// Each unit has the storage of every global it uses, and the linker
+    /// keeps one; one that made storage for every global of the program
+    /// would depend on the units that depend on it — a global they add or
+    /// retype would leave its object with storage of the wrong size, and
+    /// their types' layouts in its records (docs/05 §5.4).
+    var otherGlobals: Set<FieldSymbol> = Set<FieldSymbol>()
+
+    var declarationsBySymbol: Dictionary<FunctionSymbol, FunctionSource> = [:]
+    var instances: Dictionary<String, FunctionType> = [:]
+    var pending: Queue<(symbol: FunctionSymbol, name: String, type: FunctionType, substitution: TypeSubstitution)> = Queue<(symbol: FunctionSymbol, name: String, type: FunctionType, substitution: TypeSubstitution)>()
+
+    /// What asked for each instance: the generic function, its type
+    /// arguments, and the instance whose body asked, none when that body
+    /// was not generic — the chain that brought each instance about.
+    var instanceOrigins: Dictionary<String, (symbol: FunctionSymbol, substitution: TypeSubstitution, requester: String?)> = [:]
+
+    /// The instance whose body is being lowered, or none for a function
+    /// that is not generic.
+    var loweringInstance: String? = none
+
+    /// Each computed property's getter, lowered as a method.
+    var getters: Dictionary<FieldSymbol, FunctionSymbol> = [:]
+
+    var setters: Dictionary<FieldSymbol, FunctionSymbol> = [:]
+
+    /// Each subscript's getter and setter, lowered as methods.
+    var subscriptGetters: Dictionary<FunctionSymbol, FunctionSymbol> = [:]
+
+    var subscriptSetters: Dictionary<FunctionSymbol, FunctionSymbol> = [:]
+
+    /// A subscript's 'modify', which changing part of what it gives goes
+    /// through; none when it has none.
+    var subscriptModifies: Dictionary<FunctionSymbol, FunctionSymbol> = [:]
+
+    /// The instances that serve every type: for each, the function, and the
+    /// existentials its type parameters stand for.
+    var polymorphic: Dictionary<String, (symbol: FunctionSymbol, substitution: TypeSubstitution)> = [:]
+
+    /// The classes some class this lowering can see inherits from: every
+    /// class declared outside a body, and those in the bodies it lowers.
+    var inherited: Set<NamedTypeSymbol> = Set<NamedTypeSymbol>()
+
+    /// The language class each SIL class was lowered from, for building
+    /// its vtable. Never removed from, so in the order added, as the C#'s.
+    var classes: Dictionary<ClassType, NamedTypeSymbol> = [:]
+
+    /// The classes whose vtables are built: building one may lower more
+    /// code, which may lower more classes.
+    var builtVTables: Set<ClassType> = Set<ClassType>()
+
+    // ---- Types (SilGen.cs:2250 on) -----------------------------------------
+
+    /// The language types lowered so far, in order, so that a failure can
+    /// take back what it started.
+    var lowered: TypeSymbol[>..] = []
+
+    /// The types being lowered, each needed by the one before: a member's
+    /// type, a type argument's.
+    var loweringTypes: TypeSymbol[>..] = []
+
+    /// The generic types reported as needing endless copies, each reported
+    /// once.
+    var endlessTypes: Set<NamedTypeSymbol> = Set<NamedTypeSymbol>()
+
+    // ---- Errors (SilGen.cs:2920 on) ----------------------------------------
+
+    var errorSlotsMade: (slot: String, member: Symbol, type: FunctionType)[>..]? = none
+
+    /// The structural unions lowered so far: 'A | B' is an enum with a case
+    /// for each (SilGen.cs:3213).
+    var unions: Set<EnumType> = Set<EnumType>()
+
+    /// The cases of each union whose payload is boxed, by index
+    /// (SilGen.cs:4717): keyed by the enum's name, as the C# keys it by
+    /// reference and a module has one enum of a name.
+    var indirect: Dictionary<String, Set<Int>> = [:]
+
+    /// The protocols each existential's layout holds a table for, in its
+    /// order (SilGen.cs:4045): keyed by the layout's name, as 'indirect' is.
+    var layoutProtocols: Dictionary<String, NamedTypeSymbol[>..]> = [:]
+
+    // ---- Closures (SilGen.cs:3630 on) --------------------------------------
+
+    /// How many closures each function has had named so far.
+    var closureCounts: Dictionary<String, Int> = [:]
+
+    /// Each local function lowering has seen, by its symbol.
+    var localFunctionNodes: Dictionary<FunctionSymbol, BoundLocalFunction> = [:]
+
+    /// Whether each local function asked of 'captures' captures anything.
+    var localCaptures: Dictionary<FunctionSymbol, Bool> = [:]
+
+    /// The bodies of the generic local functions declared so far, which
+    /// each call instantiates.
+    var localGenerics: Dictionary<FunctionSymbol, (body: BoundBlock, source: SourceLines, closure: ClosureInfo?)> = [:]
+
+    /// The context each instance of a generic local function that captures
+    /// is given, by the instance's name: what the instance of the function
+    /// around it that asked for it captured for it.
+    var localGenericClosures: Dictionary<String, ClosureInfo> = [:]
+
+    // ---- SilGen.NotLowered.cs ----------------------------------------------
+
+    /// Where each instance of a generic function was asked for
+    /// ('instanceOrigins').
+    var requests: Dictionary<String, SyntaxNode> = [:]
+
+    /// The first inline array too large to lower (S7004) since one was last
+    /// reported, and its size.
+    var tooLargeArray: (array: ArrayTypeSymbol, bytes: Int)? = none
+
+    /// Each file's text, for its lines and columns.
+    var texts: Dictionary<SourceFile, SourceLines> = [:]
+
+    /// Each lowered function's source, for the diagnostics of checks run on
+    /// the whole module (RootChecker).
+    var sources: Dictionary<SilFunction, SourceLines> = [:]
+
+    // ---- SilGen.Generators.cs ----------------------------------------------
+
+    /// A closure that is a generator, where it is lowered: its body, its
+    /// source, and its context, which the sequence and the iterator hold
+    /// after its arguments. By the generator and its type arguments there
+    /// ('closureKey').
+    var generatorClosures: Dictionary<String, GeneratorClosure> = [:]
+
+    /// For each iterator's SIL type, where its state is and the functions
+    /// that run its body.
+    var resumes: Dictionary<StructType, GeneratorFrame> = [:]
+
+    // ---- SilGen.Builtins.cs ----
+
+    /// The '@builtin' declarations that agree with their builtin; a call to
+    /// any other fails quietly, its error already given.
+    var soundBuiltins: Set<Symbol> = Set<Symbol>()
+
+    /// The '@builtin' members of inline arrays, which only an inline layout
+    /// lowers.
+    var inlineArrayBuiltins: Set<Symbol> = Set<Symbol>()
+
+    /// Each builtin family (Compilation.Builtins.cs) and the types its
+    /// builtin was found for, agreeing with the declaration: the built-in
+    /// types that conform to the family's protocol.
+    var builtinFamilies: Dictionary<Symbol, Set<SilType>> = [:]
+
+    // ---- SilGen.Constants.cs ----
+
+    /// In the program's lowering: what compile-time evaluation found.
+    var constants: ConstantTable? = none
+
+    /// In compile-time evaluation's own generator: its state.
+    var evaluation: Evaluation? = none
+
+    /// The file of the code compile-time evaluation lowered last.
+    var lastLowered: SourceFile? = none
+
+    /// Whether the globals' initial values are being lowered: a constant
+    /// kept in one is written there whole.
+    var writingGlobals: Bool = false
+
+    // ---- SilGen.Metadata.cs ----
+
+    /// The types boxed in an existential so far, by what they lower to: each
+    /// may be cast to any protocol it conforms to (the C#'s '_boxed').
+    var boxedTypes: Dictionary<SilType, TypeSymbol> = [:]
+
+    /// The protocols cast to so far ('as? any Q', 'is any Q'): each boxed
+    /// type that conforms has a table for each.
+    var castTargets: NamedTypeSymbol[>..] = []
+
+    /// The tables whose entries are being made, by their key in the module
+    /// (SilModule.witnessKey): one asked for again meanwhile is taken as it
+    /// will be.
+    var filling: Set<String> = Set<String>()
+
+    /// What waits for a table's entries, asked for while they were being
+    /// made, by the table's key: done once they are (#393). The C#'s
+    /// '_whenFilled'.
+    var waitingForTables: Dictionary<String, (() -> Void)[>..]> = [:]
+
+    // ---- SilGen.Hierarchies.cs ---------------------------------------------
+
+    /// Each method's slot root, once asked (slotRoot).
+    var slotRoots: Dictionary<FunctionSymbol, FunctionSymbol> = [:]
+
+    // ---- SilGen.Derive.cs --------------------------------------------------
+
+    /// The types of the unit that ask for their members to be callable
+    /// (docs/06 §6.3).
+    var callables: Derivation[>..] = []
+
+    // ---- SilGen.Opening.cs ----
+
+    /// The protocols whose conformers have had what opened calls need made:
+    /// tables, and as asked, boxers and describers.
+    var openedProtocols: Set<OpenedProtocolKey> = Set<OpenedProtocolKey>()
+
+    /// Whether a value of a type known only at run time is erased to 'any
+    /// Any', whose conformers are every type: each the program boxes has its
+    /// boxer. (The C#'s _erasesAny; 'erasesAny()' sets it.)
+    var erasingAny: Bool = false
+
+    // ---- SilGen.Reflection.cs ----
+
+    /// The functions synthesised so far, by question and type, and by the
+    /// layout the value has where it is not the type's own: a field of a
+    /// generic class stored as its unspecialised definition lays it out
+    /// (knownReflector).
+    var reflectors: Dictionary<String, (type: TypeSymbol, name: String)[>..]> = [:]
+
+    // ---- SilGen.Templates.cs ----
+
+    /// The instances of generic types with an opaque type argument lowered,
+    /// whose metadata is made at run time.
+    var runtimeInstances: (symbol: NamedTypeSymbol, type: NominalType)[>..] = []
+
+    /// The template tables asked for, made or not, by instance and protocol
+    /// (templateKey).
+    var templated: Set<String> = Set<String>()
+
+    var templatesAsked: Dictionary<TypePairKey, Bool> = [:]
+
+    /// The conformances whose templates' entries are being made: each is
+    /// taken to have one, as a function's own body takes it to be compiled
+    /// once.
+    var templatesMade: Set<TypePairKey> = Set<TypePairKey>()
+
+    var structuralAsked: Dictionary<FamilyKey, Bool> = [:]
+
+    /// What a template's associated types conform to (the C#'s
+    /// _templateAssociated).
+    var templateAssociatedProtocols: Set<NamedTypeSymbol> = Set<NamedTypeSymbol>()
+
+    var programInstances: Set<NamedTypeSymbol> = Set<NamedTypeSymbol>()
+
+    // ---- SilGen.Unspecialised.cs:2356-3385 ---------------------------------
+
+    /// The requirements of each protocol that a witness table's generic
+    /// entries hold, in declaration order: the C#'s '_genericRequirements',
+    /// renamed beside 'genericRequirements(_:)'.
+    var genericRequirementsByProtocol: Dictionary<NamedTypeSymbol, (key: String, member: Symbol)[>..]> = [:]
+
+    /// What each requirement generic over type parameters of its own takes
+    /// of them ('ownShape'); 'refusedOwnShapes' those that have none, which
+    /// the C#'s '_ownShapes' keeps as null.
+    var ownShapes: Dictionary<FunctionSymbol, GenericShape> = [:]
+    var refusedOwnShapes: Set<FunctionSymbol> = Set<FunctionSymbol>()
+
+    /// The tables with an entry that traps ('trapWitness'), by their
+    /// SilModule.witnessKey: the C#'s '_partial', keyed by reference.
+    var partialTables: Set<String> = Set<String>()
+
+    /// The conformances whose associated types' tables are made, and those
+    /// whose associated types have describers and debug describers made.
+    var associatedTabled: TypeProtocolSet = TypeProtocolSet()
+    var associatedDescribed: TypeProtocolSet = TypeProtocolSet()
+    var associatedDebugDescribed: TypeProtocolSet = TypeProtocolSet()
+
+    /// The reabstraction thunk of each pair of function types, by the pair
+    /// written out; 'unreabstractable' the pairs that have none, which the
+    /// C#'s '_reabstractions' keeps as null.
+    var reabstractions: Dictionary<String, (thunk: String, context: ClassType)> = [:]
+    var unreabstractable: Set<String> = Set<String>()
+
+    /// The types whose describer has been asked for.
+    var described: Set<SilType> = Set<SilType>()
+
+    /// The types whose debug describer has been asked for.
+    var debugDescribed: Set<SilType> = Set<SilType>()
+
+    // ---- SilGen.Unspecialised.cs ----------------------------------------
+
+    /// The mode a code path has set ('useGenerics'), over the
+    /// environment's (the C#'s AsyncLocal AmbientGenerics): each thread's,
+    /// as the language server lowers on threads of its own. Unlike an
+    /// AsyncLocal it does not flow into a thread spawned meanwhile; none
+    /// is, between a 'use' and the one that sets it back.
+    static let ambientGenerics: ThreadLocal<GenericsMode?> = ThreadLocal { none }
+
+    /// Whether lowering is for an optimised build ('useOptimised'): each
+    /// thread's (the C#'s AsyncLocal AmbientOptimised).
+    static let ambientOptimised: ThreadLocal<Bool> = ThreadLocal { false }
+
+    /// Whether a call has opened a 'Type' (SYNTAX.md "Opening a type"):
+    /// from then on, in a specialised build too, generic functions are
+    /// compiled once where code that knows a type only by its metadata
+    /// calls them, and the tables made have their generic entries.
+    var opening: Bool = false
+
+    /// The type parameters of the unspecialised code being lowered: each
+    /// lowers to an OpaqueType.
+    var opaque: TypeParameterSymbol[>..] = []
+
+    /// The function whose unspecialised body is being lowered: the
+    /// same-type requirements its associated types are read with.
+    var associatedContext: Symbol? = none
+
+    var shapes: Dictionary<FunctionSymbol, GenericShape?> = [:]
+
+    /// Why each generic function that is not compiled once is not: what a
+    /// call that opens a Type says of it (S3164).
+    var refusals: Dictionary<FunctionSymbol, String> = [:]
+
+    /// For each unspecialised function, whether it, or unspecialised code
+    /// it calls, writes a value of a type it is given out.
+    var describes: Dictionary<FunctionSymbol, Bool> = [:]
+
+    /// For each unspecialised function, whether it, or unspecialised code
+    /// it calls, writes a value of a type it is given out with '?'
+    /// ('generic_debug_describe'), and so needs that type's debug describer
+    /// — which writes a value as 'Debug' or 'Formattable' say, and so
+    /// reaches code a describer does not. A library's interface records it
+    /// (SilUnitInfo.debugDescribing).
+    var debugDescribes: Dictionary<FunctionSymbol, Bool> = [:]
+
+    var shapeOrder: FunctionSymbol[>..] = []
+    var shaping: Set<FunctionSymbol> = Set<FunctionSymbol>()
+
+    /// The unspecialised instances asked for, by name: the function and
+    /// what it takes.
+    var unspecialised: Dictionary<String, (symbol: FunctionSymbol, shape: GenericShape)> = [:]
+
+    /// The classes 'isPlainGenericClass' is asking about, on the way to
+    /// one its fields refer to (the C#'s [ThreadStatic] field).
+    static let plainClassesAsked: ThreadLocal<Set<NamedTypeSymbol>?> = ThreadLocal { none }
+
+    var storedFunctions: Dictionary<FieldSymbol, SilType?> = [:]
+
+    init(_ compilation: Compilation) {
+        self.compilation = compilation
+        silModule.unspecialisedGenerics = generics == .Unspecialised
+
+        // What the built-in types declare they conform to: their metadata's
+        // conformance records, the same in every unit of a program.
+        var primitives: NamedTypeSymbol[>..] = compilation.core.numerics
+        primitives.append(compilation.core.bool)
+        primitives.append(compilation.core.char)
+        primitives.append(compilation.core.string)
+        for primitive in primitives {
+            if let loweredType = lower(primitive) {
+                silModule.primitiveConformances[loweredType.description] = SilGen.declaredProtocols(primitive)
+            }
+        }
+
+        // And what every array, slice, optional and structural union does.
+        for arrayProtocol in arrayProtocols() {
+            var requirements: String[>..] = []
+            for constraint in arrayProtocol.carrier.typeParameters[0].constraints {
+                for part in CompositionTypeSymbol.partsOf(constraint) {
+                    if let named = part as? NamedTypeSymbol {
+                        requirements.append(SilGen.qualifiedName(named))
+                    }
+                }
+            }
+
+            addStructural(.Array, SilGen.qualifiedName(arrayProtocol.protocolType), requirements)
+            if arrayProtocol.carrier.extendedArray!.arrayKind == .Slice {
+                addStructural(.Slice, SilGen.qualifiedName(arrayProtocol.protocolType), requirements)
+            }
+        }
+
+        for protocolName in SilGen.declaredProtocols(compilation.core.optional) {
+            addStructural(.Optional, protocolName, [])
+        }
+
+        for errorProtocol in SilGen.protocolClosure([compilation.core.error]) {
+            if errorProtocol.associatedTypes.isEmpty {
+                addStructural(.Union, SilGen.qualifiedName(errorProtocol), [SilGen.qualifiedName(errorProtocol)])
+            }
+        }
+
+        for conditional in SilGen.conditionalProtocols(compilation.core.optional) {
+            var requirements: String[>..] = []
+            for requirement in conditional.requirements {
+                requirements.append(requirement.protocolName)
+            }
+
+            addStructural(.Optional, conditional.protocolName, requirements)
+        }
+    }
+
+    /// Records what every value of a kind conforms to, once.
+    fn addStructural(_ kind: MetadataKind, _ protocolName: String, _ requirements: String[>..]) {
+        for existing in silModule.structuralConformances {
+            if existing.kind == kind && existing.protocolName == protocolName && existing.requirements == requirements {
+                return
+            }
+        }
+
+        silModule.structuralConformances.append((kind: kind, protocolName: protocolName, requirements: requirements))
+    }
+
+    var core: CoreTypes => compilation.core
+
+    /// The protocols array extensions make arrays conform to, with the
+    /// extension: those of every array whose element meets what the
+    /// extension asks, 'extension<E: Hashable> E[:]: Hashable'.
+    fn arrayProtocols() -> (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol)[>..] {
+        var found: (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol)[>..] = []
+        for carrier in compilation.arrayCarriers {
+            guard let extended = carrier.extendedArray, let element = extended.elementType as? TypeParameterSymbol, carrier.typeParameters.count == 1,
+                element === carrier.typeParameters[0] else {
+                continue
+            }
+
+            let only = carrier.typeParameters[0]
+            var plain = true
+            for constraint in only.constraints {
+                for part in CompositionTypeSymbol.partsOf(constraint) {
+                    guard let named = part as? NamedTypeSymbol, named.typeKind == .Protocol, !named.isConstructed else {
+                        plain = false
+                        break
+                    }
+                }
+            }
+
+            if !plain {
+                continue
+            }
+
+            var given: TypeSymbol[>..] = []
+            for extended in carrier.extensions {
+                if !extended.isConstrained {
+                    given.append(contentsOf: extended.conformances)
+                }
+            }
+
+            given.append(contentsOf: carrier.baseTypes)
+            var roots: NamedTypeSymbol[>..] = []
+            for type in given {
+                if let named = type as? NamedTypeSymbol, named.typeKind == .Protocol {
+                    roots.append(named)
+                }
+            }
+
+            for proto in SilGen.protocolClosure(roots) {
+                if proto.typeParameters.isEmpty {
+                    found.append((protocolType: proto, carrier: carrier))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The SIL module lowering makes.
+    public var output: SilModule => silModule
+
+    public var diagnostics: SableDiagnostic[>..] => diagnosticBag.items
+
+    /// Each diagnostic with its file: where it was reported, or else the
+    /// file of the node it is anchored at; none for one lowering cannot
+    /// place.
+    var placedDiagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] {
+        get {
+            var placed: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] = []
+            for i in 0..<diagnosticBag.items.count {
+                var tree = files[i]
+                if tree == none, let anchor = diagnosticBag.items[i].anchor {
+                    tree = compilation.treeOf(anchor)
+                }
+
+                placed.append((diagnostic: diagnosticBag.items[i], tree: tree))
+            }
+
+            return placed
+        }
+    }
+
+    /// Gives the diagnostics reported since 'before' the file they were
+    /// reported in, unless they have one.
+    fn place(_ before: Int, _ tree: SourceFile) {
+        var i = before
+        while i < diagnosticBag.items.count {
+            if files[i] == none {
+                files[i] = tree
+            }
+
+            i += 1
+        }
+    }
+
+    /// Adds a diagnostic anchored at a node of its file: its own anchor,
+    /// whatever the bag's is.
+    fn addAnchored(_ diagnostic: SableDiagnostic, _ at: SyntaxNode?) {
+        let previous = diagnosticBag.anchoredAt(at)
+        diagnosticBag.add(diagnostic)
+        diagnosticBag.restore(previous)
+    }
+
+    /// How lowering compiles generics: what this code path has set
+    /// ('useGenerics', SilGenUnspecialised.sb), else 'SABLE_GENERICS'
+    /// ('unspecialised' or 'specialised'), else specialised.
+    public static var genericsMode: GenericsMode => SilGen.ambientGenerics.value ?? SilGen.parseGenerics(Environment.variable("SABLE_GENERICS")) ?? .Specialised
+
+    /// The mode a '-generics=' flag or 'SABLE_GENERICS' names, or none for
+    /// neither.
+    public static fn parseGenerics(_ text: String?) -> GenericsMode? {
+        guard let written = text else {
+            return none
+        }
+
+        if written == "unspecialised" || written == "unspecialized" {
+            return .Unspecialised
+        }
+
+        if written == "specialised" || written == "specialized" {
+            return .Specialised
+        }
+
+        return none
+    }
+
+    /// Lowers every function the compilation declares, or reports why it
+    /// cannot.
+    public static fn lower(_ compilation: Compilation) -> (silModule: SilModule, diagnostics: SableDiagnostic[>..]) {
+        let generator = SilGen(compilation)
+        generator.lowerAll()
+        return (silModule: generator.silModule, diagnostics: generator.diagnostics)
+    }
+
+    /// 'lower(_:)', with the file each diagnostic is in — none for one
+    /// lowering cannot place — so that a program of many files can say
+    /// where.
+    ///
+    /// 'denyReflection': built with '--deny-reflection': 'Mirror' and
+    /// 'TypeInfo' are refused (S3450).
+    ///
+    /// 'onDemand': the files whose functions are lowered only once
+    /// something lowered calls them — the standard library's, once it is
+    /// known to check cleanly with the program (Compilation.ReachesIntoLibrary):
+    /// a small program then binds and lowers a few of its files, not all of
+    /// them. Everything else is lowered, reached or not, so that what
+    /// lowering says of the program's own code is said. None for none.
+    public static fn lowerByFile(_ compilation: Compilation, denyReflection: Bool = false, onDemand: ((SourceFile) -> Bool)? = none)
+        -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..]) {
+        let generator = SilGen(compilation)
+        generator.denyReflection = denyReflection
+        generator.onDemand = onDemand
+        generator.silModule.denyReflection = denyReflection
+        generator.lowerAll()
+        return (silModule: generator.silModule, diagnostics: generator.placedDiagnostics)
+    }
+
+    /// The checks that run on SIL — moves (S3057–S3059), exclusivity
+    /// (S3062) and roots (S3060, S3061) — for 'sable check' and the editor,
+    /// which do not otherwise lower: the program is lowered and thrown
+    /// away, and what lowering says of the program is kept, with the file
+    /// it is in.
+    ///
+    /// A construct lowering does not handle yet (S7000) is the compiler's
+    /// limit, not the program's mistake, and is left to a build to report.
+    /// Lowering is only asked of a program that type-checks: a bound tree
+    /// with errors in it is not one it can take.
+    public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none) -> (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] {
+        let generator = SilGen(compilation)
+        generator.onDemand = onDemand
+        generator.checking = true
+        generator.lowerAll()
+        var kept: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] = []
+        for placed in generator.placedDiagnostics {
+            if placed.diagnostic.code != .ERR_NotLoweredYet {
+                kept.append(placed)
+            }
+        }
+
+        return kept
+    }
+
+    /// Lowers every function, starting the program at the one given rather
+    /// than at '@main': what a test or bench build does, whose harness is
+    /// the entry point of a program that may have its own. Each diagnostic
+    /// with its file, where lowering knows it.
+    ///
+    /// 'markDecisions': marks the source's decisions and their outcomes,
+    /// for branch coverage (SilDecision).
+    public static fn lowerByFile(_ compilation: Compilation, entryPoint: FunctionSymbol, markDecisions: Bool = false, onDemand: ((SourceFile) -> Bool)? = none)
+        -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..]) {
+        let generator = SilGen(compilation)
+        generator.entryOverride = entryPoint
+        generator.markDecisions = markDecisions
+        generator.onDemand = onDemand
+        generator.lowerAll()
+        return (silModule: generator.silModule, diagnostics: generator.placedDiagnostics)
+    }
+
+    /// Lowers a library (docs/05 §5.2): a program with no entry point,
+    /// which C calls into through its '@export' functions. Its globals are
+    /// still given their initial values before anything runs — by the
+    /// initialiser the module then has, which the code generator makes a
+    /// constructor of the library (SilModule.isLibrary).
+    public static fn lowerLibraryByFile(_ compilation: Compilation, denyReflection: Bool = false)
+        -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..]) {
+        let generator = SilGen(compilation)
+        generator.library = true
+        generator.denyReflection = denyReflection
+        generator.silModule.isLibrary = true
+        generator.silModule.denyReflection = denyReflection
+        generator.lowerAll()
+        return (silModule: generator.silModule, diagnostics: generator.placedDiagnostics)
+    }
+
+    /// Lowers a program for a session that outlives it, as a REPL's entries
+    /// do: each global gets an initialiser of its own,
+    /// '$global.init.<name>', which the interpreter runs when the global is
+    /// first reached (SilInterpreter.Session), and the entry point neither
+    /// initialises nor destroys the globals. A global an earlier program of
+    /// the session set up keeps its value, and its initialiser is not run
+    /// again.
+    public static fn lowerForSession(_ compilation: Compilation) -> (silModule: SilModule, diagnostics: SableDiagnostic[>..]) {
+        let generator = SilGen(compilation)
+        generator.lazyGlobals = true
+        generator.lowerAll()
+        return (silModule: generator.silModule, diagnostics: generator.diagnostics)
+    }
+
+    /// Whether the program outlives its entry point: a browser's module,
+    /// which the page calls back into after 'main' has returned
+    /// (docs/05 §5.2.16), so its globals are set up and never destroyed.
+    var outlivesMain: Bool => !compilation.syntaxTrees.isEmpty && compilation.syntaxTrees[0].options.targetOs == "browser"
+
+    /// The prefix of a global's own initialiser, in a module lowered for a
+    /// session.
+    public static let globalInitPrefix: String = "$global.init."
+
+    /// Whether a function sets up globals — all of them, or a session's one
+    /// — rather than being the entry point it is lowered as.
+    static fn isGlobalInit(_ function: String) -> Bool => function == SilGen.globalsInit || function.hasPrefix(SilGen.globalInitPrefix)
+
+    /// Lowers one unit of a program compiled separately: the functions of
+    /// the files it owns, and whatever instances of generic functions they
+    /// use; the program's other functions are only declared. The module's
+    /// 'unit' says which is which.
+    ///
+    /// 'program': the program's declarations, gathered once for all its
+    /// units; gathered here when not given.
+    ///
+    /// 'library': the unit leads a library C links ('lowerLibraryByFile'):
+    /// it has no entry point, and in its place sets up every global of the
+    /// program and makes the library's constructor, as the unit the program
+    /// starts in otherwise does.
+    public static fn lowerUnit(
+        _ compilation: Compilation,
+        _ unit: SilUnit,
+        program: SilProgram? = none,
+        entryPoint: FunctionSymbol? = none,
+        denyReflection: Bool = false,
+        library: Bool = false,
+        patch: Bool = false
+    ) -> (silModule: SilModule, diagnostics: SableDiagnostic[>..]) {
+        let generator = SilGen(compilation)
+        generator.entryOverride = entryPoint
+        generator.unit = unit
+        generator.program = program
+        generator.denyReflection = denyReflection
+        generator.library = library
+        generator.patch = patch
+        generator.silModule.unit = SilUnitInfo()
+        generator.silModule.isLibrary = library
+        generator.silModule.denyReflection = denyReflection
+        generator.lowerAll()
+        return (silModule: generator.silModule, diagnostics: generator.diagnostics)
+    }
+
+    /// 'lowerUnit', with the file each diagnostic is in where lowering knows
+    /// it, as 'lowerByFile' gives them: what a program compiled against its
+    /// libraries' interfaces reports.
+    public static fn lowerUnitByFile(
+        _ compilation: Compilation,
+        _ unit: SilUnit,
+        program: SilProgram? = none,
+        denyReflection: Bool = false
+    ) -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..]) {
+        let generator = SilGen(compilation)
+        generator.unit = unit
+        generator.program = program
+        generator.denyReflection = denyReflection
+        generator.silModule.unit = SilUnitInfo()
+        generator.silModule.denyReflection = denyReflection
+        generator.lowerAll()
+        return (silModule: generator.silModule, diagnostics: generator.placedDiagnostics)
+    }
+
+    /// Whether a file is this lowering's unit's, or there is no unit.
+    fn ownsOrWhole(_ tree: SourceFile) -> Bool {
+        guard let owner = unit else {
+            return true
+        }
+
+        return owner.owns(tree)
+    }
+
+    /// Whether a file's bodies are bound to lower it: a unit's own, and not
+    /// one lowered on demand, whose accessors are named from their
+    /// declarations alone (binding later gives the same symbols).
+    fn binds(_ tree: SourceFile) -> Bool {
+        if !ownsOrWhole(tree) {
+            return false
+        }
+
+        guard let demanded = onDemand else {
+            return true
+        }
+
+        return !demanded(tree)
+    }
+
+    /// Whether a file's bodies are bound only as lowering needs them, one
+    /// member at a time ('bodyModel'). Compile-time evaluation's generator
+    /// asks the lowering that made it ('uncheckedFiles').
+    fn isUnchecked(_ tree: SourceFile) -> Bool {
+        if evaluation != none {
+            return uncheckedFiles?(tree) == true
+        }
+
+        return !binds(tree)
+    }
+
+    /// The model to bind 'syntax' with. A file this lowering does not check
+    /// — another unit's, or a library's lowered on demand — has only the
+    /// bodies lowering reaches bound, each by a model of the member it is in
+    /// (SemanticModel.GetMemberModel), rather than every body of the file: a
+    /// program that instantiates one generic method of 'Dictionary' binds
+    /// that method, not the whole of 'Dictionary.sb'. A file whose bodies
+    /// are bound already is read from as it is.
+    fn bodyModel(_ model: SemanticModel, _ syntax: SyntaxNode) -> SemanticModel {
+        if model.memberDeclaration != none || model.bodiesBound || !isUnchecked(model.tree) {
+            return model
+        }
+
+        var member: SyntaxNode? = none
+        var at: SyntaxNode? = syntax
+        while let node = at {
+            if SemanticModel.isBindableMember(node) {
+                member = node
+            }
+
+            at = node.parent
+        }
+
+        guard let found = member else {
+            return model
+        }
+
+        return model.getMemberModel(found)
+    }
+
+    /// A method of a class or an actor, or of an extension of one: its
+    /// vtable is built from the methods lowered by then, so these are never
+    /// left for later.
+    static fn dispatchesFrom(_ function: FunctionSymbol) -> Bool {
+        var at = function.containingSymbol
+        while let symbol = at {
+            if let extended = symbol as? ExtensionSymbol {
+                return extended.extendedType.typeKind == .Class || extended.extendedType.typeKind == .Actor
+            }
+
+            if let type = symbol as? NamedTypeSymbol {
+                return type.typeKind == .Class || type.typeKind == .Actor
+            }
+
+            at = symbol.containingSymbol
+        }
+
+        return false
+    }
+
+    /// The instances of generic functions asked for, and the functions
+    /// left for later ('onDemand') that what is lowered reaches — through a
+    /// reference, or as the deinit of a type it uses — until nothing more
+    /// is reached. What the code generator and the interpreter can reach
+    /// (SilPassManager.Reachable) is then all there.
+    fn lowerReached() {
+        lowerCallables()
+        lowerPendingInstances()
+        while !deferred.isEmpty {
+            var reached: String[>..] = []
+            for function in silModule.functions {
+                for block in function.blocks {
+                    for instruction in block.instructions {
+                        if let reference = instruction as? FunctionRefInst, deferred[reference.function] != none {
+                            reached.append(reference.function)
+                        }
+                    }
+                }
+            }
+
+            for type in silModule.types {
+                var deinitName: String? = none
+                if let structType = type as? StructType {
+                    deinitName = structType.deinitFunction
+                } else if let classType = type as? ClassType {
+                    deinitName = classType.deinitFunction
+                }
+
+                if let name = deinitName, deferred[name] != none {
+                    reached.append(name)
+                }
+            }
+
+            if reached.isEmpty {
+                return
+            }
+
+            for name in reached {
+                if let function = deferred.remove(name) {
+                    lowerBody(function.symbol, function.syntax, function.model, name, function.type, TypeSubstitution.empty)
+                }
+            }
+
+            lowerPendingInstances()
+        }
+    }
+
+    /// Whether a file's declarations are listed from a library's interface
+    /// the compilation took them from: those of a file whose functions this
+    /// lowering only declares. One it lowers has what is declared in its
+    /// bodies too, which only its syntax says.
+    fn takesInterface(_ tree: SourceFile) -> Bool {
+        if !compilation.isFromInterface(tree) {
+            return false
+        }
+
+        if evaluation != none {
+            return uncheckedFiles?(tree) == true
+        }
+
+        guard let owner = unit else {
+            return false
+        }
+
+        return !owner.owns(tree)
+    }
+
+    /// The functions of a library's file whose declarations came from its
+    /// interface: those its outline has (SilProgram), in the same order,
+    /// without reading the file.
+    fn addFromInterface(_ tree: SourceFile, _ model: SemanticModel, _ functions: inout FunctionSource[>..]) {
+        let declared = compilation.interfaceDeclarations(tree)
+        for symbol in declared {
+            if let function = symbol as? FunctionSymbol, function.functionKind == .Ordinary || function.functionKind == .Initializer
+                || function.functionKind == .Deinitializer || function.functionKind == .Operator, SilGen.isLowerable(function) {
+                functions.append(FunctionSource(function, none, model))
+            }
+        }
+
+        for symbol in declared {
+            guard let field = symbol as? FieldSymbol else {
+                continue
+            }
+
+            for (accessor, isRequirement) in compilation.interfaceAccessors(field) {
+                // An abstract class's abstract property, as one from source.
+                if isRequirement, let owner = field.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Class {
+                    if accessor.isMutating {
+                        setters[field] = accessor
+                    } else {
+                        getters[field] = accessor
+                    }
+
+                    functions.append(FunctionSource(accessor, none, model))
+                } else if isRequirement {
+                    if accessor.isMutating {
+                        setters[field] = accessor
+                    }
+                } else if SilGen.isLowerable(accessor) {
+                    if accessor.isMutating {
+                        setters[field] = accessor
+                    } else {
+                        getters[field] = accessor
+                    }
+
+                    functions.append(FunctionSource(accessor, none, model))
+                }
+            }
+        }
+
+        for symbol in declared {
+            guard let indexer = symbol as? FunctionSymbol, indexer.functionKind == .Subscript, !indexer.isStatic, SilGen.isLowerable(indexer) else {
+                continue
+            }
+
+            let accessors = compilation.interfaceAccessors(indexer)
+            if indexer.isExpressionBodied {
+                subscriptGetters[indexer] = indexer
+                functions.append(FunctionSource(indexer, none, model))
+                continue
+            }
+
+            for (accessor, isRequirement) in accessors {
+                if isRequirement {
+                    if accessor.isMutating {
+                        subscriptSetters[indexer] = accessor
+                    }
+                } else {
+                    if SemanticModel.isModify(accessor) {
+                        subscriptModifies[indexer] = accessor
+                    } else if accessor.isMutating {
+                        subscriptSetters[indexer] = accessor
+                    } else {
+                        subscriptGetters[indexer] = accessor
+                    }
+
+                    functions.append(FunctionSource(accessor, none, model))
+                }
+            }
+        }
+    }
+
+    /// A file's declarations that lowering looks at — and perhaps other
+    /// nodes, which each use filters out.
+    fn declarations(_ tree: SourceFile) -> SyntaxNode[>..] {
+        // Compile-time evaluation's generator looks at the gathered
+        // declarations alone of the standard library's files it does not
+        // check.
+        var owned = ownsOrWhole(tree)
+        if evaluation != none {
+            owned = !(isUnchecked(tree) && CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)))
+        }
+
+        if let gathered = program, let listed = gathered.declarations(tree, owned) {
+            return listed
+        }
+
+        var all: SyntaxNode[>..] = []
+        for node in tree.root.descendantNodes() {
+            all.append(node)
+        }
+
+        return all
+    }
+
+    fn lowerAll() {
+        // Constants are computed, and comptime blocks run, before anything
+        // is lowered: lowering writes each constant's value where it is
+        // read (SilGen.Constants.cs). Each unit reports what is in its own
+        // files.
+        if evaluation == none {
+            // What this lowering does not check, without this generator.
+            let owner = unit
+            let demanded = onDemand
+            let table = SilGen.constantsOf(compilation, { tree in
+                if let given = owner, !given.owns(tree) {
+                    return true
+                }
+
+                return demanded?(tree) == true
+            }, program)
+
+            constants = table
+            for found in table.diagnostics {
+                let code = found.diagnostic.code
+                if code == .ERR_ConstantEvaluationFailed || code == .ERR_ConstantOverflow || code == .ERR_CompileError, unit == none || unit!.owns(found.tree) {
+                    report(found.diagnostic)
+                }
+            }
+        }
+
+        var functions: FunctionSource[>..] = []
+
+        for tree in compilation.syntaxTrees {
+            let model = compilation.getSemanticModel(tree)
+            if takesInterface(tree) {
+                addFromInterface(tree, model, &functions)
+                continue
+            }
+
+            let declared = declarations(tree)
+            for declaration in declared {
+                if FunctionDeclarationSyntax.cast(declaration) == none && InitDeclarationSyntax.cast(declaration) == none
+                    && DeinitDeclarationSyntax.cast(declaration) == none && OperatorDeclarationSyntax.cast(declaration) == none {
+                    continue
+                }
+
+                guard let symbol = compilation.getDeclaredSymbol(declaration) as? FunctionSymbol, SilGen.isLowerable(symbol) else {
+                    continue
+                }
+
+                functions.append(FunctionSource(symbol, declaration, model))
+            }
+
+            // A computed property's getter and setter: methods of the type,
+            // named for the property, that reading and writing it call.
+            // An observed property's 'willSet' and 'didSet' are methods too,
+            // which the setter the compiler writes for it calls.
+            for node in declared {
+                guard let accessor = AccessorSyntax.cast(node) else {
+                    continue
+                }
+
+                let keyword = accessor.keyword.kind
+                let isGet = keyword == SableKind.GetKeyword.raw
+                let isSet = keyword == SableKind.SetKeyword.raw
+
+                // A protocol's settable property's setter: what a witness
+                // table's entry for it is (#297), with no body to lower.
+                if isSet, let requirementSetter = model.getRequirementAccessor(accessor), let requiredField = requirementSetter.containingSymbol as? FieldSymbol,
+                    let owner = requiredField.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
+                    setters[requiredField] = requirementSetter
+                    continue
+                }
+
+                // An abstract class's abstract property: accessors with no
+                // body, whose slots its overrides fill.
+                if isGet || isSet, let slot = model.getRequirementAccessor(accessor), let held = slot.containingSymbol as? FieldSymbol,
+                    let owner = held.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Class {
+                    if isGet {
+                        getters[held] = slot
+                    } else {
+                        setters[held] = slot
+                    }
+
+                    functions.append(FunctionSource(slot, accessor.node, model))
+                    continue
+                }
+
+                if !isGet && !isSet && keyword != SableKind.WillSetKeyword.raw && keyword != SableKind.DidSetKeyword.raw {
+                    continue
+                }
+
+                // A file lowering does not check names its accessors from
+                // their declarations alone.
+                guard let function = isUnchecked(tree) ? model.getAccessorDeclaration(accessor) : model.getAccessorSymbol(accessor.node), let field = function.containingSymbol as? FieldSymbol, SilGen.isLowerable(function) else {
+                    continue
+                }
+
+                if isGet {
+                    getters[field] = function
+                } else if isSet {
+                    setters[field] = function
+                } else if compilation.observedProperties[field] == none {
+                    continue
+                }
+
+                functions.append(FunctionSource(function, accessor.node, model))
+            }
+
+            // A subscript: its getter and setter, methods of the type taking
+            // the indices — and the setter the new value after them — that
+            // indexing calls. One written '=> e' is its own getter.
+            for node in declared {
+                guard let declaration = SubscriptDeclarationSyntax.cast(node), let indexer = compilation.getDeclaredSymbol(node) as? FunctionSymbol,
+                    indexer.functionKind == .Subscript, !indexer.isStatic, SilGen.isLowerable(indexer) else {
+                    continue
+                }
+
+                if declaration.expressionBody != none {
+                    subscriptGetters[indexer] = indexer
+                    functions.append(FunctionSource(indexer, node, model))
+                    continue
+                }
+
+                guard let list = declaration.accessors else {
+                    continue
+                }
+
+                for accessor in list.accessors {
+                    // A protocol's subscript's setter, as a property's.
+                    if accessor.keyword.kind == SableKind.SetKeyword.raw, let requiredSetter = model.getRequirementAccessor(accessor) {
+                        subscriptSetters[indexer] = requiredSetter
+                        continue
+                    }
+
+                    let isModify = SyntaxFacts.isModifyAccessor(accessor.keyword)
+                    let isGet = accessor.keyword.kind == SableKind.GetKeyword.raw
+                    if !isGet && accessor.keyword.kind != SableKind.SetKeyword.raw && !isModify {
+                        continue
+                    }
+
+                    guard let function = isUnchecked(tree) ? model.getAccessorDeclaration(accessor) : model.getAccessorSymbol(accessor.node) else {
+                        continue
+                    }
+
+                    if isModify {
+                        subscriptModifies[indexer] = function
+                    } else if isGet {
+                        subscriptGetters[indexer] = function
+                    } else {
+                        subscriptSetters[indexer] = function
+                    }
+
+                    functions.append(FunctionSource(function, accessor.node, model))
+                }
+            }
+        }
+
+        addDerived(&functions)
+        addLazy(&functions)
+        addInheritedInitializers(&functions)
+        addGenerators(&functions)
+        checkBuiltins()
+
+        // Overloads: functions of one name in one container (counted once
+        // per pair, not by a scan per function — a large program has
+        // thousands). The container is compared by reference, as a symbol
+        // is itself: by its serial, 0 for none.
+        var sharing: Dictionary<Int, Dictionary<String, Int>> = [:]
+        for source in functions {
+            let container = source.symbol.containingSymbol?.serial ?? 0
+            var counts = sharing[container] ?? [:]
+            counts[source.symbol.name] = (counts[source.symbol.name] ?? 0) + 1
+            sharing[container] = counts
+        }
+
+        for source in functions {
+            let symbol = source.symbol
+            let overloaded = (sharing[symbol.containingSymbol?.serial ?? 0]?[symbol.name] ?? 0) > 1
+            names[symbol] = SilGen.mangle(symbol, overloaded)
+        }
+
+        // Overloads with the same parameter types differ in their labels,
+        // 'g(a:)' and 'g(b:)': only those get the labels in their names too.
+        // A pair that still shares a name is one the binder has reported.
+        var loweredSymbols: FunctionSymbol[>..] = []
+        var distinct = Set<FunctionSymbol>()
+        for source in functions {
+            if distinct.insert(source.symbol) {
+                loweredSymbols.append(source.symbol)
+            }
+        }
+
+        for clash in groupByName(loweredSymbols) {
+            if clash.count <= 1 {
+                continue
+            }
+
+            for symbol in clash {
+                var labels: String[>..] = []
+                for parameter in symbol.parameters {
+                    labels.append(SilGen.sanitise(parameter.label ?? parameter.name))
+                }
+
+                names[symbol] = names[symbol]! + "$by$" + labels.joined(separator: "$")
+            }
+        }
+
+        for clash in groupByName(loweredSymbols) {
+            if clash.count <= 1 {
+                continue
+            }
+
+            for i in 1..<clash.count {
+                names[clash[i]] = names[clash[i]]! + "$\(i)"
+            }
+        }
+
+        // Which classes something inherits from: their methods dispatch
+        // (and, compiled separately, those anything may: isInherited).
+        for tree in compilation.syntaxTrees {
+            var classes: NamedTypeSymbol[>..] = []
+            if takesInterface(tree) {
+                for declared in compilation.interfaceDeclarations(tree) {
+                    if let type = declared as? NamedTypeSymbol, type.typeKind == .Class {
+                        classes.append(type)
+                    }
+                }
+            } else {
+                for node in declarations(tree) {
+                    if ClassDeclarationSyntax.cast(node) != none, let type = compilation.getDeclaredSymbol(node) as? NamedTypeSymbol {
+                        classes.append(type)
+                    }
+                }
+            }
+
+            for type in classes {
+                guard let superclass = SilGen.superclassOf(type) else {
+                    continue
+                }
+
+                var ancestor: NamedTypeSymbol? = superclass
+                while let at = ancestor {
+                    _ = inherited.insert(at.originalDefinition)
+                    ancestor = SilGen.superclassOf(at)
+                }
+            }
+        }
+
+        // '@main' marks where a program starts; failing that, a function
+        // called main does. A library starts nowhere: a 'main' in it is an
+        // ordinary function.
+        var entry: FunctionSymbol? = none
+        if !library {
+            entry = entryOverride
+            if entry == none {
+                for source in functions {
+                    if source.symbol.functionKind == .Ordinary, let main = source.symbol.attribute("main"), !main.fromExtension {
+                        entry = source.symbol
+                        break
+                    }
+                }
+            }
+
+            if entry == none {
+                for source in functions {
+                    if source.symbol.name == "main" && source.symbol.containingSymbol is ModuleSymbol {
+                        entry = source.symbol
+                        break
+                    }
+                }
+            }
+        }
+
+        for function in functions {
+            declarationsBySymbol[function.symbol] = function
+        }
+
+        // Separately, the unit the program starts in sets up every global;
+        // another makes storage only for those its code names.
+        var all = unit == none || evaluation != none || library
+        if !all, let start = entry, let declared = declarationsBySymbol[start], let owner = unit {
+            all = owner.owns(declared.model.tree)
+        }
+
+        declareGlobals(all: all)
+        entrySymbol = entry
+
+        // Compile-time evaluation lowers what it runs, as it needs it.
+        if evaluation != none {
+            return
+        }
+
+        // What is not generic is lowered as it is; what is, once for each
+        // set of type arguments something calls it with.
+        for source in functions {
+            // A Sable.Core '@builtin' naming no builtin has the body each
+            // use is lowered to.
+            let symbol = source.symbol
+            let model = source.model
+            if SilGen.isGeneric(symbol) || SilGen.isCompilerWritten(symbol) {
+                continue
+            }
+
+            guard let name = names[symbol] else {
+                continue
+            }
+
+            // '@extern': C's function, declared in every unit that may call
+            // it; a variadic one for each call's types, where it is called.
+            if let foreign = symbol.foreignName {
+                if let last = symbol.parameters.last, last.isVariadic {
+                    continue
+                }
+
+                // A library's declared from its interface needs no file read
+                // for it: the syntax is only where a failure would be
+                // reported.
+                if let signature = signatureOf(symbol, source.syntaxOr(compilation.syntaxTrees[0].root), TypeSubstitution.empty) {
+                    silModule.foreign[name] = (symbol: foreign, type: signature)
+                }
+
+                continue
+            }
+
+            if let owner = unit, !owner.owns(model.tree) {
+                declareExternal(source, name)
+                continue
+            }
+
+            let syntax = source.syntax
+
+            guard let type = signatureOf(symbol, syntax, TypeSubstitution.empty) else {
+                continue
+            }
+
+            var isEntry = false
+            if let start = entry, start === symbol {
+                isEntry = true
+                silModule.entryPoint = name
+            }
+
+            // '@export': the name C calls it by.
+            if let export = symbol.exportName {
+                silModule.exports[name] = export
+            }
+
+            // Lowered when something reaches it, if ever.
+            if let demanded = onDemand, demanded(model.tree), !isEntry, symbol.exportName == none, !SilGen.dispatchesFrom(symbol) {
+                deferred[name] = (symbol: symbol, syntax: syntax, model: model, type: type)
+                continue
+            }
+
+            let before = silModule.functions.count
+            lowerBody(symbol, syntax, model, name, type, TypeSubstitution.empty)
+            if let info = silModule.unit {
+                // The function, its closures and an initialiser's two halves
+                // are this unit's alone; a thunk or a reflection function
+                // made on the way may be made by another unit too.
+                var i = before
+                while i < silModule.functions.count {
+                    let made = silModule.functions[i].name
+                    if made == name || made.hasPrefix(name + "$") && !made.hasSuffix("$thunk") {
+                        _ = info.owned.insert(made)
+                    }
+
+                    i += 1
+                }
+            }
+        }
+
+        // A library kept as an archive compiles each of its generic
+        // functions that can be compiled once, for the units linked with
+        // it to call rather than lower again (#297 stage 7).
+        if let owner = unit, owner.compilesGenerics, generics == .Unspecialised {
+            for source in functions {
+                let symbol = source.symbol
+                if !SilGen.isGeneric(symbol) || SilGen.isCompilerWritten(symbol) || symbol.foreignName != none || !owner.owns(source.model.tree)
+                    || declarationsBySymbol[symbol] == none || SilGen.insideBody(source.syntax) {
+                    continue
+                }
+
+                let syntax = source.syntax
+                if let shape = unspecialisedShape(symbol) {
+                    _ = unspecialisedInstance(symbol, shape, syntax)
+                } else if SilGen.hierarchiesOnce {
+                    prepare(symbol, syntax)
+                }
+            }
+        }
+
+        lowerReached()
+
+        // Separately, the globals are set up by the unit the program starts
+        // in. Their initial values may ask for instances nothing else did.
+        if unit == none || silModule.entryPoint != none || library {
+            lowerGlobalLifetimes()
+            lowerReached()
+        }
+
+        // The tables an instance of a generic type made at run time has:
+        // once the instances are all known.
+        templateTables()
+        lowerReached()
+
+        buildVTables()
+        SharedStorage.insertChecks(silModule)
+        RootChecker.check(silModule, sources, diagnosticBag, { before, source in
+            if let tree = self.treeOf(source) {
+                self.place(before, tree)
+            }
+        })
+
+        if let unitInfo = silModule.unit {
+            recordGenerics(unitInfo)
+            declareReferenced(unitInfo)
+            recordAbi(unitInfo)
+        }
+    }
+
+    /// The symbols grouped by their names, each group in the order its
+    /// first symbol came, as LINQ's GroupBy groups them.
+    fn groupByName(_ symbols: FunctionSymbol[>..]) -> FunctionSymbol[>..][>..] {
+        var groups: FunctionSymbol[>..][>..] = []
+        var byName: Dictionary<String, Int> = [:]
+        for symbol in symbols {
+            let name = names[symbol]!
+            if let at = byName[name] {
+                groups[at].append(symbol)
+            } else {
+                byName[name] = groups.count
+                groups.append([symbol])
+            }
+        }
+
+        return groups
+    }
+
+    /// For a library's unit, the generic functions of its files it compiled
+    /// once: each defined here for every unit linked with it, and recorded
+    /// for its interface (SilUnitInfo.generics).
+    /// A function a library keeps copied for each type because it works on
+    /// vectors of them, whose layout is the point: made here for every
+    /// type there is one of, each SIMD scalar, as no other type can be
+    /// given to it (SilUnitInfo.prepared).
+    fn prepare(_ symbol: FunctionSymbol, _ at: SyntaxNode) {
+        let parameters = SilGen.typeParametersOf(symbol)
+        guard symbol.hasBody, let info = silModule.unit, parameters.count == 1, !parameters[0].isValue else {
+            return
+        }
+
+        let parameter = parameters[0]
+        var found: NamedTypeSymbol? = none
+        for constraint in parameter.constraints {
+            for part in CompositionTypeSymbol.partsOf(constraint) {
+                if found == none, let named = part as? NamedTypeSymbol, named.name == "SIMDScalar", let owner = named.containingSymbol as? ModuleSymbol,
+                    owner.name == "Sable.Core" {
+                    found = named
+                }
+            }
+        }
+
+        guard let scalar = found else {
+            return
+        }
+
+        for conformer in conformingTypes(scalar) {
+            var meets = true
+            for constraint in parameter.constraints {
+                for part in CompositionTypeSymbol.partsOf(constraint) {
+                    if !Conversions.satisfies(conformer, part) {
+                        meets = false
+                    }
+                }
+            }
+
+            if meets, let made = instance(symbol, TypeSubstitution([parameter: conformer as TypeSymbol]), at) {
+                _ = info.prepared.insert(made.name)
+                _ = info.owned.insert(made.name)
+            }
+        }
+    }
+
+    fn recordGenerics(_ info: SilUnitInfo) {
+        guard let owner = unit, owner.compilesGenerics else {
+            return
+        }
+
+        for (name, generic) in unspecialised {
+            let symbol = generic.symbol
+            guard let baseName = names[symbol], name == baseName + "$generic", let declared = declarationsBySymbol[symbol], owner.owns(declared.model.tree),
+                let function = silModule.find(name) else {
+                continue
+            }
+
+            _ = info.owned.insert(name)
+            info.generics[baseName] = describesValues(symbol)
+            if debugDescribesValues(symbol) {
+                _ = info.debugDescribing.insert(baseName)
+            }
+
+            if SilGen.isInlinable(symbol, function) {
+                _ = info.inlinable.insert(baseName)
+            }
+        }
+
+        // A copy is made whole or not at all: what an inlinable function
+        // calls of the generic code compiled once — directly, or through a
+        // closure or a thunk of its — is inlinable too, whatever its size.
+        let pendingNames = Stack<String>()
+        for name in info.inlinable {
+            pendingNames.push(name + "$generic")
+        }
+
+        var seen = Set<String>()
+        while let name = pendingNames.pop() {
+            guard seen.insert(name), let function = silModule.find(name) else {
+                continue
+            }
+
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    guard let reference = instruction as? FunctionRefInst else {
+                        continue
+                    }
+
+                    let callee = reference.function
+                    if callee.hasSuffix("$generic") {
+                        let base = String(callee.dropLast("$generic".count))
+                        if info.generics[base] != none {
+                            _ = info.inlinable.insert(base)
+                            pendingNames.push(callee)
+                            continue
+                        }
+                    }
+
+                    if !info.owned.contains(callee) {
+                        pendingNames.push(callee)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The signature of a function another unit defines, or none when there
+    /// is none to call.
+    fn external(_ name: String) -> FunctionType? {
+        if let known = externalTypes[name] {
+            return known
+        }
+
+        // Not declared yet, perhaps: main may ask for a library function
+        // before the library's declarations are gone through.
+        guard let signature = externalSignatures[name] else {
+            return none
+        }
+
+        let type = signature()
+        externalTypes[name] = type
+        return type
+    }
+
+    /// A function another unit lowers, declared here as that unit will
+    /// define it — with the side effects lowering it would have had on the
+    /// types (a deinit), so that every unit lays them out alike.
+    fn declareExternal(_ source: FunctionSource, _ name: String) {
+        let symbol = source.symbol
+
+        // LowerBody makes nothing of a declaration without a body, nor of
+        // one the compiler writes none for. Of a file taken from an
+        // interface, which is not bound, only what the interface says is
+        // asked.
+        if !symbol.hasBody {
+            let written = compilation.isFromInterface(source.model.tree)
+                ? compilation.getDerivation(symbol) != none || compilation.inheritedInitializers[symbol] != none
+                : compilation.getDerivedBody(symbol) != none || compilation.getWrittenBody(symbol) != none
+                || compilation.getInheritedInitializerBody(symbol) != none
+            if !written {
+                return
+            }
+        }
+
+        // As the first loop would: no signature, nothing lowered.
+        let at = source.syntaxOr(compilation.syntaxTrees[0].root)
+        externalSignatures[name] = [unowned self] { self.signatureOf(symbol, at, TypeSubstitution.empty) }
+
+        // A class's initialiser is two functions: the allocator, and the
+        // half that initialises.
+        if symbol.functionKind == .Initializer {
+            externalSignatures[SilGen.initializerName(name)] = [unowned self] {
+                guard let allocator = self.external(name), allocator.result is ClassType else {
+                    return none
+                }
+
+                return SilGen.initializerType(allocator)
+            }
+        }
+
+        if symbol.functionKind == .Deinitializer && external(name) != none {
+            let owner = lower(SilGen.selfType(symbol, TypeSubstitution.empty))
+            if let classType = owner as? ClassType {
+                classType.deinitFunction = name
+            } else if let structType = owner as? StructType {
+                structType.deinitFunction = name
+            }
+        }
+    }
+
+    /// Records the signature of every function of another unit this one
+    /// refers to — by a call, a reference, a vtable or a deinit — for the
+    /// verifier and the code generator.
+    fn declareReferenced(_ info: SilUnitInfo) {
+        var referenced: String[>..] = []
+        var seen = Set<String>()
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let reference = instruction as? FunctionRefInst, seen.insert(reference.function) {
+                        referenced.append(reference.function)
+                    }
+                }
+            }
+        }
+
+        for (type, _) in classes {
+            for method in type.vTable {
+                if seen.insert(method.function) {
+                    referenced.append(method.function)
+                }
+            }
+
+            if let deinitName = type.deinitFunction, seen.insert(deinitName) {
+                referenced.append(deinitName)
+            }
+        }
+
+        for type in silModule.types {
+            if let structType = type as? StructType, let deinitName = structType.deinitFunction, seen.insert(deinitName) {
+                referenced.append(deinitName)
+            }
+        }
+
+        // A table's witnesses, which the specialisation pass calls
+        // directly: a library's generic code compiled once among them (#297
+        // stage 7).
+        for table in silModule.witnessTables {
+            for entry in table.entries {
+                if let function = entry.function, seen.insert(function) {
+                    referenced.append(function)
+                }
+            }
+        }
+
+        for name in referenced {
+            if silModule.find(name) == none, let type = external(name) {
+                info.external[name] = type
+            }
+        }
+    }
+
+    /// What this unit took the program's classes and structs to be: every
+    /// unit must agree.
+    fn recordAbi(_ info: SilUnitInfo) {
+        for (type, _) in classes {
+            var vtable: String[>..] = []
+            for method in type.vTable {
+                vtable.append("\(method.method)=\(method.function)")
+            }
+
+            info.abi["class " + type.name] = "super=\(type.superclass?.name ?? "") deinit=\(type.deinitFunction ?? "") fields=\(SilGen.abiFields(type.fields)) vtable=\(vtable.joined(separator: ","))"
+        }
+
+        // A struct's fields come from its declaration, which every unit
+        // sees; its deinit is what lowering decides.
+        for type in silModule.types {
+            if let structType = type as? StructType, let deinitName = structType.deinitFunction {
+                info.abi["struct " + structType.name] = "deinit=\(deinitName) fields=\(SilGen.abiFields(structType.fields))"
+            }
+        }
+    }
+
+    static fn abiFields(_ fields: (name: String, type: SilType)[>..]) -> String {
+        var written: String[>..] = []
+        for field in fields {
+            written.append("\(field.name):\(field.type.description)")
+        }
+
+        return written.joined(separator: ",")
+    }
+}

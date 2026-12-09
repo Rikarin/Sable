@@ -1,0 +1,188 @@
+//@ env: SABLE_VERIFY_PASSES=1
+//@ run: interpret
+//@ check: clean
+// Untyped throws, union throws, rethrows and function conversions that add
+// a throw: lowered, verified after the passes, and run, nothing leaked
+// (ErrorLoweringTests; the C# tests also printed the SIL and parsed it back,
+// which no command does). Each test its own functions, each line labelled
+// with the call:
+// - An error no catch matches leaves the do: outer 5, -1, -300.
+// - Bare throws boxes the error and a catch unboxes it: classifyBare 10, -1,
+//   -30, 201.
+// - A union error carries whichever was thrown: classifyUnion 14, -1, 1000.
+// - Rethrows calls need no handler when their argument cannot throw: quiet
+//   42, loud 6, -1.
+// - An inline catch block runs every statement before its value (its
+//   locals released and its defer run after the value is computed):
+//   recover 300, 1511.
+// - A function is converted to one that throws more: plain 8, typed 9, -2.
+// - Enums compare by case: same true, false; rem 1.5, -1.5.
+// - A closure throws the error its header names (#273): measure 33, -1.
+module M
+union IoError { NotFound(path: Int), Denied }
+union NetError { Down(code: Int) }
+
+fn read(_ n: Int) throws(IoError) -> Int {
+    if n == 0 { throw IoError.Denied }
+    if n < 0 { throw IoError.NotFound(path: n) }
+    return n
+}
+
+fn fetch(_ n: Int) throws(NetError) -> Int {
+    if n > 100 { throw NetError.Down(code: n) }
+    return n
+}
+
+fn partial(_ n: Int) throws(IoError) -> Int {
+    do {
+        return try read(n)
+    } catch .Denied {
+        return -1
+    }
+}
+
+fn outer(_ n: Int) -> Int {
+    do {
+        return try partial(n)
+    } catch .NotFound(let p) {
+        return p * 100
+    } catch .Denied {
+        return -2
+    }
+}
+
+fn bare(_ n: Int) throws -> Int {
+    return try read(n) + fetch(n)
+}
+
+fn classifyBare(_ n: Int) -> Int {
+    do {
+        return try bare(n)
+    } catch let e as IoError {
+        match e {
+            case .NotFound(let p): return p * 10
+            case .Denied: return -1
+        }
+    } catch let e as NetError {
+        match e {
+            case .Down(let code): return code + 1
+        }
+    } catch {
+        return -99
+    }
+}
+
+fn both(_ n: Int) throws(IoError | NetError) -> Int {
+    return try read(n) + fetch(n)
+}
+
+fn classifyUnion(_ n: Int) -> Int {
+    do {
+        return try both(n)
+    } catch let e as NetError {
+        return 1000
+    } catch {
+        return -1
+    }
+}
+
+fn twice(_ body: () throws(IoError) -> Int) rethrows -> Int {
+    return try body() + body()
+}
+
+fn quiet() -> Int {
+    return twice(() => 21)
+}
+
+fn loud(_ n: Int) -> Int {
+    return try twice(() => { return try read(n) }) catch { -1 }
+}
+
+class Box {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+fn recover(_ n: Int) -> Int {
+    var steps = 0
+    let v = try read(n) catch {
+        steps += 10
+        let b = Box(steps)
+        defer { steps += 1 }
+        b.n + 5
+    }
+    return v * 100 + steps
+}
+
+fn apply(_ f: (Int) throws -> Int, _ x: Int) throws -> Int {
+    return try f(x)
+}
+
+fn plain(_ x: Int) -> Int {
+    return try! apply((y: Int) => y * 2, x)
+}
+
+fn typed(_ x: Int) -> Int {
+    do {
+        return try apply((y: Int) => { return try read(y) }, x)
+    } catch let e as IoError {
+        return -2
+    } catch {
+        return -3
+    }
+}
+
+enum Kind { Number, Plus, End }
+
+fn same(_ a: Int, _ b: Int) -> Bool {
+    let kinds = [Kind.Number, Kind.Plus, Kind.End]
+    return kinds[a] == kinds[b]
+}
+
+fn rem(_ a: F64, _ b: F64) -> F64 { return a % b }
+
+union ParseError: Error { Empty }
+
+fn applyTyped<E: Error>(_ s: String, _ f: (String) throws(E) -> Int) throws(E) -> Int {
+    return try f(s)
+}
+
+fn measure(_ s: String) -> Int {
+    let parse = { (s: String) throws(ParseError) -> Int in
+        if s.isEmpty { throw ParseError.Empty }
+        return s.count
+    }
+    let arrow = (s: String) throws(ParseError) -> Int => try parse(s) * 10
+    do {
+        return try applyTyped(s, parse) + arrow(s)
+    } catch {
+        return -1
+    }
+}
+
+fn main() {
+    print("outer(5) = \(outer(5))")
+    print("outer(0) = \(outer(0))")
+    print("outer(-3) = \(outer(-3))")
+    print("classifyBare(5) = \(classifyBare(5))")
+    print("classifyBare(0) = \(classifyBare(0))")
+    print("classifyBare(-3) = \(classifyBare(-3))")
+    print("classifyBare(200) = \(classifyBare(200))")
+    print("classifyUnion(7) = \(classifyUnion(7))")
+    print("classifyUnion(0) = \(classifyUnion(0))")
+    print("classifyUnion(500) = \(classifyUnion(500))")
+    print("quiet() = \(quiet())")
+    print("loud(3) = \(loud(3))")
+    print("loud(0) = \(loud(0))")
+    print("recover(3) = \(recover(3))")
+    print("recover(0) = \(recover(0))")
+    print("plain(4) = \(plain(4))")
+    print("typed(9) = \(typed(9))")
+    print("typed(0) = \(typed(0))")
+    print("same(1, 1) = \(same(1, 1))")
+    print("same(0, 2) = \(same(0, 2))")
+    print("rem(7.5, 2.0) = \(rem(7.5, 2.0))")
+    print("rem(-7.5, 2.0) = \(rem(-7.5, 2.0))")
+    print("measure(\"abc\") = \(measure("abc"))")
+    print("measure(\"\") = \(measure(""))")
+}

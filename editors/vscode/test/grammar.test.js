@@ -137,13 +137,14 @@ async function main() {
     }
   }
 
-  // Every source file in the repository ends where it began: at the top level.
+  // Every source file in the repository ends where it began: at the top
+  // level. Test inputs (negative, corpus, fuzz, tests/compiler) may not.
   const repository = path.join(root, "..", "..");
   let files = 0;
   for (const file of walk(repository)) {
     const { stack } = tokenise(grammar, fs.readFileSync(file, "utf8"));
     files++;
-    if (stack.depth > 1 && !/negative|corpus|fuzz/.test(file)) {
+    if (stack.depth > 1 && !/negative|corpus|fuzz|tests[\\/]compiler[\\/]/.test(file)) {
       failures++;
       console.error(`FAIL  ${path.relative(repository, file)} ends inside a construct (depth ${stack.depth})`);
     }

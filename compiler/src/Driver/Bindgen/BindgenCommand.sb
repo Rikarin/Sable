@@ -1,0 +1,193 @@
+module Main
+
+// src/Sable.Driver/Commands/BindgenCommand.cs: 'sable bindgen <header.h>',
+// Sable declarations for a C header (Bindgen.sb), and with '--cpp' for C++
+// headers, with the C++ shim they call through (CppBindgen.sb).
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+
+struct BindgenCommand {
+    static var usage: String => Commands.find("bindgen")!.usage
+
+    static fn run(_ arguments: String[>..]) -> Int {
+        var header: String? = none
+        var output: String? = none
+        var moduleName: String? = none
+        var shim: String? = none
+        var cpp = false
+        var objc = false
+        var internalOnly = false
+        var dynamic: String? = none
+        var bindFrom: String[>..] = []
+        var imports: BindgenImport[>..] = []
+        var headers: String[>..] = []
+        var bind: String[>..] = []
+        var clang: String[>..] = []
+        var i = 0
+        while i < arguments.count {
+            let argument = arguments[i]
+            let hasValue = i + 1 < arguments.count
+            if argument == "--" {
+                for j in (i + 1)..<arguments.count {
+                    clang.append(arguments[j])
+                }
+
+                break
+            } else if argument == "-o" && hasValue {
+                i += 1
+                output = arguments[i]
+            } else if argument == "--module" && hasValue {
+                i += 1
+                moduleName = arguments[i]
+            } else if argument == "--cpp" {
+                cpp = true
+            } else if argument == "--objc" {
+                objc = true
+            } else if argument == "--internal" {
+                internalOnly = true
+            } else if argument == "--dynamic" && hasValue {
+                i += 1
+                dynamic = arguments[i]
+            } else if argument == "--bind-from" && hasValue {
+                i += 1
+                bindFrom.append(arguments[i])
+            } else if argument == "--import" && hasValue {
+                // '<Module>=<dir>', each side not empty.
+                i += 1
+                let given = arguments[i]
+                guard let equals = given.firstIndex(of: "="), equals.utf8Offset > 0, equals.utf8Offset + 1 < given.utf8Count else {
+                    return BindgenCommand.badUsage()
+                }
+
+                imports.append(BindgenImport(importedModule: given.slice(from: 0, to: equals.utf8Offset), directory: given.slice(from: equals.utf8Offset + 1, to: given.utf8Count)))
+            } else if argument == "--shim" && hasValue {
+                i += 1
+                shim = arguments[i]
+            } else if argument == "--bind" && hasValue {
+                i += 1
+                for part in arguments[i].split(separator: ',') {
+                    let name = part.trimmed()
+                    if !name.isEmpty {
+                        bind.append(name)
+                    }
+                }
+            } else {
+                if argument.hasPrefix("-") {
+                    return BindgenCommand.badUsage()
+                }
+
+                headers.append(argument)
+                if header == none {
+                    header = argument
+                }
+            }
+
+            i += 1
+        }
+
+        if cpp {
+            if headers.isEmpty || objc || internalOnly || dynamic != none || !bindFrom.isEmpty || !imports.isEmpty {
+                return BindgenCommand.badUsage()
+            }
+
+            return BindgenCommand.runCpp(headers, output, shim, moduleName, bind, clang)
+        }
+
+        if header == none || shim != none || !bind.isEmpty {
+            return BindgenCommand.badUsage()
+        }
+
+        let options = BindgenOptions(bindFrom: bindFrom, imports: imports, dynamic: dynamic, internalOnly: internalOnly)
+        var text = ""
+        do {
+            text = try Bindgen.generate(headers, moduleName ?? Bindgen.moduleNameFor(headers[headers.count - 1]), clang, objc: objc, options)
+        } catch {
+            BindgenCommand.errorLine("error: \(error.message)")
+            return 1
+        }
+
+        if let path = output {
+            if (try? File.write(path, text)) == none {
+                BindgenCommand.errorLine("error: cannot write '\(path)'")
+                return 1
+            }
+
+            BindgenCommand.errorLine("       Wrote \(path)")
+        } else {
+            Lines.write(text)
+        }
+
+        return 0
+    }
+
+    /// '--cpp': the module and its shim (CppBindgen).
+    static fn runCpp(_ headers: String[>..], _ output: String?, _ given: String?, _ moduleName: String?, _ bind: String[>..], _ clang: String[>..]) -> Int {
+        var shim = given
+        if shim == none, let path = output {
+            shim = BindgenCommand.changeExtension(path, ".cpp")
+        }
+
+        var bindings = CppBindings(sable: "", shim: "")
+        do {
+            bindings = try CppBindgen.generate(headers, moduleName ?? Bindgen.moduleNameFor(headers[headers.count - 1]), bind, shim, clang)
+        } catch {
+            BindgenCommand.errorLine("error: \(error.message)")
+            return 1
+        }
+
+        if let path = output {
+            if (try? File.write(path, bindings.sable)) == none {
+                BindgenCommand.errorLine("error: cannot write '\(path)'")
+                return 1
+            }
+
+            BindgenCommand.errorLine("       Wrote \(path)")
+        } else {
+            Lines.write(bindings.sable)
+        }
+
+        if let path = shim {
+            if (try? File.write(path, bindings.shim)) == none {
+                BindgenCommand.errorLine("error: cannot write '\(path)'")
+                return 1
+            }
+
+            BindgenCommand.errorLine("       Wrote \(path)")
+        }
+
+        return 0
+    }
+
+    /// The path with its extension the one given, as .NET's Path.ChangeExtension makes it.
+    static fn changeExtension(_ path: String, _ newExtension: String) -> String {
+        let bytes = path.utf8Bytes()
+        var i = bytes.count - 1
+        while i >= 0 {
+            let b = bytes[i]
+            if b == 0x2E {
+                return path.slice(from: 0, to: i) + newExtension
+            }
+
+            if b == 0x2F || b == 0x5C || (b == 0x3A && NativeTarget.host.platform == .Windows) {
+                break
+            }
+
+            i -= 1
+        }
+
+        return path + newExtension
+    }
+
+    static fn badUsage() -> Int {
+        BindgenCommand.errorLine(BindgenCommand.usage)
+        return 2
+    }
+
+    /// A line on standard error, as .NET's Console.Error.WriteLine ends it:
+    /// '\r\n' on Windows.
+    static fn errorLine(_ text: String) {
+        Lines.error(text)
+    }
+}

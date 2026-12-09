@@ -1,0 +1,418 @@
+//@ env: SABLE_VERIFY_PASSES=1
+// Real Sable programs, lowered to SIL, verified after every pass and run, so
+// that a test checks what the lowered code computes, not only what it looks
+// like (LoweringTests). The C# tests also printed the SIL, parsed it back and
+// printed it again, insisting on the same text: no command does that yet.
+//=== values
+//@ run: interpret
+//@ check: clean
+// What each program of LoweringTests computes, once lowered and promoted
+// (the Default passes), a line each, labelled with the call the C# test made.
+// values-sil, the same program's SIL (the Default passes):
+// - AnObjectInTheFrameThatNothingCopiesIsDestroyedUncounted: '[uncounted]'
+//   (a 'destroy_addr [uncounted]' of the Pair in M.twicePair).
+// - OverloadsGetDistinctNames: M.twice$Int and M.twice$F64.
+// - TheTextOfASmallFunction: M.max, a 'cmp_gt_Int', a 'cond_br' to bb1 and
+//   bb2, each 'br bb3' with its operand, 'br bb4(%3)', 'return %4'.
+// - ANestedTypesNameStartsWithItsModule: the type M.Outer.Inner, no
+//   Outer.Inner, the function M.Outer.Inner.doubled, the type
+//   Sable.Core.String.Index, no function named 'String.*'.
+// - PackedAndAlignedStructsCarryTheirLayout: 'sil_struct M.Header @packed
+//   { tag: $U8, length: $U32 }', 'sil_struct M.Word @packed @align(4) { a:
+//   $U8, b: $U16 }', 'sil_struct M.Vec @align(16) { x: $F32, y: $F32 }'.
+// - LocalTypesOfTheSameNameInFunctionsOfTheSameNameAreTwo: the types
+//   M.tally$Int.Seen and M.tally$String.Seen.
+module M
+
+// AnObjectInTheFrameThatNothingCopiesIsDestroyedUncounted (#188): 6.
+class Pair {
+    var a: Int
+    init(_ a: Int) {
+        self.a = a
+    }
+}
+
+fn twicePair(_ x: Int) -> Int {
+    let p = Pair(x)
+    return p.a * 2
+}
+
+// AddsTwoNumbers: 5.
+fn add(_ a: Int, _ b: Int) -> Int { return a + b }
+
+// RecursionComputesFibonacci: 6765.
+fn fib(_ n: Int) -> Int {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+// ANestedTypesNameStartsWithItsModule (#267): 9.
+struct Outer {
+    struct Inner {
+        let x: Int
+        fn doubled() -> Int { return x * 2 }
+    }
+}
+fn nested() -> Int {
+    return Outer.Inner(x: 4).doubled() + String.Index(utf8Offset: 1).utf8Offset
+}
+
+// ALoopComputesTheGreatestCommonDivisor: 6, 1.
+fn gcd(_ a: Int, _ b: Int) -> Int {
+    var x = a
+    var y = b
+    while y != 0 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    return x
+}
+
+// AnEnumComparedInAnElseIfReadsBackOncePromoted: 6.
+enum Side {
+    Automatic
+    Left
+    Center
+    Right
+}
+
+fn before(_ chosen: Side, _ numeric: Bool, _ missing: Int) -> Int {
+    let side = chosen == .Automatic ? (numeric ? Side.Right : Side.Left) : chosen
+    var count = 0
+    if side == .Right {
+        count = missing
+    } else if side == .Center {
+        count = missing / 2
+    }
+    return count
+}
+
+// CompoundAssignmentAndRepeat: 2432902008176640000.
+fn factorialByRepeat(_ n: Int) -> Int {
+    var result = 1
+    var i = 1
+    repeat {
+        result *= i
+        i += 1
+    } while i <= n
+    return result
+}
+
+// AnIfLetOfAStructRoundTripsOncePromoted: lowered and verified (the C#
+// asserted no value; 2 and -1 here).
+struct Couple { let first: Int, let second: Int }
+fn pick(_ p: Couple?) -> Int {
+    if let found = p {
+        return found.second
+    }
+    return -1
+}
+
+// CoalescingAssignmentStoresAnOptional: 'x ??= 5' computes 'x ?? 5', an
+// Int, and stores it back as an Int?: 5, 3.
+fn fill(_ start: Int, _ empty: Bool) -> Int {
+    var x: Int? = start
+    if empty { x = none }
+    x ??= 5
+    return x ?? 0
+}
+
+// FloatingPointArithmetic: 2.5.
+fn mean(_ a: F64, _ b: F64) -> F64 {
+    let two: F64 = 2
+    return (a + b) / two
+}
+
+// ShortCircuitingSkipsTheRightSide: with n = 0 the right side would divide
+// by zero; '&&' must not run it: false, true.
+fn safe(_ n: Int) -> Bool {
+    return n != 0 && 10 / n > 1
+}
+
+// OrAndNotAsValues: true, false, true.
+fn either(_ a: Bool, _ b: Bool) -> Bool { return !(a || b) || (a && b) }
+
+// GuardReturnsEarly: 0, 1, -1.
+fn sign(_ n: Int) -> Int {
+    guard n != 0 else { return 0 }
+    return n > 0 ? 1 : -1
+}
+
+// ElseIfChains: 4, 3, 0.
+fn grade(_ score: Int) -> Int {
+    if score >= 90 {
+        return 4
+    } else if score >= 80 {
+        return 3
+    } else if score >= 70 {
+        return 2
+    }
+    return 0
+}
+
+// ALabelledBreakLeavesTheOuterLoop: the first pair (i, j) with i * j ==
+// target, encoded as i * 100 + j. (3, 8) comes first; without the labelled
+// break the outer loop would go on and overwrite it with (4, 6), giving
+// 406: 308, 0.
+fn find(_ target: Int) -> Int {
+    var found = 0
+    var i = 1
+    outer: while i < 10 {
+        var j = 1
+        while j < 10 {
+            if i * j == target {
+                found = i * 100 + j
+                break outer
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return found
+}
+
+// ContinueSkipsToTheNextIteration: 25.
+fn sumOdd(_ n: Int) -> Int {
+    var sum = 0
+    var i = 0
+    while i < n {
+        i += 1
+        if i % 2 == 0 { continue }
+        sum += i
+    }
+    return sum
+}
+
+// CollatzStepsAcrossFunctions: 111.
+fn next(_ n: Int) -> Int {
+    return n % 2 == 0 ? n / 2 : 3 * n + 1
+}
+
+fn steps(_ start: Int) -> Int {
+    var n = start
+    var count = 0
+    while n != 1 {
+        n = next(n)
+        count += 1
+    }
+    return count
+}
+
+// AFunctionReturningNothing: nothing(1) returns, caller() is 7.
+fn nothing(_ n: Int) {
+    var x = n
+    x += 1
+}
+fn caller() -> Int {
+    nothing(1)
+    return 7
+}
+
+// WhatAFunctionReturningNothingGivesIsAValue: found by the compiler fuzzer
+// (SABLE_FUZZ_SEED=429585833), binding what a function returning nothing
+// gives back stored a value defined nowhere: 3.
+fn nothingAtAll() {}
+fn callerOfNothing() -> Int {
+    let bound = nothingAtAll()
+    let pair = (nothingAtAll(), 1)
+    let list = [nothingAtAll(), nothingAtAll()]
+    let chosen = if pair.1 > 0 { nothingAtAll() } else { nothingAtAll() }
+    let later = { nothingAtAll() }
+    let called = later()
+    let kept = { bound }
+    let again = kept()
+    return pair.1 + list.count
+}
+
+// OverloadsGetDistinctNames: 4, 3.0.
+fn twice(_ n: Int) -> Int { return n * 2 }
+fn twice(_ x: F64) -> F64 { return x + x }
+
+// TheTextOfASmallFunction: 4.
+fn max(_ a: Int, _ b: Int) -> Int { return a > b ? a : b }
+
+// PackedAndAlignedStructsCarryTheirLayout: '@packed' and '@align(n)' are
+// flags of the SIL struct, of no matter to what the interpreter computes: 13.
+@packed struct Header { var tag: U8, var length: U32 }
+@packed @align(4) struct Word { var a: U8, var b: U16 }
+@align(16) struct Vec { var x: F32, var y: F32 }
+fn packedSum() -> Int {
+    var h = Header(tag: 1, length: 2)
+    h.length += 3
+    let v = Vec(x: 1.0, y: 2.0)
+    let w = Word(a: 4, b: 5)
+    return Int(h.tag) + Int(h.length) + Int(v.y) + Int(w.b)
+}
+
+// AnOperatorTakingAReferenceIsPassedTheOperandsAddress: 7, -5, true, false,
+// true, false (and addParameters, lowered and verified: 3).
+struct Money {
+    var cents: Int
+    operator + (a: Money, b: Money&) -> Money {
+        return Money { cents: a.cents + b.cents }
+    }
+    operator < (a: Money&, b: Money) -> Bool {
+        return a.cents < b.cents
+    }
+    prefix operator - (m: Money&) -> Money {
+        return Money { cents: 0 - m.cents }
+    }
+}
+fn addMoney(_ x: Int, _ y: Int) -> Int {
+    let a = Money { cents: x }
+    let b = Money { cents: y }
+    return (a + b).cents
+}
+fn addParameters(_ a: Money, _ b: Money) -> Money {
+    return a + b
+}
+fn negate(_ x: Int) -> Int {
+    let m = Money { cents: x }
+    return (-m).cents
+}
+fn greater(_ x: Int, _ y: Int) -> Bool {
+    let a = Money { cents: x }
+    let b = Money { cents: y }
+    return a > b
+}
+fn atMost(_ x: Int, _ y: Int) -> Bool {
+    let a = Money { cents: x }
+    let b = Money { cents: y }
+    return a <= b
+}
+
+// AnInitialiserThatLeavesOutSuperInitHasTheImplicitOneCalled: the
+// superclass's fields are given their initial values, a String's among
+// them, which the verifier insists is stored before the object is used: 10.
+open class Labelled {
+    var label: String = "x"
+    var weight: Int = 7
+}
+class Counted: Labelled {
+    var count: Int
+    init(count: Int) { self.count = count }
+}
+fn weigh(_ n: Int) -> Int {
+    let c = Counted(count: n)
+    return c.weight + c.count
+}
+
+// LocalTypesOfTheSameNameInFunctionsOfTheSameNameAreTwo (#406), module C's
+// part: a 'Seen' in each of two overloads is a type of its own, and each
+// reads its own's fields: 36.
+fn tally(_ n: Int) -> Int {
+    struct Seen { var count: Int = 0 }
+    var seen = Seen()
+    seen.count += n
+    return seen.count
+}
+fn tally(_ s: String) -> Int {
+    struct Seen { var text: String = "", var more: Int = 4 }
+    var seen = Seen()
+    seen.text += s
+    return seen.text.count + seen.more
+}
+fn both() -> Int => tally(3) * 10 + tally("xy")
+
+fn main() {
+    print("twicePair(3) = \(twicePair(3))")
+    print("add(2, 3) = \(add(2, 3))")
+    print("fib(20) = \(fib(20))")
+    print("nested() = \(nested())")
+    print("gcd(48, 18) = \(gcd(48, 18))")
+    print("gcd(17, 5) = \(gcd(17, 5))")
+    print("before(.Automatic, true, 6) = \(before(.Automatic, true, 6))")
+    print("factorialByRepeat(20) = \(factorialByRepeat(20))")
+    print("pick(Couple(1, 2)) = \(pick(Couple { first: 1, second: 2 }))")
+    print("pick(none) = \(pick(none))")
+    print("fill(3, true) = \(fill(3, true))")
+    print("fill(3, false) = \(fill(3, false))")
+    print("mean(2.0, 3.0) = \(mean(2.0, 3.0))")
+    print("safe(0) = \(safe(0))")
+    print("safe(2) = \(safe(2))")
+    print("either(false, false) = \(either(false, false))")
+    print("either(true, false) = \(either(true, false))")
+    print("either(true, true) = \(either(true, true))")
+    print("sign(0) = \(sign(0))")
+    print("sign(7) = \(sign(7))")
+    print("sign(-7) = \(sign(-7))")
+    print("grade(95) = \(grade(95))")
+    print("grade(85) = \(grade(85))")
+    print("grade(10) = \(grade(10))")
+    print("find(24) = \(find(24))")
+    print("find(97) = \(find(97))")
+    print("sumOdd(10) = \(sumOdd(10))")
+    print("steps(27) = \(steps(27))")
+    nothing(1)
+    print("nothing(1) returned")
+    print("caller() = \(caller())")
+    print("callerOfNothing() = \(callerOfNothing())")
+    print("twice(2) = \(twice(2))")
+    print("twice(1.5) = \(twice(1.5))")
+    print("max(3, 4) = \(max(3, 4))")
+    print("packedSum() = \(packedSum())")
+    print("addMoney(3, 4) = \(addMoney(3, 4))")
+    print("addParameters(1, 2) = \(addParameters(Money { cents: 1 }, Money { cents: 2 }).cents)")
+    print("negate(5) = \(negate(5))")
+    print("greater(4, 3) = \(greater(4, 3))")
+    print("greater(3, 4) = \(greater(3, 4))")
+    print("atMost(3, 3) = \(atMost(3, 3))")
+    print("atMost(4, 3) = \(atMost(4, 3))")
+    print("weigh(3) = \(weigh(3))")
+    print("both() = \(both())")
+}
+//=== values-sil
+//@ source: values
+//@ run: dump sil
+//@ view: sil sil:M.twicePair sil:M.twice$* sil:M.max M.Outer.Inner Outer.Inner sil:M.Outer.Inner.doubled Sable.Core.String.Index sil:String.* M.Header M.Word M.Vec sil_struct:M.tally*
+//@ check: clean
+//=== integer-overflow-traps
+//@ run: interpret
+// IntegerOverflowTraps: factorial(21) traps, 'integer overflow'.
+module M
+fn factorial(_ n: Int) -> Int {
+    if n <= 1 { return 1 }
+    return n * factorial(n - 1)
+}
+fn main() {
+    print(factorial(21))
+}
+//=== division-by-zero-traps
+//@ run: interpret
+// DivisionByZeroTraps: divide(1, 0) traps, 'division by zero'.
+module M
+fn divide(_ a: Int, _ b: Int) -> Int { return a / b }
+fn main() {
+    print(divide(1, 0))
+}
+//=== an-unsupported-construct-is-reported-by-name
+//@ run: dump sil
+//@ view: claims
+// AnUnsupportedConstructIsReportedByName: S7000 (ERR_NotLoweredYet), whose
+// message names 'Point'. The C# lowered the module whole, with no entry
+// point, and had one; here main must call 'origin' for it to be lowered, and
+// the call is reported too. (The C# also verified the SIL lowered despite
+// it: a command prints no SIL once lowering reports an error.)
+module M
+@noncopy struct Token { var id: Int }
+struct Point { var x: Token[4] }
+fn origin(_ p: Point) -> Int { return 0 }   //! S7000 Point
+fn main() {
+    print(origin(Point { x: [Token { id: 1 }, Token { id: 2 }, Token { id: 3 }, Token { id: 4 }] }))   //! S7000 Point
+}
+//=== a-function-that-cannot-be-lowered-still-verifies
+//@ run: dump sil
+//@ view: claims
+// AFunctionThatCannotBeLoweredStillVerifies: S7000 (ERR_NotLoweredYet).
+// (The C# also verified the SIL lowered despite it: a command prints no SIL
+// once lowering reports an error.)
+module M
+@noncopy struct Token { var id: Int }
+fn label(_ n: Int) -> Int {
+    let tokens: Token[2] = [Token { id: 1 }, Token { id: 2 }]   //! S7000 Token[2]
+    return n
+}
+fn main() {
+    print(label(1))
+}

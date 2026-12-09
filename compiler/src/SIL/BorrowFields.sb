@@ -1,0 +1,579 @@
+module Compiler.SIL
+
+// src/Sable.SIL/BorrowFields.cs: BorrowFields, and FieldWrites, what each
+// function may write.
+//
+// The C#'s summaries are Dictionary<string, bool>, one of which, a
+// FieldWrites, also knows the functions that write only through closures;
+// here every summary is a FieldWrites, a plain one with none of those. The
+// C#'s ConditionalWeakTable keyed by module, which keeps a summary per
+// module for the pass, is a list of modules and their summaries.
+
+import Sable.Collections
+
+/// docs/01's promise — "every reference the checker proves is
+/// non-escaping is a retain/release pair the optimiser deletes" — for the
+/// commonest case left: 'if let left = node.left', where the binding is a
+/// copy of a field of a borrowed parameter, kept in a slot.
+///
+/// The copy is only needed if the field could change, or its object go,
+/// while the binding lives. The object is a borrowed parameter, which the
+/// caller keeps; so it is enough that nothing the function does can write
+/// any object's field — no store outside its own slots, no call to a
+/// function that might (a summary per function, to a fixed point), no
+/// release that could run a deinit. Then the slot holds the reference
+/// unretained: 'alloc_stack [unmanaged]', stored without a copy, never
+/// destroyed. A retain and a release per binding are gone.
+public final class BorrowFields: SilPass {
+    var summaries: (silModule: SilModule, writes: FieldWrites)[>..] = []
+
+    public init() { }
+
+    public var name: String => "borrow-fields"
+
+    public fn run(_ function: SilFunction) {
+        guard let silModule = function.owningModule, function.blocks.count > 0 else {
+            return
+        }
+
+        let writes = summaryOf(silModule)
+        if BorrowFields.mayWrite(function, writes, ignoring: none) {
+            return
+        }
+
+        let uses = Uses(function)
+        var slots: AllocStackInst[>..] = []
+        for instruction in function.entry.instructions {
+            if let slot = instruction as? AllocStackInst {
+                slots.append(slot)
+            }
+        }
+
+        for slot in slots {
+            if slot.unmanaged || !BorrowFields.referential(slot.elementType) {
+                continue
+            }
+
+            var store: StoreInst? = none
+            var fits = true
+            for user in uses.of(slot) {
+                if let stored = user as? StoreInst, stored.address === slot, store == none {
+                    store = stored
+                } else if user is LoadBorrowInst || user is DestroyAddrInst || user is DeallocStackInst {
+                    continue
+                } else {
+                    fits = false
+                }
+            }
+
+            guard fits, let stored = store, let copy = stored.value as? CopyValueInst, uses.of(copy).count == 1, BorrowFields.fieldOfParameter(copy.value, function),
+                let ends = BorrowFields.endsBeforeStore(copy.value, stored, uses) else {
+                continue
+            }
+
+            BorrowFields.endAfter(ends, stored)
+            slot.unmanaged = true
+            stored.setOperand(0, copy.value)
+            SilEdit.remove(copy.block!, copy)
+            for user in uses.of(slot) {
+                if let destroy = user as? DestroyAddrInst {
+                    SilEdit.remove(destroy.block!, destroy)
+                }
+            }
+        }
+    }
+
+    /// The summary of the module, made once for this pass.
+    fn summaryOf(_ silModule: SilModule) -> FieldWrites {
+        for known in summaries {
+            if known.silModule === silModule {
+                return known.writes
+            }
+        }
+
+        let writes = BorrowFields.summarise(silModule)
+        summaries.append((silModule: silModule, writes: writes))
+        return writes
+    }
+
+    /// Whether the borrows a copied value comes from can cover the store that
+    /// will now take the value itself: each 'load_borrow' it is borrowed
+    /// from, through payloads, fields and casts, either ends after the store,
+    /// or ends in the store's block before it — where the copy outlived the
+    /// borrow, as the value now will not — and is then to be moved after the
+    /// store (the ends given); no end on a way to the store from another
+    /// block. None when that cannot be so.
+    static fn endsBeforeStore(_ value: SilValue, _ store: StoreInst, _ uses: Uses) -> EndBorrowInst[>..]? {
+        let block = store.block!
+        let at = SilEdit.indexOf(block.instructions, store)
+        var early: EndBorrowInst[>..] = []
+        var current = value
+        var depth = 0
+        while depth < 16 {
+            depth += 1
+            if let argument = current as? SilArgument, argument.block === argument.block.function.entry {
+                return early
+            }
+
+            if let payload = current as? SilArgument, payload.isGuaranteed {
+                var switches: SwitchEnumInst[>..] = []
+                for b in payload.block.function.blocks {
+                    if let s = b.terminator as? SwitchEnumInst, s.cases.contains(where: { c in c.target === payload.block }) {
+                        switches.append(s)
+                    }
+                }
+
+                if switches.count != 1 {
+                    return none
+                }
+
+                current = switches[0].value
+                continue
+            }
+
+            if current is StructExtractInst || current is TupleExtractInst || current is UpcastInst || current is UncheckedRefCastInst {
+                current = (current as! SilInstruction).operands[0]
+                continue
+            }
+
+            if let borrow = current as? LoadBorrowInst {
+                for user in uses.of(borrow) {
+                    guard let end = user as? EndBorrowInst else {
+                        continue
+                    }
+
+                    if end.block! === block {
+                        if SilEdit.indexOf(block.instructions, end) < at {
+                            early.append(end)
+                        }
+                    } else if BorrowFields.reaches(end.block!, block) {
+                        return none
+                    }
+                }
+
+                // What the slot borrows from stays alive: a lent parameter's field, another slot.
+                return early
+            }
+
+            return none
+        }
+
+        return none
+    }
+
+    /// Moves borrows' ends that came before a store to just after it.
+    static fn endAfter(_ ends: EndBorrowInst[>..], _ store: StoreInst) {
+        for end in ends {
+            SilEdit.remove(end.block!, end)
+            let storeBlock = store.block!
+            storeBlock.instructions.insert(end, at: SilEdit.indexOf(storeBlock.instructions, store) + 1)
+        }
+    }
+
+    /// True when 'to' can be reached from 'from'.
+    static fn reaches(_ from: SilBlock, _ to: SilBlock) -> Bool {
+        var seen = Set<SilBlock>()
+        var pending: SilBlock[>..] = [from]
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            if next === to {
+                return true
+            }
+
+            if seen.insert(next) {
+                for successor in next.successors {
+                    pending.append(successor)
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// A class reference, or an optional one: one pointer, kept alive by whatever holds it.
+    static fn referential(_ type: SilType) -> Bool {
+        if type is ClassType {
+            return true
+        }
+
+        if let optional = type as? EnumType, !optional.isNoncopyable {
+            return optional.cases.allSatisfy({ c in
+                if let payload = c.payload {
+                    return payload is ClassType
+                }
+
+                return true
+            })
+        }
+
+        return false
+    }
+
+    /// A value borrowed from a field of an object the caller lends: kept alive by it while the field is unchanged.
+    static fn fieldOfParameter(_ value: SilValue, _ function: SilFunction) -> Bool {
+        if let borrow = value as? LoadBorrowInst, let field = borrow.address as? RefElementAddrInst, let owner = field.reference as? SilArgument {
+            let index = function.entry.arguments.firstIndex(where: { $0 === owner }) ?? -1
+            return owner.block === function.entry && !function.type.isOwned(index)
+        }
+
+        if let payload = value as? SilArgument, payload.isGuaranteed {
+            var switched: SilValue[>..] = []
+            for b in payload.block.function.blocks {
+                if let s = b.terminator as? SwitchEnumInst, s.cases.contains(where: { c in c.target === payload.block }) && payload.block.arguments.count == 1 {
+                    switched.append(s.value)
+                }
+            }
+
+            return switched.count == 1 && BorrowFields.fieldOfParameter(switched[0], function)
+        }
+
+        return false
+    }
+
+    /// For every function, whether it may write an object's field; and of
+    /// those that may, the ones that write only by calling closures they are
+    /// lent (FieldWrites.throughClosures).
+    ///
+    /// Those are found from a first summary, which counts every call of a
+    /// closure as a write, and the summary is then made again with them
+    /// known: a call of 'binarySearch(by:)' given a closure whose code writes
+    /// nothing writes nothing (#481). The first summary counts at least the
+    /// writes of the second, so what writes nothing but its closures' calls
+    /// under it does under the second.
+    static fn summarise(_ silModule: SilModule) -> FieldWrites {
+        let first = BorrowFields.summarise(silModule, FieldWrites())
+        var through: Dictionary<String, Int[>..]> = [:]
+        for function in silModule.functions {
+            if first.valueOrDefault(function.name, false) && function.blocks.count > 0 {
+                let called = BorrowFields.calledClosures(function)
+                if called.count == 0 {
+                    continue
+                }
+
+                var calls: SilInstruction[>..] = []
+                for block in function.blocks {
+                    for i in block.instructions {
+                        if !(i is ApplyInst || i is TryApplyInst) || !called.contains(where: { k in i.operands[0] === function.entry.arguments[k] }) {
+                            calls.append(i)
+                        }
+                    }
+                }
+
+                if !BorrowFields.mayWrite(silModule, calls, first, ignoring: none) {
+                    through[function.name] = called
+                }
+            }
+        }
+
+        return through.count == 0 ? first : BorrowFields.summarise(silModule, FieldWrites(through))
+    }
+
+    static fn summarise(_ silModule: SilModule, _ writes: FieldWrites) -> FieldWrites {
+        for function in silModule.functions {
+            writes.set(function.name, false)
+        }
+
+        var changed = true
+        while changed {
+            changed = false
+            for function in silModule.functions {
+                if !writes.valueOrDefault(function.name, false) && BorrowFields.mayWrite(function, writes, ignoring: none) {
+                    writes.set(function.name, true)
+                    changed = true
+                }
+            }
+        }
+
+        return writes
+    }
+
+    /// The parameters of a function that are closures it is lent and only
+    /// calls — never stores, hands on, or calls with themselves — where it
+    /// calls one; none, if any closure it is lent is used so.
+    static fn calledClosures(_ function: SilFunction) -> Int[>..] {
+        var called: Int[>..] = []
+        let uses = Uses(function)
+        let parameters = function.entry.arguments
+        var k = 0
+        while k < parameters.count {
+            if !(parameters[k].type is ThickFunctionType) {
+                k += 1
+                continue
+            }
+
+            let parameter = parameters[k]
+            let users = uses.of(parameter)
+            if function.type.isOwned(k) || users.contains(where: { u in
+                if !(u is ApplyInst || u is TryApplyInst) || !(u.operands[0] === parameter) {
+                    return true
+                }
+
+                var j = 1
+                while j < u.operands.count {
+                    if u.operands[j] === parameter {
+                        return true
+                    }
+
+                    j += 1
+                }
+
+                return false
+            }) {
+                return []
+            }
+
+            if users.count > 0 {
+                called.append(k)
+            }
+
+            k += 1
+        }
+
+        return called
+    }
+
+    /// Whether a call of a function that may write writes only through
+    /// closures it is given whose code writes nothing: each a closure made
+    /// where it is called, of a function known not to write. Its context,
+    /// lent to that code, is all of the caller's it reaches.
+    static fn onlyThroughQuietClosures(_ call: SilInstruction, _ callee: String, _ writes: FieldWrites) -> Bool {
+        guard let parameters = writes.throughClosures[callee] else {
+            return false
+        }
+
+        return parameters.allSatisfy({ k in
+            if k + 1 >= call.operands.count {
+                return false
+            }
+
+            guard let closure = call.operands[k + 1] as? PartialApplyInst, let code = closure.function as? FunctionRefInst else {
+                return false
+            }
+
+            return !writes.valueOrDefault(code.function, true)
+        })
+    }
+
+    /// For every function, whether it may write an object's field or run a
+    /// deinit on a way that returns to its caller — 'writes' less what it
+    /// does only once it can no longer return: a precondition's message
+    /// made, and the program stopped (returning).
+    ///
+    /// What a caller borrowed is safe from such a write: the caller never
+    /// runs again to use it, and the callee can reach it only if it is given
+    /// it (BorrowLoads asks that it is not). A call counts as its callee
+    /// does on its own ways back, to a fixed point.
+    static fn summariseReturning(_ silModule: SilModule, _ writes: FieldWrites) -> FieldWrites {
+        let returning = FieldWrites()
+        for f in silModule.functions {
+            returning.set(f.name, f.blocks.count == 0 && writes.valueOrDefault(f.name, true))
+        }
+
+        var regions: Dictionary<String, SilInstruction[>..]> = [:]
+        var changed = true
+        while changed {
+            changed = false
+            for function in silModule.functions {
+                if returning.valueOrDefault(function.name, false) || !writes.valueOrDefault(function.name, true) {
+                    continue
+                }
+
+                var body: SilInstruction[>..] = []
+                if let known = regions[function.name] {
+                    body = known
+                } else {
+                    let blocks = BorrowFields.returning(function)
+                    for block in function.blocks {
+                        if blocks.contains(block) {
+                            for instruction in block.instructions {
+                                body.append(instruction)
+                            }
+                        }
+                    }
+
+                    regions[function.name] = body
+                }
+
+                if BorrowFields.mayWrite(silModule, body, returning, ignoring: none) {
+                    returning.set(function.name, true)
+                    changed = true
+                }
+            }
+        }
+
+        return returning
+    }
+
+    /// The blocks of a function from which it may yet return or throw — or
+    /// suspend, which lets other code run while it waits: all but those that
+    /// lead only to 'unreachable', as a trap does.
+    static fn returning(_ function: SilFunction) -> Set<SilBlock> {
+        var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        for block in function.blocks {
+            predecessors[block] = []
+        }
+
+        var pending: SilBlock[>..] = []
+        for block in function.blocks {
+            for successor in block.successors {
+                predecessors[successor, default: []].append(block)
+            }
+
+            let terminator = block.terminator
+            if terminator == none || terminator is ReturnInst || terminator is ThrowInst || block.instructions.contains(where: { AsyncLowering.isSuspension($0) }) {
+                pending.append(block)
+            }
+        }
+
+        var returning = Set<SilBlock>()
+        while !pending.isEmpty {
+            let block = pending.removeLast()
+            if returning.insert(block) {
+                for predecessor in predecessors[block] ?? [] {
+                    pending.append(predecessor)
+                }
+            }
+        }
+
+        return returning
+    }
+
+    static fn localSlot(_ address: SilValue) -> Bool {
+        if address is AllocStackInst {
+            return true
+        }
+
+        if let element = address as? StructElementAddrInst {
+            return BorrowFields.localSlot(element.address)
+        }
+
+        if let element = address as? TupleElementAddrInst {
+            return BorrowFields.localSlot(element.address)
+        }
+
+        if let element = address as? EnumPayloadAddrInst {
+            return BorrowFields.localSlot(element.address)
+        }
+
+        return false
+    }
+
+    /// True when the function may write an object's field or run a deinit: a
+    /// store outside its own slots, a release of what could have one, a call
+    /// to a function that may. The stores to and destroys of the slots
+    /// 'ignoring' names are left out: slots that will hold their objects
+    /// unretained, so that neither releases.
+    static fn mayWrite(_ function: SilFunction, _ writes: FieldWrites, ignoring: Set<AllocStackInst>?) -> Bool {
+        if function.blocks.count == 0 {
+            // declared, not defined: anything
+            return true
+        }
+
+        var instructions: SilInstruction[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                instructions.append(instruction)
+            }
+        }
+
+        return BorrowFields.mayWrite(function.owningModule!, instructions, writes, ignoring: ignoring)
+    }
+
+    /// The same, of some of a function's instructions: a loop's body.
+    static fn mayWrite(_ silModule: SilModule, _ instructions: SilInstruction[>..], _ writes: FieldWrites, ignoring: Set<AllocStackInst>?) -> Bool {
+        for instruction in instructions {
+            if instruction is StoreInst || instruction is DestroyAddrInst, let ignored = ignoring, let slot = instruction.operands[instruction.operands.count - 1] as? AllocStackInst,
+                ignored.contains(slot) {
+                continue
+            }
+
+            // Moving a value out of a field leaves the field without it.
+            if let take = instruction as? LoadInst, take.kind == .Take, !BorrowFields.localSlot(take.address) {
+                return true
+            }
+
+            if let store = instruction as? StoreInst, !BorrowFields.localSlot(store.address) {
+                return true
+            }
+
+            if instruction is StoreWeakInst || instruction is StoreUnownedInst {
+                return true
+            }
+
+            if let destroy = instruction as? DestroyValueInst, silModule.mayRunDeinit(destroy.value.type) {
+                return true
+            }
+
+            if let destroyAddr = instruction as? DestroyAddrInst {
+                var unmanaged = false
+                if let slot = destroyAddr.address as? AllocStackInst, slot.unmanaged {
+                    unmanaged = true
+                }
+
+                if !unmanaged && silModule.mayRunDeinit((destroyAddr.address.type as! AddressType).pointee) {
+                    return true
+                }
+            }
+
+            // An assignment into a slot releases what was there.
+            if let assigned = instruction as? StoreInst, assigned.kind == .Assign, silModule.mayRunDeinit(assigned.value.type) {
+                return true
+            }
+
+            if let builtin = instruction as? BuiltinInst {
+                // An exclusivity marker or check writes nothing.
+                if SharedStorage.isMarker(builtin.name) {
+                    continue
+                }
+
+                if SilBuiltins.runsWork(builtin.name) || builtin.operands.contains(where: { o in o.type is AddressType && !BorrowFields.localSlot(o) }) {
+                    return true
+                }
+
+                if SilVerifier.consumed(builtin).contains(where: { i in silModule.mayRunDeinit(builtin.operands[i].type) }) {
+                    return true
+                }
+
+                continue
+            }
+
+            var callee: SilValue? = none
+            if let apply = instruction as? ApplyInst {
+                callee = apply.callee
+            } else if let tryApply = instruction as? TryApplyInst {
+                callee = tryApply.callee
+            }
+
+            if let called = callee {
+                guard let reference = called as? FunctionRefInst else {
+                    return true
+                }
+
+                if writes.valueOrDefault(reference.function, true) && !BorrowFields.onlyThroughQuietClosures(instruction, reference.function, writes) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+}
+
+/// What each function may write (BorrowFields.summarise), with the
+/// functions that write only by calling closures they are lent, and which of
+/// their parameters those are.
+final class FieldWrites {
+    var writes: Dictionary<String, Bool> = [:]
+    let throughClosures: Dictionary<String, Int[>..]>
+
+    init(_ throughClosures: Dictionary<String, Int[>..]> = [:]) {
+        self.throughClosures = throughClosures
+    }
+
+    /// What the function may write; 'fallback' for one not summarised.
+    fn valueOrDefault(_ name: String, _ fallback: Bool) -> Bool => writes[name] ?? fallback
+
+    fn set(_ name: String, _ value: Bool) {
+        writes[name] = value
+    }
+}

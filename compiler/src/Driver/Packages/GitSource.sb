@@ -1,0 +1,386 @@
+module Main
+
+// src/Sable.Driver/Packages/GitSource.cs: git dependencies (docs/05
+// §5.2.4), fetched into the cache and checked out at the commit chosen for
+// each. Each repository is fetched once into a bare clone,
+// 'cache/git/db/<name>-<hash>', and each commit used is checked out once,
+// 'cache/git/checkouts/<name>-<hash>/<commit>'. A dependency the lock file
+// already pins stays at its commit (no network, if the checkout is on
+// disk) unless it is being updated. Uses the 'git' on PATH, so credentials
+// and proxies are git's own. Whether a manifest's 'git' is a URL is
+// GitSource.isUrl (Manifest.sb); the instance the C# makes per resolution
+// is GitCheckouts here.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.IO
+import Sable.Process
+
+/// A git dependency at the commit chosen for it, and the directory its
+/// package is in: the checkout, or a directory inside it.
+struct GitCheckout {
+    let url: String
+    let reference: GitReference?
+    let commit: String
+    var directory: String
+
+    /// How the lock file names it: 'git+<url>[?tag=v1]#<commit>', as Cargo
+    /// does.
+    var source: String => "git+\(url)\(reference == none ? "" : "?\(reference!.description)")#\(commit)"
+
+    /// The commit as people read one.
+    var shortCommit: String => commit.utf8Count <= 8 ? commit : commit.slice(from: 0, to: 8)
+
+    /// Reads a lock file's 'source'; none when it is not a git source.
+    static fn parse(_ source: String) -> (url: String, reference: GitReference?, commit: String)? {
+        if !source.hasPrefix("git+") {
+            return none
+        }
+
+        let bytes = source.utf8Bytes()
+        var hash = -1
+        var i = bytes.count - 1
+        while i >= 0 {
+            if bytes[i] == 0x23 {
+                hash = i
+                break
+            }
+
+            i -= 1
+        }
+
+        if hash < 0 {
+            return none
+        }
+
+        let commit = source.slice(from: hash + 1, to: bytes.count)
+        var url = source.slice(from: 4, to: hash)
+        var reference: GitReference? = none
+        let urlBytes = url.utf8Bytes()
+        var query = -1
+        i = urlBytes.count - 1
+        while i >= 0 {
+            if urlBytes[i] == 0x3F {
+                query = i
+                break
+            }
+
+            i -= 1
+        }
+
+        if query >= 0 {
+            let rest = url.slice(from: query + 1, to: urlBytes.count)
+            let parts = SemVersion.splitAll(rest, '=')
+            if parts.count >= 2 && (parts[0] == "tag" || parts[0] == "branch" || parts[0] == "rev") {
+                var value: String[>..] = []
+                for j in 1..<parts.count {
+                    value.append(parts[j])
+                }
+
+                reference = GitReference(kind: parts[0], value: value.joined(separator: "="))
+                url = url.slice(from: 0, to: query)
+            }
+        }
+
+        if commit.isEmpty || url.isEmpty {
+            return none
+        }
+
+        return (url: url, reference: reference, commit: commit)
+    }
+}
+
+/// Fetches git dependencies into the cache and chooses their commits, for
+/// one resolution (the C#'s GitSource instance): the lock file before it,
+/// and the packages being updated (none: none; empty: all).
+final class GitCheckouts {
+    let cacheDirectory: String
+    let previous: LockFile?
+    let update: Set<String>?
+    var fetched = Set<String>()
+
+    /// The packages that came from git, by name, each with the commit
+    /// chosen and its directory.
+    var checkouts: Dictionary<String, GitCheckout> = [:]
+
+    init(_ cacheDirectory: String, _ previous: LockFile?, _ update: Set<String>?) {
+        self.cacheDirectory = cacheDirectory
+        self.previous = previous
+        self.update = update
+    }
+
+    /// Notes that a package came from 'checkout'.
+    fn record(_ name: String, _ checkout: GitCheckout) {
+        checkouts[name] = checkout
+    }
+
+    /// The repository at the commit to use for dependency 'name': the lock
+    /// file's, while its URL and reference are the manifest's and it is not
+    /// being updated; else what the reference names now.
+    fn checkout(_ name: String, _ url: String, _ reference: GitReference?) throws(PackageError) -> GitCheckout {
+        var commit = ""
+        if let held = pinned(name, url, reference) {
+            commit = held
+        } else {
+            commit = try resolve(name, url, reference)
+        }
+
+        let directory = Path.join(Path.join(Path.join(Path.join(cacheDirectory, "git"), "checkouts"), GitCheckouts.repositoryName(url)), commit)
+        if !Directory.exists(directory) {
+            try materialise(name, url, commit, directory)
+        }
+
+        return GitCheckout(url: url, reference: reference, commit: commit, directory: directory)
+    }
+
+    fn pinned(_ name: String, _ url: String, _ reference: GitReference?) -> String? {
+        if let updating = update, updating.isEmpty || updating.contains(name) {
+            return none
+        }
+
+        guard let locked = previous?.find(name), let parsed = GitCheckout.parse(locked.source) else {
+            return none
+        }
+
+        let same = parsed.reference?.kind == reference?.kind && parsed.reference?.value == reference?.value
+        return parsed.url == url && same ? parsed.commit : none
+    }
+
+    /// A directory name for a repository: its last path segment, made
+    /// safe, and a hash of the whole URL.
+    static fn repositoryName(_ url: String) -> String {
+        var trimmed = url
+        while trimmed.hasSuffix("/") {
+            trimmed = trimmed.slice(from: 0, to: trimmed.utf8Count - 1)
+        }
+
+        var last = ""
+        for c in trimmed {
+            if c == '/' || c == ':' {
+                last = ""
+            } else {
+                last += "\(c)"
+            }
+        }
+
+        if last.hasSuffix(".git") {
+            last = last.slice(from: 0, to: last.utf8Count - 4)
+        }
+
+        var safe = ""
+        for c in last {
+            let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+            safe += ok ? "\(c)" : "_"
+        }
+
+        let hash = CacheKey.checksum(url).slice(from: 0, to: 16)
+        return safe.isEmpty ? hash : "\(safe)-\(hash)"
+    }
+
+    /// The bare clone of a repository, fetched once per resolution.
+    fn database(_ url: String) throws(PackageError) -> String {
+        let database = Path.join(Path.join(Path.join(cacheDirectory, "git"), "db"), GitCheckouts.repositoryName(url))
+        if !Directory.exists(database) {
+            let temporary = database + ".tmp-\("\(UUID.random())".replacing("-", with: ""))"
+            _ = try? Directory.create(temporary, recursive: true)
+            _ = try GitCheckouts.git(none, ["init", "--bare", "--quiet", temporary])
+            if !Directory.exists(database) {
+                if (try? File.rename(from: temporary, to: database, overwrite: false)) == none {
+                    GitCheckouts.deleteTree(temporary)
+                }
+            } else {
+                GitCheckouts.deleteTree(temporary)
+            }
+        }
+
+        if !fetched.contains(database) {
+            fetched.insert(database)
+            Lines.out("    Updating git repository `\(url)`")
+            _ = try GitCheckouts.git(database, ["fetch", "--quiet", "--force", "--prune", "--tags", "--", url, "+refs/heads/*:refs/heads/*", "+HEAD:refs/sable/HEAD"])
+        }
+
+        return database
+    }
+
+    /// The commit a reference names in the repository now.
+    fn resolve(_ name: String, _ url: String, _ reference: GitReference?) throws(PackageError) -> String {
+        let database = try database(url)
+        var spec = "refs/sable/HEAD"
+        if let given = reference {
+            spec = given.kind == "tag" ? "refs/tags/\(given.value)" : given.kind == "branch" ? "refs/heads/\(given.value)" : given.value
+        }
+
+        if let commit = try GitCheckouts.tryGit(database, ["rev-parse", "--verify", "--quiet", "\(spec)^{commit}"]) {
+            return commit
+        }
+
+        // A commit no branch or tag reaches: ask the server for it by name.
+        if let given = reference, given.kind == "rev", GitCheckouts.isCommitId(given.value), let found = try fetchCommit(database, url, given.value) {
+            return found
+        }
+
+        let what = reference == none ? "a default branch" : "\(reference!.kind) '\(reference!.value)'"
+        throw PackageError("dependency '\(name)': the git repository \(url) has no \(what)")
+    }
+
+    /// Checks a commit out into 'directory', whole or not at all.
+    fn materialise(_ name: String, _ url: String, _ commit: String, _ directory: String) throws(PackageError) {
+        var database = Path.join(Path.join(Path.join(cacheDirectory, "git"), "db"), GitCheckouts.repositoryName(url))
+        let has = Directory.exists(database) ? try GitCheckouts.tryGit(database, ["cat-file", "-e", "\(commit)^{commit}"]) : none
+        if has == none {
+            database = try self.database(url)
+            if try GitCheckouts.tryGit(database, ["cat-file", "-e", "\(commit)^{commit}"]) == none, try fetchCommit(database, url, commit) == none {
+                throw PackageError("dependency '\(name)': \(Workspace.lockName) pins commit \(commit), which the git repository \(url) does not have; run 'sable update \(name)'")
+            }
+        }
+
+        Lines.out("    Checking out \(name) at \(commit.utf8Count <= 8 ? commit : commit.slice(from: 0, to: 8)) from `\(url)`")
+        let temporary = directory + ".tmp-\("\(UUID.random())".replacing("-", with: ""))"
+        _ = try? Directory.create(Path.directory(directory), recursive: true)
+        defer {
+            if Directory.exists(temporary) {
+                GitCheckouts.deleteTree(temporary)
+            }
+        }
+
+        _ = try GitCheckouts.git(none, ["clone", "--quiet", "--no-checkout", "--", database, temporary])
+        _ = try GitCheckouts.git(temporary, ["checkout", "--quiet", "--detach", commit])
+        if File.exists(Path.join(temporary, ".gitmodules")) {
+            _ = try GitCheckouts.git(temporary, ["submodule", "update", "--init", "--recursive", "--quiet"])
+        }
+
+        if !Directory.exists(directory) {
+            _ = try? File.rename(from: temporary, to: directory, overwrite: false)
+        }
+    }
+
+    fn fetchCommit(_ database: String, _ url: String, _ commit: String) throws(PackageError) -> String? {
+        if try GitCheckouts.tryGit(database, ["fetch", "--quiet", "--", url, commit]) == none {
+            return none
+        }
+
+        return try GitCheckouts.tryGit(database, ["rev-parse", "--verify", "--quiet", "\(commit)^{commit}"])
+    }
+
+    static fn isCommitId(_ text: String) -> Bool {
+        if text.utf8Count != 40 && text.utf8Count != 64 {
+            return false
+        }
+
+        for c in text {
+            if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Deletes a directory git wrote, whose object files git makes read-only.
+    static fn deleteTree(_ directory: String) {
+        do {
+            for try entry in try Directory.glob(directory, "**/*") {
+                if entry.isFile {
+                    _ = try? File.setPermissions(entry.path, FilePermissions(mode: 0o666))
+                }
+            }
+        } catch {
+            // Removed as far as it can be, below.
+        }
+
+        _ = try? Directory.remove(directory, recursive: true)
+    }
+
+    static fn git(_ directory: String?, _ arguments: String[>..]) throws(PackageError) -> String {
+        let (code, output, error) = try GitCheckouts.run(directory, arguments)
+        if code != 0 {
+            var shown: String[>..] = []
+            for argument in arguments {
+                if argument != "--quiet" {
+                    shown.append(argument)
+                }
+            }
+
+            throw PackageError("git \(shown.joined(separator: " ")) failed:\n\(error.trimmedEnd())")
+        }
+
+        return output
+    }
+
+    static fn tryGit(_ directory: String?, _ arguments: String[>..]) throws(PackageError) -> String? {
+        let (code, output, _) = try GitCheckouts.run(directory, arguments)
+        return code == 0 ? output : none
+    }
+
+    /// Runs git (in 'directory', if given) without a prompt: its exit code,
+    /// its output trimmed, and its errors. GitSource.Run.
+    static fn run(_ directory: String?, _ arguments: String[>..]) throws(PackageError) -> (Int, String, String) {
+        var command: String[>..] = []
+        if let given = directory {
+            command.append("-C")
+            command.append(given)
+        }
+
+        command.append(contentsOf: arguments)
+        let all = command
+        do {
+            // Never wait on a prompt for credentials nobody will type.
+            let completed = try Thread.blockOn {
+                try await Command("git").arguments(all).environment("GIT_TERMINAL_PROMPT", "0").environment("GCM_INTERACTIVE", "never").output()
+            }
+
+            return (completed.status.shellStatus, completed.output.trimmed(), completed.errors)
+        } catch {
+            throw PackageError("this needs git, and there is no 'git' on PATH")
+        }
+    }
+}
+
+extension Workspace {
+    /// Where in a git checkout the package called 'name' is: the top, if
+    /// its manifest is that package's, else the nearest directory below
+    /// whose is, so one repository can hold several packages, as a
+    /// workspace. GitPackageDirectory.
+    static fn gitPackageDirectory(_ checkout: String, _ name: String) throws(PackageError) -> String? {
+        var queue: (directory: String, depth: Int)[>..] = [(directory: checkout, depth: 0)]
+        var next = 0
+        while next < queue.count {
+            let directory = queue[next].directory
+            let depth = queue[next].depth
+            next += 1
+            if ManifestFiles.exists(directory) {
+                do {
+                    if (try ManifestFiles.load(directory)).pkg?.name == name {
+                        return directory
+                    }
+                } catch {
+                    // A broken manifest elsewhere in the repository is not this package's problem.
+                    if directory == checkout {
+                        throw error
+                    }
+                }
+            }
+
+            if depth < 4 {
+                var children: String[>..] = []
+                if let names = try? Directory.list(directory) {
+                    for leaf in names {
+                        let child = Path.join(directory, leaf)
+                        if Directory.exists(child) && !leaf.hasPrefix(".") && leaf != "target" && leaf != "vendor" && leaf != "node_modules" {
+                            children.append(child)
+                        }
+                    }
+                }
+
+                children.sort()
+                for child in children {
+                    queue.append((directory: child, depth: depth + 1))
+                }
+            }
+        }
+
+        return none
+    }
+}

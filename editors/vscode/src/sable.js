@@ -19,8 +19,9 @@ function channel() {
 /**
  * The sable binary: the `sable.path` setting, with `${workspaceFolder}` and
  * `~` expanded. Left at its default, `sable` on the PATH — or, when there is
- * none and the workspace is the compiler's own repository, the driver built
- * there, so that the compiler's developers need not install it.
+ * none and the workspace is the compiler's own repository, the compiler
+ * built there (compiler/target/release, else dev), so that the compiler's
+ * developers need not install it.
  *
  * In a workspace of several folders, the setting and `${workspaceFolder}`
  * are those of the folder the work is in: `resource`'s.
@@ -41,8 +42,8 @@ function binary(resource) {
 
   // The folder's own build first, then any other folder's.
   for (const workspace of [...(folder ? [folder] : []), ...(vscode.workspace.workspaceFolders ?? [])]) {
-    for (const configuration of ["Release", "Debug"]) {
-      const built = path.join(workspace.uri.fsPath, "src", "Sable.Driver", "bin", configuration, "net11.0", process.platform === "win32" ? "sable.exe" : "sable");
+    for (const profile of ["release", "dev"]) {
+      const built = path.join(workspace.uri.fsPath, "compiler", "target", profile, process.platform === "win32" ? "sable.exe" : "sable");
       if (fs.existsSync(built)) {
         return built;
       }

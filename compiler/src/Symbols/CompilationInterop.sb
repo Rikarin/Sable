@@ -1,0 +1,492 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Compilation.Interop.cs: C interop (SYNTAX.md §24).
+// '@extern("c", "name")' declares a C function a program calls,
+// '@export("c", "name")' gives a Sable function a C name to be called by.
+//
+// '@extern("c")' alone takes the C name to be the function's; '@export("name")'
+// alone takes the language to be C. Either is a function of the module, not
+// generic, not async and not throwing: C has none of those. What crosses
+// must be something C has the same way: the integer types, F32 and F64,
+// Bool, a RawPtr, a '@flags' enum, and a struct of those. On WebAssembly
+// '@extern("js", "env.requestFrame")' and '@export("js", "frame")' name the
+// module's imports and exports.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension Compilation {
+    /// Reads the function's '@extern' and '@export', reporting what is wrong
+    /// with them (S3223).
+    fn declareForeign(_ function: FunctionSymbol, _ declaration: FunctionDeclarationSyntax, _ container: Symbol) {
+        for attribute in declaration.attributes {
+            let name = attribute.name.node.text.trimmed()
+            if name != "extern" && name != "export" {
+                continue
+            }
+
+            let exporting = name == "export"
+            guard let foreignName = foreignNameOf(attribute, exporting, function.name) else {
+                continue
+            }
+
+            var wrong: String? = none
+            if exporting ? function.exportName != none : function.foreignName != none {
+                wrong = "a function has one '@\(name)'"
+            } else if !(container is ModuleSymbol) {
+                wrong = "an '@\(name)' function is one of the module's: C has no methods"
+            } else if declaration.typeParameters != none {
+                wrong = "an '@\(name)' function is not generic: C has one function for one signature"
+            } else if function.isAsync || declaration.throwsSpec != none {
+                wrong = "an '@\(name)' function neither waits nor throws: C does neither"
+            } else if !exporting && (declaration.body != none || declaration.expressionBody != none) {
+                wrong = "an '@extern' function has no body: the C library's is its body"
+            } else if exporting && declaration.body == none && declaration.expressionBody == none {
+                wrong = "an '@export' function has a body: it is what C calls"
+            } else if exporting ? function.foreignName != none : function.exportName != none {
+                wrong = "a function is '@extern' or '@export', not both"
+            }
+
+            if let message = wrong {
+                reportDeclaration(.ERR_MalformedForeign, attribute.node.span, message)
+                continue
+            }
+
+            if exporting {
+                function.exportName = foreignName
+            } else {
+                function.foreignName = foreignName
+            }
+        }
+    }
+
+    /// Reads a variable's '@export': a variable of the module, stored rather
+    /// than computed, whose storage C reads and writes by the name (S3223).
+    /// Its type is checked with the body (checkForeignVariable).
+    fn declareExportedVariable(_ field: FieldSymbol, _ declaration: FieldDeclarationSyntax, _ container: Symbol) {
+        for attribute in declaration.attributes {
+            if attribute.name.node.text.trimmed() != "export" {
+                continue
+            }
+
+            guard let foreignName = foreignNameOf(attribute, true, field.name) else {
+                continue
+            }
+
+            var wrong: String? = none
+            if field.exportName != none {
+                wrong = "a variable has one '@export'"
+            } else if !(container is ModuleSymbol) || field.isStatic {
+                wrong = "an '@export' variable is one of the module's: C has no types with members"
+            } else if field.isComputed || field.isLazy {
+                wrong = "an '@export' variable is stored: C reads and writes its memory"
+            }
+
+            if let message = wrong {
+                reportDeclaration(.ERR_MalformedForeign, attribute.node.span, message)
+                continue
+            }
+
+            field.exportName = foreignName
+        }
+    }
+
+    /// An '@export' variable whose type C does not have (S3224).
+    fn checkForeignVariable(_ field: FieldSymbol, _ declaration: FieldDeclarationSyntax) -> SableDiagnostic[>..] {
+        if field.exportName != none {
+            var visiting = Set<TypeSymbol>()
+            if let why = Compilation.whyNotC(field.type, &visiting) {
+                return [SableDiagnostic.error(.ERR_NotACType, declaration.declarator.node.span, "'\(field.name)' cannot be seen by C: \(why)")]
+            }
+        }
+
+        return []
+    }
+
+    /// The C name an '@extern' or '@export' gives (written, or else the
+    /// function's own) or none, having reported why not.
+    fn foreignNameOf(_ attribute: AttributeSyntax, _ exporting: Bool, _ functionName: String) -> String? {
+        var arguments: String?[>..] = []
+        if let list = attribute.argumentList {
+            for argument in list.arguments {
+                var text: String? = none
+                if argument.nameToken == none, let literal = LiteralExpressionSyntax.cast(argument.expression.node),
+                    literal.token.kind == SableKind.StringLiteralToken.raw {
+                    text = Compilation.stringLiteral(literal.node)
+                }
+
+                arguments.append(text)
+            }
+        }
+
+        var language: String? = none
+        var name: String? = none
+        if arguments.count == 1, let only = arguments[0] {
+            if exporting && only != "c" {
+                name = only
+            } else {
+                language = only
+            }
+        } else if arguments.count == 2, let first = arguments[0], let second = arguments[1] {
+            language = first
+            name = second
+        } else {
+            reportDeclaration(
+                .ERR_MalformedForeign,
+                attribute.node.span,
+                exporting
+                ? "'@export' takes the C name, and the language before it if written, as string literals: '@export(\"c\", \"sable_entry\")'"
+                : "'@extern' takes the language, and the C name after it if it is not the function's, as string literals: '@extern(\"c\", \"abs\")'"
+            )
+            return none
+        }
+
+        if let written = language, written != "c" && written != "js" {
+            reportDeclaration(
+                .ERR_MalformedForeign,
+                attribute.node.span,
+                "Sable calls and is called by C, and on WebAssembly by JavaScript: \"\(written)\" is not a language it knows (SYNTAX.md §24)"
+            )
+            return none
+        }
+
+        let foreign = name ?? functionName
+        if language == "js" {
+            return javaScriptNameOf(attribute, exporting, foreign)
+        }
+
+        if !Compilation.isCIdentifier(foreign) {
+            reportDeclaration(.ERR_MalformedForeign, attribute.node.span, "'\(foreign)' is not a name C can give a function or a variable")
+            return none
+        }
+
+        return foreign
+    }
+
+    /// What '@extern("js")' and '@export("js")' name: an import's module and
+    /// name, 'env.requestFrame' ('env' when the module is not written), or
+    /// an export's name. None, having reported why, when the target is not
+    /// WebAssembly, whose host alone has them.
+    fn javaScriptNameOf(_ attribute: AttributeSyntax, _ exporting: Bool, _ name: String) -> String? {
+        // The C# falls back to ParseOptions.Default with no files; this
+        // compilation's options are the files'.
+        let target = syntaxTrees.isEmpty ? options : syntaxTrees[0].options
+        if target.targetArch != "wasm32" {
+            reportDeclaration(
+                .ERR_MalformedForeign,
+                attribute.node.span,
+                "JavaScript calls and is called by a WebAssembly module: build for wasm32-browser, or put it under '#if arch(wasm32)' (this is for \(target.targetOs) on \(target.targetArch))"
+            )
+            return none
+        }
+
+        if exporting {
+            if !Compilation.isCIdentifier(name) {
+                reportDeclaration(.ERR_MalformedForeign, attribute.node.span, "'\(name)' is not a name a module can export a function by")
+                return none
+            }
+
+            return name
+        }
+
+        var unit = ""
+        var imported = ""
+        var dotted = false
+        for c in name {
+            if dotted {
+                imported += "\(c)"
+            } else if c == '.' {
+                dotted = true
+            } else {
+                unit += "\(c)"
+            }
+        }
+
+        if !dotted {
+            imported = unit
+            unit = "env"
+        }
+
+        if !Compilation.isCIdentifier(unit) || !Compilation.isCIdentifier(imported) {
+            reportDeclaration(
+                .ERR_MalformedForeign,
+                attribute.node.span,
+                "'\(name)' is not an import: it is the module and the name, '@extern(\"js\", \"env.requestFrame\")', or the name alone, from 'env'"
+            )
+            return none
+        }
+
+        return "\(unit).\(imported)"
+    }
+
+    static fn isCIdentifier(_ name: String) -> Bool {
+        var first = true
+        for c in name {
+            if first {
+                if !(c.isAsciiLetter || c == '_') {
+                    return false
+                }
+
+                first = false
+            } else if !(c.isAsciiLetter || c.isAsciiDigit || c == '_') {
+                return false
+            }
+        }
+
+        return !first
+    }
+
+    /// Reports each parameter or result of an '@extern' or '@export'
+    /// function that C does not have (S3224).
+    fn checkForeignSignature(_ function: FunctionSymbol, _ declaration: FunctionDeclarationSyntax) -> SableDiagnostic[>..] {
+        var found: SableDiagnostic[>..] = []
+        if function.foreignName == none && function.exportName == none {
+            return found
+        }
+
+        let attribute = function.foreignName != none ? "@extern" : "@export"
+
+        // What C does with a pointer, nothing here can check: who calls it vouches.
+        if function.foreignName != none && !function.isUnsafe {
+            for parameter in function.parameters {
+                if Compilation.hasCPointer(parameter.type) {
+                    found.append(SableDiagnostic.error(
+                        .ERR_ForeignPointerNotUnsafe,
+                        declaration.identifier.span,
+                        "'\(function.name)' gives C the pointer '\(parameter.name)', and what C does with it only the caller can vouch for: declare it 'unsafe fn'"
+                    ))
+                    break
+                }
+            }
+        }
+
+        var i = 0
+        let syntaxes = declaration.parameters.parameters
+        while i < function.parameters.count && i < syntaxes.count {
+            let parameter = function.parameters[i]
+            let syntax = syntaxes[i]
+            i += 1
+
+            // 'args: CVarArg...': C's '...', after at least one fixed parameter.
+            if parameter.isVariadic {
+                var why: String? = none
+                if let foreign = function.foreignName {
+                    if foreign.contains(".") {
+                        why = "a WebAssembly import has its parameters fixed"
+                    } else if !isCVarArgs(parameter.type) {
+                        why = "the variadic arguments C takes are 'CVarArg...'"
+                    } else if parameter === function.parameters[0] {
+                        why = "C's '...' follows at least one fixed parameter"
+                    }
+                } else {
+                    why = "C calls an '@export' function with its parameters fixed"
+                }
+
+                if let reason = why {
+                    found.append(SableDiagnostic.error(.ERR_NotACType, syntax.node.span, "'\(parameter.name)' cannot cross to C: \(reason)"))
+                }
+
+                continue
+            }
+
+            if parameter.modifier != .None {
+                found.append(SableDiagnostic.error(
+                    .ERR_NotACType,
+                    syntax.node.span,
+                    "an '\(attribute)' function's parameter is passed by value, as C passes it; '\(parameter.name)' is not"
+                ))
+            } else {
+                var visiting = Set<TypeSymbol>()
+                if let why = Compilation.whyNotC(parameter.type, &visiting) ?? whyNotWasm(parameter.type) {
+                    found.append(SableDiagnostic.error(.ERR_NotACType, syntax.node.span, "'\(parameter.name)' cannot cross to C: \(why)"))
+                }
+            }
+        }
+
+        if !(function.returnType === core.void) {
+            var visiting = Set<TypeSymbol>()
+            if let result = Compilation.whyNotC(function.returnType, &visiting) ?? whyNotWasm(function.returnType) {
+                let span = declaration.returnClause?.node.span ?? declaration.identifier.span
+                found.append(SableDiagnostic.error(.ERR_NotACType, span, "the result cannot cross to C: \(result)"))
+            }
+        }
+
+        return found
+    }
+
+    /// A variadic parameter's type that is Sable.Core's 'CVarArg...'.
+    fn isCVarArgs(_ type: TypeSymbol) -> Bool {
+        guard let array = type as? ArrayTypeSymbol, let proto = array.elementType as? NamedTypeSymbol else {
+            return false
+        }
+
+        guard proto.typeKind == .Protocol && proto.name == "CVarArg", let home = proto.containingSymbol else {
+            return false
+        }
+
+        return home === core.unit
+    }
+
+    /// On WebAssembly C's addresses are 32 bits and Sable's 64: a pointer is
+    /// passed as C's, but a struct holding one is not laid out as C's.
+    fn whyNotWasm(_ type: TypeSymbol) -> String? {
+        if !syntaxTrees.isEmpty && syntaxTrees[0].options.targetArch == "wasm32" && !Compilation.isCPointer(type) && Compilation.hasCPointer(type) {
+            return "'\(type.toDisplayString())' holds an address, which is 64 bits and C's on WebAssembly 32; pass a pointer to C's own struct"
+        }
+
+        return none
+    }
+
+    /// A C pointer: Sable.Core's 'RawPtr', or a struct whose one field is
+    /// one ('NonNull', Sable.Interop's 'CFunction', a program's own handle),
+    /// generic or not: only what it points at is.
+    static fn isCPointer(_ type: TypeSymbol, _ depth: Int = 0) -> Bool {
+        guard let structure = type as? NamedTypeSymbol, structure.typeKind == .Struct, depth <= 32 else {
+            return false
+        }
+
+        let definition = structure.originalDefinition
+        if definition.name == "RawPtr", let home = definition.containingSymbol as? ModuleSymbol, home.name == "Sable.Core" {
+            return true
+        }
+
+        let fields = Compilation.storedFields(definition)
+        return fields.count == 1 && !Compilation.hasDeinit(definition) && Compilation.isCPointer(fields[0].type, depth + 1)
+    }
+
+    /// Whether the type is a C pointer, or a struct with one somewhere in it.
+    static fn hasCPointer(_ type: TypeSymbol, _ depth: Int = 0) -> Bool {
+        if Compilation.isCPointer(type) {
+            return true
+        }
+
+        if depth >= 32 {
+            return false
+        }
+
+        if let inline = type as? ArrayTypeSymbol, inline.arrayKind == .Fixed, let capacity = inline.capacity, capacity > 0 {
+            return Compilation.hasCPointer(inline.elementType, depth + 1)
+        }
+
+        if let structure = type as? NamedTypeSymbol, structure.typeKind == .Struct && !structure.isGenericDefinition {
+            return Compilation.storedFields(structure).contains(where: { Compilation.hasCPointer($0.type, depth + 1) })
+        }
+
+        return false
+    }
+
+    static fn storedFields(_ structure: NamedTypeSymbol) -> FieldSymbol[>..] {
+        var fields: FieldSymbol[>..] = []
+        for member in structure.members {
+            if let field = member as? FieldSymbol, !field.isStatic && !field.isComputed {
+                fields.append(field)
+            }
+        }
+
+        return fields
+    }
+
+    static fn hasDeinit(_ structure: NamedTypeSymbol) -> Bool {
+        return structure.members.contains(where: { ($0 as? FunctionSymbol)?.functionKind == .Deinitializer })
+    }
+
+    /// True for Sable.Interop's 'CSignature': what a function type C can
+    /// call, or be called by, meets.
+    static fn isCSignatureProtocol(_ type: TypeSymbol) -> Bool {
+        guard let named = type as? NamedTypeSymbol, named.name == "CSignature" && named.typeKind == .Protocol else {
+            return false
+        }
+
+        guard let home = named.containingSymbol as? ModuleSymbol else {
+            return false
+        }
+
+        return home.name == "Sable.Interop"
+    }
+
+    /// Why C has no function of the type, or none when it has: 'CSignature',
+    /// which function types alone meet, by what they take and give.
+    static fn whyNotCSignature(_ type: TypeSymbol) -> String? {
+        guard let function = type as? FunctionTypeSymbol else {
+            return "'\(type.toDisplayString())' is not a function type"
+        }
+
+        if function.isAsync || function.thrownType != none || function.isRethrows {
+            return "a C function neither waits nor throws"
+        }
+
+        if !function.inOutParameters.isEmpty {
+            return "C passes by value, never 'inout'"
+        }
+
+        for parameter in function.parameterTypes {
+            var visiting = Set<TypeSymbol>()
+            if let why = Compilation.whyNotC(parameter, &visiting) {
+                return why
+            }
+        }
+
+        if let named = function.returnType as? NamedTypeSymbol, named.name == "Void" && named.typeKind == .Builtin {
+            return none
+        }
+
+        var visiting = Set<TypeSymbol>()
+        return Compilation.whyNotC(function.returnType, &visiting)
+    }
+
+    /// Why C has no value of the type the same way, or none when it has.
+    static fn whyNotC(_ type: TypeSymbol, _ visiting: inout Set<TypeSymbol>) -> String? {
+        if type.isError || Compilation.isCPointer(type) {
+            return none
+        }
+
+        if let primitive = type as? NamedTypeSymbol, primitive.typeKind == .Builtin {
+            match primitive.name {
+                case "Int", "UInt", "I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "F32", "F64", "Bool" => return none
+                default                                                                                        => { }
+            }
+        }
+
+        // A '@flags' enum is the integer it is: C's enum of flags, or its 'Flags' typedef.
+        if let flags = type as? NamedTypeSymbol, flags.typeKind == .Enum && flags.isFlags {
+            return none
+        }
+
+        // A struct of what C has is the C struct of the same fields, in order.
+        if let structure = type as? NamedTypeSymbol, structure.typeKind == .Struct && !structure.isGenericDefinition && !visiting.contains(structure) {
+            visiting.insert(structure)
+            if structure.isConstructed {
+                return "'\(structure.toDisplayString())' is generic, and C has no generics"
+            }
+
+            // A deinit runs where Sable lets go of the value; C would copy it and never run it.
+            if Compilation.hasDeinit(structure) {
+                return "'\(structure.name)' has a deinit, which C would never run"
+            }
+
+            let fields = Compilation.storedFields(structure)
+            if fields.isEmpty {
+                return "'\(structure.name)' has no fields, and a C struct has at least one"
+            }
+
+            for field in fields {
+                // An inline array is C's array in a struct, of its elements in
+                // order (a union's storage is one); C passes no array alone.
+                var element = field.type
+                while let array = element as? ArrayTypeSymbol, array.arrayKind == .Fixed, let capacity = array.capacity, capacity > 0, array.capacityParameter == none {
+                    element = array.elementType
+                }
+
+                if let why = Compilation.whyNotC(element, &visiting) {
+                    return "'\(structure.name).\(field.name)' is '\(field.type.toDisplayString())', and \(why)"
+                }
+            }
+
+            visiting.remove(structure)
+            return none
+        }
+
+        return "'\(type.toDisplayString())' is not a C type; what crosses is an integer, F32, F64, Bool, a RawPtr, a '@flags' enum, or a struct of those"
+    }
+}

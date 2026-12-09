@@ -1,0 +1,128 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.NotLowered.cs: reporting what lowering has no code
+// for (S7000), and an inline array too large to lower (S7004). Its fields,
+// '_requests' and '_tooLargeArray', are SilGen's 'requests' and
+// 'tooLargeArray' (SilGen.sb): an extension holds no stored property.
+//
+// All of it is ported.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Syntax
+
+extension SilGen {
+    /// Reports what lowering has no code for (S7000). In the standard
+    /// library it says the function it is in, and is placed at the
+    /// program's own code that needs that function, where one generic
+    /// function led to another: what the library holds is not the
+    /// program's to change.
+    fn reportNotLowered(_ at: SyntaxNode, _ what: String) {
+        // What failed to lower because an inline array in it is too large
+        // says so (S7004), where the program needs it.
+        if let tooLarge = tooLargeArray {
+            tooLargeArray = none
+            let array = tooLarge.array
+            let heap = array.arrayKind == .Inline ? "[>..]" : "[]"
+            addAnchored(SableDiagnostic.error(.ERR_InlineArrayTooLarge, at.span,
+                "'\(array.toDisplayString())' takes \(tooLarge.bytes) bytes held inline, more than the \(TypeLayout.maximumInlineBytes) an inline array may: "
+                + "use '\(array.elementType.toDisplayString())\(heap)', whose elements are on the heap"), at)
+            return
+        }
+
+        var message = "SIL lowering does not handle \(what) yet"
+        guard var tree = compilation.treeOf(at), SilGen.isStandardLibrary(tree) else {
+            addAnchored(SableDiagnostic.error(.ERR_NotLoweredYet, at.span, message), at)
+            return
+        }
+
+        let position = textOf(tree).linePosition(at.span.start)
+        message += ", in '\(SilGen.enclosingFunction(at))' of the standard library (\(tree.path):\(position.line):\(position.column))"
+        var span = at.span
+        var anchor = at
+        var instance = loweringInstance
+        while let asking = instance, let request = requests[asking] {
+            if let requested = compilation.treeOf(request), !SilGen.isStandardLibrary(requested) {
+                span = request.span
+                anchor = request
+                tree = requested
+                break
+            }
+
+            instance = instanceOrigins[asking]!.requester
+        }
+
+        // What is only tried, a witness compiled once for one, reports
+        // nothing.
+        let before = diagnosticBag.items.count
+        addAnchored(SableDiagnostic.error(.ERR_NotLoweredYet, span, message), anchor)
+        if diagnosticBag.items.count > before && files[before] == none {
+            files[before] = tree
+        }
+    }
+
+    /// A file's text, for its lines and columns: made once.
+    fn textOf(_ tree: SourceFile) -> SourceLines {
+        if let known = texts[tree] {
+            return known
+        }
+
+        let text = SourceLines(tree.text)
+        texts[tree] = text
+        return text
+    }
+
+    /// A file of the standard library: the one the compiler carries, or
+    /// the program's own standing in for it.
+    static fn isStandardLibrary(_ tree: SourceFile) -> Bool {
+        let path = tree.path.replacing("\\", with: "/")
+        return path.hasPrefix("lib/Sable.") || path.contains("/lib/Sable.")
+    }
+
+    /// A function's name, or of one with none, a closure, where it is.
+    static fn nameOf(_ function: FunctionSymbol) -> String {
+        var at: Symbol? = function
+        while let symbol = at {
+            if !symbol.name.isEmpty {
+                return symbol.name
+            }
+
+            at = symbol.containingSymbol
+        }
+
+        return "a closure"
+    }
+
+    static fn enclosingFunction(_ at: SyntaxNode) -> String {
+        var current: SyntaxNode? = at
+        while let node = current {
+            if let function = FunctionDeclarationSyntax.cast(node) {
+                return function.identifier.text
+            }
+
+            if InitDeclarationSyntax.cast(node) != none {
+                return "init"
+            }
+
+            if DeinitDeclarationSyntax.cast(node) != none {
+                return "deinit"
+            }
+
+            if SubscriptDeclarationSyntax.cast(node) != none {
+                return "subscript"
+            }
+
+            if DeclarationSyntax.cast(node) != none {
+                for token in node.descendantTokens() {
+                    if token.kind == SableKind.IdentifierToken.raw {
+                        return token.text
+                    }
+                }
+            }
+
+            current = node.parent
+        }
+
+        return "the file"
+    }
+}

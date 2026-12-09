@@ -1,0 +1,205 @@
+module Main
+
+// src/Sable.Driver/Commands/FmtCommand.cs: 'sable fmt [paths...] [--check]'
+// formats Sable source in place, in the one style there is (docs/05 §5.7),
+// with SyntaxFormatter (compiler/src/Syntax/SyntaxFormatter.sb). A file with
+// a syntax error is left alone and reported: formatting preserves the tree,
+// and a broken tree is not worth preserving.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+
+struct FmtCommand {
+    static fn run(_ arguments: String[:]) -> Int {
+        var check = false
+        var paths: String[>..] = []
+        for argument in arguments {
+            if argument == "--check" {
+                check = true
+            } else if argument == "-" && arguments.count == 1 {
+                return FmtCommand.formatStandardInput()
+            } else if argument.hasPrefix("-") {
+                return ToolCommands.badUsage("fmt")
+            } else {
+                paths.append(argument)
+            }
+        }
+
+        if paths.isEmpty {
+            paths.append(".")
+        }
+
+        var failed = false
+        var unformatted = 0
+        for path in paths {
+            if !File.exists(path) && !Directory.exists(path) {
+                Lines.error("sable fmt: no file or directory '\(path)'")
+                failed = true
+            }
+        }
+
+        for file in FmtCommand.sourceFiles(paths) {
+            let text = Library.source(file)
+            let parsed = ParsedFile.parse(text, FmtCommand.options)
+            if FmtCommand.reportErrors(parsed, file) {
+                Lines.error("sable fmt: \(file) has syntax errors; not formatted")
+                failed = true
+                continue
+            }
+
+            let formatted = SyntaxFormatter.format(SyntaxNode(parsed.root))
+            if formatted == text {
+                continue
+            }
+
+            unformatted += 1
+            if check {
+                Lines.out(file)
+            } else {
+                do {
+                    try File.write(file, formatted)
+                } catch {
+                    Lines.error("sable fmt: cannot write '\(file)'")
+                    failed = true
+                }
+            }
+        }
+
+        return failed || (check && unformatted > 0) ? 1 : 0
+    }
+
+    /// What a file is parsed under: ParseOptions.Default, for this machine
+    /// with no symbol defined.
+    static var options: ParseOptions => ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set<String>())
+
+    /// Writes the parse's errors, each with its line, and says whether there
+    /// were any.
+    static fn reportErrors(_ parsed: ParsedFile, _ path: String) -> Bool {
+        var found = false
+        let file = SourceFile(path, parsed)
+        for diagnostic in parsed.diagnostics {
+            if diagnostic.severity == .Error {
+                Lines.error(LibraryGenerators.format(diagnostic, file))
+                found = true
+            }
+        }
+
+        return found
+    }
+
+    static fn formatStandardInput() -> Int {
+        var bytes: U8[>..] = []
+        do {
+            let input = Console.standardInput
+            while true {
+                let more = try input.read(upTo: 65536)
+                if more.isEmpty {
+                    break
+                }
+
+                bytes.append(contentsOf: more)
+            }
+        } catch {
+            Lines.error("sable fmt: cannot read standard input")
+            return 1
+        }
+
+        // A byte order mark is the reader's, not the text's.
+        var text = String.fromUtf8Lossy(bytes)
+        if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+            text = String.fromUtf8Lossy(bytes[3...])
+        }
+
+        let parsed = ParsedFile.parse(text, FmtCommand.options)
+        if FmtCommand.reportErrors(parsed, "<stdin>") {
+            return 1
+        }
+
+        Lines.write(SyntaxFormatter.format(SyntaxNode(parsed.root)))
+        return 0
+    }
+
+    /// The files the paths name: a file as given, and every '.sb' file under
+    /// a directory, skipping 'target/' and hidden directories, in a stable
+    /// order.
+    static fn sourceFiles(_ paths: String[:]) -> String[>..] {
+        var files: String[>..] = []
+        for path in paths {
+            if Directory.exists(path) {
+                FmtCommand.walk(path, &files)
+            } else if File.exists(path) {
+                files.append(path)
+            }
+        }
+
+        return files
+    }
+
+    /// A directory's '.sb' files, then its directories', each in ordinal
+    /// order, as Directory.GetFiles and GetDirectories name them.
+    static fn walk(_ directory: String, _ files: inout String[>..]) {
+        var names: String[>..] = []
+        var directories: String[>..] = []
+        do {
+            for try entry in try Directory.entries(directory) {
+                let name = entry.name
+                if entry.isDirectory {
+                    directories.append(name)
+                } else if FmtCommand.isSource(name) {
+                    names.append(name)
+                }
+            }
+        } catch {
+            return
+        }
+
+        names.sort()
+        directories.sort()
+        for name in names {
+            files.append(FmtCommand.combine(directory, name))
+        }
+
+        for name in directories {
+            if name == "target" || name.hasPrefix(".") {
+                continue
+            }
+
+            FmtCommand.walk(FmtCommand.combine(directory, name), &files)
+        }
+    }
+
+    /// Whether '*.sb' matches the name, as Windows matches it there: with
+    /// case ignored.
+    static fn isSource(_ name: String) -> Bool {
+        #if os(windows)
+        return name.lowercased().hasSuffix(".sb")
+        #else
+        return name.hasSuffix(".sb")
+        #endif
+    }
+
+    /// Path.Combine: the name after the directory and the system's
+    /// separator, unless the directory ends in one.
+    static fn combine(_ directory: String, _ name: String) -> String {
+        if directory.isEmpty {
+            return name
+        }
+
+        #if os(windows)
+        if directory.hasSuffix("/") || directory.hasSuffix("\\") {
+            return directory + name
+        }
+
+        return directory + "\\" + name
+        #else
+        if directory.hasSuffix("/") {
+            return directory + name
+        }
+
+        return directory + "/" + name
+        #endif
+    }
+}

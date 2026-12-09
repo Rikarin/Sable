@@ -1,0 +1,292 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/AssociatedTypes.cs: reading a protocol's associated
+// types through a generic type: what 'C.Item' names, and what it becomes
+// once 'C' is known.
+
+import Sable.Collections
+
+public struct AssociatedTypes {
+    /// A protocol's associated types together with those of every protocol
+    /// it refines, since 'C: BidirectionalCollection' also has an Element.
+    public static fn all(_ proto: NamedTypeSymbol) -> TypeParameterSymbol[>..] {
+        var found: TypeParameterSymbol[>..] = []
+        var seen = Set<Symbol>()
+        var pending: NamedTypeSymbol[>..] = [proto]
+        while !pending.isEmpty {
+            let current = pending.removeLast()
+            if !seen.insert(current.originalDefinition) {
+                continue
+            }
+
+            for associated in current.associatedTypes {
+                found.append(associated)
+            }
+
+            for refined in current.baseTypes {
+                if let parent = refined as? NamedTypeSymbol, parent.typeKind == .Protocol {
+                    pending.append(parent)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// Every protocol a protocol refines, through every level, by its
+    /// definition: not itself.
+    public static fn refinedProtocols(_ proto: NamedTypeSymbol) -> NamedTypeSymbol[>..] {
+        var found: NamedTypeSymbol[>..] = []
+        var seen = Set<Symbol>()
+        _ = seen.insert(proto.originalDefinition)
+        var pending: NamedTypeSymbol[>..] = [proto.originalDefinition]
+        while !pending.isEmpty {
+            for refined in pending.removeLast().baseTypes {
+                if let parent = refined as? NamedTypeSymbol, parent.typeKind == .Protocol, seen.insert(parent.originalDefinition) {
+                    found.append(parent.originalDefinition)
+                    pending.append(parent.originalDefinition)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The associated type called 'name' that these constraints provide,
+    /// or none.
+    public static fn find(_ constraints: TypeSymbol[>..], _ name: String) -> TypeParameterSymbol? {
+        for constraint in constraints {
+            var parts: TypeSymbol[>..] = [constraint]
+            if let composition = constraint as? CompositionTypeSymbol {
+                parts = composition.parts
+            }
+
+            for part in parts {
+                guard let proto = part as? NamedTypeSymbol, proto.typeKind == .Protocol else {
+                    continue
+                }
+
+                for associated in AssociatedTypes.all(proto) {
+                    if associated.name == name {
+                        return associated
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// True for the implicit 'Self' of a protocol.
+    public static fn isProtocolSelf(_ type: TypeSymbol) -> Bool {
+        guard let parameter = type as? TypeParameterSymbol, let proto = parameter.containingSymbol as? NamedTypeSymbol, proto.typeKind == .Protocol,
+            let own = proto.selfTypeParameter else {
+            return false
+        }
+
+        return own === parameter
+    }
+
+    /// True for a type whose associated types can only be named, not
+    /// resolved.
+    public static fn isAbstract(_ type: TypeSymbol) -> Bool {
+        return type is TypeParameterSymbol || type is DependentMemberTypeSymbol
+    }
+
+    /// What a generic type is known to conform to, with what the 'where'
+    /// clauses around add to it.
+    public static fn constraintsOf(_ type: TypeSymbol, _ context: TypeEquivalence?) -> TypeSymbol[>..] {
+        var constraints = AssociatedTypes.constraintsOf(type)
+        if let equivalence = context {
+            constraints.append(contentsOf: equivalence.extraConstraints(type))
+        }
+
+        return constraints
+    }
+
+    /// What a generic type is known to conform to: a parameter's declared
+    /// constraints, or an associated type's, read through its base.
+    public static fn constraintsOf(_ type: TypeSymbol) -> TypeSymbol[>..] {
+        if let parameter = type as? TypeParameterSymbol {
+            // A protocol's Self is whatever conforms to it.
+            if AssociatedTypes.isProtocolSelf(parameter), let proto = parameter.containingSymbol as? NamedTypeSymbol {
+                var constraints: TypeSymbol[>..] = [proto]
+                constraints.append(contentsOf: parameter.constraints)
+                return constraints
+            }
+
+            return parameter.constraints
+        }
+
+        // 'some Sequence<Int>' is a Sequence, and what its arguments say.
+        if let opaque = type as? OpaqueTypeSymbol {
+            return [opaque.constraint]
+        }
+
+        if let member = type as? DependentMemberTypeSymbol {
+            let constraints = member.associated.constraints
+            guard !constraints.isEmpty, let proto = member.associated.containingSymbol as? NamedTypeSymbol else {
+                return constraints
+            }
+
+            // 'associatedtype Slice: Collection<Element>' speaks of the
+            // protocol's own Element; through C it is C.Element.
+            return AssociatedTypes.throughBase(proto, member.baseType).applyAll(constraints)
+        }
+
+        return []
+    }
+
+    /// The substitution that reads a protocol's own 'Self' and associated
+    /// types through a generic base.
+    public static fn throughBase(_ proto: NamedTypeSymbol, _ baseType: TypeSymbol) -> TypeSubstitution {
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        if let own = proto.selfTypeParameter {
+            map[own] = baseType
+        }
+
+        for associated in AssociatedTypes.all(proto) {
+            map[associated] = AssociatedTypes.member(baseType, associated)
+        }
+
+        return TypeSubstitution(map)
+    }
+
+    /// 'throughBase' for reading one type: only the associated types it
+    /// mentions are resolved. A concrete conformer's associated type can be
+    /// inferred from another one, which resolving every one of them for
+    /// each would ask again and again, many times over for a type that does
+    /// not say them.
+    public static fn throughBase(_ proto: NamedTypeSymbol, _ baseType: TypeSymbol, _ reading: TypeSymbol) -> TypeSubstitution {
+        var mentioned = Set<Symbol>()
+        if !AssociatedTypes.mentioned(reading, &mentioned) {
+            return AssociatedTypes.throughBase(proto, baseType)
+        }
+
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        if let own = proto.selfTypeParameter {
+            map[own] = baseType
+        }
+
+        for associated in AssociatedTypes.all(proto) {
+            if mentioned.contains(associated) && map[associated] == none {
+                map[associated] = AssociatedTypes.member(baseType, associated)
+            }
+        }
+
+        return TypeSubstitution(map)
+    }
+
+    /// The type parameters a type is made of, or false for a kind of type
+    /// this does not take apart.
+    static fn mentioned(_ type: TypeSymbol, _ found: inout Set<Symbol>) -> Bool {
+        if let parameter = type as? TypeParameterSymbol {
+            _ = found.insert(parameter)
+            return true
+        }
+
+        if let member = type as? DependentMemberTypeSymbol {
+            return AssociatedTypes.mentioned(member.baseType, &found)
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            for argument in named.typeArguments {
+                if !AssociatedTypes.mentioned(argument, &found) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            if !AssociatedTypes.mentioned(array.elementType, &found) {
+                return false
+            }
+
+            if let capacity = array.capacityParameter {
+                _ = found.insert(capacity)
+            }
+
+            return true
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return AssociatedTypes.mentioned(optional.underlyingType, &found)
+        }
+
+        if let reference = type as? ReferenceTypeSymbol {
+            return AssociatedTypes.mentioned(reference.referencedType, &found)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            for element in tuple.elementTypes {
+                if !AssociatedTypes.mentioned(element, &found) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            for parameter in function.parameterTypes {
+                if !AssociatedTypes.mentioned(parameter, &found) {
+                    return false
+                }
+            }
+
+            if !AssociatedTypes.mentioned(function.returnType, &found) {
+                return false
+            }
+
+            if let thrown = function.thrownType {
+                return AssociatedTypes.mentioned(thrown, &found)
+            }
+
+            return true
+        }
+
+        if let metatype = type as? MetatypeTypeSymbol {
+            return AssociatedTypes.mentioned(metatype.instanceType, &found)
+        }
+
+        return type.isError
+    }
+
+    /// 'Base.Associated': resolved when the base is a concrete conformer,
+    /// and kept as a dependent member while it is still generic.
+    public static fn member(_ baseType: TypeSymbol, _ associated: TypeParameterSymbol) -> TypeSymbol {
+        if baseType.isError {
+            return baseType
+        }
+
+        // Inside a protocol, 'Self.Item' is just 'Item'.
+        if AssociatedTypes.isProtocolSelf(baseType) {
+            return associated
+        }
+
+        // 'some Sequence<Int>' says its Element is an Int.
+        if let opaque = baseType as? OpaqueTypeSymbol, let argument = opaque.argumentFor(associated) {
+            return argument
+        }
+
+        if let conformer = baseType as? NamedTypeSymbol, conformer.typeKind != .Protocol,
+            let bound = ConformanceChecker.resolveAssociated(conformer, associated) {
+            // 'alias Item = T' names the conformer's own parameter, so
+            // Tagged<String> binds Item to String.
+            return TypeSubstitution.forType(conformer).apply(bound)
+        }
+
+        // An array says what an associated type is in the extension that
+        // conforms it: 'alias Iter = ArrayIterator<Element>', its element
+        // read in.
+        if let array = baseType as? ArrayTypeSymbol, let proto = associated.containingSymbol as? NamedTypeSymbol, proto.typeKind == .Protocol,
+            let conformance = Compilation.arrayConformance(array, proto),
+            let given = ConformanceChecker.resolveAssociated(conformance.carrier, associated) {
+            return conformance.substitution.apply(given)
+        }
+
+        return DependentMemberTypeSymbol(baseType, associated)
+    }
+}

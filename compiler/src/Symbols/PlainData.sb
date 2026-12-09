@@ -1,0 +1,312 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/PlainData.cs: which values are their bytes and nothing
+// else (SYNTAX.md "Views of a slice's bytes", docs/02 §2.5): the types a
+// slice of one may be seen as a slice of another as, with nothing copied.
+//
+// 'PlainData' is met by what a type is made of, as Sendable is: the
+// integers and the floats, and a struct of them laid out with no padding
+// (every byte of it a byte of a field) with no deinit, that is not
+// '@noncopy' or '@inline_layout'; and an inline array, 'T[k]', of one.
+// Every pattern of bits is a value of each, and a value holds nothing but
+// its bits, so a run of one type's values may be read and written as a run
+// of another's.
+//
+// Not a Bool or a Char, which not every pattern of bits is; not an enum, a
+// union or an optional, whose tag is not; not a class, an array with a
+// buffer, a closure or a reference, which hold an address the bytes would
+// let a program forge; not a tuple, whose layout is not promised; and not a
+// struct with padding, whose bytes there are no one's. A type parameter is
+// PlainData when it is constrained to be.
+//
+// The layout is C's (LlvmEmitter.Layout.cs): each field at the next offset
+// its alignment allows, the whole rounded up to its largest alignment; a
+// '@packed' struct's fields one after another, an '@align(n)' one's size
+// rounded up to n.
+
+import Sable.Collections
+
+/// A value's size and alignment, when it is PlainData; else why it is not.
+struct PlainDataShape {
+    let size: Int
+    let align: Int
+    let why: String?
+
+    init(_ size: Int, _ align: Int, _ why: String?) {
+        self.size = size
+        self.align = align
+        self.why = why
+    }
+
+    static fn refused(_ why: String) -> PlainDataShape {
+        return PlainDataShape(0, 0, why)
+    }
+}
+
+public struct PlainData {
+    /// True for the core's 'PlainData' protocol.
+    public static fn isPlainDataProtocol(_ type: TypeSymbol) -> Bool {
+        guard let named = type as? NamedTypeSymbol, named.name == "PlainData", named.typeKind == .Protocol,
+            let home = named.containingSymbol as? ModuleSymbol else {
+            return false
+        }
+
+        return home.name == "Sable.Core"
+    }
+
+    /// A protocol that is PlainData, or refines it.
+    public static fn refines(_ constraint: TypeSymbol) -> Bool {
+        var seen: TypeSymbol[>..] = []
+        return PlainData.refines(constraint, &seen)
+    }
+
+    static fn refines(_ constraint: TypeSymbol, _ seen: inout TypeSymbol[>..]) -> Bool {
+        if PlainData.isPlainDataProtocol(constraint) {
+            return true
+        }
+
+        if let composition = constraint as? CompositionTypeSymbol {
+            for part in composition.parts {
+                if PlainData.refines(part, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        guard let proto = constraint as? NamedTypeSymbol, proto.typeKind == .Protocol, !seen.contains(where: { $0.equals(proto) }) else {
+            return false
+        }
+
+        seen.append(proto)
+        for baseType in proto.baseTypes {
+            if PlainData.refines(baseType, &seen) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Why a type is not PlainData, or none when it is.
+    public static fn why(_ type: TypeSymbol) -> String? {
+        var seen = Set<Symbol>()
+        return PlainData.layout(type, &seen).why
+    }
+
+    static fn layout(_ type: TypeSymbol, _ seen: inout Set<Symbol>) -> PlainDataShape {
+        if type is ErrorTypeSymbol {
+            return PlainDataShape(1, 1, none)
+        }
+
+        if let parameter = type as? TypeParameterSymbol {
+            if parameter.constraints.contains(where: { PlainData.refines($0) }) {
+                return PlainDataShape(0, 0, none)
+            }
+
+            return PlainDataShape.refused("'\(parameter.name)' is not constrained to be PlainData")
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            if array.arrayKind == .Fixed, let count = array.capacity {
+                let element = PlainData.layout(array.elementType, &seen)
+                if let why = element.why {
+                    return PlainDataShape.refused("its elements are '\(array.elementType.toDisplayString())': \(why)")
+                }
+
+                return PlainDataShape(element.size * Int(count), element.align, none)
+            }
+
+            return PlainDataShape.refused("'\(array.toDisplayString())' holds its elements in a buffer it refers to")
+        }
+
+        if type is ReferenceTypeSymbol {
+            return PlainDataShape.refused("a reference is an address")
+        }
+
+        if type is FunctionTypeSymbol {
+            return PlainDataShape.refused("a closure refers to what it captures")
+        }
+
+        if type is OptionalTypeSymbol {
+            return PlainDataShape.refused("an optional's tag is not any pattern of bits")
+        }
+
+        if type is TupleTypeSymbol {
+            return PlainDataShape.refused("a tuple's layout is not promised; declare a struct")
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            if named.typeKind == .Protocol {
+                return PlainData.refines(named) ? PlainDataShape(0, 0, none) : PlainDataShape.refused("'\(named.toDisplayString())' does not refine PlainData")
+            }
+
+            return PlainData.named(named, &seen)
+        }
+
+        return PlainDataShape.refused("'\(type.toDisplayString())' is not made of plain bytes")
+    }
+
+    /// The size and alignment of a builtin, or why it is not plain bytes.
+    static fn builtin(_ type: NamedTypeSymbol) -> PlainDataShape {
+        let name = type.name
+        if name == "I8" || name == "U8" {
+            return PlainDataShape(1, 1, none)
+        }
+
+        if name == "I16" || name == "U16" || name == "F16" || name == "BF16" {
+            return PlainDataShape(2, 2, none)
+        }
+
+        if name == "I32" || name == "U32" || name == "F32" {
+            return PlainDataShape(4, 4, none)
+        }
+
+        if name == "I64" || name == "U64" || name == "F64" || name == "Int" || name == "UInt" {
+            return PlainDataShape(8, 8, none)
+        }
+
+        if name == "I128" || name == "U128" {
+            return PlainDataShape(16, 16, none)
+        }
+
+        if name == "Bool" {
+            return PlainDataShape.refused("not every byte is a Bool")
+        }
+
+        if name == "Char" {
+            return PlainDataShape.refused("not every pattern of bits is a Char")
+        }
+
+        return PlainDataShape.refused("'\(name)' is not made of plain bytes")
+    }
+
+    static fn named(_ type: NamedTypeSymbol, _ seen: inout Set<Symbol>) -> PlainDataShape {
+        if type.typeKind == .Builtin && type.typeArguments.isEmpty {
+            return PlainData.builtin(type)
+        }
+
+        if type.typeKind == .Class || type.typeKind == .Actor {
+            return PlainDataShape.refused("'\(type.toDisplayString())' is a class, which a value refers to")
+        }
+
+        if type.typeKind == .Enum || type.typeKind == .Union {
+            return PlainDataShape.refused("'\(type.toDisplayString())' is a choice, whose tag is not any pattern of bits")
+        }
+
+        if type.typeKind != .Struct {
+            return PlainDataShape.refused("'\(type.toDisplayString())' is not made of plain bytes")
+        }
+
+        let definition = type.originalDefinition
+        if definition.isNoncopyable {
+            return PlainDataShape.refused("'\(type.toDisplayString())' is '@noncopy': a copy of its bytes would be a second one")
+        }
+
+        if definition.isInlineLayout {
+            return PlainDataShape.refused("'\(type.toDisplayString())' is '@inline_layout', its bytes laid out for its block")
+        }
+
+        if definition.members.contains(where: { ($0 as? FunctionSymbol)?.functionKind == .Deinitializer }) {
+            return PlainDataShape.refused("'\(type.toDisplayString())' has a deinit, which its bytes do not")
+        }
+
+        if !seen.insert(definition) {
+            return PlainDataShape.refused("'\(type.toDisplayString())' holds itself")
+        }
+
+        defer {
+            _ = seen.remove(definition)
+        }
+
+        let substitution = type.isConstructed ? TypeSubstitution.forType(type) : TypeSubstitution.empty
+        var fields: FieldSymbol[>..] = []
+        for member in definition.members {
+            if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed {
+                fields.append(field)
+            }
+        }
+
+        if fields.isEmpty {
+            return PlainDataShape.refused("'\(type.toDisplayString())' has no bytes")
+        }
+
+        var offset = 0
+        var align = definition.isPacked ? 1 : 0
+        var generic = false
+        for field in fields {
+            let fieldType = substitution.apply(field.type)
+            let part = PlainData.layout(fieldType, &seen)
+            if let why = part.why {
+                return PlainDataShape.refused("its field '\(field.name)' is '\(fieldType.toDisplayString())': \(why)")
+            }
+
+            // A type parameter's size is known only where it is given:
+            // fields of the one type parameter alone have nothing between them.
+            if part.size == 0 {
+                generic = true
+                continue
+            }
+
+            if !definition.isPacked {
+                if offset % part.align != 0 {
+                    return PlainDataShape.refused("'\(type.toDisplayString())' has padding before '\(field.name)', bytes that are no field's")
+                }
+
+                if part.align > align {
+                    align = part.align
+                }
+            }
+
+            offset += part.size
+        }
+
+        if generic {
+            var parameters: TypeSymbol[>..] = []
+            for field in fields {
+                let fieldType = substitution.apply(field.type)
+                if !parameters.contains(where: { $0.equals(fieldType) }) {
+                    parameters.append(fieldType)
+                }
+            }
+
+            if parameters.count == 1 && parameters[0] is TypeParameterSymbol {
+                return PlainDataShape(0, 0, none)
+            }
+
+            return PlainDataShape.refused("'\(type.toDisplayString())' mixes fields whose sizes are known only where it is used, so whether it has padding is not known")
+        }
+
+        let declared = definition.alignment > 1 ? Int(definition.alignment) : 1
+        if declared > align {
+            align = declared
+        }
+
+        if offset % align != 0 {
+            return PlainDataShape.refused("'\(type.toDisplayString())' has padding at its end, bytes that are no field's")
+        }
+
+        return PlainDataShape(offset, align, none)
+    }
+
+    /// For a message that a type does not meet a constraint: why, where the
+    /// constraint is PlainData.
+    public static fn because(_ type: TypeSymbol, _ constraint: TypeSymbol) -> String {
+        guard PlainData.isPlainDataProtocol(constraint), let why = PlainData.why(type) else {
+            return ""
+        }
+
+        return ": \(why)"
+    }
+
+    /// Why a type that declares ': PlainData', or a protocol that refines
+    /// it, is not; none when it is.
+    public static fn whyNotAsDeclared(_ type: NamedTypeSymbol) -> String? {
+        guard let reason = PlainData.why(type) else {
+            return none
+        }
+
+        return "'\(type.name)' cannot be PlainData: \(reason)"
+    }
+}

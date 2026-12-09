@@ -1,0 +1,453 @@
+module Main
+
+// src/Sable.Driver/Packages/ManifestEvaluator.cs: a manifest written in
+// Sable — 'package.sb' or 'workspace.sb' (docs/05 §5.2) — evaluated to
+// canonical TOML, which 'Manifest' then reads as it reads 'sable.toml'; and
+// ManifestFiles, where a package's manifest is.
+//
+// The file is checked against the rules that keep a manifest data
+// (§5.2.4): it imports nothing but 'Sable.Build', has no conditional
+// compilation, and declares its value. It is then compiled with
+// 'Sable.Build' and a 'main' that prints 'renderManifest(manifest)', and
+// run in the SIL interpreter under a step limit. Results are cached by
+// content: in memory for the process, and on disk under
+// '$SABLE_HOME/manifests', keyed by the manifest's text, 'Sable.Build''s,
+// and the compiler's identity.
+//
+// The library is lowered where the manifest reaches it, not whole
+// (SilGen.Lower): the interpreter runs the same functions.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Syntax
+import Sable.Text
+
+struct ManifestEvaluator {
+    /// Enough for any manifest a person would write; a loop that never ends
+    /// stops here.
+    static var stepLimit: Int => 20_000_000
+
+    /// Each manifest evaluated in this process, by its key: any thread
+    /// reading a package may ask (the C#'s ConcurrentDictionary).
+    static let memory: Mutex<Dictionary<String, String>> = Mutex([:])
+
+    /// The value each kind of manifest declares, and its type.
+    static fn declared(_ path: String) -> (value: String, type: String) {
+        return Path.fileName(path) == ManifestFiles.workspaceFile ? (value: "workspace", type: "Workspace") : (value: "manifest", type: "Package")
+    }
+
+    /// The manifest at 'path', evaluated to canonical TOML; or why it could
+    /// not be: it breaks a rule, does not type-check, or traps.
+    static fn evaluate(_ path: String) throws(PackageError) -> String {
+        let text = Library.source(path)
+        let key = ManifestEvaluator.key(path, text)
+        if let known = ManifestEvaluator.memory.withLock({ $0[key] }) {
+            return known
+        }
+
+        let cached = Path.join(ManifestEvaluator.cacheDirectory, key + ".toml")
+        if File.exists(cached) {
+            let toml = Library.source(cached)
+            _ = ManifestEvaluator.memory.withLock({ $0.updateValue(toml, forKey: key) })
+            return toml
+        }
+
+        let toml = try ManifestEvaluator.evaluateUncached(path, text)
+
+        // A cache that cannot be written is only slower.
+        _ = try? Directory.create(ManifestEvaluator.cacheDirectory, recursive: true)
+        let unique = "\(UUID.random())".replacing("-", with: "")
+        let temporary = cached + "." + unique
+        if (try? File.write(temporary, toml)) != none {
+            _ = try? File.rename(from: temporary, to: cached, overwrite: true)
+        }
+
+        _ = ManifestEvaluator.memory.withLock({ $0.updateValue(toml, forKey: key) })
+        return toml
+    }
+
+    /// Where evaluated manifests are kept: '$SABLE_HOME/manifests' (default
+    /// '~/.sable/manifests').
+    static var cacheDirectory: String => Path.join(NativeBuild.sableHome, "manifests")
+
+    static fn key(_ path: String, _ text: String) -> String {
+        let library = TextBuilder()
+        for file in Library.module("Sable.Build", ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set<String>())) {
+            library.append(file.text)
+        }
+
+        return CacheKey.checksum("\(CompilerIdentity.current)\n\(Path.fileName(path))\n\(library.build())\n\(text)")
+    }
+
+    /// The 1-based line of a byte offset in 'text'.
+    static fn lineOf(_ text: String, _ offset: Int) -> Int => SourceLines(text).linePosition(offset).line
+
+    static fn evaluateUncached(_ path: String, _ text: String) throws(PackageError) -> String {
+        let (value, type) = ManifestEvaluator.declared(path)
+        let options = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set<String>(["DEBUG"]))
+        let tree = SourceFile(path.replacing("\\", with: "/"), ParsedFile.parse(text, options))
+        var errors: ManifestError[>..] = []
+        for diagnostic in tree.diagnostics {
+            if diagnostic.severity == .Error {
+                errors.append(ManifestError(file: path, line: ManifestEvaluator.lineOf(text, diagnostic.span.start), key: diagnostic.id, message: diagnostic.message))
+            }
+        }
+
+        if !errors.isEmpty {
+            throw PackageError.manifest(errors)
+        }
+
+        ManifestEvaluator.checkShape(tree, value, type, &errors, path)
+        if !errors.isEmpty {
+            throw PackageError.manifest(errors)
+        }
+
+        // Beside the manifest, so in its module (Compilation.isManifestFile).
+        let driverPath = Path.join(Path.directory(NativeBuild.fullPath(path)), "<manifest>.sb").replacing("\\", with: "/")
+        let driver = SourceFile(driverPath, ParsedFile.parse("import Sable.Build\n\nfn main() {\n    print(renderManifest(\(value)))\n}\n", options))
+        let program: SourceFile[>..] = [driver, tree]
+        var files = program
+        files.append(contentsOf: Library.forProgram(program, options))
+        let compilation = Compilation(files, options)
+        let declaration = ManifestEvaluator.lineOf(text, ManifestEvaluator.declarationOf(tree, value))
+        for diagnostic in compilation.getSemanticModel(tree).getDiagnostics() {
+            if diagnostic.severity == .Error {
+                errors.append(ManifestError(file: path, line: ManifestEvaluator.lineOf(text, diagnostic.span.start), key: diagnostic.id, message: diagnostic.message))
+            }
+        }
+
+        for diagnostic in compilation.getSemanticModel(driver).getDiagnostics() {
+            if diagnostic.severity == .Error {
+                // The value is there (checkShape saw it), so the driver fails only on its type.
+                errors.append(ManifestError(file: path, line: declaration, key: value, message: "'\(value)' must be a \(type) (docs/05 §5.2)"))
+            }
+        }
+
+        for diagnostic in compilation.getDiagnostics() {
+            if diagnostic.severity == .Error && diagnostic.span.start + diagnostic.span.length <= tree.length {
+                errors.append(ManifestError(file: path, line: ManifestEvaluator.lineOf(text, diagnostic.span.start), key: diagnostic.id, message: diagnostic.message))
+            }
+        }
+
+        if !errors.isEmpty {
+            var distinct: ManifestError[>..] = []
+            for error in errors {
+                if !distinct.contains(error) {
+                    distinct.append(error)
+                }
+            }
+
+            throw PackageError.manifest(distinct)
+        }
+
+        ManifestEvaluator.checkEffects(compilation, tree, &errors, path)
+        if !errors.isEmpty {
+            throw PackageError.manifest(errors)
+        }
+
+        let (silModule, lowering) = SilGen.lowerByFile(compilation, onDemand: { file in
+            !program.contains(where: { $0 === file })
+        })
+
+        for placed in lowering {
+            if placed.diagnostic.severity == .Error {
+                let span = placed.diagnostic.span
+                errors.append(ManifestError(file: path, line: ManifestEvaluator.lineOf(text, span.start + span.length <= tree.length ? span.start : 0), key: placed.diagnostic.id, message: placed.diagnostic.message))
+            }
+        }
+
+        if !errors.isEmpty {
+            throw PackageError.manifest(errors)
+        }
+
+        let problems = SilVerifier.verify(silModule)
+        if !problems.isEmpty {
+            throw PackageError.manifest([ManifestError(file: path, line: 1, key: "internal", message: "SIL verification failed: \(problems[0])")])
+        }
+
+        let interpreter = SilInterpreter(silModule, ManifestEvaluator.stepLimit)
+        do {
+            _ = try interpreter.run(silModule.entryPoint!)
+        } catch {
+            let reason = error.message.contains("step limit")
+                ? "evaluating it took more than \(SourceGenerators.grouped(ManifestEvaluator.stepLimit)) steps: a manifest is data, and should be quick to compute"
+                : "evaluating it trapped: \(error.message)"
+            throw PackageError.manifest([ManifestError(file: path, line: declaration, key: value, message: reason)])
+        }
+
+        var output = interpreter.output.build()
+        while output.hasSuffix("\n") {
+            output = output.slice(from: 0, to: output.count - 1)
+        }
+
+        return output + "\n"
+    }
+
+    /// Where 'let value' is declared: what an error about the value as a
+    /// whole points at.
+    static fn declarationOf(_ tree: SourceFile, _ value: String) -> Int {
+        guard let unit = CompilationUnitSyntax.cast(tree.root) else {
+            return 0
+        }
+
+        for member in unit.members {
+            if let field = FieldDeclarationSyntax.cast(member), let binding = BindingPatternSyntax.cast(field.declarator.pattern.node), binding.identifier.text == value {
+                return field.node.span.start
+            }
+        }
+
+        return 0
+    }
+
+    /// Where the first directive or text it disabled is: a token's trivia.
+    static fn firstDirective(_ node: GreenNode?, _ position: Int) -> Int? {
+        guard let green = node else {
+            return none
+        }
+
+        if green.isToken {
+            var at = position
+            for piece in green.leadingTrivia {
+                if piece.kind == SableKind.DirectiveTrivia.raw || piece.kind == SableKind.DisabledTextTrivia.raw {
+                    return at
+                }
+
+                at += piece.width
+            }
+
+            at += green.text.utf8Count
+            for piece in green.trailingTrivia {
+                if piece.kind == SableKind.DirectiveTrivia.raw || piece.kind == SableKind.DisabledTextTrivia.raw {
+                    return at
+                }
+
+                at += piece.width
+            }
+
+            return none
+        }
+
+        var at = position
+        for i in 0..<green.slotCount {
+            let slot = green.slot(i)
+            if let found = ManifestEvaluator.firstDirective(slot, at) {
+                return found
+            }
+
+            at += slot?.width ?? 0
+        }
+
+        return none
+    }
+
+    /// What can be told from the syntax alone: no module, no imports but
+    /// 'Sable.Build', no conditional compilation, and the value declared.
+    /// That nothing the manifest names may read, write or wait: a name or a
+    /// member access whose symbol is the core library's 'Runtime', 'Task'
+    /// or 'Region', or in one of them, or its 'print' (CheckEffects).
+    static fn checkEffects(_ compilation: Compilation, _ tree: SourceFile, _ errors: inout ManifestError[>..], _ path: String) {
+        let model = compilation.getSemanticModel(tree)
+        let text = tree.text
+        var reported = Set<Int>()
+        for node in tree.root.descendantNodes() {
+            if IdentifierNameSyntax.cast(node) == none && MemberAccessExpressionSyntax.cast(node) == none {
+                continue
+            }
+
+            guard let symbol = model.getSymbolOf(node), let used = ManifestEvaluator.effectOf(symbol) else {
+                continue
+            }
+
+            if !reported.contains(node.span.start) {
+                reported.insert(node.span.start)
+                errors.append(ManifestError(file: path, line: ManifestEvaluator.lineOf(text, node.span.start), key: "effect",
+                    message: "a manifest cannot use '\(used)': it may not read, write or wait, so that it means the same on every machine (docs/05 §5.2.4)"))
+            }
+        }
+    }
+
+    /// What 'symbol' would do that a manifest may not: the core type or
+    /// function it is, or is in (Effect).
+    static fn effectOf(_ symbol: Symbol) -> String? {
+        var current: Symbol? = symbol
+        while true {
+            guard let at = current else {
+                break
+            }
+
+            var inCore = false
+            if let container = at.containingSymbol, let owner = container as? ModuleSymbol, owner.name == CoreLibrary.moduleName {
+                inCore = true
+            }
+
+            if inCore {
+                if at is NamedTypeSymbol && (at.name == "Runtime" || at.name == "Task" || at.name == "Region") {
+                    return at.name
+                }
+
+                if at is FunctionSymbol && at.name == "print" {
+                    return "print"
+                }
+            }
+
+            current = at.containingSymbol
+        }
+
+        return none
+    }
+
+    static fn checkShape(_ tree: SourceFile, _ value: String, _ type: String, _ errors: inout ManifestError[>..], _ path: String) {
+        guard let unit = CompilationUnitSyntax.cast(tree.root) else {
+            return
+        }
+
+        let text = tree.text
+        if let declared = unit.moduleName {
+            errors.append(ManifestError(file: path, line: ManifestEvaluator.lineOf(text, declared.node.span.start), key: "module", message: "a manifest has no module declaration: it is evaluated on its own"))
+        }
+
+        for importing in unit.imports {
+            let name = Compilation.nameOf(importing.name)
+            if name != "Sable.Build" {
+                errors.append(ManifestError(file: path, line: ManifestEvaluator.lineOf(text, importing.node.span.start), key: "import", message: "a manifest cannot import '\(name)': it imports only Sable.Build, and may not read or write anything (docs/05 §5.2.4)"))
+            }
+        }
+
+        // At the directive, not the token it is trivia of: where the branch
+        // is not taken, that is past its '#endif'.
+        if let directive = ManifestEvaluator.firstDirective(tree.parsed.root, 0) {
+            errors.append(ManifestError(file: path, line: ManifestEvaluator.lineOf(text, directive), key: "#if", message: "a manifest has no conditional compilation: what depends on the platform is data the build applies, such as `when: .os(.linux)` on a dependency (docs/05 §5.2.4)"))
+            return
+        }
+
+        var declared = false
+        for member in unit.members {
+            if let field = FieldDeclarationSyntax.cast(member), field.letOrVarKeyword?.kind == SableKind.LetKeyword.raw, let binding = BindingPatternSyntax.cast(field.declarator.pattern.node), binding.identifier.text == value {
+                declared = true
+            }
+        }
+
+        if !declared {
+            errors.append(ManifestError(file: path, line: 1, key: value, message: "a \(Path.fileName(path)) declares `let \(value) = \(type) { ... }` (docs/05 §5.2)"))
+        }
+    }
+}
+
+/// Where a package's manifest is (docs/05 §5.2): 'package.sb' and, at a
+/// workspace root, 'workspace.sb' — Sable, evaluated — or 'sable.toml', the
+/// canonical form they evaluate to, read as it is.
+struct ManifestFiles {
+    static var packageFile: String => "package.sb"
+    static var workspaceFile: String => "workspace.sb"
+    static var tomlFile: String => "sable.toml"
+
+    /// Whether the directory has the file under exactly that name: where
+    /// names ignore case, a source file 'Package.sb' is no manifest.
+    static fn has(_ directory: String, _ name: String) -> Bool {
+        if !File.exists(Path.join(directory, name)) {
+            return false
+        }
+
+        if let names = try? Directory.list(directory) {
+            return names.contains(name)
+        }
+
+        return false
+    }
+
+    /// Whether the directory has a manifest of either kind.
+    static fn exists(_ directory: String) -> Bool {
+        return ManifestFiles.has(directory, ManifestFiles.packageFile) || ManifestFiles.has(directory, ManifestFiles.workspaceFile) || ManifestFiles.has(directory, ManifestFiles.tomlFile)
+    }
+
+    /// The file a person edits: 'package.sb', else 'workspace.sb', else
+    /// 'sable.toml'.
+    static fn pathIn(_ directory: String) -> String {
+        for name in [ManifestFiles.packageFile, ManifestFiles.workspaceFile] {
+            if ManifestFiles.has(directory, name) {
+                return Path.join(directory, name)
+            }
+        }
+
+        return Path.join(directory, ManifestFiles.tomlFile)
+    }
+
+    /// Every manifest file in the directory, in a fixed order: what a cache
+    /// of anything built from them hashes.
+    static fn text(_ directory: String) -> String {
+        let text = TextBuilder()
+        for name in [ManifestFiles.packageFile, ManifestFiles.workspaceFile, ManifestFiles.tomlFile] {
+            let path = Path.join(directory, name)
+            if File.exists(path) {
+                text.append(name)
+                text.append("\n")
+                text.append(Library.source(path))
+                text.append("\n")
+            }
+        }
+
+        return text.build()
+    }
+
+    /// The workspace a member's settings come from: the nearest manifest
+    /// above whose [workspace] lists the directory as a member, or none.
+    static fn workspaceAbove(_ directory: String) throws(PackageError) -> WorkspaceInheritance? {
+        var parent = Path.directory(directory)
+        var previous = directory
+        while parent != previous {
+            if ManifestFiles.exists(parent) {
+                if let workspace = (try ManifestFiles.load(parent)).workspace, Workspace.memberDirectories(parent, workspace).contains(directory) {
+                    return WorkspaceInheritance(directory: parent, file: ManifestFiles.pathIn(parent), workspace: workspace)
+                }
+            }
+
+            previous = parent
+            parent = Path.directory(parent)
+        }
+
+        return none
+    }
+
+    /// The manifest of the package or workspace in 'directory'; or why it is
+    /// not valid, or the directory has both kinds.
+    static fn load(_ given: String) throws(PackageError) -> Manifest {
+        let directory = NativeBuild.fullPath(given)
+        let hasSable = ManifestFiles.has(directory, ManifestFiles.packageFile) || ManifestFiles.has(directory, ManifestFiles.workspaceFile)
+        let toml = Path.join(directory, ManifestFiles.tomlFile)
+        if hasSable && ManifestFiles.has(directory, ManifestFiles.tomlFile) {
+            let one = ManifestFiles.has(directory, ManifestFiles.packageFile) ? ManifestFiles.packageFile : ManifestFiles.workspaceFile
+            throw PackageError.manifest([ManifestError(file: toml, line: 1, key: "manifest", message: "'\(directory)' has both \(one) and \(ManifestFiles.tomlFile); a package has one manifest, so delete one")])
+        }
+
+        if !hasSable {
+            let written = Library.source(toml)
+            let inheritance = Manifest.usesInheritance(written) ? try ManifestFiles.workspaceAbove(directory) : none
+            return try Manifest.parse(written, toml, inheritance)
+        }
+
+        // A package and its workspace in one directory: one manifest of both.
+        let text = TextBuilder()
+        if ManifestFiles.has(directory, ManifestFiles.packageFile) {
+            text.append(try ManifestEvaluator.evaluate(Path.join(directory, ManifestFiles.packageFile)))
+        }
+
+        if ManifestFiles.has(directory, ManifestFiles.workspaceFile) {
+            text.append("\n")
+            text.append(try ManifestEvaluator.evaluate(Path.join(directory, ManifestFiles.workspaceFile)))
+        }
+
+        let source = ManifestFiles.pathIn(directory)
+        do {
+            return (try Manifest.parse(text.build(), source)).relocated(source)
+        } catch {
+            // A value the reader refuses (a version that is not semver, a
+            // feature naming nothing) is the manifest's error, not the TOML's.
+            throw PackageError.manifest(error.errors.map { ManifestError(file: source, line: 1, key: $0.key, message: $0.message) })
+        }
+    }
+}

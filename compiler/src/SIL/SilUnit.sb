@@ -1,0 +1,300 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilUnit.cs: SilUnit, one unit of a program compiled
+// separately; CompiledGenerics, a library's generic code compiled once;
+// SilUnitInfo, what separate lowering tells the code generator about a
+// unit's module (SilModule.unit); and SilProgram, the declarations
+// lowering looks at, gathered once for all of a program's units.
+//
+// The C#'s records' 'Func<SyntaxTree, …>' members are closures over
+// SourceFile, the port's SyntaxTree. SilProgram's cache of each file's
+// declarations is a plain dictionary: the port lowers on one thread.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// One unit of a program compiled separately (docs/05 §5.4): the files it
+/// owns, whose functions it lowers; every other function of the program it
+/// only declares. A build compiles each unit to an object file and links
+/// them, so a change to one unit's function bodies rebuilds only that unit.
+///
+/// The compilation still holds the whole program — every declaration, so
+/// names, signatures, layouts and vtables come out the same in each unit —
+/// but only the owned files' bodies are bound and lowered.
+///
+/// What several units may need is made in each that needs it, and the
+/// linker keeps one: a generic function's instances (lowered where they are
+/// used, like C++ templates), witness thunks, reflection functions, class
+/// metadata (whose address is a class's identity) and the globals' storage.
+/// The unit holding the entry point also initialises and destroys every
+/// global.
+public final class SilUnit {
+    /// Whether a file is one of this unit's.
+    public let owns: (SourceFile) -> Bool
+
+    /// The library units compiled before this one whose generic code is
+    /// compiled once in their archives (#297 stage 7): a generic function
+    /// of theirs this unit calls with types it knows is called there, not
+    /// lowered here again — its body is neither bound nor lowered.
+    public var libraries: CompiledGenerics[>..] = []
+
+    /// The unit is a library's, kept as an archive other programs link
+    /// (CompiledGenerics): in an unspecialised build it compiles every
+    /// generic function of its files that can be compiled once, whether or
+    /// not its own code calls it, and defines each for every unit linked
+    /// with it.
+    public var compilesGenerics: Bool = false
+
+    /// For the unit that sets up the globals: another unit's file as it is
+    /// written, where the compilation has it from that unit's interface,
+    /// its bodies blanked; none where it has the file as written. Ordering
+    /// the globals reads the bodies of the functions their initial values
+    /// call.
+    public var source: ((SourceFile) -> SourceFile?)? = none
+
+    /// The files 'source' was asked for, and gave: what ordering the
+    /// globals read of other units.
+    public var readForOrder: Set<SourceFile> = Set<SourceFile>()
+
+    public init(_ owns: @escaping (SourceFile) -> Bool) {
+        self.owns = owns
+    }
+}
+
+/// A library's generic code, compiled once into its archive (#297 stage
+/// 7): the files it covers; each generic function it compiled, by its name
+/// without '$generic', with whether that code describes values; those other
+/// units may copy and specialise; those that write a value of a type they
+/// are given out with '?'; and the instances it keeps for every type they
+/// can be for.
+public final class CompiledGenerics {
+    public let covers: (SourceFile) -> Bool
+    public let functions: Dictionary<String, Bool>
+    public let inlinable: Set<String>
+    public let debugDescribing: Set<String>?
+    public let prepared: Set<String>?
+
+    public init(_ covers: @escaping (SourceFile) -> Bool, _ functions: Dictionary<String, Bool>, _ inlinable: Set<String>, debugDescribing: Set<String>? = none, prepared: Set<String>? = none) {
+        self.covers = covers
+        self.functions = functions
+        self.inlinable = inlinable
+        self.debugDescribing = debugDescribing
+        self.prepared = prepared
+    }
+}
+
+/// What separate lowering tells the code generator about a unit's module.
+public final class SilUnitInfo {
+    /// The functions only this unit defines — its files' functions, their
+    /// closures and initialisers' halves. Everything else the module
+    /// defines, another unit may define as well.
+    public var owned: Set<String> = Set<String>()
+
+    /// The functions other units define that this one may call or put in a
+    /// vtable, with their signatures.
+    public var external: Dictionary<String, FunctionType> = [:]
+
+    /// What this unit assumed about the program's types — each class's
+    /// superclass, deinit, fields and vtable, each struct's deinit — one
+    /// line per type. Every unit of a program must agree, or the units
+    /// cannot be linked.
+    public var abi: SortedDictionary<String, String> = SortedDictionary<String, String>()
+
+    /// For a unit that compiles a library's generics (SilUnit.CompilesGenerics):
+    /// each generic function of its files it compiled once, by its name
+    /// without '$generic', and whether that code describes values
+    /// (CompiledGenerics.Functions).
+    public var generics: SortedDictionary<String, Bool> = SortedDictionary<String, Bool>()
+
+    /// Of 'generics', those other units may copy and specialise: marked
+    /// '@inline' or '@inlinable', or small (SilGen.InlinableSize).
+    public var inlinable: SortedSet<String> = SortedSet<String>()
+
+    /// Of 'generics', those that write a value of a type they are given out
+    /// with '?': a caller makes that type's debug describer, which it makes
+    /// for no other.
+    public var debugDescribing: SortedSet<String> = SortedSet<String>()
+
+    /// For a unit that compiles a library's generics in an unoptimised
+    /// build: the instances of those it keeps copied for each type — the
+    /// arrays' vector searches, over SIMD scalars — that it made for every
+    /// type they can be for, so that no other unit makes one.
+    public var prepared: SortedSet<String> = SortedSet<String>()
+
+    public init() { }
+}
+
+/// The declarations lowering lowers, declares or checks, gathered once
+/// from the compilation's symbols, so that each of many units' lowerings
+/// does not look through the whole program again.
+///
+/// A unit needs every declaration of the files it owns — those in bodies
+/// too, a local function or class, which only its own syntax holds — but of
+/// the other files only those another unit can see: the declarations of
+/// their modules' and types' symbols, extensions' members among them, and
+/// properties' accessors. Those are read from the symbols the compilation
+/// declared rather than by walking the other files' syntax (docs/05 §5.4),
+/// which is what lets a unit be lowered against another unit's symbols
+/// alone.
+///
+/// Each file's declarations are in document order, as a walk of its syntax
+/// would give them, so that what lowering names and makes does not depend
+/// on how they were found.
+public final class SilProgram {
+    let outlines: Dictionary<SourceFile, SyntaxNode[>..]>
+    var all: Dictionary<SourceFile, SyntaxNode[>..]> = [:]
+
+    init(_ outlines: Dictionary<SourceFile, SyntaxNode[>..]>) {
+        self.outlines = outlines
+    }
+
+    /// The declarations of the compilation's symbols that lowering looks
+    /// at, each file's in document order.
+    public static fn index(_ compilation: Compilation) -> SilProgram {
+        let indexer = SilProgramIndexer(compilation)
+        for declared in compilation.modules {
+            for member in declared.members {
+                indexer.visit(member)
+            }
+        }
+
+        for carrier in compilation.arrayCarriers {
+            indexer.visit(carrier)
+        }
+
+        var outlines: Dictionary<SourceFile, SyntaxNode[>..]> = [:]
+        for (tree, declarations) in indexer.found {
+            var sorted = declarations
+            sorted.sort(by: { $0.span.start < $1.span.start })
+            outlines[tree] = sorted
+        }
+
+        return SilProgram(outlines)
+    }
+
+    /// Whether a declaration is inside a body — a function's, an
+    /// initialiser's, an accessor's, a closure's — where only its own
+    /// file's syntax reaches it.
+    static fn inBody(_ node: SyntaxNode) -> Bool {
+        var at = node.parent
+        while let parent = at {
+            if CompilationUnitSyntax.cast(parent) != none {
+                return false
+            }
+
+            if BlockSyntax.cast(parent) != none || ExpressionSyntax.cast(parent) != none {
+                return true
+            }
+
+            at = parent.parent
+        }
+
+        return false
+    }
+
+    static fn isDeclaration(_ node: SyntaxNode) -> Bool {
+        return FunctionDeclarationSyntax.cast(node) != none || InitDeclarationSyntax.cast(node) != none || DeinitDeclarationSyntax.cast(node) != none
+            || OperatorDeclarationSyntax.cast(node) != none || AccessorSyntax.cast(node) != none || SubscriptDeclarationSyntax.cast(node) != none
+            || ClassDeclarationSyntax.cast(node) != none || FieldDeclarationSyntax.cast(node) != none || ConstDeclarationSyntax.cast(node) != none
+    }
+
+    /// A file's declarations: all of them, bodies' included, in the order
+    /// 'descendantNodes' gives, for a file the unit owns; its outline for
+    /// another. None for a file it has no outline of.
+    public fn declarations(_ tree: SourceFile, _ owned: Bool) -> SyntaxNode[>..]? {
+        guard let outline = outlines[tree] else {
+            return none
+        }
+
+        if !owned {
+            return outline
+        }
+
+        if let known = all[tree] {
+            return known
+        }
+
+        var declarations: SyntaxNode[>..] = []
+        for node in tree.root.descendantNodes() {
+            if SilProgram.isDeclaration(node) {
+                declarations.append(node)
+            }
+        }
+
+        all[tree] = declarations
+        return declarations
+    }
+
+    /// A file's outline: the declarations of its symbols another unit can
+    /// see, in document order.
+    public fn outline(_ tree: SourceFile) -> SyntaxNode[>..] => outlines[tree] ?? []
+}
+
+/// What SilProgram.index's walk of the symbols has visited, and the
+/// declarations it has found in each file.
+final class SilProgramIndexer {
+    let compilation: Compilation
+    var trees: Dictionary<SyntaxNode, SourceFile> = [:]
+    var found: Dictionary<SourceFile, SyntaxNode[>..]> = [:]
+    var seen: Set<SyntaxNode> = Set<SyntaxNode>()
+    var visited: Set<Symbol> = Set<Symbol>()
+
+    init(_ compilation: Compilation) {
+        self.compilation = compilation
+        for tree in compilation.syntaxTrees {
+            if compilation.isFromInterface(tree) {
+                continue
+            }
+
+            if trees[tree.root] == none {
+                trees[tree.root] = tree
+            }
+
+            if found[tree] == none {
+                found[tree] = []
+            }
+        }
+    }
+
+    fn visit(_ symbol: Symbol) {
+        if !visited.insert(symbol) {
+            return
+        }
+
+        // A library taken from its interface says its own
+        // (Compilation.interfaceDeclarations).
+        if compilation.isTakenFromInterface(symbol) {
+            return
+        }
+
+        for syntax in symbol.declarations {
+            add(syntax)
+        }
+
+        if let type = symbol as? NamedTypeSymbol {
+            for member in type.originalDefinition.members {
+                visit(member)
+            }
+        }
+    }
+
+    fn add(_ syntax: SyntaxNode) {
+        if SilProgram.isDeclaration(syntax) && seen.insert(syntax) && !SilProgram.inBody(syntax), let tree = trees[syntax.root], var list = found[tree] {
+            list.append(syntax)
+            found[tree] = list
+        }
+
+        // A property's or a subscript's accessors are its own declaration's.
+        if let field = FieldDeclarationSyntax.cast(syntax), let list = field.accessors {
+            for accessor in list.accessors {
+                add(accessor.node)
+            }
+        } else if let indexer = SubscriptDeclarationSyntax.cast(syntax), let list = indexer.accessors {
+            for accessor in list.accessors {
+                add(accessor.node)
+            }
+        }
+    }
+}

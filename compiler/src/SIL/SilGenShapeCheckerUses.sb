@@ -1,0 +1,875 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Unspecialised.cs, lines 1810-2288: the second half
+// of the ShapeChecker (SilGenShapeChecker.sb), what takes a value of a
+// type parameter's type: tests and casts, conversions, calls and their
+// arguments, and what each kind of callee allows.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension ShapeChecker {
+    /// A type known here that a value's dynamic type can be asked about: a
+    /// class, a struct, a protocol that is not generic.
+    fn isTestable(_ type: TypeSymbol) -> Bool {
+        if mentions(type) {
+            return false
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            switch named.typeKind {
+                case .Protocol:
+                    return !named.isConstructed && named.typeParameters.isEmpty && !SilGen.isMarker(named) && !named.equals(core.error)
+                case .Class, .Struct, .Enum, .Union, .Builtin:
+                    return !named.isNoncopyable && !named.equals(core.never)
+                default:
+                    return false
+            }
+        }
+
+        if let existential = type as? ExistentialTypeSymbol, existential.metatypeOf == none {
+            return CompositionTypeSymbol.partsOf(existential.constraint).allSatisfy({ self.isTestable($0) })
+        }
+
+        return false
+    }
+
+    /// Whether a cast is written 'as?' or 'as!'.
+    static fn isCheckedCast(_ syntax: SyntaxNode) -> Bool {
+        guard let cast = CastExpressionSyntax.cast(syntax) else {
+            return false
+        }
+
+        return cast.questionOrBangToken != none
+    }
+
+    /// A value of one of the function's opaque types as an existential — of
+    /// nothing, or of protocols it is known to conform to — or a cast of
+    /// one to an existential of any that are not generic
+    /// (FunctionLowering.opaqueAsExistential).
+    fn isErasure(_ erasure: BoundConversion) -> Bool {
+        if !isOwn(erasure.operand.type) {
+            return false
+        }
+
+        var target: TypeSymbol? = none
+        if erasure.conversionKind == .Explicit && ShapeChecker.isCheckedCast(erasure.syntax) {
+            target = SilGen.asked(erasure, erasure.type)
+        } else if erasure.conversionKind == .Existential {
+            target = erasure.type
+        }
+
+        // 'x as? Dog': asked of the box it is put in.
+        if erasure.conversionKind == .Explicit, let named = target as? NamedTypeSymbol, named.typeKind != .Protocol, isTestable(named) {
+            return true
+        }
+
+        guard let existential = target as? ExistentialTypeSymbol, existential.metatypeOf == none else {
+            return false
+        }
+
+        let constraint = existential.constraint
+        if constraint.equals(core.error) || mentions(constraint) {
+            return false
+        }
+
+        let parts = CompositionTypeSymbol.partsOf(constraint)
+        let plain = parts.allSatisfy({ (p: TypeSymbol) -> Bool in
+            guard let proto = p as? NamedTypeSymbol else {
+                return false
+            }
+
+            return proto.typeKind == .Protocol && proto.typeParameters.isEmpty
+        })
+
+        if !plain {
+            return false
+        }
+
+        if erasure.conversionKind == .Explicit {
+            return true
+        }
+
+        let has = known(erasure.operand.type)
+        return parts.allSatisfy({ p in
+            has.contains(where: { $0 === p })
+        })
+    }
+
+    /// An 'as?' or 'as!' of an existential to one of the function's opaque
+    /// types, or a type made of them (FunctionLowering.opaqueDowncast).
+    fn isOpenedCast(_ cast: BoundConversion) -> Bool {
+        guard ShapeChecker.isCheckedCast(cast.syntax), let existential = cast.operand.type as? ExistentialTypeSymbol, !mentions(existential.constraint) else {
+            return false
+        }
+
+        let target = SilGen.asked(cast, cast.type)
+        if target is ExistentialTypeSymbol || target is OptionalTypeSymbol || target is MetatypeTypeSymbol {
+            return false
+        }
+
+        return SilGen.isHeld(v(target), own)
+    }
+
+    /// An 'as?' or 'as!' from one of the function's opaque types to an
+    /// array, an optional, a tuple or a generic value type made of them
+    /// (FunctionLowering.opaqueHeldCast): the value, when its metadata is
+    /// that type's.
+    fn isHeldCast(_ cast: BoundConversion) -> Bool {
+        guard ShapeChecker.isCheckedCast(cast.syntax), isOwn(cast.operand.type) else {
+            return false
+        }
+
+        let target = ShapeChecker.castTarget(cast)
+        if isOwn(target) {
+            return false
+        }
+
+        var madeOf = target is ArrayTypeSymbol || target is OptionalTypeSymbol || target is TupleTypeSymbol
+        if let named = target as? NamedTypeSymbol, named.typeKind == .Struct || named.typeKind == .Union {
+            madeOf = true
+        }
+
+        return madeOf && mentions(target) && SilGen.isHeld(v(target), own)
+    }
+
+    /// The type a cast asks for: 'as? T' gives a T?.
+    static fn castTarget(_ cast: BoundConversion) -> TypeSymbol => SilGen.asked(cast, cast.type)
+
+    /// An 'as!' from one of the function's opaque types to another
+    /// (FunctionLowering.opaqueForcedCast).
+    fn isOpaqueCast(_ cast: BoundConversion) -> Bool =>
+        ShapeChecker.isCheckedCast(cast.syntax) && !(cast.type is OptionalTypeSymbol) && isOwn(cast.type) && isOwn(cast.operand.type)
+
+    /// A dictionary literal: a call of its type's 'init(dictionaryLiteral:)'
+    /// with an array of its pairs, as lowering makes it.
+    fn dictionaryAllowed(_ dictionary: BoundDictionary) -> Bool {
+        guard let type = dictionary.type as? NamedTypeSymbol, type.typeArguments.count == 2 else {
+            return false
+        }
+
+        var found: FunctionSymbol? = none
+        for member in type.originalDefinition.members(named: "init") {
+            if let function = member as? FunctionSymbol, function.parameters.count == 1, function.parameters[0].label == "dictionaryLiteral" {
+                found = function
+                break
+            }
+        }
+
+        guard let initializer = found else {
+            return false
+        }
+
+        let pair = TupleTypeSymbol([type.typeArguments[0], type.typeArguments[1]], [none, none])
+        var entries: BoundExpression[>..] = []
+        for entry in dictionary.entries {
+            entries.append(BoundTuple(entry.key.syntax, pair, [entry.key, entry.value]))
+        }
+
+        let array = BoundArray(dictionary.syntax, ArrayTypeSymbol(pair, .Grow), entries)
+        let call = BoundCall(dictionary.syntax, none, initializer, [array], type: type)
+        call.substitution = TypeSubstitution.forType(type)
+        return simple(pair) && callAllowed(call)
+    }
+
+    fn indexMentions(_ index: BoundIndexAccess) -> Bool {
+        if mentions(index.type) || mentions(index.receiver.type) || index.indices.contains(where: { self.mentions($0.type) }) {
+            return true
+        }
+
+        let substitution = index.substitution
+        return substitution.parameters.contains(where: { (p: TypeParameterSymbol) -> Bool in
+            guard let bound = substitution.lookup(p) else {
+                return false
+            }
+
+            return self.mentions(bound)
+        })
+    }
+
+    /// A subscript of a type this code holds: a call of its getter, or,
+    /// given the value stored, of its setter.
+    fn subscriptAllowed(_ index: BoundIndexAccess, _ stored: BoundExpression?) -> Bool {
+        guard let subscriptSymbol = index.subscriptFunction else {
+            return false
+        }
+
+        // A protocol's subscript requirement, read on a type parameter:
+        // through its table, as a method's.
+        if let declaring = subscriptSymbol.containingSymbol as? NamedTypeSymbol, declaring.typeKind == .Protocol {
+            guard let value = stored else {
+                let call = BoundCall(index.syntax, index.receiver, subscriptSymbol, index.indices, type: index.type)
+                call.substitution = index.substitution
+                return requirementAllowed(call)
+            }
+
+            guard let setter = generator.subscriptSetter(subscriptSymbol) else {
+                return false
+            }
+
+            var arguments = index.indices
+            arguments.append(value)
+            let call = BoundCall(index.syntax, index.receiver, setter, arguments, type: core.void)
+            call.substitution = index.substitution
+            return requirementAllowed(call)
+        }
+
+        guard let accessor = stored == none ? generator.subscriptGetter(subscriptSymbol) : generator.subscriptSetter(subscriptSymbol) else {
+            return false
+        }
+
+        var arguments = index.indices
+        var type: TypeSymbol = index.type
+        if let value = stored {
+            arguments.append(value)
+            type = core.void
+        }
+
+        let call = BoundCall(index.syntax, index.receiver, accessor, arguments, type: type)
+        call.substitution = index.substitution
+        return callAllowed(call)
+    }
+
+    fn callMentions(_ call: BoundCall) -> Bool {
+        if mentions(call.type) || call.arguments.contains(where: { self.mentions($0.type) }) {
+            return true
+        }
+
+        if let receiver = call.receiver, mentions(receiver.type) {
+            return true
+        }
+
+        let substitution = call.substitution
+        return substitution.parameters.contains(where: { (p: TypeParameterSymbol) -> Bool in
+            guard let bound = substitution.lookup(p) else {
+                return false
+            }
+
+            return self.mentions(bound)
+        })
+    }
+
+    /// Records which condition kept a call out, for SABLE_GENERICS_TRACE=2.
+    fn no(_ line: Int = #line) -> Bool {
+        refusedAt = line
+        return false
+    }
+
+    fn argumentsSimple(_ arguments: BoundExpression[>..]) -> Bool => arguments.allSatisfy({ self.simple($0.type) })
+
+    /// What a call is made on, as a type: the type named, a metatype's
+    /// instance, or the receiver's type.
+    static fn receiverType(_ receiver: BoundExpression) -> TypeSymbol {
+        if let type = receiver as? BoundTypeExpression {
+            return type.referencedType
+        }
+
+        if let metatype = receiver.type as? MetatypeTypeSymbol {
+            return metatype.instanceType
+        }
+
+        return receiver.type
+    }
+
+    fn callAllowed(_ call: BoundCall) -> Bool {
+        // Through the slot another method introduces: a call of that.
+        var callee = call.function
+        if !(call.receiver is BoundSuperAccess) && SilGen.hasSelf(call.function) && generator.isDynamic(call.function), let root = generator.dynamicRoot(call.function) {
+            callee = root
+        }
+
+        if callee !== call.function && !SilGen.isGeneric(callee) {
+            let substitution = call.substitution
+            return simple(call.type) && argumentsSimple(call.arguments) && substitution.parameters.allSatisfy({ !self.mentions(substitution.apply($0)) }) || no()
+        }
+
+        // 'type(of: x)': the metadata, or an object's own class.
+        if callee.name == "type", let moduleSymbol = callee.containingSymbol as? ModuleSymbol, moduleSymbol.name == "Sable.Core" {
+            return call.arguments.count == 1 && isOwn(call.arguments[0].type)
+        }
+
+        if let declaring = callee.containingSymbol as? NamedTypeSymbol, declaring.typeKind == .Protocol {
+            return requirementAllowed(call)
+        }
+
+        // An object's address is of the class it is, so the code is made for each.
+        if SilGen.isCompilerWritten(callee), callee.name == "objectAddress", let intrinsic = callee.containingSymbol as? NamedTypeSymbol, intrinsic.name == "RawMemory",
+            let moduleSymbol = intrinsic.containingSymbol as? ModuleSymbol, moduleSymbol.name == "Sable.Core" {
+            return !mentions(call.arguments[0].type)
+        }
+
+        // Raw memory's values, and one shared between tasks: copied, moved
+        // and shared by its value witnesses.
+        if SilGen.isCompilerWritten(callee), let intrinsic = callee.containingSymbol as? NamedTypeSymbol, intrinsic.name == "RawMemory" || intrinsic.name == "Runtime",
+            let moduleSymbol = intrinsic.containingSymbol as? ModuleSymbol, moduleSymbol.name == "Sable.Core", intrinsic.name == "RawMemory" || callee.name == "share" {
+            return simple(call.type) && argumentsSimple(call.arguments)
+        }
+
+        // One of a generic type's own builtins that has nothing to do with
+        // its arguments: 'TaskGroup<T>.take(group)'.
+        if callee.builtin != none && callee.isStatic && !mentions(call.type) && !call.arguments.contains(where: { self.mentions($0.type) }) {
+            return true
+        }
+
+        // A task's, which the compiler writes: its class is one for every
+        // result.
+        if SilGen.isCompilerWritten(callee), let task = core.task, let container = callee.containingSymbol, container === task {
+            var onTask = true
+            if let receiver = call.receiver, !(receiver is BoundTypeExpression), !(receiver.type is NamedTypeSymbol) {
+                onTask = false
+            }
+
+            return SilGen.tasksCompiledOnce && simple(call.type) && argumentsSimple(call.arguments) && onTask || no()
+        }
+
+        if let builtin = callee.builtin {
+            // An array's own builtins, on an array of a type parameter's
+            // values held in a local. One that only reads it: a slice of it,
+            // or a copy of a slice's run.
+            if builtin == "array_slice" || builtin == "array_of_slice", let viewedArray = call.receiver, isOwnArray(viewedArray.type) {
+                return call.arguments.allSatisfy({ !self.mentions($0.type) })
+            }
+
+            // One of two of the kind, compared.
+            if builtin == "array_mismatch" || builtin == "array_shares", let compared = call.receiver, isOwnArray(compared.type) {
+                return argumentsSimple(call.arguments)
+            }
+
+            let changing: String[>..] = ["array_append", "array_append_repeating", "array_append_holes", "array_take", "array_append_all", "array_remove_last", "array_rotate",
+                "array_reserve", "array_clear", "array_truncate"]
+            if changing.contains(builtin) {
+                var array: TypeSymbol? = call.receiver?.type
+                if array == none && SilGen.owner(checkedSymbol) != none {
+                    array = SilGen.selfType(checkedSymbol, TypeSubstitution.empty)
+                }
+
+                if let arrayType = array, isOwnArray(arrayType) {
+                    return isPlace(call.receiver) && argumentsSimple(call.arguments)
+                }
+            }
+        }
+
+        if callee.functionKind == .Initializer && callee.isSynthesized && !callee.parameters.isEmpty, let made = call.type as? NamedTypeSymbol, made.isConstructed, made.typeKind == .Struct,
+            SilGen.isHeld(v(made), own) {
+            return argumentsSimple(call.arguments) && call.arguments.count == SilGen.storedFields(made.originalDefinition).count
+        }
+
+        guard SilGen.isGeneric(callee), let calleeShape = generator.unspecialisedShape(callee) else {
+            return no()
+        }
+
+        describes = describes || generator.describesValues(callee)
+        debugDescribes = debugDescribes || generator.debugDescribesValues(callee)
+
+        // A protocol extension's member: on a value of a type parameter of
+        // this function, or on self, its Self that type parameter.
+        var calleeSelf: TypeParameterSymbol? = none
+        if let calleeOwnerType = SilGen.ownerOf(callee)?.originalDefinition, calleeOwnerType.typeKind == .Protocol, let protocolSelf = calleeOwnerType.selfTypeParameter {
+            calleeSelf = protocolSelf
+        }
+
+        var read: TypeSymbol? = none
+        if let receiver = call.receiver {
+            read = ShapeChecker.receiverType(receiver)
+        } else if let protocolSelf = calleeSelf, isOwn(protocolSelf) {
+            read = protocolSelf
+        }
+
+        var receiverType: TypeSymbol? = none
+        if let readType = read {
+            receiverType = v(readType)
+        }
+
+        // A member of a generic type, an optional or an array: on a value
+        // this function holds, or on its own self, its type arguments from
+        // the receiver's.
+        let calleeOwner = calleeSelf == none ? SilGen.ownerOf(callee)?.originalDefinition : none
+        var ownerBound: Dictionary<TypeParameterSymbol, TypeSymbol>? = none
+        if let typeOwner = calleeOwner {
+            var on: TypeSymbol? = receiverType
+            if call.receiver == none {
+                on = SilGen.owner(checkedSymbol) == none ? none : SilGen.selfType(checkedSymbol, TypeSubstitution.empty)
+            }
+
+            ownerBound = SilGen.ownerBindings(typeOwner, on)
+        }
+
+        var receiverOwn = false
+        var receiverMentions = false
+        if let onType = receiverType {
+            receiverOwn = isOwn(onType)
+            receiverMentions = mentions(onType)
+        }
+
+        if let onValue = call.receiver, mentions(onValue.type) {
+            let notOwnSelf = calleeSelf == none || receiverType == none || !receiverOwn
+            let notBound = ownerBound == none && calleeSelf == none || receiverType == none || !simple(onValue.type)
+            if notOwnSelf && notBound {
+                return no()
+            }
+        }
+
+        let receiverIsOther = call.receiver != none && !(call.receiver is BoundSelfAccess)
+        var calleeOnObject = false
+        if let typeOwner = calleeOwner, typeOwner.typeKind == .Class || typeOwner.typeKind == .Actor {
+            calleeOnObject = true
+        }
+
+        if calleeOwner != none && !calleeOnObject && callee.isMutating && receiverIsOther && !isPlace(call.receiver) {
+            return no()
+        }
+
+        // One that changes self changes a local, or this function's own
+        // self.
+        if calleeSelf != none && callee.isMutating && receiverMentions && receiverIsOther && !isPlace(call.receiver)
+            || callee.isMutating && !calleeOnObject && !receiverIsOther && !ownMutating {
+            return no()
+        }
+
+        var boundMap: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for parameter in calleeShape.parameters {
+            var given: TypeSymbol? = call.substitution.lookup(parameter)
+            if let protocolSelf = calleeSelf, parameter === protocolSelf {
+                given = given ?? receiverType
+            } else {
+                given = given ?? ownerBound?[parameter] ?? givenFor(parameter, callee, call)
+            }
+
+            guard let found = given else {
+                return no()
+            }
+
+            let bound = v(found)
+            boundMap[parameter] = bound
+
+            if !mentions(bound) {
+                if !calleeShape.protocolsOf(parameter).allSatisfy({ self.generator.meetsOnce(bound, $0) }) {
+                    return no()
+                }
+
+                continue
+            }
+
+            // An array, an optional or a tuple of this function's type
+            // parameter's values, its metadata made at run time —
+            // polymorphic recursion — for a callee that asks nothing of it;
+            // or a generic type's instance, whose conformances have
+            // templates.
+            if !isOwn(bound) && SilGen.isHeld(bound, own) && !(bound is MetatypeTypeSymbol) {
+                if !calleeShape.protocolsOf(parameter).allSatisfy({ self.generator.hasTemplate(bound, $0) }) {
+                    return no()
+                }
+
+                continue
+            }
+
+            // What the callee requires of it, this function has: its own
+            // tables, or what they refine.
+            if !isOwn(bound) {
+                return no()
+            }
+
+            let has = known(bound)
+            if !calleeShape.protocolsOf(parameter).allSatisfy({ needed in
+                has.contains(where: { $0 === needed })
+            }) {
+                return no()
+            }
+        }
+
+        for (fixed, value) in SilGen.fixedParameters(callee) {
+            boundMap[fixed] = value
+        }
+
+        let calleeSubstitution = SilGen.withAssociatedTypes(callee, TypeSubstitution(boundMap))
+
+        // A 'rethrows(E)' callee whose E is a type only metadata knows here,
+        // and whose functions may throw something else too, throws them
+        // together as 'any Error' (#297): a function that throws one may
+        // throw it on, as it is, and one that throws E takes it out of its
+        // box; a handler cannot see it as E yet.
+        if callee.isRethrows, let also = callee.rethrownAlso {
+            let rethrown = canonical(calleeSubstitution.apply(also))
+            if mentions(rethrown) && !rethrown.equals(core.never) {
+                var declaredOther = true
+                if let declared = callee.thrownType {
+                    declaredOther = !canonical(calleeSubstitution.apply(declared)).equals(rethrown)
+                }
+
+                if declaredOther {
+                    var thrownOn = false
+                    if let erased = checkedSymbol.thrownType as? ExistentialTypeSymbol, erased.constraint.equals(core.error) {
+                        thrownOn = true
+                    }
+
+                    // Or one whose error is E itself, which is what its 'any
+                    // Error' holds.
+                    if let ownThrown = checkedSymbol.thrownType, canonical(ownThrown).equals(rethrown) && isOwn(rethrown) {
+                        thrownOn = true
+                    }
+
+                    if !handlers.isEmpty || closureDepth > 0 || !thrownOn {
+                        return no()
+                    }
+                }
+            }
+        }
+
+        guard let calleeThrown = callee.thrownType else {
+            return true
+        }
+
+        return throwsAllowed(calleeSubstitution.apply(calleeThrown)) || no()
+    }
+
+    /// A subscript's 'some P' index, which says nothing of what it is bound
+    /// to but its own type.
+    fn givenFor(_ parameter: TypeParameterSymbol, _ callee: FunctionSymbol, _ call: BoundCall) -> TypeSymbol? {
+        guard let opaqueParameter = parameter.opaqueParameter else {
+            return none
+        }
+
+        var i = 0
+        while i < callee.parameters.count && i < call.arguments.count {
+            if callee.parameters[i].type.equals(opaqueParameter) {
+                if let conversion = call.arguments[i] as? BoundConversion, conversion.conversionKind == .Existential, conversion.type is OpaqueTypeSymbol {
+                    return conversion.operand.type
+                }
+
+                return call.arguments[i].type
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    /// A requirement of the protocols a type parameter has, called on one,
+    /// as its generic witness takes it.
+    fn requirementAllowed(_ call: BoundCall) -> Bool {
+        let callee = call.function
+        guard let declared = SilGen.requirementProtocol(callee), generator.genericEntryType(declared, callee) != none,
+            generator.genericRequirements(declared).contains(where: { $0.member === callee }) else {
+            return no()
+        }
+
+        let proto = declared.originalDefinition
+        let selfParameter = proto.selfTypeParameter
+        var read: TypeSymbol? = none
+        if let receiver = call.receiver {
+            read = ShapeChecker.receiverType(receiver)
+        } else if let parameter = selfParameter {
+            read = call.substitution.lookup(parameter)
+            if read == none {
+                var i = 0
+                while i < callee.parameters.count && i < call.arguments.count {
+                    if callee.parameters[i].type.equals(parameter) {
+                        read = call.arguments[i].type
+                        break
+                    }
+
+                    i += 1
+                }
+            }
+        }
+
+        var selfType: TypeSymbol? = none
+        if let readType = read {
+            selfType = v(readType)
+        }
+
+        // On a type known here: that type's own member, as lowering calls
+        // it.
+        if let knownType = selfType, !mentions(knownType) {
+            var member: FunctionSymbol? = none
+            if let named = knownType as? NamedTypeSymbol {
+                member = SilGen.implementation(named, callee)
+            } else if let array = knownType as? ArrayTypeSymbol {
+                member = generator.arrayImplementation(array, callee)
+            } else if knownType is OptionalTypeSymbol {
+                member = SilGen.implementation(core.optional, callee)
+            }
+
+            guard let implemented = member else {
+                return no()
+            }
+
+            if let implementedOwner = SilGen.ownerOf(implemented), implementedOwner.typeKind == .Protocol {
+                return no()
+            }
+
+            if implemented.typeParameters.count != callee.typeParameters.count {
+                return no()
+            }
+
+            var bindings: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            if let owner = SilGen.ownerOf(implemented)?.originalDefinition, let bound = SilGen.ownerBindings(owner, knownType) {
+                bindings = bound
+            }
+
+            for i in 0..<implemented.typeParameters.count {
+                if let given = call.substitution.lookup(callee.typeParameters[i]) {
+                    bindings[implemented.typeParameters[i]] = given
+                }
+            }
+
+            if !SilGen.isGeneric(implemented) {
+                return argumentsSimple(call.arguments) && simple(call.type)
+            }
+
+            let made = BoundCall(call.syntax, call.receiver, implemented, call.arguments, type: call.type)
+            made.substitution = TypeSubstitution(bindings)
+            return callAllowed(made)
+        }
+
+        guard let onType = selfType, isOwn(onType), known(onType).contains(where: { $0 === proto }) else {
+            return no()
+        }
+
+        if let thrown = callee.thrownType, !throwsAllowed(SilGen.through(thrown, proto, onType)) {
+            return no()
+        }
+
+        // A method that changes its value changes it in a local, or a
+        // protocol extension's own self, when it may change it. Or a stored
+        // field of the self of a method that may change it: 'base.next()'.
+        if callee.isMutating, let receiver = call.receiver, !isPlace(receiver) {
+            return no()
+        }
+
+        // Generic over parameters of its own: each bound to a type this code
+        // knows by its metadata, or that the program names, with the tables
+        // asked; what is called may write one out.
+        if let ownShape = generator.ownShape(callee) {
+            var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            for parameter in ownShape.parameters {
+                let given = parameter.opaqueParameter == none ? call.substitution.lookup(parameter) : SilGen.opaqueGiven(call, parameter)
+                guard let found = given else {
+                    return no()
+                }
+
+                let bound = v(found)
+                map[parameter] = bound
+                if isOwn(bound) {
+                    let has = known(bound)
+                    if !ownShape.protocolsOf(parameter).allSatisfy({ needed in
+                        has.contains(where: { $0 === needed })
+                    }) {
+                        return no()
+                    }
+                } else if mentions(bound) {
+                    if !SilGen.isHeld(bound, own) || bound is MetatypeTypeSymbol || !ownShape.protocolsOf(parameter).allSatisfy({ self.generator.hasTemplate(bound, $0) }) {
+                        return no()
+                    }
+                } else {
+                    guard bound is NamedTypeSymbol || bound is ArrayTypeSymbol, let lowered = generator.lower(bound) else {
+                        return no()
+                    }
+
+                    if let nominal = lowered as? NominalType, nominal.isNoncopyable {
+                        return no()
+                    }
+
+                    if bound.equals(core.never) || !ownShape.protocolsOf(parameter).allSatisfy({ needed in Conversions.satisfies(bound, needed) && self.generator.meetsOnce(bound, needed) }) {
+                        return no()
+                    }
+                }
+            }
+
+            let ownBound = TypeSubstitution(map)
+            describes = true
+            debugDescribes = true
+            var i = 0
+            while i < callee.parameters.count && i < call.arguments.count {
+                if !ownTypeAs(callee.parameters[i].type, SilGen.passedAsItIs(call.arguments[i]).type, ownBound, proto, selfParameter!, onType) {
+                    return no()
+                }
+
+                i += 1
+            }
+
+            return ownTypeAs(SilGen.resultOf(callee)!, call.type, ownBound, proto, selfParameter!, onType)
+        }
+
+        var i = 0
+        while i < callee.parameters.count && i < call.arguments.count {
+            let declaredType = callee.parameters[i].type
+            let argument = call.arguments[i]
+            if SilGen.mentions(declaredType, [selfParameter!]) ? !sameThrough(declaredType, proto, onType, argument.type) : mentions(argument.type) {
+                return no()
+            }
+
+            i += 1
+        }
+
+        let returned = SilGen.resultOf(callee)!
+        return SilGen.mentions(returned, [selfParameter!]) ? sameThrough(returned, proto, onType, call.type) : !mentions(call.type)
+    }
+
+    /// Whether a requirement's type, with its own type parameters bound,
+    /// is the type given.
+    fn ownTypeAs(_ declared: TypeSymbol, _ given: TypeSymbol, _ ownBound: TypeSubstitution, _ proto: NamedTypeSymbol, _ selfParameter: TypeParameterSymbol, _ selfType: TypeSymbol) -> Bool {
+        let read = SilGen.substitute(ownBound, declared)
+        if SilGen.mentions(read, [selfParameter]) {
+            return sameThrough(read, proto, selfType, given)
+        }
+
+        return read.equals(v(given)) || canonical(read).equals(canonical(given))
+    }
+
+    /// A property requirement of a type parameter's protocols, read on one:
+    /// through its getter's generic entry.
+    fn propertyAllowed(_ access: BoundFieldAccess) -> Bool {
+        let field = access.field
+
+        // An array's own: 'items.count'.
+        if field.builtin == "array_count" || field.builtin == "array_capacity", let array = access.receiver, isOwnArray(array.type) {
+            return true
+        }
+
+        // A task's value, and its handle.
+        if let task = core.task, let container = field.containingSymbol, container === task, field.name == "value" || field.name == "handle", let taskReceiver = access.receiver {
+            return SilGen.tasksCompiledOnce && simple(taskReceiver.type) && simple(access.type)
+        }
+
+        // A stored field of a generic struct this function holds, where its
+        // metadata says.
+        if let holder = access.receiver, !field.isStatic, !field.isComputed, field.builtin == none, let owner = holder.type as? NamedTypeSymbol,
+            owner.typeKind == .Struct || owner.typeKind == .Class || owner.typeKind == .Actor, owner.isConstructed || owner.isGenericDefinition, simple(holder.type), simple(access.type) {
+            return true
+        }
+
+        // A computed property a protocol extension or a generic type
+        // declares: a call of its getter, compiled once as any member is.
+        if field.isComputed && field.builtin == none, let getter = generator.getterOf(field) {
+            var inProtocol = false
+            if let declaring = field.containingSymbol as? NamedTypeSymbol, declaring.typeKind == .Protocol {
+                inProtocol = true
+            }
+
+            if !inProtocol {
+                return callAllowed(BoundCall(access.syntax, access.receiver, getter, [], type: access.type))
+            }
+        }
+
+        guard let declared = field.containingSymbol as? NamedTypeSymbol, declared.typeKind == .Protocol, generator.genericEntryType(declared, field) != none,
+            generator.genericRequirements(declared).contains(where: { $0.member === field }) else {
+            return false
+        }
+
+        let proto = declared.originalDefinition
+        guard let receiver = access.receiver else {
+            return false
+        }
+
+        let on = v(ShapeChecker.receiverType(receiver))
+        let onType = receiver is BoundTypeExpression || receiver.type is MetatypeTypeSymbol
+        guard isOwn(on), field.isStatic == onType, known(on).contains(where: { $0 === proto }) else {
+            return false
+        }
+
+        return SilGen.mentions(field.type, [proto.selfTypeParameter!]) ? sameThrough(field.type, proto, on, access.type) : !mentions(access.type)
+    }
+
+    fn binaryAllowed(_ binary: BoundBinaryOperator) -> Bool {
+        // 'a ?? b', and 'x == none' — a test of the case.
+        if binary.operatorKind == .Coalesce {
+            return simple(binary.left.type) && simple(binary.right.type)
+        }
+
+        let equality = binary.operatorKind == .Equal || binary.operatorKind == .NotEqual
+        if equality && binary.method == none && (ShapeChecker.isNoneLiteral(binary.left) || ShapeChecker.isNoneLiteral(binary.right)) {
+            return simple(binary.left.type) && simple(binary.right.type)
+        }
+
+        if equality && binary.left.type is MetatypeTypeSymbol && binary.right.type is MetatypeTypeSymbol {
+            return true
+        }
+
+        // Two arrays, slices or optionals of them, compared by what they
+        // conform to Equatable by.
+        if isHeldEquality(binary) {
+            return true
+        }
+
+        guard let method = binary.method else {
+            return false
+        }
+
+        return operatorAllowed(method, binary.left, [binary.left, binary.right], binary)
+    }
+
+    /// 'none' as it is written: a literal of no value.
+    static fn isNoneLiteral(_ expression: BoundExpression) -> Bool {
+        guard let literal = expression as? BoundLiteral else {
+            return false
+        }
+
+        return literal.value == none
+    }
+
+    /// Two arrays, slices or optionals of a type parameter's values
+    /// compared, as their kind's table of Equatable says
+    /// (FunctionLowering.heldEquality).
+    fn isHeldEquality(_ binary: BoundBinaryOperator) -> Bool {
+        if binary.operatorKind != .Equal && binary.operatorKind != .NotEqual || binary.method != none {
+            return false
+        }
+
+        let left = v(binary.left.type)
+        if !(left is ArrayTypeSymbol || left is OptionalTypeSymbol) || !left.equals(v(binary.right.type)) || !simple(binary.left.type) {
+            return false
+        }
+
+        var element: TypeSymbol
+        if let array = left as? ArrayTypeSymbol {
+            element = array.elementType
+        } else {
+            element = (left as! OptionalTypeSymbol).underlyingType
+        }
+
+        guard isOwn(element), let equatable = generator.equatableProtocol(), known(element).contains(where: { $0 === equatable }) else {
+            return false
+        }
+
+        return generator.hasTemplate(left, equatable)
+    }
+
+    /// An operator applied to values this code holds: a requirement's,
+    /// through its table, or a generic type's own, compiled once as a
+    /// static member is.
+    fn operatorAllowed(_ method: FunctionSymbol, _ first: BoundExpression, _ operands: BoundExpression[>..], _ at: BoundExpression) -> Bool {
+        let call = BoundCall(at.syntax, none, method, operands, type: at.type)
+        guard let owner = SilGen.ownerOf(method) else {
+            return false
+        }
+
+        if owner.typeKind == .Protocol {
+            return requirementAllowed(call)
+        }
+
+        // An array's or an optional's, declared by its extension.
+        let extended = owner.originalDefinition
+        if extended.extendedArray != none || extended.extendedOptional != none {
+            guard let elements = SilGen.ownerBindings(extended, v(first.type)) else {
+                return false
+            }
+
+            let made = BoundCall(at.syntax, none, method, operands, type: at.type)
+            made.substitution = TypeSubstitution(elements)
+            return callAllowed(made)
+        }
+
+        guard owner.extendedArray == none, owner.extendedOptional == none, let named = v(first.type) as? NamedTypeSymbol, named.isConstructed,
+            named.originalDefinition === owner.originalDefinition, operands.allSatisfy({ self.v($0.type).equals(named) }) else {
+            return false
+        }
+
+        let made = BoundCall(at.syntax, none, method, operands, type: at.type)
+        made.substitution = TypeSubstitution.forType(named)
+        return callAllowed(made)
+    }
+}

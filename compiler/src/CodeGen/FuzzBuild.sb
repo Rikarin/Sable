@@ -1,0 +1,264 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/FuzzBuild.cs: what a 'sable fuzz' harness is built as
+// (docs/05 §5.1): the program's LLVM IR — a library, whose '@export'
+// functions take an input a byte at a time and run a target on it
+// (TestHarness.writeFuzz) — the runtime, and a C shim that is libFuzzer's
+// entry point, everything compiled with AddressSanitizer, the C with UBSan
+// too. One build serves every target of the program: which one runs is
+// SABLE_FUZZ_TARGET, a number, in the environment.
+
+import Sable.Collections
+import Sable.Crypto
+import Sable.IO
+import Sable.Text
+
+/// What a fuzz harness is built as: the fuzzer itself, or a program that
+/// runs saved inputs once each.
+public enum FuzzEngine {
+    /// libFuzzer ('-fsanitize=fuzzer'), whose own 'main' keeps the inputs
+    /// that reach new edges, minimises, and replays.
+    LibFuzzer,
+
+    /// The same program with a 'main' of its own that runs each file it is
+    /// given once: on any clang, Apple's too.
+    Replay,
+}
+
+public struct FuzzBuild {
+    /// libFuzzer's entry point, which hands each input to the Sable harness
+    /// a byte at a time and runs the target SABLE_FUZZ_TARGET numbers on it;
+    /// and, built with -DSABLE_FUZZ_REPLAY, a 'main' that runs each file
+    /// once, saying which before it does. FuzzBuild.Shim.
+    public static let shim: String = """
+        /* Written by the Sable compiler for 'sable fuzz'. */
+        #include <stddef.h>
+        #include <stdint.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+
+        void sable_harness_fuzz_begin(void);
+        void sable_harness_fuzz_push(uint8_t byte);
+        void sable_harness_fuzz_run(int64_t target);
+
+        static int64_t sable_fuzz_target(void) {
+            static int64_t target = -1;
+            if (target < 0) {
+                const char *chosen = getenv("SABLE_FUZZ_TARGET");
+                target = chosen ? strtoll(chosen, NULL, 10) : 0;
+                if (target < 0) {
+                    target = 0;
+                }
+            }
+            return target;
+        }
+
+        int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+            sable_harness_fuzz_begin();
+            for (size_t i = 0; i < size; i++) {
+                sable_harness_fuzz_push(data[i]);
+            }
+            sable_harness_fuzz_run(sable_fuzz_target());
+            return 0;
+        }
+
+        #ifdef SABLE_FUZZ_MUTATOR
+        /* '@fuzz(mutator:)': the target's own changes three times in four,
+           libFuzzer's otherwise, and for a target with none. */
+        int64_t sable_harness_fuzz_mutate(int64_t target, uint64_t seed);
+        uint8_t sable_harness_fuzz_mutated(int64_t at);
+        size_t LLVMFuzzerMutate(uint8_t *data, size_t size, size_t max_size);
+
+        size_t LLVMFuzzerCustomMutator(uint8_t *data, size_t size, size_t max_size, unsigned int seed) {
+            if (seed % 4 != 0) {
+                sable_harness_fuzz_begin();
+                for (size_t i = 0; i < size; i++) {
+                    sable_harness_fuzz_push(data[i]);
+                }
+                int64_t length = sable_harness_fuzz_mutate(sable_fuzz_target(), seed);
+                if (length > 0 && (uint64_t)length <= max_size) {
+                    for (int64_t i = 0; i < length; i++) {
+                        data[i] = sable_harness_fuzz_mutated(i);
+                    }
+                    return (size_t)length;
+                }
+            }
+            return LLVMFuzzerMutate(data, size, max_size);
+        }
+        #endif
+
+        #ifdef SABLE_FUZZ_REPLAY
+        int main(int argc, char **argv) {
+            for (int i = 1; i < argc; i++) {
+                FILE *file = fopen(argv[i], "rb");
+                if (!file) {
+                    fprintf(stderr, "sable fuzz: cannot read %s\\n", argv[i]);
+                    return 2;
+                }
+                size_t capacity = 4096, size = 0;
+                uint8_t *data = malloc(capacity);
+                for (size_t n; (n = fread(data + size, 1, capacity - size, file)) > 0;) {
+                    size += n;
+                    if (size == capacity) {
+                        capacity *= 2;
+                        data = realloc(data, capacity);
+                    }
+                }
+                fclose(file);
+                fprintf(stderr, "Running: %s\\n", argv[i]);
+                fflush(stderr);
+                LLVMFuzzerTestOneInput(data, size);
+                free(data);
+            }
+            return 0;
+        }
+        #endif
+
+        """
+
+    /// What starts the line each build writes before it runs an input:
+    /// libFuzzer's own words, which the replay build's 'main' uses too.
+    public static let runningPrefix: String = "Running: "
+
+    /// What every function of the program is given, as clang gives C's:
+    /// that AddressSanitizer instruments it; and, for libFuzzer, that the
+    /// optimiser keeps its branches apart.
+    public static let programAttributes: String = "sanitize_address optforfuzzing"
+
+    /// clang's flags for the harness: a little optimised, as libFuzzer
+    /// wants it, frames kept for the sanitizers' reports, and the engine's
+    /// sanitizers. FuzzBuild.Flags.
+    public static fn flags(_ engine: FuzzEngine, mutates: Bool = false) -> String[>..] {
+        var flags: String[>..] = ["-O1", "-g", "-fno-omit-frame-pointer"]
+        flags.append(engine == .LibFuzzer ? "-fsanitize=fuzzer,address,undefined" : "-fsanitize=address,undefined")
+        flags.append(contentsOf: ["-fno-sanitize-recover=all", "-Wno-override-module"])
+        if engine == .Replay {
+            flags.append("-DSABLE_FUZZ_REPLAY")
+        } else if mutates {
+            flags.append("-DSABLE_FUZZ_MUTATOR")
+        }
+
+        return flags
+    }
+
+    /// The whole command line after clang's name: the IR, the runtime and
+    /// the shim, built for this machine into 'output', with what the
+    /// package's build scripts add to the link. FuzzBuild.Arguments.
+    public static fn arguments(_ ir: String, _ runtime: String, _ shim: String, _ output: String, _ engine: FuzzEngine, _ host: NativeTarget, link: String[>..] = [], mutates: Bool = false) -> String[>..] {
+        var arguments = host.clangFlags
+        arguments.append(contentsOf: FuzzBuild.flags(engine, mutates: mutates))
+        arguments.append(contentsOf: [ir, runtime, shim, "-o", output])
+        arguments.append(contentsOf: NativeBuild.platformLinkFlags(host.platform))
+        arguments.append(contentsOf: link)
+        return arguments
+    }
+
+    static fn engineName(_ engine: FuzzEngine) -> String => engine == .LibFuzzer ? "LibFuzzer" : "Replay"
+
+    /// Builds the harness's IR into 'output', unless what is there was built
+    /// from the same IR the same way: a key of all that goes into it is
+    /// kept beside it ('.key'). FuzzBuild.Build.
+    public static fn build(_ llvmIr: String, _ output: String, _ engine: FuzzEngine, link: String[>..] = []) -> NativeBuildResult {
+        let host = NativeTarget.host
+        if host.platform != .Linux && host.platform != .MacOS {
+            return NativeBuildResult(false, "sable fuzz runs on Linux and macOS, not on \(host.triple)")
+        }
+
+        let keyFile = output + ".key"
+        let keyText = "sable-fuzz-2\n\(NativeObjects.compilerIdentity)\n\(FuzzBuild.engineName(engine))\n\(link.joined(separator: " "))\n\(FuzzBuild.shim)\n\(NativeBuild.runtimeSource)\n\(llvmIr)"
+        let key = "\(HashAlgorithm.Sha256.digest(of: keyText.utf8Bytes()))"
+        if File.exists(output) && File.exists(keyFile), let kept = try? File.read(keyFile), kept == key {
+            return NativeBuildResult(true, "")
+        }
+
+        guard let directory = try? Temp.directory(startingWith: "sable-fuzz-") else {
+            return NativeBuildResult(false, "cannot make a temporary directory")
+        }
+
+        let root = "\(directory.path)"
+        let ir = Path.join(root, "harness.ll")
+        let shim = Path.join(root, "fuzz.c")
+        var runtime = ""
+        do {
+            try File.write(ir, NativeBuild.forTarget(llvmIr, host, namesFrames: true, extraAttributes: FuzzBuild.programAttributes))
+            runtime = try NativeBuild.writeRuntime(Path.join(root, "runtime"))
+            try File.write(shim, FuzzBuild.shim)
+            try Directory.create(Path.directory(NativeBuild.fullPath(output)), recursive: true)
+            if File.exists(keyFile) {
+                try File.remove(keyFile)
+            }
+        } catch {
+            return NativeBuildResult(false, "\(error)")
+        }
+
+        let mutates = llvmIr.contains("@\"sable_harness_fuzz_mutate\"(")
+        guard let (exitCode, text) = NativeBuild.run(NativeBuild.compilerPath, FuzzBuild.arguments(ir, runtime, shim, output, engine, host, link: link, mutates: mutates)) else {
+            return NativeBuildResult(false, "could not start \(NativeBuild.compilerPath)")
+        }
+
+        if exitCode == 0 {
+            _ = try? File.write(keyFile, key)
+        }
+
+        return NativeBuildResult(exitCode == 0, text)
+    }
+
+    /// The probes' answers, asked once by whichever thread asks first (the
+    /// C#'s Lazy).
+    static let libFuzzerProbe: OnceCell<Bool> = OnceCell()
+    static let sanitizerProbe: OnceCell<Bool> = OnceCell()
+
+    /// Whether this machine's clang links '-fsanitize=fuzzer': whether it
+    /// has libFuzzer's runtime. Asked once per process.
+    public static var hasLibFuzzer: Bool {
+        get {
+            return FuzzBuild.libFuzzerProbe.getOrInit({
+                FuzzBuild.links("#include <stddef.h>\n#include <stdint.h>\nint LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { return 0; }\n", "-fsanitize=fuzzer")
+            })
+        }
+    }
+
+    /// Whether this machine's clang links AddressSanitizer and UBSan, which
+    /// the replay build needs. Asked once per process.
+    public static var hasSanitizers: Bool {
+        get {
+            return FuzzBuild.sanitizerProbe.getOrInit({ FuzzBuild.links("int main(void) { return 0; }\n", "-fsanitize=address,undefined") })
+        }
+    }
+
+    static fn links(_ source: String, _ flag: String) -> Bool {
+        guard let directory = try? Temp.directory(startingWith: "sable-probe-") else {
+            return false
+        }
+
+        let root = "\(directory.path)"
+        let probe = Path.join(root, "probe.c")
+        if (try? File.write(probe, source)) == none {
+            return false
+        }
+
+        guard let (exitCode, _) = NativeBuild.run(NativeBuild.compilerPath, [flag, probe, "-o", Path.join(root, "probe")]) else {
+            return false
+        }
+
+        return exitCode == 0
+    }
+
+    /// Why there is no fuzzing here, and what to do about it: said when the
+    /// C compiler has no libFuzzer runtime. FuzzBuild.MissingLibFuzzer.
+    public static fn missingLibFuzzer(_ compiler: String, _ version: (major: Int, apple: Bool)?, _ platform: NativePlatform) -> String {
+        var which = "'\(compiler)' cannot link -fsanitize=fuzzer: it has no libFuzzer runtime"
+        if let known = version {
+            which = known.apple ? "'\(compiler)' is Apple's clang \(known.major), which has no libFuzzer runtime" : "'\(compiler)' (clang \(known.major)) cannot link -fsanitize=fuzzer: it has no libFuzzer runtime"
+        }
+
+        var remedy = "set CC to an LLVM clang that has it"
+        if platform == .MacOS {
+            remedy = "LLVM's own clang has one: 'brew install llvm', then set CC=\"$(brew --prefix llvm)/bin/clang\""
+        } else if platform == .Linux {
+            remedy = "install clang's runtime libraries (on Debian and Ubuntu, libclang-rt-<version>-dev) or set CC to a clang that has them"
+        }
+
+        return "sable fuzz: \(which).\n\(remedy).\n'sable fuzz --replay' still runs the saved inputs once each, under AddressSanitizer and UBSan, with any clang."
+    }
+}

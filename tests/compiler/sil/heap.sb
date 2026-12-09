@@ -1,0 +1,403 @@
+//@ env: SABLE_VERIFY_PASSES=1
+// Strings, arrays and classes: lowered with explicit ownership, which the
+// verifier checks, and run by the interpreter, which counts every object, so
+// each case checks what the program computes and that it frees exactly what
+// it allocated: a leak is reported on stderr (HeapLoweringTests).
+//=== values
+//@ run: interpret
+//@ check: clean
+// Each line is a C# test's name and what it asserted the function gives.
+module M
+
+// ---- Strings
+
+fn greet(_ name: String) -> String {
+    let greeting = "Hello, " + name
+    return greeting + "!"
+}
+
+fn describe(_ n: Int, _ x: F64, _ ok: Bool, _ name: String) -> String {
+    return "n=\(n), x=\(x), ok=\(ok), name=\(name)."
+}
+
+fn repeated(_ s: String, _ n: Int) -> String {
+    var result = ""
+    var i = 0
+    while i < n {
+        let next = result + s
+        result = next
+        i = i + 1
+    }
+    return result
+}
+
+fn coreStringMembers() {
+    let s = "  héllo, world  "
+    let t = s.trimmed()
+    print(t)
+    print(t.count)
+    print(String.fromChar(t.at(1)))
+    print(t.slice(from: 0, to: 5))
+    print(t.contains('w'))
+    print(t.indexOf(',') ?? -1)
+    print(t.indexOf('z') ?? -1)
+    print("12".toInt() ?? 0)
+    print("2.5e1".toF64() ?? 0.0)
+    print("x1".toInt() ?? -7)
+    print(t.split(',').count)
+    print(t.appending("!"))
+    print(t == "héllo, world")
+    print(t != "héllo, world")
+    print('a'.isLetter && '7'.isDigit && ' '.isWhitespace)
+    print(7.abs() + (-7).abs() + 3.min(9) + 3.max(9))
+}
+
+// ---- Arrays
+
+fn growIterateIndex() -> Int {
+    var xs: Int[>..] = []
+    for i in 1...5 {
+        xs.append(i * i)
+    }
+    xs[0] = 100
+    var total = 0
+    for x in xs {
+        total = total + x
+    }
+    return total + xs.count * 1000 + xs[4]
+}
+
+fn copiedOnWrite() -> String {
+    var a: String[>..] = ["x", "y"]
+    var b = a
+    b.append("z")
+    b[0] = "changed"
+    return "\(a.count) \(b.count) \(a[0]) \(b[0])"
+}
+
+fn removeLastAndClear() -> String {
+    var names: String[>..] = ["a", "b", "c"]
+    let last = names.removeLast()
+    let count = names.count
+    names.clear()
+    return last + "\(count)\(names.count)\(names.isEmpty)"
+}
+
+// ---- Unions holding references
+
+union Tree {
+    Leaf(label: String)
+    Node(children: Tree[>..])
+}
+
+fn render(_ tree: Tree) -> String {
+    return match tree {
+        case .Leaf(let label) => label
+        case .Node(let children) => renderAll(children)
+    }
+}
+
+fn renderAll(_ children: Tree[>..]) -> String {
+    var result = "("
+    for child in children {
+        result = result + render(child)
+    }
+    return result + ")"
+}
+
+fn recursiveUnion() -> String {
+    let tree = Tree.Node(children: [Tree.Leaf(label: "a"), Tree.Node(children: [Tree.Leaf(label: "b")]), Tree.Leaf(label: "c")])
+    return render(tree)
+}
+
+fn find(_ names: String[>..], _ initial: Char) -> String? {
+    for name in names {
+        if name.at(0) == initial {
+            return name
+        }
+    }
+    return none
+}
+
+fn optionalStrings() -> String {
+    let names: String[>..] = ["ada", "grace", "barbara"]
+    let a = find(names, 'g') ?? "nobody"
+    let b = find(names, 'z') ?? "nobody"
+    if let c = find(names, 'b') {
+        return a + " " + b + " " + c + " " + find(names, 'a')!
+    }
+    return "?"
+}
+
+fn firstChar(_ s: String) -> Char? {
+    if s.isEmpty {
+        return none
+    }
+    return s.at(0)
+}
+
+fn optionalsCompare() -> String {
+    return "\(firstChar("x") == 'x') \(firstChar("y") == 'x') \(firstChar("") == 'x') \(firstChar("") == none) \(firstChar("q") != none)"
+}
+
+// ---- Errors carrying references
+
+union Failure {
+    Bad(reason: String)
+}
+
+fn check(_ s: String) throws(Failure) -> String {
+    if s == "bad" {
+        throw Failure.Bad(reason: "got " + s)
+    }
+    return s
+}
+
+fn join(_ a: String, _ b: String) -> String {
+    return a + b
+}
+
+fn attempt(_ second: String) -> String {
+    do {
+        return join("first-" + "part", try check(second))
+    } catch .Bad(let reason) {
+        return "caught: " + reason
+    }
+}
+
+fn errorMidExpression() -> String {
+    return attempt("ok") + " / " + attempt("bad") + " / " + ((try? check("bad")) ?? "none")
+}
+
+fn defers(_ n: Int) -> String {
+    var log = "start"
+    var i = 0
+    while true {
+        let label = "step\(i)"
+        defer {
+            log = log + ";" + label
+        }
+        if i == n {
+            break
+        }
+        i = i + 1
+    }
+    return log
+}
+
+// ---- Structs holding references
+
+struct Person {
+    var name: String
+    var age: Int
+
+    mutating fn rename(_ to: String) {
+        name = to
+    }
+
+    fn describe() -> String {
+        return name + " (\(age))"
+    }
+}
+
+fn structWithString() -> String {
+    var p = Person { name: "Ada", age: 36 }
+    let q = p
+    p.rename("Grace")
+    p.age = p.age + 1
+    return p.describe() + ", " + q.describe() + ", " + q.name
+}
+
+struct Label {
+    var text: String
+    var size: Int
+
+    init(_ text: String) {
+        self.text = text + "!"
+        self.size = text.count
+    }
+}
+
+fn initialiserFills() -> String {
+    let l = Label("hi")
+    return l.text + "\(l.size)"
+}
+
+// ---- Classes
+
+class Counter {
+    var count: Int
+    var name: String
+
+    init(_ name: String) {
+        self.count = 0
+        self.name = name
+    }
+
+    fn bump() {
+        count = count + 1
+    }
+
+    deinit {
+        print("bye " + name)
+    }
+}
+
+fn classShared() -> Int {
+    let a = Counter("c")
+    let b = a
+    a.bump()
+    b.bump()
+    print("before")
+    return a.count
+}
+
+class Node {
+    var value: Int
+    var next: Node?
+
+    init(_ value: Int, _ next: Node?) {
+        self.value = value
+        self.next = next
+    }
+
+    deinit {
+        print("free \(value)")
+    }
+}
+
+fn sum(_ list: Node?) -> Int {
+    var total = 0
+    var current = list
+    while let node = current {
+        total = total + node.value
+        current = node.next
+    }
+    return total
+}
+
+fn linkedList() -> Int {
+    let list = Node(1, Node(2, Node(3, none)))
+    return sum(list)
+}
+
+// Found by the compiler fuzzer (SABLE_FUZZ_SEED=1842128005, a mutated
+// Corpus.Game): an assignment is the value it stored, but a store of a
+// String, or through a setter, subscript or array element, gave nothing
+// back, so 'self.name = self.other = name' stored () to a String field.
+class Pair {
+    var name: String
+    var other: String
+
+    init(_ name: String) {
+        self.other = ""
+        self.name = self.other = name
+    }
+}
+
+struct Box {
+    var inner: String
+    var shown: String {
+        get { return inner }
+        set { inner = newValue }
+    }
+}
+
+fn assignmentAsValue() -> String {
+    let pair = Pair("a")
+    var s = ""
+    var t = ""
+    var i = 0
+    while i < 2 {
+        s = t = pair.name + pair.other
+        i = i + 1
+    }
+    var list = ["x"]
+    let element = list[0] = "b"
+    var box = Box(inner: "")
+    let shown = box.shown = "c"
+    let grown = s += "d"
+    var n = 0
+    let counted = list[0].count + (n = 1)
+    return s + t + element + list[0] + shown + box.inner + grown + "\(counted)"
+}
+
+// A body giving nothing that is an assignment ('set => field = v', a
+// closure '{ s = v }') stores, and keeps nothing of the value.
+struct Tag {
+    var text: String = "" {
+        get => field
+        set => field = newValue + "!"
+    }
+}
+
+fn assignmentBodyGivingNothing() -> String {
+    var tag = Tag()
+    tag.text = "a"
+    var s = ""
+    let write: (String) -> Void = { s = $0 }
+    write("b")
+    return tag.text + s
+}
+
+// Through '?.' an assignment stores only when there is something to store
+// into, so its value is the stored value, wrapped, or none.
+class Link {
+    var next: Link?
+    var label: String
+
+    init(_ next: Link?) {
+        self.next = next
+        self.label = ""
+    }
+}
+
+fn assignmentThroughChain() -> String {
+    let head = Link(Link(none))
+    let stored = (head.next?.label = "e") ?? "-"
+    let skipped = (head.next?.next?.label = "f") ?? "-"
+    return stored + skipped + head.next!.label
+}
+
+fn main() {
+    print("StringsAreBuiltAndFreed: \(greet("Sable"))")
+    print("InterpolationWritesEachHole: \(describe(42, 1.5, true, "Sable"))")
+    print("ALoopThatReassignsAStringReleasesEachOldValue: \(repeated("ab", 3))")
+    print("TheCoreStringMembersWork:")
+    coreStringMembers()
+    print("ArraysGrowAndAreIteratedAndIndexed: \(growIterateIndex())")
+    print("AnArrayIsAValueCopiedOnWrite: \(copiedOnWrite())")
+    print("RemoveLastAndClear: \(removeLastAndClear())")
+    print("ARecursiveUnionThroughAnArrayIsBuiltMatchedAndFreed: \(recursiveUnion())")
+    print("OptionalsOfStringsAreUnwrappedAndCoalesced: \(optionalStrings())")
+    print("OptionalsCompareByCaseAndValue: \(optionalsCompare())")
+    print("AnErrorThrownMidExpressionFreesTheTemporaries: \(errorMidExpression())")
+    print("DefersRunOnEveryPathWithLocalsStillFreed: \(defers(2))")
+    print("AStructWithAStringIsBuiltChangedAndCopied: \(structWithString())")
+    print("AnInitialiserFillsStringFields: \(initialiserFills())")
+    print("AClassIsSharedByReferenceAndFreedWithItsLastOne:")
+    let shared = classShared()
+    print("= \(shared)")
+    print("ALinkedListOfObjectsIsFreedNodeByNode:")
+    let listed = linkedList()
+    print("= \(listed)")
+    print("AnAssignmentUsedAsAValueIsTheValueItStored: \(assignmentAsValue())")
+    print("AnAssignmentABodyGivingNothingReturnsIsOnlyAStore: \(assignmentBodyGivingNothing())")
+    print("AnAssignmentThroughAnOptionalChainIsTheValueItStoredIfAny: \(assignmentThroughChain())")
+}
+
+//=== index-out-of-range-traps
+//@ run: interpret
+// AnIndexOutOfRangeTraps: test(2) is 3; test(3) traps with 'array index out
+// of range'.
+module M
+
+fn test(_ i: Int) -> Int {
+    let xs: Int[>..] = [1, 2, 3]
+    return xs[i]
+}
+
+fn main() {
+    print("test(2) = \(test(2))")
+    print("test(3) = \(test(3))")
+}

@@ -1,0 +1,1147 @@
+module Main
+
+// src/Sable.Driver/Generators/SourceGenerators.cs: runs source generators
+// (docs/08): finds the declarations each answers to, gives them to the
+// generator program in the SIL interpreter, and reads back the files it
+// writes.
+//
+// A generator program is compiled once per run of the compiler, with a
+// 'main' the compiler writes: it reads each request from standard input,
+// calls the generator, and prints what it produced (Sable.Generators'
+// 'readGeneratorRequest' and 'writeGeneratorOutput').
+//
+// Compiled programs and runs are kept for the life of the process, keyed
+// by SHA-256 hashes as the C#'s are, and the library's runs on disk
+// (GeneratorRuns).
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Syntax
+import Sable.Text
+
+/// A diagnostic and the file it is on.
+alias PlacedDiagnostic = (diagnostic: SableDiagnostic, tree: SourceFile)
+
+/// A file a generator wrote, and the file whose declaration it was written for.
+/// 'origin' is the file with the declaration; for a package generator's file, its first declaration's, or the package's first file.
+/// 'text' is the text to compile: the module line and the origin's imports, then what the generator wrote.
+final class GeneratedFile {
+    let origin: SourceFile
+    let generator: String
+    let fileName: String
+    let text: String
+
+    init(_ origin: SourceFile, _ generator: String, _ fileName: String, _ text: String) {
+        self.origin = origin
+        self.generator = generator
+        self.fileName = fileName
+        self.text = text
+    }
+}
+
+/// What running the generators over a package's files gave: the files, and what went wrong.
+struct GenerationResult {
+    let files: GeneratedFile[>..]
+    let diagnostics: PlacedDiagnostic[>..]
+
+    static var empty: GenerationResult => GenerationResult(files: [], diagnostics: [])
+
+    var hasErrors: Bool => diagnostics.contains(where: { $0.diagnostic.severity == .Error })
+}
+
+/// A file a package lists for its generators (docs/08 §8.3): its path relative to the package, and its text.
+struct GeneratorInputFile {
+    let path: String
+    let text: String
+}
+
+/// What the generators of one package are run over: the package's name,
+/// the generators it can see (its own, and its direct dependencies'), and
+/// its files, the declarations in which are given to the generators.
+struct GenerationInput {
+    let packageName: String
+    let visible: GeneratorSet[>..]
+    let files: SourceFile[>..]
+
+    /// What else its types resolve against: its dependencies' files, with what their generators wrote.
+    var references: SourceFile[>..] = []
+
+    /// The packages it depends on, directly or not, and their own files:
+    /// the declarations in them a package generator that says 'with:' is
+    /// given too (docs/08 §8.3).
+    var dependencies: (packageName: String, files: SourceFile[>..])[>..] = []
+
+    /// The files its manifest lists for its generators.
+    var inputs: GeneratorInputFile[>..] = []
+
+    /// The steps one declaration may take a generator.
+    var stepLimit: Int = SourceGenerators.stepLimit
+
+    init(_ packageName: String, _ visible: GeneratorSet[>..], _ files: SourceFile[>..]) {
+        self.packageName = packageName
+        self.visible = visible
+        self.files = files
+    }
+}
+
+/// A generator program, compiled: its module, or why it could not be;
+/// and the trees of the set it was compiled from, which its diagnostics
+/// are on.
+final class CompiledGenerators {
+    let silModule: SilModule?
+    let diagnostics: PlacedDiagnostic[>..]
+    var files: SourceFile[>..] = []
+
+    /// Held while the program runs: one run at a time (the C#'s Gate).
+    let gate: Mutex<Int> = Mutex(0)
+
+    init(_ silModule: SilModule?, _ diagnostics: PlacedDiagnostic[>..]) {
+        self.silModule = silModule
+        self.diagnostics = diagnostics
+    }
+
+    /// Its diagnostics, on a set's own trees. The program is cached by its
+    /// text, so the set asking may hold that same text parsed again, and a
+    /// diagnostic on another set's tree would be reported on no file the
+    /// asker has. Each goes to the tree in its file's place.
+    fn diagnosticsFor(_ generatorSet: GeneratorSet) -> PlacedDiagnostic[>..] {
+        var placed: PlacedDiagnostic[>..] = []
+        for (diagnostic, tree) in diagnostics {
+            var index = -1
+            var i = 0
+            while i < files.count && index < 0 {
+                if files[i] === tree {
+                    index = i
+                }
+
+                i += 1
+            }
+
+            placed.append((diagnostic: diagnostic, tree: index >= 0 && index < generatorSet.files.count ? generatorSet.files[index] : tree))
+        }
+
+        return placed
+    }
+}
+
+/// A message a run reported, and where: a location's id, or "" for the attribute that started it.
+struct RunMessage {
+    let severity: Severity
+    let location: String
+    let text: String
+}
+
+/// What one run produced.
+final class RunOutput {
+    let messages: RunMessage[>..]
+    let files: (name: String, moduleName: String, text: String)[>..]
+
+    init(_ messages: RunMessage[>..], _ files: (name: String, moduleName: String, text: String)[>..]) {
+        self.messages = messages
+        self.files = files
+    }
+}
+
+/// One run: a declaration for a declaration generator, or every
+/// declaration with the attribute for a package generator.
+final class GeneratorRun {
+    let generatorSet: GeneratorSet
+    let generator: GeneratorFunction
+    let items: GeneratorItem[>..]
+
+    /// The lines after 'R', through 'Z'.
+    let input: String
+
+    let key: String
+
+    init(_ generatorSet: GeneratorSet, _ generator: GeneratorFunction, _ items: GeneratorItem[>..], _ input: String) {
+        self.generatorSet = generatorSet
+        self.generator = generator
+        self.items = items
+        self.input = input
+        key = CacheKey.checksum("\(generatorSet.key)\n\(generator.name)\n\(input)")
+    }
+
+    /// What it is about, for messages.
+    var subject: String {
+        get {
+            if items.isEmpty {
+                return "the package"
+            }
+
+            return generator.kind == .Package ? "\(items.count) declaration(s)" : "'\(items[0].name)'"
+        }
+    }
+}
+
+struct SourceGenerators {
+    /// Where a package's generators are, under its directory.
+    static let directoryName: String = "generators"
+
+    /// The library a generator program is compiled with.
+    static let libraryModule: String = "Sable.Generators"
+
+    /// The steps one declaration may take a generator: far more than any generator should need.
+    static let stepLimit: Int = 50_000_000
+
+    /// What a generator may import: the library, and the pure parts of the standard library.
+    static let allowedImports: String[>..] = ["Sable.Generators", "Sable.Text", "Sable.Collections", "Sable.Math"]
+
+    /// The attributes the compiler gives a meaning: no generator may answer to one (SYNTAX.md §22).
+    static let builtInAttributes: String[>..] = [
+        "inline", "inlinable", "vectorised", "reassociate", "inline_layout", "noncopy", "reflectable", "immutable", "immortal", "flags", "escaping", "polymorphic",
+        "deprecated", "available", "extern", "export", "packed", "align", "test", "suite", "bench", "fuzz", "main", "discardable",
+        "MainActor", "frozen", "derive", "generator", "builtin", "comptime", "allow", "warn", "deny", "indirect",
+        "logMessage", "sensitive",
+    ]
+
+    static let fieldSeparator: String = "\u{1f}"
+    static let recordStart: Char = '\u{1e}'
+    static let hostModule: String = "SableGeneratorHost"
+
+    /// Each program compiled, by its text, and each run's output, by its
+    /// request: asked by the language server's analysis threads and its
+    /// loop (the C#'s ConcurrentDictionaries; a program's of Lazy, compiled
+    /// once by whichever thread asks first).
+    static let compiled: Mutex<Dictionary<String, OnceCell<CompiledGenerators>>> = Mutex([:])
+    static let runs: Mutex<Dictionary<String, RunOutput>> = Mutex([:])
+
+    /// How many times a generator program has been run, for tests of the cache.
+    static let executions: Atomic<Int> = Atomic(0)
+
+    /// Runs a package's generators over its files, as 'input' describes them.
+    static fn run(_ input: GenerationInput) -> GenerationResult {
+        if input.visible.isEmpty {
+            return GenerationResult.empty
+        }
+
+        var diagnostics: PlacedDiagnostic[>..] = []
+        let byName = SourceGenerators.visible(input.visible, &diagnostics)
+        let requests = SourceGenerators.requests(input, byName)
+
+        var generated: GeneratedFile[>..] = []
+        var modules = Set<String>()
+        for file in input.files {
+            if let name = file.moduleName {
+                modules.insert(name)
+            }
+        }
+
+        // By set, in the order the sets first come (GroupBy).
+        var sets: GeneratorSet[>..] = []
+        for request in requests {
+            if !sets.contains(where: { $0 === request.generatorSet }) {
+                sets.append(request.generatorSet)
+            }
+        }
+
+        for generatorSet in sets {
+            var group: GeneratorRun[>..] = []
+            for request in requests {
+                if request.generatorSet === generatorSet {
+                    group.append(request)
+                }
+            }
+
+            var outputs: RunOutput?[>..] = []
+            if generatorSet.isLibrary && SourceGenerators.allKept(group) {
+                // A library generator's, of this compiler's: nothing to compile or run.
+                for request in group {
+                    outputs.append(SourceGenerators.runs.withLock({ $0[request.key] }))
+                }
+            } else {
+                let compiled = SourceGenerators.compile(generatorSet)
+                diagnostics.append(contentsOf: compiled.diagnosticsFor(generatorSet))
+                guard let silModule = compiled.silModule else {
+                    continue
+                }
+
+                outputs = SourceGenerators.execute(compiled, silModule, group, input.stepLimit, &diagnostics)
+                if generatorSet.isLibrary {
+                    for i in 0..<group.count {
+                        if let output = outputs[i] {
+                            GeneratorRuns.write(group[i].key, SourceGenerators.kept(output))
+                        }
+                    }
+                }
+            }
+
+            var names: Dictionary<String, GeneratorRun> = [:]
+            for i in 0..<group.count {
+                if let output = outputs[i] {
+                    generated.append(contentsOf: SourceGenerators.collect(input, group[i], output, &names, modules, &diagnostics))
+                }
+            }
+        }
+
+        return GenerationResult(files: generated, diagnostics: diagnostics)
+    }
+
+    /// What is wrong with a generator program, as the editor shows it on
+    /// the program's files (docs/08 §8.7): the rules of §8.5 and the
+    /// generators' names. The compiler's own errors are the editor's
+    /// analysis's to report.
+    static fn check(_ generatorSet: GeneratorSet) -> PlacedDiagnostic[>..] {
+        var diagnostics: PlacedDiagnostic[>..] = []
+        _ = SourceGenerators.visible([generatorSet], &diagnostics)
+        for placed in SourceGenerators.compile(generatorSet).diagnosticsFor(generatorSet) {
+            if placed.diagnostic.code == .ERR_GeneratorRule {
+                diagnostics.append(placed)
+            }
+        }
+
+        return diagnostics
+    }
+
+    /// Whether every run of the group is known, in this process or on disk
+    /// (GeneratorRuns): what is read from disk is known from then on.
+    static fn allKept(_ group: GeneratorRun[>..]) -> Bool {
+        for request in group {
+            if SourceGenerators.runs.withLock({ $0[request.key] }) != none {
+                continue
+            }
+
+            guard let kept = GeneratorRuns.read(request.key) else {
+                return false
+            }
+
+            var messages: RunMessage[>..] = []
+            for message in kept.messages {
+                messages.append(RunMessage(severity: message.severity == "error" ? .Error : .Warning, location: message.location, text: message.text))
+            }
+
+            var files: (name: String, moduleName: String, text: String)[>..] = []
+            for file in kept.files {
+                files.append((name: file.name, moduleName: file.moduleName, text: file.text))
+            }
+
+            let output = RunOutput(messages, files)
+            // Kept if no other thread kept one first (TryAdd).
+            _ = SourceGenerators.runs.withLock({ $0.insert(output, forKey: request.key) })
+        }
+
+        return true
+    }
+
+    /// A run's output as GeneratorRuns keeps it.
+    static fn kept(_ output: RunOutput) -> KeptOutput {
+        var messages: KeptMessage[>..] = []
+        for message in output.messages {
+            messages.append(KeptMessage(severity: message.severity == .Error ? "error" : "warning", location: message.location, text: message.text))
+        }
+
+        var files: KeptFile[>..] = []
+        for file in output.files {
+            files.append(KeptFile(name: file.name, moduleName: file.moduleName, text: file.text))
+        }
+
+        return KeptOutput(messages: messages, files: files)
+    }
+
+    /// The generators by the attribute they answer to, with what is wrong
+    /// with their names reported: none, a built-in one, or one taken twice.
+    static fn visible(_ visible: GeneratorSet[>..], _ diagnostics: inout PlacedDiagnostic[>..]) -> Dictionary<String, (generatorSet: GeneratorSet, generator: GeneratorFunction)> {
+        var byName: Dictionary<String, (generatorSet: GeneratorSet, generator: GeneratorFunction)> = [:]
+        for generatorSet in visible {
+            for generator in generatorSet.generators {
+                if generator.name.isEmpty {
+                    diagnostics.append((diagnostic: SourceGenerators.rule(generator.attribute.node.span,
+                        "a generator is named by a string: '@generator(\"name\")' runs for declarations marked '@name'; it may also say 'members: [\"a\", \"b\"]', the attributes it reads on members and parameters, and, given the whole package, 'with: [\"a\", \"b\"]', the attributes of what else it is given, and 'always: true'"),
+                        tree: generator.tree))
+                } else if SourceGenerators.builtInAttributes.contains(generator.name) {
+                    diagnostics.append((diagnostic: SourceGenerators.rule(generator.attribute.node.span, "'@\(generator.name)' is the compiler's own attribute; a generator cannot answer to it"), tree: generator.tree))
+                } else if let other = byName[generator.name] {
+                    let at = other.generatorSet === generatorSet ? "this package" : "package '\(other.generatorSet.packageName)'"
+                    diagnostics.append((diagnostic: SourceGenerators.rule(generator.attribute.node.span, "a generator called '\(generator.name)' is already declared, in \(at): two generators cannot answer to one attribute"), tree: generator.tree))
+                } else {
+                    byName[generator.name] = (generatorSet: generatorSet, generator: generator)
+                }
+            }
+        }
+
+        return byName
+    }
+
+    /// The runs to make: one per declaration for a declaration generator,
+    /// and one per package for a package generator that has declarations,
+    /// or says 'always: true'.
+    static fn requests(_ input: GenerationInput, _ byName: Dictionary<String, (generatorSet: GeneratorSet, generator: GeneratorFunction)>) -> GeneratorRun[>..] {
+        let describer = GeneratorRequests(input.files, input.references)
+        var names = Set<String>()
+        for (name, _) in byName {
+            names.insert(name)
+        }
+
+        var found: (found: FoundDeclaration, tree: SourceFile, unit: CompilationUnitSyntax)[>..] = []
+        for tree in input.files {
+            if let unit = CompilationUnitSyntax.cast(tree.root) {
+                for f in GeneratorRequests.find(unit, names) {
+                    found.append((found: f, tree: tree, unit: unit))
+                }
+            }
+        }
+
+        var ordered: String[>..] = []
+        for (name, _) in byName {
+            ordered.append(name)
+        }
+
+        ordered.sort()
+        var requests: GeneratorRun[>..] = []
+        for name in ordered {
+            let (generatorSet, generator) = byName[name]!
+            var wanted = Set<String>(generator.with)
+            wanted.insert(name)
+            var mine: (found: FoundDeclaration, tree: SourceFile, unit: CompilationUnitSyntax)[>..] = []
+            for f in found {
+                if f.found.name == name {
+                    mine.append(f)
+                }
+            }
+
+            if generator.kind == .Declaration {
+                for f in mine {
+                    let (lines, item) = describer.describe(0, f.tree, f.unit, f.found.node, f.found.attribute, f.found.container)
+                    requests.append(GeneratorRun(generatorSet, generator, [item], SourceGenerators.header(generator, "d", input.packageName, []) + lines + "Z\n"))
+                }
+
+                continue
+            }
+
+            // A package generator's 'with:': what carries those attributes,
+            // in the order it is all declared in, each once.
+            if wanted.count > 1 {
+                mine = []
+                for tree in input.files {
+                    if let unit = CompilationUnitSyntax.cast(tree.root) {
+                        for f in SourceGenerators.distinctByNode(GeneratorRequests.find(unit, wanted)) {
+                            mine.append((found: f, tree: tree, unit: unit))
+                        }
+                    }
+                }
+            }
+
+            if mine.isEmpty && !generator.always {
+                continue
+            }
+
+            let text = TextBuilder()
+            text.append(SourceGenerators.header(generator, "p", input.packageName, input.inputs))
+            var items: GeneratorItem[>..] = []
+            for i in 0..<mine.count {
+                let (lines, item) = describer.describe(i, mine[i].tree, mine[i].unit, mine[i].found.node, mine[i].found.attribute, mine[i].found.container)
+                text.append(lines)
+                items.append(item)
+            }
+
+            // Its dependencies' declarations, for one that says 'with:': after its own.
+            if !generator.with.isEmpty {
+                for (packageName, files) in input.dependencies {
+                    for tree in files {
+                        guard let unit = CompilationUnitSyntax.cast(tree.root) else {
+                            continue
+                        }
+
+                        for f in SourceGenerators.distinctByNode(GeneratorRequests.find(unit, wanted)) {
+                            let (lines, item) = describer.describe(items.count, tree, unit, f.node, f.attribute, f.container, packageName)
+                            text.append(lines)
+                            items.append(item)
+                        }
+                    }
+                }
+            }
+
+            text.append("Z\n")
+            requests.append(GeneratorRun(generatorSet, generator, items, text.build()))
+        }
+
+        return requests
+    }
+
+    /// Each declaration once, by its first attribute found (DistinctBy).
+    static fn distinctByNode(_ found: FoundDeclaration[>..]) -> FoundDeclaration[>..] {
+        var distinct: FoundDeclaration[>..] = []
+        for f in found {
+            if !distinct.contains(where: { $0.node == f.node }) {
+                distinct.append(f)
+            }
+        }
+
+        return distinct
+    }
+
+    /// A request's lines before its declarations, but its 'R' line, which carries its index in a run.
+    static fn header(_ _generator: GeneratorFunction, _ kind: String, _ packageName: String, _ inputs: GeneratorInputFile[>..]) -> String {
+        let text = TextBuilder()
+        text.append("\(kind)\(SourceGenerators.fieldSeparator)\(GeneratorRequests.encoded(packageName))\n")
+        for file in inputs {
+            text.append("N\(SourceGenerators.fieldSeparator)\(GeneratorRequests.encoded(file.path))\(SourceGenerators.fieldSeparator)\(GeneratorRequests.encoded(file.text))\n")
+        }
+
+        return text.build()
+    }
+
+    // ---- Compiling ----------------------------------------------------------
+
+    /// The generator program, compiled once per text for the run.
+    static fn compile(_ generatorSet: GeneratorSet) -> CompiledGenerators {
+        let cell = SourceGenerators.compiled.withLock({ compiled in
+            compiled.orInsertWith(generatorSet.key, { OnceCell() })
+        })
+
+        return cell.getOrInit({
+            let made = SourceGenerators.compileUncached(generatorSet)
+            made.files = generatorSet.files
+            return made
+        })
+    }
+
+    static fn compileUncached(_ generatorSet: GeneratorSet) -> CompiledGenerators {
+        var diagnostics: PlacedDiagnostic[>..] = []
+        for tree in generatorSet.files {
+            for diagnostic in tree.diagnostics {
+                if diagnostic.severity == .Error {
+                    diagnostics.append((diagnostic: diagnostic, tree: tree))
+                }
+            }
+
+            SourceGenerators.checkShape(tree, generatorSet, &diagnostics)
+        }
+
+        if !diagnostics.isEmpty {
+            return CompiledGenerators(none, diagnostics)
+        }
+
+        var generators: GeneratorFunction[>..] = []
+        for generator in generatorSet.generators {
+            if !generator.name.isEmpty {
+                generators.append(generator)
+            }
+        }
+
+        let options = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch())
+        let (main, thunks) = SourceGenerators.host(generators, options)
+        var program: SourceFile[>..] = [main]
+        program.append(contentsOf: thunks)
+        program.append(contentsOf: generatorSet.files)
+        var all = program
+        all.append(contentsOf: Library.forProgram(program, options))
+        let compilation = Compilation(all, options)
+
+        // A generator whose signature is wrong is said once, at the generator:
+        // the call the compiler wrote to it would fail too, less helpfully.
+        for generator in generators {
+            if let problem = SourceGenerators.signatureProblem(compilation, generator) {
+                diagnostics.append((diagnostic: SourceGenerators.rule(generator.declaration.identifier.span, problem), tree: generator.tree))
+            }
+        }
+
+        if !diagnostics.isEmpty {
+            return CompiledGenerators(none, diagnostics)
+        }
+
+        // The program's own bodies, and every signature, bound and checked;
+        // the standard library's too until it is known to check cleanly with
+        // a program that cannot change that (LibraryCheck), then they are
+        // neither checked again nor lowered beyond what the generators reach.
+        let check = LibraryCheck.checkFor(compilation, program)
+        let standard = check?.skipped
+        var checkedFiles: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] = []
+        if let skipped = standard {
+            checkedFiles = compilation.getAllDiagnosticsByFile(bodiesOf: { !skipped($0) })
+        } else {
+            checkedFiles = compilation.getAllDiagnosticsByFile()
+        }
+
+        for placed in checkedFiles {
+            if placed.diagnostic.severity != .Error {
+                continue
+            }
+
+            if let file = placed.tree, generatorSet.files.contains(where: { $0 === file }) {
+                diagnostics.append((diagnostic: placed.diagnostic, tree: file))
+            } else {
+                // The compiler's files fail only on what a generator's file does.
+                diagnostics.append((diagnostic: SourceGenerators.written(placed.diagnostic), tree: placed.tree ?? generatorSet.files[0]))
+            }
+        }
+
+        if !diagnostics.isEmpty {
+            return CompiledGenerators(none, diagnostics)
+        }
+
+        for tree in generatorSet.files {
+            SourceGenerators.checkEffects(compilation, tree, &diagnostics)
+        }
+
+        if !diagnostics.isEmpty {
+            return CompiledGenerators(none, diagnostics)
+        }
+
+        let (silModule, lowering) = SilGen.lowerByFile(compilation, onDemand: standard)
+        for placed in lowering {
+            if placed.diagnostic.severity != .Error {
+                continue
+            }
+
+            var tree = generatorSet.files[0]
+            if let file = placed.tree, generatorSet.files.contains(where: { $0 === file }) {
+                tree = file
+            } else if let file = generatorSet.files.first(where: { placed.diagnostic.span.start + placed.diagnostic.span.length <= $0.length }) {
+                tree = file
+            }
+
+            diagnostics.append((diagnostic: placed.diagnostic, tree: tree))
+        }
+
+        if !diagnostics.isEmpty {
+            return CompiledGenerators(none, diagnostics)
+        }
+
+        let problems = SilVerifier.verify(silModule)
+        if !problems.isEmpty {
+            return CompiledGenerators(none, [(diagnostic: SableDiagnostic.error(.ERR_GeneratorRule, TextSpan(start: 0, length: 0), "internal error: SIL verification failed: \(problems[0])"), tree: generatorSet.files[0])])
+        }
+
+        if standard == none {
+            check?.passed()
+        }
+
+        // What the generators can reach, made quicker for the interpreter.
+        SilPassManager.removeUnreachable(silModule)
+        return CompiledGenerators(silModule, [])
+    }
+
+    /// A diagnostic of the code the compiler writes to run the generators.
+    static fn written(_ diagnostic: SableDiagnostic) -> SableDiagnostic {
+        var said = SableDiagnostic(diagnostic.code, diagnostic.severity, diagnostic.span, "in the code the compiler writes to run the generators: \(diagnostic.message)")
+        said.related = diagnostic.related
+        return said
+    }
+
+    /// What the compiler writes to run a program's generators: a thunk in
+    /// each module, which the generator need not make public, and a main
+    /// that reads the requests and calls the thunks.
+    static fn host(_ generators: GeneratorFunction[>..], _ options: ParseOptions) -> (SourceFile, SourceFile[>..]) {
+        var thunks: SourceFile[>..] = []
+        let main = TextBuilder()
+        main.append("module \(SourceGenerators.hostModule)\n\nimport \(SourceGenerators.libraryModule)\n")
+        let calls = TextBuilder()
+        var hasCalls = false
+        var index = 0
+
+        // By module, in the order the modules first come (GroupBy).
+        var modules: String[>..] = []
+        for generator in generators {
+            if !modules.contains(generator.moduleName) {
+                modules.append(generator.moduleName)
+            }
+        }
+
+        for moduleName in modules {
+            let thunk = TextBuilder()
+            if !moduleName.isEmpty {
+                thunk.append("module \(moduleName)\n\n")
+            }
+
+            thunk.append("import \(SourceGenerators.libraryModule)\n\n// Written by the compiler to run this module's generators (docs/08).\n")
+            var names: String[>..] = []
+            for generator in generators {
+                if generator.moduleName != moduleName {
+                    continue
+                }
+
+                let name = "sableGenerator\(index)"
+                index += 1
+                names.append(name)
+                let type = generator.kind == .Package ? "Package" : "Declaration"
+                let given = generator.kind == .Package ? "request.pkg" : "request.declaration"
+                thunk.append("public fn \(name)(_ given: \(type), _ output: inout Output) {\n    \(generator.function)(given, into: &output)\n}\n")
+                let branch = hasCalls ? "} else if" : "if"
+                hasCalls = true
+                calls.append("        \(branch) request.generator == \(SourceGenerators.quote(generator.name)) {\n            \(name)(\(given), &output)\n")
+            }
+
+            thunks.append(SourceFile("<generators:\(moduleName)>", ParsedFile.parse(thunk.build(), options)))
+            if !moduleName.isEmpty {
+                main.append("import \(moduleName).{ \(names.joined(separator: ", ")) }\n")
+            }
+        }
+
+        if hasCalls {
+            calls.append("        }\n")
+        }
+
+        main.append("\nfn main() {\n    while let request = readGeneratorRequest() {\n        var output = Output()\n")
+        main.append(calls.build())
+        main.append("        writeGeneratorOutput(output, for: request.index)\n    }\n}\n")
+        return (SourceFile("<generators>", ParsedFile.parse(main.build(), options)), thunks)
+    }
+
+    static fn quote(_ text: String) -> String => "\"" + text.replacing("\\", with: "\\\\").replacing("\"", with: "\\\"") + "\""
+
+    /// What can be told from the syntax: the imports a generator may make, and no conditional compilation.
+    static fn checkShape(_ tree: SourceFile, _ generatorSet: GeneratorSet, _ diagnostics: inout PlacedDiagnostic[>..]) {
+        guard let unit = CompilationUnitSyntax.cast(tree.root) else {
+            return
+        }
+
+        var own = Set<String>()
+        for file in generatorSet.files {
+            if let name = file.moduleName {
+                own.insert(name)
+            }
+        }
+
+        for importing in unit.imports {
+            let name = importing.name.node.text.trimmed()
+            if !SourceGenerators.allowedImports.contains(name) && !own.contains(name) {
+                var allowed = SourceGenerators.allowedImports
+                allowed.sort()
+                diagnostics.append((diagnostic: SourceGenerators.rule(importing.name.node.span,
+                    "a generator cannot import '\(name)': it may import only \(allowed.joined(separator: ", ")) and its own modules, so that it cannot read, write or wait (docs/08 §8.5)"), tree: tree))
+            }
+        }
+
+        for token in tree.root.descendantTokens() {
+            var trivia = token.leadingTrivia
+            trivia.append(contentsOf: token.trailingTrivia)
+            for each in trivia {
+                if each.kind == SableKind.DirectiveTrivia.raw || each.kind == SableKind.DisabledTextTrivia.raw {
+                    diagnostics.append((diagnostic: SourceGenerators.rule(each.span,
+                        "a generator has no conditional compilation: it gives the same output on every machine, and what depends on the platform goes in the code it writes (docs/08 §8.5)"), tree: tree))
+                    return
+                }
+            }
+        }
+    }
+
+    /// Why the generator's signature is not '(_: Declaration, into: inout Output)'
+    /// or '(_: Package, into: inout Output)' returning nothing, or none.
+    static fn signatureProblem(_ compilation: Compilation, _ generator: GeneratorFunction) -> String? {
+        let expected = "a generator is declared 'fn name(_ declaration: Declaration, into output: inout Output)', or, to be given the whole package, 'fn name(_ pkg: Package, into output: inout Output)'"
+        if generator.always && generator.kind != .Package {
+            return "'always: true' is for a generator given the whole package, 'fn name(_ pkg: Package, into output: inout Output)': a generator given one declaration runs only when there is one"
+        }
+
+        if !generator.with.isEmpty && generator.kind != .Package {
+            return "'with:' is for a generator given the whole package, 'fn name(_ pkg: Package, into output: inout Output)': a generator given one declaration is given those with its own attribute"
+        }
+
+        guard let function = compilation.getSemanticModel(generator.tree).getSymbolOf(generator.declaration.node) as? FunctionSymbol else {
+            return expected
+        }
+
+        if !function.typeParameters.isEmpty || function.isAsync || function.parameters.count != 2 {
+            return expected
+        }
+
+        let declaration = function.parameters[0]
+        let output = function.parameters[1]
+        var given = declaration.type
+        if let shared = given as? ReferenceTypeSymbol, shared.relativeWidth == none {
+            given = shared.referencedType
+        }
+
+        let ok = (declaration.label == none || declaration.label == "_")
+            && declaration.modifier == .None
+            && SourceGenerators.isLibraryType(given, generator.kind == .Package ? "Package" : "Declaration")
+            && output.label == "into"
+            && output.modifier == .InOut
+            && SourceGenerators.isLibraryType(output.type, "Output")
+            && function.returnType.name == "Void"
+        return ok ? none : expected
+    }
+
+    static fn isLibraryType(_ type: TypeSymbol, _ name: String) -> Bool {
+        guard let named = type as? NamedTypeSymbol, let moduleName = named.containingSymbol as? ModuleSymbol else {
+            return false
+        }
+
+        return moduleName.name == SourceGenerators.libraryModule && named.name == name
+    }
+
+    /// Nothing a generator names may read, write or wait, nor talk to the
+    /// compiler for itself.
+    static fn checkEffects(_ compilation: Compilation, _ tree: SourceFile, _ diagnostics: inout PlacedDiagnostic[>..]) {
+        let model = compilation.getSemanticModel(tree)
+        var reported = Set<Int>()
+        for node in tree.root.descendantNodes() {
+            if IdentifierNameSyntax.cast(node) == none && MemberAccessExpressionSyntax.cast(node) == none {
+                continue
+            }
+
+            guard let symbol = model.getSymbolOf(node) else {
+                continue
+            }
+
+            var found = ManifestEvaluator.effectOf(symbol)
+            if found == none, symbol is FunctionSymbol, symbol.name == "readGeneratorRequest" || symbol.name == "writeGeneratorOutput",
+                let owner = symbol.containingSymbol as? ModuleSymbol, owner.name == SourceGenerators.libraryModule {
+                found = symbol.name
+            }
+
+            if let used = found, !reported.contains(node.span.start) {
+                reported.insert(node.span.start)
+                diagnostics.append((diagnostic: SourceGenerators.rule(node.span, "a generator cannot use '\(used)': it may not read, write or wait, so that it gives the same output on every machine (docs/08 §8.5)"), tree: tree))
+            }
+        }
+    }
+
+    static fn rule(_ span: TextSpan, _ message: String) -> SableDiagnostic => SableDiagnostic.error(.ERR_GeneratorRule, span, message)
+
+    // ---- Running ------------------------------------------------------------
+
+    /// Each request's output: from the cache, or from running the program
+    /// over those it does not have, all in one run. A request whose run
+    /// traps is reported, and the run goes on from the one after it.
+    static fn execute(_ compiled: CompiledGenerators, _ silModule: SilModule, _ requests: GeneratorRun[>..], _ stepLimit: Int, _ diagnostics: inout PlacedDiagnostic[>..]) -> RunOutput?[>..] {
+        var outputs: RunOutput?[>..] = []
+        var pending: Int[>..] = []
+        for i in 0..<requests.count {
+            if let known = SourceGenerators.runs.withLock({ $0[requests[i].key] }) {
+                outputs.append(known)
+            } else {
+                outputs.append(none)
+                pending.append(i)
+            }
+        }
+
+        while !pending.isEmpty {
+            let input = TextBuilder()
+            var steps = 0
+            for i in 0..<pending.count {
+                let request = requests[pending[i]]
+                input.append("R\(SourceGenerators.fieldSeparator)\(request.generator.name)\(SourceGenerators.fieldSeparator)\(i)\(SourceGenerators.fieldSeparator)\(request.input)")
+                steps += stepLimit * (request.items.count > 1 ? request.items.count : 1)
+            }
+
+            let given = input.build()
+            let (trap, text) = compiled.gate.withLock({ (_: inout Int) -> (String?, String) in
+                _ = SourceGenerators.executions.add(1)
+                let interpreter = SilInterpreter(silModule, steps < 2_147_483_647 ? steps : 2_147_483_647)
+                interpreter.input = given
+                var trapped: String? = none
+                do {
+                    _ = try interpreter.run(silModule.entryPoint!)
+                } catch {
+                    trapped = error.message
+                }
+
+                return (trapped, interpreter.output.build())
+            })
+
+            let read = SourceGenerators.parse(text)
+            for i in 0..<pending.count {
+                if let output = read[i] {
+                    outputs[pending[i]] = output
+                    _ = SourceGenerators.runs.withLock({ $0.updateValue(output, forKey: requests[pending[i]].key) })
+                }
+            }
+
+            guard let reason = trap else {
+                break
+            }
+
+            // Output is written when a generator returns, so the first
+            // request without any is the one that trapped.
+            var failed = 0
+            for i in 0..<pending.count {
+                if read[i] == none {
+                    failed = i
+                    break
+                }
+            }
+
+            let request = requests[pending[failed]]
+            let said = reason.contains("step limit")
+                ? "the generator '\(request.generator.name)' took more than \(SourceGenerators.grouped(stepLimit)) steps for \(request.subject): does it loop forever?"
+                : "the generator '\(request.generator.name)' trapped on \(request.subject): \(reason)"
+            let (tree, span) = SourceGenerators.defaultPlace(request)
+            diagnostics.append((diagnostic: SableDiagnostic.error(.ERR_GeneratorFailed, span, said), tree: tree))
+            var rest: Int[>..] = []
+            for i in (failed + 1)..<pending.count {
+                rest.append(pending[i])
+            }
+
+            pending = rest
+        }
+
+        return outputs
+    }
+
+    /// A number as .NET's "N0" writes it: thousands grouped with commas.
+    static fn grouped(_ number: Int) -> String {
+        let digits = "\(number)"
+        let text = TextBuilder()
+        var i = 0
+        let count = digits.utf8Count
+        for c in digits {
+            if i > 0 && (count - i) % 3 == 0 {
+                text.append(",")
+            }
+
+            text.append(c)
+            i += 1
+        }
+
+        return text.build()
+    }
+
+    /// Where a message about a run goes when it says nothing else: its first declaration's attribute, or the generator's own.
+    static fn defaultPlace(_ request: GeneratorRun) -> (SourceFile, TextSpan) {
+        if !request.items.isEmpty {
+            return (request.items[0].tree, request.items[0].attribute.node.span)
+        }
+
+        return (request.generator.tree, request.generator.attribute.node.span)
+    }
+
+    /// Where a location's id points: 'declaration:part' within the request.
+    static fn place(_ request: GeneratorRun, _ location: String) -> (SourceFile, TextSpan) {
+        let parts = location.split(separator: ':')
+        if parts.count == 2, let item = SourceGenerators.number(parts[0]), item < request.items.count,
+            let part = SourceGenerators.number(parts[1]), part < request.items[item].spans.count {
+            return (request.items[item].tree, request.items[item].spans[part])
+        }
+
+        return SourceGenerators.defaultPlace(request)
+    }
+
+    /// Decimal digits alone, as NumberStyles.None reads them.
+    static fn number(_ text: String) -> Int? {
+        if text.isEmpty {
+            return none
+        }
+
+        var value = 0
+        for c in text {
+            if c.codePoint < '0'.codePoint || c.codePoint > '9'.codePoint || value > 100_000_000 {
+                return none
+            }
+
+            value = value * 10 + c.codePoint - '0'.codePoint
+        }
+
+        return value
+    }
+
+    /// The program's output, by the index of the request each run was for.
+    static fn parse(_ text: String) -> Dictionary<Int, RunOutput> {
+        let reader = RunOutputReader()
+        var lines = text.split("\n", omittingEmpty: false)
+        // print ends each line with a break: the last, empty, piece is not a line.
+        if !lines.isEmpty && lines[lines.count - 1].isEmpty {
+            _ = lines.removeLast()
+        }
+
+        for line in lines {
+            if line.hasPrefix("\u{1e}") {
+                let parts = line.slice(from: 1, to: line.count).split(SourceGenerators.fieldSeparator, maxSplits: 2, omittingEmpty: false)
+                let kind = parts[0]
+                let at1: String = parts.count > 1 ? parts[1] : ""
+                let at2: String = parts.count > 2 ? parts[2] : ""
+                if kind == "run" {
+                    reader.endRun()
+                    reader.index = SourceGenerators.number(at1) ?? -1
+                    reader.messages = []
+                    reader.files = []
+                    continue
+                }
+
+                if kind == "error" || kind == "warning" {
+                    reader.endFile()
+                    reader.messages.append(RunMessage(severity: kind == "error" ? .Error : .Warning, location: at1, text: at2))
+                    continue
+                }
+
+                if kind == "file" {
+                    reader.endFile()
+                    reader.file = (name: at1, moduleName: at2)
+                    continue
+                }
+            }
+
+            if reader.file != none {
+                reader.body.append(line)
+                reader.body.append("\n")
+            }
+        }
+
+        reader.endRun()
+        return reader.runs
+    }
+
+    // ---- What comes back ----------------------------------------------------
+
+    /// A run's files, checked and made ready to compile, and its messages reported where they point.
+    static fn collect(
+        _ input: GenerationInput,
+        _ request: GeneratorRun,
+        _ output: RunOutput,
+        _ names: inout Dictionary<String, GeneratorRun>,
+        _ modules: Set<String>,
+        _ diagnostics: inout PlacedDiagnostic[>..]
+    ) -> GeneratedFile[>..] {
+        let generator = request.generator.name
+        for message in output.messages {
+            let (tree, span) = SourceGenerators.place(request, message.location)
+            diagnostics.append((diagnostic: message.severity == .Error
+                ? SableDiagnostic.error(.ERR_GeneratorReported, span, "\(generator): \(message.text)")
+                : SableDiagnostic.warning(.WRN_GeneratorReported, span, "\(generator): \(message.text)"), tree: tree))
+        }
+
+        var files: GeneratedFile[>..] = []
+        let (atTree, at) = SourceGenerators.defaultPlace(request)
+        let home = SourceGenerators.home(input, request)
+        for (name, moduleName, text) in output.files {
+            var invalid: String? = none
+            if let problem = SourceGenerators.fileNameProblem(name) {
+                invalid = "a file called '\(name)': \(problem)"
+            } else if let first = names["\(generator)\u{1f}\(name)"] {
+                invalid = "'\(name)' for \(first.subject) already, in package '\(input.packageName)': each file it writes needs a name of its own, such as one with the type's name in it"
+            } else if home == none {
+                invalid = "'\(name)' for a package with no file that declares a module: there is no module to put it in"
+            }
+
+            let parsed = ParsedFile.parse(text, ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch()))
+            if invalid == none, let unit = CompilationUnitSyntax.cast(SourceFile(name, parsed).root), unit.moduleName != none {
+                invalid = "a 'module' line in '\(name)': the compiler puts the file in a module itself; to choose it, say 'inModule:'"
+            }
+
+            if invalid == none && !moduleName.isEmpty && !modules.contains(moduleName) {
+                invalid = "'\(name)' in module '\(moduleName)', which package '\(input.packageName)' does not declare: a generated file goes in one of the package's own modules"
+            }
+
+            if let why = invalid {
+                diagnostics.append((diagnostic: SableDiagnostic.error(.ERR_GeneratedFileInvalid, at, "the generator '\(generator)' wrote \(why)"), tree: atTree))
+                continue
+            }
+
+            names["\(generator)\u{1f}\(name)"] = request
+            // In a module of the package's choosing, it goes beside the first
+            // declaration there is in that module: a binary's, with the binary.
+            let beside = moduleName.isEmpty ? home! : SourceGenerators.homeIn(input, request, moduleName) ?? home!
+            files.append(GeneratedFile(beside.tree, generator, name, SourceGenerators.withHeader(request, beside.unit, moduleName, generator, text, parsed)))
+        }
+
+        return files
+    }
+
+    /// The file a run's output goes beside: its first declaration's, or,
+    /// with none, the package's first file that declares a module.
+    static fn home(_ input: GenerationInput, _ request: GeneratorRun) -> (tree: SourceFile, unit: CompilationUnitSyntax)? {
+        if !request.items.isEmpty {
+            return (tree: request.items[0].tree, unit: request.items[0].unit)
+        }
+
+        for file in input.files {
+            if let unit = CompilationUnitSyntax.cast(file.root), unit.moduleName != none {
+                return (tree: file, unit: unit)
+            }
+        }
+
+        return none
+    }
+
+    /// The file of the first of the package's own declarations in the module, if there is one.
+    static fn homeIn(_ input: GenerationInput, _ request: GeneratorRun, _ moduleName: String) -> (tree: SourceFile, unit: CompilationUnitSyntax)? {
+        for item in request.items {
+            if let declaration = item.unit.moduleName, declaration.name.node.text.trimmed() == moduleName, input.files.contains(where: { $0 === item.tree }) {
+                return (tree: item.tree, unit: item.unit)
+            }
+        }
+
+        return none
+    }
+
+    static fn fileNameProblem(_ name: String) -> String? {
+        if name.isEmpty {
+            return "a file needs a name"
+        }
+
+        if name.contains("/") || name.contains("\\") || name.contains("..") {
+            return "a name is one file's, without '/', '\\' or '..'"
+        }
+
+        if !name.hasSuffix(".sb") {
+            return "a source file's name ends in '.sb'"
+        }
+
+        for c in name {
+            if c.codePoint < 0x20 || (c.codePoint >= 0x7F && c.codePoint < 0xA0) {
+                return "a name cannot have control characters in it"
+            }
+        }
+
+        return none
+    }
+
+    /// The file as it is compiled: in the module asked for, or the one of
+    /// the file it goes beside, with that file's imports when it is in its
+    /// module, but those it makes itself.
+    static fn withHeader(_ request: GeneratorRun, _ home: CompilationUnitSyntax, _ moduleName: String, _ generator: String, _ text: String, _ parsed: ParsedFile) -> String {
+        var homeModule = ""
+        if let declaration = home.moduleName {
+            homeModule = declaration.name.node.text.trimmed()
+        }
+
+        let target = moduleName.isEmpty ? homeModule : moduleName
+        let header = TextBuilder()
+        let about = request.items.count == 1 ? "for '\(request.items[0].name)' in \(request.items[0].tree.path)" : "for \(request.subject)"
+        header.append("// Written by the generator '\(generator)' \(about). Do not edit: it is written again on every build.\n")
+        if !target.isEmpty {
+            header.append("module \(target)\n")
+        }
+
+        if target == homeModule {
+            var own = Set<String>()
+            if let unit = CompilationUnitSyntax.cast(SourceFile("", parsed).root) {
+                for importing in unit.imports {
+                    own.insert(importing.name.node.text.trimmed())
+                }
+            }
+
+            for importing in home.imports {
+                if !own.contains(importing.name.node.text.trimmed()) {
+                    header.append(importing.node.text.trimmed())
+                    header.append("\n")
+                }
+            }
+        }
+
+        header.append("\n")
+        header.append(text)
+        return header.build()
+    }
+}
+
+/// What Parse's local functions share as it reads the program's output.
+final class RunOutputReader {
+    var runs: Dictionary<Int, RunOutput> = [:]
+    var messages: RunMessage[>..] = []
+    var files: (name: String, moduleName: String, text: String)[>..] = []
+    var file: (name: String, moduleName: String)? = none
+    let body: TextBuilder = TextBuilder()
+    var index: Int = -1
+
+    fn endFile() {
+        if let opened = file {
+            files.append((name: opened.name, moduleName: opened.moduleName, text: body.build()))
+            file = none
+            body.clear()
+        }
+    }
+
+    fn endRun() {
+        endFile()
+        if index >= 0 {
+            runs[index] = RunOutput(messages, files)
+        }
+    }
+}

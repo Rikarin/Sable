@@ -1,0 +1,725 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.cs:13126-13300, 13396-13597 and 13639-13792, and
+// 14040-14100: the values FunctionLowering's calls make and take — a
+// function converted to another function type; a value as 'any P', an
+// existential as one of fewer protocols, 'any Error' as an existential; a
+// closure, its code and its context; a named function or a bound method as
+// a value; and a property read through an existential or a getter. The
+// calls themselves are SilGenLowerCalls.sb.
+//
+// The C#'s 'Closure' and 'Context' methods are 'closureValue' and
+// 'contextValue': 'closure' and 'context' are fields.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension FunctionLowering {
+    /// A function value as a function type that throws where it did not,
+    /// or throws another error: the same function, when the two lower
+    /// alike; otherwise a thunk over it, which converts errors.
+    fn functionConversion(_ conversion: BoundConversion) -> SilValue? {
+        guard let target = lowerType(conversion.type) as? ThickFunctionType, let sourceType = lowerType(conversion.operand.type) as? ThickFunctionType else {
+            return missing(conversion, "the conversion to '\(conversion.type.toDisplayString())'")
+        }
+
+        if sourceType == target {
+            return expression(conversion.operand)
+        }
+
+        guard let thunk = generator.conversionThunk(sourceType, target) else {
+            return missing(conversion, "the conversion to '\(conversion.type.toDisplayString())'")
+        }
+
+        guard let value = expression(conversion.operand) else {
+            return none
+        }
+
+        let box = generator.boxType(sourceType)
+        let boxedValue = emit(AllocRefInst(box))
+        _ = emit(StoreInst(owned(value), emit(RefElementAddrInst(boxedValue, 0)), .Init))
+        return emit(PartialApplyInst(emit(FunctionRefInst(thunk.name, thunk.type)), boxedValue, target))
+    }
+
+    /// A value as 'any P' (#299): boxed, with its type's metadata and its
+    /// witness table for each of the existential's protocols — or, from
+    /// another existential, that one's box and metadata, and the tables of
+    /// the protocols this one needs.
+    fn makeExistential(_ conversion: BoundConversion) -> SilValue? {
+        guard let layout = lowerType(conversion.type) as? StructType else {
+            return missing(conversion, "the conversion to '\(conversion.type.toDisplayString())'")
+        }
+
+        if isAnyError(conversion.operand.type) {
+            return errorAsExistential(conversion, layout)
+        }
+
+        if isOpaqueHere(conversion.operand.type) {
+            return opaqueAsExistential(conversion)
+        }
+
+        if sub(conversion.operand.type) is ExistentialTypeSymbol {
+            return reexistential(conversion, layout)
+        }
+
+        // A value of any type goes into an existential with no
+        // requirements; one with some needs a type with witness tables.
+        // An optional's witnesses are met as code that knows it meets them: by its Optional extensions' members.
+        let concrete = sub(conversion.operand.type)
+        if !(concrete is NamedTypeSymbol || concrete is ArrayTypeSymbol || concrete is OptionalTypeSymbol) && generator.layoutProtocolsOf(layout).count > 0 {
+            return missing(conversion, "the conversion to '\(conversion.type.toDisplayString())'")
+        }
+
+        guard let value = expression(conversion.operand) else {
+            return none
+        }
+
+        let box = generator.existentialBox(value.type)
+        let boxedValue = emit(AllocRefInst(box))
+        _ = emit(StoreInst(owned(value), emit(RefElementAddrInst(boxedValue, 0)), .Assign))
+        let held = emit(CopyValueInst(emit(UpcastInst(boxedValue, generator.existentialBoxRoot()))))
+        _ = emit(DestroyValueInst(boxedValue))
+        return existential(layout, concrete, value.type, held, conversion)
+    }
+
+    /// 'any P' for a box holding a value of a type that conforms: the box,
+    /// the type's metadata and its witness tables, constants here, where
+    /// the type is known. Takes 'held'.
+    fn existential(_ layout: StructType, _ concrete: TypeSymbol, _ value: SilType, _ held: SilValue, _ at: BoundNode) -> SilValue? {
+        let metadata = emit(MetadataInst(generator.metadataType(concrete, value)))
+        var tables: SilValue[>..] = []
+        for protocolType in generator.layoutProtocolsOf(layout) {
+            var missingName: String? = protocolType.name
+            if let table = generator.witnessTable(concrete, value, protocolType, at.syntax) {
+                missingName = generator.missingWitness(table, SilGen.conformanceTo(concrete, protocolType) ?? protocolType)
+            }
+
+            if let absent = missingName {
+                _ = emit(DestroyValueInst(held))
+                return missing(at, "'\(absent)' of '\(concrete.toDisplayString())' through an existential")
+            }
+
+            tables.append(emit(BuiltinInst("witness_table_known:\(generator.tableName(concrete, protocolType))", SilType.witnessTable, [metadata])))
+        }
+
+        // The same tables are what a cast finds in the registry.
+        generator.boxed(concrete, value, layout, at.syntax)
+        var fields: SilValue[>..] = [held, metadata]
+        fields.append(contentsOf: tables)
+        return emit(StructInst(layout, fields))
+    }
+
+    /// An existential as one of fewer protocols — 'any A & B' as 'any A',
+    /// 'any Sub' as 'any Base': the same box and metadata, and for each
+    /// protocol the table the other holds for it, or for a protocol that
+    /// refines it, through that one's bases.
+    fn reexistential(_ conversion: BoundConversion, _ layout: StructType) -> SilValue? {
+        guard let from = lowerType(conversion.operand.type) as? StructType, generator.isExistentialLayout(from) else {
+            return missing(conversion, "the conversion to '\(conversion.type.toDisplayString())'")
+        }
+
+        var paths: (part: Int, path: Int[>..])[>..] = []
+        for wanted in generator.layoutProtocolsOf(layout) {
+            guard let path = generator.tablePath(generator.layoutProtocolsOf(from), wanted) else {
+                return missing(conversion, "the conversion from '\(conversion.operand.type.toDisplayString())' to '\(conversion.type.toDisplayString())'")
+            }
+
+            paths.append(path)
+        }
+
+        guard let sourceValue = expression(conversion.operand) else {
+            return none
+        }
+
+        _ = hold(sourceValue)
+        var fields: SilValue[>..] = [
+            emit(CopyValueInst(emit(StructExtractInst(sourceValue, 0)))),
+            emit(StructExtractInst(sourceValue, 1)),
+        ]
+        for entry in paths {
+            var table: SilValue = emit(StructExtractInst(sourceValue, SilGen.existentialTables + entry.part))
+            for step in entry.path {
+                table = emit(BuiltinInst("witness_base:\(step)", SilType.witnessTable, [table]))
+            }
+
+            fields.append(table)
+        }
+
+        destroy(unhold(sourceValue))
+        return emit(StructInst(layout, fields))
+    }
+
+    /// 'any Error' as 'any Debug', or 'any': the object boxed as a value
+    /// is, with the tables of 'any Error''s own conformances, whose entries
+    /// call its vtable's slots, where its box put the error type's own.
+    fn errorAsExistential(_ conversion: BoundConversion, _ layout: StructType) -> SilValue? {
+        let anyError = generator.anyErrorType()
+        for protocolType in generator.layoutProtocolsOf(layout) {
+            if generator.errorTable(anyError, protocolType) == none {
+                return missing(conversion, "'any Error' through '\(conversion.type.toDisplayString())'")
+            }
+        }
+
+        guard let error = expression(conversion.operand) else {
+            return none
+        }
+
+        let box = generator.existentialBox(anyError)
+        let boxedValue = emit(AllocRefInst(box))
+        _ = emit(StoreInst(owned(error), emit(RefElementAddrInst(boxedValue, 0)), .Init))
+        let held = emit(CopyValueInst(emit(UpcastInst(boxedValue, generator.existentialBoxRoot()))))
+        _ = emit(DestroyValueInst(boxedValue))
+        let metadata = emit(MetadataInst(anyError))
+        var fields: SilValue[>..] = [held, metadata]
+        for protocolType in generator.layoutProtocolsOf(layout) {
+            fields.append(emit(BuiltinInst("witness_table_known:\(SilGen.qualifiedName(protocolType))", SilType.witnessTable, [metadata])))
+        }
+
+        return emit(StructInst(layout, fields))
+    }
+
+    /// 'any Error', which is an object of its own, not an existential's
+    /// box and slots.
+    fn isAnyError(_ type: TypeSymbol) -> Bool {
+        if let existential = sub(type) as? ExistentialTypeSymbol {
+            return existential.constraint.equals(core.error)
+        }
+
+        return false
+    }
+
+    /// 'self', as a closure captured it: a copy out of the context.
+    fn capturedSelf() -> SilValue? {
+        if let info = closure, let capture = info.captures[CaptureKey.SelfKey] {
+            return emit(LoadInst(emit(RefElementAddrInst(context!, capture.field))))
+        }
+
+        return none
+    }
+
+    /// A closure: its code lowered as a function of its own, then its
+    /// context built — a box for each local captured by reference, a copy
+    /// of each value captured by value — and the two put together. The
+    /// C#'s 'Closure' ('closure' is a field).
+    fn closureValue(_ closureExpression: BoundClosure) -> SilValue? {
+        if let yielding = generator.compilation.getGenerator(closureExpression.symbol), yielding.function === closureExpression.symbol {
+            return generatorClosure(closureExpression, yielding)
+        }
+
+        guard let thick = lowerType(closureExpression.type) as? ThickFunctionType else {
+            return missing(closureExpression, "a closure of type '\(closureExpression.type.toDisplayString())'")
+        }
+
+        // In unspecialised code, one over a type parameter's values is compiled with it (#297).
+        if !genericMetadata.isEmpty && generator.unspecialised[function.name]?.symbol != none && mentionsOpaqueHere(closureExpression) {
+            return genericClosure(closureExpression, thick, generator.capturesOf(closureExpression), generator.closureName(function.name))
+        }
+
+        return closureOf(closureExpression, closureExpression.symbol, closureExpression.body, thick, generator.capturesOf(closureExpression), generator.closureName(function.name))
+    }
+
+    /// Code and a context: a closure's, or a local function's that
+    /// captures — the two differ only in how they are reached.
+    fn closureOf(
+        _ closureExpression: BoundNode, _ codeSymbol: FunctionSymbol, _ codeBody: BoundBlock, _ thick: ThickFunctionType, _ captures: Capture[>..], _ name: String,
+        _ standIns: Dictionary<BoundExpression, BoundExpression>? = none
+    ) -> SilValue? {
+        var contextClass: ClassType? = none
+        if captures.count > 0 {
+            contextClass = contextType(closureExpression, captures, name)
+            if contextClass == none {
+                return none
+            }
+        }
+
+        var isAutoclosure = false
+        if let written = closureExpression as? BoundClosure, written.isAutoclosure {
+            isAutoclosure = true
+        }
+
+        // The code.
+        let code = SilFunction(name, thick.implementation)
+        code.sourceFile = function.sourceFile
+        code.line = source.linePosition(closureExpression.syntax.span.start).line
+        // An '@autoclosure' argument is an expression, inlined where the
+        // callee, inlined, asks for it (InlineClosures).
+        code.inline = isAutoclosure ? SilInline.Always : SilInline.Default
+        for parameter in codeSymbol.parameters {
+            code.parameterNames.append(parameter.name)
+        }
+
+        var byKey: Dictionary<CaptureKey, Capture> = [:]
+        for capture in captures {
+            byKey[capture.key] = capture
+        }
+
+        let info = ClosureInfo(contextClass, byKey)
+        let lowering = FunctionLowering(generator, codeSymbol, code, source, substitution, info)
+        lowering.standIns = standIns
+        lowering.lower(codeBody)
+        code.removeUnreachableBlocks()
+        _ = generator.silModule.add(code)
+
+        // A closure's body is checked as a function's is: what it does with
+        // a move-only value it captures, or makes, is held to the same rules.
+        MoveChecker.check(code, source, generator.diagnosticBag)
+
+        // The context. An '@autoclosure''s is made by the call, and stays
+        // at the call's place: the call that follows is there, as a
+        // backtrace through it names it.
+        if !isAutoclosure {
+            locate(closureExpression.syntax)
+        }
+
+        let reference = emit(FunctionRefInst(name, thick.implementation))
+        guard let madeClass = contextClass else {
+            return emit(PartialApplyInst(reference, none, thick))
+        }
+
+        if let made = contextValue(closureExpression, madeClass, captures) {
+            return emit(PartialApplyInst(reference, unhold(made), thick))
+        }
+
+        return none
+    }
+
+    /// The class of a closure's context: a field for each thing it captures.
+    fn contextType(_ closureExpression: BoundNode, _ captures: Capture[>..], _ name: String) -> ClassType? {
+        let contextClass = generator.silModule.addType(ClassType("\(name)$context"))
+        for capture in captures {
+            // A local function captured is its closure, typed as its own
+            // calls see it; a generic one is its context alone.
+            var fieldType: SilType? = none
+            if case .Of(let captured) = capture.key, let capturedFunction = captured as? FunctionSymbol, SilGen.isLocalFunction(capturedFunction) {
+                if capturedFunction.typeParameters.isEmpty {
+                    fieldType = localFunctionType(capturedFunction)
+                } else {
+                    fieldType = generator.localGenericContext(capturedFunction)
+                }
+            } else {
+                fieldType = lowerType(capture.type)
+            }
+
+            guard let loweredField = fieldType else {
+                _ = missing(closureExpression, "capturing a value of type '\(capture.type.toDisplayString())'")
+                return none
+            }
+
+            // Each field is named for what it captured, so that a
+            // debugger shows it by that name inside the closure.
+            var fieldName = "c\(capture.field)"
+            if case .Of(let captured) = capture.key {
+                if captured.name.count > 0 {
+                    fieldName = captured.name
+                }
+            } else {
+                fieldName = "self"
+            }
+
+            if contextClass.fieldIndex(fieldName) >= 0 {
+                fieldName = "\(fieldName)$\(capture.field)"
+            }
+
+            // A weak or unowned capture is held as a weak or unowned field is.
+            var stored: SilType = loweredField
+            if capture.boxed {
+                stored = generator.boxType(loweredField)
+            } else if capture.kind == .Weak, let optional = loweredField as? EnumType {
+                stored = WeakStorageType(optional)
+            } else if capture.kind == .Unowned, let referent = loweredField as? ClassType {
+                stored = UnownedStorageType(referent)
+            }
+
+            // What a context holds is set as the closure is made and
+            // changed by nothing after (a 'var' is captured in a box,
+            // which this holds): a 'let' field, but for a weak or unowned
+            // reference, which its referent's end can change.
+            if !(stored is WeakStorageType || stored is UnownedStorageType) {
+                _ = contextClass.letFields.insert(contextClass.fields.count)
+            }
+
+            contextClass.fields.append((name: fieldName, type: stored))
+        }
+
+        return contextClass
+    }
+
+    /// A closure's context, made and filled with what it captures here;
+    /// held, for the caller to take. The C#'s 'Context' ('context' is a
+    /// field).
+    fn contextValue(_ closureExpression: BoundNode, _ contextType: ClassType, _ captures: Capture[>..]) -> SilValue? {
+        let made = hold(emit(AllocRefInst(contextType)))
+        for capture in captures {
+            guard let value = capturedValue(capture, closureExpression) else {
+                return none
+            }
+
+            let field = emit(RefElementAddrInst(made, capture.field))
+            let pointee = (field.type as! AddressType).pointee
+            if pointee is WeakStorageType {
+                // Given the object without keeping it: the value is let go.
+                _ = emit(StoreWeakInst(value, field))
+                destroy(value)
+            } else if pointee is UnownedStorageType {
+                _ = emit(StoreUnownedInst(value, field))
+                destroy(value)
+            } else {
+                _ = emit(StoreInst(owned(value), field, .Assign))
+            }
+        }
+
+        return made
+    }
+
+    /// What goes into a closure's context for one capture: a box, or a value.
+    fn capturedValue(_ capture: Capture, _ at: BoundNode) -> SilValue? {
+        if case .Of(let captured) = capture.key {
+            if let local = captured as? LocalSymbol {
+                if capture.boxed {
+                    // The box itself: from this function's slot, or from its own context.
+                    if let info = closure, let outer = info.captures[CaptureKey.Of(local)], outer.boxed {
+                        return emit(LoadInst(emit(RefElementAddrInst(context!, outer.field))))
+                    }
+
+                    guard boxed.contains(local), let slot = slotFor(local, at.syntax) else {
+                        return missing(at, "capturing '\(local.name)'")
+                    }
+
+                    return emit(LoadInst(slot))
+                }
+
+                if let initializer = capture.initializer {
+                    return expression(initializer)
+                }
+
+                return missing(at, "this capture")
+            }
+
+            if let parameter = captured as? ParameterSymbol {
+                // An inout parameter's box, shared with the frame.
+                if let parameterBox = parameterBoxes[parameter] {
+                    return emit(CopyValueInst(parameterBox.box))
+                }
+
+                if let value = parameters[parameter] {
+                    return owned(value)
+                }
+
+                if let info = closure, let outerParameter = info.captures[CaptureKey.Of(parameter)] {
+                    return emit(LoadInst(emit(RefElementAddrInst(context!, outerParameter.field))))
+                }
+
+                // One this closure unpacked from its own context into a slot (UnpackIndirectCaptures).
+                if let unpacked = spilled[parameter] {
+                    return emit(LoadInst(unpacked))
+                }
+
+                return missing(at, "this capture")
+            }
+
+            if let local = captured as? FunctionSymbol {
+                return localFunctionValue(local, at)
+            }
+
+            return missing(at, "this capture")
+        }
+
+        if capture.boxed {
+            if let box = selfBox {
+                return emit(CopyValueInst(box))
+            }
+
+            return missing(at, "capturing 'self' to change")
+        }
+
+        if let value = selfValue {
+            return owned(value)
+        }
+
+        if let selfSlot = selfAddress {
+            return emit(LoadInst(selfSlot))
+        }
+
+        return capturedSelf() ?? missing(at, "capturing 'self'")
+    }
+
+    /// A named function as a value: a closure over a thunk, with no context.
+    fn functionValue(_ reference: BoundFunctionReference) -> SilValue? {
+        let callee = reference.function
+
+        // A local function that captures already is a closure; a generic
+        // one is not, and is not a value until its type arguments are.
+        if SilGen.isLocalFunction(callee) && generator.captures(callee) && callee.typeParameters.isEmpty {
+            return localFunctionValue(callee, reference)
+        }
+
+        if let receiver = reference.receiver, SilGen.hasSelf(callee) {
+            return boundMethodValue(reference, receiver)
+        }
+
+        guard reference.receiver == none, let thick = lowerType(reference.type) as? ThickFunctionType else {
+            return missing(reference, "'\(callee.name)' as a value")
+        }
+
+        guard let referenced = referencedFunction(reference, callee) else {
+            return none
+        }
+
+        var name = referenced.name
+        let type = referenced.type
+        if type != thick.signature || !type.owned.isEmpty {
+            return missing(reference, "'\(callee.name)' as a value")
+        }
+
+        // A '@builtin' has no function of its own to call: one that
+        // applies it is made, as a call of it would.
+        if callee.builtin != none {
+            guard let shim = generator.builtinShim(callee, name, type, reference.syntax) else {
+                return missing(reference, "'\(callee.name)' as a value")
+            }
+
+            name = shim
+        }
+
+        let thunk = generator.thunk(name, type)
+        return emit(PartialApplyInst(emit(FunctionRefInst(thunk, thick.implementation)), none, thick))
+    }
+
+    /// The function a reference names, and its signature: for a generic
+    /// one, the instance for the type arguments the reference settled and
+    /// its receiver's type gives. None, with the error reported, when there
+    /// is none.
+    fn referencedFunction(_ reference: BoundFunctionReference, _ callee: FunctionSymbol) -> (name: String, type: FunctionType)? {
+        if SilGen.isGeneric(callee) {
+            var receiver = TypeSubstitution.empty
+            if let r = reference.receiver {
+                receiver = TypeSubstitution.forType(sub(r.type))
+            }
+
+            var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            for parameter in SilGen.typeParametersOf(callee) {
+                var boundTo: TypeSymbol? = none
+                if let settled = reference.substitution.lookup(parameter) {
+                    boundTo = sub(settled)
+                } else {
+                    boundTo = receiver.lookup(parameter) ?? substitution.lookup(parameter)
+                }
+
+                if let given = boundTo {
+                    map[parameter] = given
+                }
+            }
+
+            guard let instance = generator.instance(callee, TypeSubstitution(map), reference.syntax) else {
+                failed = true
+                return none
+            }
+
+            return instance
+        }
+
+        guard let name = generator.names[callee] else {
+            _ = missing(reference, "'\(callee.name)' as a value")
+            return none
+        }
+
+        guard let type = generator.silModule.find(name)?.type ?? generator.signatureOf(callee, reference.syntax, TypeSubstitution.empty) else {
+            failed = true
+            return none
+        }
+
+        return (name: name, type: type)
+    }
+
+    /// 's.get' as a value: the method with its receiver, evaluated here,
+    /// in a box the closure carries — a copy of a value, or the reference
+    /// to an object, as 's.get()' would have used.
+    fn boundMethodValue(_ reference: BoundFunctionReference, _ receiver: BoundExpression) -> SilValue? {
+        var callee = reference.function
+        guard let thick = lowerType(reference.type) as? ThickFunctionType else {
+            return missing(reference, "'\(callee.name)' as a value")
+        }
+
+        // A protocol's requirement, named on an existential: its witness
+        // is only known at run time, from the existential's witness
+        // table. The closure's context holds a copy of the existential —
+        // its box, metadata and tables — and calls the requirement's
+        // entry with the value, as a call through the existential would.
+        if let calleeOwner = SilGen.ownerOf(callee), calleeOwner.typeKind == .Protocol, sub(receiver.type) is ExistentialTypeSymbol {
+            let layout = lowerType(receiver.type) as? StructType
+            let key = SilGen.slotName(callee)
+            guard let existentialLayout = layout, let requirement = generator.requirementOf(existentialLayout, key), let entryType = requirement.type,
+                entryType.parameters[0] is OpaqueType else {
+                return missing(reference, "the requirement '\(callee.name)' of '\(sub(receiver.type).toDisplayString())' as a value")
+            }
+
+            var middle: SilType[>..] = []
+            var k = 1
+            while k < entryType.parameters.count - 1 {
+                middle.append(entryType.parameters[k])
+                k += 1
+            }
+
+            if FunctionType(middle, entryType.result, thrown: entryType.thrown) != thick.signature {
+                return missing(reference, "the requirement '\(callee.name)' of '\(sub(receiver.type).toDisplayString())' as a value")
+            }
+
+            guard let existential = expression(receiver) else {
+                return none
+            }
+
+            let bound = generator.existentialRequirementThunk(existentialLayout, key, requirement, thick)
+            let holder = emit(AllocRefInst(generator.boxType(existentialLayout)))
+            _ = emit(StoreInst(owned(existential), emit(RefElementAddrInst(holder, 0)), .Init))
+            return emit(PartialApplyInst(emit(FunctionRefInst(bound, thick.implementation)), holder, thick))
+        }
+
+        // A protocol's requirement, named on a type parameter: the
+        // concrete type's own member, now that the type is known.
+        if let calleeOwner = SilGen.ownerOf(callee), calleeOwner.typeKind == .Protocol {
+            guard let concrete = sub(receiver.type) as? NamedTypeSymbol, concrete.typeKind != .Protocol,
+                let witnessFunction = SilGen.implementation(concrete, callee), witnessFunction.builtin == none else {
+                return missing(reference, "the requirement '\(callee.name)' of '\(sub(receiver.type).toDisplayString())' as a value")
+            }
+
+            callee = witnessFunction
+        }
+
+        guard let referenced = referencedFunction(reference, callee) else {
+            return none
+        }
+
+        let name = referenced.name
+        let type = referenced.type
+
+        // A mutating method changes the value it is called on, which the
+        // closure's copy is not; a consuming one takes what it is given.
+        if type.parameters[0] is AddressType || !type.owned.isEmpty {
+            let kind = type.parameters[0] is AddressType ? "mutating" : "consuming"
+            return missing(reference, "the \(kind) method '\(callee.name)' as a value")
+        }
+
+        var rest: SilType[>..] = []
+        for k in 1..<type.parameters.count {
+            rest.append(type.parameters[k])
+        }
+
+        if FunctionType(rest, type.result, thrown: type.thrown) != thick.signature {
+            return missing(reference, "'\(callee.name)' as a value of type '\(reference.type.toDisplayString())'")
+        }
+
+        var ownerSubstitution = TypeSubstitution.empty
+        if let boundOwner = sub(receiver.type) as? NamedTypeSymbol, let declaredIn = SilGen.constructedOwner(boundOwner, callee) {
+            ownerSubstitution = TypeSubstitution.forType(declaredIn)
+        }
+
+        let thunk = generator.boundMethodThunk(callee, name, type, ownerSubstitution)
+        guard var receiverValue = expression(receiver) else {
+            return none
+        }
+
+        // A method a superclass declares takes the object as that class.
+        if let selfClass = receiverValue.type as? ClassType, let parameterClass = type.parameters[0] as? ClassType, selfClass != parameterClass {
+            if SilType.sameErasingOpaque(selfClass, parameterClass, opaqueOnly: true) {
+                receiverValue = emit(BuiltinInst("opaque_borrow_as", parameterClass, [receiverValue]))
+            } else {
+                receiverValue = emit(UpcastInst(receiverValue, parameterClass))
+            }
+        }
+
+        let boxedValue = emit(AllocRefInst(generator.boxType(type.parameters[0])))
+        _ = emit(StoreInst(owned(receiverValue), emit(RefElementAddrInst(boxedValue, 0)), .Init))
+        return emit(PartialApplyInst(emit(FunctionRefInst(thunk.name, thunk.type)), boxedValue, thick))
+    }
+
+    /// A property read through an existential or a getter.
+    fn computedProperty(_ access: BoundFieldAccess, _ receiver: BoundExpression) -> SilValue? {
+        if isAnyError(receiver.type) {
+            return errorCall(receiver, SilGen.getterSlot(access.field), [], access)
+        }
+
+        if sub(receiver.type) is ExistentialTypeSymbol && !isMemberOfInstance(receiver, access.field, SilGen.getterSlot(access.field)) {
+            if isRequirementOf(receiver, SilGen.getterSlot(access.field)) && !FunctionLowering.opensForResult(access.field, access.field.type, none) {
+                return existentialCall(receiver, SilGen.getterSlot(access.field), [], access)
+            }
+
+            return openedExistential(receiver, access.field, false, access, { selfExpression, opened in
+                BoundFieldAccess(access.syntax, selfExpression, access.field, type: FunctionLowering.openedMember(access.field, access.field.type, opened, access.type))
+            }, access.type)
+        }
+
+        // A protocol's property, read where Self is a known type that has
+        // one of its own: that one, stored or computed, before any default
+        // the requirement is written with ('var label: String { get => "" }').
+        if let protocolType = access.field.containingSymbol as? NamedTypeSymbol, protocolType.typeKind == .Protocol,
+            let known = sub(receiver.type) as? NamedTypeSymbol, known.typeKind != .Protocol, let witnessField = SilGen.findField(known, access.field.name) {
+            if witnessField.builtin != none {
+                return builtinProperty(access, witnessField)
+            }
+
+            if witnessField.isComputed, let witnessGetter = generator.getterOf(witnessField) {
+                return expression(BoundCall(access.syntax, receiver, witnessGetter, [], type: access.type))
+            }
+
+            return fieldAccess(access, receiver, witnessField)
+        }
+
+        // A computed property of the program's own, or the default a
+        // protocol's requirement is written with: a call to its getter.
+        if let getter = generator.getterOf(access.field) {
+            return expression(BoundCall(access.syntax, receiver, getter, [], type: access.type))
+        }
+
+        // A protocol's property, read where Self is known: the type's own field.
+        if let protocolType = access.field.containingSymbol as? NamedTypeSymbol, protocolType.typeKind == .Protocol, let concrete = sub(receiver.type) as? NamedTypeSymbol {
+            var walk: NamedTypeSymbol? = concrete.originalDefinition
+            while let type = walk {
+                for member in type.members {
+                    guard let own = member as? FieldSymbol, own.name == access.field.name, !own.isStatic else {
+                        continue
+                    }
+
+                    if own.builtin != none {
+                        return builtinProperty(access, own)
+                    }
+
+                    if own.isComputed, let ownGetter = generator.getterOf(own) {
+                        return expression(BoundCall(access.syntax, receiver, ownGetter, [], type: access.type))
+                    }
+
+                    return fieldAccess(access, receiver, own)
+                }
+
+                walk = SilGen.superclassOf(type)?.originalDefinition
+            }
+
+            // None of its own: the default an extension of the protocol gives.
+            for member in protocolType.originalDefinition.members {
+                guard let fallback = member as? FieldSymbol, fallback.containingSymbol is ExtensionSymbol, fallback.name == access.field.name, !fallback.isStatic else {
+                    continue
+                }
+
+                if fallback.builtin != none {
+                    return builtinProperty(BoundFieldAccess(access.syntax, receiver, fallback, type: access.type), fallback)
+                }
+
+                if let fallbackGetter = generator.getterOf(fallback) {
+                    return expression(BoundCall(access.syntax, receiver, fallbackGetter, [], type: access.type))
+                }
+
+                return missing(access, "the property '\(access.field.name)' of '\(receiver.type.toDisplayString())'")
+            }
+        }
+
+        // A protocol's property, read where Self is an array: the one an
+        // array extension declares, as 'count' is the slice's.
+        if let protocolType = access.field.containingSymbol as? NamedTypeSymbol, protocolType.typeKind == .Protocol, let array = sub(receiver.type) as? ArrayTypeSymbol,
+            let arrayOwn = generator.arrayProperty(array, access.field.name) {
+            return expression(BoundFieldAccess(access.syntax, receiver, arrayOwn, type: access.type))
+        }
+
+        return missing(access, "the property '\(access.field.name)' of '\(receiver.type.toDisplayString())'")
+    }
+}

@@ -566,6 +566,10 @@ static char *os_version(void);
 // and Windows's region setting. NULL on other systems, where the environment
 // alone (LC_ALL, LANG) says.
 static char *user_locale(void);
+// The zone the system is set to as a POSIX TZ rule, where it keeps it other
+// than as a TZif file: Windows's, "<+01>-1<+02>,M3.5.0/2,M10.5.0/3". NULL
+// elsewhere, where /etc/localtime says.
+static char *system_time_zone(void);
 static int64_t page_size(void);
 // The machine's physical memory in bytes; 0 when it is not known.
 static int64_t physical_memory(void);

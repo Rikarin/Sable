@@ -1,0 +1,802 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/LlvmEmitter.CAbi.cs: C's calling convention. The C#'s
+// nested CPassing and CType are top level here. Flatten's iterator is a
+// list built whole. C#'s Extension is 'extensionOf' (extension is a keyword).
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Text
+
+/// C's calling convention (SYNTAX.md §24): how an '@extern' function is
+/// called, and how an '@export' one is called by C.
+///
+/// Sable's own functions pass a struct as an LLVM aggregate, which is not
+/// how C passes one: the platform's ABI classifies it, and passes it in
+/// registers of the class it fits, coerced to an integer or a float array,
+/// or in memory. So each C function is called through a thunk of Sable's
+/// signature, 'sable.M.f', which passes what it is given as C would, and
+/// each exported function is reached through a wrapper of C's signature
+/// that calls it. LLVM inlines the thunks; a call costs what the C call
+/// costs.
+///
+/// The classification is the target's — the one the program is built for,
+/// the machine building it unless a target says otherwise: AAPCS64 (Apple's
+/// and Linux's arm64), the System V x86-64 ABI, on Windows Microsoft's x64
+/// convention, or WebAssembly's (clang's for WASI: a struct of one scalar as
+/// that scalar, any other through memory). An integer narrower than 32 bits,
+/// and 'Bool', is widened by the side the ABI says ('signext', 'zeroext').
+///
+/// AAPCS64: a struct of one to four floats or doubles of one kind (a
+/// homogeneous floating-point aggregate) is passed in float registers, as
+/// '[n x double]'; another struct of up to 16 bytes in one or two integer
+/// registers, as 'i64' or '[2 x i64]'; a larger one as a pointer to a copy,
+/// and returned through 'sret'.
+///
+/// System V x86-64: a struct of up to 16 bytes is split into eightbytes,
+/// each passed in an SSE register when it holds only floats, in an integer
+/// register otherwise; a larger one is passed 'byval' on the stack and
+/// returned through 'sret'. A struct whose eightbytes no longer all fit in
+/// the registers left goes whole on the stack too, as C passes it
+/// ('cArguments').
+///
+/// A pointer — 'RawPtr', or a struct of one — is passed as a 'ptr': on
+/// every 64-bit target what its one 64-bit field is, on WebAssembly C's 32
+/// bits, its address's lower half.
+enum CPassing {
+    /// In registers, as 'CType.coerced': the value itself for a scalar.
+    Direct
+
+    /// A pointer to a copy the caller makes (AAPCS64's large struct).
+    Indirect
+
+    /// On the stack, the pointer marked 'byval' (x86-64's large struct).
+    ByValue
+}
+
+/// How C passes one value of a Sable type: how, as what LLVM type, with what attributes.
+struct CType {
+    let passing: CPassing
+    let coerced: String
+    let attributes: String
+
+    init(_ passing: CPassing, _ coerced: String, _ attributes: String) {
+        self.passing = passing
+        self.coerced = coerced
+        self.attributes = attributes
+    }
+}
+
+extension LlvmEmitter {
+    /// The target follows AAPCS64; otherwise the System V x86-64 ABI, or on Windows Microsoft's.
+    var isArm64: Bool => arch == "arm64"
+
+    /// Microsoft's x64 convention: a struct of 1, 2, 4 or 8 bytes is passed
+    /// and returned in an integer register, as an integer of its size —
+    /// floats or not; any other as a pointer to a copy the caller makes, and
+    /// returned through 'sret'.
+    var isWin64: Bool => windows && arch == "x86_64"
+
+    /// WebAssembly's C ABI (clang's, for WASI): a struct of one scalar,
+    /// however nested, is passed and returned as that scalar; any other is
+    /// passed 'byval' at its own alignment and returned through 'sret'.
+    var isWasm: Bool => arch == "wasm32"
+
+    /// The alignment of a struct C passes or returns through memory: its own on WebAssembly, at least 8 elsewhere.
+    fn memoryAlign(_ type: SilType) -> Int => isWasm ? LlvmEmitter.align(type) : (8).max(other: LlvmEmitter.align(type))
+
+    /// How C passes each of a function's arguments. On System V x86-64 a
+    /// struct goes in registers only if all of its eightbytes still fit in
+    /// those left — six integer and eight SSE registers, one integer register
+    /// fewer when the result is returned through memory — otherwise the
+    /// whole struct goes on the stack, 'byval'; LLVM would split it, part in
+    /// registers and part on the stack.
+    fn cArguments(_ parameters: SilType[>..], indirectResult: Bool) -> CType[>..] {
+        var arguments: CType[>..] = []
+        for parameter in parameters {
+            arguments.append(cArgument(parameter))
+        }
+
+        if isWin64 || isArm64 || isWasm {
+            return arguments
+        }
+
+        var integers = indirectResult ? 5 : 6
+        var sse = 8
+        for i in 0..<arguments.count {
+            if arguments[i].passing != .Direct {
+                continue
+            }
+
+            if let structure = parameters[i] as? StructType {
+                let classes = LlvmEmitter.eightByteClasses(structure)
+                var wantedIntegers = 0
+                var wantedSse = 0
+                for c in classes {
+                    if c {
+                        wantedSse += 1
+                    } else {
+                        wantedIntegers += 1
+                    }
+                }
+
+                if wantedIntegers > integers || wantedSse > sse {
+                    arguments[i] = CType(.ByValue, "ptr", "byval(\(LlvmEmitter.type(structure))) align \(memoryAlign(structure))")
+                    continue
+                }
+
+                integers -= wantedIntegers
+                sse -= wantedSse
+            } else if SilType.isFloat(parameters[i]) {
+                sse = (0).max(other: sse - 1)
+            } else {
+                let wide = SilType.integerInfo(parameters[i])?.bits == 128
+                integers = (0).max(other: integers - (wide ? 2 : 1))
+            }
+        }
+
+        return arguments
+    }
+
+    /// How C passes a value of the type as an argument, were the registers
+    /// never to run out. A mask of more than 32 lanes, which C has no type
+    /// for, is the integer of its bits, as Sable passes it ('maskBits').
+    fn cArgument(_ type: SilType) -> CType {
+        guard let structure = type as? StructType else {
+            if let bits = LlvmEmitter.maskBits(type) {
+                return CType(.Direct, "i\(bits)", LlvmEmitter.extensionOf(type))
+            }
+
+            return CType(.Direct, LlvmEmitter.type(type), LlvmEmitter.extensionOf(type))
+        }
+
+        if LlvmEmitter.isPointer(structure) {
+            return LlvmEmitter.pointer
+        }
+
+        let size = LlvmEmitter.size(structure)
+        if isWin64 {
+            return size == 1 || size == 2 || size == 4 || size == 8 ? CType(.Direct, "i\(size * 8)", "") : CType(.Indirect, "ptr", "noundef")
+        }
+
+        if isWasm {
+            if let scalar = LlvmEmitter.singleScalar(structure) {
+                return CType(.Direct, LlvmEmitter.type(scalar), "")
+            }
+
+            return CType(.ByValue, "ptr", "byval(\(LlvmEmitter.type(structure))) align \(memoryAlign(structure))")
+        }
+
+        if isArm64 {
+            if let (element, count) = LlvmEmitter.floatAggregate(structure) {
+                return CType(.Direct, "[\(count) x \(element)]", "")
+            }
+
+            // A struct aligned to 16 goes in an even pair of registers, as an i128.
+            return size <= 16 && LlvmEmitter.align(structure) == 16 ? CType(.Direct, "i128", "")
+                : size <= 8 ? CType(.Direct, "i64", "")
+                : size <= 16 ? CType(.Direct, "[2 x i64]", "")
+                : CType(.Indirect, "ptr", "noundef")
+        }
+
+        return size <= 16 && !LlvmEmitter.hasUnalignedFields(structure)
+            ? CType(.Direct, LlvmEmitter.eightBytes(structure), "")
+            : CType(.ByValue, "ptr", "byval(\(LlvmEmitter.type(structure))) align \((8).max(other: LlvmEmitter.align(structure)))")
+    }
+
+    /// How C returns a value of the type: none when through memory the caller gives ('sret').
+    fn cResult(_ type: SilType) -> CType? {
+        guard let structure = type as? StructType else {
+            return CType(.Direct, LlvmEmitter.type(type), LlvmEmitter.extensionOf(type))
+        }
+
+        if LlvmEmitter.isPointer(structure) {
+            return LlvmEmitter.pointer
+        }
+
+        let size = LlvmEmitter.size(structure)
+        if isWin64 {
+            return size == 1 || size == 2 || size == 4 || size == 8 ? CType(.Direct, "i\(size * 8)", "") : none
+        }
+
+        if isWasm {
+            if let scalar = LlvmEmitter.singleScalar(structure) {
+                return CType(.Direct, LlvmEmitter.type(scalar), "")
+            }
+
+            return none
+        }
+
+        // AAPCS64 returns a homogeneous floating-point aggregate in v0-v3
+        // whatever its size, as it passes one: three or four doubles, 24 or
+        // 32 bytes, come back in registers, not through memory.
+        if isArm64 {
+            if let (element, count) = LlvmEmitter.floatAggregate(structure) {
+                return CType(.Direct, "[\(count) x \(element)]", "")
+            }
+        }
+
+        if size > 16 || !isArm64 && LlvmEmitter.hasUnalignedFields(structure) {
+            return none
+        }
+
+        if isArm64 {
+            return CType(.Direct, size <= 8 ? "i64" : LlvmEmitter.align(structure) == 16 ? "i128" : "[2 x i64]", "")
+        }
+
+        return CType(.Direct, LlvmEmitter.eightBytes(structure), "")
+    }
+
+    static var pointer: CType => CType(.Direct, "ptr", "")
+
+    /// A C pointer: a 'RawPtr', or a struct of one field that is one.
+    static fn isPointer(_ structure: StructType) -> Bool {
+        if SilGen.isRawPointer(structure) {
+            return true
+        }
+
+        if !structure.isInline && structure.fields.count == 1 {
+            if let inner = structure.fields[0].type as? StructType {
+                return LlvmEmitter.isPointer(inner)
+            }
+        }
+
+        return false
+    }
+
+    /// The LLVM symbol of a function's C entry: the module's own.
+    static fn cEntry(_ name: String) -> String => LlvmEmitter.global("c_entry." + name)
+
+    /// The widening C expects of a narrow integer: by its sign; a Bool's by zeros.
+    static fn extensionOf(_ type: SilType) -> String {
+        if type == SilType.bool {
+            return "zeroext"
+        }
+
+        if let (bits, signed) = SilType.integerInfo(type) {
+            if bits < 32 {
+                return signed ? "signext" : "zeroext"
+            }
+        }
+
+        return ""
+    }
+
+    /// The struct's scalars, in order, each with where it is: what an ABI classifies.
+    static fn flatten(_ structure: StructType, at: Int = 0) -> (type: SilType, offset: Int)[>..] {
+        // At the offsets the layout gives: packed, or padded for '@align'.
+        let layout = LlvmEmitter.layoutOf(structure)
+        var parts: SilType[>..] = []
+        for part in LlvmEmitter.structParts(structure) {
+            parts.append(part)
+        }
+
+        var scalars: (type: SilType, offset: Int)[>..] = []
+        for i in 0..<parts.count {
+            scalars.append(contentsOf: LlvmEmitter.flattenPart(parts[i], at + layout.offsets[i]))
+        }
+
+        return scalars
+    }
+
+    /// One part of a struct as scalars: a struct's own, or an inline array's
+    /// elements, each at its stride — C's 'float q[4]' is four floats to the
+    /// ABI, a homogeneous aggregate on AAPCS64.
+    static fn flattenPart(_ part: SilType, _ at: Int) -> (type: SilType, offset: Int)[>..] {
+        if let inner = part as? StructType, !inner.isInline {
+            return LlvmEmitter.flatten(inner, at: at)
+        }
+
+        if let array = part as? FixedArrayType, !array.isBounded {
+            let stride = TypeLayout.stride(array.element)
+            var scalars: (type: SilType, offset: Int)[>..] = []
+            for e in 0..<array.count {
+                scalars.append(contentsOf: LlvmEmitter.flattenPart(array.element, at + e * stride))
+            }
+
+            return scalars
+        }
+
+        return [(type: part, offset: at)]
+    }
+
+    /// Whether a scalar of the struct is at an offset its type is not
+    /// aligned to — which only '@packed' does. System V x86-64 passes such a
+    /// struct in memory.
+    static fn hasUnalignedFields(_ structure: StructType) -> Bool {
+        for s in LlvmEmitter.flatten(structure) {
+            if s.offset % LlvmEmitter.align(s.type) != 0 {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// AAPCS64's homogeneous floating-point aggregate: one to four of one float type.
+    static fn floatAggregate(_ structure: StructType) -> (element: String, count: Int)? {
+        var scalars: SilType[>..] = []
+        for s in LlvmEmitter.flatten(structure) {
+            scalars.append(s.type)
+        }
+
+        // With no padding: an '@align' struct that rounds its floats up is not one.
+        if scalars.count >= 1 && scalars.count <= 4 && SilType.isFloat(scalars[0]) && scalars.allSatisfy({ $0 == scalars[0] })
+            && LlvmEmitter.size(structure) == scalars.count * LlvmEmitter.size(scalars[0]) {
+            return (element: LlvmEmitter.type(scalars[0]), count: scalars.count)
+        }
+
+        return none
+    }
+
+    /// WebAssembly: the one scalar a struct holds, however nested; none when it holds more, or none.
+    static fn singleScalar(_ structure: StructType) -> SilType? {
+        let scalars = LlvmEmitter.flatten(structure)
+        if scalars.count == 1 && LlvmEmitter.size(scalars[0].type) == LlvmEmitter.size(structure) {
+            return scalars[0].type
+        }
+
+        return none
+    }
+
+    /// System V x86-64: whether each eightbyte of a struct of up to 16 bytes goes in an SSE register (true) or an integer one.
+    static fn eightByteClasses(_ structure: StructType) -> Bool[>..] {
+        let size = LlvmEmitter.size(structure)
+        let scalars = LlvmEmitter.flatten(structure)
+        var classes: Bool[>..] = []
+        var start = 0
+        while start < size {
+            let end = (start + 8).min(other: size)
+            var inside: SilType[>..] = []
+            var touches = false
+            for s in scalars {
+                if s.offset >= start && s.offset < end {
+                    inside.append(s.type)
+                }
+
+                if s.offset < end && s.offset + LlvmEmitter.size(s.type) > start {
+                    touches = true
+                }
+            }
+
+            if start > 0 && !touches {
+                break // padding alone, which an '@align' struct may end with: no class, not passed
+            }
+
+            classes.append(inside.count > 0 && inside.allSatisfy({ SilType.isFloat($0) }))
+            start += 8
+        }
+
+        return classes
+    }
+
+    /// System V x86-64: each eightbyte of a struct of up to 16 bytes, as the register class it goes in.
+    static fn eightBytes(_ structure: StructType) -> String {
+        let size = LlvmEmitter.size(structure)
+        let scalars = LlvmEmitter.flatten(structure)
+        var parts: String[>..] = []
+        var start = 0
+        while start < size {
+            let end = (start + 8).min(other: size)
+            var inside: SilType[>..] = []
+            var touches = false
+            for s in scalars {
+                if s.offset >= start && s.offset < end {
+                    inside.append(s.type)
+                }
+
+                if s.offset < end && s.offset + LlvmEmitter.size(s.type) > start {
+                    touches = true
+                }
+            }
+
+            if start > 0 && !touches {
+                break
+            }
+
+            if inside.count > 0 && inside.allSatisfy({ SilType.isFloat($0) }) {
+                parts.append(inside.count == 2 && inside[0] == SilType.f32 ? "<2 x float>"
+                    : inside[0] == SilType.f32 && end - start <= 4 ? "float"
+                    : "double")
+            } else {
+                parts.append(end - start >= 8 ? "i64" : "i\((end - start) * 8)")
+            }
+
+            start += 8
+        }
+
+        return parts.count == 1 ? parts[0] : "{ \(parts.joined(separator: ", ")) }"
+    }
+
+    /// The C functions the module calls: each declared by its C name, with a
+    /// thunk of Sable's signature that calls it as C would. Only those its
+    /// code refers to: a binding declares every function of its header
+    /// (vulkan.h's 600 and more), most of which a program never calls, and
+    /// a symbol named in the object must be found by the link — which
+    /// Windows' import libraries (vulkan-1.lib exports the loader's core
+    /// functions alone) and lld-link, which looks for a symbol before it
+    /// drops what nothing reaches, do not forgive.
+    fn foreignFunctions(_ silModule: SilModule) -> String {
+        let text = TextBuilder()
+        var declared = Set<String>()
+        var called = Set<String>()
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let reference = instruction as? FunctionRefInst {
+                        _ = called.insert(reference.function)
+                    }
+                }
+            }
+        }
+
+        var exportedSymbols = Set<String>()
+        for entry in silModule.exports {
+            _ = exportedSymbols.insert(entry.value)
+        }
+
+        for entry in silModule.foreign {
+            let name = entry.key
+            let symbol = entry.value.symbol
+            let type = entry.value.type
+            if !called.contains(name) {
+                continue
+            }
+
+            let result = cResult(type.result)
+
+            // One called through its address, the thunk's first parameter.
+            let indirect = symbol == SilGen.indirectSymbol
+            let codeParameters = indirect ? 1 : 0
+
+            // A variadic function is C's with its fixed parameters and '...',
+            // whatever this call passes after them.
+            let variadicCount = silModule.foreignVariadic[name]
+            let fixedCount = variadicCount ?? type.parameters.count - codeParameters
+            let variadic = !indirect && fixedCount < type.parameters.count || variadicCount != none
+            var fixedParameters: SilType[>..] = []
+            for i in codeParameters..<(type.parameters.count).min(other: codeParameters + fixedCount) {
+                fixedParameters.append(type.parameters[i])
+            }
+
+            let arguments = cArguments(fixedParameters, indirectResult: result == none)
+            var cParameters: String[>..] = []
+            if result == none {
+                cParameters.append("ptr sret(\(LlvmEmitter.type(type.result))) align \(memoryAlign(type.result))")
+            }
+
+            for a in arguments {
+                cParameters.append("\(a.coerced)\(a.attributes.utf8Count > 0 ? " " + a.attributes : "")")
+            }
+
+            if variadic {
+                cParameters.append("...")
+            }
+
+            var cResult = "void"
+            if let r = result {
+                cResult = "\(r.attributes.utf8Count > 0 ? r.attributes + " " : "")\(r.coerced)"
+            }
+
+            // The runtime's own functions are declared already, one the module
+            // exports is defined here, and a C symbol is declared once.
+            let named = "@\(symbol)("
+            if !indirect && !LlvmEmitter.declarations.contains(named) && !LlvmEmitter.mathDeclarations.contains(named) && !LlvmEmitter.runtimeCallDeclarations.contains(named) && !exportedSymbols.contains(symbol) && declared.insert(symbol) {
+                text.append("declare \(cResult) @\"\(symbol)\"(\(cParameters.joined(separator: ", ")))\(LlvmEmitter.wasmImport(symbol))\n")
+            }
+
+            // Sable's signature: a struct held in memory (one with an inline
+            // array) is the address of its storage, and one returned is
+            // written where the caller says, first.
+            let placed = LlvmEmitter.returnsInMemory(type)
+            var thunkParameters: String[>..] = []
+            if placed {
+                thunkParameters.append("ptr noalias %result.place")
+            }
+
+            for i in 0..<type.parameters.count {
+                thunkParameters.append("\(LlvmEmitter.parameterType(type.parameters[i])) \(i < codeParameters ? "%code" : "%a\(i - codeParameters)")")
+            }
+
+            text.append("define internal \(placed ? "void" : LlvmEmitter.type(type.result)) @\(LlvmEmitter.global(name))(")
+            text.append(thunkParameters.joined(separator: ", "))
+            text.append(") alwaysinline {\nentry:\n")
+            if indirect {
+                text.append("  %target = inttoptr i64 %code to ptr\n")
+            }
+
+            var passed: String[>..] = []
+            if result == none {
+                text.append("  %out = alloca \(LlvmEmitter.type(type.result)), align \(memoryAlign(type.result))\n")
+                passed.append("ptr sret(\(LlvmEmitter.type(type.result))) align \(memoryAlign(type.result)) %out")
+            }
+
+            for i in 0..<arguments.count {
+                let argument = arguments[i]
+                let parameter = type.parameters[i + codeParameters]
+                if argument.passing == .Direct && parameter is StructType {
+                    text.append(LlvmEmitter.spill("%s\(i)", parameter, "%a\(i)"))
+                    text.append("  %c\(i) = load \(argument.coerced), ptr %s\(i)\n")
+                    passed.append("\(argument.coerced) %c\(i)")
+                } else if argument.passing == .Direct {
+                    passed.append("\(argument.coerced)\(argument.attributes.utf8Count > 0 ? " " + argument.attributes : "") %a\(i)")
+                } else {
+                    // A copy C may change: of the value, or of the storage that holds it.
+                    text.append(LlvmEmitter.spill("%s\(i)", parameter, "%a\(i)"))
+                    passed.append("ptr \(argument.attributes) %s\(i)")
+                }
+            }
+
+            // After the fixed arguments, C's default promotions: an integer
+            // narrower than an int, and Bool, as an int; a float as a double.
+            var i = fixedCount
+            while i < type.parameters.count - codeParameters {
+                passed.append(LlvmEmitter.promoted(text, type.parameters[i], "%a\(i)", "%v\(i)"))
+                i += 1
+            }
+
+            // A variadic callee is called by its type, '...' and all.
+            var callee: String
+            if variadic {
+                var types: String[>..] = []
+                if result == none {
+                    types.append("ptr")
+                }
+
+                for a in arguments {
+                    types.append(a.coerced)
+                }
+
+                types.append("...")
+                callee = "\(result?.coerced ?? "void") (\(types.joined(separator: ", "))) @\"\(symbol)\""
+            } else if indirect {
+                callee = "\(cResult) %target"
+            } else {
+                callee = "\(cResult) @\"\(symbol)\""
+            }
+
+            let call = "call \(callee)(\(passed.joined(separator: ", ")))"
+            let returned = placed ? "  ret void\n}\n\n" : "  ret \(LlvmEmitter.type(type.result)) %r\n}\n\n"
+            if let r = result {
+                if type.result == SilType.unit {
+                    text.append("  \(call)\n  ret void\n}\n\n")
+                } else if type.result is StructType {
+                    text.append("  %c = \(call)\n")
+                    text.append(LlvmEmitter.spill("%r.s", type.result, "%c", storedAs: r.coerced))
+                    text.append(LlvmEmitter.unspill(type.result, "%r.s", "%r", "%result.place"))
+                    text.append(returned)
+                } else {
+                    text.append("  %r = \(call)\n  ret \(LlvmEmitter.type(type.result)) %r\n}\n\n")
+                }
+            } else {
+                text.append("  \(call)\n")
+                text.append(LlvmEmitter.unspill(type.result, "%out", "%r", "%result.place"))
+                text.append(returned)
+            }
+        }
+
+        return text.build()
+    }
+
+    /// An argument to C's '...', as its default promotions pass it, with the instructions that promote it.
+    static fn promoted(_ text: TextBuilder, _ type: SilType, _ value: String, _ promoted: String) -> String {
+        if type == SilType.bool {
+            text.append("  \(promoted) = zext i1 \(value) to i32\n")
+            return "i32 \(promoted)"
+        }
+
+        if let (bits, signed) = SilType.integerInfo(type) {
+            if bits < 32 {
+                text.append("  \(promoted) = \(signed ? "sext" : "zext") \(LlvmEmitter.type(type)) \(value) to i32\n")
+                return "i32 \(promoted)"
+            }
+        }
+
+        if type == SilType.bf16 {
+            let wide = promoted + ".wide"
+            let shifted = promoted + ".shifted"
+            let single = promoted + ".single"
+            text.append("  \(wide) = zext i16 \(value) to i32\n")
+            text.append("  \(shifted) = shl i32 \(wide), 16\n")
+            text.append("  \(single) = bitcast i32 \(shifted) to float\n")
+            text.append("  \(promoted) = fpext float \(single) to double\n")
+            return "double \(promoted)"
+        }
+
+        if type == SilType.f32 || type == SilType.f16 {
+            text.append("  \(promoted) = fpext \(LlvmEmitter.type(type)) \(value) to double\n")
+            return "double \(promoted)"
+        }
+
+        if let structure = type as? StructType, LlvmEmitter.isPointer(structure) {
+            text.append(LlvmEmitter.spill(promoted + ".s", type, value))
+            text.append("  \(promoted) = load ptr, ptr \(promoted).s\n")
+            return "ptr \(promoted)"
+        }
+
+        return "\(LlvmEmitter.type(type)) \(value)"
+    }
+
+    /// A function the module's WebAssembly host gives it ('@extern("js")'),
+    /// whose symbol is its import's module and name, 'env.requestFrame':
+    /// what wasm-ld imports it as, needing no definition of it. Nothing for
+    /// a C symbol, which has no dot.
+    static fn wasmImport(_ symbol: String) -> String {
+        let bytes = symbol.utf8
+        var dot = -1
+        for i in 0..<bytes.count {
+            if bytes[i] == 0x2E {
+                dot = i
+                break
+            }
+        }
+
+        if dot <= 0 {
+            return ""
+        }
+
+        let moduleName = String(symbol[String.Index(utf8Offset: 0)..<String.Index(utf8Offset: dot)])
+        let importName = String(symbol[String.Index(utf8Offset: dot + 1)...])
+        return " \"wasm-import-module\"=\"\(moduleName)\" \"wasm-import-name\"=\"\(importName)\""
+    }
+
+    /// The module's functions C calls: each a wrapper of C's signature, by
+    /// the C name, that takes what C passes and calls the function. On
+    /// WebAssembly each is an export of the module by that name too: the
+    /// host, a page's JavaScript or an engine's embedder, is what calls it.
+    fn exportedFunctions(_ silModule: SilModule) -> String {
+        let text = TextBuilder()
+        var wasmExports: String[>..] = []
+        for entry in silModule.exports {
+            let name = entry.key
+            let symbol = entry.value
+            if let function = silModule.find(name), reachable?.contains(name) ?? true {
+                // A Windows DLL exports only what is marked so.
+                exportedFunction(text, name, function.type, windows && silModule.isLibrary ? "dllexport " : "", "\"\(symbol)\"", attributes: isWasm ? " \"wasm-export-name\"=\"\(symbol)\"" : "")
+                if isWasm {
+                    wasmExports.append("\"\(symbol)\"")
+                }
+            }
+        }
+
+        // The browser's 'main' (MainShim).
+        if target.platform == NativePlatform.Browser {
+            if let entry = silModule.entryPoint, silModule.find(entry) != none {
+                wasmExports.append("\"sable.browser.main\"")
+            }
+        }
+
+        // What the module exports, kept through link-time optimisation:
+        // wasm-ld sees no 'wasm-export-name' in bitcode before LTO has
+        // internalised, and dropped, what it did not know was used.
+        if wasmExports.count > 0 {
+            var used: String[>..] = []
+            for s in wasmExports {
+                used.append("ptr @" + s)
+            }
+
+            text.append("@llvm.compiler.used = appending global [\(wasmExports.count) x ptr] [\(used.joined(separator: ", "))], section \"llvm.metadata\"\n\n")
+        }
+
+        // Those given to C by their addresses, which C may call on any thread too.
+        for name in cEntries {
+            var type: FunctionType? = none
+            if let function = silModule.find(name) {
+                type = function.type
+            } else if let unit = silModule.unit {
+                type = unit.external[name]
+            }
+
+            if let found = type {
+                exportedFunction(text, name, found, "internal ", LlvmEmitter.cEntry(name))
+            }
+        }
+
+        return text.build()
+    }
+
+    fn exportedFunction(_ text: TextBuilder, _ name: String, _ type: FunctionType, _ linkage: String, _ symbol: String, attributes: String = "") {
+        let result = cResult(type.result)
+        let arguments = cArguments(type.parameters, indirectResult: result == none)
+        var cParameters: String[>..] = []
+        if result == none {
+            cParameters.append("ptr sret(\(LlvmEmitter.type(type.result))) align \(memoryAlign(type.result)) %out")
+        }
+
+        for i in 0..<arguments.count {
+            let a = arguments[i]
+            cParameters.append("\(a.coerced)\(a.attributes.utf8Count > 0 ? " " + a.attributes : "") %c\(i)")
+        }
+
+        var cResult = "void"
+        if let r = result {
+            cResult = "\(r.attributes.utf8Count > 0 ? r.attributes + " " : "")\(r.coerced)"
+        }
+
+        text.append("define \(linkage)\(cResult) @\(symbol)(\(cParameters.joined(separator: ", ")))\(attributes) {\nentry:\n  call void @sable_foreign_enter()\n")
+
+        // A struct held in memory (one with an inline array) is passed as the
+        // address of its storage, and one returned is written where it is given.
+        let placed = LlvmEmitter.returnsInMemory(type)
+        var passed: String[>..] = []
+        if placed {
+            if result == none {
+                passed.append("ptr %out")
+            } else {
+                text.append("  %r.s = alloca [\((LlvmEmitter.size(type.result)).max(other: 16)) x i8], align \((LlvmEmitter.align(type.result)).max(other: 16))\n")
+                passed.append("ptr %r.s")
+            }
+        }
+
+        for i in 0..<arguments.count {
+            let parameter = type.parameters[i]
+            let inMemory = SilType.isInMemory(parameter)
+            if arguments[i].passing == .Direct && parameter is StructType {
+                text.append(LlvmEmitter.spill("%s\(i)", parameter, "%c\(i)", storedAs: arguments[i].coerced))
+                if inMemory {
+                    passed.append("ptr %s\(i)")
+                    continue
+                }
+
+                text.append("  %a\(i) = load \(LlvmEmitter.type(parameter)), ptr %s\(i)\n")
+            } else if arguments[i].passing == .Direct {
+                passed.append("\(LlvmEmitter.parameterType(parameter)) %c\(i)")
+                continue
+            } else {
+                if inMemory {
+                    passed.append("ptr %c\(i)")
+                    continue
+                }
+
+                text.append("  %a\(i) = load \(LlvmEmitter.type(parameter)), ptr %c\(i)\n")
+            }
+
+            passed.append("\(LlvmEmitter.type(parameter)) %a\(i)")
+        }
+
+        let call = "call \(placed ? "void" : LlvmEmitter.type(type.result)) @\(LlvmEmitter.global(name))(\(passed.joined(separator: ", ")))"
+        if type.result == SilType.unit || placed && result == none {
+            text.append("  \(call)\n  ret void\n}\n\n")
+        } else if let r = result {
+            if placed {
+                text.append("  \(call)\n  %c = load \(r.coerced), ptr %r.s\n  ret \(r.coerced) %c\n}\n\n")
+            } else if type.result is StructType {
+                text.append("  %r = \(call)\n")
+                text.append(LlvmEmitter.spill("%r.s", type.result, "%r"))
+                text.append("  %c = load \(r.coerced), ptr %r.s\n  ret \(r.coerced) %c\n}\n\n")
+            } else {
+                text.append("  %r = \(call)\n  ret \(LlvmEmitter.type(type.result)) %r\n}\n\n")
+            }
+        } else {
+            text.append("  %r = \(call)\n  store \(LlvmEmitter.type(type.result)) %r, ptr %out\n  ret void\n}\n\n")
+        }
+    }
+
+    /// A value stored in a slot of its own, large enough for it and for what
+    /// it is reread as: how a struct becomes the integers or floats C passes
+    /// it in, and back.
+    static fn spill(_ slot: String, _ type: SilType, _ value: String, storedAs: String? = none) -> String {
+        let bytes = (LlvmEmitter.size(type)).max(other: 16)
+        let align = (LlvmEmitter.align(type)).max(other: 16)
+        // A pointer may be narrower than the address it becomes.
+        let cleared = storedAs == "ptr" ? "  store i64 0, ptr \(slot)\n" : ""
+        let made = "  \(slot) = alloca [\(bytes) x i8], align \(align)\n\(cleared)"
+
+        // One held in memory is the address of its storage: copied from there.
+        if storedAs == none && SilType.isInMemory(type) {
+            return made + "  call void @llvm.memcpy.p0.p0.i64(ptr \(slot), ptr \(value), i64 \(LlvmEmitter.size(type)), i1 false)\n"
+        }
+
+        return made + "  store \(storedAs ?? LlvmEmitter.type(type)) \(value), ptr \(slot)\n"
+    }
+
+    /// A struct C gave, from the slot it is in, as Sable has it: loaded, or
+    /// for one held in memory copied to where it is to be written.
+    static fn unspill(_ type: SilType, _ slot: String, _ value: String, _ place: String) -> String {
+        if SilType.isInMemory(type) {
+            return "  call void @llvm.memcpy.p0.p0.i64(ptr \(place), ptr \(slot), i64 \(LlvmEmitter.size(type)), i1 false)\n"
+        }
+
+        return "  \(value) = load \(LlvmEmitter.type(type)), ptr \(slot)\n"
+    }
+}

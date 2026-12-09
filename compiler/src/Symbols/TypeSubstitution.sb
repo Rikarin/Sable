@@ -1,0 +1,443 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/TypeSubstitution.cs: replaces type parameters with the
+// types they stand for.
+//
+// Needed in two places: reading a member of a constructed type, where
+// 'Box<Int>.item' must be 'Int' rather than 'T', and calling a generic
+// function, where the arguments decide what its parameters were.
+
+import Sable.Collections
+import Sable.Concurrency
+
+public final class TypeSubstitution {
+    public static let empty: TypeSubstitution = TypeSubstitution([:])
+
+    /// How many hidden types are being revealed, one inside another: a
+    /// backstop for results that hide each other.
+    static let revealing: ThreadLocal<Int> = ThreadLocal { 0 }
+
+    let map: Dictionary<TypeParameterSymbol, TypeSymbol>
+
+    /// Replaces every 'some P' result or local with the type it hides.
+    var reveals: Bool = false
+
+    /// While revealing, what each 'some P' parameter's type stands for,
+    /// where known.
+    var parameterTypes: ((OpaqueTypeSymbol) -> TypeSymbol?)? = none
+
+    public init(_ map: Dictionary<TypeParameterSymbol, TypeSymbol>) {
+        self.map = map
+    }
+
+    /// The type with each 'some P' result or local replaced by the concrete
+    /// type behind it, its associated types too: what code generation, and
+    /// only it, may look at. One whose origin hides nothing concrete is
+    /// left as it is.
+    public static fn reveal(_ type: TypeSymbol) -> TypeSymbol {
+        let revealing = TypeSubstitution([:])
+        revealing.reveals = true
+        return revealing.apply(type)
+    }
+
+    /// As 'reveal(_:)', and with each 'some P' parameter's type replaced by
+    /// what 'parameters' says it stands for: the element of a
+    /// 'some Sequence' parameter's iterator is its argument's.
+    public static fn reveal(_ type: TypeSymbol, _ parameters: @escaping (OpaqueTypeSymbol) -> TypeSymbol?) -> TypeSymbol {
+        let revealing = TypeSubstitution([:])
+        revealing.reveals = true
+        revealing.parameterTypes = parameters
+        return revealing.apply(type)
+    }
+
+    public var isEmpty: Bool => map.isEmpty
+
+    public var parameters: TypeParameterSymbol[>..] {
+        get {
+            var all: TypeParameterSymbol[>..] = []
+            for (parameter, _) in map {
+                all.append(parameter)
+            }
+
+            return all
+        }
+    }
+
+    public fn lookup(_ parameter: TypeParameterSymbol) -> TypeSymbol? {
+        return map[parameter]
+    }
+
+    /// The substitution a constructed type implies for its members.
+    public static fn forType(_ type: TypeSymbol) -> TypeSubstitution {
+        guard let named = type as? NamedTypeSymbol, named.isConstructed else {
+            return TypeSubstitution.empty
+        }
+
+        let definition = named.originalDefinition
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        var i = 0
+        while i < definition.typeParameters.count && i < named.typeArguments.count {
+            map[definition.typeParameters[i]] = named.typeArguments[i]
+            i += 1
+        }
+
+        return TypeSubstitution(map)
+    }
+
+    public fn apply(_ type: TypeSymbol) -> TypeSymbol {
+        if map.isEmpty && !reveals {
+            return type
+        }
+
+        if let parameter = type as? TypeParameterSymbol {
+            return map[parameter] ?? type
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            if named.typeArguments.isEmpty {
+                return type
+            }
+
+            let arguments = applyAll(named.typeArguments)
+            return TypeSymbol.same(named.typeArguments, arguments) ? named : named.originalDefinition.construct(arguments)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            let element = apply(array.elementType)
+
+            // 'T[N]': the count an instance gives N, or the parameter it passes on.
+            var capacity = array.capacity
+            var capacityParameter = array.capacityParameter
+            if let parameter = capacityParameter, let count = map[parameter] {
+                capacity = none
+                if let value = count as? ValueTypeArgumentSymbol {
+                    capacity = I32.truncating(value.value)
+                }
+
+                capacityParameter = count as? TypeParameterSymbol
+            }
+
+            if element.equals(array.elementType) && capacity == array.capacity && TypeSymbol.sameParameter(capacityParameter, array.capacityParameter) {
+                return array
+            }
+
+            return ArrayTypeSymbol(element, array.arrayKind, capacity: capacity, capacityParameter: capacityParameter)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            let underlying = apply(optional.underlyingType)
+            return underlying.equals(optional.underlyingType) ? optional : OptionalTypeSymbol(underlying, isImplicitlyUnwrapped: optional.isImplicitlyUnwrapped)
+        }
+
+        if let reference = type as? ReferenceTypeSymbol {
+            let referenced = apply(reference.referencedType)
+            return referenced.equals(reference.referencedType) ? reference : ReferenceTypeSymbol(referenced, relativeWidth: reference.relativeWidth, pool: reference.pool)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            let elements = applyAll(tuple.elementTypes)
+            return TypeSymbol.same(tuple.elementTypes, elements) ? tuple : TupleTypeSymbol(elements, tuple.elementNames)
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            let parameters = applyAll(function.parameterTypes)
+            let returnType = apply(function.returnType)
+            var thrown: TypeSymbol? = none
+            var sameThrown = function.thrownType == none
+            if let given = function.thrownType {
+                let applied = apply(given)
+                thrown = applied
+                sameThrown = applied.equals(given)
+            }
+
+            if TypeSymbol.same(function.parameterTypes, parameters) && returnType.equals(function.returnType) && sameThrown {
+                return function
+            }
+
+            let made = FunctionTypeSymbol(parameters, returnType, isAsync: function.isAsync, thrownType: thrown)
+            made.isRethrows = function.isRethrows
+            made.inOutParameters = function.inOutParameters
+            made.escapingParameters = function.escapingParameters
+            return made
+        }
+
+        if let structural = type as? StructuralUnionTypeSymbol {
+            return StructuralUnionTypeSymbol.create(applyAll(structural.cases))
+        }
+
+        if let composition = type as? CompositionTypeSymbol {
+            return CompositionTypeSymbol(applyAll(composition.parts))
+        }
+
+        if let existential = type as? ExistentialTypeSymbol {
+            return ExistentialTypeSymbol(apply(existential.constraint))
+        }
+
+        if let metatype = type as? MetatypeTypeSymbol {
+            let instance = apply(metatype.instanceType)
+            return instance.equals(metatype.instanceType) ? metatype : MetatypeTypeSymbol(instance)
+        }
+
+        if let opaque = type as? OpaqueTypeSymbol {
+            if reveals {
+                // A result's opaque type keeps its origin, and learns what
+                // the origin's type parameters are here.
+                if opaque.origin != none, let hidden = opaque.hiddenType, TypeSubstitution.revealing.value < 32 {
+                    TypeSubstitution.revealing.value += 1
+                    defer {
+                        TypeSubstitution.revealing.value -= 1
+                    }
+
+                    return apply(hidden)
+                }
+
+                if opaque.origin == none, let given = parameterTypes, let argument = given(opaque) {
+                    return argument
+                }
+
+                return type
+            }
+
+            return OpaqueTypeSymbol(
+                apply(opaque.constraint),
+                origin: opaque.origin,
+                context: opaque.origin == none ? none : compose(opaque.context),
+                arguments: applyAll(opaque.arguments)
+            )
+        }
+
+        if let member = type as? DependentMemberTypeSymbol {
+            // 'C.Item' with C = WordBag is whatever WordBag says Item is;
+            // with C = D, another parameter, it is D.Item.
+            let baseType = apply(member.baseType)
+            return baseType.equals(member.baseType) ? member : AssociatedTypes.member(baseType, member.associated)
+        }
+
+        return type
+    }
+
+    public fn applyAll(_ types: TypeSymbol[>..]) -> TypeSymbol[>..] {
+        var all: TypeSymbol[>..] = []
+        for type in types {
+            all.append(apply(type))
+        }
+
+        return all
+    }
+
+    /// 'inner' followed by this: what it maps is mapped on through this,
+    /// and what it leaves alone this maps itself.
+    fn compose(_ inner: TypeSubstitution) -> TypeSubstitution {
+        var composed = map
+        for (parameter, type) in inner.map {
+            composed[parameter] = apply(type)
+        }
+
+        return TypeSubstitution(composed)
+    }
+
+    /// True when the two map the same parameters to the same types.
+    public fn sameAs(_ other: TypeSubstitution) -> Bool {
+        if self === other {
+            return true
+        }
+
+        if map.count != other.map.count {
+            return false
+        }
+
+        for (parameter, type) in map {
+            guard let theirs = other.map[parameter], theirs.equals(type) else {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Matches a parameter type against an argument type, recording what
+    /// each type parameter must be; false when the shapes cannot match at
+    /// all.
+    public static fn unify(
+        _ parameter: TypeSymbol,
+        _ argument: TypeSymbol,
+        _ inferrable: TypeParameterSymbol[>..],
+        _ into: inout Dictionary<TypeParameterSymbol, TypeSymbol>
+    ) -> Bool {
+        if let typeParameter = parameter as? TypeParameterSymbol, inferrable.contains(where: { $0 === typeParameter }) {
+            // An error says nothing about the parameter, and binding it to
+            // one would turn a single mistake into a cascade. Nor does a
+            // type with an error inside: 'none' with nothing to say what it
+            // is optional of is '?', and 'T' is not that.
+            if TypeSubstitution.containsError(argument) {
+                return true
+            }
+
+            if let existing = into[typeParameter] {
+                return existing.equals(argument)
+            }
+
+            into[typeParameter] = argument
+            return true
+        }
+
+        if let named = parameter as? NamedTypeSymbol, let other = argument as? NamedTypeSymbol {
+            if named.originalDefinition !== other.originalDefinition || named.typeArguments.count != other.typeArguments.count {
+                return false
+            }
+
+            var i = 0
+            while i < named.typeArguments.count {
+                if !TypeSubstitution.unify(named.typeArguments[i], other.typeArguments[i], inferrable, &into) {
+                    return false
+                }
+
+                i += 1
+            }
+
+            return true
+        }
+
+        // A slice takes any kind of array, so only the elements say what it is of.
+        if let array = parameter as? ArrayTypeSymbol, let otherArray = argument as? ArrayTypeSymbol {
+            return (array.arrayKind == otherArray.arrayKind || array.arrayKind == .Slice)
+                && TypeSubstitution.unify(array.elementType, otherArray.elementType, inferrable, &into)
+        }
+
+        if let optional = parameter as? OptionalTypeSymbol, let otherOptional = argument as? OptionalTypeSymbol {
+            return TypeSubstitution.unify(optional.underlyingType, otherOptional.underlyingType, inferrable, &into)
+        }
+
+        // 'TypeInfo.of(Point.self)': T.Type against Point.Type makes T Point.
+        if let metatype = parameter as? MetatypeTypeSymbol, let otherMetatype = argument as? MetatypeTypeSymbol {
+            return TypeSubstitution.unify(metatype.instanceType, otherMetatype.instanceType, inferrable, &into)
+        }
+
+        if let reference = parameter as? ReferenceTypeSymbol, let otherReference = argument as? ReferenceTypeSymbol {
+            return TypeSubstitution.unify(reference.referencedType, otherReference.referencedType, inferrable, &into)
+        }
+
+        if let tuple = parameter as? TupleTypeSymbol, let otherTuple = argument as? TupleTypeSymbol {
+            if tuple.elementTypes.count != otherTuple.elementTypes.count {
+                return false
+            }
+
+            var i = 0
+            while i < tuple.elementTypes.count {
+                if !TypeSubstitution.unify(tuple.elementTypes[i], otherTuple.elementTypes[i], inferrable, &into) {
+                    return false
+                }
+
+                i += 1
+            }
+
+            return true
+        }
+
+        if let function = parameter as? FunctionTypeSymbol, let otherFunction = argument as? FunctionTypeSymbol {
+            if function.parameterTypes.count != otherFunction.parameterTypes.count {
+                return false
+            }
+
+            var i = 0
+            while i < function.parameterTypes.count {
+                if !TypeSubstitution.unify(function.parameterTypes[i], otherFunction.parameterTypes[i], inferrable, &into) {
+                    return false
+                }
+
+                i += 1
+            }
+
+            // 'throws(E)' against a closure that throws IoError: E is IoError.
+            if let thrown = function.thrownType, let otherThrown = otherFunction.thrownType {
+                if !TypeSubstitution.unify(thrown, otherThrown, inferrable, &into) {
+                    return false
+                }
+            }
+
+            return TypeSubstitution.unify(function.returnType, otherFunction.returnType, inferrable, &into)
+        }
+
+        // A concrete parameter type matches whatever converts to it; the
+        // conversion check that follows decides.
+        return true
+    }
+
+    /// True when a type is, or is built from, 'parameter'.
+    public static fn mentions(_ type: TypeSymbol, _ parameter: TypeParameterSymbol) -> Bool {
+        if let p = type as? TypeParameterSymbol {
+            return p === parameter
+        }
+
+        if let member = type as? DependentMemberTypeSymbol {
+            return TypeSubstitution.mentions(member.baseType, parameter)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return TypeSubstitution.mentions(array.elementType, parameter)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return TypeSubstitution.mentions(optional.underlyingType, parameter)
+        }
+
+        if let reference = type as? ReferenceTypeSymbol {
+            return TypeSubstitution.mentions(reference.referencedType, parameter)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { TypeSubstitution.mentions($0, parameter) })
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return named.typeArguments.contains(where: { TypeSubstitution.mentions($0, parameter) })
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            return function.parameterTypes.contains(where: { TypeSubstitution.mentions($0, parameter) }) || TypeSubstitution.mentions(function.returnType, parameter)
+        }
+
+        if let metatype = type as? MetatypeTypeSymbol {
+            return TypeSubstitution.mentions(metatype.instanceType, parameter)
+        }
+
+        return false
+    }
+
+    /// True when a type is, or is built from, an error type.
+    public static fn containsError(_ type: TypeSymbol) -> Bool {
+        if type.isError {
+            return true
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return named.typeArguments.contains(where: { TypeSubstitution.containsError($0) })
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return TypeSubstitution.containsError(array.elementType)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return TypeSubstitution.containsError(optional.underlyingType)
+        }
+
+        if let metatype = type as? MetatypeTypeSymbol {
+            return TypeSubstitution.containsError(metatype.instanceType)
+        }
+
+        if let reference = type as? ReferenceTypeSymbol {
+            return TypeSubstitution.containsError(reference.referencedType)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { TypeSubstitution.containsError($0) })
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            return function.parameterTypes.contains(where: { TypeSubstitution.containsError($0) }) || TypeSubstitution.containsError(function.returnType)
+        }
+
+        return false
+    }
+}

@@ -1,0 +1,419 @@
+//@ env: SABLE_VERIFY_PASSES=1
+// Optionals and structural unions as programs compute them: promotion that
+// takes a step first, unions that normalise, chains through optional
+// members, and the operators that compare them (OptionalAndUnionLoweringTests).
+// The interpreter reports a leak on stderr.
+//=== values
+//@ run: interpret
+//@ check: clean
+// Each line is a C# test's name, the call, and what it gives.
+module M
+
+// ---- Promotion that takes a step first (#145)
+
+fn literalCount() -> Int {
+    let xs: Int[>..]? = [9, 8]
+    if let ys = xs { return ys.count }
+    return -1
+}
+
+fn which(_ pick: Bool) -> Int {
+    let u: (Int | String)? = pick ? none : "x"
+    if let v = u {
+        if v is String { return 2 }
+        return 1
+    }
+    return 0
+}
+fn passed() -> Int { return takeUnion("x") }
+fn takeUnion(_ u: (Int | String)?) -> Int {
+    guard let v = u else { return 0 }
+    return v is String ? 2 : 1
+}
+
+// #262: 'if let (a, _) = t' binds what the pattern names, in 'if', 'guard'
+// and 'while', as 'let (a, _) = t' and 'for (k, v) in d' do.
+fn pair(_ give: Bool) -> (Int, String)? {
+    return give ? (7, "seven") : none
+}
+fn tupleFirst(_ give: Bool) -> Int {
+    if let (number, _) = pair(give) {
+        return number
+    }
+    return -1
+}
+fn tupleBoth(_ give: Bool) -> Int {
+    guard var (n, word) = pair(give), n > 0 else {
+        return -1
+    }
+    n += word.count
+    return n
+}
+fn products() -> Int {
+    let items: (Int, Int)[>..] = [(1, 2), (3, 4)]
+    var it = items.makeIterator()
+    var total = 0
+    while let (a, b) = it.next() {
+        total += a * b
+    }
+    return total
+}
+
+fn asNothing() -> Int { return (none as Int?) ?? 7 }
+fn asSome() -> Int { return (3 as Int?) ?? 7 }
+fn asArray() -> Int { return ([1, 2] as Int[>..]?)?.count ?? 0 }
+
+// ---- Unions (#146)
+
+struct Vec3 { var x: Int, var y: Int }
+fn render(_ v: Int | String | Vec3) -> Int {
+    if v is Int { return v }
+    if v is String { return v.count }
+    return v.x + v.y
+}
+fn rest(_ v: Int | String | Vec3) -> Int {
+    if v is Int { return 0 }
+    let w: String | Vec3 = v
+    if w is String { return w.count * 10 }
+    return 2
+}
+fn lastOf(_ v: F64 | String) -> Int {
+    if v is F64 { return 1 }
+    if v is String { return v.count }
+    return 3
+}
+
+fn withNone(_ x: Int | String | None) -> Int {
+    guard let y = x else { return 0 }
+    if y is Int { return y }
+    return -1
+}
+
+alias Json = Bool | F64 | String | Json[] | [String: Json]
+fn leaves(_ j: Json) -> Int {
+    if j is Json[] {
+        var n = 0
+        for x in j { n = n + leaves(x) }
+        return n
+    }
+    if j is [String: Json] {
+        var n = 0
+        for (k, v) in j { n = n + leaves(v) }
+        return n
+    }
+    return 1
+}
+fn shape(_ j: Json) -> Int {
+    return match j {
+        case let b as Bool => 1
+        case let f as F64 => 2
+        case let s as String => 3
+        case let xs as Json[] => 100 + xs.count
+        case let d as [String: Json] => 200 + d.count
+    }
+}
+fn jsonCount() -> Int {
+    let inner: Json = [1.5, "x", false]
+    let object: Json = ["a": inner, "b": "y"]
+    let all: Json = [object, inner, true]
+    return leaves(all)
+}
+fn jsonOuter() -> Int {
+    let object: Json = ["a": true, "b": "y"]
+    return shape(object)
+}
+
+// ---- Chains (#152)
+
+struct Address { var city: String }
+struct Point { var x: Int, var y: Int }
+class User {
+    var address: Address?
+    init(address: Address?) { self.address = address }
+    fn lookup() -> Address? { return address }
+}
+class Node {
+    var v: Int
+    var next: Node?
+    init(v: Int, next: Node?) { self.v = v; self.next = next }
+}
+fn half(_ x: Int) -> Int? { return x % 2 == 0 ? x / 2 : none }
+
+fn city(_ user: User?) -> Int { return (user?.address?.city ?? "").count }
+fn byCall(_ user: User?) -> Int { return (user?.lookup()?.city ?? "").count }
+fn present() -> Int { return city(User(address: Address { city: "Prague" })) }
+fn noAddress() -> Int { return city(User(address: none)) + 10 * byCall(User(address: none)) }
+fn noUser() -> Int { return city(none) + byCall(none) }
+fn called() -> Int { return byCall(User(address: Address { city: "Brno" })) }
+
+fn functionSome() -> Int {
+    let f: ((Int) -> Int)? = (x: Int) => x * 2
+    return f?(21) ?? 0
+}
+fn functionNothing() -> Int {
+    let g: (() -> Int)? = none
+    return g?() ?? 7
+}
+fn optionalResult(_ n: Int) -> Int {
+    let h: ((Int) -> Int?)? = half
+    return h?(n) ?? -1
+}
+
+fn objects() -> Int {
+    let a = Node(v: 1, next: Node(v: 2, next: none))
+    a.next?.v = 9
+    a.next?.next?.v = 5
+    let first = a.next?.v ?? 0
+    a.next?.next = Node(v: 3, next: none)
+    return first * 10 + (a.next?.next?.v ?? 0)
+}
+fn values() -> Int {
+    var p: Point? = Point { x: 1, y: 2 }
+    p?.x = 10
+    var q: Point? = none
+    q?.x = 10
+    return (p?.x ?? 0) + (q?.x ?? 0) + (p?.y ?? 0)
+}
+
+fn add(_ x: Int!) -> Int { return x + 1 }
+fn length(_ s: String!) -> Int { return s.count }
+fn take(_ n: Int) -> Int { return n * 2 }
+fn pass(_ x: Int!) -> Int { return take(x) }
+fn absent(_ x: Int!) -> Bool { return x == none }
+fn iuoSome() -> Int { return add(3) + length("four") + pass(5) }
+fn iuoChecked() -> Bool { return absent(none) }
+
+// ---- Never standing for a value
+
+union Shape { Circle(F64), Empty }
+fn area(_ s: Shape) -> Int {
+    return match s {
+        case .Empty => 0
+        case .Circle(_) => unreachable()
+    }
+}
+fn pick(_ x: Int) -> String {
+    let s: String = x > 0 ? "yes" : unreachable()
+    return s
+}
+
+// ---- A binding that takes the whole subject: the subject is the match's
+// own copy, destroyed once an arm is chosen; a 'let' that binds all of it
+// keeps a copy of its own, so the subject's life is not ended twice.
+
+fn only(_ s: String) -> String {
+    return match s {
+        case let n => "x"
+    }
+}
+fn after(_ s: String) -> String {
+    return match s {
+        case "a" => "A"
+        case let n => n
+    }
+}
+fn either(_ value: Int | String) -> String {
+    return match value {
+        case let n as Int => "a number"
+        case (let text) => text
+    }
+}
+
+// ---- Calling an optional function that gives Void (#270)
+
+fn calls(_ present: Bool) -> Int {
+    var n = 0
+    let bump: (Int) -> Void = { n += $0 }
+    let g: ((Int) -> Void)? = present ? bump : none
+    g?(3)
+    let r = g?(4)
+    if r == none { return -1 }
+    return n
+}
+
+// ---- A union case whose one field is a tuple (#275)
+
+union H {
+    Some(value: (Bool, Int))
+    Pair(a: Int, b: Int)
+}
+union Box<T> {
+    Full(T)
+    Empty
+}
+fn second() -> Int {
+    let h = H.Some(value: (true, 1))
+    if case .Some(let v) = h {
+        return v.1
+    }
+    return -1
+}
+fn spread() -> Int {
+    let h = H.Some(value: (false, 7))
+    return match h {
+        case .Some(let v) => v.0 ? 0 : v.1
+        case .Pair(let a, let b) => a + b
+    }
+}
+fn generic() -> Int {
+    let b: Box<(Int, Int)> = .Full((2, 3))
+    if case .Full(let t) = b {
+        return t.0 * t.1
+    }
+    return -1
+}
+
+// ---- A store through '?.' or '!' into a value an optional holds changes it
+// where it is (enum_payload_addr); a mutating call through '?.' too (#487).
+
+struct Entry { var key: String, var value: Int }
+fn put(_ entries: inout Entry?[>..], _ i: Int, _ v: Int) {
+    entries[i]!.value = v
+}
+fn chain(_ entries: inout Entry?[>..], _ i: Int, _ v: Int) {
+    entries[i]?.value = v
+}
+fn storeTotal() -> Int {
+    var entries: Entry?[>..] = [Entry { key: "a", value: 1 }, none, Entry { key: "c", value: 3 }]
+    put(&entries, 0, 10)
+    chain(&entries, 1, 20)
+    chain(&entries, 2, 30)
+    entries[2]!.value += 5
+    entries[0]!.key = "z"
+    var flag: Bool? = true
+    flag! = false
+    var word: String? = "x"
+    word! = "yz"
+    return entries[0]!.value + (entries[1]?.value ?? 100) + entries[2]!.value + entries[0]!.key.count
+        + (flag! ? 1000 : 0) + word!.count
+}
+
+struct Holder { var items: Int[>..]? = [] }
+fn change(_ h: inout Holder) {
+    h.items?.append(1)
+}
+fn mutatingTotal() -> Int {
+    var h = Holder()
+    h.items?.append(5)
+    change(&h)
+    var empty: Int[>..]? = none
+    empty?.append(1)
+    return h.items!.count * 10 + h.items![1] + (empty == none ? 100 : 0)
+}
+
+fn main() {
+    print("AnArrayLiteralTakesItsKindThenWraps: count() = \(literalCount())")
+    print("AValueJoinsTheUnionThenWraps: which(false) = \(which(false)), which(true) = \(which(true)), passed() = \(passed())")
+    print("AnOptionalTupleIsTakenApartWhereItIsUnwrapped: first(true) = \(tupleFirst(true)), first(false) = \(tupleFirst(false)), both(true) = \(tupleBoth(true)), both(false) = \(tupleBoth(false)), products() = \(products())")
+    print("APlainAsGivesItsOperandTheType: nothing() = \(asNothing()), some() = \(asSome()), array() = \(asArray())")
+    print("AnIfThatLeavesNarrowsToWhatIsLeft: g = \(lastOf("hello")), a = \(render(7)), b = \(render("four")), c = \(render(Vec3 { x: 1, y: 2 })), d = \(rest("abc")), e = \(rest(Vec3 { x: 1, y: 2 })), f = \(rest(5))")
+    print("NoneInAUnionIsItsAbsence: a = \(withNone(none)), b = \(withNone(4)), c = \(withNone("s"))")
+    print("ARecursiveUnionHoldsItself: count() = \(jsonCount()), outer() = \(jsonOuter())")
+    print("AChainReachesThroughAnOptionalMember: present = \(present()), noAddress = \(noAddress()), noUser = \(noUser()), called = \(called())")
+    print("AnOptionalFunctionIsCalledWhenThereIsOne: some = \(functionSome()), nothing = \(functionNothing()), optionalResult(8) = \(optionalResult(8)), optionalResult(7) = \(optionalResult(7))")
+    print("AStoreThroughAChainHappensWhenThereIsSomethingToStoreIn: objects = \(objects()), values = \(values())")
+    print("AnImplicitlyUnwrappedOptionalIsUsedAsWhatItHolds: some = \(iuoSome()), checked = \(iuoChecked())")
+    print("UnreachableStandsForAValueOfAnyTypeAndTraps: empty = \(area(.Empty)), positive = \(pick(1))")
+    print("ABindingOfTheWholeSubjectKeepsItsOwnCopy: only(q) = \(only("q")), after(a) = \(after("a")), after(q) = \(after("q")), number = \(either(1)), text = \(either("t"))")
+    print("AnOptionalFunctionThatGivesVoidIsCalledThroughItsChain: calls(true) = \(calls(true)), calls(false) = \(calls(false))")
+    print("ACaseWhoseOneFieldIsATupleCarriesTheTupleItself: second = \(second()), spread = \(spread()), generic = \(generic())")
+    print("AStoreIntoAnOptionalsValueChangesItWhereItIs: total = \(storeTotal())")
+    print("AMutatingCallThroughAChainChangesTheOptionalWhereItIs: total = \(mutatingTotal())")
+}
+// The next case, store-in-place-sil, is this program's SIL:
+// AStoreIntoAnOptionalsValueChangesItWhereItIs: an 'enum_payload_addr' and
+// no 'enum' in M.put and M.chain; AMutatingCallThroughAChainChangesTheOptional
+// WhereItIs: an 'enum_payload_addr' and no 'enum' with a payload in M.change.
+//=== store-in-place-sil
+//@ source: values
+//@ run: dump sil
+//@ view: sil sil:M.put sil:M.chain sil:M.change
+//@ check: clean
+
+//=== implicitly-unwrapped-none-traps
+//@ run: interpret
+// AnImplicitlyUnwrappedOptionalIsUsedAsWhatItHolds: add(none) traps with
+// 'unwrapped a none'.
+module M
+fn add(_ x: Int!) -> Int { return x + 1 }
+fn main() {
+    print(add(none))
+}
+
+//=== unreachable-traps
+//@ run: interpret
+// UnreachableStandsForAValueOfAnyTypeAndTraps: area(.Circle(1.0)) traps
+// with 'reached code marked unreachable()'.
+module M
+union Shape { Circle(F64), Empty }
+fn area(_ s: Shape) -> Int {
+    return match s {
+        case .Empty => 0
+        case .Circle(_) => unreachable()
+    }
+}
+fn main() {
+    print(area(.Circle(1.0)))
+}
+
+//=== store-into-none-traps
+//@ run: interpret
+// AStoreIntoAnOptionalsValueChangesItWhereItIs: a store through '!' into a
+// none traps with 'unwrapped a none'.
+module M
+struct Entry { var key: String, var value: Int }
+fn put(_ entries: inout Entry?[>..], _ i: Int, _ v: Int) {
+    entries[i]!.value = v
+}
+fn main() {
+    var entries: Entry?[>..] = [none]
+    put(&entries, 0, 1)
+    print(0)
+}
+
+//=== chain-goes-on-into-an-optional-call
+//@ run: interpret
+// A '.' after a link of a chain goes on with the chain, into a method that
+// gives an optional already: 'index?.versions.first(where:)' is versions'
+// first, called on what the optional holds, and that optional as it is;
+// a mutating one is called where the value is.
+module M
+struct Version { let number: Int, let yanked: Bool }
+struct Index { let versions: Version[>..] }
+final class Node {
+    var next: Node? = none
+    let label: Int
+    init(_ label: Int) { self.label = label }
+    var me: Node { get { return self } }
+    fn find(_ n: Int) -> Int? { return n == label ? label : none }
+}
+struct Counter {
+    var left: Int
+    mutating fn take() -> Int? {
+        if left == 0 { return none }
+        left -= 1
+        return left
+    }
+}
+struct Bag { var counter: Counter }
+struct Box { var bag: Bag? }
+fn yanked(_ index: Index?, _ n: Int) -> Bool? {
+    return index?.versions.first(where: { $0.number == n })?.yanked
+}
+fn deeper(_ node: Node?, _ n: Int) -> Int {
+    return node?.next?.me.find(n) ?? -1
+}
+fn main() {
+    let index: Index? = Index { versions: [Version { number: 1, yanked: false }, Version { number: 2, yanked: true }] }
+    print("\(yanked(index, 2) ?? false) \(yanked(index, 3) == none) \(yanked(none, 1) == none)")
+    let a = Node(1)
+    a.next = Node(4)
+    print("\(deeper(a, 4)) \(deeper(a, 1)) \(deeper(Node(2), 2)) \(deeper(none, 1))")
+    var box = Box { bag: Bag { counter: Counter { left: 2 } } }
+    let first = box.bag?.counter.take()
+    let second = box.bag?.counter.take()
+    let third = box.bag?.counter.take()
+    var gone = Box { bag: none }
+    let nothing = gone.bag?.counter.take()
+    print("\(first ?? -1) \(second ?? -1) \(third == none) \(box.bag!.counter.left) \(nothing == none)")
+}

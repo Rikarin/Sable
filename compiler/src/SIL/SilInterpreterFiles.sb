@@ -1,0 +1,350 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilInterpreter.Files.cs. The state is the class's
+// (SilInterpreter.sb). Where the C# opens a .NET FileStream and says why a
+// call failed from the exception, the port opens the file with the
+// runtime's own calls (Sable.Core's Runtime), which say why as the native
+// program is told: the interpreter's handle is its own, and stands for the
+// runtime's. Standard input is the text the interpreter is given, read as
+// bytes from 'inputAt' on, so that lines and bytes are read from one place.
+
+import Sable.Collections
+import Sable.Text
+
+/// A file the program opened: the runtime's handle, the path it was opened
+/// by (a mapping to be written opens it again), and whether it is written
+/// at its end — the C#'s '_appending'.
+final class OpenFile {
+    let native: Int
+    let path: String
+    let appending: Bool
+
+    init(_ native: Int, _ path: String, _ appending: Bool) {
+        self.native = native
+        self.path = path
+        self.appending = appending
+    }
+}
+
+/// What a mapped array was mapped as, and the handle a mapping to be
+/// written writes through.
+final class Mapping {
+    let through: Int?
+    let mode: Int
+
+    init(_ through: Int?, _ mode: Int) {
+        self.through = through
+        self.mode = mode
+    }
+}
+
+/// Files by handle, interpreted as the runtime gives them (runtime/io.c,
+/// "File handles"): each the runtime's own under a handle of the
+/// interpreter's, the standard streams handles 0, 1 and 2. A call that
+/// fails gives -1, nothing or false, and 'file_error' then says why by
+/// IoError's kinds (platform.h's FILE_ERROR_), 'file_error_code' by the
+/// system's code. Standard output and error go to 'output' and
+/// 'errorOutput', as everything the program prints does here; standard
+/// input, handle 0, reads 'input' as UTF-8, the same text 'io_read_line'
+/// reads.
+extension SilInterpreter {
+    /// Standard input's bytes, made once.
+    var inputBytes: U8[>..] {
+        get {
+            if let made = inputBytesMade {
+                return made
+            }
+
+            let made = input.utf8Bytes()
+            inputBytesMade = made
+            return made
+        }
+    }
+
+    /// Up to 'most' bytes of standard input, none at its end.
+    fn readInput(_ most: Int) -> U8[>..] {
+        let bytes = inputBytes
+        let taken = SilInterpreter.least(most, bytes.count - inputAt)
+        if taken <= 0 {
+            return []
+        }
+
+        let result = SilInterpreter.bytesIn(bytes, inputAt, inputAt + taken)
+        inputAt += taken
+        return result
+    }
+
+    /// A line of standard input without its end, as .NET's
+    /// TextReader.ReadLine gives it — at "\n", "\r" or "\r\n" — first from
+    /// the bytes a 'file_read' left; none at its end.
+    fn readInputLine() throws(SilTrap) -> String? {
+        let bytes = inputBytes
+        if inputAt >= bytes.count {
+            return none
+        }
+
+        var end = inputAt
+        while end < bytes.count && bytes[end] != 0x0A && bytes[end] != 0x0D {
+            end += 1
+        }
+
+        let line = SilInterpreter.bytesIn(bytes, inputAt, end)
+        inputAt = end
+        if inputAt < bytes.count {
+            inputAt += bytes[inputAt] == 0x0D && inputAt + 1 < bytes.count && bytes[inputAt + 1] == 0x0A ? 2 : 1
+        }
+
+        return String.fromUtf8Lossy(line)
+    }
+
+    // platform.h's FILE_ flags.
+    static var fileRead: Int => 1
+    static var fileWrite: Int => 2
+    static var fileAppend: Int => 4
+
+    // platform.h's FILE_MAP_ modes.
+    static var mapReadOnly: Int => 0
+    static var mapReadWrite: Int => 1
+
+    fn files(_ name: String, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        if name == "file_error" {
+            return fileError
+        }
+
+        if name == "file_error_code" {
+            return fileErrorCode
+        }
+
+        fileError = 0
+        fileErrorCode = 0
+        return try fileCall(name, operands)
+    }
+
+    /// What the runtime's last file call said went wrong, kept for
+    /// 'file_error'; the value it gave, as it is.
+    fn noted<T>(_ value: T) -> T {
+        fileError = Runtime.fileError()
+        fileErrorCode = Runtime.fileErrorCode()
+        return value
+    }
+
+    /// What a call on a handle that is not open gives: Invalid, as the C#'s
+    /// disposed stream says, and the call's failure.
+    fn notOpen(_ name: String) -> AnyValue {
+        fileError = 6
+        match name {
+            case "file_read", "file_metadata", "file_map", "file_map_advise", "file_flush_standard"            => return none
+            case "file_map_store", "file_map_flush", "file_sync", "file_set_length", "file_close", "file_copy" => return false
+            default                                                                                            => return -1
+        }
+    }
+
+    fn fileCall(_ name: String, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        match name {
+            case "file_open" => {
+                let path = try pathFor(operands[0], .Read)
+                let flags = SilInterpreter.integer(operands[1])
+                let writes = (flags & (SilInterpreter.fileWrite | SilInterpreter.fileAppend)) != 0
+                if writes {
+                    _ = try pathFor(operands[0], .Write)
+                }
+
+                let native = noted(Runtime.fileOpen(path, flags, SilInterpreter.integer(operands[2])))
+                if native == -1 {
+                    return -1
+                }
+
+                let handle = nextFile
+                nextFile += 1
+                openFiles[handle] = OpenFile(native, path, (flags & SilInterpreter.fileAppend) != 0)
+                return handle
+            }
+
+            case "file_read" => {
+                let handle = SilInterpreter.integer(operands[0])
+                let most = SilInterpreter.greatest(0, SilInterpreter.least(SilInterpreter.integer(operands[1]), 1 << 24))
+                let offset = SilInterpreter.integer(operands[2])
+                if handle == 0 {
+                    return byteArray(readInput(most))
+                }
+
+                if handle == 1 || handle == 2 {
+                    return none
+                }
+
+                guard let file = openFiles[handle] else {
+                    return notOpen(name)
+                }
+
+                return byteArray(noted(Runtime.fileRead(file.native, most, offset)))
+            }
+
+            case "file_write" => {
+                let handle = SilInterpreter.integer(operands[0])
+                let bytes = try SilInterpreter.bytesOf(operands[1])
+                let offset = SilInterpreter.integer(operands[2])
+                if handle == 1 || handle == 2 {
+                    (handle == 1 ? output : errorOutput).append(String.fromUtf8Lossy(bytes))
+                    return bytes.count
+                }
+
+                guard let file = openFiles[handle] else {
+                    return notOpen(name)
+                }
+
+                // A file opened to be added to is written at its end, as the
+                // runtime opens it.
+                return noted(Runtime.fileWrite(file.native, bytes[0...], file.appending ? -1 : offset))
+            }
+
+            case "file_seek" => {
+                guard let file = openFiles[SilInterpreter.integer(operands[0])] else {
+                    return notOpen(name)
+                }
+
+                return noted(Runtime.fileSeek(file.native, SilInterpreter.integer(operands[1]), SilInterpreter.integer(operands[2])))
+            }
+
+            case "file_sync" => {
+                guard let file = openFiles[SilInterpreter.integer(operands[0])] else {
+                    return notOpen(name)
+                }
+
+                return noted(Runtime.fileSync(file.native))
+            }
+
+            case "file_set_length" => {
+                guard let file = openFiles[SilInterpreter.integer(operands[0])] else {
+                    return notOpen(name)
+                }
+
+                return noted(Runtime.fileSetLength(file.native, SilInterpreter.integer(operands[1])))
+            }
+
+            case "file_metadata" => {
+                guard let file = openFiles[SilInterpreter.integer(operands[0])] else {
+                    return notOpen(name)
+                }
+
+                let metadata = noted(Runtime.fileMetadata(file.native))
+                return metadata.isEmpty ? none : intArray(metadata)
+            }
+
+            case "file_close" => {
+                let handle = SilInterpreter.integer(operands[0])
+                if let file = openFiles.remove(handle) {
+                    return noted(Runtime.fileClose(file.native))
+                }
+
+                fileError = 6
+                return false
+            }
+
+            case "file_canonical" => {
+                let path = try pathFor(operands[0], .Read)
+                return allocate(HeapString(noted(Runtime.fileCanonical(path))))
+            }
+
+            case "file_map" => {
+                guard let file = openFiles[SilInterpreter.integer(operands[0])] else {
+                    return notOpen(name)
+                }
+
+                let length = SilInterpreter.integer(operands[1])
+                let mode = SilInterpreter.integer(operands[2])
+                if length <= 0 {
+                    return none
+                }
+
+                // A copy of the bytes stands in for the mapping; a mapping to
+                // be written writes through to the file, on a handle of its
+                // own that outlives the one it was made from.
+                var bytes: U8[>..] = []
+                while bytes.count < length {
+                    let read = noted(Runtime.fileRead(file.native, length - bytes.count, bytes.count))
+                    if read.isEmpty {
+                        if fileError != 0 {
+                            return none
+                        }
+
+                        break
+                    }
+
+                    bytes.append(contentsOf: read)
+                }
+
+                while bytes.count < length {
+                    bytes.append(0)
+                }
+
+                var through: Int? = none
+                if mode == SilInterpreter.mapReadWrite {
+                    let opened = noted(Runtime.fileOpen(file.path, SilInterpreter.fileRead | SilInterpreter.fileWrite, 0))
+                    if opened == -1 {
+                        return none
+                    }
+
+                    through = opened
+                }
+
+                var elements: AnyValue[>..] = []
+                for b in bytes {
+                    elements.append(Int(b))
+                }
+
+                let array = allocate(HeapArray(ArrayType(SilType.u8), elements))
+                mappings[array] = Mapping(through, mode)
+                return array
+            }
+
+            case "file_map_store" => {
+                let at = SilInterpreter.integer(operands[1])
+                let bytes = try SilInterpreter.bytesOf(operands[2])
+                guard let array = operands[0] as? HeapArray, let mapping = mappings[array], mapping.mode != SilInterpreter.mapReadOnly,
+                    at >= 0, at <= array.elements.count - bytes.count else {
+                    return false
+                }
+
+                for i in 0..<bytes.count {
+                    array.elements[at + i] = Int(bytes[i])
+                }
+
+                if let through = mapping.through {
+                    _ = noted(Runtime.fileWrite(through, bytes[0...], at))
+                }
+
+                return true
+            }
+
+            case "file_map_flush" => {
+                let at = SilInterpreter.integer(operands[1])
+                let count = SilInterpreter.integer(operands[2])
+                guard let array = operands[0] as? HeapArray, let mapping = mappings[array], at >= 0, count >= 0, at <= array.elements.count - count else {
+                    fileError = 6
+                    return false
+                }
+
+                if let through = mapping.through {
+                    return noted(Runtime.fileSync(through))
+                }
+
+                return true
+            }
+
+            case "file_map_advise" => return none
+
+            // The interpreter's output holds nothing back.
+            case "file_flush_standard" => return none
+
+            case "file_standard" => return operands[0]
+
+            case "file_copy" => {
+                let source = try pathFor(operands[0], .Read)
+                let target = try pathFor(operands[1], .Write)
+                return noted(Runtime.fileCopy(source, target, SilInterpreter.flag(operands[2])))
+            }
+
+            default => throw SilTrap("no file builtin '\(name)'")
+        }
+    }
+}

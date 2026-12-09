@@ -1,0 +1,411 @@
+module Compiler.SIL
+
+// src/Sable.SIL/CallProfile.cs: profile-guided speculative
+// devirtualisation, the two passes and the profile they read. The C#'s
+// ProfileSite record is a struct, and ProfileData.Parse's 'out' problem
+// the second of what it gives back.
+
+import Sable.Collections
+
+/// Profile-guided speculative devirtualisation (#179, docs/05 §5.1): what a
+/// program's calls through a vtable, a witness table or a closure reached
+/// as it ran, counted for each call site, and the most reached tested for
+/// and called directly where the next build is given that.
+///
+/// 'sable build --profile-generate' counts the callee of every such call
+/// (InstrumentProfile): the runtime keeps, for each site, the first four
+/// functions it reached and how often, and how often anything else, and
+/// writes them as the program ends (runtime/profile.c). '--profile-use'
+/// reads that (ProfileData), and a site whose most reached function had at
+/// least 'dominant' of its calls, and at least 'fewest', tests for that
+/// function and calls it directly (UseProfile) — where the inliner can then
+/// take its body — the call as it was left for anything else. The test is
+/// of the function itself, so a wrong guess costs a comparison, never a
+/// wrong call.
+///
+/// A site is named by its function, which of the function's indirect
+/// calls it is, and a fingerprint of the function's SIL as it is when
+/// counted: so a function changed since, or built another way, has sites
+/// no profile names, and a stale profile is only unused. Both passes run
+/// at the same place among the optimising passes, after the static
+/// devirtualisation and before the inliner.
+public struct CallProfile {
+    /// The first line of a profile.
+    public static let header: String = "sable-profile 1"
+
+    /// The share of a site's calls its most reached function must have had
+    /// to be guessed.
+    public static let dominant: F64 = 0.9
+
+    /// The fewest calls a site must have made to be guessed for.
+    public static let fewest: Int = 64
+
+    /// A call through a function value: a vtable's, a witness table's, or a
+    /// closure.
+    static fn indirect(_ call: SilInstruction) -> Bool {
+        guard call is ApplyInst || call is TryApplyInst else {
+            return false
+        }
+
+        let callee = call.operands[0]
+        if callee is ClassMethodInst, let type = callee.type as? FunctionType, !type.isAsync {
+            return true
+        }
+
+        if let witness = callee as? BuiltinInst, let type = witness.type as? FunctionType, !type.isAsync {
+            return witness.name.hasPrefix("witness_generic:")
+        }
+
+        if let closure = callee.type as? ThickFunctionType {
+            return !closure.signature.isAsync
+        }
+
+        return false
+    }
+
+    /// Each indirect call of the module, with its key: the function, the
+    /// call's place among the function's, and the function's fingerprint.
+    static fn sites(_ silModule: SilModule) -> (function: SilFunction, call: SilInstruction, key: String)[>..] {
+        var sites: (function: SilFunction, call: SilInstruction, key: String)[>..] = []
+        for function in silModule.functions {
+            if function.blocks.isEmpty || function.type.isAsync {
+                continue
+            }
+
+            var fingerprint: String? = none
+            var ordinal = 0
+            for block in function.blocks {
+                for call in block.instructions {
+                    if !CallProfile.indirect(call) {
+                        continue
+                    }
+
+                    if fingerprint == none {
+                        fingerprint = CallProfile.fingerprint(function)
+                    }
+
+                    sites.append((function: function, call: call, key: "\(function.name)#\(ordinal)@\(fingerprint!)"))
+                    ordinal += 1
+                }
+            }
+        }
+
+        return sites
+    }
+
+    /// The 64-bit FNV-1a hash of the function's SIL, in hex.
+    static fn fingerprint(_ function: SilFunction) -> String {
+        var hash: U64 = 14695981039346656037
+        for b in SilPrinter.print(function).utf8Bytes() {
+            hash = (hash ^ U64.truncating(b)) &* 1099511628211
+        }
+
+        let digits: Char[>..] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+        var text = ""
+        var shift = 60
+        while shift >= 0 {
+            text += "\(digits[Int.truncating((hash >> U64(shift)) & 15)])"
+            shift -= 4
+        }
+
+        return text
+    }
+}
+
+/// What a profile says of one call site: how often it was made, and how
+/// often each function it reached, of those the runtime kept.
+public struct ProfileSite {
+    public let total: Int
+    public let targets: (function: String, count: Int)[>..]
+
+    public init(_ total: Int, _ targets: (function: String, count: Int)[>..]) {
+        self.total = total
+        self.targets = targets
+    }
+}
+
+/// A profile, read (CallProfile): its sites by key.
+public final class ProfileData {
+    public let sites: Dictionary<String, ProfileSite>
+
+    public init(_ sites: Dictionary<String, ProfileSite>) {
+        self.sites = sites
+    }
+
+    /// Reads a profile's text: its header, then for each site a line 'site,
+    /// key, total' and one 'target, count, function' for each function,
+    /// fields separated by tabs. None, and why, for text that is not one.
+    public static fn parse(_ text: String) -> (data: ProfileData?, problem: String?) {
+        let lines = text.split(separator: '\n')
+        if lines.isEmpty || ProfileData.trimmed(lines[0]) != CallProfile.header {
+            return (data: none, problem: "it does not start with '\(CallProfile.header)'")
+        }
+
+        var sites: Dictionary<String, ProfileSite> = [:]
+        var key: String? = none
+        var total = 0
+        var targets: (function: String, count: Int)[>..] = []
+        for i in 1..<lines.count {
+            let line = ProfileData.trimmed(lines[i])
+            if line.isEmpty {
+                continue
+            }
+
+            let fields = line.split(separator: '\t')
+            if fields.count == 3 && fields[0] == "site", let calls = ProfileData.count(fields[2]) {
+                if let finished = key {
+                    sites[finished] = ProfileSite(total, targets)
+                }
+
+                targets = []
+                key = fields[1]
+                total = calls
+            } else if fields.count == 3 && fields[0] == "target" && key != none, let calls = ProfileData.count(fields[1]) {
+                targets.append((function: fields[2], count: calls))
+            } else {
+                return (data: none, problem: "line \(i + 1) is not a site or a target")
+            }
+        }
+
+        if let finished = key {
+            sites[finished] = ProfileSite(total, targets)
+        }
+
+        return (data: ProfileData(sites), problem: none)
+    }
+
+    /// A line without the carriage returns that end it.
+    static fn trimmed(_ line: String) -> String {
+        var text = line
+        while text.hasSuffix("\r") {
+            text = text.trimmingSuffix("\r")
+        }
+
+        return text
+    }
+
+    /// A count as .NET's 'long.TryParse' with no styles reads one: decimal
+    /// digits alone, that fit in 64 bits.
+    static fn count(_ field: String) -> Int? => try? Int.parse(field, radix: 10, styles: .None)
+}
+
+/// Counts the callee of each indirect call (CallProfile): a
+/// 'profile_count' of the site's number and the function or closure
+/// called, before the call; the sites' keys go in the module, for the code
+/// generator to give the runtime.
+public final class InstrumentProfile: SilPass {
+    let file: String
+
+    public init(_ file: String) {
+        self.file = file
+    }
+
+    public var name: String => "instrument-profile"
+
+    public fn run(_ function: SilFunction) { }
+
+    public fn runModule(_ silModule: SilModule) {
+        let sites = CallProfile.sites(silModule)
+        var keys: String[>..] = []
+        for site in sites {
+            keys.append(site.key)
+        }
+
+        silModule.profileSites = keys
+        silModule.profileFile = file
+        for i in 0..<sites.count {
+            let call = sites[i].call
+            let block = call.block!
+            let at = SilEdit.indexOf(block.instructions, call)
+            let number = SilEdit.placed(IntegerLiteralInst(SilType.int, i), block, call.location)
+            let count = SilEdit.placed(BuiltinInst("profile_count", SilType.unit, [number, call.operands[0]]), block, call.location)
+            block.instructions.insert(count, at: at)
+            block.instructions.insert(number, at: at)
+        }
+    }
+}
+
+/// Guesses each indirect call's callee where a profile says one function
+/// took nearly all its calls (CallProfile): 'function_is' tests for it, and
+/// it is called directly — a closure's code given the closure's context —
+/// the call as it was left for anything else.
+public final class UseProfile: SilPass {
+    let profile: ProfileData
+
+    /// How many sites the profile's guesses were made at, in the last
+    /// module the pass ran over.
+    public private(set) var guessed: Int = 0
+
+    public init(_ profile: ProfileData) {
+        self.profile = profile
+    }
+
+    public var name: String => "use-profile"
+
+    public fn run(_ function: SilFunction) { }
+
+    public fn runModule(_ silModule: SilModule) {
+        guessed = 0
+        for (function, call, key) in CallProfile.sites(silModule) {
+            guard let site = profile.sites[key], site.total >= CallProfile.fewest, !site.targets.isEmpty else {
+                continue
+            }
+
+            // The first of the most reached, as .NET's MaxBy gives it.
+            var most = site.targets[0]
+            for target in site.targets {
+                if target.count > most.count {
+                    most = target
+                }
+            }
+
+            guard F64(most.count) >= CallProfile.dominant * F64(site.total), let target = silModule.find(most.function), !target.blocks.isEmpty, UseProfile.fits(call, target) else {
+                continue
+            }
+
+            UseProfile.speculate(function, call, target)
+            guessed += 1
+        }
+    }
+
+    static fn sameTypes(_ a: SilType[>..], _ b: SilType[>..], from: Int = 0) -> Bool {
+        if a.count != b.count {
+            return false
+        }
+
+        var i = from
+        while i < a.count {
+            if !(a[i] == b[i]) {
+                return false
+            }
+
+            i += 1
+        }
+
+        return true
+    }
+
+    /// Whether the function can be called where the call's callee is: the
+    /// same signature, a method's self a subclass of the function's; a
+    /// closure's code taking its context last.
+    static fn fits(_ call: SilInstruction, _ target: SilFunction) -> Bool {
+        let type = target.type
+        let callee = call.operands[0]
+        if let closure = callee.type as? ThickFunctionType {
+            let code = closure.implementation
+            return UseProfile.sameTypes(type.parameters, code.parameters) && type.result == code.result && Devirtualise.same(type.thrown, code.thrown)
+                && type.owned == code.owned && !type.isAsync
+        }
+
+        guard let called = callee.type as? FunctionType else {
+            return false
+        }
+
+        if type.parameters.count != called.parameters.count || !(type.result == called.result) || !Devirtualise.same(type.thrown, called.thrown)
+            || !(type.owned == called.owned) || type.isAsync || !UseProfile.sameTypes(type.parameters, called.parameters, from: 1) {
+            return false
+        }
+
+        if type.parameters.isEmpty || type.parameters[0] == called.parameters[0] {
+            return true
+        }
+
+        guard callee is ClassMethodInst, !type.isOwned(0), let selfType = called.parameters[0] as? ClassType, let own = type.parameters[0] as? ClassType else {
+            return false
+        }
+
+        return own.isSubclassOf(selfType) || selfType.isSubclassOf(own)
+    }
+
+    /// The call made two: a test of its callee against the function, and a
+    /// direct call of that where it holds; the call itself otherwise. The
+    /// two meet where the call went on, with its result.
+    static fn speculate(_ function: SilFunction, _ call: SilInstruction, _ target: SilFunction) {
+        let block = call.block!
+        let location = call.location
+        let at = SilEdit.indexOf(block.instructions, call)
+        let callee = call.operands[0]
+        var arguments: SilValue[>..] = []
+        var a = 1
+        while a < call.operands.count {
+            arguments.append(call.operands[a])
+            a += 1
+        }
+
+        // An apply's block is split after it; a try_apply ends its block.
+        var rest: SilBlock? = none
+        if call is ApplyInst {
+            let after = function.addBlock()
+            var i = at + 1
+            while i < block.instructions.count {
+                let moved = block.instructions[i]
+                moved.block = after
+                after.instructions.append(moved)
+                i += 1
+            }
+
+            while block.instructions.count > at + 1 {
+                _ = block.instructions.removeLast()
+            }
+
+            if call.hasResult {
+                let result = after.addArgument(call.type)
+                Uses.replace(function, call, result)
+            }
+
+            rest = after
+        }
+
+        _ = block.instructions.remove(at: at)
+        let reference = block.append(SilEdit.placed(FunctionRefInst(target.name, target.type), none, location))
+        let guessed = block.append(SilEdit.placed(BuiltinInst("function_is", SilType.bool, [callee, reference]), none, location))
+        let direct = function.addBlock()
+        let fallback = function.addBlock()
+        _ = block.append(SilEdit.placed(CondBranchInst(guessed, direct, [], fallback, []), none, location))
+
+        // The guess: a method's self seen as the class the function takes it
+        // as (its class inherits that function, so it is one); a closure's
+        // context copied for its code, and destroyed after.
+        var context: SilValue? = none
+        if callee.type is ThickFunctionType {
+            let made = direct.append(SilEdit.placed(BuiltinInst("closure_context", SilType.object, [callee]), none, location))
+            context = made
+            arguments.append(made)
+        } else if !arguments.isEmpty && !(target.type.parameters[0] == arguments[0].type) {
+            arguments[0] = direct.append(SilEdit.placed(UncheckedRefCastInst(arguments[0], target.type.parameters[0] as! ClassType), none, location))
+        }
+
+        if let apply = call as? ApplyInst {
+            let made = direct.append(SilEdit.placed(ApplyInst(reference, apply.type, arguments), none, location))
+            if let held = context {
+                _ = direct.append(SilEdit.placed(DestroyValueInst(held), none, location))
+            }
+
+            _ = direct.append(SilEdit.placed(BranchInst(rest!, apply.hasResult ? [made as SilValue] : []), none, location))
+            _ = fallback.append(apply)
+            _ = fallback.append(SilEdit.placed(BranchInst(rest!, apply.hasResult ? [apply as SilValue] : []), none, location))
+        } else if let tryApply = call as? TryApplyInst {
+            let normal = UseProfile.through(function, tryApply.normal, context, location)
+            let error = UseProfile.through(function, tryApply.error, context, location)
+            _ = direct.append(SilEdit.placed(TryApplyInst(reference, tryApply.resultType, arguments, normal, error), none, location))
+            _ = fallback.append(tryApply)
+        }
+    }
+
+    /// A block that passes what it is given on to 'to', the context
+    /// destroyed first.
+    static fn through(_ function: SilFunction, _ to: SilBlock, _ context: SilValue?, _ location: SilLocation?) -> SilBlock {
+        let through = function.addBlock()
+        var passed: SilValue[>..] = []
+        for argument in to.arguments {
+            passed.append(through.addArgument(argument.type, guaranteed: argument.isGuaranteed))
+        }
+
+        if let held = context {
+            _ = through.append(SilEdit.placed(DestroyValueInst(held), none, location))
+        }
+
+        _ = through.append(SilEdit.placed(BranchInst(to, passed), none, location))
+        return through
+    }
+}

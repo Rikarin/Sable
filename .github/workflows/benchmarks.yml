@@ -5,7 +5,8 @@
 # that computes something else; never a time: a shared runner's are too
 # noisy to hold anyone to, and only those of one run compare. Runs every
 # night at 04:00 UTC on the default branch, and on request on any branch
-# (gh workflow run benchmarks.yml --ref <branch>).
+# (gh workflow run benchmarks.yml --ref <branch>; `-f only=compiler` for
+# the compiler's time and memory alone).
 name: Benchmarks
 
 on:
@@ -17,6 +18,12 @@ on:
         description: Samples of each benchmark, at most (the median counts)
         required: false
         default: "15"
+      only:
+        description: "What is measured: all, or compiler (the compiler's time and memory alone)"
+        required: false
+        default: all
+        type: choice
+        options: [all, compiler]
 
 concurrency:
   group: benchmarks-${{ github.ref }}
@@ -30,21 +37,41 @@ defaults:
     shell: bash
 
 env:
+  # .NET is a competitor here, not the compiler: the benchmarks' .NET ports.
   DOTNET_NOLOGO: "1"
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
 
 jobs:
+  # The compiler's release build on each OS (.github/actions/build-port), as
+  # ci.yml tests it: what the jobs below measure, downloaded.
+  build:
+    name: The compiler (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/build-port
+
   # In four shards, each on its own runner (compare.py --shard): one runner no
   # longer measured every benchmark in the job's two hours. A row's times are
   # of one runner, so compare within a row, not between shards.
   compare:
     name: Sable against .NET, Rust, C and Go (${{ matrix.shard }} of 4)
+    needs: build
+    if: ${{ !cancelled() && inputs.only != 'compiler' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
+    env:
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable
     steps:
       - uses: actions/checkout@v4
 
@@ -67,13 +94,17 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang libmsquic
 
-      - name: Build the compiler
-        run: dotnet build src/Sable.Driver -c Release
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-Linux
+          path: compiler/target/release
+
+      - name: The compiler
+        run: chmod +x "$SABLE"
 
       - name: Compare
         id: compare
         env:
-          SABLE: src/Sable.Driver/bin/Release/net11.0/sable
           SAMPLES: ${{ inputs.samples || '15' }}
         run: tools/bench/compare.py --samples "$SAMPLES" --shard "${{ matrix.shard }}/4" --require dotnet,rust,c,go --markdown benchmarks.md
 
@@ -88,7 +119,7 @@ jobs:
   report:
     name: Benchmarks report
     needs: compare
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && inputs.only != 'compiler' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -121,8 +152,12 @@ jobs:
   # implemented") reads the numbers.
   concurrency:
     name: Tasks against .NET, Go and Swift
+    needs: build
+    if: ${{ !cancelled() && inputs.only != 'compiler' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable
     steps:
       - uses: actions/checkout@v4
 
@@ -140,13 +175,17 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang
 
-      - name: Build the compiler
-        run: dotnet build src/Sable.Driver -c Release
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-Linux
+          path: compiler/target/release
+
+      - name: The compiler
+        run: chmod +x "$SABLE"
 
       - name: Compare
         id: compare
         env:
-          SABLE: src/Sable.Driver/bin/Release/net11.0/sable
           REQUIRE: dotnet,go
         run: tools/bench/concurrency.sh 2>&1 | tee concurrency.txt
 
@@ -167,3 +206,65 @@ jobs:
         with:
           name: concurrency
           path: concurrency.txt
+
+  # The compiler's own time and memory on each OS (tools/selfhost/baseline.py):
+  # its release build, as ci.yml tests it (.github/actions/build-port, #666),
+  # measured against the C# compiler's rows in
+  # benchmarks/selfhost/history.tsv (csharp-r2r, the C# as released until
+  # 0.9.3), the baseline it may not be slower or bigger than (#703,
+  # docs/selfhost.md). Its rows are the run's summary and its artifact, in
+  # history.tsv's columns (#707).
+  compiler:
+    name: The compiler's time and memory (${{ matrix.os }})
+    needs: build
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      PORT: compiler/target/release/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install clang and lld
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-${{ runner.os }}
+          path: compiler/target/release
+
+      - name: Measure the compiler
+        run: |
+          chmod +x "$PORT"
+          python -I tools/selfhost/baseline.py --compiler "$PORT" --name port-release --lsp --record 2>&1 | tee compiler.txt
+
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "### The compiler's time and memory on ${{ matrix.os }} (its release build)"
+            echo
+            echo '```'
+            cat compiler.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiler-${{ matrix.os }}
+          path: |
+            compiler.txt
+            benchmarks/selfhost/history.tsv

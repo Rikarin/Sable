@@ -1,0 +1,251 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Sendability.cs: which values may cross an isolation
+// boundary (into an actor, or out of one) without two tasks coming to share
+// something either could change (SYNTAX.md §19, docs/02 §2.7).
+//
+// 'Sendable' is met by what a type is made of: a value whose parts are all
+// Sendable, an actor, a class declared '@immutable'. A class otherwise is
+// shared mutable state; a closure may capture some; a reference or a region
+// is tied to where it was made. A type parameter is Sendable when it is
+// constrained to be.
+//
+// The C#'s HashSet<TypeSymbol> compares types by structure: here it is a
+// list searched with 'equals'.
+
+public struct Sendability {
+    /// True for the core's 'Sendable' protocol.
+    public static fn isSendableProtocol(_ type: TypeSymbol) -> Bool {
+        guard let named = type as? NamedTypeSymbol, named.name == "Sendable", named.typeKind == .Protocol,
+            let home = named.containingSymbol as? ModuleSymbol else {
+            return false
+        }
+
+        return home.name == "Sable.Core"
+    }
+
+    public static fn isSendable(_ type: TypeSymbol) -> Bool {
+        var seen: TypeSymbol[>..] = []
+        return Sendability.why(type, &seen) == none
+    }
+
+    /// Why a type is not Sendable (the part of it that is not), or none when
+    /// it is.
+    public static fn why(_ type: TypeSymbol, _ seen: inout TypeSymbol[>..]) -> String? {
+        if type is ErrorTypeSymbol {
+            return none
+        }
+
+        if type is FunctionTypeSymbol {
+            return "a closure may capture state that is not"
+        }
+
+        if type is ReferenceTypeSymbol {
+            return "a reference refers into storage where it was made"
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return Sendability.why(array.elementType, &seen)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return Sendability.why(optional.underlyingType, &seen)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            for element in tuple.elementTypes {
+                if let reason = Sendability.why(element, &seen) {
+                    return reason
+                }
+            }
+
+            return none
+        }
+
+        if let unionType = type as? StructuralUnionTypeSymbol {
+            for unionCase in unionType.cases {
+                if let reason = Sendability.why(unionCase, &seen) {
+                    return reason
+                }
+            }
+
+            return none
+        }
+
+        if let parameter = type as? TypeParameterSymbol {
+            for constraint in parameter.constraints {
+                if Sendability.isSendableProtocol(constraint) {
+                    return none
+                }
+
+                if !(constraint is TypeParameterSymbol) && Sendability.why(constraint, &seen) == none {
+                    return none
+                }
+            }
+
+            return "'\(parameter.name)' is not constrained to be Sendable"
+        }
+
+        if let existential = type as? ExistentialTypeSymbol {
+            if existential.metatypeOf != none {
+                return none
+            }
+
+            return Sendability.refinesSendable(existential.constraint) ? none : "'\(existential.constraint.toDisplayString())' does not refine Sendable"
+        }
+
+        if let opaque = type as? OpaqueTypeSymbol {
+            return Sendability.refinesSendable(opaque.constraint) ? none : "'\(opaque.constraint.toDisplayString())' does not refine Sendable"
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return Sendability.named(named, &seen)
+        }
+
+        return none
+    }
+
+    /// Why a type that declares ': Sendable' is not, naming the field or
+    /// case that holds what is not; none when it is.
+    ///
+    /// Crossing a boundary asks what a value is made of, never what its
+    /// type declares, so a wrong declaration is not unsafe by itself; but it
+    /// promises what is not true, and a reader, or a generic function
+    /// constrained 'T: Sendable', takes it at its word. Its type parameters
+    /// are its own here: 'struct Box<T>: Sendable' holding a 'T' needs
+    /// 'T: Sendable'.
+    public static fn whyNotAsDeclared(_ type: NamedTypeSymbol) -> String? {
+        if type.typeKind != .Struct && type.typeKind != .Union && type.typeKind != .Enum {
+            var fresh: TypeSymbol[>..] = []
+            guard let reason = Sendability.why(type, &fresh) else {
+                return none
+            }
+
+            return "'\(type.name)' cannot be Sendable: \(reason)"
+        }
+
+        // A type that holds itself, through an indirect case, is as Sendable
+        // as the rest of it.
+        var seen: TypeSymbol[>..] = [type]
+        for member in type.members {
+            if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed {
+                if let reason = Sendability.why(field.type, &seen) {
+                    return "'\(type.name)' cannot be Sendable: its field '\(field.name)' has type "
+                        + "'\(field.type.toDisplayString())', which is not Sendable: \(reason)"
+                }
+            } else if let unionCase = member as? UnionCaseSymbol {
+                for payload in unionCase.payload {
+                    if let reason = Sendability.why(payload.type, &seen) {
+                        return "'\(type.name)' cannot be Sendable: its case '\(unionCase.name)' carries "
+                            + "'\(payload.type.toDisplayString())', which is not Sendable: \(reason)"
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+
+    static fn named(_ type: NamedTypeSymbol, _ seen: inout TypeSymbol[>..]) -> String? {
+        if type.typeKind == .Actor {
+            return none
+        }
+
+        if type.typeKind == .Builtin {
+            return type.name == "Region" ? "a region's allocations are tied to the task that made it" : none
+        }
+
+        if type.typeKind == .Protocol {
+            return Sendability.refinesSendable(type) ? none : "'\(type.toDisplayString())' does not refine Sendable"
+        }
+
+        if type.typeKind == .Class {
+            if Sendability.has(type.originalDefinition, "immutable") || Sendability.has(type.originalDefinition, "MainActor") {
+                return none
+            }
+
+            return "'\(type.toDisplayString())' is a class, whose state is shared; make it '@immutable', '@MainActor', or an actor"
+        }
+
+        // A value: Sendable when what it holds is. A type that holds itself,
+        // through an indirect case, is as Sendable as the rest of it.
+        if seen.contains(where: { $0.equals(type) }) {
+            return none
+        }
+
+        seen.append(type)
+        let substitution = type.isConstructed ? TypeSubstitution.forType(type) : TypeSubstitution.empty
+        for member in type.originalDefinition.members {
+            var held: TypeSymbol[>..] = []
+            if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed {
+                held.append(field.type)
+            } else if let unionCase = member as? UnionCaseSymbol {
+                for payload in unionCase.payload {
+                    held.append(payload.type)
+                }
+            }
+
+            for part in held {
+                if let reason = Sendability.why(substitution.apply(part), &seen) {
+                    return "'\(type.toDisplayString())' holds '\(member.name)', and \(reason)"
+                }
+            }
+        }
+
+        // The core's generic values hold their arguments.
+        if type.isConstructed && type.originalDefinition.members.isEmpty {
+            for argument in type.typeArguments {
+                if let reason = Sendability.why(argument, &seen) {
+                    return reason
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// A protocol that is Sendable, or refines it.
+    public static fn refinesSendable(_ constraint: TypeSymbol) -> Bool {
+        var seen: TypeSymbol[>..] = []
+        return Sendability.refines(constraint, &seen)
+    }
+
+    static fn refines(_ constraint: TypeSymbol, _ seen: inout TypeSymbol[>..]) -> Bool {
+        if Sendability.isSendableProtocol(constraint) {
+            return true
+        }
+
+        if let composition = constraint as? CompositionTypeSymbol {
+            for part in composition.parts {
+                if Sendability.refines(part, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        guard let proto = constraint as? NamedTypeSymbol, proto.typeKind == .Protocol, !seen.contains(where: { $0.equals(proto) }) else {
+            return false
+        }
+
+        seen.append(proto)
+        for baseType in proto.baseTypes {
+            if Sendability.refines(baseType, &seen) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// A class declared '@immutable' has no state to race on; one declared
+    /// '@MainActor' keeps its state where only the main actor reaches it.
+    static fn has(_ type: NamedTypeSymbol, _ attribute: String) -> Bool {
+        guard type.typeKind == .Class, type.isDeclared, let found = type.originalDefinition.attribute(attribute) else {
+            return false
+        }
+
+        return !found.fromExtension
+    }
+}

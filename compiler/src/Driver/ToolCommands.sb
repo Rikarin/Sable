@@ -1,0 +1,219 @@
+module Main
+
+// src/Sable.Driver/Program.cs: what it does before a command runs ('sable
+// --version', 'sable --help', 'sable help <command>', 'sable <command>
+// --help', an unknown command), and the commands of the source tools that
+// are ported: 'sable fmt' (FmtCommand.sb), 'sable explain'
+// (ExplainCommand.sb), 'sable completions' (CompletionsCommand.sb),
+// 'sable doc' (Docs/DocCommand.sb), 'sable lint' and 'sable fix'
+// (LintCommand.sb) and 'sable diag' (DiagCommand.sb).
+//
+// The global options are taken first (GlobalOptions.sb, in main.sb), and
+// what they change about the output is put in place once the command is
+// known (GlobalOptions.install, ConsoleOutput.sb).
+
+import Compiler.CodeGen
+import Sable.Concurrency
+import Sable.IO
+
+/// Lines written as the C#'s Console.WriteLine writes them: each ended by
+/// the system's line ending, '\r\n' on Windows. What goes through here is
+/// what the C# writes to Console.Out and Console.Error, which the global
+/// options may have put a writer in front of (ConsoleOutput.sb).
+struct Lines {
+    /// What colours or turns into JSON what goes to standard error, when
+    /// the options ask for it; held while standard error is written, as the
+    /// C#'s Console.Error is synchronised.
+    static let errors: Mutex<LineWriter?> = Mutex(none)
+
+    /// What turns the diagnostics among standard output into JSON; held
+    /// while standard output is written, as the C#'s Console.Out is
+    /// synchronised.
+    static let output: Mutex<LineWriter?> = Mutex(none)
+
+    /// A line to standard output.
+    static fn out(_ text: String) {
+        Lines.write(text + Platform.newline)
+    }
+
+    /// A line to standard error.
+    static fn error(_ text: String) {
+        Lines.writeError(text + Platform.newline)
+    }
+
+    /// Text to standard output as it is.
+    static fn write(_ text: String) {
+        Lines.output.withLock({ held in
+            if let writer = held {
+                writer.write(text)
+                return
+            }
+
+            var stdout = StandardOutput()
+            stdout.write(text)
+        })
+    }
+
+    /// Text to standard error as it is: its warnings counted first, for
+    /// '--deny-warnings' (WarningCounter).
+    static fn writeError(_ text: String) {
+        Lines.errors.withLock({ held in
+            WarningCounter.see(text)
+            if let writer = held {
+                writer.write(text)
+                return
+            }
+
+            var errors = StandardError()
+            errors.write(text)
+        })
+    }
+}
+
+struct ToolCommands {
+    /// What Program.cs answers before a command runs, and the commands of
+    /// the source tools; none for the rest, which main.sb runs.
+    static fn dispatch(_ arguments: String[:]) -> Int? {
+        if arguments.count >= 1 && (arguments[0] == "-V" || arguments[0] == "--version") {
+            // TODO(#496): the C# says the commit it was built from
+            // (Toolchains.RunningBuild); the port knows no commit, and says
+            // its identity instead (gap 2 of docs/selfhost.md).
+            let identity = CompilerIdentity.current.utf8Bytes()
+            let build = String.fromUtf8Lossy(identity[0..<(identity.count < 12 ? identity.count : 12)])
+            Lines.out("sable \(CompilerIdentity.version) (\(build))")
+            return 0
+        }
+
+        if arguments.isEmpty || arguments[0] == "-h" || arguments[0] == "--help" || (arguments.count == 1 && arguments[0] == "help") {
+            let help = ToolCommands.help()
+            if arguments.isEmpty {
+                Lines.error(help)
+                return 2
+            }
+
+            Lines.out(help)
+            return 0
+        }
+
+        // 'sable help build' is 'sable build --help'.
+        if arguments.count == 2 && arguments[0] == "help" {
+            guard let helped = Commands.find(arguments[1]) else {
+                Lines.error("sable: no command '\(arguments[1])'; 'sable --help' lists them")
+                return 2
+            }
+
+            Lines.out(helped.usage)
+            return 0
+        }
+
+        // 'interpret' is the port's own: the C# has no such command.
+        guard let command = Commands.find(arguments[0]) else {
+            if arguments[0] == "interpret" {
+                return none
+            }
+
+            Lines.error("sable: no command '\(arguments[0])'; 'sable --help' lists them")
+            return 2
+        }
+
+        if arguments.count > 1 && (arguments[1] == "-h" || arguments[1] == "--help") {
+            Lines.out(command.usage)
+            return 0
+        }
+
+        // A workspace that pins another toolchain is built by that one
+        // (docs/05 §5.1): every command but 'toolchain' is handed to it,
+        // with the global options as they were given.
+        if command.name != "toolchain", let code = Toolchains.redirect(Environment.arguments()) {
+            return code
+        }
+
+        // What the options change about the output, from here on.
+        GlobalOptions.install()
+
+        var rest: String[>..] = []
+        for i in 1..<arguments.count {
+            rest.append(arguments[i])
+        }
+
+        if command.name == "fmt" {
+            return FmtCommand.run(rest)
+        }
+
+        if command.name == "explain" {
+            return ExplainCommand.run(rest)
+        }
+
+        if command.name == "completions" {
+            return CompletionsCommand.run(rest)
+        }
+
+        if command.name == "doc" {
+            return DocCommand.run(rest)
+        }
+
+        if command.name == "tree" {
+            return PackageTree.run(rest)
+        }
+
+        if let code = NetworkCommands.dispatch(command.name, rest) {
+            return code
+        }
+
+        if command.name == "lint" {
+            return LintCommand.run(rest)
+        }
+
+        if command.name == "fix" {
+            return FixCommand.run(rest)
+        }
+
+        if command.name == "diag" {
+            return DiagCommand.run(rest)
+        }
+
+        return none
+    }
+
+    /// 'sable --help': the commands, each with its line, then the options
+    /// every command takes. Written as one line.
+    static fn help() -> String {
+        var text = "usage: sable [options] <command> [arguments]" + Platform.newline + Platform.newline
+        for command in Commands.all {
+            var name = command.name
+            while name.utf8Count < 12 {
+                name += " "
+            }
+
+            text += "  \(name) \(command.summary)" + Platform.newline
+        }
+
+        text += Platform.newline
+        text += ToolCommands.globalOptions + Platform.newline
+        text += "'sable help <command>' or 'sable <command> --help' shows a command's arguments."
+        return text
+    }
+
+    /// GlobalOptions.Help.
+    static let globalOptions: String = """
+        Options every command takes, before or after its name:
+
+          -q, --quiet                 say only what went wrong: no "Compiling …" lines
+          -v, --verbose               also print the commands run (clang, the linker)
+          --color <auto|always|never> colour the output (default: auto, which NO_COLOR turns off)
+          --message-format <human|json>
+                                      json: each diagnostic as one JSON object a line, on standard output
+          -j, --jobs <n>              run at most n jobs at once (default: one a core)
+          --offline                   never reach the registry: use the cache and vendor/ only
+          -V, --version               print the toolchain's version
+        """
+
+    /// Command.BadUsage: the usage to standard error, and 2.
+    static fn badUsage(_ name: String) -> Int {
+        if let command = Commands.find(name) {
+            Lines.error(command.usage)
+        }
+
+        return 2
+    }
+}

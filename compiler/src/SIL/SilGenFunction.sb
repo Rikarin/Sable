@@ -1,0 +1,445 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.cs:3745-3755 and 4966-5078: what a closure's code
+// knows of its context, and FunctionLowering, which lowers one function's
+// body. Its fields are all here, each where the C# has it said beside it,
+// those of the C#'s other parts included (SilGen.Generators.cs,
+// .Unspecialised.cs, .Inline.cs, .Opening.cs, .Slices.cs, .Tasks.cs,
+// .YieldingModify.cs): an extension holds none. Its methods are in
+// SilGenLower*.sb, by the C#'s sections, as 'extension FunctionLowering'.
+//
+// The C#'s 'Generator' and 'Bridged' properties are 'generatorState' and
+// 'bridged' ('generator' is the SilGen). A capture's key, a symbol or the
+// string "self", is a CaptureKey. A scope's cleanups, objects of four kinds
+// in the C#, are ScopeCleanup.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What a captured value is filed under in a closure's context: the
+/// symbol captured, or 'self'.
+public union CaptureKey: Hashable {
+    Of(Symbol)
+    SelfKey
+
+    public operator == (lhs: CaptureKey, rhs: CaptureKey) -> Bool {
+        if case .Of(let left) = lhs, case .Of(let right) = rhs {
+            return left === right
+        }
+
+        if case .SelfKey = lhs, case .SelfKey = rhs {
+            return true
+        }
+
+        return false
+    }
+
+    public fn hash(into hasher: inout Hasher) {
+        if case .Of(let symbol) = self {
+            hasher.combine(symbol.serial)
+        } else {
+            hasher.combine(-1)
+        }
+    }
+}
+
+/// One thing a closure captured: where in its context it is, whether that
+/// is a box, and whether it holds an object without keeping it — '[weak
+/// x]', '[unowned self]'.
+public final class Capture {
+    public let key: CaptureKey
+    public let type: TypeSymbol
+    public let field: Int
+    public let boxed: Bool
+    public let initializer: BoundExpression?
+    public let kind: CaptureKind
+
+    public init(_ key: CaptureKey, _ type: TypeSymbol, _ field: Int, _ boxed: Bool, _ initializer: BoundExpression?, _ kind: CaptureKind = .Default) {
+        self.key = key
+        self.type = type
+        self.field = field
+        self.boxed = boxed
+        self.initializer = initializer
+        self.kind = kind
+    }
+}
+
+/// What a closure's code knows of its context: its class, and where each
+/// capture is in it.
+public final class ClosureInfo {
+    public let context: ClassType?
+    public let captures: Dictionary<CaptureKey, Capture>
+
+    /// In a closure compiled with unspecialised code (#297), what it
+    /// captured of a type parameter's type: each in an array of one in its
+    /// context, sized at run time, and copied where its code starts into a
+    /// slot of its own, which reads of it find.
+    public var indirect: (capture: Capture, type: SilType)[>..] = []
+
+    public init(_ context: ClassType?, _ captures: Dictionary<CaptureKey, Capture>) {
+        self.context = context
+        self.captures = captures
+    }
+}
+
+/// What lowering a generator's body as its resume function needs to know
+/// (src/Sable.SIL/SilGen.Generators.cs:435): where its state is — the
+/// iterator, or its frame object — whose fields the slots become; the index
+/// of its resume state; and what the body gives each time: an element, or
+/// none at the end.
+public final class GeneratorState {
+    public let storage: NominalType
+    public let state: Int
+    public let result: EnumType
+
+    /// Each yield's place to resume at, by its state: 1 for the first.
+    public var resumes: SilBlock[>..] = []
+
+    /// For a frame object, each yield's way out: the body left from there,
+    /// its defers run.
+    public var leaves: SilBlock[>..] = []
+
+    public init(_ storage: NominalType, _ state: Int, _ result: EnumType) {
+        self.storage = storage
+        self.state = state
+        self.result = result
+    }
+
+    public var boxed: Bool => storage is ClassType
+
+    public var fields: (name: String, type: SilType)[>..] {
+        get {
+            if let box = storage as? ClassType {
+                return box.fields
+            }
+
+            return (storage as! StructType).fields
+        }
+    }
+}
+
+/// How a function generic code calls is given what it gets
+/// (src/Sable.SIL/SilGen.Unspecialised.cs:3038): 'self' opaque, the
+/// parameters given opaque, the result written where the caller says; for a
+/// describer, the one parameter to write out as a string; for a getter, the
+/// expression it returns, and whether it takes its symbol's parameters at
+/// all.
+public final class Bridge {
+    public let opaqueSelfValue: Bool
+    public let opaqueParameters: Set<ParameterSymbol>
+    public let opaqueResult: Bool
+    public let describes: SyntaxNode?
+    public let debug: Bool
+    public var returns: BoundExpression? = none
+    public var takesNoParameters: Bool = false
+
+    /// The type the function is for: what Self is.
+    public var selfType: TypeSymbol? = none
+
+    public init(_ opaqueSelfValue: Bool, _ opaqueParameters: Set<ParameterSymbol>, _ opaqueResult: Bool, describes: SyntaxNode? = none, debug: Bool = false) {
+        self.opaqueSelfValue = opaqueSelfValue
+        self.opaqueParameters = opaqueParameters
+        self.opaqueResult = opaqueResult
+        self.describes = describes
+        self.debug = debug
+    }
+}
+
+/// Marks an expression whose value is '()': something to have done,
+/// nothing to use.
+final class UnitValue: SilValue {
+    static let instance = UnitValue()
+
+    override init() {
+        super.init()
+    }
+
+    public override var type: SilType => SilType.unit
+}
+
+/// A loop, or a 'switch': a 'break' leaves either, but a 'continue' passes
+/// a switch, whose continue block is none.
+struct LoweringLoop {
+    let label: String?
+    let breakBlock: SilBlock
+    let continueBlock: SilBlock?
+    let scopes: Int
+    let temporaries: Int
+}
+
+/// The case a 'fallthrough' goes on to, and the defer scopes and
+/// temporaries open where it began.
+struct LoweringFallthrough {
+    let target: SilBlock
+    let scopes: Int
+    let temporaries: Int
+}
+
+/// Where an error goes: a block taking it, and how many defer scopes and
+/// temporaries were open there.
+struct LoweringHandler {
+    let block: SilBlock
+    let type: SilType
+    let scopes: Int
+    let temporaries: Int
+}
+
+/// What leaving a scope does, last first (src/Sable.SIL/SilGen.cs:6066):
+/// runs a deferred body, destroys a local's slot, ends an 'async let'
+/// (SilGen.Tasks.cs:500, AsyncLetEnd), or gives a region block's frame back
+/// to its region (SilGen.cs:6100, RegionPop).
+union ScopeCleanup {
+    Deferred(BoundStatement)
+    Slot(AllocStackInst)
+    AsyncLetEnd(AllocStackInst)
+    RegionPop(AllocStackInst)
+}
+
+/// A type parameter's witness table for a protocol, in unspecialised code.
+struct GenericTableKey: Hashable {
+    let parameter: TypeParameterSymbol
+    let protocolType: NamedTypeSymbol
+
+    init(_ parameter: TypeParameterSymbol, _ protocolType: NamedTypeSymbol) {
+        self.parameter = parameter
+        self.protocolType = protocolType
+    }
+
+    operator == (lhs: GenericTableKey, rhs: GenericTableKey) -> Bool {
+        return lhs.parameter === rhs.parameter && lhs.protocolType === rhs.protocolType
+    }
+
+    fn hash(into hasher: inout Hasher) {
+        hasher.combine(parameter.serial)
+        hasher.combine(protocolType.serial)
+    }
+}
+
+/// Lowers one function's body (src/Sable.SIL/SilGen.cs:4979).
+final class FunctionLowering {
+    unowned let generator: SilGen
+    let symbol: FunctionSymbol
+    let function: SilFunction
+    let source: SourceLines
+    var substitution: TypeSubstitution
+    let closure: ClosureInfo?
+
+    init(_ generator: SilGen, _ symbol: FunctionSymbol, _ function: SilFunction, _ source: SourceLines, _ substitution: TypeSubstitution, _ closure: ClosureInfo? = none) {
+        self.generator = generator
+        self.symbol = symbol
+        self.function = function
+        self.source = source
+        self.substitution = substitution
+        self.closure = closure
+    }
+
+    // ---- SilGen.cs ----------------------------------------------------------
+
+    /// In a closure's code, its context, as the class it is.
+    var context: SilValue? = none
+
+    /// This function's locals that closures capture by reference, each kept
+    /// in a box.
+    var boxed: Set<LocalSymbol> = Set<LocalSymbol>()
+
+    var parameters: Dictionary<ParameterSymbol, SilValue> = [:]
+    var slots: Dictionary<LocalSymbol, AllocStackInst> = [:]
+    var allocations: AllocStackInst[>..] = []
+    var loops: LoweringLoop[>..] = []
+    var handlers: LoweringHandler[>..] = []
+
+    /// For each 'switch' case being lowered, innermost last: where its
+    /// 'fallthrough' goes.
+    var fallthroughs: LoweringFallthrough?[>..] = []
+
+    /// The cleanups of each open scope, innermost last.
+    ///
+    /// A scope's cleanups are its deferred bodies and its locals' slots, in
+    /// the order they appeared; leaving the scope runs them last first — so
+    /// a local dies at the end of the block that declared it, after any
+    /// 'defer' written below it.
+    var scopes: ScopeCleanup[>..][>..] = []
+
+    /// Owned values an expression holds while it evaluates the rest of
+    /// itself: what a 'throw' or 'return' from inside it must destroy on the
+    /// way out.
+    var temporaries: SilValue[>..] = []
+
+    var selfValue: SilValue? = none
+    var selfAddress: SilValue? = none
+
+    /// True in the half of a class's initialiser that is given the object
+    /// to initialise.
+    var initializing: Bool = false
+
+    var current: SilBlock? = none
+
+    /// The source position instructions emitted now belong to.
+    var location: SilLocation? = none
+
+    /// The lexical scope being lowered: 0 for the function's own, else one
+    /// of its 'SilFunction.scopes'.
+    var scope: Int = 0
+
+    /// The function's body, whose scope is the function's own.
+    var body: BoundBlock? = none
+
+    /// The function's entry block, made as its body is lowered.
+    var entry: SilBlock? = none
+
+    /// True when the body could not be lowered: the function is a stub.
+    var failed: Bool = false
+
+    var throwBlock: SilBlock? = none
+
+    /// A parameter kept in a slot of its own (SilGen.cs:5503).
+    var spilled: Dictionary<ParameterSymbol, AllocStackInst> = [:]
+
+    /// The arguments of the parameters spilled whose value the slot took.
+    var spilledArguments: Set<SilArgument> = Set<SilArgument>()
+
+    /// An inout parameter a closure captures: its box, and the caller's
+    /// storage it is copied back out to.
+    var parameterBoxes: Dictionary<ParameterSymbol, (box: SilValue, original: SilValue)> = [:]
+
+    /// Self in a box the closures share, and the caller's storage it goes
+    /// back to (SilGen.cs:5534).
+    var selfBox: SilValue? = none
+    var selfOriginal: SilValue? = none
+
+    /// What each borrow of a load was borrowed out of (SilGen.cs:5625).
+    var borrowedOutOf: Dictionary<LoadBorrowInst, SilValue> = [:]
+
+    /// What a lent value was lent from (SilGen.cs:5698).
+    var lentFrom: Dictionary<SilValue, SilValue> = [:]
+
+    /// Regions lent to a 'region frame = pool' block, by the frame's name:
+    /// not to be used directly inside it.
+    var lent: Dictionary<Symbol, String> = [:]
+
+    /// Slots a reference to which has been taken (SilGen.cs:6147).
+    var referred: Set<AllocStackInst> = Set<AllocStackInst>()
+
+    /// Slots a scope ends (SilGen.cs:6163).
+    var scoped: Set<AllocStackInst> = Set<AllocStackInst>()
+
+    var returnBlock: SilBlock? = none
+
+    /// Local functions, by the symbol of their value (SilGen.cs:8489).
+    var localFunctions: Dictionary<FunctionSymbol, LocalSymbol> = [:]
+
+    /// Expressions already evaluated, by the node (SilGen.cs:8605).
+    var evaluated: Dictionary<BoundExpression, SilValue> = [:]
+
+    /// How deep in a modification lowering is (SilGen.cs:9389).
+    var modifying: Int = 0
+
+    /// Where expressions written in place are (SilGen.cs:9403).
+    var placed: Dictionary<BoundExpression, SilValue> = [:]
+
+    // ---- SilGen.Generators.cs ----------------------------------------------
+
+    /// Set when this is a generator's body, lowered as its resume function.
+    var generatorState: GeneratorState? = none
+
+    /// In a generator's body, where its state is: the iterator's address, or
+    /// its frame object.
+    var iterator: SilValue? = none
+
+    /// For a frame object, true when the body is to be left from where it
+    /// stopped, not gone on with.
+    var leave: SilValue? = none
+
+    // ---- SilGen.Inline.cs --------------------------------------------------
+
+    var views: Set<LocalSymbol> = Set<LocalSymbol>()
+
+    // ---- SilGen.Opening.cs -------------------------------------------------
+
+    var openingCall: BoundCall? = none
+
+    // ---- SilGen.Slices.cs --------------------------------------------------
+
+    var lendAsCallBegins: Bool = false
+
+    // ---- SilGen.Tasks.cs ---------------------------------------------------
+
+    var asyncLets: Dictionary<LocalSymbol, AllocStackInst> = [:]
+
+    // ---- SilGen.YieldingModify.cs ------------------------------------------
+
+    /// In the closure a call through a yielding 'modify' is given: what
+    /// each node of the caller's assignment stands for here — the
+    /// subscript's access, its parameter; an operand evaluated before the
+    /// call, what the context holds of it.
+    var standIns: Dictionary<BoundExpression, BoundExpression>? = none
+
+    // ---- SilGen.Unspecialised.cs -------------------------------------------
+
+    /// For a function generic code calls, what arrives as a type
+    /// parameter's value.
+    var bridged: Bridge? = none
+
+    /// In unspecialised code, each type parameter's metadata, as the
+    /// function is given it.
+    var genericMetadata: Dictionary<TypeParameterSymbol, SilValue> = [:]
+
+    /// In unspecialised code, the witness tables it is given, by type
+    /// parameter and protocol.
+    var genericTables: Dictionary<GenericTableKey, SilValue> = [:]
+
+    /// Where a function whose result is a type parameter's value writes it:
+    /// the address its caller passes.
+    var indirectResult: SilArgument? = none
+
+    /// Where a bridged function writes an error of an associated type
+    /// before it throws the address.
+    var errorOut: SilArgument? = none
+
+    var bridgeSelf: SilArgument? = none
+    var bridgeParameters: (parameter: ParameterSymbol, value: SilArgument)[>..] = []
+
+    // ---- SilGen.cs:4997-5076 -------------------------------------------------
+
+    var core: CoreTypes => generator.core
+
+    /// A type as this instance sees it: its type parameters replaced by
+    /// what they stand for.
+    ///
+    /// Inside a generic type, 'self' has the type's own definition as its
+    /// type, which names no arguments; this instance supplies them.
+    fn sub(_ type: TypeSymbol) -> TypeSymbol {
+        // In a protocol's default implementation, the protocol is Self.
+        if let named = type as? NamedTypeSymbol, named.typeKind == .Protocol, let selfParameter = named.selfTypeParameter, let concrete = substitution.lookup(selfParameter) {
+            return concrete
+        }
+
+        if let definition = type as? NamedTypeSymbol, definition.isGenericDefinition, definition.typeParameters.allSatisfy({ substitution.lookup($0) != none }) {
+            var arguments: TypeSymbol[>..] = []
+            for parameter in definition.typeParameters {
+                if let argument = substitution.lookup(parameter) {
+                    arguments.append(argument)
+                }
+            }
+
+            return definition.construct(arguments)
+        }
+
+        return SilGen.substitute(substitution, type)
+    }
+
+    fn lowerType(_ type: TypeSymbol) -> SilType? => generator.lower(sub(type))
+
+    fn locate(_ syntax: SyntaxNode) {
+        // A default argument is the callee's file's syntax: its span is
+        // nothing of this function's file, whose place it keeps.
+        if let tree = generator.compilation.treeOf(syntax), generator.textOf(tree) !== source {
+            return
+        }
+
+        let position = source.linePosition(syntax.span.start)
+        location = SilLocation(position.line, position.column, scope: scope)
+    }
+}

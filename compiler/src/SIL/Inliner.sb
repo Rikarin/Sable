@@ -1,0 +1,823 @@
+module Compiler.SIL
+
+// src/Sable.SIL/Inliner.cs: the inliner, and what the passes that copy
+// code for it ask of it (wouldInline, inlinesClosure, cost, loops).
+//
+// The C#'s private 'Run(function, references)' is 'runFunction' here, as
+// the pass's own 'run(_ function:)' takes one argument; its local
+// 'Callees' is 'callees'. BottomUp's stack of enumerators is a stack of
+// each function's callees and how far through them it is.
+//
+// Every table here is only asked what it holds (references counted, the
+// warm and cold blocks, what was seen), never gone through, but for the
+// callees, which are a list in the order their references are written.
+
+import Sable.Collections
+
+/// Inlines calls to small functions: the callee's body, copied into the
+/// caller in place of the 'apply'.
+///
+/// LLVM inlines too, but late: what SIL's own passes see is a call, across
+/// which they assume the worst — that it may write any object, or keep
+/// what it is given. A getter's 'load [copy]', inlined, is a copy the
+/// caller destroys, which BorrowLoads turns into a borrow; an initialiser
+/// inlined is an object PromoteToStack can see does not escape.
+///
+/// The callee's parameters become the call's arguments: an owned one was
+/// consumed by the call and is now consumed by the body; a borrowed one
+/// stays the caller's, borrowed for longer. Each 'return' becomes a branch
+/// to the rest of the caller's block, which takes the result; a call that
+/// can throw, a 'try_apply', has its callee's 'return' branch to its normal
+/// block and each 'throw' to its error block.
+///
+/// What is inlined is decided by a cost: each instruction of the callee
+/// costs one, but for what only names or reshapes a value and is gone in
+/// machine code — a literal, a field extracted, a cast, a borrow's start
+/// and end, a slot, a branch — which costs nothing, and a call, which
+/// costs 'callCost' more. So do a stack slot's trivial stores and loads: a
+/// struct built field by field and read whole, which LLVM keeps in
+/// registers. A callee costing up to 'threshold' is inlined; one named
+/// nowhere else, up to 'singleCallerThreshold', since its body is then
+/// moved rather than copied; and each literal argument the callee branches
+/// on adds 'constantBonus', since the branch it decides folds away with
+/// what it skips. Given a closure it calls only on a path that never comes
+/// back, as 'precondition' its message, the callee's blocks on that path
+/// cost nothing: inlined, the closure is made only there. A callee with a
+/// loop is not inlined — but an iterator adaptor's 'next()', a lazy
+/// filter's, whose loop is its caller's loop's way through the iterator it
+/// holds — nor one that never returns, which is cold and whose frame a
+/// trap's backtrace shows, nor, into a loop, one that allocates something
+/// it does not return: in its own frame that can be on the stack, but in
+/// the caller's loop only if it is gone before the loop comes round, which
+/// the callee's blocks may not let it be. What it returns has left its
+/// frame anyway, so an initialiser is inlined, and the caller may then keep
+/// the object in its frame.
+///
+/// Callees are inlined into their callers bottom up, so a small function
+/// is inlined with what it has inlined already; a recursive call stays a
+/// call, and a function that calls itself is not inlined into its other
+/// callers either. The copied instructions take the call's source position,
+/// which every later pass goes by, and carry their own in the callee beside
+/// it (SilLocation.inlined), for the debugger's inlined frame; the callee's
+/// variables lose their names.
+public final class Inliner: SilPass {
+    /// The most a callee may cost to be inlined everywhere it is called.
+    public static let threshold: Int = 24
+
+    /// The most a callee named in one place alone may cost.
+    public static let singleCallerThreshold: Int = 3 * Inliner.threshold
+
+    /// What a literal argument the callee branches on adds to what it may cost.
+    public static let constantBonus: Int = 8
+
+    /// What a call costs beyond an instruction's one.
+    public static let callCost: Int = 4
+
+    public init() { }
+
+    public var name: String => "inline"
+
+    public fn runModule(_ silModule: SilModule) {
+        let references = Inliner.references(silModule)
+        for function in Inliner.bottomUp(silModule) {
+            Inliner.runFunction(function, references)
+        }
+    }
+
+    public fn run(_ function: SilFunction) {
+        Inliner.runFunction(function, none)
+    }
+
+    static fn runFunction(_ function: SilFunction, _ references: Dictionary<String, Int>?) {
+        guard let silModule = function.owningModule else {
+            return
+        }
+
+        // The calls the function makes now: what is copied in is not looked at again.
+        let calls = Inliner.calls(function, silModule, { _ in true }, references)
+        for (call, callee) in calls {
+            Inliner.inline(function, call, callee)
+        }
+
+        if calls.isEmpty {
+            return
+        }
+
+        // What follows a call to a function that never returns — one that
+        // only traps — is not reached.
+        function.removeUnreachableBlocks()
+
+        // A call through an existential's witness table, or of a closure,
+        // whose value the callees made here is now a call of what they
+        // made: called directly, and inlined as any call is. A witness is
+        // named by its table too, so never as a single caller's.
+        for _ in 0..<2 {
+            var before = Set<SilValue>()
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if instruction is FunctionRefInst {
+                        _ = before.insert(instruction)
+                    }
+                }
+            }
+
+            // Both, as the C#'s '|' does.
+            let witnesses = Simplify.directWitnesses(function)
+            let direct = Simplify.directCalls(function)
+            if !(witnesses || direct) {
+                return
+            }
+
+            let made = Inliner.calls(function, silModule, { reference in !before.contains(reference) }, none)
+            for (call, callee) in made {
+                Inliner.inline(function, call, callee)
+            }
+
+            if made.isEmpty {
+                return
+            }
+
+            function.removeUnreachableBlocks()
+        }
+    }
+
+    /// The calls of the function to inline, of those whose callee's
+    /// reference is one 'named' takes.
+    static fn calls(_ function: SilFunction, _ silModule: SilModule, _ named: (FunctionRefInst) -> Bool, _ references: Dictionary<String, Int>?) -> (call: SilInstruction, callee: SilFunction)[>..] {
+        var found: (call: SilInstruction, callee: SilFunction)[>..] = []
+        for block in function.blocks {
+            for call in block.instructions {
+                if !(call is ApplyInst) && !(call is TryApplyInst) {
+                    continue
+                }
+
+                guard let reference = call.operands[0] as? FunctionRefInst, named(reference), let callee = silModule.find(reference.function) else {
+                    continue
+                }
+
+                if Inliner.inlinable(callee, function, call, references) {
+                    found.append((call: call, callee: callee))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// Whether to inline a call. '@inline(never)' says never;
+    /// '@inline(always)' says whatever the callee's size or loops — but not
+    /// when it calls itself, which no inliner can. Otherwise the callee's
+    /// cost decides.
+    static fn inlinable(_ callee: SilFunction, _ caller: SilFunction, _ call: SilInstruction, _ references: Dictionary<String, Int>?) -> Bool {
+        if callee === caller || callee.inline == .Never || callee.vectorised || callee.blocks.isEmpty || callee.isUnspecialised && !Inliner.concreteWitness(callee) {
+            return false
+        }
+
+        if callee.inline == .Always {
+            return true
+        }
+
+        // A callee that calls itself saves one frame of many, inlined; and
+        // what it borrows from its parameters, the copy in the caller copies.
+        if Inliner.callsItself(callee) {
+            return false
+        }
+
+        // A callee that never comes back — one that only traps — is cold:
+        // a call to it keeps its frame in the trap's backtrace.
+        if !callee.blocks.contains(where: { $0.terminator is ReturnInst || $0.terminator is ThrowInst }) {
+            return false
+        }
+
+        // What a callee allocates for itself stays in its frame, on the
+        // stack, where it does not escape; inlined into a loop, it may be
+        // made on the heap each time round, as an allocation in a loop is
+        // promoted only when it is gone within its block.
+        if Inliner.allocatesForItself(callee) && Inliner.inLoop(call.block!) {
+            return false
+        }
+
+        var budget = Inliner.threshold
+        if let counted = references, (counted[callee.name] ?? 0) == 1 {
+            budget = Inliner.singleCallerThreshold
+        }
+
+        budget += Inliner.constantBonus * Inliner.decidingConstants(callee, call)
+        return Inliner.cost(callee, budget, Inliner.calledOnlyCold(callee, call)) <= budget && (!Inliner.loops(callee) || Inliner.adaptor(callee))
+    }
+
+    /// The callee's blocks that never come back — from which no 'return' or
+    /// 'throw' is reached, as a failed 'precondition''s, which traps — when
+    /// the call gives it a closure made for the call that it calls only
+    /// there; none otherwise. Such a call, kept a call, makes the closure's
+    /// context and destroys it every time, the condition holding or not;
+    /// inlined, the closure is made only where it is called
+    /// (InlineClosures), on the cold path. So those blocks do not count in
+    /// what the callee costs: the call is what makes the hot path dear, not
+    /// them.
+    static fn calledOnlyCold(_ callee: SilFunction, _ call: SilInstruction) -> Set<SilBlock>? {
+        var cold: Set<SilBlock>? = none
+        let parameters = callee.entry.arguments
+        var i = 0
+        while i < parameters.count && i + 1 < call.operands.count {
+            if !(call.operands[i + 1] is PartialApplyInst) {
+                i += 1
+                continue
+            }
+
+            if cold == none {
+                cold = Inliner.coldBlocks(callee)
+            }
+
+            let coldBlocks = cold!
+            let parameter = parameters[i] as SilValue
+            var called = false
+            var onlyCold = true
+            for block in callee.blocks {
+                if !onlyCold {
+                    break
+                }
+
+                for instruction in block.instructions {
+                    if !instruction.operands.contains(where: { $0 === parameter }) {
+                        continue
+                    }
+
+                    if let apply = instruction as? ApplyInst, apply.callee === parameter, coldBlocks.contains(instruction.block!),
+                        !apply.arguments.contains(where: { $0 === parameter }) {
+                        called = true
+                    } else {
+                        onlyCold = false
+                        break
+                    }
+                }
+            }
+
+            if called && onlyCold {
+                return cold
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    /// The function's blocks from which no 'return' or 'throw' is reached.
+    static fn coldBlocks(_ function: SilFunction) -> Set<SilBlock> {
+        var predecessors = Dictionary<SilBlock, SilBlock[>..]>()
+        for block in function.blocks {
+            for next in block.successors {
+                predecessors[next, default: []].append(block)
+            }
+        }
+
+        var warm = Set<SilBlock>()
+        var pending: SilBlock[>..] = []
+        for block in function.blocks {
+            if block.terminator is ReturnInst || block.terminator is ThrowInst {
+                pending.append(block)
+            }
+        }
+
+        while !pending.isEmpty {
+            let block = pending.removeLast()
+            if warm.insert(block) {
+                for previous in predecessors[block] ?? [] {
+                    pending.append(previous)
+                }
+            }
+        }
+
+        var cold = Set<SilBlock>()
+        for block in function.blocks {
+            if !warm.contains(block) {
+                _ = cold.insert(block)
+            }
+        }
+
+        return cold
+    }
+
+    /// Whether a function is an iterator adaptor's 'next()': of an iterator
+    /// that holds another, as a filter's does, whose loop pulls from the
+    /// other until an element will do. Its loop is the caller's loop's,
+    /// which, inlined, can go through the other's elements as one loop (an
+    /// array's, counted).
+    static fn adaptor(_ function: SilFunction) -> Bool {
+        guard !function.type.parameters.isEmpty, let address = function.type.parameters[0] as? AddressType, let iterator = address.pointee as? StructType else {
+            return false
+        }
+
+        return iterator.conformances.contains("Sable.Core.Iterator")
+            && iterator.fields.contains(where: { field in
+                if let held = field.type as? StructType {
+                    return held.conformances.contains("Sable.Core.Iterator")
+                }
+
+                return false
+            })
+    }
+
+    /// Whether the function is a witness of a type the program knows,
+    /// generic only in how it is called: what it is given opaque it only
+    /// asks the address of, as the known type's, and nothing else it does
+    /// needs the metadata it is given. Inlined where the existential was
+    /// made, the box it is given is projected to the payload, read there.
+    static fn concreteWitness(_ function: SilFunction) -> Bool {
+        if !function.name.hasPrefix("$generic$witness$") {
+            return false
+        }
+
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let address = instruction as? BuiltinInst, address.name == "opaque_address", address.operands.count == 1, address.operands[0] is SilArgument,
+                    !SilType.mentionsOpaque(address.type) {
+                    continue
+                }
+
+                if instruction.hasResult && SilType.mentionsOpaque(instruction.type)
+                    || instruction.operands.contains(where: { SilType.mentionsOpaque($0.type) || $0.type == SilType.metadata }) {
+                    return false
+                }
+            }
+        }
+
+        var i = 1
+        while i < function.blocks.count {
+            for argument in function.blocks[i].arguments {
+                if SilType.mentionsOpaque(argument.type) {
+                    return false
+                }
+            }
+
+            i += 1
+        }
+
+        return true
+    }
+
+    static fn callsItself(_ function: SilFunction) -> Bool {
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let reference = instruction as? FunctionRefInst, reference.function == function.name {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether the function allocates anything it does not return: what it
+    /// returns, an initialiser's object, has left its frame anyway.
+    static fn allocatesForItself(_ function: SilFunction) -> Bool {
+        var returned = Set<SilValue>()
+        for block in function.blocks {
+            guard let returning = block.terminator as? ReturnInst, let value = returning.value else {
+                continue
+            }
+
+            if value is UpcastInst || value is UncheckedRefCastInst {
+                _ = returned.insert((value as! SilInstruction).operands[0])
+            } else {
+                _ = returned.insert(value)
+            }
+        }
+
+        for block in function.blocks {
+            for instruction in block.instructions {
+                var allocates = instruction is AllocRefInst
+                if let builtin = instruction as? BuiltinInst, builtin.name == "inline_new" || builtin.name == "inline_new_stack" {
+                    allocates = true
+                }
+
+                if allocates && !returned.contains(instruction) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// True when a block can be reached again from itself.
+    static fn inLoop(_ block: SilBlock) -> Bool {
+        var seen = Set<SilBlock>()
+        var pending: SilBlock[>..] = []
+        pending.append(contentsOf: block.successors)
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            if next === block {
+                return true
+            }
+
+            if seen.insert(next) {
+                for successor in next.successors {
+                    pending.append(successor)
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a call to the function, anywhere, would be inlined as it
+    /// stands: what another pass asks before making a call direct only for
+    /// the inliner's sake.
+    public static fn wouldInline(_ callee: SilFunction) -> Bool =>
+        callee.inline != .Never && !callee.vectorised
+        && !callee.blocks.isEmpty && !callee.isUnspecialised
+        && (callee.inline == .Always || Inliner.cost(callee, Inliner.threshold) <= Inliner.threshold && !Inliner.loops(callee))
+
+    /// Whether to inline the code of a closure that is only called and
+    /// destroyed where it is made, at each of its calls. What that saves is
+    /// more than a call: its context, made and destroyed, and the copies of
+    /// what it captured. Called once, its code is moved rather than copied,
+    /// and is inlined as a single caller's callee is — loops and all, as
+    /// what it borrows it borrows from its context, which is then gone, and
+    /// LLVM would put its body there anyway. Called in two places — the two
+    /// ways of an inlined function's branch — it is inlined as any small
+    /// callee is; in more, not. One never called is only its context,
+    /// destroyed.
+    static fn inlinesClosure(_ code: SilFunction, _ calls: Int) -> Bool {
+        if code.vectorised || code.isUnspecialised || !code.blocks.contains(where: { $0.terminator is ReturnInst }) {
+            return false
+        }
+
+        match calls {
+            case 0  => return true
+            case 1  => return Inliner.cost(code, Inliner.singleCallerThreshold) <= Inliner.singleCallerThreshold
+            case 2  => return Inliner.cost(code, Inliner.threshold) <= Inliner.threshold && !Inliner.loops(code)
+            default => return false
+        }
+    }
+
+    /// What inlining the function costs, counted until it passes 'limit';
+    /// the blocks 'skipped' are not counted.
+    public static fn cost(_ function: SilFunction, _ limit: Int = Int.max, _ skipped: Set<SilBlock>? = none) -> Int {
+        var cost = 0
+        for block in function.blocks {
+            if let skipping = skipped, skipping.contains(block) {
+                continue
+            }
+
+            for instruction in block.instructions {
+                cost += Inliner.instructionCost(instruction)
+                if cost > limit {
+                    return cost
+                }
+            }
+        }
+
+        return cost
+    }
+
+    /// What one instruction costs ('Cost''s switch).
+    static fn instructionCost(_ instruction: SilInstruction) -> Int {
+        if instruction is IntegerLiteralInst || instruction is FloatLiteralInst || instruction is FunctionRefInst {
+            return 0
+        }
+
+        if instruction is StructExtractInst || instruction is TupleExtractInst || instruction is UpcastInst || instruction is UncheckedRefCastInst {
+            return 0
+        }
+
+        if instruction is StructElementAddrInst || instruction is TupleElementAddrInst || instruction is EnumPayloadAddrInst || instruction is RefElementAddrInst {
+            return 0
+        }
+
+        if instruction is LoadBorrowInst || instruction is EndBorrowInst || instruction is AllocStackInst || instruction is DeallocStackInst {
+            return 0
+        }
+
+        if instruction is BranchInst || instruction is ReturnInst || instruction is UnreachableInst {
+            return 0
+        }
+
+        if let store = instruction as? StoreInst, Inliner.inSlot(store.address) && (store.kind == .Init || store.value.type.isTrivial) {
+            return 0
+        }
+
+        if let load = instruction as? LoadInst, Inliner.inSlot(load.address) && load.kind != .Copy {
+            return 0
+        }
+
+        if instruction is ApplyInst || instruction is TryApplyInst {
+            return 1 + Inliner.callCost
+        }
+
+        return 1
+    }
+
+    /// Whether an address is a stack slot's, or a field's of one: what a
+    /// struct is built in, field by field, and read whole, which LLVM keeps
+    /// in registers. Its trivial stores and loads are a struct's fields
+    /// named, and cost nothing.
+    static fn inSlot(_ given: SilValue) -> Bool {
+        var address = given
+        while true {
+            if address is AllocStackInst {
+                return true
+            } else if let field = address as? StructElementAddrInst {
+                address = field.address
+            } else if let element = address as? TupleElementAddrInst {
+                address = element.address
+            } else {
+                return false
+            }
+        }
+    }
+
+    /// How many of the call's arguments are literals the callee branches
+    /// on, directly or through a comparison.
+    static fn decidingConstants(_ callee: SilFunction, _ call: SilInstruction) -> Int {
+        var count = 0
+        let parameters = callee.entry.arguments
+        var i = 0
+        while i < parameters.count && i + 1 < call.operands.count {
+            let argument = call.operands[i + 1]
+            var literal = argument is IntegerLiteralInst
+            if let made = argument as? EnumInst, made.type.isTrivial {
+                literal = true
+            }
+
+            if !literal {
+                i += 1
+                continue
+            }
+
+            let parameter = parameters[i] as SilValue
+            var decides = false
+            for block in callee.blocks {
+                if decides {
+                    break
+                }
+
+                for instruction in block.instructions {
+                    if let branch = instruction as? CondBranchInst {
+                        if branch.condition === parameter {
+                            decides = true
+                        } else if let compare = branch.condition as? BuiltinInst, compare.operands.contains(where: { $0 === parameter }) {
+                            decides = true
+                        }
+                    } else if let switchEnum = instruction as? SwitchEnumInst, switchEnum.value === parameter {
+                        decides = true
+                    }
+
+                    if decides {
+                        break
+                    }
+                }
+            }
+
+            if decides {
+                count += 1
+            }
+
+            i += 1
+        }
+
+        return count
+    }
+
+    /// How many places name each function: its 'function_ref's, and a
+    /// class's vtable, a type's deinit, the entry point and the exports,
+    /// each one more — a function they name is called from elsewhere too.
+    static fn references(_ silModule: SilModule) -> Dictionary<String, Int> {
+        var references = Dictionary<String, Int>()
+
+        fn count(_ name: String?) {
+            if let named = name {
+                references[named, default: 0] += 1
+            }
+        }
+
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let reference = instruction as? FunctionRefInst {
+                        count(reference.function)
+                    }
+                }
+            }
+        }
+
+        for type in silModule.types {
+            if let classType = type as? ClassType {
+                for entry in classType.vTable {
+                    count(entry.function)
+                }
+
+                count(classType.deinitFunction)
+            } else if let structType = type as? StructType {
+                count(structType.deinitFunction)
+            }
+        }
+
+        for (_, genericDeinit) in silModule.genericDeinits {
+            count(genericDeinit)
+        }
+
+        count(silModule.entryPoint)
+        count("$globals.init")
+        count("$globals.deinit")
+        for (exported, _) in silModule.exports {
+            count(exported)
+        }
+
+        return references
+    }
+
+    /// True when the function has a loop. A call is cheap beside a loop,
+    /// and a loop inlined spreads what it borrows over blocks the ARC passes
+    /// do not look across: a dictionary's lookup, inlined, copies the
+    /// dictionary its call only borrowed.
+    static fn loops(_ function: SilFunction) -> Bool {
+        let order = SilVerifier.reversePostorder(function)
+        var position = Dictionary<SilBlock, Int>()
+        var i = 0
+        for block in order {
+            position[block] = i
+            i += 1
+        }
+
+        for block in order {
+            for next in block.successors {
+                if position[next]! <= position[block]! {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// The module's functions, each after the functions it calls, as far as
+    /// recursion allows.
+    static fn bottomUp(_ silModule: SilModule) -> SilFunction[>..] {
+        var order: SilFunction[>..] = []
+        var seen = Set<SilFunction>()
+        for root in silModule.functions {
+            if !seen.insert(root) {
+                continue
+            }
+
+            // Each function on the stack, its callees, and how many of them have been looked at.
+            var stack: (function: SilFunction, callees: SilFunction[>..], next: Int)[>..] = [(function: root, callees: Inliner.callees(root, silModule), next: 0)]
+            while !stack.isEmpty {
+                let top = stack.count - 1
+                let (function, callees, next) = stack[top]
+                if next < callees.count {
+                    stack[top].next = next + 1
+                    let callee = callees[next]
+                    if seen.insert(callee) {
+                        stack.append((function: callee, callees: Inliner.callees(callee, silModule), next: 0))
+                    }
+
+                    continue
+                }
+
+                _ = stack.removeLast()
+                order.append(function)
+            }
+        }
+
+        return order
+    }
+
+    /// The functions a function names, each once, in the order first named.
+    static fn callees(_ function: SilFunction, _ silModule: SilModule) -> SilFunction[>..] {
+        var found: SilFunction[>..] = []
+        var distinct = Set<SilFunction>()
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let reference = instruction as? FunctionRefInst, let callee = silModule.find(reference.function), distinct.insert(callee) {
+                    found.append(callee)
+                }
+            }
+        }
+
+        return found
+    }
+
+    static fn inline(_ caller: SilFunction, _ apply: SilInstruction, _ callee: SilFunction) {
+        let block = apply.block!
+        let at = SilEdit.indexOf(block.instructions, apply)
+        var rest: SilBlock
+        var failed: SilBlock? = none
+        if let tryApply = apply as? TryApplyInst {
+            // A call that can throw returns to its normal block and throws to its error block.
+            rest = tryApply.normal
+            failed = tryApply.error
+            _ = block.instructions.remove(at: at)
+        } else {
+            // The rest of the call's block becomes a block of its own, which
+            // takes the result.
+            rest = caller.addBlock()
+            var i = at + 1
+            while i < block.instructions.count {
+                let moved = block.instructions[i]
+                moved.block = rest
+                rest.instructions.append(moved)
+                i += 1
+            }
+
+            while block.instructions.count > at {
+                _ = block.instructions.removeLast()
+            }
+
+            if apply.hasResult {
+                let result = rest.addArgument(apply.type)
+                Uses.replace(caller, apply, result)
+            } else if apply.type == SilType.unit {
+                // A call that gives '()' may still be stored: the rest is given a '()' of its own.
+                let unit = SilEdit.placed(TupleInst(TupleType([]), []), rest, apply.location)
+                rest.instructions.insert(unit, at: 0)
+                Uses.replace(caller, apply, unit)
+            }
+        }
+
+        var arguments: SilValue[>..] = []
+        var a = 1
+        while a < apply.operands.count {
+            arguments.append(apply.operands[a])
+            a += 1
+        }
+
+        // The callee's blocks, copied; its entry takes no arguments, its
+        // parameters being the call's arguments.
+        var blocks = Dictionary<SilBlock, SilBlock>()
+        var values = Dictionary<SilValue, SilValue>()
+        for original in callee.blocks {
+            let copy = caller.addBlock()
+            blocks[original] = copy
+            if original === callee.entry {
+                var p = 0
+                while p < original.arguments.count && p < arguments.count {
+                    values[original.arguments[p]] = arguments[p]
+                    p += 1
+                }
+
+                continue
+            }
+
+            for argument in original.arguments {
+                values[argument] = copy.addArgument(argument.type, guaranteed: argument.isGuaranteed)
+            }
+        }
+
+        var copied: SilInstruction[>..] = []
+        for original in callee.blocks {
+            let into = blocks[original]!
+            for instruction in original.instructions {
+                var copy: SilInstruction
+                if let returned = instruction as? ReturnInst {
+                    var passed: SilValue[>..] = []
+                    if let value = returned.value, rest.arguments.count > 0 {
+                        passed.append(value)
+                    }
+
+                    copy = BranchInst(rest, passed)
+                } else if let thrown = instruction as? ThrowInst, let error = failed {
+                    copy = BranchInst(error, [thrown.error])
+                } else if let slot = instruction as? AllocStackInst {
+                    let made = AllocStackInst(slot.elementType)
+                    made.unmanaged = slot.unmanaged
+                    copy = made
+                } else {
+                    copy = instruction.clone({ $0 }, { blocks[$0]! })
+                }
+
+                // Every pass goes by the call's line, and a trap names the
+                // line inside; a debugger is told both, for the inlined frame.
+                copy.inlinedSite = instruction.trapSite(callee)
+                if let site = apply.location, let inside = instruction.location, callee.sourceFile != none {
+                    var located = site
+                    located.inlined = SilInlined(callee, inside)
+                    copy.location = located
+                } else {
+                    copy.location = apply.location
+                }
+
+                values[instruction] = copy
+                _ = into.append(copy)
+                copied.append(copy)
+            }
+        }
+
+        // Every operand that names something of the callee's names its copy.
+        for instruction in copied {
+            var i = 0
+            while i < instruction.operands.count {
+                if let replacement = values[instruction.operands[i]] {
+                    instruction.setOperand(i, replacement)
+                }
+
+                i += 1
+            }
+        }
+
+        _ = block.append(SilEdit.placed(BranchInst(blocks[callee.entry]!), block, apply.location))
+    }
+}

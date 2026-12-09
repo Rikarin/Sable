@@ -1,0 +1,842 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//=== public-members-are-called-with-boxed-arguments-specialised
+//@ env: SABLE_GENERICS=specialised
+module Test
+
+struct Bad: Error { var n: Int }
+
+protocol Plugin {
+    fn run(_ text: String) throws(Bad) -> String
+}
+
+@reflectable(callable)
+struct Upper: Plugin {
+    public init() { }
+    public fn run(_ text: String) throws(Bad) -> String {
+        if text.isEmpty { throw Bad { n: 1 } }
+        return text.uppercased()
+    }
+    fn hidden() { }
+    private fn secret() { }
+}
+
+@reflectable(callable)
+class Wrap: Plugin {
+    var with: String
+    public init(with: String) { self.with = with }
+    public fn run(_ text: String) throws(Bad) -> String => with + text + with
+    public fn rename(to name: String) { with = name }
+    deinit { print("bye \(with)") }
+}
+
+@reflectable(callable)
+public actor Tally {
+    var total = 0
+    public init() { }
+    public fn add(_ n: Int) -> Int { total += n; return total }
+    public nonisolated fn name() -> String => "tally"
+}
+
+@MainActor
+@reflectable(callable)
+public class Screen {
+    var lines = 0
+    public init() { }
+    public fn show(_ text: String) -> Int { lines += 1; return lines }
+    public nonisolated fn size() -> Int => 80
+}
+
+public class Token { }
+
+extension Tally {
+    public fn take(_ token: Token) { }
+}
+
+@reflectable
+struct NotCallable: Plugin {
+    public fn run(_ text: String) throws(Bad) -> String => text
+}
+
+@reflectable(callable)
+@derive(Equatable) struct Point {
+    public var x: Int
+    public var y: Int
+    public init(x: Int, y: Int) { self.x = x; self.y = y }
+    public mutating fn move(by d: Int, _ twice: Bool) -> Int { x += twice ? 2 * d : d; return x }
+    public static fn origin() -> Point => Point(x: 0, y: 0)
+    public operator + (a: Point, b: Point) -> Point => Point(x: a.x + b.x, y: a.y + b.y)
+    public fn maybe(_ n: Int?) -> Int? => n == none ? none : x
+    public fn names() -> String[>..] => ["x", "y"]
+    public fn later(_ n: Int) async throws -> Int {
+        await Task.yield()
+        if n < 0 { throw Bad { n: n } }
+        return x + n
+    }
+    public mutating fn grow() async { await Task.yield(); x += 100 }
+    public fn of<T>(_ t: T) -> T => t
+    public fn swap(_ n: inout Int) { n = x }
+    public fn with(_ plugin: any Plugin) throws -> String => try plugin.run("p")
+    public fn nothing() { print("nothing \(x)") }
+    public fn total(_ n: Int...) -> Int => n.count
+}
+
+extension Point {
+    public fn doubled() -> Point => Point(x: x * 2, y: y * 2)
+}
+
+@reflectable(callable)
+public enum Colour {
+    Red
+    Green
+    public fn next() -> Colour => self == .Red ? .Green : .Red
+}
+
+@reflectable(callable)
+struct Box<T> {
+    var item: T
+    public init(_ item: T) { self.item = item }
+    public mutating fn put(_ t: T) -> T { let old = item; item = t; return old }
+}
+
+fn say(_ what: () throws -> any Any) {
+    do {
+        let value = try what()
+        if let n = value as? Int { print("\(n)") }
+        else if let s = value as? String { print(s) }
+        else if let p = value as? Point { print("(\(p.x), \(p.y))") }
+        else if let o = value as? Int? { print(o == none ? "none" : "some \(o!)") }
+        else if let a = value as? String[>..] { print(a.joined(separator: ",")) }
+        else { print(type(of: value).name) }
+    } catch let e as CallError {
+        print("! \(e.description())")
+    } catch let e as Bad {
+        print("bad \(e.n)")
+    } catch {
+        print("other")
+    }
+}
+
+@main
+fn main() async {
+    for m in Point.callableMembers() {
+        print("\(m.signature) \(m.isCallable ? "" : "-- \(m.refusal!)")")
+    }
+
+    var p: any Any = Point.origin()
+    let t = type(of: p)
+    say { try t.callable("init")!.call(3, 4) }
+    say { try t.callable("init")!.call(3) }
+    say { try t.callable("init")!.call(3, "4") }
+    say { try t.callable("move")!.call(mutating: &p, 5, true) }
+    say { try t.callable("move")!.call(on: p, 5, true) }
+    say { try t.callable("move")!.call(5, true) }
+    say { try t.callable("origin")!.call() }
+    say { try t.callable("+")!.call(p, p) }
+    say { try t.callable("maybe")!.call(on: p, none as Int?) }
+    say { try t.callable("maybe")!.call(on: p, 1 as Int?) }
+    say { try t.callable("names")!.call(on: p) }
+    say { try t.callable("names")!.call(on: 3) }
+    say { try t.callable("later")!.call(on: p, 1) }
+    say { try t.callable("of")!.call(on: p, 1) }
+    say { try t.callable("with")!.call(on: p, Upper()) }
+    say { try t.callable("with")!.call(on: p, 3) }
+    say { try t.callable("nothing")!.call(on: p) }
+    say { try t.callable("doubled")!.call(on: p) }
+
+    do {
+        print("\(try await t.callable("later")!.callAsync(on: p, 5) as! Int)")
+        _ = try await t.callable("grow")!.callAsync(mutating: &p)
+        print("\((p as! Point).x)")
+        print("\(try await t.callable("doubled")!.callAsync(on: p) as! Point == Point(x: 220, y: 0))")
+        _ = try await t.callable("later")!.callAsync(on: p, -3)
+    } catch let e as Bad {
+        print("bad \(e.n)")
+    } catch {
+        print("unexpected")
+    }
+
+    let stars: (any Any)[>..] = ["*"]
+    let plugins: Type = (any Plugin).self
+    for type in plugins.callableSubtypes() {
+        print(type.name)
+        say {
+            let made = try type.callable("init")!.call(with: stars[0..<type.callable("init")!.parameterTypes.count])
+            say { try type.callable("run")!.call(on: made, "") }
+            say { try type.callable("run")!.call(on: made, "hi") }
+            return try (made as! any Plugin).run("x")
+        }
+    }
+
+    for m in Upper.callableMembers() { print(m.name) }
+    do {
+        let tally = try Tally.callable("init")!.call()
+        _ = try await type(of: tally).callable("add")!.callAsync(on: tally, 3)
+        print("\(try await type(of: tally).callable("add")!.callAsync(on: tally, 4) as! Int)")
+        print(try type(of: tally).callable("name")!.call(on: tally) as! String)
+        say { try type(of: tally).callable("add")!.call(on: tally, 4) }
+        print(Tally.callable("take")!.refusal!)
+        let screen = try Screen.callable("init")!.call()
+        print("\(Screen.callable("show")!.isAsync) \(Screen.callable("size")!.isAsync)")
+        print("\(try await Screen.callable("show")!.callAsync(on: screen, "a") as! Int + try Screen.callable("size")!.call(on: screen) as! Int)")
+        let next = try Colour.callable("next")!.call(on: Colour.Red)
+        print("\(next as! Colour == .Green)")
+        var box = try Box<String>.callable("init")!.call("a")
+        print(try Box<String>.callable("put")!.call(mutating: &box, "b") as! String + (box as! Box<String>).item)
+        say { try Box<String>.callable("put")!.call(mutating: &box, 1) }
+        print("\(type(of: 3).callableMembers.count) \(type(of: box).callableMembers.count)")
+    } catch {
+        print("unexpected \(error)")
+    }
+}
+//=== public-members-are-called-with-boxed-arguments-unspecialised
+//@ env: SABLE_GENERICS=unspecialised
+module Test
+
+struct Bad: Error { var n: Int }
+
+protocol Plugin {
+    fn run(_ text: String) throws(Bad) -> String
+}
+
+@reflectable(callable)
+struct Upper: Plugin {
+    public init() { }
+    public fn run(_ text: String) throws(Bad) -> String {
+        if text.isEmpty { throw Bad { n: 1 } }
+        return text.uppercased()
+    }
+    fn hidden() { }
+    private fn secret() { }
+}
+
+@reflectable(callable)
+class Wrap: Plugin {
+    var with: String
+    public init(with: String) { self.with = with }
+    public fn run(_ text: String) throws(Bad) -> String => with + text + with
+    public fn rename(to name: String) { with = name }
+    deinit { print("bye \(with)") }
+}
+
+@reflectable(callable)
+public actor Tally {
+    var total = 0
+    public init() { }
+    public fn add(_ n: Int) -> Int { total += n; return total }
+    public nonisolated fn name() -> String => "tally"
+}
+
+@MainActor
+@reflectable(callable)
+public class Screen {
+    var lines = 0
+    public init() { }
+    public fn show(_ text: String) -> Int { lines += 1; return lines }
+    public nonisolated fn size() -> Int => 80
+}
+
+public class Token { }
+
+extension Tally {
+    public fn take(_ token: Token) { }
+}
+
+@reflectable
+struct NotCallable: Plugin {
+    public fn run(_ text: String) throws(Bad) -> String => text
+}
+
+@reflectable(callable)
+@derive(Equatable) struct Point {
+    public var x: Int
+    public var y: Int
+    public init(x: Int, y: Int) { self.x = x; self.y = y }
+    public mutating fn move(by d: Int, _ twice: Bool) -> Int { x += twice ? 2 * d : d; return x }
+    public static fn origin() -> Point => Point(x: 0, y: 0)
+    public operator + (a: Point, b: Point) -> Point => Point(x: a.x + b.x, y: a.y + b.y)
+    public fn maybe(_ n: Int?) -> Int? => n == none ? none : x
+    public fn names() -> String[>..] => ["x", "y"]
+    public fn later(_ n: Int) async throws -> Int {
+        await Task.yield()
+        if n < 0 { throw Bad { n: n } }
+        return x + n
+    }
+    public mutating fn grow() async { await Task.yield(); x += 100 }
+    public fn of<T>(_ t: T) -> T => t
+    public fn swap(_ n: inout Int) { n = x }
+    public fn with(_ plugin: any Plugin) throws -> String => try plugin.run("p")
+    public fn nothing() { print("nothing \(x)") }
+    public fn total(_ n: Int...) -> Int => n.count
+}
+
+extension Point {
+    public fn doubled() -> Point => Point(x: x * 2, y: y * 2)
+}
+
+@reflectable(callable)
+public enum Colour {
+    Red
+    Green
+    public fn next() -> Colour => self == .Red ? .Green : .Red
+}
+
+@reflectable(callable)
+struct Box<T> {
+    var item: T
+    public init(_ item: T) { self.item = item }
+    public mutating fn put(_ t: T) -> T { let old = item; item = t; return old }
+}
+
+fn say(_ what: () throws -> any Any) {
+    do {
+        let value = try what()
+        if let n = value as? Int { print("\(n)") }
+        else if let s = value as? String { print(s) }
+        else if let p = value as? Point { print("(\(p.x), \(p.y))") }
+        else if let o = value as? Int? { print(o == none ? "none" : "some \(o!)") }
+        else if let a = value as? String[>..] { print(a.joined(separator: ",")) }
+        else { print(type(of: value).name) }
+    } catch let e as CallError {
+        print("! \(e.description())")
+    } catch let e as Bad {
+        print("bad \(e.n)")
+    } catch {
+        print("other")
+    }
+}
+
+@main
+fn main() async {
+    for m in Point.callableMembers() {
+        print("\(m.signature) \(m.isCallable ? "" : "-- \(m.refusal!)")")
+    }
+
+    var p: any Any = Point.origin()
+    let t = type(of: p)
+    say { try t.callable("init")!.call(3, 4) }
+    say { try t.callable("init")!.call(3) }
+    say { try t.callable("init")!.call(3, "4") }
+    say { try t.callable("move")!.call(mutating: &p, 5, true) }
+    say { try t.callable("move")!.call(on: p, 5, true) }
+    say { try t.callable("move")!.call(5, true) }
+    say { try t.callable("origin")!.call() }
+    say { try t.callable("+")!.call(p, p) }
+    say { try t.callable("maybe")!.call(on: p, none as Int?) }
+    say { try t.callable("maybe")!.call(on: p, 1 as Int?) }
+    say { try t.callable("names")!.call(on: p) }
+    say { try t.callable("names")!.call(on: 3) }
+    say { try t.callable("later")!.call(on: p, 1) }
+    say { try t.callable("of")!.call(on: p, 1) }
+    say { try t.callable("with")!.call(on: p, Upper()) }
+    say { try t.callable("with")!.call(on: p, 3) }
+    say { try t.callable("nothing")!.call(on: p) }
+    say { try t.callable("doubled")!.call(on: p) }
+
+    do {
+        print("\(try await t.callable("later")!.callAsync(on: p, 5) as! Int)")
+        _ = try await t.callable("grow")!.callAsync(mutating: &p)
+        print("\((p as! Point).x)")
+        print("\(try await t.callable("doubled")!.callAsync(on: p) as! Point == Point(x: 220, y: 0))")
+        _ = try await t.callable("later")!.callAsync(on: p, -3)
+    } catch let e as Bad {
+        print("bad \(e.n)")
+    } catch {
+        print("unexpected")
+    }
+
+    let stars: (any Any)[>..] = ["*"]
+    let plugins: Type = (any Plugin).self
+    for type in plugins.callableSubtypes() {
+        print(type.name)
+        say {
+            let made = try type.callable("init")!.call(with: stars[0..<type.callable("init")!.parameterTypes.count])
+            say { try type.callable("run")!.call(on: made, "") }
+            say { try type.callable("run")!.call(on: made, "hi") }
+            return try (made as! any Plugin).run("x")
+        }
+    }
+
+    for m in Upper.callableMembers() { print(m.name) }
+    do {
+        let tally = try Tally.callable("init")!.call()
+        _ = try await type(of: tally).callable("add")!.callAsync(on: tally, 3)
+        print("\(try await type(of: tally).callable("add")!.callAsync(on: tally, 4) as! Int)")
+        print(try type(of: tally).callable("name")!.call(on: tally) as! String)
+        say { try type(of: tally).callable("add")!.call(on: tally, 4) }
+        print(Tally.callable("take")!.refusal!)
+        let screen = try Screen.callable("init")!.call()
+        print("\(Screen.callable("show")!.isAsync) \(Screen.callable("size")!.isAsync)")
+        print("\(try await Screen.callable("show")!.callAsync(on: screen, "a") as! Int + try Screen.callable("size")!.call(on: screen) as! Int)")
+        let next = try Colour.callable("next")!.call(on: Colour.Red)
+        print("\(next as! Colour == .Green)")
+        var box = try Box<String>.callable("init")!.call("a")
+        print(try Box<String>.callable("put")!.call(mutating: &box, "b") as! String + (box as! Box<String>).item)
+        say { try Box<String>.callable("put")!.call(mutating: &box, 1) }
+        print("\(type(of: 3).callableMembers.count) \(type(of: box).callableMembers.count)")
+    } catch {
+        print("unexpected \(error)")
+    }
+}
+//=== public-properties-are-read-and-written-with-boxed-values-specialised
+//@ env: SABLE_GENERICS=specialised
+module Test
+
+@reflectable(callable)
+struct Point {
+    public var x: Int
+    public let y: Int
+    public private(set) var z: Int = 0
+    public var sum: Int => x + y
+    public var doubled: Int {
+        get { return x * 2 }
+        set { x = newValue / 2 }
+    }
+    var hidden: Int = 0
+    public var f: (Int) -> Int = { $0 }
+    public init(x: Int, y: Int) { self.x = x; self.y = y }
+}
+
+@reflectable(callable)
+class Node {
+    public var label: String = "a"
+    public init() { }
+}
+
+@reflectable(callable)
+actor Tally {
+    public var count: Int = 4
+    public let name: String = "t"
+    public init() { }
+}
+
+@reflectable(callable)
+struct Box<T> {
+    public var item: T
+    public init(_ item: T) { self.item = item }
+}
+
+fn say(_ what: () throws -> any Any) {
+    do {
+        _ = try what()
+        print("called")
+    } catch let e as CallError {
+        print("! \(e.description())")
+    } catch {
+        print("other")
+    }
+}
+
+@main
+fn main() async {
+    for m in Point.callableMembers() {
+        print("\(m.name) \(m.signature) \(m.kind == .Getter) \(m.kind == .Setter) \(m.isMutating) \(m.isCallable ? "" : m.refusal!)")
+    }
+    var p: any Any = Point(x: 1, y: 2)
+    print(try! Point.callable("x")!.call(on: p) as! Int)
+    _ = try! Point.callable("x", kind: .Setter)!.call(mutating: &p, 10)
+    print("\((p as! Point).x) \(try! Point.callable("sum")!.call(on: p) as! Int)")
+    _ = try! Point.callable("doubled", kind: .Setter)!.call(mutating: &p, 40)
+    print("\((p as! Point).x) \(Point.callable("y", kind: .Setter) == none) \(Point.callable("hidden") == none)")
+    say { try Point.callable("x", kind: .Setter)!.call(mutating: &p, "s") }
+    say { try Point.callable("x", kind: .Setter)!.call(on: p, 1) }
+    say { try Point.callable("x")!.call() }
+    say { try Point.callable("f")!.call(on: p) }
+    let n: any Any = Node()
+    _ = try! Node.callable("label", kind: .Setter)!.call(on: n, "b")
+    print("\(try! Node.callable("label")!.call(on: n) as! String) \(Node.callable("label", kind: .Setter)!.isMutating)")
+    let t: any Any = Tally()
+    print("\(Tally.callable("count")!.isAsync) \(Tally.callable("name")!.isAsync)")
+    print("\(try! await Tally.callable("count")!.callAsync(on: t) as! Int) \(try! Tally.callable("name")!.call(on: t) as! String)")
+    print(Tally.callable("count", kind: .Setter)!.refusal!)
+    var b: any Any = Box(3)
+    _ = try! Box<Int>.callable("item", kind: .Setter)!.call(mutating: &b, 9)
+    print(try! Box<Int>.callable("item")!.call(on: b) as! Int)
+}
+//=== public-properties-are-read-and-written-with-boxed-values-unspecialised
+//@ env: SABLE_GENERICS=unspecialised
+module Test
+
+@reflectable(callable)
+struct Point {
+    public var x: Int
+    public let y: Int
+    public private(set) var z: Int = 0
+    public var sum: Int => x + y
+    public var doubled: Int {
+        get { return x * 2 }
+        set { x = newValue / 2 }
+    }
+    var hidden: Int = 0
+    public var f: (Int) -> Int = { $0 }
+    public init(x: Int, y: Int) { self.x = x; self.y = y }
+}
+
+@reflectable(callable)
+class Node {
+    public var label: String = "a"
+    public init() { }
+}
+
+@reflectable(callable)
+actor Tally {
+    public var count: Int = 4
+    public let name: String = "t"
+    public init() { }
+}
+
+@reflectable(callable)
+struct Box<T> {
+    public var item: T
+    public init(_ item: T) { self.item = item }
+}
+
+fn say(_ what: () throws -> any Any) {
+    do {
+        _ = try what()
+        print("called")
+    } catch let e as CallError {
+        print("! \(e.description())")
+    } catch {
+        print("other")
+    }
+}
+
+@main
+fn main() async {
+    for m in Point.callableMembers() {
+        print("\(m.name) \(m.signature) \(m.kind == .Getter) \(m.kind == .Setter) \(m.isMutating) \(m.isCallable ? "" : m.refusal!)")
+    }
+    var p: any Any = Point(x: 1, y: 2)
+    print(try! Point.callable("x")!.call(on: p) as! Int)
+    _ = try! Point.callable("x", kind: .Setter)!.call(mutating: &p, 10)
+    print("\((p as! Point).x) \(try! Point.callable("sum")!.call(on: p) as! Int)")
+    _ = try! Point.callable("doubled", kind: .Setter)!.call(mutating: &p, 40)
+    print("\((p as! Point).x) \(Point.callable("y", kind: .Setter) == none) \(Point.callable("hidden") == none)")
+    say { try Point.callable("x", kind: .Setter)!.call(mutating: &p, "s") }
+    say { try Point.callable("x", kind: .Setter)!.call(on: p, 1) }
+    say { try Point.callable("x")!.call() }
+    say { try Point.callable("f")!.call(on: p) }
+    let n: any Any = Node()
+    _ = try! Node.callable("label", kind: .Setter)!.call(on: n, "b")
+    print("\(try! Node.callable("label")!.call(on: n) as! String) \(Node.callable("label", kind: .Setter)!.isMutating)")
+    let t: any Any = Tally()
+    print("\(Tally.callable("count")!.isAsync) \(Tally.callable("name")!.isAsync)")
+    print("\(try! await Tally.callable("count")!.callAsync(on: t) as! Int) \(try! Tally.callable("name")!.call(on: t) as! String)")
+    print(Tally.callable("count", kind: .Setter)!.refusal!)
+    var b: any Any = Box(3)
+    _ = try! Box<Int>.callable("item", kind: .Setter)!.call(mutating: &b, 9)
+    print(try! Box<Int>.callable("item")!.call(on: b) as! Int)
+}
+//=== a-members-attributes-are-read-as-values-specialised
+//@ env: SABLE_GENERICS=specialised
+module MemberAttributes
+
+struct Range: Attribute {
+    let low: F64
+    let high: F64
+
+    init(_ low: F64, _ high: F64) {
+        self.low = low
+        self.high = high
+    }
+}
+
+struct Category: Attribute {
+    let name: String
+    init(_ name: String) { self.name = name }
+}
+
+@reflectable(callable)
+final class Light {
+    @Range(0, 10)
+    @Category("Look")
+    public var intensity: F64 = 1
+
+    var cached: Int = 0
+
+    @Category("Act")
+    public fn toggle() { }
+
+    public init() { }
+}
+
+@reflectable(callable)
+struct Box<T> {
+    @Category("Held")
+    public var item: T
+
+    public init(_ item: T) { self.item = item }
+}
+
+fn main() {
+    print(TypeInfo.of(Light.self).attributeNames)
+    for field in TypeInfo.of(Light.self).fields {
+        print("field \(field.name): \(field.typeName) \(field.attributeNames) \(field.attribute(of: Range.self)?.high ?? -1) \(field.attribute(of: Category.self)?.name ?? "-")")
+    }
+
+    for member in type(of: Light() as any Any).callableMembers {
+        print("member \(member.name) \(member.kind) \(member.attributeNames) \(member.attribute(of: Range.self)?.high ?? -1) \(member.attribute(of: Category.self)?.name ?? "-")")
+    }
+
+    for member in Box<Int>.callableMembers() where member.kind != .Initializer {
+        print("box \(member.name) \(member.kind) \(member.attributeNames)")
+    }
+
+    print("box \(Box<String>.callable("item")!.name) \(Box<String>.callable("item")!.kind) \(Box<String>.callable("item")!.attributeNames)")
+}
+//=== a-members-attributes-are-read-as-values-unspecialised
+//@ env: SABLE_GENERICS=unspecialised
+module MemberAttributes
+
+struct Range: Attribute {
+    let low: F64
+    let high: F64
+
+    init(_ low: F64, _ high: F64) {
+        self.low = low
+        self.high = high
+    }
+}
+
+struct Category: Attribute {
+    let name: String
+    init(_ name: String) { self.name = name }
+}
+
+@reflectable(callable)
+final class Light {
+    @Range(0, 10)
+    @Category("Look")
+    public var intensity: F64 = 1
+
+    var cached: Int = 0
+
+    @Category("Act")
+    public fn toggle() { }
+
+    public init() { }
+}
+
+@reflectable(callable)
+struct Box<T> {
+    @Category("Held")
+    public var item: T
+
+    public init(_ item: T) { self.item = item }
+}
+
+fn main() {
+    print(TypeInfo.of(Light.self).attributeNames)
+    for field in TypeInfo.of(Light.self).fields {
+        print("field \(field.name): \(field.typeName) \(field.attributeNames) \(field.attribute(of: Range.self)?.high ?? -1) \(field.attribute(of: Category.self)?.name ?? "-")")
+    }
+
+    for member in type(of: Light() as any Any).callableMembers {
+        print("member \(member.name) \(member.kind) \(member.attributeNames) \(member.attribute(of: Range.self)?.high ?? -1) \(member.attribute(of: Category.self)?.name ?? "-")")
+    }
+
+    for member in Box<Int>.callableMembers() where member.kind != .Initializer {
+        print("box \(member.name) \(member.kind) \(member.attributeNames)")
+    }
+
+    print("box \(Box<String>.callable("item")!.name) \(Box<String>.callable("item")!.kind) \(Box<String>.callable("item")!.attributeNames)")
+}
+//=== an-enums-case-is-made-from-its-type-and-read-in-an-any-any-specialised
+//@ env: SABLE_GENERICS=specialised
+module EnumCases
+
+@derive(Equatable, Debug)
+@reflectable(callable)
+enum Mode {
+    Fast
+    Slow
+}
+
+@reflectable(callable)
+final class Settings {
+    public var mode: Mode = .Fast
+    public init() { }
+}
+
+@reflectable
+union Shape {
+    Circle(radius: F64)
+    Empty
+}
+
+@reflectable
+@derive(Equatable)
+struct Point {
+    var x: Int
+}
+
+fn main() {
+    let settings: any Any = Settings()
+    let getter = type(of: settings).callable("mode")!
+    let value = try! getter.call(on: settings)
+    let modeType = getter.returnType
+    print("\(modeType.kind) \(modeType.fieldCount) \(modeType.fieldName(at: 0)) \(modeType.fieldName(at: 1))")
+    print(modeType.callableMembers.count)
+    print("[\(Reflect.caseName(value))] [\(Reflect.kind(value))] [\(Mirror(of: value).description)]")
+
+    for member in modeType.callableMembers {
+        print("\(member.name) \(member.kind) \(member.signature) \(member.returnType == Mode.self ? "Mode" : "?")")
+    }
+
+    // Made by name, handed to the setter, and read back by index.
+    let slow = try! modeType.callable("Slow")!.call()
+    _ = try! type(of: settings).callable("mode", kind: .Setter)!.call(on: settings, slow)
+    print("\(Reflect.caseName(try! getter.call(on: settings))) \((settings as! Settings).mode == .Slow)")
+    let made = try! modeType.callable(modeType.fieldName(at: 1))!.call()
+    var index = -1
+    for i in 0..<modeType.fieldCount where modeType.fieldName(at: i) == Reflect.caseName(made) {
+        index = i
+    }
+    print("\(Reflect.caseName(made)) \(index)")
+    print("\(Reflect.typeName(made)) \(Reflect.describe(made))")
+
+    let circle: any Any = Shape.Circle(radius: 2.0)
+    print("\(Mirror(of: circle).caseName ?? "") \(Reflect.kind(circle)) \(Reflect.fieldNames(circle)) \(Reflect.fieldTypeNames(circle)) \(Reflect.fieldDescriptions(circle)) \(Reflect.fieldValues(circle)[0]! as! F64)")
+    let point: any Equatable = Point { x: 3 }
+    print("\(Reflect.typeName(point)) \(Reflect.kind(point)) \(Mirror(of: point).fields[0].name)=\(Mirror(of: point).fields[0].description)")
+
+    // What is not Reflectable is the existential, as it was.
+    let number: any Any = 3
+    print("\(Reflect.kind(number)) \(Reflect.describe(number)) \(Reflect.typeName(number)) \(Reflect.fieldNames(number))")
+    let text: any Equatable = "t"
+    print("\(Reflect.kind(text)) \(Mirror(of: text).description)")
+}
+//=== an-enums-case-is-made-from-its-type-and-read-in-an-any-any-unspecialised
+//@ env: SABLE_GENERICS=unspecialised
+module EnumCases
+
+@derive(Equatable, Debug)
+@reflectable(callable)
+enum Mode {
+    Fast
+    Slow
+}
+
+@reflectable(callable)
+final class Settings {
+    public var mode: Mode = .Fast
+    public init() { }
+}
+
+@reflectable
+union Shape {
+    Circle(radius: F64)
+    Empty
+}
+
+@reflectable
+@derive(Equatable)
+struct Point {
+    var x: Int
+}
+
+fn main() {
+    let settings: any Any = Settings()
+    let getter = type(of: settings).callable("mode")!
+    let value = try! getter.call(on: settings)
+    let modeType = getter.returnType
+    print("\(modeType.kind) \(modeType.fieldCount) \(modeType.fieldName(at: 0)) \(modeType.fieldName(at: 1))")
+    print(modeType.callableMembers.count)
+    print("[\(Reflect.caseName(value))] [\(Reflect.kind(value))] [\(Mirror(of: value).description)]")
+
+    for member in modeType.callableMembers {
+        print("\(member.name) \(member.kind) \(member.signature) \(member.returnType == Mode.self ? "Mode" : "?")")
+    }
+
+    // Made by name, handed to the setter, and read back by index.
+    let slow = try! modeType.callable("Slow")!.call()
+    _ = try! type(of: settings).callable("mode", kind: .Setter)!.call(on: settings, slow)
+    print("\(Reflect.caseName(try! getter.call(on: settings))) \((settings as! Settings).mode == .Slow)")
+    let made = try! modeType.callable(modeType.fieldName(at: 1))!.call()
+    var index = -1
+    for i in 0..<modeType.fieldCount where modeType.fieldName(at: i) == Reflect.caseName(made) {
+        index = i
+    }
+    print("\(Reflect.caseName(made)) \(index)")
+    print("\(Reflect.typeName(made)) \(Reflect.describe(made))")
+
+    let circle: any Any = Shape.Circle(radius: 2.0)
+    print("\(Mirror(of: circle).caseName ?? "") \(Reflect.kind(circle)) \(Reflect.fieldNames(circle)) \(Reflect.fieldTypeNames(circle)) \(Reflect.fieldDescriptions(circle)) \(Reflect.fieldValues(circle)[0]! as! F64)")
+    let point: any Equatable = Point { x: 3 }
+    print("\(Reflect.typeName(point)) \(Reflect.kind(point)) \(Mirror(of: point).fields[0].name)=\(Mirror(of: point).fields[0].description)")
+
+    // What is not Reflectable is the existential, as it was.
+    let number: any Any = 3
+    print("\(Reflect.kind(number)) \(Reflect.describe(number)) \(Reflect.typeName(number)) \(Reflect.fieldNames(number))")
+    let text: any Equatable = "t"
+    print("\(Reflect.kind(text)) \(Mirror(of: text).description)")
+}
+//=== an-embedded-build-has-none
+//@ run: build --deny-reflection
+//@ view: claims
+module Test
+
+@reflectable(callable)  //! S3450 built with --deny-reflection
+struct Point {
+    public fn x() -> Int => 1
+}
+
+fn main() { }
+//=== a-program-that-does-not-ask-holds-none-of-it
+//@ run: dump sil -O
+//@ view: grep ^sil_callable|^sil @\S*allable
+//@ check: clean
+// A program none of whose types asks holds none of it: no callable
+// registered, no function kept for it. No line may match.
+module Test
+
+@reflectable
+struct Point {
+    public var x: Int
+    public fn doubled() -> Int => x * 2
+    public fn unused() -> Int => x * 3
+}
+
+@main
+fn main() {
+    print(TypeInfo.of(Point.self).name)
+}
+//=== a-program-that-asks-and-looks-for-no-member-keeps-none
+//@ run: dump sil -O
+//@ view: grep ^sil_callable|^sil @\S*allable
+//@ check: clean
+// One that asks, and whose members nothing looks for: its callable is
+// registered, but no function is kept for it when compiled whole.
+module Test
+
+@reflectable(callable)
+struct Point {
+    public var x: Int
+    public fn doubled() -> Int => x * 2
+    public fn unused() -> Int => x * 3
+}
+
+@main
+fn main() {
+    print(TypeInfo.of(Point.self).name)
+}
+//=== a-program-that-looks-for-the-members-keeps-them
+//@ run: dump sil -O
+//@ view: grep ^sil_callable|^sil @\$callable\$Test\.Point :
+//@ check: clean
+module Test
+
+@reflectable(callable)
+struct Point {
+    public var x: Int
+    public fn doubled() -> Int => x * 2
+    public fn unused() -> Int => x * 3
+}
+
+@main
+fn main() {
+    print("\((Point.self as Type).callableMembers.count)")
+    print(TypeInfo.of(Point.self).name)
+}

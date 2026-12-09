@@ -1,0 +1,62 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/LlvmEmitter.Math.cs: the elementary functions
+// (FloatFunctions), libm's function by its C name, called 'nobuiltin'.
+//
+// LLVM knows these names (and has intrinsics for some), and given a
+// constant it folds a call with the compiler's own arithmetic — an F32 one
+// in F64, rounded — or rewrites it as another function; either can differ
+// from the target's libm by an ulp (macOS's 'atan2f(-0, -1)' is the F32
+// below pi, LLVM's fold the one above). Not recognised as a builtin, a call
+// is left as it is, so native code at every level and the interpreter's
+// 'Libm' compute each the same way, and the declaration's 'memory(none)'
+// still lets LLVM share, hoist and drop calls. With them, the byte swaps
+// that reading and writing binary data needs.
+
+import Compiler.SIL
+import Sable.Text
+
+extension LlvmEmitter {
+    /// libm's functions, declared in every module. They read and write no
+    /// memory Sable can see: a domain error is a NaN, and nothing reads C's
+    /// errno after one.
+    static var mathDeclarations: String => LlvmEmitter.buildMathDeclarations()
+
+    static fn buildMathDeclarations() -> String {
+        let text = TextBuilder()
+        for function in FloatFunctions.all {
+            for type in FloatFunctions.types {
+                let t = LlvmEmitter.floatType(type)
+                let parameters = String[>..](repeating: t, count: function.arity).joined(separator: ", ")
+                text.append("declare \(t) @\(FloatFunctions.cName(function, type))(\(parameters)) nounwind willreturn memory(none)\n")
+            }
+        }
+
+        // The Windows C runtime exports hypotf only as '_hypotf': its
+        // 'hypotf' is an inline function in math.h, which IR cannot call.
+        text.append("declare float @_hypotf(float, float) nounwind willreturn memory(none)\n")
+
+        // An integer's bytes reversed, 'byte_swap_', is declared with the
+        // numeric protocols' other intrinsics (intrinsicDeclarations).
+        return text.build()
+    }
+
+    static fn floatType(_ type: SilType) -> String => type == SilType.f32 ? "float" : "double"
+
+    /// The call that computes the function of these operands: libm's, which
+    /// LLVM may neither fold nor replace.
+    static fn mathCall(_ function: FloatFunctions.Function, _ type: SilType, _ operands: String[>..], _ windows: Bool) -> String {
+        let t = LlvmEmitter.floatType(type)
+        var typed: String[>..] = []
+        for o in operands {
+            typed.append("\(t) \(o)")
+        }
+
+        return "call \(t) @\(LlvmEmitter.cFunction(function, type, windows))(\(typed.joined(separator: ", "))) nobuiltin"
+    }
+
+    /// The C function to call for a function of a type on the target: libm's
+    /// name, except where Windows exports it under another.
+    static fn cFunction(_ function: FloatFunctions.Function, _ type: SilType, _ windows: Bool) -> String =>
+        windows && type == SilType.f32 && function.c == "hypot" ? "_hypotf" : FloatFunctions.cName(function, type)
+}

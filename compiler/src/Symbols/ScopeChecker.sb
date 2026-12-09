@@ -1,0 +1,267 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/ScopeChecker.cs: what the threads of a 'Thread.scope'
+// share with the function around it (docs/06 §6.7). Every thread a scope
+// starts ends before the scope does, so one may use a 'var' of that function
+// where it is — if, for the length of the scope, it is that thread's alone.
+//
+// A 'var' that a thread's closure captures is in a box, shared as it
+// crosses, which the function and the thread both reach; no count or object
+// is at risk, and what is checked here is that the two do not use it at
+// once. It is, conservatively, all the thread's:
+// - the thread is spawned on the scope the closure of the innermost
+//   'Thread.scope' was given, in that closure itself, and not in a loop, so
+//   that the closure runs once;
+// - the 'var' is one of the function that calls 'Thread.scope', which it
+//   outlives;
+// - nothing else in the scope mentions it, read or written — the scope's own
+//   code or another thread's closure;
+// - no closure of the function that may escape mentions it, nor a local
+//   function, which the scope's code might call, and no reference made
+//   outside is used.
+// A 'let', or a capture list's, is captured by its value, and any number of
+// threads may.
+//
+// The C#'s identity sets are lists searched with '==='.
+
+import Compiler.Syntax
+import Sable.Syntax
+
+/// The closure of the innermost 'Thread.scope' around some code, the
+/// function that calls it and that function's body; whether the code is in a
+/// closure inside the scope's, and whether it may run more than once.
+struct ThreadScope {
+    let closure: BoundClosure
+    let function: Symbol
+    let body: BoundNode
+    var nested: Bool = false
+    var repeated: Bool = false
+}
+
+public struct ScopeChecker {
+    /// 'Thread.scope', whose closure's threads end before it returns.
+    static fn isScope(_ function: FunctionSymbol) -> Bool {
+        return function.name == "scope" && ScopeChecker.isThreads(function.containingSymbol, "Thread")
+    }
+
+    /// 'ThreadScope.spawn', of a thread that ends before its scope does.
+    public static fn isScopedSpawn(_ function: FunctionSymbol) -> Bool {
+        return function.name == "spawn" && ScopeChecker.isThreads(function.containingSymbol, "ThreadScope")
+    }
+
+    static fn isThreads(_ type: Symbol?, _ name: String) -> Bool {
+        guard let named = type as? NamedTypeSymbol, let home = named.containingSymbol as? ModuleSymbol else {
+            return false
+        }
+
+        return home.name == "Sable.Concurrency" && named.name == name
+    }
+
+    public static fn check(_ body: BoundNode, _ function: FunctionSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        ScopeChecker.visit(body, function, body, none, diagnostics)
+    }
+
+    static fn visit(_ node: BoundNode, _ outerFunction: Symbol, _ outerBody: BoundNode, _ outerScope: ThreadScope?, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        var function = outerFunction
+        var body = outerBody
+        var scope = outerScope
+        if let closure = node as? BoundClosure {
+            function = closure.symbol
+            body = closure.body
+            scope = ScopeChecker.markedNested(scope)
+        } else if let declared = node as? BoundLocalFunction, let local = declared.body {
+            function = declared.symbol
+            body = local
+            scope = ScopeChecker.markedNested(scope)
+        } else if node is BoundWhile || node is BoundRepeat || node is BoundForEach || node is BoundDefer, var repeating = scope {
+            repeating.repeated = true
+            scope = repeating
+        } else if let call = node as? BoundCall, ScopeChecker.isScope(call.function) {
+            for child in call.children {
+                if let argument = child as? BoundExpression, let closure = ScopeChecker.unwrapped(argument) as? BoundClosure {
+                    ScopeChecker.visit(closure.body, closure.symbol, closure.body, ThreadScope(closure: closure, function: function, body: body), diagnostics)
+                } else {
+                    ScopeChecker.visit(child, function, body, scope, diagnostics)
+                }
+            }
+
+            return
+        } else if let call = node as? BoundCall, ScopeChecker.isScopedSpawn(call.function) {
+            for argument in call.arguments {
+                if let closure = ScopeChecker.unwrapped(argument) as? BoundClosure {
+                    ScopeChecker.checkThread(call, closure, scope, diagnostics)
+                }
+            }
+        }
+
+        for child in node.children {
+            ScopeChecker.visit(child, function, body, scope, diagnostics)
+        }
+    }
+
+    static fn markedNested(_ scope: ThreadScope?) -> ThreadScope? {
+        guard var inner = scope else {
+            return none
+        }
+
+        inner.nested = true
+        return inner
+    }
+
+    static fn unwrapped(_ expression: BoundExpression) -> BoundExpression {
+        if let conversion = expression as? BoundConversion {
+            return ScopeChecker.unwrapped(conversion.operand)
+        }
+
+        return expression
+    }
+
+    static fn checkThread(_ spawn: BoundCall, _ thread: BoundClosure, _ scope: ThreadScope?, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        var reported: Symbol[>..] = []
+        let inside = ScopeChecker.owners(thread)
+        var listed: Symbol[>..] = []
+        for capture in thread.captures {
+            listed.append(capture.symbol)
+        }
+
+        for node in ScopeChecker.descendants(thread.body) {
+            guard let variable = ScopeChecker.variable(node), let owner = variable.containingSymbol else {
+                continue
+            }
+
+            if inside.contains(where: { $0 === owner }) || listed.contains(where: { $0 === variable }) || ScopeChecker.inUnsafe(node.syntax) {
+                continue
+            }
+
+            if reported.contains(where: { $0 === variable }) {
+                continue
+            }
+
+            reported.append(variable)
+            if let reason = ScopeChecker.why(variable, spawn, thread, scope) {
+                diagnostics.error(.ERR_TaskCaptureNotSendable, node.syntax.span, "the thread cannot share '\(variable.name)', a 'var' of the code around it: \(reason); copy it into a 'let' to capture, or capture its value in a capture list, '[\(variable.name) = \(variable.name)]'")
+            }
+        }
+    }
+
+    /// Why a 'var' that a thread's closure captures is not that thread's
+    /// alone; none where it is.
+    static fn why(_ variable: Symbol, _ spawn: BoundCall, _ thread: BoundClosure, _ around: ThreadScope?) -> String? {
+        let notOnScope = "the thread is not spawned on a scope in the closure that 'Thread.scope' gave it to"
+        guard let scope = around, !scope.nested, let receiver = spawn.receiver, let access = ScopeChecker.unwrapped(receiver) as? BoundParameterAccess else {
+            return notOnScope
+        }
+
+        guard let declaredIn = access.parameter.containingSymbol, declaredIn === scope.closure.symbol else {
+            return notOnScope
+        }
+
+        let home = variable.containingSymbol
+        if home == none || !(home === scope.function) {
+            if let owner = home, owner === scope.closure.symbol {
+                return "it ends with the scope's closure, before the thread has"
+            }
+
+            return "it is one of a function further out than the one that calls 'Thread.scope'"
+        }
+
+        if scope.repeated {
+            return "the thread is spawned in a loop, so that several would change it at once"
+        }
+
+        for node in ScopeChecker.descendants(scope.closure.body, except: thread) {
+            if let used = ScopeChecker.variable(node), used === variable {
+                return "the scope uses it elsewhere, while the thread may be changing it"
+            }
+
+            // A reference made outside may be to it.
+            if let access = node as? BoundLocalAccess, access.local.type is ReferenceTypeSymbol {
+                let reference = access.local
+                let madeIn = reference.containingSymbol
+                if madeIn == none || !(madeIn === scope.closure.symbol) {
+                    return "the scope uses '\(reference.name)', a reference, which may be to it"
+                }
+            }
+        }
+
+        for node in ScopeChecker.descendants(scope.body, except: scope.closure) {
+            // One that does not escape its call is over, or not begun,
+            // meanwhile.
+            var mayRunMeanwhile = node is BoundLocalFunction
+            if let closure = node as? BoundClosure, !closure.symbol.isContainedClosure {
+                mayRunMeanwhile = true
+            }
+
+            if mayRunMeanwhile {
+                for inner in ScopeChecker.descendants(node) {
+                    if let used = ScopeChecker.variable(inner), used === variable {
+                        return "another closure of the function uses it, which the scope may call"
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// The 'var', or the 'inout' parameter, that an expression is of.
+    static fn variable(_ node: BoundNode) -> Symbol? {
+        if let access = node as? BoundLocalAccess, access.local.isMutable {
+            return access.local
+        }
+
+        if let access = node as? BoundParameterAccess, access.parameter.modifier == .InOut {
+            return access.parameter
+        }
+
+        return none
+    }
+
+    /// The closure's own symbol, and those of the closures and local
+    /// functions inside it.
+    static fn owners(_ closure: BoundClosure) -> Symbol[>..] {
+        var owners: Symbol[>..] = [closure.symbol]
+        for node in ScopeChecker.descendants(closure.body) {
+            if let nested = node as? BoundClosure {
+                owners.append(nested.symbol)
+            } else if let local = node as? BoundLocalFunction {
+                owners.append(local.symbol)
+            }
+        }
+
+        return owners
+    }
+
+    /// The nodes under 'root', root first, in the C#'s order: a stack, so
+    /// each node's children last to first.
+    static fn descendants(_ root: BoundNode, except: BoundNode? = none) -> BoundNode[>..] {
+        var found: BoundNode[>..] = []
+        var pending: BoundNode[>..] = [root]
+        while !pending.isEmpty {
+            let node = pending.removeLast()
+            if let skipped = except, node === skipped {
+                continue
+            }
+
+            found.append(node)
+            for child in node.children {
+                pending.append(child)
+            }
+        }
+
+        return found
+    }
+
+    static fn inUnsafe(_ node: SyntaxNode) -> Bool {
+        var at: SyntaxNode? = node
+        while let here = at {
+            if UnsafeStatementSyntax.cast(here) != none {
+                return true
+            }
+
+            at = Compilation.syntaxParent(here)
+        }
+
+        return false
+    }
+}

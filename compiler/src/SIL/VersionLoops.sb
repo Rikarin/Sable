@@ -1,0 +1,1659 @@
+module Compiler.SIL
+
+// src/Sable.SIL/VersionLoops.cs.
+//
+// A loop's body is the C#'s HashSet<SilBlock>, which enumerates its blocks
+// in the order they were added (nothing is removed from it): what the
+// accesses, the arrays checked before the loop and the values it hands out
+// are found in follow that order, so here it is a Body, a set that keeps
+// it. The loops by header are a Dictionary the C# orders by their size, a
+// stable sort over the order they were found in: here a list. The running
+// totals, a Dictionary enumerated in the order they were added, are a
+// list of sites and their totals. The C#'s ConditionalWeakTable of the
+// summaries of what each function may write, by module, is a list of
+// modules and their summaries, as BorrowFields keeps it.
+//
+// The C#'s generic local 'Add<T>' functions give back the instruction as
+// it was given; here they give it as a SilInstruction.
+
+import Sable.Collections
+
+/// A counted loop over arrays checks its indices once, before it starts,
+/// rather than at every element: the loop is versioned, a copy that checks
+/// nothing run when the one check passes, the loop as written otherwise.
+///
+/// Every 'a[i]' checks 'i' against 'a''s count, and a check that can trap
+/// in the middle of a loop is a second way out of it, which stops LLVM
+/// vectorising it. In a loop 'while i < n { …a[i]…; i = i + 1 }' — the
+/// header tests the induction variable against a bound the loop does not
+/// change, every way round adds one to it, and the test is the only way
+/// out — the indices an access sees are 'start', 'start + 1', …, 'n - 1':
+/// all in range exactly when 'start >= 0' and 'n <= a.count'. An array the
+/// loop indexes must keep its count the while: a value, a local or inout
+/// parameter the loop only reads and writes elements of, or a field of an
+/// object from outside the loop where the loop writes no field and calls
+/// nothing that may.
+///
+/// An index may also be at an offset the loop does not change,
+/// 'a[from + j]' or 'a[i - 1]', checked or wrapping ('&+', '&-'): the check
+/// before then takes in the offset, and in the copy the index is worked out
+/// without an overflow check, as it lies in range. The check puts every
+/// such index between 0 and the count with nothing wrapping, so there a
+/// wrapping index is the checked one. An index may also be a U8 or U16
+/// made an Int, whatever it is, as a palette is indexed by a pixel's byte
+/// ('colours[Int(indices[i])]'): every such index is in range when the
+/// count is at least 2^8, or 2^16. The loop may have other ways out than
+/// its test (a search's 'return'), which only stop it sooner. Such loops,
+/// and any found only once values merely handed round them are gone, are
+/// versioned when that leaves no access in the copy checked: otherwise the
+/// copy saves one comparison a time round, which a loop of a few turns
+/// pays for with the check before.
+///
+/// So the loop is copied, and in the copy those accesses are '[in_bounds]',
+/// unchecked; before the loop, one test of the start and of each array's
+/// count picks the copy or the original. The original, still checking, is
+/// what runs when the test fails, so a program that indexes out of range
+/// traps where, and with what, it always did — after whatever the loop did
+/// first.
+///
+/// Integer overflow is the other way out of a loop. In the copy of a loop
+/// whose body is one block, or a choice of arms meeting in the block that
+/// goes round, it is checked after the loop instead (deferOverflow), so
+/// that sums, differences and element-wise arithmetic over Int arrays
+/// vectorise too, and a total of the elements a test lets through. A
+/// division or remainder by what the loop does not change checks its
+/// divisor once before it too, neither 0 nor, if signed, -1: in the copy it
+/// cannot trap ('[in_bounds]'), and the loop as written runs otherwise, to
+/// trap where it did.
+///
+/// Values the loop works out and the code after it uses (a sum, an index
+/// found) leave either version through a block that takes them as
+/// arguments; only trivial ones are allowed, so that nothing owned has two
+/// ways out.
+public final class VersionLoops: SilPass {
+    public init() { }
+
+    public var name: String => "version-loops"
+
+    /// The most instructions a loop may have to be copied: a copy is all code size, and a big body gains little from vectorising.
+    static let limit: Int = 200
+
+    /// The fewest turns for which a loop whose overflow is checked after it runs as the copy rather than as written.
+    static let shortLoop: Int = 16
+
+    var summaries: (silModule: SilModule, writes: FieldWrites)[>..] = []
+
+    /// The summary of what each function of the module may write, made once for this pass.
+    fn summaryOf(_ silModule: SilModule) -> FieldWrites {
+        for known in summaries {
+            if known.silModule === silModule {
+                return known.writes
+            }
+        }
+
+        let writes = BorrowFields.summarise(silModule)
+        summaries.append((silModule: silModule, writes: writes))
+        return writes
+    }
+
+    /// A loop's blocks, in the order they were found: the C#'s HashSet<SilBlock>, which enumerates so.
+    final class Body {
+        var blocks: SilBlock[>..] = []
+        var set: Set<SilBlock> = Set<SilBlock>()
+
+        init() { }
+
+        fn insert(_ block: SilBlock) -> Bool {
+            if !set.insert(block) {
+                return false
+            }
+
+            blocks.append(block)
+            return true
+        }
+
+        fn contains(_ block: SilBlock) -> Bool => set.contains(block)
+
+        var count: Int => blocks.count
+    }
+
+    /// An array a loop indexes, and how: at an offset above or below the
+    /// index, scaled, or at a U8's or U16's span.
+    struct Indexed {
+        let array: SilValue
+        let offset: SilValue?
+        let below: Bool
+        let scale: Int
+        let span: Int
+    }
+
+    /// A counted loop to version: what was found about it.
+    final class Loop {
+        let header: SilBlock
+        let body: Body
+        let preheader: SilBlock
+        let test: CondBranchInst
+        let index: SilArgument
+        let bound: SilValue
+        let accesses: BuiltinInst[>..]
+        let arrays: Indexed[>..]
+        let offsets: BuiltinInst[>..]
+        let liveOut: SilValue[>..]
+
+        init(
+            _ header: SilBlock,
+            _ body: Body,
+            _ preheader: SilBlock,
+            _ test: CondBranchInst,
+            _ index: SilArgument,
+            _ bound: SilValue,
+            _ accesses: BuiltinInst[>..],
+            _ arrays: Indexed[>..],
+            _ offsets: BuiltinInst[>..],
+            _ liveOut: SilValue[>..]
+        ) {
+            self.header = header
+            self.body = body
+            self.preheader = preheader
+            self.test = test
+            self.index = index
+            self.bound = bound
+            self.accesses = accesses
+            self.arrays = arrays
+            self.offsets = offsets
+            self.liveOut = liveOut
+        }
+    }
+
+    public fn run(_ function: SilFunction) {
+        if function.blocks.count == 0 {
+            return
+        }
+
+        // Whether a loop's body may write an object's field: the summaries of what each function may write, made once a module.
+        let mayWrite: (Body) -> Bool = { body in
+            guard let silModule = function.owningModule else {
+                return true
+            }
+
+            var instructions: SilInstruction[>..] = []
+            for block in body.blocks {
+                instructions.append(contentsOf: block.instructions)
+            }
+
+            return BorrowFields.mayWrite(silModule, instructions, self.summaryOf(silModule), ignoring: none)
+        }
+
+        // One loop at a time, the analysis made again after each, as each copy changes the function.
+        var done = Set<SilBlock>()
+        var versioned = Set<SilBlock>()
+        while let loop = VersionLoops.find(function, &done, mayWrite, strict: false) {
+            _ = versioned.insert(loop.header)
+            _ = versioned.insert(VersionLoops.version(function, loop))
+        }
+
+        // A value an inlined loop only hands round (the caller's, passed in and back unchanged) is that value; with
+        // such values gone, the code after a loop may no longer seem to use what the loop works out. Those loops are
+        // looked at again: those read at an offset or from a field, or with another way out, are versioned when
+        // that leaves no access in them checked.
+        var simplified = false
+        while Simplify.simplifyArguments(function) {
+            simplified = true
+        }
+
+        if simplified {
+            while let loop = VersionLoops.find(function, &versioned, mayWrite, strict: true) {
+                _ = versioned.insert(VersionLoops.version(function, loop))
+            }
+        }
+    }
+
+    /// The accesses that check their index unless they are '[in_bounds]'.
+    static fn checked(_ instruction: SilInstruction) -> Bool {
+        guard let builtin = instruction as? BuiltinInst, !builtin.inBounds else {
+            return false
+        }
+
+        match builtin.name {
+            case "array_get", "array_get_borrowed", "array_set", "array_set_unique", "array_element_addr", "array_element_addr_unique" => return true
+            default                                                                                                                    => return false
+        }
+    }
+
+    /// Whether the list holds the access, by identity.
+    static fn holds(_ list: BuiltinInst[>..], _ value: SilValue) -> Bool => list.contains(where: { $0 === value })
+
+    static fn find(_ function: SilFunction, _ done: inout Set<SilBlock>, _ mayWrite: @escaping (Body) -> Bool, strict: Bool) -> Loop? {
+        let dominators = SilVerifier.dominators(function)
+        var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        for block in function.blocks {
+            predecessors[block] = []
+        }
+
+        for block in function.blocks {
+            for successor in block.successors {
+                if predecessors.contains(successor) {
+                    predecessors[successor, default: []].append(block)
+                }
+            }
+        }
+
+        // Natural loops, innermost (smallest) first: a header, and every
+        // block that reaches a back edge into it without passing it.
+        var loops: (header: SilBlock, body: Body)[>..] = []
+        var loopOf: Dictionary<SilBlock, Int> = [:]
+        for block in function.blocks {
+            for header in block.successors {
+                guard let dominating = dominators[block], dominating.contains(header) else {
+                    continue
+                }
+
+                var body: Body
+                if let at = loopOf[header] {
+                    body = loops[at].body
+                } else {
+                    body = Body()
+                    _ = body.insert(header)
+                    loopOf[header] = loops.count
+                    loops.append((header: header, body: body))
+                }
+
+                var pending: SilBlock[>..] = [block]
+                while !pending.isEmpty {
+                    let next = pending.removeLast()
+                    if body.insert(next) {
+                        for predecessor in predecessors[next]! {
+                            pending.append(predecessor)
+                        }
+                    }
+                }
+            }
+        }
+
+        // By size, those of a size in the order found: the C#'s OrderBy, a stable sort.
+        var ordered: (header: SilBlock, body: Body)[>..] = []
+        for loop in loops {
+            var at = ordered.count
+            while at > 0 && ordered[at - 1].body.count > loop.body.count {
+                at -= 1
+            }
+
+            ordered.insert(loop, at: at)
+        }
+
+        for loop in ordered {
+            if done.insert(loop.header), let counted = VersionLoops.counted(loop.header, loop.body, predecessors, dominators, mayWrite, strict) {
+                return counted
+            }
+        }
+
+        return none
+    }
+
+    /// The loop, if it has the shape this pass versions and an access to
+    /// check once; none otherwise. A loop with another way out, an array
+    /// read from a field or an access at an offset — or any, when 'strict'
+    /// — is versioned only when that leaves it no access that checks: else
+    /// its copy saves a comparison a time round, which a short loop pays
+    /// for with the check before it.
+    static fn counted(
+        _ header: SilBlock,
+        _ body: Body,
+        _ predecessors: Dictionary<SilBlock, SilBlock[>..]>,
+        _ dominators: Dictionary<SilBlock, Set<SilBlock>>,
+        _ mayWrite: @escaping (Body) -> Bool,
+        _ strict: Bool
+    ) -> Loop? {
+        var size = 0
+        for b in body.blocks {
+            size += b.instructions.count
+        }
+
+        if size > VersionLoops.limit {
+            return none
+        }
+
+        // One way in, a plain branch from outside.
+        var outside: SilBlock[>..] = []
+        for p in predecessors[header]! {
+            if !body.contains(p) {
+                outside.append(p)
+            }
+        }
+
+        if outside.count != 1 || !(outside[0].terminator is BranchInst) {
+            return none
+        }
+
+        let preheader = outside[0]
+
+        // The header tests 'i < n'; what it leads into is reached from it
+        // alone, and leads to all the rest. Other ways out (a search's
+        // 'return' when it finds) only stop the loop sooner.
+        guard let test = header.terminator as? CondBranchInst, let less = test.condition as? BuiltinInst, less.name == "cmp_lt_Int", less.block === header,
+            let index = less.operands[0] as? SilArgument, index.block === header else {
+            return none
+        }
+
+        if !body.contains(test.whenTrue) || body.contains(test.whenFalse) || test.trueArgumentCount != 0
+            || predecessors[test.whenTrue]!.count != 1
+            || body.blocks.contains(where: { b in b !== header && !dominators[b]!.contains(test.whenTrue) }) {
+            return none
+        }
+
+        // Such a way out is taken from either copy into the same block, so nothing
+        // the body owns or borrows may be live across it: every value that is not
+        // trivial ends in the block that makes it, and none is handed out.
+        var exits: SilBlock[>..] = []
+        for b in body.blocks {
+            if b === header {
+                continue
+            }
+
+            for s in b.successors {
+                if !body.contains(s) {
+                    exits.append(s)
+                }
+            }
+        }
+
+        if exits.count > 0 {
+            var crossing = Set<SilValue>()
+            for b in header.function.blocks {
+                for u in b.instructions {
+                    for o in u.operands {
+                        if let operand = o as? SilInstruction, operand.block !== u.block {
+                            _ = crossing.insert(operand)
+                        }
+                    }
+                }
+            }
+
+            if exits.contains(where: { e in
+                e.arguments.contains(where: { !$0.type.isTrivial })
+            })
+                || body.blocks.contains(where: { b in
+                    b.arguments.contains(where: { !$0.type.isTrivial })
+                        || b.instructions.contains(where: { i in i.hasResult && !i.type.isTrivial && !(i.type is AddressType) && crossing.contains(i) })
+                }) {
+                return none
+            }
+        }
+
+        // What leaves the loop as an argument of the exit is left alone when it is not trivial.
+        if test.whenFalse.arguments.contains(where: { !$0.type.isTrivial }) {
+            return none
+        }
+
+        // The induction variable: one more every way round.
+        let position = CanonicalLoops.argumentIndex(header.arguments, index)
+        for latch in predecessors[header]! {
+            if !body.contains(latch) {
+                continue
+            }
+
+            guard let back = latch.terminator as? BranchInst, let step = back.operands[position] as? BuiltinInst, step.name == "add_Int", step.operands[0] === index,
+                let one = step.operands[1] as? IntegerLiteralInst, one.wideValue == I128(1) else {
+                return none
+            }
+        }
+
+        // Whether the body may write a field, asked once, and only of a loop that reads one.
+        var writes: Bool? = none
+        let fieldWrites: () -> Bool = {
+            if let known = writes {
+                return known
+            }
+
+            let found = mayWrite(body)
+            writes = found
+            return found
+        }
+
+        // The bound: from outside the loop, or the count of an array the loop does not resize.
+        let bound = less.operands[1]
+        if VersionLoops.inside(bound, body) {
+            guard let count = bound as? BuiltinInst, count.name == "array_count", VersionLoops.arrayOf(count.operands[0], body, fieldWrites) != none else {
+                return none
+            }
+        }
+
+        // The accesses at the index, or at an offset from it the loop does not change ('a[from + j]', 'a[i - 1]').
+        var accesses: BuiltinInst[>..] = []
+        var arrays: Indexed[>..] = []
+        var offsets: BuiltinInst[>..] = []
+        var extended = exits.count > 0
+        for block in body.blocks {
+            if block === header {
+                continue
+            }
+
+            for instruction in block.instructions {
+                guard let access = instruction as? BuiltinInst, !access.inBounds, access.operands.count >= 2 else {
+                    continue
+                }
+
+                var offset: SilValue? = none
+                var below = false
+                var scale = 1
+                var span = 0
+                let at = access.operands[1]
+                // Scaled: 'a[i * m]' or 'a[i * m + k]', m a literal and 0 <= k < m (a pixel's channels).
+                if let scaled = VersionLoops.scaled(at, index) {
+                    scale = scaled.scale
+                    for part in scaled.parts {
+                        if !VersionLoops.holds(offsets, part) {
+                            offsets.append(part)
+                        }
+                    }
+                } else if let sum = at as? BuiltinInst, sum.name == "add_Int" || sum.name == "wrapping_add_Int", sum.operands[0] === index || sum.operands[1] === index,
+                    !VersionLoops.inside(sum.operands[sum.operands[0] === index ? 1 : 0], body) {
+                    offset = sum.operands[sum.operands[0] === index ? 1 : 0]
+                } else if let difference = at as? BuiltinInst, difference.name == "sub_Int" || difference.name == "wrapping_sub_Int", difference.operands[0] === index,
+                    !VersionLoops.inside(difference.operands[1], body) {
+                    offset = difference.operands[1]
+                    below = true
+                } else if let narrow = at as? BuiltinInst, narrow.name == "convert_U8_Int" || narrow.name == "convert_U16_Int" {
+                    // A U8 or U16 made an index, whatever it is ('colours[Int(indices[i])]'): below 2^8 or 2^16.
+                    span = narrow.name == "convert_U8_Int" ? 1 << 8 : 1 << 16
+                } else if at !== index {
+                    continue
+                }
+
+                var array: SilValue? = none
+                match access.name {
+                    case "array_get", "array_get_borrowed" => array = VersionLoops.arrayOf(access.operands[0], body, fieldWrites)
+                    case "array_set_unique"                => array = VersionLoops.unresized(access.operands[0], body) ? access.operands[0] : none
+                    default                                => array = none
+                }
+
+                guard let indexed = array else {
+                    continue
+                }
+
+                accesses.append(access)
+                if scale == 1 && offset != none && !VersionLoops.holds(offsets, at) {
+                    offsets.append(at as! BuiltinInst)
+                }
+
+                extended = extended || offset != none || scale != 1 || span != 0 || indexed is RefElementAddrInst
+                if !arrays.contains(where: { a in
+                    VersionLoops.same(a.array, indexed) && VersionLoops.sameOptional(a.offset, offset) && a.below == below && a.scale == scale && a.span == span
+                }) {
+                    arrays.append(Indexed(array: indexed, offset: offset, below: below, scale: scale, span: span))
+                }
+            }
+        }
+
+        // Found only once handed-round values are gone, a loop of the shape versioned before (none of the
+        // above) or one that calls is left as it is: a short tail after a vector loop would pay more for the
+        // check before than it saves, and a call costs more than a comparison.
+        // Of such a loop, one whose overflow would be checked after it is versioned all the same, as its copy can
+        // vectorise; and one that divides by what it does not change, as its copy checks the divisor once.
+        if accesses.count == 0 {
+            return none
+        }
+
+        if strict && !extended && !VersionLoops.divides(body) {
+            let plan = VersionLoops.plan(header, body.set, test.whenTrue, index, { VersionLoops.holds(accesses, $0) })
+            var planned = 0
+            if let found = plan {
+                planned = found.sites.count
+            }
+
+            if planned == 0 {
+                return none
+            }
+        }
+
+        if (strict || extended) && body.blocks.contains(where: { b in
+            b.instructions.contains(where: { i in VersionLoops.checked(i) && !VersionLoops.holds(accesses, i) })
+        }) {
+            return none
+        }
+
+        if strict && body.blocks.contains(where: { b in
+            b.instructions.contains(where: { i in i is ApplyInst || i is TryApplyInst })
+        }) {
+            return none
+        }
+
+        // What the code after the loop uses of what the loop works out.
+        var liveOut: SilValue[>..] = []
+        var after: SilInstruction[>..] = []
+        for b in header.function.blocks {
+            if !body.contains(b) {
+                after.append(contentsOf: b.instructions)
+            }
+        }
+
+        for block in body.blocks {
+            var values: SilValue[>..] = []
+            for argument in block.arguments {
+                values.append(argument)
+            }
+
+            for instruction in block.instructions {
+                if instruction.hasResult {
+                    values.append(instruction)
+                }
+            }
+
+            for value in values {
+                if after.contains(where: { user in
+                    user.operands.contains(where: { $0 === value })
+                }) {
+                    if !value.type.isTrivial {
+                        return none
+                    }
+
+                    liveOut.append(value)
+                }
+            }
+        }
+
+        // What the loop works out leaves it by the header alone.
+        if liveOut.count > 0 && exits.count > 0 {
+            return none
+        }
+
+        return Loop(header, body, preheader, test, index, bound, accesses, arrays, offsets, liveOut)
+    }
+
+    static fn inside(_ value: SilValue, _ body: Body) -> Bool => VersionLoops.insideBlocks(value, body.set)
+
+    /// The C#'s Inside, of a set of blocks.
+    static fn insideBlocks(_ value: SilValue, _ body: Set<SilBlock>) -> Bool {
+        if let instruction = value as? SilInstruction {
+            return body.contains(instruction.block!)
+        }
+
+        if let argument = value as? SilArgument {
+            return body.contains(argument.block)
+        }
+
+        return false
+    }
+
+    /// What an array value read in the loop is, as something whose count
+    /// can be read before it: the value itself when it is made outside the
+    /// loop; the address it is borrowed from when that is a local or an
+    /// inout parameter the loop does not resize, or a field of an object
+    /// from outside the loop when the loop writes no field and calls
+    /// nothing that may (BorrowFields.mayWrite). None for anything else.
+    static fn arrayOf(_ array: SilValue, _ body: Body, _ writes: () -> Bool) -> SilValue? {
+        if !VersionLoops.inside(array, body) {
+            return array
+        }
+
+        if let borrowed = array as? LoadBorrowInst, VersionLoops.unresized(borrowed.address, body) {
+            return borrowed.address
+        }
+
+        if let borrowed = array as? LoadBorrowInst, let field = borrowed.address as? RefElementAddrInst, !VersionLoops.inside(field.reference, body), !writes() {
+            return field
+        }
+
+        return none
+    }
+
+    /// An integer literal's value when it fits 64 bits.
+    static fn literal(_ value: SilValue) -> Int? {
+        if let literal = value as? IntegerLiteralInst, literal.wideValue >= I128(Int.min), literal.wideValue <= I128(Int.max) {
+            return Int.truncating(literal.wideValue)
+        }
+
+        return none
+    }
+
+    /// An index 'i * m' or 'i * m + k', checked or wrapping, of the
+    /// induction variable and literals with 'm > 1' and '0 <= k < m': 'm',
+    /// and the multiplication and addition, which cannot overflow in the
+    /// copy. Every such index lies in '[i * m, i * m + m)', so all of them
+    /// are in range exactly when 'start >= 0' and 'n <= count / m'.
+    static fn scaled(_ index: SilValue, _ induction: SilArgument) -> (scale: Int, parts: BuiltinInst[>..])? {
+        fn product(_ value: SilValue) -> (scale: Int, product: BuiltinInst)? {
+            guard let product = value as? BuiltinInst, product.name == "mul_Int" || product.name == "wrapping_mul_Int", product.operands.count == 2 else {
+                return none
+            }
+
+            let which = product.operands[0] === induction ? 1 : product.operands[1] === induction ? 0 : -1
+            if which >= 0, let m = VersionLoops.literal(product.operands[which]), m > 1, m <= (1 << 20) {
+                return (scale: m, product: product)
+            }
+
+            return none
+        }
+
+        if let alone = product(index) {
+            return (scale: alone.scale, parts: [alone.product])
+        }
+
+        if let sum = index as? BuiltinInst, sum.name == "add_Int" || sum.name == "wrapping_add_Int", sum.operands.count == 2 {
+            for side in 0..<2 {
+                if let made = product(sum.operands[side]), let k = VersionLoops.literal(sum.operands[1 - side]), k >= 0, k < made.scale {
+                    return (scale: made.scale, parts: [made.product, sum])
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// Whether two arrays arrayOf found are one: the same value, or the same field of the same object.
+    static fn same(_ a: SilValue, _ b: SilValue) -> Bool {
+        if a === b {
+            return true
+        }
+
+        if let left = a as? RefElementAddrInst, let right = b as? RefElementAddrInst {
+            return left.fieldIndex == right.fieldIndex && left.reference === right.reference
+        }
+
+        return false
+    }
+
+    /// The C#'s ReferenceEquals of two values either of which may be none.
+    static fn sameOptional(_ a: SilValue?, _ b: SilValue?) -> Bool {
+        if let x = a, let y = b {
+            return x === y
+        }
+
+        return a == none && b == none
+    }
+
+    /// A local slot or inout parameter that, inside the loop, is only
+    /// borrowed to be read and counted, and has elements written: nothing
+    /// there can change its count.
+    static fn unresized(_ address: SilValue, _ body: Body) -> Bool {
+        if VersionLoops.inside(address, body) {
+            return false
+        }
+
+        if !(address is AllocStackInst) {
+            guard let argument = address as? SilArgument, argument.type is AddressType else {
+                return false
+            }
+        }
+
+        for block in body.blocks {
+            for user in block.instructions {
+                if !user.operands.contains(where: { $0 === address }) {
+                    continue
+                }
+
+                if let write = user as? BuiltinInst, write.name == "array_set" || write.name == "array_set_unique", write.operands[0] === address {
+                    var again = false
+                    for i in 1..<write.operands.count {
+                        if write.operands[i] === address {
+                            again = true
+                        }
+                    }
+
+                    if !again {
+                        continue
+                    }
+                }
+
+                if let marker = user as? BuiltinInst, SharedStorage.isMarker(marker.name) {
+                    continue
+                }
+
+                if let borrowed = user as? LoadBorrowInst {
+                    for b in body.blocks {
+                        for reader in b.instructions {
+                            if !reader.operands.contains(where: { $0 === borrowed }) {
+                                continue
+                            }
+
+                            var reads = reader is EndBorrowInst
+                            if let builtin = reader as? BuiltinInst, builtin.name == "array_get" || builtin.name == "array_get_borrowed" || builtin.name == "array_count" {
+                                reads = true
+                            }
+
+                            if !reads || reader.operands[0] !== borrowed {
+                                return false
+                            }
+                        }
+                    }
+
+                    continue
+                }
+
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// In the checked-once copy of a loop whose body after its header is
+    /// one block, or a choice of one or two arms that meet in the block
+    /// going round ('if x % m != 0 { total = total + x * 2 }'), the
+    /// additions, subtractions and multiplications of Ints and of the other
+    /// signed integers up to 64 bits (deferrable) check for overflow after
+    /// the loop rather than in it, so that their traps are no way out of it
+    /// either. Each wraps instead, and what the loop as written would have
+    /// done is worked out on the way out.
+    ///
+    /// An operation on values of one iteration keeps whether it overflowed:
+    /// a running 'or', in its own width, of the bits that say so (a sum's or
+    /// a difference's sign, a product's high half xor its low half's sign).
+    /// Where there are several and the loop cannot run again, as it writes
+    /// an array it may read, it keeps the first iteration it overflowed in
+    /// instead, a running minimum of the 64-bit iteration; a loop that
+    /// writes only an array made for it runs again as written when any
+    /// overflowed, and finds the first. Both vectorise, but an I32's 64-bit
+    /// lanes cost SSE2 enough that the copy of an I32 product is not worth
+    /// widening on x86-64; nor are a Bool's, of which LLVM packs so many to
+    /// a vector (128) that a loop spills. A product of two variables that is
+    /// a running total's term keeps instead whether either operand was
+    /// outside 2^(n/2-1) either way, within which it fits: the loop runs
+    /// again as written whenever one was, as it would for the term but where
+    /// the other was 0. On the way out the earliest traps, an earlier
+    /// operation in the body first where two overflowed in one iteration:
+    /// the trap the loop as written would have stopped at, with its message
+    /// and place. What the copy did after it (stores of wrapped values)
+    /// nothing can see, as the program stops; so the body may do nothing
+    /// else that is seen, or that traps: no call, no other store, no
+    /// unchecked index, and no division: no vector unit divides integers, so
+    /// a copy that divides would not vectorise, and its checks after cost
+    /// more than the traps they replace (Linq's loop, 1.48G to 1.88G
+    /// instructions). An arm starts from nothing, and hands what it found to
+    /// the block the arms meet in, which combines it with the turn's value
+    /// from before the choice.
+    ///
+    /// A running total, 'sum = sum + x', overflows on a partial sum, which a
+    /// vectorised loop does not have. In a loop that reads and writes
+    /// nothing, the copy instead notes any term of 2^30 or more, or below
+    /// -2^30 (a running 'or' of each term plus 2^30, in the total's own
+    /// width: a bit at 2^31 or the sign says one was); when there is none,
+    /// the loop ran fewer than 2^31 times and the total started below 2^62,
+    /// no partial sum can have overflowed. Of a total of n bits the same
+    /// holds with 2^(n/2-2), 2^(n/2-1) and 2^(n-2): 2^14, 2^15 and 2^30 of an
+    /// I32. A total added to in an arm is one too, the arms meeting with it
+    /// added to one way and as it was the other: a filter's total, written
+    /// out. Otherwise, or when anything overflowed, the loop as written runs
+    /// again from its start: it has done nothing to undo, and finds the
+    /// overflow, if there is one, as it always did.
+    ///
+    /// Returns what the preheader passes the header's new arguments; empty
+    /// when nothing changed.
+    static fn deferOverflow(
+        _ function: SilFunction,
+        _ header: SilBlock,
+        _ body: Set<SilBlock>,
+        _ first: SilBlock,
+        _ index: SilArgument,
+        _ original: SilBlock,
+        _ entry: SilValue[>..],
+        _ start: SilValue,
+        _ limit: SilValue,
+        _ before: @escaping (SilInstruction) -> SilInstruction
+    ) -> SilValue[>..] {
+        guard let plan = VersionLoops.plan(header, body, first, index, { $0.inBounds }), plan.sites.count > 0 else {
+            return []
+        }
+
+        let arms = plan.arms
+        let latch = plan.latch
+        let back = plan.back
+        let sites = plan.sites
+        let totals = plan.totals
+
+        var initial: SilValue[>..] = []
+
+        // What the copy keeps from one turn to the next, a running minimum or a running 'or': a new argument of
+        // the header. An arm starts from nothing (the operation's identity) and hands what it found to where the
+        // arms meet, which combines it with what the turn had before the choice: a reduction LLVM sees whole, not
+        // one made in one arm and not the other ("could not be identified as reduction").
+        var carried: Kept[>..] = []
+        fn carry(_ type: SilType, _ identity: Int, _ combine: String) -> Kept {
+            let kept = Kept(header.addArgument(type))
+            if latch !== first {
+                let made = SilEdit.placed(IntegerLiteralInst(type, identity), first, none)
+                kept.identity = made
+                first.instructions.insert(made, at: 0)
+                let joined = latch.addArgument(type)
+                kept.joined = joined
+                let combined = SilEdit.placed(BuiltinInst(combine, type, [kept.head, joined]), latch, back.location)
+                kept.combined = combined
+                latch.instructions.insert(combined, at: 0)
+            }
+
+            carried.append(kept)
+            initial.append(before(IntegerLiteralInst(type, identity)))
+            return kept
+        }
+
+        fn entryOf(_ kept: Kept, _ block: SilBlock) -> SilValue {
+            if block === first {
+                return kept.head
+            }
+
+            if arms.contains(where: { $0 === block }) {
+                return kept.identity!
+            }
+
+            if let combined = kept.combined {
+                return combined
+            }
+
+            return kept.head
+        }
+
+        fn exitOf(_ kept: Kept, _ block: SilBlock) -> SilValue => kept.found[block] ?? entryOf(kept, block)
+
+        // Per operation of one iteration, the first iteration it overflowed in, carried round the loop; or, where
+        // which overflowed first does not matter (one operation, or the loop run again), whether it did: a running
+        // 'or' of its overflow bits in the operation's own width (overflowed_), as a 64-bit minimum of the
+        // iteration costs an I32's lanes too much on x86-64's SSE2 for the copy to vectorise there.
+        // A loop whose only writes are to an array made for it, which it does not read (CountAppends' scope: a map's
+        // result), can run again from its start as written: it finds the first overflow as it always did. Its
+        // copy then keeps a running 'or' of each operation, not a running minimum of 64-bit iterations, which
+        // SSE2 has no comparison for (map-array, 4.8 times C on x86-64 so).
+        var runsAgain = totals.count > 0
+        if !runsAgain {
+            runsAgain = true
+            for b in body {
+                for i in b.instructions {
+                    if let builtin = i as? BuiltinInst, builtin.name == "array_set_unique", builtin.aliasScope <= 0 {
+                        runsAgain = false
+                    }
+                }
+            }
+        }
+
+        var firsts: (site: BuiltinInst, first: SilArgument)[>..] = []
+        var ofOneTurn: BuiltinInst[>..] = []
+        for s in sites {
+            if !totals.contains(where: { $0.site === s }) {
+                ofOneTurn.append(s)
+            }
+        }
+
+        let byTurn = !runsAgain && ofOneTurn.count > 1
+        // A product of two variables that is a running total's term (a dot product) keeps whether either operand is
+        // 2^(n/2-1) or more, or below -2^(n/2-1): a running 'or' of each plus that bound, in its own width, as a
+        // large term's is. Within it the product fits; outside it, the loop as written runs again, as it would for
+        // its term in all but a product by 0. Its high half made in twice the width is, for an I32, 64-bit lanes
+        // multiplied, which SSE2 takes apart into three multiplications and their signs' corrections (dot-i32,
+        // 1.28 times C on x86-64 so).
+        var bounded = Set<SilValue>()
+        for s in ofOneTurn {
+            if VersionLoops.deferrable(s.name)!.op == "mul" && s.operands.allSatisfy({ !($0 is IntegerLiteralInst) })
+                && totals.contains(where: { t in
+                    t.site.operands.contains(where: { $0 === s })
+                }) {
+                _ = bounded.insert(s)
+            }
+        }
+
+        for site in ofOneTurn {
+            let type = site.operands[0].type
+            let kept = byTurn ? carry(SilType.int, Int.max, "min_Int") : carry(type, 0, "or_\(type.description)")
+            firsts.append((site: site, first: kept.head))
+            let block = site.block!
+            if bounded.contains(site) {
+                let bound = SilEdit.placed(IntegerLiteralInst(type, 1 << (VersionLoops.bits(type) / 2 - 1)), block, site.location)
+                let left = SilEdit.placed(BuiltinInst("\(SilBuiltins.wrappingPrefix)add_\(type.description)", type, [site.operands[0], bound]), block, site.location)
+                let right = SilEdit.placed(BuiltinInst("\(SilBuiltins.wrappingPrefix)add_\(type.description)", type, [site.operands[1], bound]), block, site.location)
+                let either = SilEdit.placed(BuiltinInst("or_\(type.description)", type, [left, right]), block, site.location)
+                let anyBits = SilEdit.placed(BuiltinInst("or_\(type.description)", type, [entryOf(kept, block), either]), block, site.location)
+                var at = SilEdit.indexOf(block.instructions, site)
+                for made in [bound as SilInstruction, left, right, either, anyBits] {
+                    block.instructions.insert(made, at: at)
+                    at += 1
+                }
+
+                kept.found[block] = anyBits
+                continue
+            }
+
+            var overflow: BuiltinInst
+            if byTurn {
+                overflow = BuiltinInst("overflow_at_\(site.name)", SilType.int, [site.operands[0], site.operands[1], index, entryOf(kept, block)])
+            } else {
+                overflow = BuiltinInst("overflowed_\(site.name)", type, [site.operands[0], site.operands[1], entryOf(kept, block)])
+            }
+
+            overflow.block = block
+            overflow.location = site.location
+            overflow.inlinedSite = site.inlinedSite
+            block.instructions.insert(overflow, at: SilEdit.indexOf(block.instructions, site))
+            kept.found[block] = overflow
+        }
+
+        // For the running totals, whether any term was large: of each type of total, a running 'or' in its own
+        // width of each term plus its bound, 2^30 of an Int, 2^14 of an I32. A term within the bound either way
+        // leaves no bit at or above twice the bound, nor the sign.
+        // An addition and an 'or' of the total's own type, which every vector unit has: two comparisons either
+        // way are of 64-bit lanes for an Int, which x86-64's baseline (SSE2) has not, and LLVM 18 to 20's cost
+        // model then kept the loop scalar.
+        var large: (type: SilType, bits: SilArgument)[>..] = []
+        var totalTypes: SilType[>..] = []
+        for t in totals {
+            if !totalTypes.contains(where: { $0 == t.total.type }) {
+                totalTypes.append(t.total.type)
+            }
+        }
+
+        for type in totalTypes {
+            let kept = carry(type, 0, "or_\(type.description)")
+            large.append((type: type, bits: kept.head))
+            let bound = SilEdit.placed(IntegerLiteralInst(type, 1 << (VersionLoops.bits(type) / 2 - 2)), first, none)
+            first.instructions.insert(bound, at: 0)
+            for t in totals {
+                if t.total.type != type {
+                    continue
+                }
+
+                let site = t.site
+                let block = site.block!
+                let term = site.operands[0] === t.total ? site.operands[1] : site.operands[0]
+                let at = SilEdit.indexOf(block.instructions, site)
+                let biased = SilEdit.placed(BuiltinInst("\(SilBuiltins.wrappingPrefix)add_\(type.description)", type, [term, bound]), block, site.location)
+                let anyNext = SilEdit.placed(BuiltinInst("or_\(type.description)", type, [exitOf(kept, block), biased]), block, site.location)
+                // After the addition, not before: the vectorised body then adds
+                // each register in before testing it, and keeps fewer live at once
+                // (arm64's Int sum spilled four registers the other way).
+                block.instructions.insert(biased, at: at + 1)
+                block.instructions.insert(anyNext, at: at + 2)
+                kept.found[block] = anyNext
+            }
+        }
+
+        for site in sites {
+            site.rename(SilBuiltins.wrappingPrefix + site.name)
+        }
+
+        // Where the arms meet, each way in hands on what its way found: the choice's own way, nothing.
+        if latch !== first {
+            for kept in carried {
+                kept.combined!.setOperand(0, exitOf(kept, first))
+            }
+
+            var froms: SilBlock[>..] = [first]
+            froms.append(contentsOf: arms)
+            for from in froms {
+                var extra: SilValue[>..] = []
+                for k in carried {
+                    extra.append(from === first ? k.identity! : exitOf(k, from))
+                }
+
+                let terminator = from.terminator
+                if let branch = terminator as? BranchInst {
+                    var passed = branch.operands
+                    passed.append(contentsOf: extra)
+                    from.instructions[from.instructions.count - 1] = SilEdit.placed(BranchInst(latch, passed), from, branch.location)
+                } else if let choice = terminator as? CondBranchInst {
+                    var whenTrue = choice.trueArguments
+                    if choice.whenTrue === latch {
+                        whenTrue.append(contentsOf: extra)
+                    }
+
+                    var whenFalse = choice.falseArguments
+                    if choice.whenFalse === latch {
+                        whenFalse.append(contentsOf: extra)
+                    }
+
+                    from.instructions[from.instructions.count - 1] = SilEdit.placed(CondBranchInst(choice.condition, choice.whenTrue, whenTrue, choice.whenFalse, whenFalse), from, choice.location)
+                }
+            }
+        }
+
+        var round = back.operands
+        for k in carried {
+            round.append(exitOf(k, latch))
+        }
+
+        latch.instructions[latch.instructions.count - 1] = SilEdit.placed(BranchInst(header, round), latch, back.location)
+
+        // On the way out, before anything else, what the loop as written would have done.
+        let test = header.terminator as! CondBranchInst
+        let check = function.addBlock()
+        fn add(_ instruction: SilInstruction) -> SilInstruction {
+            if instruction.location == none {
+                instruction.location = test.location
+            }
+
+            return check.append(instruction)
+        }
+
+        fn located(_ instruction: SilInstruction, _ site: BuiltinInst) -> SilInstruction {
+            instruction.location = site.location
+            return instruction
+        }
+
+        // Whether an operation overflowed, from its running 'or': an addition's or a subtraction's sign, a
+        // multiplication's bits at all. The site wraps by now.
+        fn overflowed(_ site: BuiltinInst, _ bits: SilValue) -> SilValue {
+            let type = site.operands[0].type
+            let zero = add(IntegerLiteralInst(type, 0))
+            if bounded.contains(site) {
+                // An operand outside the bound either way: a bit at or above twice the bound.
+                let outside = add(IntegerLiteralInst(type, -(1 << (VersionLoops.bits(type) / 2))))
+                let masked = add(BuiltinInst("and_\(type.description)", type, [bits, outside]))
+                return add(located(BuiltinInst("cmp_ne_\(type.description)", SilType.bool, [masked, zero]), site))
+            }
+
+            let product = site.name == "\(SilBuiltins.wrappingPrefix)mul_\(type.description)"
+            return add(located(BuiltinInst(product ? "cmp_ne_\(type.description)" : "cmp_lt_\(type.description)", SilType.bool, [bits, zero]), site))
+        }
+
+        fn fail(_ condition: SilValue, _ site: BuiltinInst) {
+            let made = CondFailInst(condition, "integer overflow")
+            made.location = site.location
+            made.inlinedSite = site.inlinedSite
+            _ = add(made)
+        }
+
+        if large.count == 0 && firsts.count == 1 {
+            // One operation: it traps if it ever overflowed.
+            let site = firsts[0].site
+            fail(overflowed(site, firsts[0].first), site)
+            _ = add(BranchInst(test.whenFalse, test.falseArguments))
+        } else if byTurn {
+            let never = add(IntegerLiteralInst(SilType.int, Int.max))
+            // Every overflow of one iteration: the earliest traps.
+            var earliest: SilValue = firsts[0].first
+            for i in 1..<firsts.count {
+                earliest = add(BuiltinInst("min_Int", SilType.int, [earliest, firsts[i].first]))
+            }
+
+            let overflowed = add(BuiltinInst("cmp_ne_Int", SilType.bool, [earliest, never]))
+            for each in firsts {
+                let here = add(located(BuiltinInst("cmp_eq_Int", SilType.bool, [each.first, earliest]), each.site))
+                let fails = add(located(BuiltinInst("and_Bool", SilType.bool, [overflowed, here]), each.site))
+                fail(fails, each.site)
+            }
+
+            _ = add(BranchInst(test.whenFalse, test.falseArguments))
+        } else {
+            // Anything that might have overflowed: the loop as written, again.
+            var again: SilValue? = none
+            fn alsoIf(_ value: SilValue) {
+                if let so = again {
+                    again = add(BuiltinInst("or_Bool", SilType.bool, [so, value]))
+                } else {
+                    again = value
+                }
+            }
+
+            for each in large {
+                let type = each.type
+                let outside = add(IntegerLiteralInst(type, -(1 << (VersionLoops.bits(type) / 2 - 1))))
+                let zero = add(IntegerLiteralInst(type, 0))
+                let masked = add(BuiltinInst("and_\(type.description)", type, [each.bits, outside]))
+                alsoIf(add(BuiltinInst("cmp_ne_\(type.description)", SilType.bool, [masked, zero])))
+            }
+
+            for each in firsts {
+                alsoIf(overflowed(each.site, each.first))
+            }
+
+            // Fewer turns than 2^31 for an Int total, 2^15 for an I32, and a start within 2^62 or 2^30 either way.
+            if totals.count > 0 {
+                let trips = add(BuiltinInst("wrapping_sub_Int", SilType.int, [limit, start]))
+                var fewest = Int.max
+                for t in totals {
+                    let b = VersionLoops.bits(t.total.type)
+                    if b < fewest {
+                        fewest = b
+                    }
+                }
+
+                let turns = 1 << (fewest / 2 - 1)
+                let most = add(IntegerLiteralInst(SilType.int, turns))
+                let many = add(BuiltinInst("cmp_ge_Int", SilType.bool, [trips, most]))
+                alsoIf(many)
+            }
+
+            for t in totals {
+                let total = t.total
+                let from = entry[CanonicalLoops.argumentIndex(header.arguments, total)]
+                let reach = 1 << (VersionLoops.bits(total.type) - 2)
+                let high = add(IntegerLiteralInst(total.type, reach))
+                let low = add(IntegerLiteralInst(total.type, -reach))
+                let above = add(BuiltinInst("cmp_ge_\(total.type.description)", SilType.bool, [from, high]))
+                let below = add(BuiltinInst("cmp_le_\(total.type.description)", SilType.bool, [from, low]))
+                alsoIf(add(BuiltinInst("or_Bool", SilType.bool, [above, below])))
+            }
+
+            _ = add(CondBranchInst(again!, original, entry, test.whenFalse, test.falseArguments))
+        }
+
+        header.instructions[header.instructions.count - 1] = SilEdit.placed(CondBranchInst(test.condition, test.whenTrue, test.trueArguments, check, []), header, test.location)
+        return initial
+    }
+
+    /// A value deferOverflow carries round the copy: the header's argument, and where arms meet, what they found and its combination with it.
+    final class Kept {
+        let head: SilArgument
+        var found: Dictionary<SilBlock, SilValue> = [:]
+        var identity: IntegerLiteralInst? = none
+        var joined: SilArgument? = none
+        var combined: BuiltinInst? = none
+
+        init(_ head: SilArgument) {
+            self.head = head
+        }
+    }
+
+    /// What deferOverflow would do to a loop: the arms of its body, the
+    /// block going round and its branch back, the operations whose overflow
+    /// it would check after the loop, and of those the running totals, each
+    /// with the header's argument it adds to.
+    struct Plan {
+        let arms: SilBlock[>..]
+        let latch: SilBlock
+        let back: BranchInst
+        let sites: BuiltinInst[>..]
+        let totals: (site: BuiltinInst, total: SilArgument)[>..]
+    }
+
+    /// One block going round, or a choice of one or two arms, of no arguments, meeting in the block that does.
+    static fn through(_ arm: SilBlock) -> SilBlock? {
+        if let branch = arm.terminator as? BranchInst, arm.arguments.count == 0 {
+            return branch.target
+        }
+
+        return none
+    }
+
+    /// What deferOverflow would do to a loop (Plan); none when the body is
+    /// not of that shape or does what the copy may not.
+    ///
+    /// 'unchecked': whether an access cannot trap: in the copy, one marked
+    /// so; asked of the loop before it is copied, one that will be.
+    static fn plan(_ header: SilBlock, _ body: Set<SilBlock>, _ first: SilBlock, _ index: SilArgument, _ unchecked: (BuiltinInst) -> Bool) -> Plan? {
+        var arms: SilBlock[>..] = []
+        var latch: SilBlock
+        if let branch = first.terminator as? BranchInst, branch.target === header {
+            latch = first
+        } else if let choice = first.terminator as? CondBranchInst, choice.whenTrue !== choice.whenFalse, choice.whenTrue !== header, choice.whenFalse !== header,
+            choice.trueArgumentCount == 0 {
+            let a = choice.whenTrue
+            let b = choice.whenFalse
+            let throughA = VersionLoops.through(a)
+            let throughB = VersionLoops.through(b)
+            if let x = throughA, x === b {
+                arms = [a]
+                latch = b
+            } else if let y = throughB, y === a, choice.falseArguments.count == 0 {
+                arms = [b]
+                latch = a
+            } else if let meet = throughA, let other = throughB, meet === other, choice.falseArguments.count == 0, meet !== header {
+                arms = [a, b]
+                latch = meet
+            } else {
+                return none
+            }
+        } else {
+            return none
+        }
+
+        guard let latchBranch = latch.terminator as? BranchInst, latchBranch.target === header else {
+            return none
+        }
+
+        if body.count != 2 + arms.count + (latch === first ? 0 : 1) || arms.contains(where: { !body.contains($0) }) || !body.contains(latch) {
+            return none
+        }
+
+        var blocks: SilBlock[>..] = [first]
+        blocks.append(contentsOf: arms)
+        if latch !== first {
+            blocks.append(latch)
+        }
+
+        var sites: BuiltinInst[>..] = []
+        var writes = false
+        var instructions: SilInstruction[>..] = header.instructions
+        for b in blocks {
+            instructions.append(contentsOf: b.instructions)
+        }
+
+        for instruction in instructions {
+            if let builtin = instruction as? BuiltinInst {
+                // The induction step: one more than an index below the bound, which cannot overflow.
+                if builtin.name == "add_Int" && builtin.operands[0] === index && builtin.operands[1] is IntegerLiteralInst {
+                    continue
+                }
+
+                if instruction.block !== header && VersionLoops.deferrable(builtin.name) != none {
+                    sites.append(builtin)
+                    continue
+                }
+
+                // An exclusivity check is left out too: it can trap, and must not after an overflow.
+                if builtin.name == "array_set_unique" && unchecked(builtin)
+                    && ArrayType.elementOf((builtin.operands[0].type as! AddressType).pointee)!.isTrivial {
+                    writes = true
+                    continue
+                }
+
+                if (builtin.name == "array_get" || builtin.name == "array_get_borrowed") && unchecked(builtin) && builtin.type.isTrivial {
+                    continue
+                }
+
+                if builtin.name == "array_count" || Simplify.pure(builtin.name) {
+                    continue
+                }
+
+                return none
+            }
+
+            if instruction is IntegerLiteralInst || instruction is FloatLiteralInst || instruction is StructExtractInst || instruction is TupleExtractInst
+                || instruction is LoadBorrowInst || instruction is EndBorrowInst || instruction is BranchInst || instruction is CondBranchInst {
+                continue
+            }
+
+            if let load = instruction as? LoadInst, load.kind == .Trivial {
+                continue
+            }
+
+            return none
+        }
+
+        // Each way into the block the arms meet in, and what it hands that block's argument.
+        var froms: SilBlock[>..] = [first]
+        froms.append(contentsOf: arms)
+        fn incoming(_ joined: SilArgument) -> (from: SilBlock, value: SilValue)[>..] {
+            let at = CanonicalLoops.argumentIndex(latch.arguments, joined)
+            var edges: (from: SilBlock, value: SilValue)[>..] = []
+            for from in froms {
+                if let branch = from.terminator as? BranchInst {
+                    if branch.target === latch {
+                        edges.append((from: from, value: branch.operands[at]))
+                    }
+                } else if let choice = from.terminator as? CondBranchInst {
+                    if choice.whenTrue === latch {
+                        edges.append((from: from, value: choice.trueArguments[at]))
+                    }
+
+                    if choice.whenFalse === latch {
+                        edges.append((from: from, value: choice.falseArguments[at]))
+                    }
+                }
+            }
+
+            return edges
+        }
+
+        // Running totals: an addition or subtraction of a header argument
+        // that only it uses in the loop, handed round as that argument's next
+        // value — or, made in an arm, handed to where the arms meet, the
+        // total as it was the other way; the header may hand it on out of the loop.
+        var totals: (site: BuiltinInst, total: SilArgument)[>..] = []
+        if !writes && header.arguments.allSatisfy({ $0.type.isTrivial }) {
+            var looked: SilInstruction[>..] = []
+            for i in 0..<(header.instructions.count - 1) {
+                looked.append(header.instructions[i])
+            }
+
+            for b in blocks {
+                looked.append(contentsOf: b.instructions)
+            }
+
+            fn usesOf(_ value: SilValue) -> Int {
+                var count = 0
+                for i in looked {
+                    for o in i.operands {
+                        if o === value {
+                            count += 1
+                        }
+                    }
+                }
+
+                return count
+            }
+
+            for site in sites {
+                let op = VersionLoops.deferrable(site.name)!.op
+                if op != "add" && op != "sub" {
+                    continue
+                }
+
+                let sides: Int[>..] = op == "add" ? [0, 1] : [0]
+                for side in sides {
+                    guard let total = site.operands[side] as? SilArgument, total.block === header, total !== index else {
+                        continue
+                    }
+
+                    let next = latchBranch.operands[CanonicalLoops.argumentIndex(header.arguments, total)]
+                    var handed = false
+                    if next === site {
+                        handed = (site.block! === first || site.block! === latch) && usesOf(total) == 1
+                    } else if let joined = next as? SilArgument, joined.block === latch, latch !== first, arms.contains(where: { $0 === site.block! }), usesOf(joined) == 1 {
+                        let edges = incoming(joined)
+                        var others = 0
+                        for e in edges {
+                            if e.from !== site.block! {
+                                others += 1
+                            }
+                        }
+
+                        handed = edges.allSatisfy({ e in e.from === site.block! ? e.value === site : e.value === total })
+                            && usesOf(total) == 1 + others
+                    }
+
+                    if handed {
+                        totals.append((site: site, total: total))
+                        break
+                    }
+                }
+            }
+        }
+
+        return Plan(arms: arms, latch: latch, back: latchBranch, sites: sites, totals: totals)
+    }
+
+    /// Whether a loop divides by what it does not change: a divisor its copy checks once, before it.
+    static fn divides(_ body: Body) -> Bool {
+        for b in body.blocks {
+            for i in b.instructions {
+                if let division = i as? BuiltinInst, VersionLoops.division(division.name) != none, !VersionLoops.inside(division.operands[1], body) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// The integer type a builtin's name ends in, after its operation: 'Int' of 'div_Int'.
+    static fn integerNamed(_ name: String) -> SilType? {
+        let rest = String(name.dropFirst(4))
+        return SilType.integers.first(where: { $0.description == rest })
+    }
+
+    /// A division or remainder of an integer, and whether it is signed: what traps on a divisor of 0, or of -1 for a signed one.
+    static fn division(_ name: String) -> Bool? {
+        if name.utf8Count < 5 || !(name.hasPrefix("div_") || name.hasPrefix("rem_")) {
+            return none
+        }
+
+        guard let type = VersionLoops.integerNamed(name), let info = SilType.integerInfo(type), info.bits <= 64 else {
+            return none
+        }
+
+        return info.signed
+    }
+
+    /// The checked additions, subtractions and multiplications whose
+    /// overflow can be checked after the loop: of a signed integer of up to
+    /// 64 bits, Int's or I32's.
+    static fn deferrable(_ name: String) -> (op: String, type: SilType)? {
+        if name.utf8Count < 5 || !(name.hasPrefix("add_") || name.hasPrefix("sub_") || name.hasPrefix("mul_")) {
+            return none
+        }
+
+        guard let type = VersionLoops.integerNamed(name), let info = SilType.integerInfo(type), info.bits <= 64, info.signed else {
+            return none
+        }
+
+        return (op: name.hasPrefix("add_") ? "add" : name.hasPrefix("sub_") ? "sub" : "mul", type: type)
+    }
+
+    static fn bits(_ type: SilType) -> Int => SilType.integerInfo(type)!.bits
+
+    /// The copy's header.
+    static fn version(_ function: SilFunction, _ loop: Loop) -> SilBlock {
+        let header = loop.header
+        let body = loop.body
+        let preheader = loop.preheader
+        let test = loop.test
+        let index = loop.index
+        let bound = loop.bound
+        let accesses = loop.accesses
+        let offsets = loop.offsets
+        let liveOut = loop.liveOut
+
+        // The copy, block by block, in the order of the function.
+        var blocks: Dictionary<SilBlock, SilBlock> = [:]
+        var copies = Set<SilBlock>()
+        var values: Dictionary<SilValue, SilValue> = [:]
+        var originals: SilBlock[>..] = []
+        for b in function.blocks {
+            if body.contains(b) {
+                originals.append(b)
+            }
+        }
+
+        for original in originals {
+            let copy = function.addBlock()
+            blocks[original] = copy
+            _ = copies.insert(copy)
+            for argument in original.arguments {
+                values[argument] = copy.addArgument(argument.type, guaranteed: argument.isGuaranteed)
+            }
+        }
+
+        var copied: SilInstruction[>..] = []
+        var divisions: BuiltinInst[>..] = []
+        for original in originals {
+            for instruction in original.instructions {
+                let copy = instruction.clone({ $0 }, { b in blocks[b] ?? b })
+                copy.inlinedSite = instruction.inlinedSite
+                if let builtin = copy as? BuiltinInst, VersionLoops.holds(accesses, instruction) {
+                    builtin.inBounds = true
+                }
+
+                // A division by what the loop does not change, its divisor checked before the loop.
+                if let divided = copy as? BuiltinInst, VersionLoops.division(divided.name) != none, !VersionLoops.inside(instruction.operands[1], body) {
+                    divided.inBounds = true
+                    let divisor = instruction.operands[1]
+                    let kind = String(divided.name.dropFirst(4))
+                    if !divisions.contains(where: { d in d.operands[1] === divisor && String(d.name.dropFirst(4)) == kind }) {
+                        divisions.append(instruction as! BuiltinInst)
+                    }
+                }
+
+                // An index at an offset is in range there, so cannot have overflowed.
+                if let added = copy as? BuiltinInst, let offset = instruction as? BuiltinInst, VersionLoops.holds(offsets, offset) {
+                    match offset.name {
+                        case "add_Int", "wrapping_add_Int" => added.rename("wrapping_add_Int")
+                        case "mul_Int", "wrapping_mul_Int" => added.rename("wrapping_mul_Int")
+                        default                            => added.rename("wrapping_sub_Int")
+                    }
+                }
+
+                values[instruction] = copy
+                _ = blocks[original]!.append(copy)
+                copied.append(copy)
+            }
+        }
+
+        for instruction in copied {
+            for i in 0..<instruction.operands.count {
+                if let replacement = values[instruction.operands[i]] {
+                    instruction.setOperand(i, replacement)
+                }
+            }
+        }
+
+        // Both ways out meet in a block that takes, besides the exit's own
+        // arguments, what the code after uses of the loop's work.
+        if liveOut.count > 0 {
+            let exit = test.whenFalse
+            let join = function.addBlock()
+            var passed: SilValue[>..] = []
+            for a in exit.arguments {
+                passed.append(join.addArgument(a.type, guaranteed: a.isGuaranteed))
+            }
+
+            var results: SilValue[>..] = []
+            for v in liveOut {
+                results.append(join.addArgument(v.type))
+            }
+
+            let onward = BranchInst(exit, passed)
+            onward.location = test.location
+            _ = join.append(onward)
+
+            for b in function.blocks {
+                if body.contains(b) || copies.contains(b) || b === join {
+                    continue
+                }
+
+                for user in b.instructions {
+                    for i in 0..<user.operands.count {
+                        if let which = liveOut.firstIndex(where: { $0 === user.operands[i] }) {
+                            user.setOperand(i, results[which])
+                        }
+                    }
+                }
+            }
+
+            for which in 0..<2 {
+                let from = which == 0 ? header : blocks[header]!
+                let branch = from.terminator as! CondBranchInst
+                var falseArguments = branch.falseArguments
+                for v in liveOut {
+                    falseArguments.append(which == 0 ? v : values[v] ?? v)
+                }
+
+                from.instructions[from.instructions.count - 1] = SilEdit.placed(
+                    CondBranchInst(branch.condition, branch.whenTrue, branch.trueArguments, join, falseArguments),
+                    from,
+                    branch.location
+                )
+            }
+        }
+
+        // Before the loop: the one check that picks the copy.
+        let entry = preheader.terminator as! BranchInst
+        let start = entry.operands[CanonicalLoops.argumentIndex(header.arguments, index)]
+        let at = entry.location
+        var checks: SilInstruction[>..] = []
+        fn add(_ instruction: SilInstruction) -> SilInstruction {
+            instruction.block = preheader
+            instruction.location = at
+            checks.append(instruction)
+            return instruction
+        }
+
+        fn countOf(_ given: SilValue) -> SilValue {
+            var array = given
+            // A field read in the loop is read again before it, of the same object.
+            if let field = array as? RefElementAddrInst, VersionLoops.inside(field, body) {
+                array = add(RefElementAddrInst(field.reference, field.fieldIndex))
+            }
+
+            if !(array.type is AddressType) {
+                return add(BuiltinInst("array_count", SilType.int, [array]))
+            }
+
+            let borrowed = add(LoadBorrowInst(array))
+            let count = add(BuiltinInst("array_count", SilType.int, [borrowed]))
+            _ = add(EndBorrowInst(borrowed))
+            return count
+        }
+
+        let zero = add(IntegerLiteralInst(SilType.int, 0))
+        var ok: SilValue = add(BuiltinInst("cmp_ge_Int", SilType.bool, [start, zero]))
+        var counts: (array: SilValue, count: SilValue)[>..] = []
+        var limit = bound
+        if VersionLoops.inside(bound, body) {
+            let counted = VersionLoops.arrayOf((bound as! BuiltinInst).operands[0], body, { false })!
+            limit = countOf(counted)
+            counts.append((array: counted, count: limit))
+        }
+
+        for each in loop.arrays {
+            var count: SilValue
+            if let known = counts.first(where: { VersionLoops.same($0.array, each.array) }) {
+                count = known.count
+            } else {
+                count = countOf(each.array)
+                counts.append((array: each.array, count: count))
+            }
+
+            // A U8 or U16 at any index: 'span <= count', the span being 2^8 or 2^16.
+            if each.span != 0 {
+                let least = add(IntegerLiteralInst(SilType.int, each.span))
+                let fits = add(BuiltinInst("cmp_le_Int", SilType.bool, [least, count]))
+                ok = add(BuiltinInst("and_Bool", SilType.bool, [ok, fits]))
+                continue
+            }
+
+            // At an offset above: 'offset >= 0' and 'n <= count - offset', which with 'start >= 0' puts every
+            // index in range, and leaves no room for 'i + offset' to overflow. Below: 'offset >= 0',
+            // 'start >= offset' and 'n <= count', and 'i - offset' lies between 0 and 'i'.
+            if let offset = each.offset {
+                let positive = add(BuiltinInst("cmp_ge_Int", SilType.bool, [offset, zero]))
+                ok = add(BuiltinInst("and_Bool", SilType.bool, [ok, positive]))
+                if each.below {
+                    let after = add(BuiltinInst("cmp_ge_Int", SilType.bool, [start, offset]))
+                    ok = add(BuiltinInst("and_Bool", SilType.bool, [ok, after]))
+                } else {
+                    count = add(BuiltinInst("wrapping_sub_Int", SilType.int, [count, offset]))
+                }
+            }
+
+            // Scaled by m: 'n <= count / m', as every index is below 'n * m'.
+            if each.scale > 1 {
+                let scale = add(IntegerLiteralInst(SilType.int, each.scale))
+                count = add(BuiltinInst("div_Int", SilType.int, [count, scale]))
+            }
+
+            let fits = add(BuiltinInst("cmp_le_Int", SilType.bool, [limit, count]))
+            ok = add(BuiltinInst("and_Bool", SilType.bool, [ok, fits]))
+        }
+
+        // A division by what the loop does not change is checked once too: in the copy it cannot trap.
+        for division in divisions {
+            let divisor = division.operands[1]
+            let type = divisor.type
+            let nought = add(IntegerLiteralInst(type, 0))
+            let notZero = add(BuiltinInst("cmp_ne_\(type.description)", SilType.bool, [divisor, nought]))
+            ok = add(BuiltinInst("and_Bool", SilType.bool, [ok, notZero]))
+            if VersionLoops.division(division.name) == true {
+                let minusOne = add(IntegerLiteralInst(type, -1))
+                let notMinusOne = add(BuiltinInst("cmp_ne_\(type.description)", SilType.bool, [divisor, minusOne]))
+                ok = add(BuiltinInst("and_Bool", SilType.bool, [ok, notMinusOne]))
+            }
+        }
+
+        var copiedBody = Set<SilBlock>()
+        for b in body.blocks {
+            _ = copiedBody.insert(blocks[b]!)
+        }
+
+        let deferred = VersionLoops.deferOverflow(
+            function,
+            blocks[header]!,
+            copiedBody,
+            blocks[test.whenTrue]!,
+            values[index]! as! SilArgument,
+            header,
+            entry.operands,
+            start,
+            limit,
+            { add($0) }
+        )
+
+        // A loop of a few turns runs as written: the copy whose overflow is
+        // checked after it pays for that check on the way out however few
+        // turns it makes, and a short one has nothing to vectorise (narrowSum's
+        // tail, of fewer than 16 I32s and often none, 200,000 times a run).
+        if deferred.count > 0 {
+            let trips = add(BuiltinInst("wrapping_sub_Int", SilType.int, [limit, start]))
+            let fewest = add(IntegerLiteralInst(SilType.int, VersionLoops.shortLoop))
+            let many = add(BuiltinInst("cmp_ge_Int", SilType.bool, [trips, fewest]))
+            ok = add(BuiltinInst("and_Bool", SilType.bool, [ok, many]))
+        }
+
+        var place = preheader.instructions.count - 1
+        for check in checks {
+            preheader.instructions.insert(check, at: place)
+            place += 1
+        }
+
+        var copyArguments = entry.operands
+        copyArguments.append(contentsOf: deferred)
+        preheader.instructions[preheader.instructions.count - 1] = SilEdit.placed(CondBranchInst(ok, blocks[header]!, copyArguments, header, entry.operands), preheader, at)
+        return blocks[header]!
+    }
+}

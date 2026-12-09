@@ -1,0 +1,1250 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Compilation.Testing.cs, Compilation.Fuzzing.cs and
+// TestOptions.cs: '@test', '@bench' and '@fuzz' (docs/05 §5.1), the
+// functions 'sable test', 'sable bench' and 'sable fuzz' collect into a
+// harness.
+//
+// A test takes nothing and gives nothing back; it may throw, and an error it
+// throws fails it. One given 'arguments:', arrays, takes parameters, and is a
+// test for each value. A benchmark takes nothing, and its whole body is
+// timed, or takes a 'Sable.Testing.Bencher', and times what it hands the
+// bencher's 'iterate'; given 'arguments:', it takes parameters for them after
+// that. Either is a function of a module or a static method of a type that is
+// not generic, so that the harness has one thing to call, and is not generic;
+// either may be async, and is awaited.
+//
+// A fuzz target takes one 'U8[:]', the fuzzer's input, or values made of it,
+// of types that conform to 'Sable.Testing.Arbitrary' (checkFuzzTarget), and
+// gives nothing back; it fails by trapping or by throwing. It is called from
+// C, once an input, so it is not async; like the others it is a function of
+// a module or a static method of a type that is not generic, and is not
+// generic itself.
+//
+// '@test(traps)' marks a test that passes by trapping, and fails if it
+// returns; '@test(traps: "out of range")' also wants the trap's message to
+// contain that. In an ordinary build they are functions like any other. The
+// checks are made in every build, so that a malformed test is found when it
+// is written rather than when the tests are first run.
+//
+// '@test(timeout:)' is nanoseconds (Int), a whole number of the TimeSpan's
+// ticks the C# has, as the port's other times are.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+/// Which harness a function is for: '@test''s, '@bench''s or '@fuzz''s.
+@derive(Equatable)
+public enum TestKind {
+    Test
+    Bench
+    Fuzz
+}
+
+/// A function marked '@test', '@bench' or '@fuzz' that the harness can call,
+/// and how.
+public final class TestFunction {
+    public let symbol: FunctionSymbol
+    public let syntax: FunctionDeclarationSyntax
+    public let tree: SourceFile
+    public let kind: TestKind
+    public let moduleName: String
+
+    /// What names it from a file of its own module: the function's name, or
+    /// its type's path and its name for a static method ('Suite.checks').
+    public let callPath: String
+
+    /// Whether it is declared to throw: an error it throws fails the test.
+    public let isThrowing: Bool
+
+    /// A benchmark that takes the 'Bencher' and calls 'iterate' itself.
+    public let takesBencher: Bool
+
+    /// '@test(traps)': none for a test that must not trap; for one that
+    /// must, what the trap's message must contain, empty for any.
+    public var expectedTrap: String? = none
+
+    /// '@test(tags: ["slow"])': what a filter may ask for it by.
+    public var tags: String[>..] = []
+
+    /// '@test(timeout: .seconds(5))': how many nanoseconds it may run, a
+    /// whole number of 100 ns ticks; none for as long as it takes.
+    public var timeout: Int? = none
+
+    /// '@test(arguments: [1, 2])': the arrays its cases are made from, as
+    /// they are written: one of what it is called with, a tuple for several
+    /// parameters; or one for each parameter, every value of one with every
+    /// value of the others. Empty for a test that takes nothing.
+    public var arguments: ExpressionSyntax[>..] = []
+
+    /// How the suite an instance method is a test of is made, one for each
+    /// test; none for a function or a static method.
+    public var suite: TestMaking? = none
+
+    /// The fixtures it takes, after its case's arguments.
+    public var fixtures: TestFixture[>..] = []
+
+    /// The suite's attribute's options and its own, which win.
+    var options: TestOptions[>..] = []
+
+    /// '@fuzz(mutator: mutated)': the function of the target's module that
+    /// makes another input of one, in place of the fuzzer's own changes to
+    /// its bytes; none for those.
+    public var mutator: String? = none
+
+    public init(_ symbol: FunctionSymbol, _ syntax: FunctionDeclarationSyntax, _ tree: SourceFile, _ kind: TestKind, _ moduleName: String, _ callPath: String, _ isThrowing: Bool, _ takesBencher: Bool) {
+        self.symbol = symbol
+        self.syntax = syntax
+        self.tree = tree
+        self.kind = kind
+        self.moduleName = moduleName
+        self.callPath = callPath
+        self.isThrowing = isThrowing
+        self.takesBencher = takesBencher
+    }
+
+    /// An async test: the harness awaits it.
+    public var isAsync: Bool => symbol.isAsync
+
+    /// The parameters 'arguments:' gives values for: all but a benchmark's
+    /// 'Bencher', which comes first, and a test's fixtures, which come last.
+    public var argumentParameters: ParameterSymbol[>..] {
+        get {
+            var found: ParameterSymbol[>..] = []
+            var i = takesBencher ? 1 : 0
+            while i < symbol.parameters.count - fixtures.count {
+                found.append(symbol.parameters[i])
+                i += 1
+            }
+
+            return found
+        }
+    }
+
+    /// '@test(retry: 3)': how many more times it is tried while it fails.
+    public var retries: Int {
+        get {
+            for option in options {
+                if let retries = option.retries {
+                    return retries
+                }
+            }
+
+            return 0
+        }
+    }
+
+    /// 'collection: "database"': tests of one are not run at once; empty for none.
+    public var collection: String {
+        get {
+            for option in options {
+                if let collection = option.collection {
+                    return collection
+                }
+            }
+
+            return ""
+        }
+    }
+
+    /// 'serialized': not run while another of its suite so marked is.
+    public var isSerialized: Bool => options.contains(where: { $0.isSerialized })
+
+    /// 'explicit': run only when asked for.
+    public var isExplicit: Bool => options.contains(where: { $0.isExplicit })
+
+    /// Why it is not to be run, and when: the suite's reasons after its own.
+    public var skips: TestSkip[>..] {
+        get {
+            var found: TestSkip[>..] = []
+            for option in options {
+                if let skip = option.skip {
+                    found.append(skip)
+                }
+            }
+
+            return found
+        }
+    }
+
+    /// The suite's name: its type's path in its module, or the module alone.
+    public var suiteName: String {
+        get {
+            var dot = -1
+            var at = 0
+            for c in callPath {
+                if c == '.' {
+                    dot = at
+                }
+
+                at += 1
+            }
+
+            if dot < 0 {
+                return moduleName
+            }
+
+            let path = TextBuilder()
+            at = 0
+            for c in callPath {
+                if at == dot {
+                    break
+                }
+
+                path.append(c)
+                at += 1
+            }
+
+            return moduleName.isEmpty ? path.build() : "\(moduleName).\(path.build())"
+        }
+    }
+
+    /// As the harness lists and filters it: 'Module.function', or
+    /// 'Module.Type.function'.
+    public var qualifiedName: String => moduleName.isEmpty ? callPath : "\(moduleName).\(callPath)"
+
+    /// Where it is declared: 'file:line'.
+    public var location: String {
+        get {
+            return "\(tree.path):\(SourceLines(tree.text).linePosition(syntax.identifier.span.start).line)"
+        }
+    }
+
+    /// A fuzz target that takes the fuzzer's bytes as they are, one 'U8[:]';
+    /// another is called with arbitrary values made of them.
+    public var takesBytes: Bool => kind == .Fuzz && Compilation.isFuzzInput(symbol)
+}
+
+/// 'skip: "why"', or 'skip(if: condition, "why")'.
+public struct TestSkip {
+    /// As it is written, in the file of what it is written on; none for always.
+    public let condition: ExpressionSyntax?
+    public let reason: String
+
+    /// Whether the suite says it, rather than the test.
+    public let onSuite: Bool
+
+    public init(_ condition: ExpressionSyntax?, _ reason: String, _ onSuite: Bool) {
+        self.condition = condition
+        self.reason = reason
+        self.onSuite = onSuite
+    }
+}
+
+/// A parameter that a fixture ('Sable.Testing.Fixture') is passed for.
+public struct TestFixture {
+    public let label: String?
+
+    /// Its type, as it is written there.
+    public let written: String
+
+    /// How one is made.
+    public let making: TestMaking
+
+    public init(_ label: String?, _ written: String, _ making: TestMaking) {
+        self.label = label
+        self.written = written
+        self.making = making
+    }
+}
+
+/// How a suite or a fixture is made: by its initialiser, given fixtures.
+public struct TestMaking {
+    public let type: NamedTypeSymbol
+    public let moduleName: String
+
+    /// What names the type from a file of its module.
+    public let path: String
+
+    /// The file it is declared in; none for the standard library's, whose
+    /// initialiser takes nothing.
+    public let tree: SourceFile?
+    public let parameters: TestFixture[>..]
+    public let isAsync: Bool
+    public let isThrowing: Bool
+
+    public init(_ type: NamedTypeSymbol, _ moduleName: String, _ path: String, _ tree: SourceFile?, _ parameters: TestFixture[>..], _ isAsync: Bool, _ isThrowing: Bool) {
+        self.type = type
+        self.moduleName = moduleName
+        self.path = path
+        self.tree = tree
+        self.parameters = parameters
+        self.isAsync = isAsync
+        self.isThrowing = isThrowing
+    }
+
+    public var qualifiedName: String => moduleName.isEmpty ? path : "\(moduleName).\(path)"
+
+    /// Whether a file of any other module may name it.
+    public var isPublic: Bool => type.declaredAccessibility == .Public
+}
+
+/// What '@test(…)' says of a test, or '@suite(…)' of a suite's.
+final class TestOptions {
+    var trap: String? = none
+    var tags: String[>..] = []
+    var timeout: Int? = none
+    var arguments: ExpressionSyntax[>..] = []
+    var retries: Int? = none
+    var collection: String? = none
+    var isSerialized: Bool = false
+    var isExplicit: Bool = false
+    var skip: TestSkip? = none
+
+    /// Whether it is a '@suite''s, which takes neither arguments nor a trap.
+    let onSuite: Bool
+
+    init(onSuite: Bool = false) {
+        self.onSuite = onSuite
+    }
+
+    /// Whether it says what only a test's or a suite's may.
+    var isTestOnly: Bool => retries != none || collection != none || isSerialized || isExplicit || skip != none
+
+    /// What both attributes take, for a message.
+    static let common = "'tags: [\"text\"]', 'timeout: .seconds(5)', 'retry: 3', 'skip: \"why\"' or 'skip(if: condition, \"why\")', 'collection: \"name\"', 'serialized' and 'explicit'"
+
+    /// Reads the attribute's arguments; gives the one that is not one '@test'
+    /// takes, or none.
+    fn read(_ attribute: AttributeSyntax) -> SyntaxNode? {
+        guard let list = attribute.argumentList else {
+            return none
+        }
+
+        var seen = Set<String>()
+        var inArguments = false
+        if list.arguments.count == 0 {
+            return list.node
+        }
+
+        for argument in list.arguments {
+            let name = argument.nameToken?.text ?? ""
+            if name.isEmpty {
+                // A word alone, as a name; or another array of arguments.
+                let word = argument.expression.node.text.trimmed()
+                if (word == "traps" || word == "serialized" || word == "explicit") && !(word == "traps" && onSuite) && seen.insert(word) {
+                    trap = word == "traps" ? "" : trap
+                    isSerialized = isSerialized || word == "serialized"
+                    isExplicit = isExplicit || word == "explicit"
+                    inArguments = false
+                } else if let skipped = skipOf(argument.expression), seen.insert("skip") {
+                    skip = skipped
+                    inArguments = false
+                } else if inArguments {
+                    arguments.append(argument.expression)
+                } else {
+                    return argument.node
+                }
+
+                continue
+            }
+
+            inArguments = name == "arguments"
+            if !seen.insert(name) {
+                return argument.node
+            }
+
+            if name == "traps" && !onSuite, let text = TestOptions.text(argument.expression) {
+                trap = text
+            } else if name == "tags", let written = TestOptions.tagsOf(argument.expression) {
+                tags.append(contentsOf: written)
+            } else if name == "timeout", let length = TestOptions.duration(argument.expression) {
+                timeout = length
+            } else if name == "retry", let count = TestOptions.retryCount(argument.expression) {
+                retries = count
+            } else if name == "collection", let named = TestOptions.text(argument.expression), !named.isEmpty && !named.contains(where: { $0.isControl }) {
+                collection = named
+            } else if name == "skip", let reason = TestOptions.text(argument.expression) {
+                skip = TestSkip(none, reason, onSuite)
+            } else if name == "arguments" && !onSuite {
+                arguments.append(argument.expression)
+            } else {
+                return argument.node
+            }
+        }
+
+        return none
+    }
+
+    /// 'tags: [...]' of plain strings that are each a tag; none otherwise.
+    static fn tagsOf(_ expression: ExpressionSyntax) -> String[>..]? {
+        guard let array = ArrayExpressionSyntax.cast(expression.node) else {
+            return none
+        }
+
+        var found: String[>..] = []
+        for element in array.elements {
+            guard let tag = TestOptions.text(element), TestOptions.isTag(tag) else {
+                return none
+            }
+
+            found.append(tag)
+        }
+
+        return found
+    }
+
+    /// 'retry: 3': an integer literal from 1 to 100.
+    static fn retryCount(_ expression: ExpressionSyntax) -> Int? {
+        guard let literal = LiteralExpressionSyntax.cast(expression.node), literal.token.kind == SableKind.IntegerLiteralToken.raw else {
+            return none
+        }
+
+        // int.TryParse: decimal digits alone, as a literal is written.
+        var value = 0
+        var digits = 0
+        for c in literal.token.text {
+            if !c.isAsciiDigit {
+                return none
+            }
+
+            value = value * 10 + (c.codePoint - 0x30)
+            digits += 1
+            if value > 100 {
+                return none
+            }
+        }
+
+        return digits > 0 && value > 0 ? value : none
+    }
+
+    /// 'skip(if: condition, "why")'; without the reason, the condition is it.
+    fn skipOf(_ expression: ExpressionSyntax) -> TestSkip? {
+        guard let invocation = InvocationExpressionSyntax.cast(expression.node), invocation.trailingClosure == none,
+            let callee = IdentifierNameSyntax.cast(invocation.expression.node), callee.identifier.text == "skip", let list = invocation.argumentList else {
+            return none
+        }
+
+        let given = list.arguments
+        if given.count != 1 && given.count != 2 {
+            return none
+        }
+
+        guard let first = given[0].nameToken, first.text == "if" else {
+            return none
+        }
+
+        let condition = given[0].expression
+        if given.count == 1 {
+            return TestSkip(condition, condition.node.text.trimmed(), onSuite)
+        }
+
+        if given[1].nameToken == none, let reason = TestOptions.text(given[1].expression) {
+            return TestSkip(condition, reason, onSuite)
+        }
+
+        return none
+    }
+
+    /// A plain string: no interpolation, nothing to evaluate.
+    static fn text(_ expression: ExpressionSyntax) -> String? {
+        guard let literal = LiteralExpressionSyntax.cast(expression.node), literal.token.kind == SableKind.StringLiteralToken.raw else {
+            return none
+        }
+
+        return Compilation.stringLiteral(literal.node)
+    }
+
+    /// A tag a filter can be written with: no space, nor what a filter is
+    /// put together with.
+    static fn isTag(_ tag: String) -> Bool {
+        if tag.isEmpty {
+            return false
+        }
+
+        for c in tag {
+            if c.isWhitespace || c.isControl || c == '&' || c == '|' || c == '!' || c == '(' || c == ')' || c == '*' || c == ',' || c == '"' {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// '.seconds(5)', '.milliseconds(200)' or '.minutes(2)', as Sable.Time's
+    /// Duration has them, of a literal: nanoseconds, a whole number of ticks
+    /// as TimeSpan.FromSeconds gives them (truncated).
+    static fn duration(_ expression: ExpressionSyntax) -> Int? {
+        // Trimmed, without the ')'s it ends with, and split at each '('.
+        var written = expression.node.text.trimmed()
+        while written.hasSuffix(")") {
+            written = written.trimmingSuffix(")")
+        }
+
+        let parts = written.split(separator: '(')
+        if parts.count != 2 {
+            return none
+        }
+
+        let unit = parts[0]
+        // double.TryParse with AllowDecimalPoint: digits, and a point among
+        // them, once the separators are gone.
+        let number = TextBuilder()
+        var digits = 0
+        var points = 0
+        for c in parts[1] {
+            if c == '_' {
+                continue
+            }
+
+            if c.isAsciiDigit {
+                digits += 1
+            } else if c == '.' {
+                points += 1
+            } else {
+                return none
+            }
+
+            number.append(c)
+        }
+
+        if digits == 0 || points > 1 {
+            return none
+        }
+
+        var cleaned = number.build()
+        if cleaned.hasSuffix(".") {
+            cleaned += "0"
+        }
+
+        guard let value = try? F64.parse(cleaned), value > 0 else {
+            return none
+        }
+
+        var seconds: F64? = none
+        if unit == ".seconds" {
+            seconds = value
+        } else if unit == ".milliseconds" {
+            seconds = value / 1000
+        } else if unit == ".minutes" {
+            seconds = value * 60
+        }
+
+        if let length = seconds, length < 1e9 {
+            return Int.clamping(length * 10_000_000.0) * 100
+        }
+
+        return none
+    }
+}
+
+/// What a check of a test reports to: whether anything was wrong, and,
+/// where there is somewhere to report, what.
+final class TestReport {
+    var ok: Bool = true
+    let reporting: Bool
+    var diagnostics: SableDiagnostic[>..] = []
+
+    init(_ reporting: Bool) {
+        self.reporting = reporting
+    }
+
+    fn report(_ code: ErrorCode, _ span: TextSpan, _ message: String) {
+        ok = false
+        if reporting {
+            diagnostics.append(SableDiagnostic.error(code, span, message))
+        }
+    }
+}
+
+extension Compilation {
+    static var benchTakes: String => "'@bench' takes nothing, or 'arguments: [...]', the values it is run with, and 'tags: [\"text\"]'"
+    static var testAttribute: String => "test"
+    static var benchAttribute: String => "bench"
+    static var fuzzAttribute: String => "fuzz"
+    static var suiteAttribute: String => "suite"
+
+    static var mutatorExpected: String {
+        get {
+            return "'@fuzz' takes nothing, or 'mutator: f' for a function of the module, 'f(_ input: U8[:], _ seed: U64) -> U8[>..]', that makes another input of one"
+        }
+    }
+
+    /// How many values a fuzz target may take: what Sable.Testing's
+    /// 'fuzzCall' is written for.
+    static var mostFuzzArguments: Int => 4
+
+    /// Every well-formed '@test' (or '@bench') function, in file and source order.
+    public fn getTestFunctions(_ kind: TestKind) -> TestFunction[>..] {
+        var found: TestFunction[>..] = []
+        for tree in syntaxTrees {
+            if !hasFileScope(tree) {
+                continue
+            }
+
+            for node in tree.root.descendantNodes() {
+                guard let declaration = FunctionDeclarationSyntax.cast(node) else {
+                    continue
+                }
+
+                if Compilation.kindOf(declaration) == kind, let test = examine(declaration, tree, TestReport(false)) {
+                    found.append(test)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The file's '@suite' structs and classes and its '@test', '@bench'
+    /// and '@fuzz' functions, in document order: found once a compilation.
+    fn testDeclarationsOf(_ tree: SourceFile) -> (suites: SyntaxNode[>..], functions: SyntaxNode[>..]) {
+        if let known = testDeclarations[tree] {
+            return known
+        }
+
+        var suites: SyntaxNode[>..] = []
+        var functions: SyntaxNode[>..] = []
+        for node in tree.root.descendantNodes() {
+            if StructDeclarationSyntax.cast(node) != none || ClassDeclarationSyntax.cast(node) != none {
+                if Compilation.attributesOf(node).contains(where: { Compilation.attributeName($0) == Compilation.suiteAttribute }) {
+                    suites.append(node)
+                }
+            } else if let declaration = FunctionDeclarationSyntax.cast(node), Compilation.kindOf(declaration) != none {
+                functions.append(node)
+            }
+        }
+
+        let found = (suites: suites, functions: functions)
+        testDeclarations[tree] = found
+        return found
+    }
+
+    /// What is wrong with the file's '@test', '@bench' and '@fuzz'
+    /// functions; its semantic model reports these. 'arguments' is filled
+    /// with the arrays of the tests' 'arguments:', and the conditions they
+    /// are skipped on, each with its type and where it is bound, for the
+    /// model to bind.
+    fn checkTestFunctions(_ tree: SourceFile, _ arguments: inout (ExpressionSyntax, TypeSymbol, Symbol)[>..]) -> SableDiagnostic[>..] {
+        let report = TestReport(true)
+        let (suites, functions) = testDeclarationsOf(tree)
+        for declaration in suites {
+            if let options = Compilation.suiteOptions(declaration, report), let skip = options.skip, let condition = skip.condition,
+                let suite = getDeclaredSymbol(declaration) {
+                let entry: (ExpressionSyntax, TypeSymbol, Symbol) = (condition, core.bool, suite)
+                arguments.append(entry)
+            }
+        }
+
+        for node in functions {
+            guard let declaration = FunctionDeclarationSyntax.cast(node) else {
+                continue
+            }
+
+            guard let test = examine(declaration, tree, report) else {
+                continue
+            }
+
+            for skip in test.skips {
+                if !skip.onSuite, let condition = skip.condition {
+                    let entry: (ExpressionSyntax, TypeSymbol, Symbol) = (condition, core.bool, test.symbol.containingSymbol!)
+                    arguments.append(entry)
+                }
+            }
+
+            if test.arguments.count > 0 {
+                let parameters = test.argumentParameters
+                var i = 0
+                while i < test.arguments.count {
+                    var element: TypeSymbol = parameters.count > i ? parameters[i].type : ErrorTypeSymbol.instance
+                    if test.arguments.count == 1 && parameters.count > 1 {
+                        var types: TypeSymbol[>..] = []
+                        var names: String?[>..] = []
+                        for parameter in parameters {
+                            types.append(parameter.type)
+                            names.append(none)
+                        }
+
+                        element = TupleTypeSymbol(types, names)
+                    }
+
+                    let entry: (ExpressionSyntax, TypeSymbol, Symbol) = (test.arguments[i], ArrayTypeSymbol(element, .Grow), test.symbol.containingSymbol!)
+                    arguments.append(entry)
+                    i += 1
+                }
+            }
+        }
+
+        return report.diagnostics
+    }
+
+    static fn kindOf(_ declaration: FunctionDeclarationSyntax) -> TestKind? {
+        for attribute in declaration.attributes {
+            let name = Compilation.attributeName(attribute)
+            if name == Compilation.testAttribute {
+                return .Test
+            } else if name == Compilation.benchAttribute {
+                return .Bench
+            } else if name == Compilation.fuzzAttribute {
+                return .Fuzz
+            }
+        }
+
+        return none
+    }
+
+    static fn isTestAttribute(_ name: String) -> Bool {
+        return name == Compilation.testAttribute || name == Compilation.benchAttribute || name == Compilation.fuzzAttribute
+    }
+
+    /// The test the declaration is, or none, reporting why not when there is
+    /// somewhere to.
+    fn examine(_ declaration: FunctionDeclarationSyntax, _ tree: SourceFile, _ report: TestReport) -> TestFunction? {
+        // Whether this declaration found anything wrong, whatever the report
+        // already holds.
+        report.ok = true
+        var attributes: AttributeSyntax[>..] = []
+        for attribute in declaration.attributes {
+            if Compilation.isTestAttribute(Compilation.attributeName(attribute)) {
+                attributes.append(attribute)
+            }
+        }
+
+        let first = attributes[0]
+        let firstName = Compilation.attributeName(first)
+        let kind: TestKind = firstName == Compilation.testAttribute ? .Test : firstName == Compilation.benchAttribute ? .Bench : .Fuzz
+        let marker = "'@\(firstName)'"
+
+        var distinct = Set<String>()
+        for attribute in attributes {
+            _ = distinct.insert(Compilation.attributeName(attribute))
+        }
+
+        if distinct.count > 1 {
+            report.report(.ERR_TestAndBench, attributes[1].node.span, "a function is one of a test, a benchmark and a fuzz target, not more")
+        }
+
+        let options = TestOptions()
+        var mutator: String? = none
+        for attribute in attributes {
+            guard let list = attribute.argumentList else {
+                continue
+            }
+
+            let name = Compilation.attributeName(attribute)
+            if name == Compilation.fuzzAttribute {
+                mutator = fuzzMutator(attribute, tree)
+                if mutator == none {
+                    report.report(.ERR_TestAttributeArguments, list.node.span, Compilation.mutatorExpected)
+                }
+            } else if name == Compilation.benchAttribute {
+                if let wrong = options.read(attribute) {
+                    report.report(.ERR_TestAttributeArguments, wrong.span, Compilation.benchTakes)
+                } else if options.trap != none || options.timeout != none || options.isTestOnly {
+                    report.report(.ERR_TestAttributeArguments, list.node.span, Compilation.benchTakes)
+                }
+            } else if let bad = options.read(attribute) {
+                report.report(
+                    .ERR_TestAttributeArguments,
+                    bad.span,
+                    "'@test' takes nothing, or 'traps' for a test that must trap, or 'traps: \"text\"' for one whose trap must say that; "
+                    + "'arguments: [...]', the values it is run with; and \(TestOptions.common)"
+                )
+            }
+        }
+
+        guard let function = getDeclaredSymbol(declaration.node) as? FunctionSymbol, !(function.containingSymbol is FunctionSymbol) else {
+            report.report(.ERR_TestIsLocal, first.node.span, "\(marker) marks a function of a module or a static method; the harness cannot reach a function declared inside a body")
+            return none
+        }
+
+        if let generic = declaration.typeParameters {
+            report.report(.ERR_TestIsGeneric, generic.node.span, "a \(Compilation.noun(kind)) cannot be generic: the harness calls it with no type arguments to give")
+        }
+
+        let returned = function.returnType
+        if !(returned === core.void) && !(returned is ErrorTypeSymbol) {
+            report.report(
+                .ERR_TestReturnsValue,
+                declaration.returnClause?.node.span ?? declaration.identifier.span,
+                "a \(Compilation.noun(kind)) returns nothing: it fails by failing an assertion\(kind == .Bench ? "" : " or throwing"), not by what it returns"
+            )
+        }
+
+        var takesBencher = false
+        var fixtures: TestFixture[>..] = []
+        var suiteMaking: TestMaking? = none
+        var suiteOptions: TestOptions? = none
+        let written = declaration.parameters.parameters
+        if kind == .Test && options.arguments.count > 0 {
+            // What it takes last that are fixtures are made; the rest is its case's.
+            var given = function.parameters.count
+            if let proto = testingType("Fixture") {
+                while given > 0 && Conversions.satisfies(function.parameters[given - 1].type, proto) {
+                    given -= 1
+                }
+            }
+
+            var taken: ParameterSymbol[>..] = []
+            var rest: ParameterSymbol[>..] = []
+            var restWritten: String[>..] = []
+            var i = 0
+            while i < function.parameters.count {
+                if i < given {
+                    taken.append(function.parameters[i])
+                } else {
+                    rest.append(function.parameters[i])
+                    if i < written.count {
+                        restWritten.append(written[i].type.node.text.trimmed())
+                    }
+                }
+
+                i += 1
+            }
+
+            Compilation.checkTestArguments(taken, declaration, options.arguments, report)
+            var within: NamedTypeSymbol[>..] = []
+            var problem: String? = none
+            fixtures = fixturesOf(rest, restWritten, &within, &problem)
+            if let why = problem {
+                report.report(.ERR_TestTakesParameters, declaration.parameters.node.span, why)
+            }
+        } else if kind == .Bench && options.arguments.count > 0 {
+            takesBencher = function.parameters.count > 0 && Compilation.isBencher(function.parameters[0].type)
+            var taken: ParameterSymbol[>..] = []
+            var i = takesBencher ? 1 : 0
+            while i < function.parameters.count {
+                taken.append(function.parameters[i])
+                i += 1
+            }
+
+            Compilation.checkTestArguments(taken, declaration, options.arguments, report)
+        } else if kind == .Test {
+            var types: String[>..] = []
+            for parameter in written {
+                types.append(parameter.type.node.text.trimmed())
+            }
+
+            var within: NamedTypeSymbol[>..] = []
+            var problem: String? = none
+            fixtures = fixturesOf(function.parameters, types, &within, &problem)
+            if let why = problem {
+                report.report(
+                    .ERR_TestTakesParameters,
+                    declaration.parameters.node.span,
+                    "\(why): a test is passed fixtures (a type that is a 'Sable.Testing.Fixture'), or what '@test(arguments: [...])' says"
+                )
+            }
+        } else if kind == .Fuzz {
+            checkFuzzTarget(function, declaration, report)
+        } else if function.parameters.count == 1 && Compilation.isBencher(function.parameters[0].type) {
+            takesBencher = true
+        } else if function.parameters.count > 0 {
+            report.report(
+                .ERR_BenchParameters,
+                declaration.parameters.node.span,
+                "a benchmark takes nothing, or one 'Bencher' (from Sable.Testing) to call 'iterate' on, unless '@bench(arguments: [...])' says what more"
+            )
+        }
+
+        if kind == .Bench && function.thrownType != none {
+            report.report(.ERR_BenchThrows, declaration.throwsSpec?.node.span ?? declaration.identifier.span, "a benchmark cannot throw: there is no test for its error to fail")
+        }
+
+        // Where it is: a module's function, or a static method of a type the
+        // harness can name.
+        var callPath = ""
+        let container = function.containingSymbol
+        if container is ModuleSymbol {
+            callPath = function.name
+        } else if container is NamedTypeSymbol || container is ExtensionSymbol {
+            var type: NamedTypeSymbol? = container as? NamedTypeSymbol
+            if let extended = container as? ExtensionSymbol {
+                type = extended.extendedType
+            }
+
+            let owner = type!
+            for declared in owner.declarations {
+                if let found = Compilation.suiteOptions(declared, TestReport(false)) {
+                    suiteOptions = found
+                    break
+                }
+            }
+
+            if !function.isStatic && (kind != .Test || suiteOptions == none) {
+                report.report(
+                    .ERR_TestIsInstanceMethod,
+                    declaration.identifier.span,
+                    "\(marker) marks an instance method, which needs a value to call it on; make it 'static', or a function of the module\(kind == .Test ? ", or '\(owner.name)' a '@suite'" : "")"
+                )
+                return none
+            }
+
+            guard let path = Compilation.typePath(owner) else {
+                report.report(.ERR_TestNotReachable, declaration.identifier.span, "\(marker) marks a method of a generic type, which the harness has no type arguments for")
+                return none
+            }
+
+            if function.declaredAccessibility == .Private {
+                report.report(.ERR_TestNotReachable, declaration.identifier.span, "\(marker) marks a private method, which the harness cannot call from outside its type; make it internal")
+                return none
+            }
+
+            if !function.isStatic {
+                var within: NamedTypeSymbol[>..] = []
+                var problem: String? = none
+                suiteMaking = makingOf(owner, &within, &problem)
+                if suiteMaking == none {
+                    report.report(.ERR_SuiteInit, declaration.identifier.span, "the suite '\(owner.name)' cannot be made for its tests: \(problem ?? "")")
+                    return none
+                }
+            }
+
+            callPath = "\(path).\(function.name)"
+        } else {
+            report.report(.ERR_TestNotReachable, declaration.identifier.span, "\(marker) marks a function the harness cannot reach")
+            return none
+        }
+
+        if declaration.body == none && declaration.expressionBody == none {
+            report.report(.ERR_TestNotReachable, declaration.identifier.span, "a \(Compilation.noun(kind)) needs a body")
+        }
+
+        if !report.ok {
+            return none
+        }
+
+        let test = TestFunction(function, declaration, tree, kind, getFileScope(tree).moduleSymbol.name, callPath, function.thrownType != none, takesBencher)
+        test.expectedTrap = options.trap
+        var tags: String[>..] = []
+        var seenTags = Set<String>()
+        for tag in options.tags {
+            if seenTags.insert(tag) {
+                tags.append(tag)
+            }
+        }
+
+        if let suite = suiteOptions {
+            for tag in suite.tags {
+                if seenTags.insert(tag) {
+                    tags.append(tag)
+                }
+            }
+        }
+
+        test.tags = tags
+        test.timeout = options.timeout ?? suiteOptions?.timeout
+        test.arguments = options.arguments
+        test.suite = suiteMaking
+        test.fixtures = fixtures
+        if let suite = suiteOptions {
+            test.options = [options, suite]
+        } else {
+            test.options = [options]
+        }
+
+        test.mutator = mutator
+        return test
+    }
+
+    /// What '@suite(…)' says of a type; none for one that is none.
+    static fn suiteOptions(_ declaration: SyntaxNode, _ report: TestReport) -> TestOptions? {
+        var found: AttributeSyntax? = none
+        for attribute in Compilation.attributesOf(declaration) {
+            if Compilation.attributeName(attribute) == Compilation.suiteAttribute {
+                found = attribute
+                break
+            }
+        }
+
+        guard let attribute = found else {
+            return none
+        }
+
+        let options = TestOptions(onSuite: true)
+        if attribute.argumentList != none, let bad = options.read(attribute), report.reporting {
+            report.diagnostics.append(SableDiagnostic.error(.ERR_TestAttributeArguments, bad.span, "'@suite' takes nothing, or \(TestOptions.common)"))
+        }
+
+        return options
+    }
+
+    /// The fixtures passed for the parameters, with their types as they are
+    /// written; why not, when they are not all fixtures. 'within' is what is
+    /// being made, each within the one before: none of them is made from
+    /// itself.
+    fn fixturesOf(_ parameters: ParameterSymbol[>..], _ written: String[>..], _ within: inout NamedTypeSymbol[>..], _ problem: inout String?) -> TestFixture[>..] {
+        problem = none
+        var fixtures: TestFixture[>..] = []
+        var i = 0
+        while i < parameters.count && i < written.count {
+            let parameter = parameters[i]
+            let type = written[i]
+            i += 1
+            if parameter.modifier != .None || parameter.isVariadic || parameter.isAutoclosure || parameter.isByReference {
+                problem = "'\(parameter.name)' is not a plain parameter"
+                return []
+            }
+
+            let label: String? = parameter.label == "_" ? none : parameter.label ?? parameter.name
+            guard let fixture = fixtureOf(parameter.type, label, type, &within, &problem) else {
+                return []
+            }
+
+            fixtures.append(fixture)
+        }
+
+        return fixtures
+    }
+
+    fn fixtureOf(_ type: TypeSymbol, _ label: String?, _ written: String, _ within: inout NamedTypeSymbol[>..], _ problem: inout String?) -> TestFixture? {
+        problem = none
+        guard let named = type as? NamedTypeSymbol, let proto = testingType("Fixture"), Conversions.satisfies(named, proto) else {
+            problem = "'\(type.toDisplayString())' is not a fixture"
+            return none
+        }
+
+        guard let making = makingOf(named, &within, &problem) else {
+            return none
+        }
+
+        return TestFixture(label, written, making)
+    }
+
+    /// How the harness makes one of the type; none, with why not.
+    fn makingOf(_ type: NamedTypeSymbol, _ within: inout NamedTypeSymbol[>..], _ problem: inout String?) -> TestMaking? {
+        problem = none
+        if within.contains(where: { $0 === type }) {
+            problem = "'\(type.name)' is made from itself"
+            return none
+        }
+
+        guard let path = Compilation.typePath(type), type.typeKind == .Class || type.typeKind == .Struct, let home = type.containingModule else {
+            problem = "'\(type.name)' is not a struct or a class that is not generic"
+            return none
+        }
+
+        guard let declared = type.declarations.first, let scope = fileScopeOf(declared) else {
+            // The library's, taken from its interface.
+            return TestMaking(type, home.name, path, none, [], false, false)
+        }
+
+        within.append(type)
+        defer {
+            _ = within.removeLast()
+        }
+
+        var made: TestMaking[>..] = []
+        var initializers: FunctionSymbol[>..] = []
+        for member in type.members(named: "init") {
+            if let initializer = member as? FunctionSymbol, initializer.declarations.count == 1, InitDeclarationSyntax.cast(initializer.declarations[0]) != none {
+                initializers.append(initializer)
+            }
+        }
+
+        for initializer in initializers {
+            let syntax = InitDeclarationSyntax.cast(initializer.declarations[0])!
+            var types: String[>..] = []
+            for parameter in syntax.parameters.parameters {
+                types.append(parameter.type.node.text.trimmed())
+            }
+
+            var why: String? = none
+            let parameters = fixturesOf(initializer.parameters, types, &within, &why)
+            if problem == none {
+                problem = why
+            }
+
+            if why == none {
+                made.append(TestMaking(type, home.name, path, scope.tree, parameters, initializer.isAsync, initializer.thrownType != none))
+            }
+        }
+
+        if initializers.isEmpty {
+            // The memberwise initialiser of a struct, or a class's own.
+            var parameters: TestFixture[>..] = []
+            for child in Compilation.memberNodes(declared) {
+                guard let field = FieldDeclarationSyntax.cast(child) else {
+                    continue
+                }
+
+                if field.accessors != none || field.declarator.initializer != none {
+                    continue
+                }
+
+                guard let symbol = getDeclaredSymbol(field.node) as? FieldSymbol, !symbol.isStatic, let annotation = field.declarator.typeAnnotation else {
+                    continue
+                }
+
+                guard let fixture = fixtureOf(symbol.type, symbol.name, annotation.type.node.text.trimmed(), &within, &problem) else {
+                    return none
+                }
+
+                parameters.append(fixture)
+            }
+
+            return TestMaking(type, home.name, path, scope.tree, parameters, false, false)
+        }
+
+        if made.count == 1 {
+            problem = none
+            return made[0]
+        }
+
+        problem = made.isEmpty ? problem : "'\(type.name)' has several initialisers that fixtures can be passed to"
+        return none
+    }
+
+    /// A declaration's child nodes, the items of its lists among them: what
+    /// the C#'s ChildNodes gives.
+    static fn memberNodes(_ declaration: SyntaxNode) -> SyntaxNode[>..] {
+        var found: SyntaxNode[>..] = []
+        for child in declaration.childNodes {
+            if child.isList {
+                for item in child.childNodes {
+                    found.append(item)
+                }
+            } else {
+                found.append(child)
+            }
+        }
+
+        return found
+    }
+
+    /// That there are as many arrays to make a test's cases from as it takes:
+    /// one for one parameter, one of tuples for several, or one for each.
+    /// Whether they are of what it takes is found as the file's semantic
+    /// model binds them, where the test is declared.
+    static fn checkTestArguments(_ parameters: ParameterSymbol[>..], _ declaration: FunctionDeclarationSyntax, _ arguments: ExpressionSyntax[>..], _ report: TestReport) {
+        if parameters.contains(where: { $0.modifier != .None || $0.isVariadic || $0.isAutoclosure || $0.isByReference }) {
+            report.report(.ERR_TestTakesParameters, declaration.parameters.node.span, "its parameters are plain ones, each given a value of 'arguments: [...]'")
+            return
+        }
+
+        if parameters.isEmpty || arguments.count != 1 && arguments.count != parameters.count {
+            let what = parameters.count == 1 ? "what it takes" : "tuples of the \(parameters.count) values it takes"
+            let each = parameters.count == 1 ? "" : ", or \(parameters.count) arrays, one for each"
+            report.report(
+                .ERR_TestTakesParameters,
+                declaration.parameters.node.span,
+                parameters.isEmpty ? "what is given 'arguments:' takes a parameter for them" : "'arguments:' is one array, of \(what)\(each); here are \(arguments.count)"
+            )
+        }
+    }
+
+    static fn noun(_ kind: TestKind) -> String {
+        return match kind {
+            case .Test  => "test"
+            case .Bench => "benchmark"
+            case .Fuzz  => "fuzz target"
+        }
+    }
+
+    static fn isBencher(_ type: TypeSymbol) -> Bool {
+        guard let named = type as? NamedTypeSymbol, named.name == "Bencher" else {
+            return false
+        }
+
+        return named.containingModule?.name == "Sable.Testing"
+    }
+
+    /// The type's name from inside its module, through the types it is
+    /// nested in; none for a generic one.
+    static fn typePath(_ type: NamedTypeSymbol) -> String? {
+        var parts: String[>..] = []
+        var here: Symbol? = type
+        while let named = here as? NamedTypeSymbol {
+            if !named.typeParameters.isEmpty {
+                return none
+            }
+
+            parts.insert(named.name, at: 0)
+            here = named.containingSymbol
+        }
+
+        var path = ""
+        for part in parts {
+            path = path.isEmpty ? part : "\(path).\(part)"
+        }
+
+        return path
+    }
+
+    // ---- Fuzzing (Compilation.Fuzzing.cs): what a '@fuzz' function may
+    // take (S3104), and its mutator.
+
+    /// Whether the function takes the fuzzer's input itself: one 'U8[:]'.
+    static fn isFuzzInput(_ function: FunctionSymbol) -> Bool {
+        guard function.parameters.count == 1, let array = function.parameters[0].type as? ArrayTypeSymbol, array.arrayKind == .Slice else {
+            return false
+        }
+
+        guard let element = array.elementType as? NamedTypeSymbol, element.name == "U8" else {
+            return false
+        }
+
+        return element.containingModule?.name == "Sable.Core"
+    }
+
+    /// A fuzz target takes one 'U8[:]', the bytes the fuzzer chose; or one
+    /// value or several, plainly, of types that are 'Arbitrary', which the
+    /// harness makes of those bytes. Whether they are is known only where the
+    /// program has Sable.Testing, as every fuzz build does.
+    fn checkFuzzTarget(_ function: FunctionSymbol, _ declaration: FunctionDeclarationSyntax, _ report: TestReport) {
+        if function.isAsync {
+            report.report(.ERR_FuzzSignature, declaration.identifier.span, "a fuzz target is not async: C calls it once an input, and waits for nothing")
+        }
+
+        if Compilation.isFuzzInput(function) {
+            return
+        }
+
+        let wanted = "a fuzz target takes one 'U8[:]', the bytes the fuzzer chose, or values made of them, of types that are 'Arbitrary'"
+        if function.parameters.isEmpty || function.parameters.count > Compilation.mostFuzzArguments {
+            report.report(.ERR_FuzzSignature, declaration.parameters.node.span, function.parameters.isEmpty ? wanted : "\(wanted): \(Compilation.mostFuzzArguments) at most")
+            return
+        }
+
+        let syntaxes = declaration.parameters.parameters
+        var i = 0
+        while i < function.parameters.count && i < syntaxes.count {
+            let parameter = function.parameters[i]
+            let syntax = syntaxes[i]
+            i += 1
+            if parameter.modifier != .None || parameter.isVariadic || parameter.isAutoclosure || parameter.isByReference {
+                report.report(.ERR_FuzzSignature, syntax.node.span, "a fuzz target's parameters are plain ones, each given a value made of the fuzzer's bytes")
+            } else if let slice = parameter.type as? ArrayTypeSymbol, slice.arrayKind == .Slice {
+                report.report(.ERR_FuzzSignature, syntax.node.span, "\(wanted); a slice is not, beside other parameters or of another element: take the array")
+            } else if let arbitrary = testingType("Arbitrary"), !Conversions.satisfies(parameter.type, arbitrary) {
+                report.report(
+                    .ERR_FuzzSignature,
+                    syntax.node.span,
+                    "\(wanted); '\(parameter.type.toDisplayString())' is not ('@derive(Arbitrary)' makes a type of one's own so)"
+                )
+            }
+        }
+    }
+
+    /// The name after 'mutator:', when it is of a function that can be one;
+    /// else none.
+    fn fuzzMutator(_ attribute: AttributeSyntax, _ tree: SourceFile) -> String? {
+        guard let list = attribute.argumentList, list.arguments.count == 1, let label = list.arguments[0].nameToken, label.text == "mutator" else {
+            return none
+        }
+
+        let name = list.arguments[0].expression.node.text.trimmed()
+        for member in getFileScope(tree).moduleSymbol.members(named: name) {
+            guard let f = member as? FunctionSymbol, !f.isAsync && f.thrownType == none && f.parameters.count == 2 && f.typeParameters.isEmpty else {
+                continue
+            }
+
+            if f.parameters[0].label == "_" && f.parameters[1].label == "_" && isBytes(f.parameters[0].type, .Slice) && f.parameters[1].type === core.u64
+                && isBytes(f.returnType, .Grow) {
+                return name
+            }
+        }
+
+        return none
+    }
+
+    fn isBytes(_ type: TypeSymbol, _ kind: ArrayKind) -> Bool {
+        guard let array = type as? ArrayTypeSymbol else {
+            return false
+        }
+
+        return array.arrayKind == kind && array.elementType === core.u8
+    }
+}

@@ -1,0 +1,306 @@
+module Main
+
+// src/Sable.Driver/Commands/HarnessCommand.cs and TestCommand.cs, the parts
+// of 'sable test' around a package's harness: a workspace's members tested
+// one after another and what each came to (Run, StartingMember,
+// FinishedMembers), the harness kept in 'target/harness/<member>/' with the
+// key of what it was built from (Build, ResultCache), '--vectorize-report',
+// a harness run on a simulator or device (ExecuteOnDevice), and where what
+// is said besides the tests' results goes (Said).
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Concurrency
+import Sable.Collections
+import Sable.IO
+import Sable.Time
+
+/// A run of every member of a workspace: what the member being tested
+/// ran, as its runner saw it, and the whole's coverage, written once at
+/// the end.
+struct TestWorkspaceRun {
+    let log: Mutex<TestOutcome[>..]?>
+    let coverage: Mutex<(lines: CoverageLines[>..], branches: CoverageBranches[>..])>
+
+    init() {
+        self.log = Mutex<TestOutcome[>..]?>(none)
+        self.coverage = Mutex<(lines: CoverageLines[>..], branches: CoverageBranches[>..])>((lines: [], branches: []))
+    }
+}
+
+extension TestCommand {
+    /// The package in this directory or the nearest above it (or '-p''s),
+    /// or at a workspace's root every member, one after another (docs/05
+    /// §5.2.3): a member with nothing to test is passed over. HarnessCommand.Run.
+    static fn runPackages(_ given: TestOptions) -> Int {
+        var options = given
+        var found: Workspace? = none
+        var members: LocalPackage[>..] = []
+        do {
+            let workspace = try PackageCommand.loadWorkspace()
+            members = try PackageBuilder.selected(workspace, options.packageName)
+            if members.count > 1 && (options.output != none || options.vectorizeReport) {
+                let names = workspace.members.map { $0.name }.joined(separator: ", ")
+                throw PackageError("this is a workspace of several packages (\(names)): say which with -p <package>, or run it in the member's directory")
+            }
+
+            found = workspace
+        } catch {
+            return PackageCommand.report(error)
+        }
+
+        let workspace = found!
+        if members.count == 1 {
+            return TestCommand.runMember(options, workspace, members[0], passOverEmpty: false) ?? 0
+        }
+
+        let run = TestWorkspaceRun()
+        options.workspace = run
+        let begun = ZonedDateTime.now()
+        let started = TestRunner.now()
+        let newline = Platform.newline
+        var ran: (name: String, code: Int?, outcomes: TestOutcome[>..]?)[>..] = []
+        for member in members {
+            var shown = (Path.relative(member.directory, to: NativeBuild.fullPath(".")) ?? member.directory).replacing("\\", with: "/")
+            if shown.isEmpty {
+                shown = "."
+            }
+
+            TestCommand.say(options, "\(ran.isEmpty ? "" : newline)\(member.name) (\(shown)):\(newline)")
+            run.log.withLock { (kept: inout TestOutcome[>..]?) in
+                kept = none
+            }
+
+            let code = TestCommand.runMember(options, workspace, member, passOverEmpty: true)
+            var outcomes: TestOutcome[>..]? = none
+            run.log.withLock { (kept: inout TestOutcome[>..]?) in
+                outcomes = kept
+            }
+
+            ran.append((name: member.name, code: code, outcomes: outcomes))
+        }
+
+        return TestCommand.finishedMembers(options, run, ran, workspace.root, begun, TestRunner.now() - started)
+    }
+
+    /// Builds and runs one member's harness; the exit code, or none for a
+    /// member with nothing to test when 'passOverEmpty'. Its generator
+    /// snapshots run first; a package of generators alone has nothing else
+    /// to test. HarnessCommand.Run(Options, LocalPackage).
+    static fn runMember(_ options: TestOptions, _ workspace: Workspace, _ member: LocalPackage, passOverEmpty: Bool) -> Int? {
+        let snapshots = GeneratorSnapshots.run(member.name, member.directory, options.bless)
+        let hasFiles = TestCommand.hasFilesToTest(member)
+        if let outcome = snapshots, !hasFiles {
+            return outcome.failed == 0 ? 0 : 1
+        }
+
+        if options.target != none {
+            var errors = StandardError()
+            errors.write("sable: --target builds the harness of the files or directories named, not yet of a package\(Platform.newline)")
+            return 1
+        }
+
+        if passOverEmpty && !hasFiles {
+            return none
+        }
+
+        var code = 1
+        do {
+            code = try TestCommand.runPackage(options, workspace, member)
+        } catch {
+            code = PackageCommand.report(error)
+        }
+
+        if let outcome = snapshots, outcome.failed > 0 {
+            return 1
+        }
+
+        return code
+    }
+
+    /// A line for each member, what its tests came to, then the reports
+    /// and the coverage of the whole; the worst of the members' exit codes.
+    /// TestCommand.FinishedMembers.
+    static fn finishedMembers(_ options: TestOptions, _ run: TestWorkspaceRun, _ ran: (name: String, code: Int?, outcomes: TestOutcome[>..]?)[>..], _ directory: String, _ begun: ZonedDateTime, _ took: Int) -> Int {
+        var all: TestOutcome[>..] = []
+        for member in ran {
+            all.append(contentsOf: member.outcomes ?? [])
+        }
+
+        for report in options.reports {
+            report.write(all, begun, took)
+        }
+
+        let newline = Platform.newline
+        var tested = 0
+        var worst = 0
+        for member in ran {
+            if let code = member.code {
+                tested += 1
+                if code > worst {
+                    worst = code
+                }
+            }
+        }
+
+        var said = "\(newline)workspace: \(tested) of \(ran.count) members tested\(newline)"
+        for member in ran {
+            var failed = 0
+            var skipped = 0
+            for outcome in member.outcomes ?? [] {
+                if TestRunner.verdict(outcome) != none {
+                    failed += 1
+                }
+
+                if outcome.skipped != none {
+                    skipped += 1
+                }
+            }
+
+            var outcome = "nothing to test"
+            if let code = member.code {
+                if let tests = member.outcomes {
+                    outcome = "\(failed == 0 ? "ok" : "FAILED"). \(tests.count - failed - skipped) passed; \(failed) failed\(skipped == 0 ? "" : "; \(skipped) skipped")"
+                } else {
+                    outcome = code == 0 ? "ok" : "FAILED (exit code \(code))"
+                }
+            }
+
+            said += "  \(member.name): \(outcome)\(newline)"
+        }
+
+        TestCommand.say(options, said)
+        var lines: CoverageLines[>..] = []
+        var branches: CoverageBranches[>..] = []
+        run.coverage.withLock { (kept: inout (lines: CoverageLines[>..], branches: CoverageBranches[>..])) in
+            lines = kept.lines
+            branches = kept.branches
+        }
+
+        if options.coverage && !lines.isEmpty {
+            // By file, as the C#'s sorted dictionaries have them.
+            lines.sort(by: { $0.file < $1.file })
+            branches.sort(by: { $0.file < $1.file })
+            TestCommand.summarise(options, directory, lines, branches, TestCommand.writeCoverage(options, directory, lines, branches), eachFile: false)
+        }
+
+        return worst
+    }
+
+    /// What is said besides the tests' results: on standard error when
+    /// they are printed as JSON, which holds nothing else. TestCommand.Said.
+    static fn say(_ options: TestOptions, _ text: String) {
+        if options.events {
+            var errors = StandardError()
+            errors.write(text)
+        } else {
+            var output = StandardOutput()
+            output.write(text)
+        }
+    }
+
+    /// A run's events and reports: a workspace's reports are written once,
+    /// of every member's tests, and each member's outcomes kept for them.
+    static fn reporting(_ settings: inout TestSettings, _ options: TestOptions) {
+        settings.events = options.events
+        if let run = options.workspace {
+            settings.log = run.log
+        } else {
+            settings.reports = options.reports
+        }
+    }
+
+    /// Where a package's harness is kept, and the key of what it was built
+    /// from: none for files named, or a build not kept (with debug
+    /// information, which names the executable's own path, a vectorisation
+    /// report, or coverage, whose counters are the build's). HarnessCommand.Build.
+    static fn keptHarness(_ options: TestOptions, _ trees: SourceFile[>..], _ cache: String?) -> (path: String, key: String)? {
+        guard let directory = cache, !options.debug, !options.vectorizeReport, !options.coverage else {
+            return none
+        }
+
+        let exclusivity = options.exclusivity == none ? "" : options.exclusivity! ? "True" : "False"
+        let settings = "test|Test|doc=\(options.docExamples ? "True" : "False")|opt=\(options.optimise ? "True" : "False")|exclusivity=\(exclusivity)|link=|"
+        return (path: Path.join(directory, "test"), key: ResultCache.key(trees, settings))
+    }
+
+    /// Copies the harness kept to 'executable', having said the warnings
+    /// its build had, when it was built from what it would be now.
+    static fn reuseHarness(_ kept: (path: String, key: String)?, _ executable: String) -> Bool {
+        guard let harness = kept, File.exists(harness.path), let hit = ResultCache.read(harness.path + ".json", harness.key) else {
+            return false
+        }
+
+        do {
+            try File.copy(from: harness.path, to: executable, overwrite: true)
+        } catch {
+            return false
+        }
+
+        for warning in hit.warnings {
+            Lines.writeError("\(warning)\(Platform.newline)\(Platform.newline)")
+        }
+
+        return true
+    }
+
+    /// Keeps the harness just built, and its build's warnings; a cache that
+    /// cannot be written is only slower next time.
+    static fn keepHarness(_ kept: (path: String, key: String)?, _ executable: String, _ warnings: String[>..]) {
+        guard let harness = kept else {
+            return
+        }
+
+        do {
+            try Directory.create(Path.directory(harness.path), recursive: true)
+            try File.copy(from: executable, to: harness.path, overwrite: true)
+        } catch {
+            return
+        }
+
+        ResultCache.write(harness.path + ".json", harness.key, [], warnings)
+    }
+
+    /// What LLVM's loop vectoriser made of the harness's loops, the
+    /// library's among them, as 'sable build --vectorize-report' says it;
+    /// nothing run. HarnessCommand.Build.
+    static fn vectorizeReport(_ llvmIr: String, _ given: NativeOptions) -> Int {
+        var native = given
+        native.debugInfo = false
+        let remarks = NativeBuild.remarks(llvmIr, native, VectorizationReport.flags)
+        if !remarks.succeeded {
+            var errors = StandardError()
+            errors.write("internal error: the native build failed:\(Platform.newline)")
+            errors.write(remarks.output)
+            return 1
+        }
+
+        Lines.write(VectorizationReport.format(VectorizationReport.parse(remarks.output)))
+        return 0
+    }
+
+    /// Runs the harness on the simulator or device found for the target,
+    /// its output this command's. An iOS app and a WebAssembly module start
+    /// no other program, so their tests run in the one process
+    /// ('--in-process'); Android's harness starts itself again for each.
+    /// HarnessCommand.ExecuteOnDevice.
+    static fn executeOnDevice(_ target: NativeTarget, _ executable: String, _ arguments: String[>..]) -> Int {
+        let platform = target.platform
+        let oneProcess = platform == .IOS || platform == .Wasi || platform == .Browser
+        var passed = arguments
+        if oneProcess && !arguments.contains("--in-process") {
+            passed.append("--in-process")
+        }
+
+        let (outcome, error) = DeviceRun.run(target, executable, passed, [], capture: false)
+        guard let ran = outcome else {
+            var errors = StandardError()
+            errors.write("sable: \(error ?? "")\(Platform.newline)")
+            return 1
+        }
+
+        return ran.exitCode
+    }
+}

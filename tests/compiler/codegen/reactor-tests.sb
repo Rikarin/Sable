@@ -1,0 +1,340 @@
+//@ run: run
+//=== a-cancelled-accept-throws-and-sleepers-wake-meanwhile-1
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.IO
+import Sable.Net
+import Sable.Time
+
+@main
+fn main() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let waiting = Task.spawn { () -> String in
+        do {
+            let _ = try await listener.accept()
+            return "accepted"
+        } catch {
+            return error.description()
+        }
+    }
+    let start = Instant.now()
+    try await Task.sleep(nanoseconds: 100_000_000)
+    let slept = start.elapsed.totalNanoseconds / 1_000_000
+    waiting.cancel()
+    print(await waiting.value)
+    print(slept >= 100 && slept < 1000)
+}
+//=== a-cancelled-accept-throws-and-sleepers-wake-meanwhile-2
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+module Test
+import Sable.IO
+import Sable.Net
+import Sable.Time
+
+@main
+fn main() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let waiting = Task.spawn { () -> String in
+        do {
+            let _ = try await listener.accept()
+            return "accepted"
+        } catch {
+            return error.description()
+        }
+    }
+    let start = Instant.now()
+    try await Task.sleep(nanoseconds: 100_000_000)
+    let slept = start.elapsed.totalNanoseconds / 1_000_000
+    waiting.cancel()
+    print(await waiting.value)
+    print(slept >= 100 && slept < 1000)
+}
+//=== a-writer-waits-for-a-slow-reader
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.IO
+import Sable.Net
+import Sable.Time
+fn serve(_ listener: TcpListener, _ count: Int) async throws(IoError) -> Int {
+    var served = 0
+    for _ in 0..<count {
+        let connection = try await listener.accept()
+        let bytes = try await connection.readAll()
+        var reply: U8[>..] = []
+        for b in bytes {
+            reply.append(b + 1)
+        }
+        try await connection.write(reply)
+        connection.close()
+        served += 1
+    }
+    return served
+}
+
+fn ask(_ port: Int, _ seed: U8, _ count: Int) async throws(IoError) -> Int {
+    let connection = try await TcpStream.connect(host: "127.0.0.1", port: port)
+    var bytes: U8[>..] = []
+    for _ in 0..<count {
+        bytes.append(seed)
+    }
+    try await connection.write(bytes)
+    connection.finishWriting()
+    let reply = try await connection.readAll()
+    var total = 0
+    for b in reply {
+        total += Int(b)
+    }
+    return total
+}
+@main
+fn main() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let server = Task.spawn { try? await serve(listener, 1) }
+    let total = try await ask(listener.port, 1, 1_000_000)
+    print("\(total) \(await server.value ?? -1)")
+}
+//=== blocking-gives-what-its-body-gives-or-throws
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.IO
+import Sable.Net
+import Sable.Time
+
+@main
+fn main() async throws {
+    let n = await Task.blocking { 6 * 7 }
+    print(n)
+    let text = await Task.blocking { () -> String in "hel" + "lo" }
+    print(text)
+    do {
+        let read = try await Task.blocking { () throws(IoError) -> String in try File.read("/no/such/file") }
+        print(read)
+    } catch {
+        print(error.description())
+    }
+}
+//=== connecting-to-nothing-throws-and-closing-wakes-an-accept
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.IO
+import Sable.Net
+import Sable.Time
+
+@main
+fn main() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let port = listener.port
+    let waiting = Task.spawn { () -> String in
+        do {
+            let _ = try await listener.accept()
+            return "accepted"
+        } catch {
+            return error.description()
+        }
+    }
+    await Task.yield()
+    listener.close()
+    print(await waiting.value)
+    do {
+        let _ = try await TcpStream.connect(host: "127.0.0.1", port: port)
+        print("connected")
+    } catch {
+        print(error.description() == "'127.0.0.1:\(port)' refused the connection")
+    }
+}
+//=== tasks-talk-over-sockets-without-blocking-a-worker-1
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.IO
+import Sable.Net
+import Sable.Time
+fn serve(_ listener: TcpListener, _ count: Int) async throws(IoError) -> Int {
+    var served = 0
+    for _ in 0..<count {
+        let connection = try await listener.accept()
+        let bytes = try await connection.readAll()
+        var reply: U8[>..] = []
+        for b in bytes {
+            reply.append(b + 1)
+        }
+        try await connection.write(reply)
+        connection.close()
+        served += 1
+    }
+    return served
+}
+
+fn ask(_ port: Int, _ seed: U8, _ count: Int) async throws(IoError) -> Int {
+    let connection = try await TcpStream.connect(host: "127.0.0.1", port: port)
+    var bytes: U8[>..] = []
+    for _ in 0..<count {
+        bytes.append(seed)
+    }
+    try await connection.write(bytes)
+    connection.finishWriting()
+    let reply = try await connection.readAll()
+    var total = 0
+    for b in reply {
+        total += Int(b)
+    }
+    return total
+}
+@main
+fn main() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let server = Task.spawn { try? await serve(listener, 4) }
+    var clients: Task<Int?>[>..] = []
+    for i in 0..<4 {
+        clients.append(Task.spawn { try? await ask(listener.port, U8(i * 10), 3) })
+    }
+    var sum = 0
+    for c in clients {
+        sum += (await c.value) ?? -1
+    }
+    print("served \(await server.value ?? -1), sum \(sum)")
+}
+//=== tasks-talk-over-sockets-without-blocking-a-worker-2
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+module Test
+import Sable.IO
+import Sable.Net
+import Sable.Time
+fn serve(_ listener: TcpListener, _ count: Int) async throws(IoError) -> Int {
+    var served = 0
+    for _ in 0..<count {
+        let connection = try await listener.accept()
+        let bytes = try await connection.readAll()
+        var reply: U8[>..] = []
+        for b in bytes {
+            reply.append(b + 1)
+        }
+        try await connection.write(reply)
+        connection.close()
+        served += 1
+    }
+    return served
+}
+
+fn ask(_ port: Int, _ seed: U8, _ count: Int) async throws(IoError) -> Int {
+    let connection = try await TcpStream.connect(host: "127.0.0.1", port: port)
+    var bytes: U8[>..] = []
+    for _ in 0..<count {
+        bytes.append(seed)
+    }
+    try await connection.write(bytes)
+    connection.finishWriting()
+    let reply = try await connection.readAll()
+    var total = 0
+    for b in reply {
+        total += Int(b)
+    }
+    return total
+}
+@main
+fn main() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let server = Task.spawn { try? await serve(listener, 4) }
+    var clients: Task<Int?>[>..] = []
+    for i in 0..<4 {
+        clients.append(Task.spawn { try? await ask(listener.port, U8(i * 10), 3) })
+    }
+    var sum = 0
+    for c in clients {
+        sum += (await c.value) ?? -1
+    }
+    print("served \(await server.value ?? -1), sum \(sum)")
+}
+//=== tasks-talk-over-sockets-without-blocking-a-worker-3
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=1
+module Test
+import Sable.IO
+import Sable.Net
+import Sable.Time
+fn serve(_ listener: TcpListener, _ count: Int) async throws(IoError) -> Int {
+    var served = 0
+    for _ in 0..<count {
+        let connection = try await listener.accept()
+        let bytes = try await connection.readAll()
+        var reply: U8[>..] = []
+        for b in bytes {
+            reply.append(b + 1)
+        }
+        try await connection.write(reply)
+        connection.close()
+        served += 1
+    }
+    return served
+}
+
+fn ask(_ port: Int, _ seed: U8, _ count: Int) async throws(IoError) -> Int {
+    let connection = try await TcpStream.connect(host: "127.0.0.1", port: port)
+    var bytes: U8[>..] = []
+    for _ in 0..<count {
+        bytes.append(seed)
+    }
+    try await connection.write(bytes)
+    connection.finishWriting()
+    let reply = try await connection.readAll()
+    var total = 0
+    for b in reply {
+        total += Int(b)
+    }
+    return total
+}
+@main
+fn main() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let server = Task.spawn { try? await serve(listener, 4) }
+    var clients: Task<Int?>[>..] = []
+    for i in 0..<4 {
+        clients.append(Task.spawn { try? await ask(listener.port, U8(i * 10), 3) })
+    }
+    var sum = 0
+    for c in clients {
+        sum += (await c.value) ?? -1
+    }
+    print("served \(await server.value ?? -1), sum \(sum)")
+}
+//=== the-interpreter-has-the-same-sockets
+//@ requires: os:linux|macos
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.IO
+import Sable.Net
+import Sable.Time
+import Sable.Process
+
+// Datagrams, Unix domain sockets (under /tmp, so POSIX alone), lookups and
+// interfaces, natively and interpreted: what the library's own tests ask
+// natively.
+@main
+fn main() async throws {
+    let a = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let b = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let waiting = Task.spawn { try? await b.receive() }
+    try await a.send([1, 2], to: b.localAddress)
+    let got = (await waiting.value)!
+    print("\(got.bytes) \(got.source == a.localAddress)")
+    try a.setHopLimit(9)
+    print((try a.hopLimit()) == 9 && (try await Dns.resolve("localhost", family: .V4)) == [.v4Loopback])
+    let path = "/tmp/sable-\(Process.id())-agree"
+    let listener = try UnixListener.bind(path)
+    let client = try await UnixStream.connect(path)
+    let server = try await listener.accept()
+    try await server.write([3, 4])
+    server.close()
+    print(try await client.readAll())
+    try File.remove(path)
+    print((try NetworkInterface.all()).contains(where: { $0.isLoopback && $0.addresses.contains(where: { $0.address.isLoopback }) }))
+    do {
+        let _ = try await TcpStream.connect(host: "127.0.0.1", port: 1)
+    } catch {
+        print("'127.0.0.1:1' could not be used")
+    }
+}

@@ -1,0 +1,1560 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.cs, lines 1009-2249: the globals, the instances of
+// generic functions, vtables, the names functions and types are given, and
+// functions' signatures.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Syntax
+import Sable.Collections
+import Sable.Text
+
+extension SilGen {
+    public static var globalsInit: String => "$globals.init"
+    public static var globalsDeinit: String => "$globals.deinit"
+
+    public static fn isGlobal(_ field: FieldSymbol) -> Bool => !field.isComputed && (field.isStatic || field.containingSymbol is ModuleSymbol)
+
+    /// 'all': declare every global of the program, as the whole program and
+    /// the unit the program starts in, which sets them all up, do;
+    /// otherwise only the unit's own, and the rest when named.
+    fn declareGlobals(all: Bool) {
+        for tree in compilation.syntaxTrees {
+            let model = compilation.getSemanticModel(tree)
+            var fields: FieldSymbol[>..] = []
+            if takesInterface(tree) {
+                for declared in compilation.interfaceDeclarations(tree) {
+                    if let field = declared as? FieldSymbol {
+                        fields.append(field)
+                    }
+                }
+            } else {
+                for declaration in declarations(tree) {
+                    if FieldDeclarationSyntax.cast(declaration) == none && ConstDeclarationSyntax.cast(declaration) == none {
+                        continue
+                    }
+
+                    if let field = compilation.getDeclaredSymbol(declaration) as? FieldSymbol {
+                        fields.append(field)
+                    }
+                }
+            }
+
+            for field in fields {
+                if !SilGen.isGlobal(field) {
+                    continue
+                }
+
+                if let owner = field.containingSymbol as? NamedTypeSymbol, owner.isGenericDefinition {
+                    continue
+                }
+
+                if !all && !ownsOrWhole(tree) {
+                    _ = otherGlobals.insert(field)
+                    continue
+                }
+
+                if let name = declareGlobal(field) {
+                    globalFields.append((field: field, name: name, model: bodyModel(model, field.declarations[0])))
+                }
+            }
+        }
+    }
+
+    /// A global's storage, named for its owner; none for one that needs
+    /// none, or cannot have it here.
+    fn declareGlobal(_ field: FieldSymbol) -> String? {
+        guard let type = lower(field.type) else {
+            return none
+        }
+
+        // A constant written where it is read needs no storage, unless C
+        // reads it.
+        if evaluation == none && field.exportName == none && (field.isKnownLiteral || constantRead(field) != none) {
+            return none
+        }
+
+        // Separately, the unit the program starts in sets up every global,
+        // and sees no other unit's bodies: a static of a type declared in one
+        // is the whole program's to compile.
+        if unit != none, !compilation.isTakenFromInterface(field), !field.declarations.isEmpty, SilGen.insideBody(field.declarations[0]) {
+            unsupported(field.declarations[0], "a static stored property of a type declared in a function, compiled separately")
+            return none
+        }
+
+        var owner = field.containingSymbol?.name ?? ""
+        if let named = field.containingSymbol as? NamedTypeSymbol {
+            owner = SilGen.qualifiedName(named)
+        }
+
+        let name = "\(owner).\(field.name)"
+        globalsByField[field] = (name: name, type: type)
+        silModule.globals.append((name: name, type: type))
+        if !field.isMutable && !field.isLazy && field.exportName == none {
+            _ = silModule.constantGlobals.insert(name)
+        }
+
+        // '@export var': C reads and writes the storage by its name, which
+        // every unit having the global (its own unit always) calls it by.
+        if let export = field.exportName {
+            silModule.exports[name] = export
+        }
+
+        return name
+    }
+
+    /// Lowers the instances of generic functions asked for so far. A
+    /// generic class's vtable names instances of its methods, which are
+    /// lowered in their turn — and may make more classes.
+    fn lowerPendingInstances() {
+        repeat {
+            while let next = pending.dequeue() {
+                let symbol = next.symbol
+                let name = next.name
+                var isAbstract = symbol.isAbstract && symbol.functionKind == .Ordinary
+                if symbol.functionKind == .Accessor, let property = symbol.containingSymbol as? FieldSymbol, property.isAbstract {
+                    isAbstract = true
+                }
+
+                let generic = unspecialised[name]
+                if isAbstract {
+                    abstractStub(symbol, name, next.type)
+                } else if let local = localGenerics[symbol] {
+                    lowerLocalFunction(symbol, local.body, name, next.type, local.source, next.substitution, localGenericClosures[name])
+                } else if generic == none && deinitThunk(symbol, name, next.type, next.substitution) {
+                    // An instance's deinit is the one compiled once.
+                } else if let declared = declarationsBySymbol[symbol] {
+                    loweringInstance = name
+
+                    // Generic code this unit copies for types it knows: what
+                    // compiling generics once leaves.
+                    if SilGen.tracesGenerics && generics == .Unspecialised && generic == none {
+                        SilGen.trace("instance \(name) of \(traceName(symbol))")
+                    }
+
+                    if let compiledOnce = generic {
+                        let opaqueCount = enterOpaque(compiledOnce.shape)
+                        let context = enterAssociatedContext(symbol)
+                        lowerBody(symbol, declared.syntax, declared.model, name, next.type, next.substitution)
+                        if let made = silModule.find(name) {
+                            associatedRecipes(made, symbol, compiledOnce.shape)
+
+                            // A class's initialiser's other half, which
+                            // initialises the object.
+                            if let initialize = silModule.find(SilGen.initializerName(name)) {
+                                associatedRecipes(initialize, symbol, compiledOnce.shape)
+                            }
+                        }
+
+                        leaveAssociatedContext(context)
+                        leaveOpaque(opaqueCount)
+                    } else {
+                        lowerBody(symbol, declared.syntax, declared.model, name, next.type, next.substitution)
+                    }
+
+                    loweringInstance = none
+                }
+
+                if let made = silModule.find(name), let baseName = names[symbol] {
+                    made.displayName = SilGen.instanceDisplayName(symbol, baseName, next.substitution)
+                }
+            }
+
+            if pending.isEmpty {
+                buildVTables()
+            }
+        } while !pending.isEmpty
+    }
+
+    static fn insideBody(_ node: SyntaxNode) -> Bool {
+        var at = node.parent
+        while let parent = at {
+            if DeclarationStatementSyntax.cast(parent) != none {
+                return true
+            }
+
+            at = parent.parent
+        }
+
+        return false
+    }
+
+    /// After an initialiser has stored the globals' values, marks every
+    /// object an '@immortal' one holds immortal: its count is never touched
+    /// again, it is never released, and what it keeps alive is no leak
+    /// (docs/02 §2.2). Done where the initialiser returns.
+    fn makeImmortal(_ initializer: SilFunction, _ fields: FieldSymbol[>..]) {
+        var immortal: (name: String, type: SilType)[>..] = []
+        for field in fields {
+            if field.isImmortal, let global = globalOf(field), !global.type.isTrivial {
+                immortal.append(global)
+            }
+        }
+
+        if immortal.isEmpty {
+            return
+        }
+
+        for block in initializer.blocks {
+            guard let returned = block.instructions.last as? ReturnInst else {
+                continue
+            }
+
+            _ = block.instructions.removeLast()
+            for global in immortal {
+                let value = block.append(LoadBorrowInst(block.append(GlobalAddrInst(global.name, global.type))))
+                _ = block.append(BuiltinInst("make_immortal", SilType.unit, [value]))
+                _ = block.append(EndBorrowInst(value))
+            }
+
+            _ = block.append(returned)
+        }
+    }
+
+    public fn globalOf(_ field: FieldSymbol) -> (name: String, type: SilType)? {
+        if globalsByField[field] == none && otherGlobals.remove(field) {
+            _ = declareGlobal(field)
+        }
+
+        return globalsByField[field]
+    }
+
+    /// Two functions the entry point calls: one that stores each global's
+    /// initial value, each after those it reads (SilGen.Globals.cs), before
+    /// anything else runs; one that destroys them, last first, as the
+    /// program returns.
+    fn lowerGlobalLifetimes() {
+        // A library has no entry point: its globals' initialiser is lowered
+        // as a function of its own, which nothing in the library calls.
+        var initSymbol = entrySymbol
+        if initSymbol == none && library && !globalFields.isEmpty, let container = globalFields[0].field.containingSymbol {
+            initSymbol = FunctionSymbol.synthesized(SilGen.globalsInit, container)
+        }
+
+        if globalFields.isEmpty {
+            return
+        }
+
+        guard let initFor = initSymbol, !patch else {
+            if checking {
+                _ = orderGlobals()
+            }
+
+            return
+        }
+
+        let ordered = orderGlobals()
+
+        // Lowered in the entry point's context: a function of no parameters.
+        let unit = FunctionType([], SilType.unit)
+        var statements: BoundStatement[>..] = []
+        for global in ordered {
+            if var initial = global.model.getFieldInitializer(global.field) {
+                let target = BoundFieldAccess(initial.syntax, none, global.field)
+                // A constant, computed already, reads as what it came to.
+                if isWrittenConstant(global.field) {
+                    initial = target
+                }
+
+                statements.append(BoundExpressionStatement(initial.syntax, BoundAssignment(initial.syntax, target, initial)))
+            }
+        }
+
+        // A session's globals are set up one at a time, as each is reached,
+        // and outlive the program: nothing destroys them at its end.
+        if lazyGlobals {
+            for global in globalFields {
+                guard let initial = global.model.getFieldInitializer(global.field) else {
+                    continue
+                }
+
+                let target = BoundFieldAccess(initial.syntax, none, global.field)
+                let assignment = BoundExpressionStatement(initial.syntax, BoundAssignment(initial.syntax, target, initial))
+                let own = SilFunction(SilGen.globalInitPrefix + global.name, unit)
+                FunctionLowering(self, initFor, own, textOf(global.model.tree), TypeSubstitution.empty).lower(BoundBlock(initial.syntax, [], [assignment]))
+                own.removeUnreachableBlocks()
+                makeImmortal(own, [global.field])
+                _ = silModule.add(own)
+            }
+
+            return
+        }
+
+        let source = textOf(globalFields[0].model.tree)
+        let syntax = globalFields[0].field.declarations[0]
+        let initFunction = SilFunction(SilGen.globalsInit, unit)
+        writingGlobals = true
+        FunctionLowering(self, initFor, initFunction, source, TypeSubstitution.empty).lower(BoundBlock(syntax, [], statements))
+        writingGlobals = false
+        initFunction.removeUnreachableBlocks()
+        var orderedFields: FieldSymbol[>..] = []
+        for global in ordered {
+            orderedFields.append(global.field)
+        }
+
+        makeImmortal(initFunction, orderedFields)
+        _ = silModule.add(initFunction)
+
+        let deinitFunction = SilFunction(SilGen.globalsDeinit, unit)
+        let entryBlock = deinitFunction.addBlock()
+        var i = ordered.count - 1
+        while i >= 0 {
+            let global = globalsByField[ordered[i].field]!
+            // An immortal global's objects are never released.
+            if !global.type.isTrivial && !ordered[i].field.isImmortal {
+                _ = entryBlock.append(DestroyAddrInst(entryBlock.append(GlobalAddrInst(global.name, global.type))))
+            }
+
+            i -= 1
+        }
+
+        _ = entryBlock.append(ReturnInst(none))
+        _ = silModule.add(deinitFunction)
+    }
+
+    /// The body of a function, lowered as a function of the module named
+    /// 'name' with the type arguments of 'substitution' in force
+    /// (src/Sable.SIL/SilGen.cs:1307).
+    fn lowerBody(_ symbol: FunctionSymbol, _ syntax: SyntaxNode, _ model: SemanticModel, _ name: String, _ type: FunctionType, _ substitution: TypeSubstitution) {
+        // A generator's call, its 'makeIterator()' and 'next()': code no source spells.
+        if let _ = compilation.getGenerator(symbol) {
+            let before = diagnosticBag.items.count
+            defer {
+                place(before, model.tree)
+            }
+
+            _ = lowerGeneratorPart(symbol, syntax, textOf(model.tree), name, type, substitution)
+            return
+        }
+
+        var bound: BoundNode? = compilation.getDerivedBody(symbol)
+        if bound == none {
+            bound = compilation.getWrittenBody(symbol)
+        }
+
+        if bound == none {
+            bound = compilation.getInheritedInitializerBody(symbol)
+        }
+
+        if bound == none {
+            bound = bodyModel(model, syntax).getBoundNode(syntax)
+        }
+
+        guard let body = bound as? BoundBlock else {
+            return
+        }
+
+        let reported = diagnosticBag.items.count
+        defer {
+            place(reported, model.tree)
+        }
+
+        lowerBody(symbol, syntax, body, model.tree, name, type, substitution)
+    }
+
+    /// What the declaration's '@inline(always)' or '@inline(never)' asks, if
+    /// it has one.
+    static fn inlineOf(_ symbol: FunctionSymbol) -> SilInline {
+        for attribute in symbol.attributes {
+            if attribute.name == "inline" && !attribute.fromExtension {
+                let arguments = attribute.arguments
+                if arguments.count == 1 {
+                    if arguments[0] == "always" {
+                        return .Always
+                    }
+
+                    if arguments[0] == "never" {
+                        return .Never
+                    }
+
+                    return .Default
+                }
+            }
+        }
+
+        return .Default
+    }
+
+    /// A bound body lowered (src/Sable.SIL/SilGen.cs:1348). The C# is given
+    /// the file's SourceText, whose FileName is the file's path; here the
+    /// file itself, whose text is 'textOf(tree)'.
+    fn lowerBody(_ symbol: FunctionSymbol, _ syntax: SyntaxNode, _ body: BoundBlock, _ tree: SourceFile, _ name: String, _ type: FunctionType, _ substitution: TypeSubstitution) {
+        let source = textOf(tree)
+        let function = SilFunction(name, type)
+        function.sourceFile = tree.path
+        function.line = source.linePosition(syntax.span.start).line
+        function.inline = SilGen.inlineOf(symbol)
+        if let _ = symbol.attribute("vectorised") {
+            function.vectorised = true
+        }
+
+        if let _ = compilation.getDerivation(symbol) {
+            function.derived = true
+        }
+
+        if SilGen.hasSelf(symbol) {
+            function.parameterNames.append("self")
+        }
+
+        for parameter in symbol.parameters {
+            function.parameterNames.append(parameter.name)
+        }
+
+        // A class's initialiser is two functions: one that allocates the
+        // object and calls the other, which initialises an object it is
+        // given — what a subclass's 'super.init' calls.
+        if symbol.functionKind == .Initializer, let classType = type.result as? ClassType {
+            let initialize = SilFunction(SilGen.initializerName(name), SilGen.initializerType(type))
+            initialize.sourceFile = function.sourceFile
+            initialize.line = function.line
+            initialize.parameterNames.append("self")
+            initialize.parameterNames.append(contentsOf: function.parameterNames)
+
+            // Compiled once (#297): both take the class's arguments'
+            // metadata, after the initialiser's own parameters.
+            if let generic = unspecialised[name] {
+                unspecialised[initialize.name] = generic
+            }
+
+            FunctionLowering(self, symbol, initialize, source, substitution).lower(body)
+            initialize.removeUnreachableBlocks()
+            _ = silModule.add(initialize)
+            let allocator = silModule.add(SilGen.allocator(function, classType, initialize))
+            if initialize.isUnspecialised {
+                allocator.parameterNames.removeAll()
+                for i in 1..<initialize.parameterNames.count {
+                    allocator.parameterNames.append(initialize.parameterNames[i])
+                }
+            }
+
+            // Its body is checked as any other is: 'self.h = h' moves a
+            // @noncopy parameter into the object, and is not a copy of it.
+            MoveChecker.check(initialize, source, diagnosticBag)
+            sources[initialize] = source
+            return
+        }
+
+        FunctionLowering(self, symbol, function, source, substitution).lower(body)
+        function.removeUnreachableBlocks()
+        if let _ = symbol.attribute("reassociate") {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let arithmetic = instruction as? BuiltinInst, BuiltinInst.reassociable(arithmetic.name) {
+                        arithmetic.reassociate = true
+                    }
+                }
+            }
+        }
+
+        _ = silModule.add(function)
+
+        if symbol.functionKind == .Deinitializer, unspecialised[name] == none, let owner = lower(SilGen.selfType(symbol, substitution)) {
+            if let classOwner = owner as? ClassType {
+                classOwner.deinitFunction = function.name
+            } else if let structOwner = owner as? StructType {
+                structOwner.deinitFunction = function.name
+            }
+        }
+
+        MoveChecker.check(function, source, diagnosticBag)
+        sources[function] = source
+    }
+
+    public static fn initializerName(_ allocator: String) -> String => allocator + "$initialize"
+
+    /// What initialising takes: the object, then the initialiser's own
+    /// parameters; it gives nothing, and may suspend or throw as the
+    /// initialiser may.
+    public static fn initializerType(_ allocator: FunctionType) -> FunctionType {
+        var parameters: SilType[>..] = [allocator.result]
+        parameters.append(contentsOf: allocator.parameters)
+        var owned: Bool[>..] = []
+        if !allocator.owned.isEmpty {
+            owned.append(false)
+            owned.append(contentsOf: allocator.owned)
+        }
+
+        return FunctionType(parameters, SilType.unit, thrown: allocator.thrown, owned: owned, isAsync: allocator.isAsync)
+    }
+
+    /// The allocating initialiser: a new object, initialised; or, if
+    /// initialising throws, unmade — the fields set so far destroyed, no
+    /// deinit run — and let go of.
+    static fn allocator(_ allocator: SilFunction, _ type: ClassType, _ initialize: SilFunction) -> SilFunction {
+        let entry = allocator.addBlock()
+        var arguments: SilValue[>..] = []
+        for parameter in allocator.type.parameters {
+            arguments.append(entry.addArgument(parameter))
+        }
+
+        let instance = entry.append(AllocRefInst(type))
+        let reference = entry.append(FunctionRefInst(initialize.name, initialize.type))
+        var all: SilValue[>..] = [instance]
+        all.append(contentsOf: arguments)
+        guard let thrown = initialize.type.thrown else {
+            _ = entry.append(ApplyInst(reference, SilType.unit, all))
+            _ = entry.append(ReturnInst(instance))
+            return allocator
+        }
+
+        let normal = allocator.addBlock()
+        let failed = allocator.addBlock()
+        let error = failed.addArgument(thrown)
+        _ = entry.append(TryApplyInst(reference, SilType.unit, all, normal, failed))
+        _ = normal.append(ReturnInst(instance))
+        _ = failed.append(BuiltinInst("object_unmade", SilType.unit, [instance]))
+        _ = failed.append(DestroyValueInst(instance))
+        _ = failed.append(ThrowInst(error))
+        return allocator
+    }
+
+    public fn getterOf(_ field: FieldSymbol) -> FunctionSymbol? => getters[field]
+
+    /// A computed property's setter, which a store to the property calls.
+    public fn setterOf(_ field: FieldSymbol) -> FunctionSymbol? => setters[field]
+
+    public fn subscriptGetter(_ indexer: FunctionSymbol) -> FunctionSymbol? => subscriptGetters[indexer]
+
+    public fn subscriptSetter(_ indexer: FunctionSymbol) -> FunctionSymbol? => subscriptSetters[indexer]
+
+    /// A subscript's 'modify', which changing part of what it gives goes
+    /// through; none when it has none, or one that yields.
+    public fn subscriptModify(_ indexer: FunctionSymbol) -> FunctionSymbol? {
+        guard let modify = subscriptModifies[indexer], !SemanticModel.isYieldingModify(modify) else {
+            return none
+        }
+
+        return modify
+    }
+
+    /// The type a member belongs to, whether declared in it or in an
+    /// extension of it.
+    public static fn ownerOf(_ symbol: FunctionSymbol) -> NamedTypeSymbol? => SilGen.owner(symbol)
+
+    static fn owner(_ symbol: FunctionSymbol) -> NamedTypeSymbol? {
+        guard let container = symbol.containingSymbol else {
+            return none
+        }
+
+        if let type = container as? NamedTypeSymbol {
+            return type
+        }
+
+        if let extended = container as? ExtensionSymbol {
+            return extended.extendedType
+        }
+
+        // An accessor belongs to its property, which belongs to the type.
+        if let property = container as? FieldSymbol {
+            if let type = property.containingSymbol as? NamedTypeSymbol {
+                return type
+            }
+
+            if let extended = property.containingSymbol as? ExtensionSymbol {
+                return extended.extendedType
+            }
+
+            return none
+        }
+
+        // ... or to its subscript, which does too.
+        if let indexer = container as? FunctionSymbol, indexer.functionKind == .Subscript {
+            return SilGen.owner(indexer)
+        }
+
+        return none
+    }
+
+    /// Every type parameter a function's body may mention: its type's, then
+    /// its own. A protocol's own method — a default implementation — has
+    /// 'Self' among them.
+    static fn typeParametersOf(_ symbol: FunctionSymbol) -> TypeParameterSymbol[>..] {
+        var all: TypeParameterSymbol[>..] = []
+        if let owner = SilGen.owner(symbol)?.originalDefinition {
+            if owner.typeKind == .Protocol, let selfParameter = owner.selfTypeParameter {
+                all.append(selfParameter)
+            }
+
+            all.append(contentsOf: owner.typeParameters)
+        }
+
+        all.append(contentsOf: symbol.typeParameters)
+        all.append(contentsOf: SilGen.opaqueParametersOf(symbol))
+        return all
+    }
+
+    /// The type parameter standing for each distinct 'some P' a function's
+    /// parameters have (FunctionSymbol.opaqueTypeParameters).
+    static fn opaqueParametersOf(_ symbol: FunctionSymbol) -> TypeParameterSymbol[>..] => symbol.opaqueTypeParameters
+
+    /// A type with these type arguments in force, a 'some P' parameter's
+    /// type among them. A 'some P' result or local is what it hides: code is
+    /// generated for the concrete type.
+    public static fn substitute(_ substitution: TypeSubstitution, _ type: TypeSymbol) -> TypeSymbol {
+        let standsFor = { (opaque: OpaqueTypeSymbol) -> TypeSymbol? in
+            for parameter in substitution.parameters {
+                if let stands = parameter.opaqueParameter, stands.equals(opaque) {
+                    return substitution.lookup(parameter)
+                }
+            }
+
+            return none
+        }
+
+        if let opaque = type as? OpaqueTypeSymbol, opaque.origin == none, let argument = standsFor(opaque) {
+            return argument
+        }
+
+        return TypeSubstitution.reveal(substitution.apply(type), standsFor)
+    }
+
+    static fn isGeneric(_ symbol: FunctionSymbol) -> Bool => !SilGen.typeParametersOf(symbol).isEmpty
+
+    /// An instance's name as Sable writes it, for a debugger: the type
+    /// arguments of a generic owner after the owner's name
+    /// ('M.Stack<Int>.push'), the function's own after its name
+    /// ('M.describe<String>'), and for a protocol's default implementation,
+    /// the type it is for in the protocol's place ('Circle.describe').
+    static fn instanceDisplayName(_ symbol: FunctionSymbol, _ baseName: String, _ substitution: TypeSubstitution) -> String {
+        let argument = { (parameter: TypeParameterSymbol) -> String in
+            substitution.lookup(parameter)?.toDisplayString() ?? parameter.name
+        }
+
+        var name = baseName
+        if let owner = SilGen.owner(symbol)?.originalDefinition {
+            let qualified = SilGen.qualifiedName(owner)
+            if baseName.hasPrefix(qualified + ".") {
+                let member = String(baseName[String.Index(utf8Offset: qualified.utf8Count + 1)...])
+                if owner.typeKind == .Protocol, let selfParameter = owner.selfTypeParameter {
+                    name = "\(argument(selfParameter)).\(member)"
+                } else if owner.typeParameters.count > 0 {
+                    var arguments: String[>..] = []
+                    for parameter in owner.typeParameters {
+                        arguments.append(argument(parameter))
+                    }
+
+                    name = "\(qualified)<\(arguments.joined(separator: ", "))>.\(member)"
+                }
+            }
+        }
+
+        var own: String[>..] = []
+        for parameter in symbol.typeParameters {
+            own.append(argument(parameter))
+        }
+
+        for parameter in SilGen.opaqueParametersOf(symbol) {
+            own.append(argument(parameter))
+        }
+
+        return own.isEmpty ? name : "\(name)<\(own.joined(separator: ", "))>"
+    }
+
+    /// The instance of a generic function for these type arguments: its
+    /// name, and its signature — lowered later, once, however many calls ask
+    /// for it. None when the arguments are not all known types.
+    ///
+    /// A call, 'polymorphic', may be given the one instance that serves
+    /// every type instead, when the one it asks for would be one of an
+    /// endless series ('polymorphicInstance'); it then passes its arguments
+    /// as that instance takes them.
+    public fn instance(_ symbol: FunctionSymbol, _ given: TypeSubstitution, _ at: SyntaxNode, polymorphic: Bool = false) -> (name: String, type: FunctionType)? {
+        guard let baseName = names[symbol], declarationsBySymbol[symbol] != none || localGenerics[symbol] != none else {
+            return none
+        }
+
+        var substitution = SilGen.withAssociatedTypes(symbol, given)
+
+        // A static member of a generic type named without the type's
+        // arguments — 'Task.sleep(…)', which never mentions Success — is one
+        // function whatever they would be: they are Never.
+        if symbol.isStatic, let owner = SilGen.owner(symbol)?.originalDefinition,
+            owner.typeKind == .Class || owner.typeKind == .Struct || owner.typeKind == .Union, owner.typeParameters.count > 0,
+            owner.typeParameters.contains(where: { substitution.lookup($0) == none }) {
+            var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            for parameter in substitution.parameters {
+                map[parameter] = substitution.lookup(parameter)!
+            }
+
+            for parameter in owner.typeParameters {
+                if substitution.lookup(parameter) == none {
+                    map[parameter] = core.never
+                }
+            }
+
+            substitution = TypeSubstitution(map)
+        }
+
+        // '@polymorphic': the one instance, whatever the types, for a call
+        // that passes its arguments as that instance takes them.
+        if polymorphic && symbol.isPolymorphic, let single = polymorphicInstance(symbol, at) {
+            return single
+        }
+
+        var arguments: String[>..] = []
+        for parameter in SilGen.typeParametersOf(symbol) {
+            let argument = substitution.lookup(parameter)
+
+            // Never has no values to lower, and is still an argument: the
+            // error type of 'apply { 7 }', whose closure cannot throw.
+            if let never = argument, never.equals(core.never) {
+                arguments.append("Never")
+                continue
+            }
+
+            // A value generic parameter's number names the instance as a
+            // type does.
+            if let value = argument as? ValueTypeArgumentSymbol {
+                arguments.append(value.toDisplayString())
+                continue
+            }
+
+            guard let known = argument, let loweredArgument = lower(known) else {
+                unsupported(at, "'\(SilGen.nameOf(symbol))' with its type arguments unknown here")
+                return none
+            }
+
+            arguments.append(instanceArgument(known, loweredArgument))
+        }
+
+        let name = "\(baseName)$of$\(arguments.joined(separator: "$"))"
+        if let existing = instances[name] {
+            return (name: name, type: existing)
+        }
+
+        if let endless = endlessInstances(symbol, substitution) {
+            if polymorphic && endless.grows, let shared = polymorphicInstance(symbol, at) {
+                return shared
+            }
+
+            diagnosticBag.error(.ERR_EndlessInstantiation, at.span, endless.message)
+            return none
+        }
+
+        guard var type = signatureOf(symbol, at, substitution) else {
+            return none
+        }
+
+        // A generic local function that captures takes its context last.
+        if let local = localGenerics[symbol], let closure = local.closure, let context = closure.context {
+            var parameters = type.parameters
+            parameters.append(context)
+            var owned = type.owned
+            if !owned.isEmpty {
+                owned.append(false)
+            }
+
+            type = FunctionType(parameters, type.result, thrown: type.thrown, owned: owned)
+            localGenericClosures[name] = closure
+        }
+
+        instances[name] = type
+        instanceOrigins[name] = (symbol: symbol, substitution: substitution, requester: loweringInstance)
+        requests[name] = at
+
+        // One the library has in its archive: called there.
+        if generics == .Unspecialised, let library = compiledBy(symbol), let prepared = library.prepared, prepared.contains(name) {
+            externalSignatures[name] = { type }
+            return (name: name, type: type)
+        }
+
+        pending.enqueue((symbol: symbol, name: name, type: type, substitution: substitution))
+        return (name: name, type: type)
+    }
+
+    /// A protocol's default implementation, for the type Self stands for:
+    /// its associated types too, which its body names bare — 'Item' in an
+    /// extension of Container is Self.Item, Int for a Pair whose 'first'
+    /// returns one. Self decides them, so they are not part of the
+    /// instance's name.
+    static fn withAssociatedTypes(_ symbol: FunctionSymbol, _ substitution: TypeSubstitution) -> TypeSubstitution {
+        guard let protocolType = SilGen.owner(symbol)?.originalDefinition, protocolType.typeKind == .Protocol, let selfParameter = protocolType.selfTypeParameter,
+            substitution.lookup(selfParameter) != none else {
+            return substitution
+        }
+
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for parameter in substitution.parameters {
+            map[parameter] = substitution.lookup(parameter)!
+        }
+
+        var seen = Set<NamedTypeSymbol>()
+        let stack = Stack<NamedTypeSymbol>()
+        stack.push(protocolType)
+        while let current = stack.pop() {
+            if !seen.insert(current.originalDefinition) {
+                continue
+            }
+
+            for associated in current.originalDefinition.associatedTypes {
+                // Self.Item, read through what Self is.
+                if map[associated] == none {
+                    map[associated] = substitution.apply(DependentMemberTypeSymbol(selfParameter, associated))
+                }
+            }
+
+            for refined in current.originalDefinition.baseTypes {
+                if let named = refined as? NamedTypeSymbol, named.typeKind == .Protocol {
+                    stack.push(named)
+                }
+            }
+        }
+
+        return TypeSubstitution(map)
+    }
+
+    /// How long a chain of instances, each asked for by the one before, may
+    /// grow. Ordinary generic code comes nowhere near; it is a backstop for
+    /// growth 'grows' does not see.
+    static var maxInstanceDepth: Int => 200
+
+    /// Why a new instance would be one of an endless series, or none: a
+    /// generic function that calls itself, directly or through others, with
+    /// a type argument built from its own, as 'deep((x, x), n - 1)' in
+    /// 'deep<T>' does (grows), or a chain of instances too long to be
+    /// anything else. Each copy would ask for a larger one, and
+    /// monomorphisation would never end.
+    fn endlessInstances(_ symbol: FunctionSymbol, _ substitution: TypeSubstitution) -> (message: String, grows: Bool)? {
+        var depth = 0
+        var requester = loweringInstance
+        while let asking = requester, let origin = instanceOrigins[asking] {
+            depth += 1
+            if depth >= SilGen.maxInstanceDepth {
+                return (message: "'\(symbol.name)' is reached through more than \(SilGen.maxInstanceDepth) generic calls, each needing a copy "
+                    + "of a generic function for new types: a generic function is compiled once for each type it is used with, "
+                    + "so this would not finish compiling", grows: false)
+            }
+
+            requester = origin.requester
+            if origin.symbol !== symbol {
+                continue
+            }
+
+            for parameter in SilGen.typeParametersOf(symbol) {
+                if let before = origin.substitution.lookup(parameter), let after = substitution.lookup(parameter), SilGen.grows(before, after) {
+                    return (message: "'\(symbol.name)' with \(parameter.name) = '\(before.toDisplayString())' leads to a call of it with "
+                        + "\(parameter.name) = '\(after.toDisplayString())', which leads to a larger type again, without end: "
+                        + "a generic function is compiled once for each type it is used with, so this would not finish compiling; "
+                        + "it can be compiled once for every type only when each of its parameters and its result is a type "
+                        + "parameter or mentions none, and each type parameter is constrained to protocols alone", grows: true)
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// The function and the existentials of an instance that serves every
+    /// type, or none for any other.
+    public fn polymorphicOf(_ instance: String) -> (symbol: FunctionSymbol, substitution: TypeSubstitution)? => polymorphic[instance]
+
+    /// The one instance of a generic function that serves every type, for
+    /// polymorphic recursion, which no set of copies can: each type
+    /// parameter stands for 'any C' of its constraints, so a value comes
+    /// boxed with the witnesses of its type's conformances — the dictionary
+    /// passed at run time — and the instance's own calls of the function,
+    /// with whatever types they build, are calls of it again. None when the
+    /// function's signature cannot be passed that way: a parameter or
+    /// result that mentions a type parameter without being one (a 'T[]'
+    /// would need each element boxed), or a type parameter constrained by
+    /// more than protocols, or one of a type around the function.
+    fn polymorphicInstance(_ symbol: FunctionSymbol, _ at: SyntaxNode) -> (name: String, type: FunctionType)? {
+        let name = "\(names[symbol]!)$polymorphic"
+        if let existing = instances[name] {
+            return (name: name, type: existing)
+        }
+
+        let all = SilGen.typeParametersOf(symbol)
+        if all.count != symbol.typeParameters.count || localGenerics[symbol] != none {
+            return none
+        }
+
+        for i in 0..<all.count {
+            if all[i] !== symbol.typeParameters[i] {
+                return none
+            }
+        }
+
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for parameter in symbol.typeParameters {
+            let constraint: TypeSymbol = parameter.constraints.count == 1 ? parameter.constraints[0] : CompositionTypeSymbol(parameter.constraints)
+            if SilGen.existentialProtocols(constraint) == none {
+                return none
+            }
+
+            map[parameter] = ExistentialTypeSymbol(constraint)
+        }
+
+        let passable = { (type: TypeSymbol) -> Bool in
+            if let parameter = type as? TypeParameterSymbol, map[parameter] != none {
+                return true
+            }
+
+            return !symbol.typeParameters.contains(where: { SilGen.occurs($0, type) })
+        }
+
+        for parameter in symbol.parameters {
+            if !passable(parameter.type) {
+                return none
+            }
+        }
+
+        if !passable(symbol.returnType) {
+            return none
+        }
+
+        if let thrown = symbol.thrownType, symbol.typeParameters.contains(where: { SilGen.occurs($0, thrown) }) {
+            return none
+        }
+
+        let substitution = TypeSubstitution(map)
+        guard let type = signatureOf(symbol, at, substitution) else {
+            return none
+        }
+
+        instances[name] = type
+        instanceOrigins[name] = (symbol: symbol, substitution: substitution, requester: loweringInstance)
+        requests[name] = at
+        polymorphic[name] = (symbol: symbol, substitution: substitution)
+        pending.enqueue((symbol: symbol, name: name, type: type, substitution: substitution))
+        return (name: name, type: type)
+    }
+
+    /// True when 'after' is built from 'before', and is larger.
+    static fn grows(_ before: TypeSymbol, _ after: TypeSymbol) -> Bool => !after.equals(before) && SilGen.occurs(before, after)
+
+    /// True when 'part' is 'type', or one of the types it is made of.
+    static fn occurs(_ part: TypeSymbol, _ type: TypeSymbol) -> Bool {
+        if type.equals(part) {
+            return true
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return named.typeArguments.contains(where: { SilGen.occurs(part, $0) })
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return SilGen.occurs(part, array.elementType)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return SilGen.occurs(part, optional.underlyingType)
+        }
+
+        if let metatype = type as? MetatypeTypeSymbol {
+            return SilGen.occurs(part, metatype.instanceType)
+        }
+
+        if let reference = type as? ReferenceTypeSymbol {
+            return SilGen.occurs(part, reference.referencedType)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { SilGen.occurs(part, $0) })
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            return function.parameterTypes.contains(where: { SilGen.occurs(part, $0) }) || SilGen.occurs(part, function.returnType)
+        }
+
+        if let unionType = type as? StructuralUnionTypeSymbol {
+            return unionType.cases.contains(where: { SilGen.occurs(part, $0) })
+        }
+
+        return false
+    }
+
+    /// A function of the module, or a member of a struct, union, enum or
+    /// class, or of an extension of one. Local functions and classes that
+    /// take part in inheritance wait for closures and dynamic dispatch.
+    static fn isLowerable(_ symbol: FunctionSymbol) -> Bool {
+        if symbol.containingSymbol is ModuleSymbol {
+            return true
+        }
+
+        if let property = symbol.containingSymbol as? FieldSymbol, property.containingSymbol is ModuleSymbol {
+            return true
+        }
+
+        guard let owner = SilGen.owner(symbol) else {
+            return false
+        }
+
+        // An extension of a primitive: 'extension Int: Comparable { … }'.
+        // A protocol's default implementations: generic over Self, so
+        // lowered only for the types that use them.
+        let kind = owner.typeKind
+        return kind == .Struct || kind == .Union || kind == .Enum || kind == .Builtin || kind == .Class || kind == .Actor || kind == .Protocol
+    }
+
+    /// A class's superclass, if it has one.
+    ///
+    /// A class that inherits from itself, through any number of others, has
+    /// none: the type checker reports the cycle (S3026), and every walk up
+    /// the chain here — vtables, witnesses, metadata — would otherwise never
+    /// end. A language server lowers programs with errors, so it reaches
+    /// such a chain whenever one is written.
+    public static fn superclassOf(_ type: NamedTypeSymbol) -> NamedTypeSymbol? {
+        guard let superclass = SilGen.directSuperclassOf(type) else {
+            return none
+        }
+
+        var seen = Set<NamedTypeSymbol>()
+        _ = seen.insert(type.originalDefinition)
+        var ancestor: NamedTypeSymbol? = superclass
+        while let at = ancestor {
+            if !seen.insert(at.originalDefinition) {
+                return none
+            }
+
+            ancestor = SilGen.directSuperclassOf(at)
+        }
+
+        return superclass
+    }
+
+    static fn directSuperclassOf(_ type: NamedTypeSymbol) -> NamedTypeSymbol? {
+        for base in type.baseTypes {
+            if let named = base as? NamedTypeSymbol, named.typeKind == .Class {
+                return named
+            }
+        }
+
+        return none
+    }
+
+    /// Whether a class's methods are called through its vtable: whether
+    /// anything may inherit from it.
+    ///
+    /// Compiled whole, that is exactly whether something does. A unit must
+    /// not depend on what the units that depend on it declare — each unit's
+    /// object is kept until the units it depends on change (docs/05 §5.4) —
+    /// so separately, an 'open' class is taken to be inherited from: any
+    /// module may subclass it, and another unit's subclass, added or
+    /// removed, then leaves this unit's code as it was. A class that is not
+    /// open can be subclassed only in its own module, which is the unit's
+    /// own or one it shares with the units it is keyed by, so what is seen
+    /// of it is all there is. An abstract class is always taken to be
+    /// inherited from: its abstract members have no body to call directly,
+    /// and no object is of it alone (#647).
+    fn isInherited(_ type: NamedTypeSymbol) -> Bool {
+        let definition = type.originalDefinition
+        return inherited.contains(definition) || definition.isAbstract || unit != none && definition.isOpen && !definition.isFinal && !definition.isSealed
+    }
+
+    /// Whether a type is written with an array, whose kinds are one type
+    /// here.
+    static fn mentionsArray(_ type: TypeSymbol) -> Bool {
+        if type is ArrayTypeSymbol {
+            return true
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return SilGen.mentionsArray(optional.underlyingType)
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return named.typeArguments.contains(where: { SilGen.mentionsArray($0) })
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { SilGen.mentionsArray($0) })
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            return function.parameterTypes.contains(where: { SilGen.mentionsArray($0) }) || SilGen.mentionsArray(function.returnType)
+        }
+
+        return false
+    }
+
+    /// The slot a method takes in a vtable: its name, and its parameter
+    /// types, so that overloads differ.
+    public static fn slotName(_ method: FunctionSymbol) -> String {
+        var name = method.name
+        for parameter in method.parameters {
+            name += "$" + SilGen.sanitise(parameter.type.toDisplayString())
+        }
+
+        return name
+    }
+
+    /// The slot a method or a property's getter or setter takes in a
+    /// vtable: an override takes the slot of what it overrides, whatever
+    /// its own parameter types say — 'take(_ x: Int)' overriding
+    /// 'take(_ x: T)' is 'take$T' — and an accessor is named for its
+    /// property, which an override shares.
+    public static fn vTableSlot(_ method: FunctionSymbol) -> String {
+        if method.functionKind == .Accessor, let property = method.containingSymbol as? FieldSymbol {
+            return "\(method.name)$\(property.name)"
+        }
+
+        return SilGen.slotName(ConformanceChecker.rootOverridden(method) ?? method)
+    }
+
+    /// True for a method a call must find through the vtable: one a
+    /// subclass may override — a property's getter and setter among them.
+    /// Not a method generic over its own type parameters (#446): no override
+    /// can have its signature (S3043), and the vtable holds no slot for it,
+    /// whose instances are as many as its calls.
+    public fn isDynamic(_ method: FunctionSymbol) -> Bool {
+        guard SilGen.isVirtual(method) && method.typeParameters.isEmpty, let owner = SilGen.owner(method) else {
+            return false
+        }
+
+        return isInherited(owner)
+    }
+
+    /// True for a member of a class that takes a slot in its vtable.
+    static fn isVirtual(_ method: FunctionSymbol) -> Bool {
+        if method.isStatic {
+            return false
+        }
+
+        var takesSlot = method.functionKind == .Ordinary && method.containingSymbol is NamedTypeSymbol
+        if method.functionKind == .Accessor && (method.name == "get" || method.name == "set"), let property = method.containingSymbol as? FieldSymbol,
+            property.containingSymbol is NamedTypeSymbol {
+            takesSlot = true
+        }
+
+        guard takesSlot, let owner = SilGen.owner(method) else {
+            return false
+        }
+
+        return owner.typeKind == .Class || owner.typeKind == .Actor
+    }
+
+    /// Fills each class's vtable: its superclass's slots, each override in
+    /// its base's slot, then the methods it adds.
+    fn buildVTables() {
+        var known: ClassType[>..] = []
+        for (type, _) in classes {
+            known.append(type)
+        }
+
+        for type in known {
+            buildVTable(type)
+        }
+    }
+
+    fn buildVTable(_ type: ClassType) {
+        guard builtVTables.insert(type), let symbol = classes[type] else {
+            return
+        }
+
+        // One made at run time, of a hierarchy compiled once: as its
+        // definition's.
+        let opaqueInstance = SilGen.hierarchiesOnce && SilType.mentionsOpaque(type)
+        let opaqueScope = opaqueInstance ? enterOpaque(GenericShape(symbol.originalDefinition.typeParameters, [])) : opaque.count
+        defer {
+            leaveOpaque(opaqueScope)
+        }
+
+        // A class of a type parameter's own, 'Rule<V>', was lowered to ask
+        // what a closure may capture: no object is one, and its methods have
+        // no instances.
+        if !opaqueInstance {
+            for argument in symbol.typeArguments {
+                if !(argument is ValueTypeArgumentSymbol) && !argument.equals(core.never) && lower(argument) == none {
+                    return
+                }
+            }
+        }
+
+        if let superclass = type.superclass {
+            buildVTable(superclass)
+            type.vTable.append(contentsOf: superclass.vTable)
+        }
+
+        if !isInherited(symbol) && type.superclass == none {
+            return
+        }
+
+        if opaqueInstance && hasSlotsOnce(symbol.originalDefinition) {
+            superclassAccessor(symbol.originalDefinition)
+        }
+
+        // A generic class's methods, for this class's type arguments:
+        // instances, lowered once the vtables are built.
+        let arguments = TypeSubstitution.forType(symbol)
+        var methods: FunctionSymbol[>..] = []
+        for member in symbol.originalDefinition.members {
+            if let method = member as? FunctionSymbol {
+                methods.append(method)
+            }
+        }
+
+        for member in symbol.originalDefinition.members {
+            if let field = member as? FieldSymbol, !field.isStatic, field.isComputed {
+                if let getter = getterOf(field) {
+                    methods.append(getter)
+                }
+
+                if let setter = setterOf(field) {
+                    methods.append(setter)
+                }
+            }
+        }
+
+        for method in methods {
+            var abstractMethod = method.functionKind == .Ordinary && !method.isStatic && method.isAbstract && method.containingSymbol is NamedTypeSymbol
+            if method.functionKind == .Accessor, let property = method.containingSymbol as? FieldSymbol, property.isAbstract {
+                abstractMethod = true
+            }
+
+            if abstractMethod && !SilGen.isGeneric(method) {
+                abstractStub(method)
+            }
+
+            guard SilGen.isVirtual(method), var name = names[method] else {
+                continue
+            }
+
+            if let entry = slotEntry(type, symbol, method) {
+                name = entry
+            } else if opaqueInstance {
+                // No object of it is made: what it has is each slot in its
+                // place.
+                name = missingSlot(type)
+                if type.methodIndex(SilGen.vTableSlot(method)) >= 0 || !method.typeParameters.isEmpty {
+                    continue
+                }
+            } else if SilGen.isGeneric(method) {
+                guard method.typeParameters.isEmpty, !method.declarations.isEmpty, let made = instance(method, arguments, method.declarations[0]) else {
+                    continue
+                }
+
+                name = made.name
+            } else if silModule.find(name) == none && (unit == none || external(name) == none) {
+                continue
+            }
+
+            let slot = SilGen.vTableSlot(method)
+            let index = type.methodIndex(slot)
+            if index >= 0 {
+                type.vTable[index] = (method: slot, function: name)
+            } else {
+                type.vTable.append((method: slot, function: name))
+            }
+        }
+    }
+
+    /// An abstract method's slot: code that traps, never reached — the
+    /// binder makes every concrete subclass override it, and an abstract
+    /// class cannot be made.
+    fn abstractStub(_ method: FunctionSymbol) {
+        let name = names[method] ?? SilGen.mangle(method, false)
+        guard silModule.find(name) == none, !method.declarations.isEmpty, let type = signatureOf(method, method.declarations[0], TypeSubstitution.empty) else {
+            return
+        }
+
+        abstractStub(method, name, type)
+        names[method] = name
+    }
+
+    /// The stub of that name: a generic class's abstract method has one for
+    /// each of its instances.
+    fn abstractStub(_ method: FunctionSymbol, _ name: String, _ type: FunctionType) {
+        let stub = SilFunction(name, type)
+        let entry = stub.addBlock()
+        for parameter in type.parameters {
+            _ = entry.addArgument(parameter)
+        }
+
+        _ = entry.append(CondFailInst(entry.append(IntegerLiteralInst(SilType.bool, 1)), "abstract method '\(method.name)' called"))
+        _ = entry.append(UnreachableInst())
+        _ = silModule.add(stub)
+    }
+
+    /// A declaration's name after the module's and every type's it is
+    /// nested in: 'App.Outer.Inner', 'Sable.Core.String.Index'. Two modules
+    /// may each nest a type of one name in a type of one name, which the
+    /// container alone would give one name. A type nested in an extension
+    /// is of the module the extension is written in, which may not be the
+    /// extended type's.
+    public static fn qualifiedName(_ given: Symbol) -> String {
+        var symbol = given
+        if let type = given as? NamedTypeSymbol {
+            symbol = type.originalDefinition
+        }
+
+        let container = symbol.containingSymbol
+        if let type = container as? NamedTypeSymbol {
+            return "\(SilGen.qualifiedName(type)).\(symbol.name)"
+        }
+
+        if let extended = container as? ExtensionSymbol {
+            if let declaring = extended.declaringModule {
+                return "\(declaring.name).\(SilGen.nestedName(extended.extendedType)).\(symbol.name)"
+            }
+
+            return "\(SilGen.qualifiedName(extended.extendedType)).\(symbol.name)"
+        }
+
+        // A type declared in a body is named after the whole path to it,
+        // module first: two test modules may each have a 'Shallow' in an
+        // 'aVisitorThatSaysNo()' of their own (#406).
+        if let function = container as? FunctionSymbol, symbol is NamedTypeSymbol {
+            return "\(SilGen.pathOf(function)).\(symbol.name)"
+        }
+
+        return "\(container?.name ?? "").\(symbol.name)"
+    }
+
+    /// Where a function is: 'M.f', 'M.Box.inner', 'M.f.g' for one local to
+    /// another, and 'M.f$Int' for one of several 'f's.
+    static fn pathOf(_ symbol: Symbol) -> String {
+        var name = symbol.name
+        var siblings: Symbol[>..] = []
+        if let declaring = symbol.containingSymbol as? ModuleSymbol {
+            siblings = declaring.members(named: name)
+        } else if let type = symbol.containingSymbol as? NamedTypeSymbol {
+            siblings = type.members(named: name)
+        }
+
+        if let function = symbol as? FunctionSymbol, siblings.count > 1 {
+            for parameter in function.parameters {
+                name += "$" + SilGen.sanitise(parameter.type.toDisplayString())
+            }
+        }
+
+        let container = symbol.containingSymbol
+        if let type = container as? NamedTypeSymbol {
+            return "\(SilGen.qualifiedName(type)).\(name)"
+        }
+
+        if let extended = container as? ExtensionSymbol {
+            if let declaring = extended.declaringModule {
+                return "\(declaring.name).\(SilGen.nestedName(extended.extendedType)).\(name)"
+            }
+
+            return "\(SilGen.qualifiedName(extended.extendedType)).\(name)"
+        }
+
+        if let outer = container, outer is FunctionSymbol || outer is FieldSymbol {
+            return "\(SilGen.pathOf(outer)).\(name)"
+        }
+
+        return "\(container?.name ?? "").\(name)"
+    }
+
+    /// The type's name after those of the types it is nested in, with no
+    /// module.
+    static fn nestedName(_ given: NamedTypeSymbol) -> String {
+        let type = given.originalDefinition
+        if let container = type.containingSymbol as? NamedTypeSymbol {
+            return "\(SilGen.nestedName(container)).\(type.name)"
+        }
+
+        if let extended = type.containingSymbol as? ExtensionSymbol {
+            return "\(SilGen.nestedName(extended.extendedType)).\(type.name)"
+        }
+
+        return type.name
+    }
+
+    /// 'Module.name', 'Module.Type.name' for a member, and the parameter
+    /// types after it when the name is overloaded: 'M.area$Int$Int'.
+    static fn mangle(_ symbol: FunctionSymbol, _ overloaded: Bool) -> String {
+        // A module's computed variable's accessor is the module's:
+        // 'M.ready.get'.
+        var owner = symbol.containingSymbol?.name ?? ""
+        if let type = SilGen.owner(symbol) {
+            owner = SilGen.qualifiedName(type)
+        } else if let property = symbol.containingSymbol as? FieldSymbol, let declaring = property.containingSymbol as? ModuleSymbol {
+            owner = declaring.name
+        }
+
+        var name = "\(owner).\(symbol.name)"
+        var isSubscript = symbol.functionKind == .Subscript
+        if symbol.functionKind == .Deinitializer {
+            name = "\(owner).deinit"
+        } else if symbol.functionKind == .Accessor, let field = symbol.containingSymbol as? FieldSymbol {
+            name = "\(owner).\(field.name).\(symbol.name)"
+        } else if symbol.functionKind == .Accessor, let indexer = symbol.containingSymbol as? FunctionSymbol, indexer.functionKind == .Subscript {
+            // A type may have several subscripts, told apart by their
+            // indices' types: 'M.Grid.subscript$Int$Int.get'.
+            name = "\(owner).\(SilGen.subscriptName(indexer)).\(symbol.name)"
+            isSubscript = true
+        } else if symbol.functionKind == .Subscript {
+            name = "\(owner).\(SilGen.subscriptName(symbol)).get"
+        } else if symbol.functionKind == .Operator && symbol.name == "[]" {
+            // 'operator []' and 'operator ()' are named in words: brackets
+            // would end the name where SIL text is read back.
+            name = "\(owner).operator$index"
+        } else if symbol.functionKind == .Operator && symbol.name == "()" {
+            name = "\(owner).operator$call"
+        } else if let protocolType = symbol.explicitProtocol as? NamedTypeSymbol {
+            // 'fn Drawable.render()' beside 'fn Printable.render()':
+            // 'M.Shape.Drawable.render'.
+            name = "\(owner).\(protocolType.name).\(symbol.name)"
+        }
+
+        if isSubscript || !overloaded {
+            return name
+        }
+
+        for parameter in symbol.parameters {
+            name += "$" + SilGen.sanitise(parameter.type.toDisplayString())
+        }
+
+        return name
+    }
+
+    static fn subscriptName(_ indexer: FunctionSymbol) -> String {
+        var name = "subscript"
+        for parameter in indexer.parameters {
+            name += "$" + SilGen.sanitise(parameter.type.toDisplayString())
+        }
+
+        return name
+    }
+
+    /// The text with every UTF-16 unit that is not a letter, a digit, '_' or
+    /// '.' made '$', as the C#'s chars: a scalar past U+FFFF is two units,
+    /// each a surrogate, and so two '$'.
+    public static fn sanitise(_ text: String) -> String {
+        let builder = TextBuilder()
+        for c in text {
+            if c.codePoint > 0xFFFF {
+                builder.append("$$")
+            } else if c.isLetter || c.generalCategory == .DecimalNumber || c == '_' || c == '.' {
+                builder.append(c)
+            } else {
+                builder.append('$')
+            }
+        }
+
+        return builder.build()
+    }
+
+    /// True for a method that takes 'self', as opposed to a static one or an
+    /// initialiser. An operator is a static function of its type: both
+    /// operands are arguments. A closure takes no 'self', whatever it is
+    /// written in — a stored property's initial value among them, whose
+    /// closure the property contains, as an accessor is contained: what it
+    /// uses of 'self' it captures.
+    static fn hasSelf(_ symbol: FunctionSymbol) -> Bool {
+        if SilGen.owner(symbol) == none || symbol.isStatic || symbol.functionKind == .Initializer || symbol.functionKind == .Operator {
+            return false
+        }
+
+        if symbol.name.isEmpty && symbol.containingSymbol is FieldSymbol && symbol.declarations.count == 1 {
+            let declared = symbol.declarations[0]
+            if ClosureExpressionSyntax.cast(declared) != none || BraceClosureExpressionSyntax.cast(declared) != none || KeyPathExpressionSyntax.cast(declared) != none {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    fn signatureOf(_ symbol: FunctionSymbol, _ at: SyntaxNode, _ substitution: TypeSubstitution) -> FunctionType? {
+        let lowerHere = { (type: TypeSymbol) -> SilType? in self.lower(SilGen.substitute(substitution, type)) }
+
+        // An async function is lowered as an ordinary one, its type marked
+        // async: AsyncLowering makes it a coroutine once every pass has run.
+        // A 'rethrows' one throws what its function parameters throw,
+        // together: the binder has made that its thrown type.
+        var parameters: SilType[>..] = []
+
+        // 'self' comes first: by value, or by address when the method may
+        // change it.
+        let takesSelf = SilGen.hasSelf(symbol)
+        if takesSelf {
+            guard let selfType = lower(SilGen.selfType(symbol, substitution)) else {
+                unsupported(at, "a member of '\(SilGen.selfType(symbol, substitution).toDisplayString())'")
+                return none
+            }
+
+            parameters.append(symbol.isMutating && !(selfType is ClassType) ? SilType.address(selfType) : selfType)
+        }
+
+        // Every modifier a parameter may have is one of None, InOut,
+        // Consuming, In and Out: the C#'s check for any other
+        // (src/Sable.SIL/SilGen.cs:2182) refuses none.
+        for parameter in symbol.parameters {
+            guard let type = lowerHere(parameter.type) else {
+                unsupported(at, "a parameter of type '\(parameter.type.toDisplayString())'")
+                return none
+            }
+
+            // An inout or out parameter is the address of the caller's
+            // storage: an out one is written there before the callee
+            // returns. A 'T&' one is an address by its type.
+            parameters.append(parameter.modifier == .InOut || parameter.modifier == .Out ? SilType.address(type) : type)
+        }
+
+        let resultSymbol = symbol.functionKind == .Initializer ? SilGen.selfType(symbol, substitution) : symbol.returnType
+        guard let result = lowerHere(resultSymbol) else {
+            unsupported(at, "a result of type '\(resultSymbol.toDisplayString())'")
+            return none
+        }
+
+        // 'throws(E)' with E as Never cannot throw: it is an ordinary
+        // function. Nor does a generator's call, which only captures: its
+        // 'next()' throws.
+        var thrown: SilType? = none
+        var isGeneratorCall = false
+        if let yielding = compilation.getGenerator(symbol), yielding.function === symbol {
+            isGeneratorCall = true
+        }
+
+        if let thrownSymbol = symbol.thrownType, !isGeneratorCall, !SilGen.substitute(substitution, thrownSymbol).equals(core.never) {
+            guard let thrownType = lowerHere(thrownSymbol) else {
+                unsupported(at, "'\(symbol.name)', which throws '\(thrownSymbol.toDisplayString())'")
+                return none
+            }
+
+            thrown = thrownType
+        }
+
+        // An initialiser owns its parameters: it usually stores them, and a
+        // caller's temporary then passes straight in rather than being
+        // copied. A 'consuming' parameter is owned whatever the function.
+        let selfCount = takesSelf ? 1 : 0
+        var owned: Bool[>..] = []
+        for i in 0..<parameters.count {
+            let p = parameters[i]
+            owned.append(!(p is AddressType) && !p.isTrivial
+                && (symbol.functionKind == .Initializer || i >= selfCount && symbol.parameters[i - selfCount].modifier == .Consuming))
+        }
+
+        // A generator's call only captures: only its 'next()' may wait.
+        return FunctionType(parameters, result, thrown: thrown, owned: owned, isAsync: symbol.isAsync && !isGeneratorCall)
+    }
+
+    /// The type a member's 'self' is: its owner, constructed with the type
+    /// arguments in force.
+    static fn selfType(_ symbol: FunctionSymbol, _ substitution: TypeSubstitution) -> TypeSymbol {
+        let owner = SilGen.owner(symbol)!.originalDefinition
+
+        // A protocol's default implementation: Self is the type it is used
+        // for.
+        if owner.typeKind == .Protocol, let selfParameter = owner.selfTypeParameter {
+            return substitution.apply(selfParameter)
+        }
+
+        // An array extension's member: self is the array, of this element.
+        if let array = owner.extendedArray {
+            return substitution.apply(array)
+        }
+
+        // An optional's member: self is the optional, of what it wraps.
+        if let optional = owner.extendedOptional {
+            return substitution.apply(optional)
+        }
+
+        if owner.typeParameters.isEmpty {
+            return owner
+        }
+
+        var arguments: TypeSymbol[>..] = []
+        for parameter in owner.typeParameters {
+            arguments.append(substitution.apply(parameter))
+        }
+
+        return owner.construct(arguments)
+    }
+}

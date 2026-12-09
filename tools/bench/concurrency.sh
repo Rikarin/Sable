@@ -16,11 +16,8 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-sable="${SABLE:-}"
-if [[ -z "$sable" ]]; then
-    dotnet build "$root/src/Sable.Driver" -c Release -m:2 >/dev/null
-    sable="$root/src/Sable.Driver/bin/Release/net11.0/sable"
-fi
+. "$root/tools/sable-executable.sh"
+sable="$(sable_executable Release)"
 
 cores="$(getconf _NPROCESSORS_ONLN)"
 "$sable" bench "$root/benchmarks/concurrency" --launches 1 \

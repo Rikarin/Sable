@@ -1,0 +1,405 @@
+module Main
+
+// src/Sable.Driver/Sysroots.cs: 'sable target add <triple>' (docs/05
+// §5.2.14), a Linux sysroot — the target's C library, its headers and
+// start-up objects, the kernel's headers and libgcc — made from a pinned
+// set of a distribution's packages, each checked against its SHA-256, and
+// kept at '$SABLE_HOME/sysroots/<triple>', where a build for the target
+// finds it (NativeTarget.sysrootHome).
+//
+// The packages are Ubuntu 22.04's ('jammy', glibc 2.35), from its release
+// pocket, whose files are never replaced: a program built with them runs on
+// that glibc and every later one. x86-64's come from archive.ubuntu.com,
+// arm64's from ports.ubuntu.com; the checksums are those of the release's
+// Packages index, so a package from anywhere else — a mirror,
+// '$SABLE_SYSROOT_MIRROR' — is the same one or is refused.
+//
+// A '.deb' is an 'ar' archive whose 'data.tar' (zstd, gzip or none) holds
+// the files: what a build needs — 'lib', 'lib64', 'usr/lib',
+// 'usr/include' — is taken out, and a symbolic or hard link becomes a copy
+// of what it names, so that the sysroot is the same on a system that makes
+// no links (Windows, without the privilege).
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+import Sable.IO.Archives
+import Sable.IO.Compression
+
+/// One package a sysroot is made of: its path under the archive, and the
+/// SHA-256 it must have.
+struct SysrootPackage {
+    let path: String
+    let sha256: String
+}
+
+/// A pinned sysroot: the target it is for, the distribution release its
+/// packages are from, the archive they are downloaded from, and each
+/// package with its checksum.
+struct SysrootPin {
+    let triple: String
+    let release: String
+    let archive: String
+    let packages: SysrootPackage[>..]
+
+    /// What 'Sysroots.stampFile' says of a sysroot made from this pin: a
+    /// sysroot whose stamp says the same is this pin's.
+    var stamp: String {
+        get {
+            var text = "\(triple)\n\(release)\n"
+            for pinned in packages {
+                text += "\(pinned.sha256)  \(pinned.path)\n"
+            }
+
+            return text
+        }
+    }
+}
+
+struct Sysroots {
+    /// Where the packages are downloaded from instead of each pin's
+    /// archive, when set: a URL or a directory laid out as the archive is
+    /// ('pool/main/…'). They are checked against the pins all the same.
+    static let mirrorVariable: String = "SABLE_SYSROOT_MIRROR"
+
+    /// The file in a sysroot that says which pin made it ('SysrootPin.stamp').
+    static let stampFile: String = "sable-sysroot"
+
+    static let jammy: String = "Ubuntu 22.04 (jammy), glibc 2.35"
+
+    /// The sysroots 'sable target add' provides, by triple.
+    static var pinned: SysrootPin[>..] {
+        get {
+            return [
+                SysrootPin(triple: "x86_64-unknown-linux-gnu", release: Sysroots.jammy, archive: "http://archive.ubuntu.com/ubuntu", packages: [
+                    SysrootPackage(path: "pool/main/g/glibc/libc6_2.35-0ubuntu3_amd64.deb", sha256: "ea9a27e0ebdd0cfc9c750d94f8074f3a35d1f97dcc77ae04c370fb498a6b6db2"),
+                    SysrootPackage(path: "pool/main/g/glibc/libc6-dev_2.35-0ubuntu3_amd64.deb", sha256: "cc37cab5c60bcfe4bbf289a8002f369949a41ed46e8b51a0503a001099370c56"),
+                    SysrootPackage(path: "pool/main/l/linux/linux-libc-dev_5.15.0-25.25_amd64.deb", sha256: "1b2a93020593c9e94a25f750ce442da5a6e8ff48a20f52cec92dfc3fa35336d8"),
+                    SysrootPackage(path: "pool/main/g/gcc-11/libgcc-11-dev_11.2.0-19ubuntu1_amd64.deb", sha256: "adae5a301c7899c1bce8ae26b5423716a47e516df25c09d6d536607bc34853bc"),
+                    SysrootPackage(path: "pool/main/g/gcc-12/libgcc-s1_12-20220319-1ubuntu1_amd64.deb", sha256: "c9a93721431be07557c810d7e1b24c3b3c51f398334ded104362a68a415b9e61"),
+                ]),
+                SysrootPin(triple: "aarch64-unknown-linux-gnu", release: Sysroots.jammy, archive: "http://ports.ubuntu.com/ubuntu-ports", packages: [
+                    SysrootPackage(path: "pool/main/g/glibc/libc6_2.35-0ubuntu3_arm64.deb", sha256: "b1206b51690a810efc701e1d311e0ac5fd9a9f0f8e216585362512d805d261af"),
+                    SysrootPackage(path: "pool/main/g/glibc/libc6-dev_2.35-0ubuntu3_arm64.deb", sha256: "2f254d6e843e413d549f407362885171c285f08383bb7e9392da855810ff78fd"),
+                    SysrootPackage(path: "pool/main/l/linux/linux-libc-dev_5.15.0-25.25_arm64.deb", sha256: "ffbdfcd181d87b92c108cb49ca20e152c0688825b5a1aac9ecbc63391b348aeb"),
+                    SysrootPackage(path: "pool/main/g/gcc-11/libgcc-11-dev_11.2.0-19ubuntu1_arm64.deb", sha256: "ce742ecc7426fb2dd0bfc86365a7419a5c7e2aaed9c3faad9e400a1f1f7e89b1"),
+                    SysrootPackage(path: "pool/main/g/gcc-12/libgcc-s1_12-20220319-1ubuntu1_arm64.deb", sha256: "b6e9a39b0ef3302053734e3a5e52ef12151566bb42d625feab7a502b3071c13b"),
+                ]),
+            ]
+        }
+    }
+
+    /// The pin for 'triple', as written; none when none is provided.
+    static fn find(_ triple: String) -> SysrootPin? {
+        for pin in Sysroots.pinned {
+            if pin.triple == triple {
+                return pin
+            }
+        }
+
+        return none
+    }
+
+    /// The archive in effect for 'pin': 'mirrorVariable''s, else its own.
+    static fn archiveFor(_ pin: SysrootPin) -> String {
+        if let mirror = Environment.variable(Sysroots.mirrorVariable), !mirror.isEmpty {
+            return mirror
+        }
+
+        return pin.archive
+    }
+
+    /// The pin a sysroot at 'directory' was made from; none for one made
+    /// otherwise, or none.
+    static fn stampOf(_ directory: String) -> String? {
+        let stamp = Path.join(directory, Sysroots.stampFile)
+        return File.exists(stamp) ? Library.source(stamp) : none
+    }
+
+    /// Makes the sysroot of 'pin' at 'destination' from the packages under
+    /// 'archive' (a URL or a directory). Returns false when it is there
+    /// already; nothing is changed when a package is missing or does not
+    /// match its checksum.
+    static fn add(_ pin: SysrootPin, _ destination: String, _ archive: String) throws(PackageError) -> Bool {
+        if Directory.exists(destination) {
+            if Sysroots.stampOf(destination) == pin.stamp {
+                return false
+            }
+
+            throw PackageError("there is already a sysroot for \(pin.triple) at \(destination), not the one 'sable target add' provides: remove it with 'sable target remove \(pin.triple)' to replace it")
+        }
+
+        let downloads = try Toolchains.temporaryDirectory("sable-sysroot-")
+        let parent = Path.directory(NativeBuild.fullPath(destination))
+        _ = try? Directory.create(parent, recursive: true)
+        let temporary = Path.join(parent, "\(Path.fileName(destination)).tmp-" + "\(UUID.random())".replacing("-", with: ""))
+        defer {
+            _ = try? downloads.remove()
+            if Directory.exists(temporary) {
+                _ = try? Directory.remove(temporary, recursive: true)
+            }
+        }
+
+        // Every package is checked before any is opened.
+        var files: String[>..] = []
+        for pinned in pin.packages {
+            let name = Path.fileName(pinned.path)
+            let file = Path.join("\(downloads.path)", name)
+            try Toolchains.fetch(archive, pinned.path, file, "there is no \(pinned.path) at \(archive)")
+            let actual = Toolchains.sha256(file)
+            if actual != pinned.sha256.lowercased() {
+                throw PackageError("\(name) from \(archive) does not match its pinned checksum (SHA-256 \(actual), not \(pinned.sha256)), so the sysroot for \(pin.triple) was not installed")
+            }
+
+            files.append(file)
+        }
+
+        do {
+            try Directory.create(temporary, recursive: true)
+        } catch {
+            throw PackageError("\(error)")
+        }
+
+        var links: (link: String, target: String)[>..] = []
+        for file in files {
+            try Sysroots.extractDeb(file, temporary, &links)
+        }
+
+        Sysroots.materialiseLinks(temporary, links)
+        do {
+            try File.write(Path.join(temporary, Sysroots.stampFile), pin.stamp)
+            try File.move(from: temporary, to: destination, overwrite: false)
+        } catch {
+            throw PackageError("\(error)")
+        }
+
+        return true
+    }
+
+    /// Removes the sysroot at 'directory'.
+    static fn remove(_ triple: String, _ directory: String) throws(PackageError) {
+        if !Directory.exists(directory) {
+            throw PackageError("there is no sysroot for \(triple) at \(directory)")
+        }
+
+        do {
+            try Directory.remove(directory, recursive: true)
+        } catch {
+            throw PackageError("\(error)")
+        }
+    }
+
+    /// Takes the files a build needs out of the '.deb' into 'root'; its
+    /// links are added to 'links', each as the path it is at and the one it
+    /// names — absolute from 'root', or relative to the link's directory.
+    static fn extractDeb(_ deb: String, _ root: String, _ links: inout (link: String, target: String)[>..]) throws(PackageError) {
+        let name = Path.fileName(deb)
+        let bytes = (try? File.readBytes(deb)) ?? []
+        let magic: U8[>..] = [0x21, 0x3C, 0x61, 0x72, 0x63, 0x68, 0x3E, 0x0A]
+        if bytes.count < 8 || bytes.slice(from: 0, to: 8).toArray() != magic {
+            throw PackageError("\(name) is not a Debian package: it is not an ar archive")
+        }
+
+        var at = 8
+        while at + 60 <= bytes.count {
+            let member = Sysroots.ascii(bytes, at, 16).trimmedEnd().trimmed(where: { $0 == '/' })
+            guard let size = Sysroots.ascii(bytes, at + 48, 10).trimmed().toInt(), size >= 0 else {
+                throw PackageError("\(name) is not a Debian package: its member \(member) has no size")
+            }
+
+            at += 60
+            if !member.hasPrefix("data.tar") {
+                at += size + (size & 1)
+                continue
+            }
+
+            if at + size > bytes.count {
+                throw PackageError("\(name) is not a Debian package: its member \(member) has no size")
+            }
+
+            if member != "data.tar" && member != "data.tar.zst" && member != "data.tar.gz" {
+                throw PackageError("\(name) keeps its files in \(member), which this toolchain cannot read (it reads zstd and gzip)")
+            }
+
+            let data = bytes.slice(from: at, to: at + size).toArray()
+            var tar: U8[>..] = data
+            do {
+                if member == "data.tar.zst" {
+                    tar = try Zstd.decompress(data)
+                } else if member == "data.tar.gz" {
+                    tar = try Gzip.decompress(data)
+                }
+            } catch {
+                throw PackageError("\(name): \(error)")
+            }
+
+            try Sysroots.extractTar(tar, root, &links, name)
+            return
+        }
+
+        throw PackageError("\(name) is not a Debian package: it has no data.tar")
+    }
+
+    /// 'count' bytes at 'at' as ASCII text.
+    static fn ascii(_ bytes: U8[>..], _ at: Int, _ count: Int) -> String {
+        return String.fromUtf8Lossy(bytes.slice(from: at, to: at + count))
+    }
+
+    static fn extractTar(_ archive: U8[>..], _ root: String, _ links: inout (link: String, target: String)[>..], _ name: String) throws(PackageError) {
+        var reader = TarReader(MemoryStream(archive))
+        while true {
+            var next: TarEntry? = none
+            do {
+                next = try reader.next()
+            } catch {
+                throw PackageError("\(name): \(error)")
+            }
+
+            guard let entry = next else {
+                return
+            }
+
+            guard let relative = Sysroots.relative(entry.name) else {
+                throw PackageError("\(name) has a file outside its root, \(entry.name), so it was not installed")
+            }
+
+            if !Sysroots.wanted(relative) {
+                continue
+            }
+
+            let path = Path.join(root, relative)
+            if entry.kind == .HardLink {
+                // A hard link names its file from the archive's root.
+                guard let named = Sysroots.relative(entry.linkTarget) else {
+                    throw PackageError("\(name) links \(entry.name) outside its root")
+                }
+
+                links.append((link: relative, target: "/" + named))
+                continue
+            }
+
+            if entry.kind == .Symlink {
+                links.append((link: relative, target: entry.linkTarget))
+                continue
+            }
+
+            do {
+                if entry.kind == .Directory {
+                    try Directory.create(path, recursive: true)
+                } else if entry.kind == .File {
+                    try Directory.create(Path.directory(path), recursive: true)
+                    try File.writeBytes(path, try reader.readToEnd())
+                }
+            } catch {
+                throw PackageError("\(name): \(error)")
+            }
+        }
+    }
+
+    /// A path in a package's archive without its './', with '/' between
+    /// its parts; none for one that leaves the root.
+    static fn relative(_ path: String) -> String? {
+        var parts: String[>..] = []
+        for part in path.replacing("\\", with: "/").split(separator: '/') {
+            if part.isEmpty {
+                continue
+            }
+
+            if part == ".." {
+                return none
+            }
+
+            if part != "." {
+                parts.append(part)
+            }
+        }
+
+        return parts.joined(separator: "/")
+    }
+
+    /// Whether a build needs what is at 'relative': libraries, start-up
+    /// objects and headers, not documentation or programs.
+    static fn wanted(_ relative: String) -> Bool {
+        if relative.isEmpty {
+            return false
+        }
+
+        for top in ["lib", "lib64", "usr/lib", "usr/lib64", "usr/include"] {
+            if relative == top || relative.hasPrefix(top + "/") {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Makes each link a copy of what it names, once that is there: a link
+    /// may name another link, or a file under a linked directory. One that
+    /// names nothing in the sysroot, or a place outside it, is left out.
+    static fn materialiseLinks(_ root: String, _ links: (link: String, target: String)[>..]) {
+        let full = NativeBuild.fullPath(root)
+        #if os(windows)
+        let separator = "\\"
+        #else
+        let separator = "/"
+        #endif
+        var pending = links
+        while !pending.isEmpty {
+            var left: (link: String, target: String)[>..] = []
+            for (link, target) in pending {
+                var named = ""
+                if target.hasPrefix("/") {
+                    named = target.trimmingPrefix("/")
+                } else {
+                    let parts = link.split(separator: '/')
+                    var directory: String[>..] = []
+                    for i in 0..<(parts.count - 1) {
+                        directory.append(parts[i])
+                    }
+
+                    named = directory.joined(separator: "/") + "/" + target
+                }
+
+                // Its leading separators taken off, as TrimStart does.
+                var inside = named.replacing("/", with: separator)
+                while inside.hasPrefix(separator) {
+                    inside = inside.trimmingPrefix(separator)
+                }
+
+                let source = NativeBuild.fullPath(Path.join(full, inside))
+                if !source.hasPrefix(full + separator) {
+                    continue
+                }
+
+                let path = Path.join(full, link.replacing("/", with: separator))
+                if File.exists(source) && !Directory.exists(source) {
+                    _ = try? Directory.create(Path.directory(path), recursive: true)
+                    _ = try? File.copy(from: source, to: path, overwrite: true)
+                } else if Directory.exists(source) {
+                    Sysroots.copyDirectory(source, path)
+                } else {
+                    left.append((link: link, target: target))
+                }
+            }
+
+            if left.count == pending.count {
+                return
+            }
+
+            pending = left
+        }
+    }
+
+    static fn copyDirectory(_ source: String, _ target: String) {
+        _ = try? Directory.create(target, recursive: true)
+        for name in (try? Directory.list(source)) ?? [] {
+            let from = Path.join(source, name)
+            let to = Path.join(target, name)
+            if Directory.exists(from) {
+                Sysroots.copyDirectory(from, to)
+            } else {
+                _ = try? File.copy(from: from, to: to, overwrite: true)
+            }
+        }
+    }
+}

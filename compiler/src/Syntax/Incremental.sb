@@ -1,0 +1,503 @@
+module Compiler.Syntax
+
+// src/Sable.Syntax/IncrementalLexer.cs, IncrementalReuse.cs and the edits of
+// SyntaxTree.cs: an edit re-lexes only the damaged tokens and reparses
+// around the members it did not reach, and gives the tree a full parse
+// would have given.
+//
+// The C# keys what each member's parse read by the member's node, by
+// reference. Here it is keyed by the index of the member's first token in
+// the stream it was parsed from, which names the same member: two members
+// with width never start at the same token, and one without is never
+// reused, so none is recorded for it. Until a class instance can be a key
+// by identity (#578), when it goes back to the node.
+
+import Sable.Syntax
+
+/// The first and last token indices a member's parse read, and how deeply
+/// nested that parse began: the nesting limit makes the depth an input too.
+struct TokenExtent {
+    let lowest: Int
+    let highest: Int
+    let nesting: Int
+}
+
+/// What an incremental lex gives: the tokens, which old ones survived, and
+/// the copied ones whose statement-ending mark the edit changed.
+struct IncrementalLexResult {
+    let tokens: GreenNode[>..]
+    let diagnostics: SableDiagnostic[>..]
+    let reusedPrefixCount: Int
+    let reusedSuffixCount: Int
+    let oldSuffixStartIndex: Int
+    let oldPositions: Int[>..]
+    let reflaggedIndices: Int[>..]
+
+    /// The new index at which the reused suffix begins.
+    var newSuffixStartIndex: Int => tokens.count - reusedSuffixCount
+}
+
+/// Re-lexes only the damaged part of a file, splicing the old tokens back in
+/// on both sides. The prefix stops two tokens short of the edit, which can
+/// merge with its neighbours, and before a run of '#'s a raw string could
+/// open with; the suffix is reused once the new lexer lands on an old
+/// token's start past the edit.
+struct IncrementalLexer {
+    /// Tokens kept before the edit end this many tokens early.
+    static let prefixSafetyMargin: Int = 2
+
+    static fn lex(_ newText: String, _ options: ParseOptions, _ oldTokens: GreenNode[:], _ oldDiagnostics: SableDiagnostic[:], _ oldHadDirectives: Bool, _ change: TextChange) -> IncrementalLexResult {
+        // Directives make the lexer stateful across tokens: those files
+        // re-lex from the start.
+        let canReuseSuffix = !oldHadDirectives
+        let oldPositions = IncrementalLexer.positions(oldTokens)
+        let prefixCount = oldHadDirectives ? 0 : IncrementalLexer.reusablePrefix(oldTokens, oldPositions, change.span.start)
+        let prefixEnd = prefixCount == 0 ? 0 : oldPositions[prefixCount]
+        let lexer = Lexer(newText, options, start: prefixEnd)
+
+        // Only the damaged middle is lexed; the two ends are copied.
+        var middle: GreenNode[>..] = []
+        let changeEndNew = change.span.start + change.newText.utf8Count
+        var reusedSuffix = 0
+        var oldSuffixStart = oldTokens.count
+        while true {
+            let positionBefore = lexer.position
+            if canReuseSuffix && positionBefore > changeEndNew {
+                let oldIndex = IncrementalLexer.tokenStartingAt(oldPositions, positionBefore - change.delta, prefixCount)
+                if oldIndex >= 0 && lexer.isResyncSafe {
+                    reusedSuffix = oldTokens.count - oldIndex
+                    oldSuffixStart = oldIndex
+                    break
+                }
+            }
+
+            let token = lexer.lexToken()
+            middle.append(token)
+            if token.isKind(.EndOfFile) {
+                lexer.reportUnterminatedConditionals()
+                break
+            }
+        }
+
+        var tokens: GreenNode[>..] = []
+        tokens.reserveCapacity(prefixCount + middle.count + reusedSuffix)
+        for i in 0..<prefixCount {
+            tokens.append(oldTokens[i])
+        }
+
+        tokens.append(contentsOf: middle)
+        for i in 0..<reusedSuffix {
+            tokens.append(oldTokens[oldSuffixStart + i])
+        }
+
+        Lexer.markTerminators(&tokens)
+
+        // The copied tokens whose mark the edit changed, which re-marking
+        // replaced: a member that read one cannot be reused.
+        var reflagged: Int[>..] = []
+        for i in 0..<prefixCount {
+            if !(tokens[i] === oldTokens[i]) {
+                reflagged.append(i)
+            }
+        }
+
+        let newSuffixStart = prefixCount + middle.count
+        for i in 0..<reusedSuffix {
+            if !(tokens[newSuffixStart + i] === oldTokens[oldSuffixStart + i]) {
+                reflagged.append(newSuffixStart + i)
+            }
+        }
+
+        let diagnostics = IncrementalLexer.mergeDiagnostics(oldDiagnostics, lexer.diagnostics, prefixEnd, oldSuffixStart < oldTokens.count ? oldPositions[oldSuffixStart] : Int.max, change.delta)
+        return IncrementalLexResult(tokens: tokens, diagnostics: diagnostics, reusedPrefixCount: prefixCount, reusedSuffixCount: reusedSuffix, oldSuffixStartIndex: oldSuffixStart, oldPositions: oldPositions, reflaggedIndices: reflagged)
+    }
+
+    /// Where each token starts, and the end after the last.
+    static fn positions(_ tokens: GreenNode[:]) -> Int[>..] {
+        var positions: Int[>..] = []
+        positions.reserveCapacity(tokens.count + 1)
+        var offset = 0
+        for token in tokens {
+            positions.append(offset)
+            offset += token.width
+        }
+
+        positions.append(offset)
+        return positions
+    }
+
+    static fn reusablePrefix(_ tokens: GreenNode[:], _ positions: Int[:], _ changeStart: Int) -> Int {
+        var count = 0
+        while count < tokens.count && positions[count + 1] < changeStart {
+            count += 1
+        }
+
+        count = count > IncrementalLexer.prefixSafetyMargin ? count - IncrementalLexer.prefixSafetyMargin : 0
+
+        // A run of adjacent '#'s is never split: a '"' typed after it turns
+        // the whole run into a raw string's start.
+        while count > 0 && IncrementalLexer.areAdjacentHashes(tokens[count - 1], tokens[count]) {
+            count -= 1
+        }
+
+        return count
+    }
+
+    /// A '#' followed, with nothing between, by another.
+    static fn areAdjacentHashes(_ token: GreenNode, _ next: GreenNode) -> Bool {
+        return token.isKind(.HashToken) && next.isKind(.HashToken) && token.trailingWidth == 0 && next.leadingWidth == 0
+    }
+
+    /// The index of the old token starting exactly at a position, or -1.
+    static fn tokenStartingAt(_ positions: Int[:], _ position: Int, _ lowerBound: Int) -> Int {
+        if position < 0 {
+            return -1
+        }
+
+        var low = lowerBound
+        var high = positions.count - 2
+        while low <= high {
+            let middle = (low + high) / 2
+            let value = positions[middle]
+            if value == position {
+                return middle
+            }
+
+            if value < position {
+                low = middle + 1
+            } else {
+                high = middle - 1
+            }
+        }
+
+        return -1
+    }
+
+    /// The lexical diagnostics of what was not re-lexed, those after the
+    /// edit shifted, after the fresh ones. The parser's are made again.
+    static fn mergeDiagnostics(_ old: SableDiagnostic[:], _ fresh: SableDiagnostic[:], _ prefixEnd: Int, _ oldSuffixStart: Int, _ delta: Int) -> SableDiagnostic[>..] {
+        var merged: SableDiagnostic[>..] = []
+        merged.append(contentsOf: fresh)
+        for diagnostic in old {
+            // Lexical diagnostics are S0001-S0999.
+            if diagnostic.code.raw >= 1000 {
+                continue
+            }
+
+            if diagnostic.span.start + diagnostic.span.length <= prefixEnd {
+                merged.append(diagnostic)
+            } else if diagnostic.span.start >= oldSuffixStart {
+                var shifted = diagnostic
+                shifted.span = TextSpan(start: diagnostic.span.start + delta, length: diagnostic.span.length)
+                merged.append(shifted)
+            }
+        }
+
+        return merged
+    }
+}
+
+/// A member an incremental parse may reuse, where it may.
+struct ReuseEntry {
+    let node: GreenNode
+    let tokenCount: Int
+    let context: MemberContext
+
+    /// How many tokens before its first the member's parse read.
+    let behind: Int
+
+    /// How many tokens past its first the member's parse read.
+    let ahead: Int
+    let nesting: Int
+}
+
+/// The members of an old tree an edit left alone, by the index of the token
+/// they start at in the new stream. A member's parse depends only on the
+/// tokens it read, so while those are the same its old node is what parsing
+/// it again would give.
+final class IncrementalReuse {
+    var entries: Dictionary<Int, ReuseEntry> = [:]
+    var cursor: Int = 0
+    var diagnosticPositions: Int[>..] = []
+    var oldTokens: GreenNode[>..] = []
+    var extents: Dictionary<Int, TokenExtent> = [:]
+    var newTokenCount: Int = 0
+    var reflagged: Int[>..] = []
+
+    var count: Int => entries.count
+
+    /// The member to reuse at a token index, parsed in the same context and
+    /// at the same nesting.
+    fn get(_ tokenIndex: Int, _ context: MemberContext, _ nesting: Int) -> ReuseEntry? {
+        guard let entry = entries[tokenIndex] else {
+            return none
+        }
+
+        return entry.context == context && entry.nesting == nesting ? entry : none
+    }
+
+    /// The members of an old tree that survive an edit, by new token index.
+    static fn build(_ oldRoot: GreenNode, _ oldTokens: GreenNode[>..], _ oldExtents: Dictionary<Int, TokenExtent>, _ oldDiagnostics: SableDiagnostic[:], _ lexResult: IncrementalLexResult) -> IncrementalReuse {
+        let reuse = IncrementalReuse()
+        reuse.oldTokens = oldTokens
+        reuse.extents = oldExtents
+        reuse.newTokenCount = lexResult.tokens.count
+        reuse.reflagged = lexResult.reflaggedIndices
+
+        // A member that produced a diagnostic is never reused, so that the
+        // parser's diagnostics can simply be made again.
+        for diagnostic in oldDiagnostics {
+            reuse.diagnosticPositions.append(diagnostic.span.start)
+        }
+
+        reuse.diagnosticPositions.sort()
+        reuse.collect(oldRoot, 0, .Declaration, lexResult.oldPositions, lexResult.reusedPrefixCount, lexResult.oldSuffixStartIndex, lexResult.newSuffixStartIndex)
+        return reuse
+    }
+
+    /// Moves the cursor to a position and gives its token index, or -1 when
+    /// no token starts there; the walk is in source order.
+    fn advance(_ positions: Int[:], _ position: Int) -> Int {
+        while cursor < positions.count && positions[cursor] < position {
+            cursor += 1
+        }
+
+        return cursor < positions.count && positions[cursor] == position ? cursor : -1
+    }
+
+    fn collect(_ node: GreenNode, _ position: Int, _ context: MemberContext, _ positions: Int[:], _ prefixCount: Int, _ oldSuffixStart: Int, _ newSuffixStart: Int) {
+        var offset = position
+        for i in 0..<node.slotCount {
+            guard let slot = node.slot(i) else {
+                continue
+            }
+
+            if slot.isList && IncrementalReuse.isMemberList(slot) {
+                var childOffset = offset
+                let childContext = IncrementalReuse.contextOf(node.kind)
+                for j in 0..<slot.slotCount {
+                    let child = slot.slot(j)!
+                    let startIndex = advance(positions, childOffset)
+                    // Nested members first, while the cursor is inside this one.
+                    collect(child, childOffset, childContext, positions, prefixCount, oldSuffixStart, newSuffixStart)
+                    let endIndex = advance(positions, childOffset + child.width)
+                    record(child, childOffset, startIndex, endIndex, childContext, prefixCount, oldSuffixStart, newSuffixStart)
+                    childOffset += child.width
+                }
+            } else if IncrementalReuse.isDeclarationLike(slot.kind) {
+                collect(slot, offset, context, positions, prefixCount, oldSuffixStart, newSuffixStart)
+            }
+
+            offset += slot.width
+        }
+    }
+
+    fn hasDiagnosticIn(_ start: Int, _ end: Int) -> Bool {
+        // The first diagnostic at or after the start.
+        var low = 0
+        var high = diagnosticPositions.count
+        while low < high {
+            let middle = (low + high) / 2
+            if diagnosticPositions[middle] < start {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low < diagnosticPositions.count && diagnosticPositions[low] < end
+    }
+
+    fn record(_ child: GreenNode, _ childPosition: Int, _ startIndex: Int, _ endIndex: Int, _ context: MemberContext, _ prefixCount: Int, _ oldSuffixStart: Int, _ newSuffixStart: Int) {
+        if child.width == 0 || startIndex < 0 || endIndex < 0 || endIndex <= startIndex {
+            return
+        }
+
+        // An error is often reported at the token after the member that
+        // caused it: the window runs to the end of that token's text.
+        var windowEnd = childPosition + child.width
+        if endIndex < oldTokens.count {
+            let next = oldTokens[endIndex]
+            windowEnd += next.leadingWidth + next.text.utf8Count
+        }
+
+        if hasDiagnosticIn(childPosition, windowEnd + 1) {
+            return
+        }
+
+        // A member with no note of what it read is not known to be safe.
+        guard let extent = extents[startIndex] else {
+            return
+        }
+
+        let tokenCount = endIndex - startIndex
+        // Every token the parse read, its own and the one after it at least.
+        let lowest = extent.lowest < startIndex ? extent.lowest : startIndex
+        let highest = extent.highest > endIndex ? extent.highest : endIndex
+        let behind = startIndex - lowest
+        let ahead = highest - startIndex
+
+        // Entirely inside the untouched prefix: indices are unchanged.
+        if highest < prefixCount {
+            if sameTokens(lowest, highest) {
+                entries[startIndex] = ReuseEntry(node: child, tokenCount: tokenCount, context: context, behind: behind, ahead: ahead, nesting: extent.nesting)
+            }
+
+            return
+        }
+
+        // Entirely inside the reused suffix: shifted into new indices.
+        if lowest >= oldSuffixStart {
+            let shift = newSuffixStart - oldSuffixStart
+            if sameTokens(lowest + shift, highest + shift) {
+                entries[startIndex + shift] = ReuseEntry(node: child, tokenCount: tokenCount, context: context, behind: behind, ahead: ahead, nesting: extent.nesting)
+            }
+        }
+    }
+
+    /// Whether no token from first to last (new indices) had its mark
+    /// changed, so the copied tokens there are those the member was parsed
+    /// from.
+    fn sameTokens(_ first: Int, _ last: Int) -> Bool {
+        let end = last >= newTokenCount ? newTokenCount - 1 : last
+        var low = 0
+        var high = reflagged.count
+        while low < high {
+            let middle = (low + high) / 2
+            if reflagged[middle] < first {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low >= reflagged.count || reflagged[low] > end
+    }
+
+    static fn isMemberList(_ list: GreenNode) -> Bool {
+        if list.slotCount == 0 {
+            return false
+        }
+
+        return IncrementalReuse.isMemberKind(list.slot(0)!.kind)
+    }
+
+    /// The kinds a member list holds: not attributes, parameter lists or
+    /// where clauses, which are declarations' parts.
+    static fn isMemberKind(_ raw: U16) -> Bool {
+        guard let kind = SableKind.of(raw) else {
+            return false
+        }
+
+        return match kind {
+            case .FunctionDeclaration, .FieldDeclaration, .ConstDeclaration, .ComptimeDeclaration, .InitDeclaration, .DeinitDeclaration, .SubscriptDeclaration, .OperatorDeclaration => true
+            case .StructDeclaration, .ClassDeclaration, .ActorDeclaration, .ProtocolDeclaration, .UnionDeclaration, .EnumDeclaration, .ExtensionDeclaration                          => true
+            case .AliasDeclaration, .AssociatedTypeDeclaration                                                                                                                       => true
+            case .UnionCaseDeclaration, .EnumCaseDeclaration                                                                                                                         => true
+            case .IncompleteDeclaration                                                                                                                                              => true
+            default                                                                                                                                                                  => false
+        }
+    }
+
+    /// Declarations are the only nodes worth descending into.
+    static fn isDeclarationLike(_ raw: U16) -> Bool {
+        return raw == SableKind.CompilationUnit.raw || IncrementalReuse.isMemberKind(raw)
+    }
+
+    static fn contextOf(_ parentKind: U16) -> MemberContext {
+        if parentKind == SableKind.UnionDeclaration.raw {
+            return .Union
+        }
+
+        if parentKind == SableKind.EnumDeclaration.raw {
+            return .Enum
+        }
+
+        return .Declaration
+    }
+}
+
+/// A parsed file, with what an edit needs to reparse it incrementally
+/// (src/Sable.Syntax/SyntaxTree.cs). Immutable, and so Sendable: files
+/// parsed on several threads at once come back as these, each wrapped in
+/// its SourceFile after.
+@immutable
+public final class ParsedFile {
+    public let text: String
+    public let root: GreenNode
+    public let options: ParseOptions
+
+    /// Every diagnostic, by start, length and code, so that a full parse
+    /// and an incremental one give them in the same order.
+    public let diagnostics: SableDiagnostic[>..]
+    let tokens: GreenNode[>..]
+    let hasDirectives: Bool
+
+    /// The lexer's diagnostics, kept apart from the parser's: an edit keeps
+    /// old lexical ones and makes the parser's again.
+    let lexicalDiagnostics: SableDiagnostic[>..]
+    let parserDiagnostics: SableDiagnostic[>..]
+    let memberExtents: Dictionary<Int, TokenExtent>
+
+    init(_ text: String, _ root: GreenNode, _ options: ParseOptions, _ tokens: GreenNode[>..], _ hasDirectives: Bool, _ lexical: SableDiagnostic[>..], _ parser: SableDiagnostic[>..], _ memberExtents: Dictionary<Int, TokenExtent>) {
+        self.text = text
+        self.root = root
+        self.options = options
+        self.tokens = tokens
+        self.hasDirectives = hasDirectives
+        self.lexicalDiagnostics = lexical
+        self.parserDiagnostics = parser
+        self.memberExtents = memberExtents
+        var all: SableDiagnostic[>..] = []
+        all.append(contentsOf: lexical)
+        all.append(contentsOf: parser)
+        all.sort(by: { (a: SableDiagnostic, b: SableDiagnostic) -> Bool in
+            if a.span.start != b.span.start {
+                return a.span.start < b.span.start
+            }
+
+            if a.span.length != b.span.length {
+                return a.span.length < b.span.length
+            }
+
+            return a.code.raw < b.code.raw
+        })
+
+        self.diagnostics = all
+    }
+
+    /// A whole source file.
+    public static fn parse(_ text: String, _ options: ParseOptions) -> ParsedFile {
+        let lexer = Lexer(text, options)
+        let tokens = lexer.lexAll()
+        return ParsedFile.parseFrom(text, options, tokens, lexer.diagnostics, lexer.sawDirective, none)
+    }
+
+    /// An already lexed file, reusing old members where it may.
+    static fn parseFrom(_ text: String, _ options: ParseOptions, _ tokens: GreenNode[>..], _ lexical: SableDiagnostic[>..], _ hasDirectives: Bool, _ reuse: IncrementalReuse?) -> ParsedFile {
+        let parser = Parser(options, tokens, [], reuse: reuse)
+        let unit = parser.parseCompilationUnit()
+        return ParsedFile(text, unit, options, tokens, hasDirectives, lexical, parser.diagnostics.items, parser.memberExtents)
+    }
+
+    /// The file with an edit made, reusing everything the edit did not
+    /// touch: the tree a full parse would give.
+    public fn withChange(_ change: TextChange) -> ParsedFile {
+        let newText = TextChange.apply([change], to: text)
+        let lexResult = IncrementalLexer.lex(newText, options, tokens, lexicalDiagnostics, hasDirectives, change)
+        let reuse = IncrementalReuse.build(root, tokens, memberExtents, parserDiagnostics, lexResult)
+        // Conservative: an added '#' may have made a directive.
+        let directives = hasDirectives || change.newText.contains("#")
+        return ParsedFile.parseFrom(newText, options, lexResult.tokens, lexResult.diagnostics, directives, reuse)
+    }
+
+    /// Several edits in order.
+    public fn withChanges(_ changes: TextChange[:]) -> ParsedFile {
+        var file = self
+        for change in changes {
+            file = file.withChange(change)
+        }
+
+        return file
+    }
+}

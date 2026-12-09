@@ -1,0 +1,299 @@
+module Main
+
+// src/Sable.LanguageServer/Commands.cs: code lenses (how many places use
+// each type and function), document links (an import to its module's file,
+// a URL in a comment to the page), and 'workspace/executeCommand''s one
+// command, 'sable.fixAll': every fix the file's diagnostics carry, applied
+// through 'workspace/applyEdit'.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+extension LanguageServer {
+    static var url: Regex => try! Regex(#"https?://[^\s<>"'`)\]}]+"#)
+
+    // -----------------------------------------------------------------------
+    // Code lenses
+    // -----------------------------------------------------------------------
+
+    /// 'textDocument/codeLens': a lens on the name of each type and function
+    /// the file declares; how many places use it is worked out when the
+    /// editor shows the lens ('codeLens/resolve').
+    fn codeLenses(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let document = try documentOf(snapshot, parameters)
+        var lenses: JsonValue[>..] = []
+        for node in document.file.root.descendantNodes() {
+            guard let name = LanguageServer.lensNameOf(node), !name.isMissing else {
+                continue
+            }
+
+            let range = document.lines.rangeOf(name.span)
+            lenses.append(object([
+                member("range", Lsp.range(range)),
+                member("data", object([member("uri", text(document.uri)), member("position", Lsp.position(range.start))])),
+            ]))
+        }
+
+        return array(lenses)
+    }
+
+    /// The name a lens goes on: a type's, or a function's not in a body (a
+    /// local function is not worth a lens: its uses are a few lines away).
+    static fn lensNameOf(_ node: SyntaxNode) -> SyntaxToken? {
+        if let s = StructDeclarationSyntax.cast(node) {
+            return s.identifier
+        }
+
+        if let c = ClassDeclarationSyntax.cast(node) {
+            return c.identifier
+        }
+
+        if let a = ActorDeclarationSyntax.cast(node) {
+            return a.identifier
+        }
+
+        if let u = UnionDeclarationSyntax.cast(node) {
+            return u.identifier
+        }
+
+        if let e = EnumDeclarationSyntax.cast(node) {
+            return e.identifier
+        }
+
+        if let p = ProtocolDeclarationSyntax.cast(node) {
+            return p.identifier
+        }
+
+        if let f = FunctionDeclarationSyntax.cast(node) {
+            var parent = node.parent
+            while let up = parent {
+                if BlockSyntax.cast(up) != none {
+                    return none
+                }
+
+                parent = up.parent
+            }
+
+            return f.identifier
+        }
+
+        return none
+    }
+
+    /// 'codeLens/resolve': how many places name the declaration, as a
+    /// command that lists them.
+    fn codeLensResolve(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        var lens = membersOf(parameters ?? null())
+        guard let data = Lsp.get(parameters, "data"), let uri = Lsp.string(data, "uri"), let position = Lsp.get(data, "position"),
+            let document = snapshot.find(uri) else {
+            return object(lens)
+        }
+
+        let offset = document.lines.offsetOf(Lsp.readPosition(position))
+        let (analysis, edits) = try referenceAnalysis(snapshot, document)
+        var locations: JsonValue[>..] = []
+        if let symbol = LanguageServer.symbolAt(analysis, document, offset, edits).symbol {
+            let references = LanguageServer.referencesOf(analysis, symbol, document, edits)
+            analyses.bound(analysis)
+            for found in references {
+                if !found.isDeclaration {
+                    locations.append(object([member("uri", text(found.document.uri)), member("range", Lsp.range(found.document.lines.rangeOf(found.span)))]))
+                }
+            }
+        }
+
+        let command = object([
+            member("title", text(locations.count == 1 ? "1 reference" : "\(locations.count) references")),
+            member("command", text(LanguageServer.showReferencesCommand)),
+            member("arguments", array([text(uri), position, array(locations)])),
+        ])
+        // Set as a JsonObject sets it: in its place if it is there, last if not.
+        if let at = lens.firstIndex(where: { $0.key == "command" }) {
+            lens[at] = member("command", command)
+        } else {
+            lens.append(member("command", command))
+        }
+
+        return object(lens)
+    }
+
+    // -----------------------------------------------------------------------
+    // Document links
+    // -----------------------------------------------------------------------
+
+    /// 'textDocument/documentLink': each import's module name, to the first
+    /// file that declares the module — a document, a dependency's, or the
+    /// copy of the library's — and each URL in a comment.
+    fn documentLinks(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let document = try documentOf(snapshot, parameters)
+        var links: JsonValue[>..] = []
+        for token in document.file.root.descendantTokens() {
+            var trivia = token.leadingTrivia
+            trivia.append(contentsOf: token.trailingTrivia)
+            for each in trivia {
+                let kind = each.kind as SableKind
+                if kind != .LineCommentTrivia && kind != .BlockCommentTrivia && kind != .DocCommentTrivia && kind != .ModuleDocCommentTrivia {
+                    continue
+                }
+
+                for found in LanguageServer.url.matches(in: each.text) {
+                    let range = found.range
+                    let span = TextSpan(start: each.span.start + range.lowerBound.utf8Offset, length: range.upperBound.utf8Offset - range.lowerBound.utf8Offset)
+                    links.append(object([member("range", Lsp.range(document.lines.rangeOf(span))), member("target", text(LanguageServer.trimmedUrl(String(found.text))))]))
+                }
+            }
+        }
+
+        guard let unit = CompilationUnitSyntax.cast(document.file.root) else {
+            return array(links)
+        }
+
+        var imports: ImportDeclarationSyntax[>..] = []
+        for importing in unit.imports {
+            imports.append(importing)
+        }
+
+        if imports.isEmpty {
+            return array(links)
+        }
+
+        let analysis = try analysisOf(snapshot, document)
+        for importing in imports {
+            let name = importing.name.node.text.trimmed()
+            var declaring: SourceFile? = none
+            for tree in analysis.compilation.syntaxTrees {
+                if CoreLibrary.moduleOf(tree) != name {
+                    continue
+                }
+
+                if let first = declaring, compareText(first.path, tree.path) <= 0 {
+                    continue
+                }
+
+                declaring = tree
+            }
+
+            if let tree = declaring, let (target, _) = fileOf(analysis, document, tree.root) {
+                links.append(object([
+                    member("range", Lsp.range(document.lines.rangeOf(importing.name.node.span))),
+                    member("target", text(target)),
+                    member("tooltip", text("module \(name)")),
+                ]))
+            }
+        }
+
+        return array(links)
+    }
+
+    /// A URL without the punctuation that ends the sentence it is in.
+    static fn trimmedUrl(_ found: String) -> String {
+        var trimmed = found
+        while let last = trimmed.last, last == '.' || last == ',' || last == ';' || last == ':' {
+            trimmed = String(trimmed[trimmed.startIndex..<trimmed.index(before: trimmed.endIndex)])
+        }
+
+        return trimmed
+    }
+
+    // -----------------------------------------------------------------------
+    // Commands
+    // -----------------------------------------------------------------------
+
+    /// 'workspace/executeCommand': 'sable.fixAll' takes a document's URI and
+    /// applies its fixes, waiting for the editor to say it has.
+    fn executeCommand(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let command = Lsp.string(parameters, "command")
+        if command != LanguageServer.fixAllCommand {
+            throw LspError(LspError.invalidParams, "no command '\(command ?? "")'")
+        }
+
+        var uri: String? = none
+        if let arguments = Lsp.get(parameters, "arguments"), kindOf(arguments) == "array" {
+            let items = itemsOf(arguments)
+            if !items.isEmpty {
+                uri = asText(items[0])
+            }
+        }
+
+        var document: LspDocument? = none
+        if let known = uri {
+            document = snapshot.find(known)
+        }
+
+        guard let found = document else {
+            throw LspError(LspError.invalidParams, "'\(uri ?? "")' is not open")
+        }
+
+        let edits = try fixAll(snapshot, found)
+        if edits.isEmpty {
+            return null()
+        }
+
+        let id = sendRequest("workspace/applyEdit", object([
+            member("label", text("Fix all")),
+            member("edit", object([member("changes", object([member(found.uri, array(edits))]))])),
+        ]))
+        guard let answer = answerTo(id), let applied = Lsp.get(Lsp.get(answer, "result"), "applied"), asBool(applied) == true else {
+            throw LspError(LspError.requestFailed, "the editor did not apply the fixes")
+        }
+
+        return null()
+    }
+
+    /// The client's response to a request of ours, waited for: the C#
+    /// awaits it on the thread pool while its loop goes on, where this loop
+    /// waits here, and keeps what arrives meanwhile to be handled after, in
+    /// the order it came. None once the input ends or the client says
+    /// 'exit' first: no answer will come; none too once 'within'
+    /// nanoseconds have passed, if given.
+    fn answerTo(_ id: String, within nanoseconds: Int? = none) -> JsonValue? {
+        var deadline: Int? = none
+        if let limit = nanoseconds {
+            deadline = Runtime.monotonicNanoseconds() + limit
+        }
+
+        while true {
+            var answer: JsonValue? = none
+            var answered = false
+            var over = false
+            var wait: Int? = none
+            if let until = deadline {
+                let left = until - Runtime.monotonicNanoseconds()
+                if left <= 0 {
+                    return none
+                }
+
+                wait = left
+            }
+
+            for frame in take(within: wait) {
+                if !answered && !over, case .Body(let body) = frame, body.contains(id), let message = try? parse(body),
+                    Lsp.string(message, "method") == none, Lsp.string(message, "id") == id {
+                    answer = message
+                    answered = true
+                    continue
+                }
+
+                if case .End = frame {
+                    over = true
+                } else if case .Body(let body) = frame, body.contains("exit"), let message = try? parse(body), Lsp.string(message, "method") == "exit" {
+                    over = true
+                }
+
+                backlog.append(frame)
+            }
+
+            if answered {
+                return answer
+            }
+
+            if over {
+                return none
+            }
+        }
+    }
+}

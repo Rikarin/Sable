@@ -1,0 +1,304 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/DefiniteAssignment.cs: reports locals read before
+// anything has written to them.
+//
+// The definite-assignment half of docs/04 §1.3: a forward "must" problem
+// over ControlFlowGraph. A local is assigned at a point when every path
+// from the entry to it writes the local after its last declaration. The
+// meet at a join is intersection, and blocks start at "everything
+// assigned", so a loop's back edge settles by iteration rather than by
+// guessing — and a path that cannot be reached constrains nothing.
+//
+// A block's state is a 'Bool[>..]', a bit for each tracked binding (the C#'s
+// BitArray); the bindings are numbered by a Symbol-keyed dictionary.
+
+import Compiler.Syntax
+import Sable.Syntax
+
+/// The first read of a binding before it is assigned: where, and what to
+/// say.
+struct UnassignedRead {
+    let node: BoundNode
+    let message: String
+}
+
+public struct DefiniteAssignment {
+    /// 'owner' is the function whose body this is: a local function reads
+    /// the locals of the one around it, which were checked there, where it is
+    /// declared; here only its own are. 'initialized', for an initialiser,
+    /// is the fields its body has to set, built into the graph as steps: each
+    /// is tracked as a local is, every use of self as a whole needs them all,
+    /// and so does every way out but a throw. 'initializer' is where an
+    /// initialiser that leaves a field unset is reported.
+    public static fn analyze(_ graph: ControlFlowGraph, _ diagnostics: Compiler.Syntax.DiagnosticBag, owner: Symbol? = none, initialized: InitializedSelf? = none, initializer: TextSpan = TextSpan(start: 0, length: 0)) {
+        // Locals, an initialiser's fields, and 'out' parameters, which come
+        // in with no value and must go out with one. Any other parameter has
+        // a value.
+        var index: Dictionary<Symbol, Int> = [:]
+        if let tracked = initialized {
+            for field in tracked.fields {
+                index[field] = index.count
+            }
+
+            if let whole = tracked.whole {
+                index[whole] = index.count
+            }
+
+            if let superclass = tracked.superclass {
+                index[superclass] = index.count
+            }
+        }
+
+        var outs: ParameterSymbol[>..] = []
+        if let function = owner as? FunctionSymbol {
+            for parameter in function.parameters {
+                if parameter.modifier == .Out {
+                    outs.append(parameter)
+                }
+            }
+        }
+
+        for parameter in outs {
+            index[parameter] = index.count
+        }
+
+        for at in graph.allOps() {
+            if let local = at.op.symbol as? LocalSymbol, index[local] == none {
+                if owner == none || DefiniteAssignment.isWithin(local, owner) {
+                    index[local] = index.count
+                }
+            }
+        }
+
+        if index.isEmpty {
+            return
+        }
+
+        let reachable = graph.reachable()
+        let blocks = graph.blocks
+        let count = index.count
+
+        var assignedOut: Bool[>..][>..] = []
+        for _ in 0..<blocks.count {
+            assignedOut.append(Bool[>..](repeating: true, count: count))
+        }
+
+        // Iterate to a fixpoint, in block order — which is roughly source
+        // order, so most bodies settle in one or two passes.
+        var silent: Dictionary<Symbol, UnassignedRead> = [:]
+        var changed = true
+        while changed {
+            changed = false
+            for block in blocks {
+                if !reachable[block.ordinal] {
+                    continue
+                }
+
+                var state = DefiniteAssignment.entering(block, graph, assignedOut, count, reachable)
+                DefiniteAssignment.transfer(block, &state, index, initialized, false, &silent)
+
+                if state != assignedOut[block.ordinal] {
+                    assignedOut[block.ordinal] = state
+                    changed = true
+                }
+            }
+        }
+
+        // Then once more, reporting the first read of each unassigned
+        // binding.
+        var first: Dictionary<Symbol, UnassignedRead> = [:]
+        for block in blocks {
+            if !reachable[block.ordinal] {
+                continue
+            }
+
+            var state = DefiniteAssignment.entering(block, graph, assignedOut, count, reachable)
+            DefiniteAssignment.transfer(block, &state, index, initialized, true, &first)
+        }
+
+        var reads: UnassignedRead[>..] = []
+        for (_, read) in first {
+            reads.append(read)
+        }
+
+        reads.sort { $0.node.syntax.span.start < $1.node.syntax.span.start }
+        for read in reads {
+            diagnostics.error(.ERR_UseBeforeAssignment, read.node.syntax.span, read.message)
+        }
+
+        if let tracked = initialized {
+            DefiniteAssignment.reportUnset(graph, assignedOut, index, tracked, reachable, diagnostics, initializer)
+        }
+
+        // Every way back to the caller — a 'return', or falling off the end —
+        // gives each 'out' parameter a value. A throw need not.
+        for parameter in outs {
+            var unassigned = false
+            for exit in [graph.returnBlock, graph.end] {
+                if reachable[exit.ordinal] && !DefiniteAssignment.entering(exit, graph, assignedOut, count, reachable)[index[parameter]!] {
+                    unassigned = true
+                    break
+                }
+            }
+
+            if unassigned, let at = parameter.location {
+                diagnostics.error(.ERR_OutNotAssigned, at, "'out' parameter '\(parameter.name)' is not assigned on every path that returns; the caller reads it afterwards")
+            }
+        }
+    }
+
+    /// The fields an initialiser leaves unset on some way out of it: off the
+    /// end, or by a 'return'. A throw builds nothing, so it need not.
+    static fn reportUnset(_ graph: ControlFlowGraph, _ assignedOut: Bool[>..][>..], _ index: Dictionary<Symbol, Int>, _ tracked: InitializedSelf, _ reachable: Bool[>..], _ diagnostics: Compiler.Syntax.DiagnosticBag, _ at: TextSpan) {
+        let count = index.count
+        var missing: String[>..] = []
+        for field in tracked.fields {
+            for exit in [graph.end, graph.returnBlock] {
+                if reachable[exit.ordinal] && !DefiniteAssignment.entering(exit, graph, assignedOut, count, reachable)[index[field]!] {
+                    missing.append(field.name)
+                    break
+                }
+            }
+        }
+
+        // The superclass's part of the object: built by 'super.init(…)' on
+        // every way out — or, by a body that never calls it, implicitly, when
+        // all the superclass's 'init()' does is give its fields their initial
+        // values.
+        if let superclass = tracked.superclass {
+            var called = false
+            for each in graph.allOps() {
+                if each.op.kind == .Write, let written = each.op.symbol, written === superclass {
+                    called = true
+                    break
+                }
+            }
+
+            var unbuilt = false
+            for exit in [graph.end, graph.returnBlock] {
+                if reachable[exit.ordinal] && !DefiniteAssignment.entering(exit, graph, assignedOut, count, reachable)[index[superclass]!] {
+                    unbuilt = true
+                    break
+                }
+            }
+
+            if unbuilt && (called || !tracked.superclassInitIsImplicit) {
+                let message = called
+                    ? "'super.init' is not called on every path through this initialiser; '\(superclass.name)' is left unbuilt"
+                    : "this initialiser never calls 'super.init', which '\(superclass.name)' needs to build its part of the object"
+                diagnostics.error(.ERR_MissingSuperInit, at, message)
+            }
+        }
+
+        if let whole = tracked.whole {
+            for exit in [graph.end, graph.returnBlock] {
+                if reachable[exit.ordinal] && !DefiniteAssignment.entering(exit, graph, assignedOut, count, reachable)[index[whole]!] {
+                    diagnostics.error(.ERR_MissingFieldInitializer, at, "'self' is not given a value on every path through this initialiser: assign 'self = …', or call 'self.init(…)'")
+                    break
+                }
+            }
+        }
+
+        if missing.isEmpty {
+            return
+        }
+
+        let message = missing.count == 1
+            ? "'\(missing[0])' is not initialised on every path through this initialiser"
+            : "'\(missing.joined(separator: "', '"))' are not initialised on every path through this initialiser"
+        diagnostics.error(.ERR_MissingFieldInitializer, at, message)
+    }
+
+    /// A local of the function analysed, or of a closure in it — not of a
+    /// function around it, nor of a local function in it, whose own
+    /// analysis reports it.
+    static fn isWithin(_ local: LocalSymbol, _ owner: Symbol) -> Bool {
+        var container = local.containingSymbol
+        while let here = container {
+            if here === owner {
+                return true
+            }
+
+            if let function = here as? FunctionSymbol, function.functionKind == .Ordinary, !function.name.isEmpty, function.containingSymbol is FunctionSymbol {
+                return false
+            }
+
+            container = here.containingSymbol
+        }
+
+        return false
+    }
+
+    /// What holds on entry to a block: the meet of what its reachable
+    /// predecessors leave.
+    static fn entering(_ block: BasicBlock, _ graph: ControlFlowGraph, _ assignedOut: Bool[>..][>..], _ count: Int, _ reachable: Bool[>..]) -> Bool[>..] {
+        if block === graph.entry {
+            return Bool[>..](repeating: false, count: count)
+        }
+
+        var state = Bool[>..](repeating: true, count: count)
+        for predecessor in block.predecessors {
+            if reachable[predecessor.ordinal] {
+                let left = assignedOut[predecessor.ordinal]
+                for i in 0..<count {
+                    state[i] = state[i] && left[i]
+                }
+            }
+        }
+
+        return state
+    }
+
+    static fn transfer(_ block: BasicBlock, _ state: inout Bool[>..], _ index: Dictionary<Symbol, Int>, _ tracked: InitializedSelf?, _ reporting: Bool, _ report: inout Dictionary<Symbol, UnassignedRead>) {
+        for op in block.ops {
+            // Self as a whole: a method called on it, or self passed on, may
+            // read any field, so all of them must have their values by now.
+            if let initializing = tracked, let symbol = op.symbol, symbol === initializing.type, op.kind == .Read {
+                if reporting && report[initializing.type] == none {
+                    var unset: String[>..] = []
+                    for field in initializing.fields {
+                        if !state[index[field]!] {
+                            unset.append(field.name)
+                        }
+                    }
+
+                    if !unset.isEmpty {
+                        let verb = unset.count == 1 ? "is" : "are"
+                        report[initializing.type] = UnassignedRead(node: op.node, message: "'self' is used here before \(DefiniteAssignment.names(unset)) \(verb) initialised")
+                    } else if let whole = initializing.whole, !state[index[whole]!] {
+                        report[initializing.type] = UnassignedRead(node: op.node, message: "'self' is used here before the initialiser gives it a value")
+                    }
+                }
+
+                continue
+            }
+
+            guard let symbol = op.symbol, let bit = index[symbol] else {
+                continue
+            }
+
+            if op.kind == .Declare {
+                state[bit] = false
+            } else if op.kind == .Write {
+                state[bit] = true
+            } else if op.kind == .Read && !state[bit] && reporting {
+                var replace = true
+                if let earlier = report[symbol] {
+                    replace = op.node.syntax.span.start < earlier.node.syntax.span.start
+                }
+
+                if replace {
+                    let message = symbol is FieldSymbol
+                        ? "'\(symbol.name)' is read here before the initialiser assigns it"
+                        : "'\(symbol.name)' is read here before anything assigns to it"
+                    report[symbol] = UnassignedRead(node: op.node, message: message)
+                }
+            }
+        }
+    }
+
+    static fn names(_ names: String[>..]) -> String {
+        return "'" + names.joined(separator: "', '") + "'"
+    }
+}

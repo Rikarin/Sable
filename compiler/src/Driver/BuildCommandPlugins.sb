@@ -1,0 +1,122 @@
+module Main
+
+// src/Sable.Driver/Commands/BuildCommand.cs: the parts of 'sable build' and
+// 'sable run' for plugins (#243, '--shared', '--plugin-host', '--emit
+// plugin') and hot reload (#324, '--hot', '--emit patch', 'sable run
+// --hot'). A plugin, a patch and a hot program are built separately
+// (BuildSeparately, IncrementalBuild): a plugin is made of units, or not at
+// all.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Time
+
+extension BuildCommand {
+    /// The files given with '--shared', parsed as the program's are.
+    static fn sharedTrees(_ options: BuildOptions, _ parseOptions: ParseOptions) -> SourceFile[>..] {
+        var trees: SourceFile[>..] = []
+        for file in options.shared {
+            let tree = SourceFile(Path.fileName(file), ParsedFile.parse(Library.source(file), parseOptions), directory: BuildCommand.directoryOf(file))
+            trees.append(tree)
+        }
+
+        return trees
+    }
+
+    /// What a plugin, or a program that loads plugins, says of the modules
+    /// they share, which the other is checked against (PluginManifest); a
+    /// patch and its program: the program's own files, whose bodies alone a
+    /// patch may change. None for any other build; an exit code for one
+    /// that cannot be made.
+    static fn pluginManifest(_ options: BuildOptions, _ target: NativeTarget, _ tree: SourceFile, _ shared: SourceFile[>..]) -> (String?, Int?) {
+        if !options.pluginHost && !options.hot && options.emit != "plugin" && options.emit != "patch" {
+            return (none, none)
+        }
+
+        if !target.hasRuntime || target.family == .Wasi {
+            BuildCommand.fail("sable: a program for \(target.triple) loads no plugins")
+            return (none, 1)
+        }
+
+        if options.hot || options.emit == "patch" {
+            var files: SourceFile[>..] = [tree]
+            files.append(contentsOf: shared)
+            return (PluginManifest.of(files, target), none)
+        }
+
+        return (PluginManifest.of(shared, target), none)
+    }
+
+    /// 'sable run --hot' (#324): the program, built for hot reload, run
+    /// with 'SABLE_HOT_PATCHES' naming a directory; and, each time its file
+    /// is saved, a patch of it built there ('1.patch', '2.patch', …) for
+    /// the program to apply where it calls 'HotReload.applyPending()'. Ends
+    /// with the program, with its exit code.
+    static fn runHot(_ options: BuildOptions, _ executable: String) -> Int {
+        guard let made = try? Temp.directory(startingWith: "sable-hot-") else {
+            BuildCommand.fail("sable: could not make a temporary directory")
+            return 1
+        }
+
+        defer {
+            _ = try? made.remove()
+        }
+
+        let patches = "\(made.path)"
+        var program: Child
+        do {
+            program = try Command(executable).arguments(options.programArguments).environment("SABLE_HOT_PATCHES", patches).spawn()
+        } catch {
+            BuildCommand.fail("sable: cannot run '\(executable)': \(error)")
+            return 1
+        }
+
+        let source = NativeBuild.fullPath(options.input)
+        var seen = BuildCommand.writtenAt(source)
+        var count = 0
+        BuildCommand.fail("sable: watching \(options.input): each save builds a patch the program applies at HotReload.applyPending()")
+        while true {
+            if let status = program.tryWait() {
+                return status.shellStatus
+            }
+
+            _ = try? Thread.blockOn {
+                try await Task.sleep(for: Duration.milliseconds(50))
+            }
+
+            let written = BuildCommand.writtenAt(source)
+            if written == seen {
+                continue
+            }
+
+            seen = written
+            let clock = Stopwatch(clock: MonotonicClock())
+            let next = Path.join(patches, "\(count + 1).patch")
+            let building = next + ".building"
+            var patch = options
+            patch.emit = "patch"
+            patch.hot = false
+            if BuildCommand.build(patch, building) == none && File.exists(building) && (try? File.move(from: building, to: next)) != none {
+                count += 1
+                BuildCommand.fail("sable: patch \(count) built in \(clock.elapsed.totalMilliseconds) ms")
+            } else {
+                BuildCommand.fail("sable: the change did not build; the program runs on as it was")
+            }
+        }
+    }
+
+    /// When a file was last written, as the seconds and nanoseconds since
+    /// the epoch; "" when it cannot be read.
+    static fn writtenAt(_ path: String) -> String {
+        guard let metadata = try? File.metadata(path) else {
+            return ""
+        }
+
+        return "\(metadata.modified.secondsSinceEpoch).\(metadata.modified.nanosecond)"
+    }
+}

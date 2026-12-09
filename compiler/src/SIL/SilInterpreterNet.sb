@@ -1,0 +1,617 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilInterpreter.Net.cs. The state is the class's
+// (SilInterpreter.sb). Where the C# makes .NET Sockets and says why a call
+// failed from SocketException, the port's sockets are the runtime's own
+// (Sable.Core's Runtime, runtime/net.c), nonblocking as the C#'s are, and
+// say what they did through its 'net_status' as the native program is
+// told; the address a call gave is kept as the runtime gives it. A lookup
+// is the runtime's, waited for at once, as the C#'s is made at once.
+//
+// What differs: .NET's Socket.Select says when a socket is ready, and the
+// library has no such question (docs/selfhost.md, gap 6). A task waiting
+// for a socket is tried again where nothing else can go on, at once if a
+// socket moved bytes since the last time, else after a moment
+// (SilInterpreter.pollInterval); the C#'s is queued as Select says its
+// socket is ready, in passing too. The interleaving can differ there, the
+// output of a program whose output does not depend on it cannot.
+
+import Sable.Collections
+import Sable.Text
+
+/// A socket: the runtime's handle.
+final class InterpretedSocket {
+    let native: Int
+
+    init(_ native: Int) {
+        self.native = native
+    }
+}
+
+/// An address a call gave, as the runtime gives its parts ('net_address':
+/// family, high and low words, scope, port, truncation, ECN) and a local
+/// socket's path.
+struct NetAddress {
+    let parts: Int[>..]
+    let path: String
+
+    /// What the runtime holds as its last address, now.
+    static fn last() -> NetAddress {
+        var parts: Int[>..] = []
+        for part in 0..<7 {
+            parts.append(Runtime.socketAddress(part))
+        }
+
+        return NetAddress(parts: parts, path: Runtime.socketPath())
+    }
+}
+
+/// Sockets, interpreted as the runtime gives them (runtime/net.c): every
+/// one nonblocking, named by a handle, a call that would block saying so
+/// through 'net_status'. A task waiting for one ('async_io_wait') is off the
+/// run queue until it is tried again. Work for the blocking pool
+/// ('async_blocking') runs at once, on the one thread, and the task goes on.
+extension SilInterpreter {
+    fn socketOf(_ handle: AnyValue) -> InterpretedSocket? {
+        guard let number = handle as? Int else {
+            return none
+        }
+
+        return sockets[number]
+    }
+
+    fn openedSocket(_ native: Int) -> Int {
+        nextSocket += 1
+        sockets[nextSocket] = InterpretedSocket(native)
+        return nextSocket
+    }
+
+    /// The calls that are given no handle first, which a number of theirs
+    /// could be taken for.
+    static fn handleless(_ name: String) -> Bool {
+        match name {
+            case "net_error", "net_error_code", "net_address", "net_path", "net_received", "net_listen", "net_connect", "net_datagram", "net_resolve",
+                "net_resolve_event", "net_resolved", "net_resolved_take", "net_resolve_end", "net_interfaces", "net_interface_name", "net_interface",
+                "net_interface_index", "net_adopt" => return true
+            default => return false
+        }
+    }
+
+    /// What the runtime's last call did: done, would block, or failed, and
+    /// why; the value it gave, as it is.
+    fn netNoted<T>(_ value: T) -> T {
+        netStatus = Runtime.socketStatus()
+        if netStatus == 2 {
+            netError = Runtime.socketError()
+            netErrorCode = Runtime.socketErrorCode()
+        }
+
+        return value
+    }
+
+    fn failedAs(_ kind: Int) {
+        netStatus = 2
+        netError = kind
+        netErrorCode = 0
+    }
+
+    /// A socket's bytes moved: those waiting may go on, and are tried again
+    /// at once.
+    fn moved<T>(_ value: T, _ any: Bool) -> T {
+        if any && netStatus == 0 {
+            socketsMoved = true
+        }
+
+        return value
+    }
+
+    /// Up to so many bytes of a socket or a pipe from a child, as net_read
+    /// reads them, for bytes_net_read.
+    fn netRead(_ handle: Int, _ most: Int) throws(SilTrap) -> U8[>..]? {
+        if let source = sources[handle] {
+            netStatus = 0
+            guard let from = source as? PipeFrom else {
+                netStatus = 2
+                return none
+            }
+
+            let bytes = from.read(SilInterpreter.greatest(0, SilInterpreter.least(most, 65536)))
+            if bytes == none {
+                netStatus = 1
+            }
+
+            return bytes
+        }
+
+        if sandbox != none {
+            throw SilTrap("a build script may not use the network")
+        }
+
+        netStatus = 0
+        guard let socket = sockets[handle] else {
+            failedAs(12)
+            return none
+        }
+
+        let bytes = netNoted(Runtime.readSocket(socket.native, SilInterpreter.greatest(0, SilInterpreter.least(most, 65536))))
+        if netStatus != 0 {
+            return none
+        }
+
+        return moved(bytes, !bytes.isEmpty)
+    }
+
+    /// A datagram of no more than so many bytes, as net_receive receives it,
+    /// for it and bytes_net_receive.
+    fn netReceive(_ handle: Int, _ most: Int) throws(SilTrap) -> U8[>..]? {
+        if sandbox != none {
+            throw SilTrap("a build script may not use the network")
+        }
+
+        netStatus = 0
+        guard let socket = sockets[handle] else {
+            failedAs(12)
+            return none
+        }
+
+        let bytes = netNoted(Runtime.receiveDatagram(socket.native, SilInterpreter.greatest(0, SilInterpreter.least(most, 65536))))
+        if netStatus != 0 {
+            return none
+        }
+
+        netAddress = NetAddress.last()
+        return moved(bytes, true)
+    }
+
+    fn net(_ name: String, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        // A pipe to a child, or what is not a socket at all
+        // (SilInterpreterProcesses.sb).
+        if !SilInterpreter.handleless(name) {
+            let (handled, answer) = try sourceCall(name, operands)
+            if handled {
+                return answer
+            }
+        }
+
+        if sandbox != none {
+            throw SilTrap("a build script may not use the network")
+        }
+
+        match name {
+            case "net_error"      => return netError
+            case "net_error_code" => return netErrorCode
+            case "net_address" => {
+                let part = SilInterpreter.integer(operands[0])
+                guard let address = netAddress, part >= 0, part < address.parts.count else {
+                    return 0
+                }
+
+                return address.parts[part]
+            }
+
+            case "net_received" => {
+                guard SilInterpreter.integer(operands[0]) == 0, let (count, from) = netReceived else {
+                    return -1
+                }
+
+                netAddress = from
+                return count
+            }
+
+            case "net_path" => return allocate(HeapString(netAddress?.path ?? ""))
+            default         => { }
+        }
+
+        netStatus = 0
+        match name {
+            case "net_listen" => {
+                let native = netNoted(Runtime.listen(SilInterpreter.integer(operands[0]), SilInterpreter.integer(operands[1]), SilInterpreter.integer(operands[2]),
+                    SilInterpreter.integer(operands[3]), SilInterpreter.integer(operands[4]), (try text(operands[5])).value, SilInterpreter.integer(operands[6]),
+                    SilInterpreter.integer(operands[7])))
+                return native == 0 ? 0 : openedSocket(native)
+            }
+
+            case "net_datagram" => {
+                let native = netNoted(Runtime.datagramSocket(SilInterpreter.integer(operands[0]), SilInterpreter.integer(operands[1]), SilInterpreter.integer(operands[2]),
+                    SilInterpreter.integer(operands[3]), SilInterpreter.integer(operands[4]), (try text(operands[5])).value, SilInterpreter.integer(operands[6])))
+                return native == 0 ? 0 : openedSocket(native)
+            }
+
+            case "net_connect" => {
+                let native = netNoted(Runtime.connect(SilInterpreter.integer(operands[0]), SilInterpreter.integer(operands[1]), SilInterpreter.integer(operands[2]),
+                    SilInterpreter.integer(operands[3]), SilInterpreter.integer(operands[4]), (try text(operands[5])).value))
+                return native == 0 ? 0 : openedSocket(native)
+            }
+
+            case "net_accept" => {
+                guard let listener = socketOf(operands[0]) else {
+                    failedAs(12)
+                    return 0
+                }
+
+                let native = netNoted(Runtime.accept(listener.native))
+                if native == 0 {
+                    return 0
+                }
+
+                netAddress = NetAddress.last()
+                socketsMoved = true
+                return openedSocket(native)
+            }
+
+            case "net_connected" => {
+                guard let socket = socketOf(operands[0]) else {
+                    failedAs(12)
+                    return false
+                }
+
+                return netNoted(Runtime.socketConnected(socket.native))
+            }
+
+            case "net_connect_datagram" => {
+                guard let socket = socketOf(operands[0]) else {
+                    failedAs(12)
+                    return false
+                }
+
+                return netNoted(Runtime.connectDatagramSocket(socket.native, SilInterpreter.integer(operands[1]), SilInterpreter.integer(operands[2]),
+                    SilInterpreter.integer(operands[3]), SilInterpreter.integer(operands[4]), SilInterpreter.integer(operands[5]), (try text(operands[6])).value))
+            }
+
+            case "net_read" => {
+                guard let socket = socketOf(operands[0]) else {
+                    failedAs(12)
+                    return none
+                }
+
+                let bytes = netNoted(Runtime.readSocket(socket.native, SilInterpreter.greatest(0, SilInterpreter.least(SilInterpreter.integer(operands[1]), 65536))))
+                return byteArray(moved(bytes, !bytes.isEmpty))
+            }
+
+            case "net_write" => {
+                guard let socket = socketOf(operands[0]) else {
+                    failedAs(12)
+                    return 0
+                }
+
+                let bytes = try SilInterpreter.bytesOf(operands[1])
+                if bytes.isEmpty {
+                    return 0
+                }
+
+                let put = netNoted(Runtime.writeSocket(socket.native, bytes[0...]))
+                return moved(put, put > 0)
+            }
+
+            case "net_send" => {
+                guard let socket = socketOf(operands[0]) else {
+                    failedAs(12)
+                    return 0
+                }
+
+                let bytes = try SilInterpreter.bytesOf(operands[1])
+                let sent = netNoted(Runtime.sendDatagram(socket.native, bytes[0...], SilInterpreter.integer(operands[2]), SilInterpreter.integer(operands[3]),
+                    SilInterpreter.integer(operands[4]), SilInterpreter.integer(operands[5]), SilInterpreter.integer(operands[6]), (try text(operands[7])).value,
+                    SilInterpreter.integer(operands[8])))
+                return moved(sent, true)
+            }
+
+            case "net_send_many" => {
+                guard let socket = socketOf(operands[0]) else {
+                    failedAs(12)
+                    return 0
+                }
+
+                let bytes = try SilInterpreter.bytesOf(operands[1])
+                let sizes = try SilInterpreter.intsOf(operands[2])
+                var total = 0
+                for size in sizes {
+                    if size < 0 {
+                        failedAs(8)
+                        return 0
+                    }
+
+                    total += size
+                }
+
+                if total > bytes.count {
+                    failedAs(8)
+                    return 0
+                }
+
+                // One by one: the interpreter has no batching.
+                var at = 0
+                for size in sizes {
+                    _ = netNoted(Runtime.sendDatagram(socket.native, bytes[at..<(at + size)], SilInterpreter.integer(operands[3]), SilInterpreter.integer(operands[4]),
+                        SilInterpreter.integer(operands[5]), SilInterpreter.integer(operands[6]), SilInterpreter.integer(operands[7]), (try text(operands[8])).value, 0))
+                    if netStatus != 0 {
+                        return 0
+                    }
+
+                    at += size
+                }
+
+                socketsMoved = true
+                return sizes.count
+            }
+
+            case "net_receive" => {
+                guard let bytes = try netReceive(SilInterpreter.integer(operands[0]), SilInterpreter.integer(operands[1])) else {
+                    return none
+                }
+
+                return byteArray(bytes)
+            }
+
+            case "net_name" => {
+                guard let socket = socketOf(operands[0]) else {
+                    failedAs(12)
+                    return false
+                }
+
+                let named = netNoted(Runtime.socketName(socket.native, peer: SilInterpreter.flag(operands[1])))
+                netAddress = NetAddress.last()
+                return named
+            }
+
+            case "net_set_option" => {
+                guard let socket = socketOf(operands[0]) else {
+                    failedAs(12)
+                    return false
+                }
+
+                return netNoted(Runtime.setSocketOption(socket.native, SilInterpreter.integer(operands[1]), SilInterpreter.integer(operands[2])))
+            }
+
+            case "net_option" => {
+                guard let socket = socketOf(operands[0]) else {
+                    failedAs(12)
+                    return 0
+                }
+
+                return netNoted(Runtime.socketOption(socket.native, SilInterpreter.integer(operands[1])))
+            }
+
+            case "net_membership" => {
+                guard let socket = socketOf(operands[0]) else {
+                    failedAs(12)
+                    return false
+                }
+
+                return netNoted(Runtime.socketMembership(socket.native, join: SilInterpreter.flag(operands[1]), SilInterpreter.integer(operands[2]),
+                    SilInterpreter.integer(operands[3]), SilInterpreter.integer(operands[4]), SilInterpreter.integer(operands[5])))
+            }
+
+            // As the C#'s: neither a file's bytes sent by the system nor a
+            // descriptor the process was given, so the library copies the
+            // bytes itself, and adopting is Unsupported.
+            case "net_send_file", "net_adopt" => {
+                failedAs(10)
+                return 0
+            }
+
+            case "net_shutdown" => {
+                guard let socket = socketOf(operands[0]) else {
+                    failedAs(12)
+                    return none
+                }
+
+                netNoted(Runtime.shutdownSocket(socket.native, writing: SilInterpreter.flag(operands[1])))
+                return none
+            }
+
+            case "net_close" => {
+                let handle = SilInterpreter.integer(operands[0])
+                if let closed = sockets.remove(handle) {
+                    // Whoever waits on it wakes, to find it closed.
+                    var i = 0
+                    while i < ioWaiters.count {
+                        if ioWaiters[i].socket === closed {
+                            enqueue(ioWaiters.remove(at: i).task)
+                        } else {
+                            i += 1
+                        }
+                    }
+
+                    Runtime.closeSocket(closed.native)
+                }
+
+                return none
+            }
+
+            // Looked up at once, on the one thread there is.
+            case "net_resolve" => {
+                let native = netNoted(Runtime.beginLookup((try text(operands[0])).value, SilInterpreter.integer(operands[1])))
+                nextSocket += 1
+                lookups[nextSocket] = native
+                if native != 0 {
+                    while true {
+                        _ = Runtime.lookupCount(native)
+                        if Runtime.socketStatus() != 1 {
+                            break
+                        }
+
+                        Runtime.sleep(nanoseconds: SilInterpreter.pollInterval)
+                    }
+                }
+
+                netStatus = 0
+                return nextSocket
+            }
+
+            case "net_resolve_event" => return 0
+
+            case "net_resolved" => {
+                let native = lookups[SilInterpreter.integer(operands[0])] ?? 0
+                if native == 0 {
+                    return 0
+                }
+
+                return netNoted(Runtime.lookupCount(native))
+            }
+
+            case "net_resolved_take" => {
+                Runtime.takeLookupAddress(lookups[SilInterpreter.integer(operands[0])]!, SilInterpreter.integer(operands[1]))
+                netAddress = NetAddress.last()
+                return none
+            }
+
+            case "net_resolve_end" => {
+                if let native = lookups.remove(SilInterpreter.integer(operands[0])), native != 0 {
+                    Runtime.endLookup(native)
+                }
+
+                return none
+            }
+
+            case "net_interfaces" => return Runtime.interfaces(list: SilInterpreter.flag(operands[0]))
+
+            case "net_interface_name" => return allocate(HeapString(Runtime.interfaceName(SilInterpreter.integer(operands[0]))))
+
+            case "net_interface" => {
+                let part = SilInterpreter.integer(operands[1])
+                let answer = Runtime.interfacePart(SilInterpreter.integer(operands[0]), part)
+                if part >= 5 {
+                    netAddress = NetAddress.last()
+                }
+
+                return answer
+            }
+
+            case "net_interface_index" => return Runtime.interfaceIndex((try text(operands[0])).value)
+
+            default => throw SilTrap("no socket call '\(name)'")
+        }
+    }
+
+    /// Whether the running task must wait for the socket to be ready that
+    /// way: not when it is closed. Whether it is ready is not known here: it
+    /// waits, and is tried again (see above).
+    fn ioWait(_ handle: AnyValue, _ writable: Bool) -> Bool {
+        if let number = handle as? Int, let waits = sourceWait(number, writable) {
+            return waits
+        }
+
+        guard let socket = socketOf(handle) else {
+            return false
+        }
+
+        ioWaiters.append((task: current, socket: socket, writable: writable))
+        return true
+    }
+
+    /// The tasks whose sockets are ready, queued: in passing (0), nothing is
+    /// known to be.
+    fn pollSockets(_ until: Int) { }
+
+    /// Nothing else can go on: the tasks waiting for sockets tried again, at
+    /// once if bytes moved since they were last, else after a moment, no
+    /// later than 'until' (a monotonic time; -1, for ever).
+    fn waitForSockets(_ until: Int) throws(SilTrap) {
+        if ioWaiters.isEmpty {
+            return
+        }
+
+        if !socketsMoved {
+            if interrupt.isCancellationRequested {
+                throw SilTrap("interrupted", located: false)
+            }
+
+            var wait = SilInterpreter.pollInterval
+            if until >= 0 {
+                wait = SilInterpreter.least(wait, SilInterpreter.greatest(0, until - SilInterpreter.monotonic()))
+            }
+
+            if wait > 0 {
+                Runtime.sleep(nanoseconds: wait)
+            }
+        }
+
+        wakeSocketWaiters()
+    }
+
+    fn wakeSocketWaiters() {
+        socketsMoved = false
+        let waiting = ioWaiters
+        ioWaiters = []
+        for waiter in waiting {
+            enqueue(waiter.task)
+        }
+    }
+
+    /// A task cancelled, or dropped, while it waits for a socket: woken, or
+    /// forgotten.
+    fn ioCancel(_ task: InterpretedTask, resume: Bool) {
+        var removed = 0
+        var i = 0
+        while i < ioWaiters.count {
+            if ioWaiters[i].task === task {
+                _ = ioWaiters.remove(at: i)
+                removed += 1
+            } else {
+                i += 1
+            }
+        }
+
+        i = 0
+        while i < sourceWaiters.count {
+            if sourceWaiters[i].task === task {
+                _ = sourceWaiters.remove(at: i)
+                removed += 1
+            } else {
+                i += 1
+            }
+        }
+
+        if removed > 0 && resume {
+            enqueue(task)
+        }
+    }
+
+    /// 'bytes_net_receive_many', 'bytes_net_read' and 'bytes_net_receive':
+    /// what is read written into the slice at the address, in the core of
+    /// the C# (SilInterpreter.cs). Datagrams into slots of a slice: one, as
+    /// the interpreter has no batching, and receives as a system without it.
+    fn netIntoSlice(_ builtin: BuiltinInst, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        let address = SilInterpreter.reference(operands[0])
+        let room = (try SilInterpreter.elementsOf(try address.peek())).count
+        if builtin.name == "bytes_net_receive_many" {
+            let slot = SilInterpreter.integer(operands[2])
+            netReceived = none
+            if slot <= 0 || slot > room {
+                failedAs(8)
+                return 0
+            }
+
+            guard let bytes = try netReceive(SilInterpreter.integer(operands[1]), slot) else {
+                return 0
+            }
+
+            netReceived = (count: bytes.count, from: netAddress!)
+            if !bytes.isEmpty {
+                let (array, first) = try writable(builtin.operands[0], address, 0)
+                for i in 0..<bytes.count {
+                    array.elements[first + i] = Int(bytes[i])
+                }
+            }
+
+            return 1
+        }
+
+        if room == 0 {
+            return 0
+        }
+
+        let read = builtin.name == "bytes_net_read" ? try netRead(SilInterpreter.integer(operands[1]), room) : try netReceive(SilInterpreter.integer(operands[1]), room)
+        guard let bytes = read, !bytes.isEmpty else {
+            return 0
+        }
+
+        let (array, first) = try writable(builtin.operands[0], address, 0)
+        for i in 0..<bytes.count {
+            array.elements[first + i] = Int(bytes[i])
+        }
+
+        return bytes.count
+    }
+}

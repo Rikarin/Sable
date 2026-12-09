@@ -1,0 +1,145 @@
+module Main
+
+// src/Sable.Driver/Pipeline.cs, UnsafeDenied and RuntimeProfileDenied, and
+// src/Sable.Driver/Library.cs, BeyondMinimal and ImportChain: what a build
+// refuses of the program's own files before it compiles them.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension Pipeline {
+    /// '--deny-unsafe' (SYNTAX.md §23): each 'unsafe' block and 'unsafe fn'
+    /// in the files given — the program's own; the standard library and
+    /// the dependencies may use 'unsafe' behind safe APIs — as an error
+    /// (S3472), formatted against its file.
+    static fn unsafeDenied(_ own: SourceFile[>..]) -> String[>..] {
+        var errors: String[>..] = []
+        for tree in own {
+            for node in tree.root.descendantNodes() {
+                var keyword: SyntaxToken? = none
+                var what = ""
+                if let block = UnsafeStatementSyntax.cast(node) {
+                    keyword = block.unsafeKeyword
+                    what = "an 'unsafe' block"
+                } else if let function = FunctionDeclarationSyntax.cast(node), let modifier = function.modifiers.first(where: { $0.kind == SableKind.UnsafeKeyword.raw }) {
+                    keyword = modifier
+                    what = "the 'unsafe fn' '\(function.identifier.text)'"
+                }
+
+                if let found = keyword {
+                    let diagnostic = SableDiagnostic.error(.ERR_UnsafeDenied, found.span, "this program is built with --deny-unsafe, and this is \(what)")
+                    errors.append(LibraryGenerators.format(diagnostic, tree))
+                }
+            }
+        }
+
+        return errors
+    }
+
+    /// What the program's own files use of the runtime that its profile
+    /// leaves out (docs/06 §6.1), each an error (S3451) formatted against
+    /// its file: under the minimal profile, an import of a module that
+    /// needs more of it, and 'async' code, which runs on the executor.
+    static fn runtimeProfileDenied(_ own: SourceFile[>..], _ profile: RuntimeProfile) -> String[>..] {
+        var errors: String[>..] = []
+        if profile != .Minimal {
+            return errors
+        }
+
+        for tree in own {
+            guard let unit = CompilationUnitSyntax.cast(tree.root) else {
+                continue
+            }
+
+            for importing in unit.imports {
+                let name = importing.name.node.text.trimmed()
+                if let need = Library.beyondMinimalOf(name, tree.options) {
+                    let why = need.name == name ? "'\(name)' needs" : "'\(name)' imports '\(need.name)', which needs"
+                    let diagnostic = SableDiagnostic.error(.ERR_RuntimeProfileExcludes, importing.name.node.span,
+                        "this program is built with the minimal runtime profile, and \(why) the runtime's \(need.part), which that profile leaves out")
+                    errors.append(LibraryGenerators.format(diagnostic, tree))
+                }
+            }
+
+            for token in unit.node.descendantTokens() {
+                if token.kind == SableKind.AsyncKeyword.raw {
+                    let diagnostic = SableDiagnostic.error(.ERR_RuntimeProfileExcludes, token.span,
+                        "this program is built with the minimal runtime profile, and 'async' code runs on the runtime's executor, which that profile leaves out")
+                    errors.append(LibraryGenerators.format(diagnostic, tree))
+                }
+            }
+        }
+
+        return errors
+    }
+}
+
+extension Library {
+    /// The modules that need a part of the runtime the minimal profile
+    /// leaves out (docs/06 §6.1), and the part: a module that imports one
+    /// needs it too.
+    static fn beyondMinimal(_ name: String) -> String? {
+        return match name {
+            case "Sable.Concurrency" => "threads and locks"
+            case "Sable.Crypto.X509" => "system trust store"
+            case "Sable.Interop"     => "foreign threads and libraries"
+            case "Sable.IO"          => "files"
+            case "Sable.IO.Ipc"      => "pipes and local sockets"
+            case "Sable.IO.Ports"    => "serial ports"
+            case "Sable.Net"         => "sockets"
+            case "Sable.Process"     => "processes"
+            default                  => none
+        }
+    }
+
+    /// The module 'name' is or imports, transitively, that needs a part
+    /// of the runtime the minimal profile leaves out, and that part; none
+    /// when it needs none.
+    static fn beyondMinimalOf(_ name: String, _ options: ParseOptions) -> (name: String, part: String)? {
+        guard let chain = Library.importChain(name, options, { Library.beyondMinimal($0) != none }), let last = chain.last, let part = Library.beyondMinimal(last) else {
+            return none
+        }
+
+        return (name: last, part: part)
+    }
+
+    /// The shortest way 'name' is or imports, transitively, a library
+    /// module 'sought' holds of: the module, what it imports, and so on to
+    /// the one found; none when it reaches none. Sable.Core, which every
+    /// module has, is not walked.
+    static fn importChain(_ name: String, _ options: ParseOptions, _ sought: (String) -> Bool) -> String[>..]? {
+        // What each module was reached from; "" for where the walk starts.
+        var from: Dictionary<String, String> = [CoreLibrary.moduleName: "", name: ""]
+        var pending: String[>..] = [name]
+        var next = 0
+        while next < pending.count {
+            let at = pending[next]
+            next += 1
+            if sought(at) {
+                var chain: String[>..] = []
+                var step = at
+                while !step.isEmpty {
+                    chain.append(step)
+                    step = from[step] ?? ""
+                }
+
+                chain.reverse()
+                return chain
+            }
+
+            for file in Library.module(at, options) {
+                for imported in Library.importsOf(file) {
+                    if !from.contains(imported) {
+                        from[imported] = at
+                        pending.append(imported)
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+}

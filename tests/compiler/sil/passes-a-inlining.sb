@@ -1,0 +1,304 @@
+//@ env: SABLE_VERIFY_PASSES=1
+//@ check: clean
+// From tests/Sable.SIL.Tests/PassTests.cs: at -O2 the inliner and the
+// devirtualiser decide what is called and what is inlined, and the program
+// computes what it did. In 'inlining' the tests' programs are one, their
+// declarations renamed apart; 'costs' is a program of its own, as the
+// number of a callee's callers is what it is about. Each C# probe is a
+// call 'main' prints, labelled.
+//
+// inlining-sil, what each test holds the SIL to:
+// - InlineAttributesDecideWhatIsInlined: '@inline(never)' keeps a call
+//   however small the callee, '@inline(always)' inlines one however large,
+//   loops and all: M.attributed calls M.one and not M.sum, and M.one is
+//   printed 'sil @M.one : $() -> Int inline(never)';
+// - ASmallCalleeIsInlinedAndItsBlocksMerged: M.sumOfSquares has no apply
+//   and one block;
+// - AMethodNothingOverridesIsCalledDirectlyAndInlined: M.describe has no
+//   class_method and calls no M.Shape.label; M.measure has one
+//   class_method;
+// - RecursionStaysACallAndMutualRecursionEnds: M.factorial calls itself;
+// - ACallThatCanThrowIsInlinedIntoItsTry: M.tried has no try_apply;
+// - AnAdaptorsNextIsInlinedForAllItsLoop: M.odds does not call
+//   M.Odd.next, M.skipping calls M.Skipping.next;
+// - AStructBuiltFieldByFieldCostsOnlyItsFields: M.first and M.second do
+//   not call M.mix;
+// - AWitnessMadeDirectWhileInliningIsInlined: M.squared calls neither
+//   M.measureSized nor anything named for 'area', and has no copy_value;
+// - AnInitialiserIsInlinedIntoALoopAndItsObjectMadeOnTheStack: M.looped
+//   does not call M.Cell.init, and has one alloc_ref, '[stack]';
+// - AFewSmallOverridesAreTestedForAndInlined: M.weigh has the builtins
+//   "class_is:M.Bird" and "class_is:M.Dog", in that order, one apply and
+//   one class_method; M.totalWeight has no load [copy].
+//
+// costs-sil (ACalleesCostAndItsCallersDecideInlining): M.once does not call
+// M.wide; M.first calls M.shared and not M.chosen; M.second does not call
+// M.chosen; M.third calls M.chosen; M.looped calls M.made.
+
+//=== inlining
+//@ run: interpret -O2
+module M
+
+// InlineAttributesDecideWhatIsInlined.
+@inline(never)
+fn one() -> Int { return 1 }
+
+@inline(always)
+fn sum(_ n: Int) -> Int {
+    var total = 0
+    var i = 0
+    while i < n {
+        total += i
+        i += 1
+    }
+    return total
+}
+
+fn attributed(_ n: Int) -> Int { return one() + sum(n) }
+
+// ASmallCalleeIsInlinedAndItsBlocksMerged.
+fn square(_ x: Int) -> Int { return x * x }
+fn sumOfSquares(_ a: Int, _ b: Int) -> Int { return square(a) + square(b) }
+
+// AMethodNothingOverridesIsCalledDirectlyAndInlined: a method no subclass
+// overrides is called directly, and then, small, inlined: its borrowed
+// self is the caller's value, borrowed longer. 'label' is Shape's in every
+// class; 'area' is overridden: a Shape could be either, so the vtable
+// decides.
+class Shape {
+    var name: String
+    init(_ name: String) { self.name = name }
+    fn label() -> String { return name + "!" }
+    fn area() -> Int { return 0 }
+}
+class Square: Shape {
+    var side: Int
+    init(_ side: Int) {
+        self.side = side
+        super.init("square")
+    }
+    override fn area() -> Int { return side * side }
+}
+fn describe(_ s: Square) -> String { return s.label() }
+fn measure(_ s: Shape) -> Int { return s.area() }
+fn described() -> String { return describe(Square(3)) + measure(Square(4)).toString() }
+
+// RecursionStaysACallAndMutualRecursionEnds.
+fn even(_ n: Int) -> Bool { return n == 0 ? true : odd(n - 1) }
+fn odd(_ n: Int) -> Bool { return n == 0 ? false : even(n - 1) }
+fn factorial(_ n: Int) -> Int { return n <= 1 ? 1 : n * factorial(n - 1) }
+
+// ACallThatCanThrowIsInlinedIntoItsTry: the callee's return goes to the
+// call's normal block, its throw to the error block.
+enum Problem: Error { negative }
+fn checked(_ x: Int) throws(Problem) -> Int {
+    if x < 0 {
+        throw Problem.negative
+    }
+    return x
+}
+fn tried(_ x: Int) -> Int {
+    return (try? checked(x)) ?? -1
+}
+
+// AnAdaptorsNextIsInlinedForAllItsLoop: a callee with a loop is inlined
+// when it is an iterator adaptor's next(), of an iterator holding another,
+// whose loop pulls from it, and not when it is any other iterator's.
+struct Counter: Iterator {
+    var at: Int
+    let end: Int
+    mutating fn next() -> Int? {
+        if at >= end {
+            return none
+        }
+        at += 1
+        return at
+    }
+}
+struct Odd: Iterator {
+    var base: Counter
+    mutating fn next() -> Int? {
+        while let x = base.next() {
+            if x % 2 == 1 {
+                return x
+            }
+        }
+        return none
+    }
+}
+struct Skipping: Iterator {
+    var at: Int
+    let end: Int
+    mutating fn next() -> Int? {
+        while at < end {
+            at += 1
+            if at % 3 == 0 {
+                return at
+            }
+        }
+        return none
+    }
+}
+fn odds(_ n: Int) -> Int {
+    var it = Odd { base: Counter { at: 0, end: n } }
+    var t = 0
+    while let x = it.next() {
+        t += x
+    }
+    return t
+}
+fn skipping(_ n: Int) -> Int {
+    var it = Skipping { at: 0, end: n }
+    var t = 0
+    while let x = it.next() {
+        t += x
+    }
+    return t
+}
+
+// AStructBuiltFieldByFieldCostsOnlyItsFields: a struct built in a slot
+// field by field and read whole costs nothing beyond what makes its fields
+// (#329): an operator on a wide struct, named in two places, is still
+// inlined in both.
+struct Wide {
+    var a: F64
+    var b: F64
+    var c: F64
+    var d: F64
+    var e: F64
+    var f: F64
+    var g: F64
+    var h: F64
+}
+fn mix(_ l: Wide, _ r: Wide) -> Wide {
+    return Wide(a: l.a * r.a + l.b, b: l.b * r.b + l.c, c: l.c * r.c + l.d, d: l.d * r.d + l.e, e: l.e * r.e + l.f, f: l.f * r.f + l.g, g: l.g * r.g + l.h, h: l.h * r.h + l.a)
+}
+fn first(_ x: Wide) -> F64 { return mix(x, x).a }
+fn second(_ x: Wide) -> F64 { return mix(x, x).h }
+
+// AWitnessMadeDirectWhileInliningIsInlined: an existential made by a
+// callee and called through by another, both inlined, calls its witness
+// directly, and the witness is then inlined too, by the inliner rather
+// than left to LLVM. The copy of the box as its base class, made to put in
+// the existential, is the box itself, which lives as long as the copy did.
+protocol Sized {
+    fn area() -> Int
+}
+struct Tile: Sized {
+    var side: Int
+    fn area() -> Int { return side * side }
+}
+fn measureSized(_ shape: any Sized) -> Int { return shape.area() }
+fn squared(_ side: Int) -> Int { return measureSized(Tile(side: side)) }
+
+// AnInitialiserIsInlinedIntoALoopAndItsObjectMadeOnTheStack: the object
+// the initialiser returns has left its frame anyway, and in the caller's
+// it is gone before the loop comes round, so it is made on the stack.
+class Cell {
+    var v: Int
+    init(_ v: Int) { self.v = v }
+}
+fn looped(_ n: Int) -> Int {
+    var t = 0
+    var i = 0
+    while i < n {
+        t = t + Cell(i).v
+        i = i + 1
+    }
+    return t
+}
+
+// AFewSmallOverridesAreTestedForAndInlined: a call through the vtable that
+// can reach a few small overrides tests for each, calls it directly and
+// inlines it; anything else, here the base class itself, still goes
+// through the vtable. A loop's element, held in place, is borrowed across
+// the guesses as across a call.
+open class Animal {
+    open fn weight() -> Int { return 7 }
+}
+class Bird: Animal {
+    override fn weight() -> Int { return 1 }
+}
+class Dog: Animal {
+    override fn weight() -> Int { return 20 }
+}
+fn weigh(_ a: Animal) -> Int { return a.weight() }
+fn totalWeight(_ animals: Animal[>..]) -> Int {
+    var t = 0
+    for a in animals {
+        t = t + a.weight()
+    }
+    return t
+}
+fn weighed() -> Int { return weigh(Bird()) * 10000 + weigh(Dog()) * 100 + weigh(Animal()) }
+
+fn main() {
+    print("attributed(5) = \(attributed(5))")
+    print("sumOfSquares(3, 4) = \(sumOfSquares(3, 4))")
+    print("described() = \(described())")
+    print("even(10) = \(even(10))")
+    print("odd(7) = \(odd(7))")
+    print("factorial(5) = \(factorial(5))")
+    print("tried(-5) = \(tried(-5))")
+    print("tried(5) = \(tried(5))")
+    print("odds(10) = \(odds(10))")
+    print("skipping(10) = \(skipping(10))")
+    let w = Wide(a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8)
+    print("first(w) = \(first(w)), second(w) = \(second(w))")
+    print("squared(7) = \(squared(7))")
+    print("looped(4) = \(looped(4))")
+    print("weighed() = \(weighed())")
+    print("totalWeight([Bird(), Dog(), Animal()]) = \(totalWeight([Bird(), Dog(), Animal()]))")
+}
+
+//=== inlining-sil
+//@ source: inlining
+//@ run: dump sil -O2
+//@ view: sil sil:M.one sil:M.sum sil:M.attributed sil:M.sumOfSquares sil:M.describe sil:M.measure sil:M.factorial sil:M.tried sil:M.odds sil:M.skipping sil:M.first sil:M.second sil:M.squared sil:M.looped sil:M.weigh sil:M.totalWeight
+
+//=== costs
+//@ run: interpret -O2
+// ACalleesCostAndItsCallersDecideInlining: a callee too large to copy
+// everywhere is inlined where it is the only caller, or where a literal
+// argument decides a branch in it; elsewhere it stays a call. What 'made'
+// allocates stays on its own frame's stack, rather than being made on the
+// heap round the caller's loop.
+module M
+fn wide(_ x: Int, _ y: Int) -> Int { return x * y + x * y + x * y + x * y + x * y + x * y + x * y + x * y + x * y + x * y + x * y + x * y + x * y + x * y }
+fn shared(_ x: Int, _ y: Int) -> Int { return x * y + x * y + x * y + x * y + x * y + x * y + x * y + x * y + x * y + x * y + x * y + x * y + x * y + x * y }
+fn chosen(_ fast: Bool, _ x: Int) -> Int {
+    if fast {
+        return x
+    }
+    return x * x + x * x + x * x + x * x + x * x + x * x + x * x + x * x + x * x + x * x + x * x + x * x + x * x + x * x
+}
+fn once(_ a: Int) -> Int { return wide(a, 2) }
+fn first(_ a: Int) -> Int { return shared(a, 2) + chosen(true, a) }
+fn second(_ a: Int) -> Int { return shared(a, 3) + chosen(true, a) }
+fn third(_ a: Int, _ fast: Bool) -> Int { return chosen(fast, a) }
+class Cell {
+    var v: Int
+    init(_ v: Int) { self.v = v }
+}
+fn made(_ i: Int) -> Int { return Cell(i).v }
+fn looped(_ n: Int) -> Int {
+    var t = 0
+    var i = 0
+    while i < n {
+        t = t + made(i)
+        i = i + 1
+    }
+    return t
+}
+fn main() {
+    print("looped(4) = \(looped(4))")
+    print("once(2) = \(once(2))")
+    print("first(1) = \(first(1))")
+    print("second(1) = \(second(1))")
+    print("third(2, false) = \(third(2, false))")
+}
+
+//=== costs-sil
+//@ source: costs
+//@ run: dump sil -O2
+//@ view: sil sil:M.once sil:M.first sil:M.second sil:M.third sil:M.looped

@@ -1,0 +1,122 @@
+module Main
+
+// src/Sable.Driver/Commands/CheckCommand.cs: 'sable check', type-checking
+// without generating code, of a file, of a directory's files together, or
+// of the package in this directory (PackageBuilder.check).
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+
+struct CheckCommand {
+    static fn run(_ arguments: String[>..]) -> Int {
+        if arguments.count == 1 && arguments[0].hasSuffix(".sb") {
+            let file = arguments[0]
+            if !File.exists(file) {
+                Lines.error("sable: no such file '\(file)'")
+                return 1
+            }
+
+            // Checked as a debug build is: 'DEBUG' is defined.
+            let tree = SourceFile(Path.fileName(file), ParsedFile.parse(Library.source(file), CheckCommand.options()), directory: BuildCommand.directoryOf(file))
+            let (found, warnings) = Pipeline.checkAndLint([tree], LintConfiguration.`default`, [tree])
+            return CheckCommand.report(found, warnings)
+        }
+
+        if arguments.count == 1 && Directory.exists(arguments[0]) {
+            let (found, warnings) = CheckCommand.checkDirectory(arguments[0])
+            return CheckCommand.report(found, warnings)
+        }
+
+        var ignored: String[>..] = []
+        let parsed = PackageCommand.parseBuildRequest(arguments, &ignored, takesProgramArguments: false)
+        guard let request = parsed else {
+            return ToolCommands.badUsage("check")
+        }
+
+        do {
+            return try PackageBuilder.check(try PackageCommand.loadWorkspace(), request)
+        } catch {
+            return PackageCommand.report(error)
+        }
+    }
+
+    /// What a program's files are parsed with for checking: as a debug
+    /// build's, 'DEBUG' defined (Pipeline.ParseOptionsFor).
+    static fn options() -> ParseOptions {
+        return ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set<String>(["DEBUG"]))
+    }
+
+    /// The errors and the warnings, each with a line after it, then the
+    /// hint; the exit code.
+    static fn report(_ found: String[>..], _ warnings: String[>..]) -> Int {
+        var all = found
+        all.append(contentsOf: warnings)
+        CheckCommand.write(all)
+        DiagnosticDocs.writeHint(all)
+        return found.isEmpty ? 0 : 1
+    }
+
+    /// Each diagnostic, and an empty line after it, on standard error.
+    static fn write(_ diagnostics: String[>..]) {
+        for diagnostic in diagnostics {
+            Lines.writeError("\(diagnostic)\(Platform.newline)\(Platform.newline)")
+        }
+    }
+
+    /// The errors and warnings of every source file under 'directory',
+    /// checked together as one program, as a debug build is. A file of a
+    /// standard library module stands in for the library's of its name,
+    /// in the library's workspace. A module's 'generators/' and a
+    /// 'package.sb' are not checked. CheckCommand.CheckDirectory.
+    static fn checkDirectory(_ directory: String) -> (errors: String[>..], warnings: String[>..]) {
+        let options = CheckCommand.options()
+        var paths: String[>..] = []
+        do {
+            for try entry in try Directory.glob(directory, "**/*.sb") {
+                paths.append(entry.path.string ?? "")
+            }
+        } catch {
+            return (errors: ["error: no .sb files under '\(directory)'"], warnings: [])
+        }
+
+        // In the order .NET's Directory.GetFiles names them, by the
+        // platform's separator.
+        var sorted: (key: String, path: String)[>..] = []
+        for path in paths {
+            #if os(windows)
+            sorted.append((key: path.replacing("/", with: "\\"), path: path))
+            #else
+            sorted.append((key: path, path: path))
+            #endif
+        }
+
+        sorted.sort(by: { $0.key < $1.key })
+        let base = NativeBuild.fullPath(directory)
+        let current = NativeBuild.fullPath(".")
+        var trees: SourceFile[>..] = []
+        for (_, path) in sorted {
+            let full = NativeBuild.fullPath(path)
+            let relative = (Path.relative(full, to: base) ?? full).replacing("\\", with: "/")
+            if relative == "package.sb" || relative.hasPrefix("generators/") || relative.contains("/generators/") {
+                continue
+            }
+
+            let name = (Path.relative(full, to: current) ?? full).replacing("\\", with: "/")
+            let parsed = ParsedFile.parse(Library.source(path), options)
+            let directory = BuildCommand.directoryOf(path)
+            let probe = SourceFile(name, parsed, directory: directory)
+            let tree = CoreLibrary.isStandardLibrary(probe.moduleName) ? SourceFile(name, parsed, workspace: "sable", directory: directory) : probe
+            trees.append(tree)
+        }
+
+        if trees.isEmpty {
+            return (errors: ["error: no .sb files under '\(directory)'"], warnings: [])
+        }
+
+        return Pipeline.diagnose(trees)
+    }
+}

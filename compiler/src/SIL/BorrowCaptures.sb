@@ -1,0 +1,379 @@
+module Compiler.SIL
+
+// src/Sable.SIL/BorrowCaptures.cs.
+//
+// The C#'s tables keyed by a context's ClassType and field are keyed here by
+// the class's name and the field (ObjectField), a class's name being its own
+// in a module; its switch of each block is a BlockSwitches (BorrowHeld.sb).
+
+import Sable.Collections
+
+/// A closure made in the frame holds what it captures without owning it,
+/// where something else keeps that alive for longer: no retain as the
+/// closure is made, no release as it goes (#573).
+///
+/// 'tree.cast(ray) { … self.triangle(i) … }', in a method of a struct of
+/// four arrays, copied 'self' into the closure's context for every call:
+/// four retains and four releases, of counts every thread asking the same
+/// tree writes — so that ten threads sharing one tree ran slower than one.
+/// The context is made in the frame (PromoteToStack), which it does not
+/// outlive, and the closure only reads what it captured; what the copy was
+/// of is a parameter, which the caller keeps for the whole call, or a value
+/// the function holds until after every destroy of the context. The field
+/// then holds it unretained: stored without the copy, and left out when the
+/// context is destroyed (ClassType.unmanagedFields), as an
+/// 'alloc_stack [unmanaged]' slot is (BorrowFields).
+///
+/// The field is the context class's, so every context of that class made
+/// anywhere must be such a one, and every function that reaches the field —
+/// the closure's code, and any copy of it — may only read it: a load that
+/// copies or borrows, never one that takes, nor a store but the one that
+/// captures. Async functions are left alone: what one holds across a
+/// suspension its frame keeps.
+///
+/// A program compiled in units makes a class's metadata, and so its
+/// destroy, in each unit that needs it, and the linker keeps one: a unit
+/// holds a field unowned only where every function of it that makes the
+/// class or reaches the field is one only that unit has
+/// (SilUnitInfo.owned), and a program built for hot reload, whose patches
+/// bring functions of their own, never does.
+public final class BorrowCaptures: SilPass {
+    public init() { }
+
+    public var name: String => "borrow-captures"
+
+    public fn run(_ function: SilFunction) {
+        if let silModule = function.owningModule {
+            runModule(silModule)
+        }
+    }
+
+    public fn runModule(_ silModule: SilModule) {
+        if silModule.hotPatch || silModule.hotManifest != none {
+            return
+        }
+
+        // Each capture that may be held unowned, by the context's class and
+        // field, in the order first found.
+        var captures: Dictionary<ObjectField, BorrowedCapture[>..]> = [:]
+        var order: ObjectField[>..] = []
+        var classes: Dictionary<String, ClassType> = [:]
+        // How many contexts of each class are made, here or anywhere.
+        var made: Dictionary<String, Int> = [:]
+        // Every field of a class some function reaches other than to read it or to capture into it.
+        var written = Set<ObjectField>()
+        // The classes a function another unit may have as well makes or reaches.
+        var shared = Set<String>()
+        for function in silModule.functions {
+            if function.blocks.isEmpty {
+                continue
+            }
+
+            if let unit = silModule.unit, !unit.owned.contains(function.name) {
+                for block in function.blocks {
+                    for instruction in block.instructions {
+                        if let alloc = instruction as? AllocRefInst {
+                            _ = shared.insert(alloc.classType.name)
+                        } else if let field = instruction as? RefElementAddrInst, let reached = field.reference.type as? ClassType {
+                            _ = shared.insert(reached.name)
+                        }
+                    }
+                }
+
+                continue
+            }
+
+            let uses = Uses(function)
+            let switches = BlockSwitches(function)
+            var captured = Set<SilInstruction>()
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    guard let alloc = instruction as? AllocRefInst else {
+                        continue
+                    }
+
+                    made[alloc.classType.name] = (made[alloc.classType.name] ?? 0) + 1
+                    if function.type.isAsync {
+                        continue
+                    }
+
+                    for (field, capture) in BorrowCaptures.captures(alloc, function, uses, switches) {
+                        _ = captured.insert(capture.store)
+                        let key = ObjectField(alloc.classType.name, field)
+                        classes[alloc.classType.name] = alloc.classType
+                        if captures[key] == none {
+                            order.append(key)
+                        }
+
+                        captures[key, default: []].append(capture)
+                    }
+                }
+            }
+
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let field = instruction as? RefElementAddrInst, let type = field.reference.type as? ClassType, !BorrowCaptures.onlyRead(field, uses, captured) {
+                        _ = written.insert(ObjectField(type.name, field.fieldIndex))
+                    }
+                }
+            }
+        }
+
+        for key in order {
+            let list = captures[key]!
+            // Each context of the class made captures into the field so, and nothing else writes it.
+            if list.count != (made[key.className] ?? 0) || written.contains(key) || shared.contains(key.className) {
+                continue
+            }
+
+            let context = classes[key.className]!
+            _ = context.unmanagedFields.insert(key.index)
+            for capture in list {
+                capture.borrow()
+            }
+        }
+    }
+
+    /// The fields of a closure's context made in the frame that a copy is
+    /// stored into, once, of what lasts longer than the context: each
+    /// field's copy and its store. None for anything else.
+    static fn captures(_ alloc: AllocRefInst, _ function: SilFunction, _ uses: Uses, _ switches: BlockSwitches) -> (field: Int, capture: BorrowedCapture)[>..] {
+        let type = alloc.classType
+        if !alloc.onStack || type.isCoroutineFrame || type.deinitFunction != none || type.hasGenericDeinit || type.superclass != none {
+            return []
+        }
+
+        // Made, its fields stored, and made a closure's context: nothing else.
+        var madeBy: PartialApplyInst? = none
+        var fields: RefElementAddrInst[>..] = []
+        for user in uses.of(alloc) {
+            if let field = user as? RefElementAddrInst {
+                fields.append(field)
+            } else if let madeClosure = user as? PartialApplyInst, let context = madeClosure.context, context === alloc, madeBy == none {
+                madeBy = madeClosure
+            } else {
+                return []
+            }
+        }
+
+        guard let closure = madeBy else {
+            return []
+        }
+
+        if closure.thickType.signature.isAsync {
+            return []
+        }
+
+        // Where the closure goes, if only to calls and its destroys: those destroys.
+        var destroys: Set<SilInstruction>? = Set<SilInstruction>()
+        for user in uses.of(closure) {
+            if user is DestroyValueInst {
+                _ = destroys!.insert(user)
+            } else if (user is ApplyInst || user is TryApplyInst) && !Uses.consumes(user, closure) {
+                continue
+            } else {
+                destroys = none
+                break
+            }
+        }
+
+        // The fields' addresses, grouped by field, in the order first made.
+        var groups: (field: Int, addresses: RefElementAddrInst[>..])[>..] = []
+        for field in fields {
+            var found = false
+            var g = 0
+            while g < groups.count {
+                if groups[g].field == field.fieldIndex {
+                    groups[g].addresses.append(field)
+                    found = true
+                    break
+                }
+
+                g += 1
+            }
+
+            if !found {
+                groups.append((field: field.fieldIndex, addresses: [field]))
+            }
+        }
+
+        var result: (field: Int, capture: BorrowedCapture)[>..] = []
+        for group in groups {
+            let fieldType = type.fields[group.field].type
+            if fieldType.isTrivial || SilType.isIndirect(fieldType) || SilType.mentionsOpaque(fieldType) {
+                continue
+            }
+
+            if let nominal = fieldType as? NominalType, nominal.isNoncopyable {
+                continue
+            }
+
+            var store: StoreInst? = none
+            var fits = true
+            for address in group.addresses {
+                for user in uses.of(address) {
+                    if let stored = user as? StoreInst, stored.kind == .Init, store == none, group.addresses.contains(where: { $0 === stored.address }) {
+                        store = stored
+                    } else if let builtin = user as? BuiltinInst, builtin.name == "access_check_modify" || builtin.name == "access_check_read" {
+                        continue
+                    } else {
+                        fits = false
+                    }
+                }
+            }
+
+            guard fits, let found = store, let capture = BorrowCaptures.held(found, closure, function, uses, destroys, switches) else {
+                continue
+            }
+
+            result.append((field: group.field, capture: capture))
+        }
+
+        return result
+    }
+
+    /// The capture a store into a context's field is, where what it copies
+    /// outlives the context; none where it may not.
+    static fn held(_ store: StoreInst, _ closure: PartialApplyInst, _ function: SilFunction, _ uses: Uses, _ destroys: Set<SilInstruction>?, _ switches: BlockSwitches) -> BorrowedCapture? {
+        let copied = store.value
+        var isCopy = copied is CopyValueInst
+        if let load = copied as? LoadInst, load.kind == .Copy {
+            isCopy = true
+        }
+
+        if !isCopy {
+            return none
+        }
+
+        let copyUses = uses.of(copied)
+        if copyUses.count != 1 || copyUses[0] !== store {
+            return none
+        }
+
+        let copy = copied as! SilInstruction
+        let at = SilEdit.indexOf(copy.block!.instructions, copy)
+        if let copyValue = copy as? CopyValueInst {
+            // A parameter the caller lends outlives the frame, and so the
+            // context; anything else must outlive each of its destroys.
+            guard let keepers = BorrowHeld.keepers(copyValue.value, function, switches) else {
+                return none
+            }
+
+            if keepers.isEmpty {
+                return BorrowedCapture(copy, store, destroys)
+            }
+
+            if let all = destroys, !all.isEmpty, BorrowHeld.lives(copy, at, none, all, keepers) {
+                return BorrowedCapture(copy, store, destroys)
+            }
+
+            return none
+        }
+
+        // A local's slot, its address given to nothing: borrowed from it
+        // until the context goes, where nothing on the way writes it. The
+        // load comes before the closure is made, in its block, so that every
+        // destroy of the closure has the borrow begun.
+        let load = copy as! LoadInst
+        guard let slot = load.address as? AllocStackInst, !slot.unmanaged, let all = destroys, !all.isEmpty else {
+            return none
+        }
+
+        if !SilEdit.same(copy.block, closure.block) || at > SilEdit.indexOf(closure.block!.instructions, closure) {
+            return none
+        }
+
+        for user in uses.of(slot) {
+            if user is StoreInst || user is LoadInst || user is LoadBorrowInst || user is DestroyAddrInst || user is DeallocStackInst {
+                continue
+            }
+
+            if let builtin = user as? BuiltinInst, builtin.name == "access_check_modify" || builtin.name == "access_check_read" {
+                continue
+            }
+
+            return none
+        }
+
+        let ends: (SilInstruction) -> Bool = { u in
+            if !SilEdit.holds(u.operands, slot) {
+                return false
+            }
+
+            if let read = u as? LoadInst, read.kind != .Take {
+                return false
+            }
+
+            if u is LoadBorrowInst {
+                return false
+            }
+
+            if let builtin = u as? BuiltinInst, builtin.name == "access_check_read" {
+                return false
+            }
+
+            return true
+        }
+
+        return BorrowHeld.lives(copy, at, all, ends: ends) ? BorrowedCapture(copy, store, destroys) : none
+    }
+
+    /// Whether a field's address is only read through — a load that copies
+    /// or borrows — or is that of a capture's store.
+    static fn onlyRead(_ address: SilValue, _ uses: Uses, _ captured: Set<SilInstruction>) -> Bool {
+        for user in uses.of(address) {
+            var read = false
+            if let load = user as? LoadInst {
+                read = load.kind != .Take
+            } else if user is LoadBorrowInst {
+                read = true
+            } else if let store = user as? StoreInst {
+                read = captured.contains(store) && store.address === address
+            } else if let builtin = user as? BuiltinInst {
+                read = builtin.name == "access_check_modify" || builtin.name == "access_check_read"
+            } else if user is StructElementAddrInst || user is TupleElementAddrInst {
+                read = BorrowCaptures.onlyRead(user, uses, captured)
+            }
+
+            if !read {
+                return false
+            }
+        }
+
+        return true
+    }
+}
+
+/// A copy stored into a context's field: of a value, or loaded out of a
+/// local's slot — then borrowed from the slot until each of the context's
+/// destroys. The C#'s BorrowCaptures.Capture.
+final class BorrowedCapture {
+    let copy: SilInstruction
+    let store: StoreInst
+    let destroys: Set<SilInstruction>?
+
+    init(_ copy: SilInstruction, _ store: StoreInst, _ destroys: Set<SilInstruction>?) {
+        self.copy = copy
+        self.store = store
+        self.destroys = destroys
+    }
+
+    fn borrow() {
+        let block = copy.block!
+        if let copyValue = copy as? CopyValueInst {
+            store.setOperand(0, copyValue.value)
+            SilEdit.remove(block, copyValue)
+            return
+        }
+
+        if let load = copy as? LoadInst {
+            let borrow = SilEdit.placed(LoadBorrowInst(load.address), block, load.location)
+            block.instructions[SilEdit.indexOf(block.instructions, load)] = borrow
+            store.setOperand(0, borrow)
+            for destroy in destroys! {
+                let destroyBlock = destroy.block!
+                destroyBlock.instructions.insert(SilEdit.placed(EndBorrowInst(borrow), destroyBlock, destroy.location), at: SilEdit.indexOf(destroyBlock.instructions, destroy) + 1)
+            }
+        }
+    }
+}

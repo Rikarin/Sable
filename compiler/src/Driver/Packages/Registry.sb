@@ -1,0 +1,777 @@
+module Main
+
+// src/Sable.Driver/Packages/Registry.cs: a registry (docs/05 §5.5),
+// wherever it is — a directory (Registry) or a network service
+// (HttpRegistry.sb) — its index of each package's signed versions, and the
+// archives of their files. Either way the index is signed by the packages'
+// owners and checked by whoever reads it, so a registry is trusted to keep
+// what it is given, not to vouch for it.
+//
+// The C#'s .NET ECDSA is Sable.Crypto's P-256 here (a signature is r and s
+// one after the other, as .NET's SignData writes it; a public key a
+// SubjectPublicKeyInfo, a private one PKCS #8 PEM), its TarWriter
+// Sable.IO.Archives' in the ustar format, and its JSON RegistryJson.sb's,
+// so that the two compilers read each other's registries, keys and
+// archives, and the same files make the same checksum.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.Crypto
+import Sable.IO
+import Sable.IO.Archives
+import Sable.Text
+import Sable.Time
+
+/// A dependency as the registry's index records it: what a resolver needs
+/// without the archive.
+struct IndexDependency {
+    let name: String
+    let requirement: String
+    let kind: String
+    let optional: Bool
+    let defaultFeatures: Bool
+    let features: String[>..]
+}
+
+/// One published version of a package.
+struct IndexEntry {
+    let name: String
+    let version: SemVersion
+    let checksum: String
+    let dependencies: IndexDependency[>..]
+    let features: Dictionary<String, String[>..]>
+    var yanked: Bool
+    var publicKey: String = ""
+    var signature: String = ""
+
+    /// The manifest's description, for 'sable search': shown, not signed.
+    var description: String? = none
+
+    /// The manifest's keywords, which 'sable search' matches as it does the
+    /// description: not signed.
+    var keywords: String[>..] = []
+
+    /// The text a signature covers: everything about the version but
+    /// whether it is yanked. Canonical — sorted, one fact per line — so it
+    /// is the same text wherever it is computed.
+    /// A Bool as .NET writes it.
+    static fn capital(_ value: Bool) -> String => value ? "True" : "False"
+
+    fn signedText() -> String {
+        let builder = TextBuilder("sable-package-v1\n")
+        builder.append("name=\(name)\n")
+        builder.append("version=\(version.description)\n")
+        builder.append("checksum=\(checksum)\n")
+        var sorted = dependencies
+        sorted.sort(by: { a, b in a.kind != b.kind ? a.kind < b.kind : a.name < b.name })
+        for d in sorted {
+            var features = d.features
+            features.sort()
+            builder.append("dependency=\(d.kind) \(d.name) \(d.requirement) optional=\(IndexEntry.capital(d.optional)) default-features=\(IndexEntry.capital(d.defaultFeatures)) features=\(features.joined(separator: ","))\n")
+        }
+
+        for feature in IndexEntry.sortedKeys(features) {
+            builder.append("feature=\(feature) \(features[feature]!.joined(separator: ","))\n")
+        }
+
+        return builder.build()
+    }
+
+    static fn sortedKeys(_ features: Dictionary<String, String[>..]>) -> String[>..] {
+        var keys: String[>..] = []
+        for (key, _) in features {
+            keys.append(key)
+        }
+
+        keys.sort()
+        return keys
+    }
+
+    /// The dependency specs this entry stands for, as a manifest would
+    /// declare them.
+    fn specs(_ kind: String) -> DependencySpec[>..] {
+        var specs: DependencySpec[>..] = []
+        for d in dependencies {
+            if d.kind == kind {
+                let (requirement, _) = VersionReq.parse(d.requirement)
+                specs.append(DependencySpec(name: d.name, version: requirement, path: none, git: none, optional: d.optional, defaultFeatures: d.defaultFeatures, features: d.features, line: 0))
+            }
+        }
+
+        return specs
+    }
+
+    /// An entry as the index writes one; or what is wrong with it.
+    static fn read(_ name: String, _ v: ClangNode) -> (IndexEntry?, String) {
+        guard let versionText = ClangJson.string(v, "version") else {
+            return (none, "an entry has no 'version'")
+        }
+
+        let (parsed, why) = SemVersion.parse(versionText)
+        guard let version = parsed else {
+            return (none, why)
+        }
+
+        guard let checksum = ClangJson.string(v, "checksum"), let dependencyList = ClangJson.get(v, "dependencies"), ClangJson.isArray(dependencyList),
+            let featureTable = ClangJson.get(v, "features"), ClangJson.isObject(featureTable), let yanked = ClangJson.bool(v, "yanked"),
+            let key = ClangJson.string(v, "key"), let signature = ClangJson.string(v, "signature") else {
+            return (none, "\(name) \(versionText) lacks a field of an entry")
+        }
+
+        var dependencies: IndexDependency[>..] = []
+        for d in ClangJson.items(dependencyList) {
+            guard let dependencyName = ClangJson.string(d, "name"), let requirement = ClangJson.string(d, "req"), let kind = ClangJson.string(d, "kind"),
+                let optional = ClangJson.bool(d, "optional"), let defaultFeatures = ClangJson.bool(d, "default-features"),
+                let features = RegistryJson.stringsOf(ClangJson.get(d, "features")) else {
+                return (none, "a dependency of \(name) \(versionText) lacks a field")
+            }
+
+            dependencies.append(IndexDependency(name: dependencyName, requirement: requirement, kind: kind, optional: optional, defaultFeatures: defaultFeatures, features: features))
+        }
+
+        var features: Dictionary<String, String[>..]> = [:]
+        for (feature, values) in ClangJson.members(featureTable) {
+            guard let list = RegistryJson.stringsOf(values) else {
+                return (none, "the feature '\(feature)' of \(name) \(versionText) is not a list of strings")
+            }
+
+            features[feature] = list
+        }
+
+        var entry = IndexEntry(name: name, version: version, checksum: checksum, dependencies: dependencies, features: features, yanked: yanked)
+        entry.publicKey = key
+        entry.signature = signature
+        entry.description = ClangJson.string(v, "description")
+        entry.keywords = RegistryJson.stringsOf(ClangJson.get(v, "keywords")) ?? []
+        return (entry, "")
+    }
+
+    fn write() -> ClangNode {
+        var dependencyNodes: ClangNode[>..] = []
+        for d in dependencies {
+            dependencyNodes.append(RegistryJson.object([
+                ("name", RegistryJson.string(d.name)),
+                ("req", RegistryJson.string(d.requirement)),
+                ("kind", RegistryJson.string(d.kind)),
+                ("optional", RegistryJson.bool(d.optional)),
+                ("default-features", RegistryJson.bool(d.defaultFeatures)),
+                ("features", RegistryJson.strings(d.features)),
+            ]))
+        }
+
+        var featureMembers: (String, ClangNode)[>..] = []
+        for feature in IndexEntry.sortedKeys(features) {
+            featureMembers.append((feature, RegistryJson.strings(features[feature]!)))
+        }
+
+        var members: (String, ClangNode)[>..] = [
+            ("version", RegistryJson.string(version.description)),
+            ("checksum", RegistryJson.string(checksum)),
+            ("dependencies", RegistryJson.list(dependencyNodes)),
+            ("features", RegistryJson.object(featureMembers)),
+            ("yanked", RegistryJson.bool(yanked)),
+            ("key", RegistryJson.string(publicKey)),
+            ("signature", RegistryJson.string(signature)),
+        ]
+        if let text = description {
+            members.append(("description", RegistryJson.string(text)))
+        }
+
+        if !keywords.isEmpty {
+            members.append(("keywords", RegistryJson.strings(keywords)))
+        }
+
+        return RegistryJson.object(members)
+    }
+}
+
+/// A package 'sable search' found: its name, its newest version, and what
+/// it says it is.
+struct SearchHit {
+    let name: String
+    let version: SemVersion
+    let description: String?
+}
+
+/// A package's index: who may publish it, the keys that ever could, and its
+/// versions — the same JSON in a directory registry's 'index/<name>.json'
+/// and at a network registry's '/index/<name>.json'.
+struct PackageIndex {
+    let name: String
+
+    /// The keys that may publish, yank and change the owners now; the first
+    /// publisher's first.
+    var owners: String[>..]
+
+    /// Every key that has been an owner: a version is verified against
+    /// these, so removing an owner does not unpublish what it signed.
+    var keys: String[>..]
+
+    var versions: IndexEntry[>..]
+
+    static fn parse(_ name: String, _ json: String) throws(PackageError) -> PackageIndex {
+        let (parsed, why) = RegistryJson.parse(json)
+        guard let root = parsed, ClangJson.isObject(root) else {
+            throw PackageError("the registry's index for '\(name)' is damaged: \(parsed == none ? why : "it is not an object")")
+        }
+
+        var owners: String[>..] = []
+        if let list = RegistryJson.stringsOf(ClangJson.get(root, "owners")) {
+            owners = list
+        } else if let owner = ClangJson.string(root, "owner") {
+            owners = [owner]
+        }
+
+        let keys = RegistryJson.stringsOf(ClangJson.get(root, "keys")) ?? owners
+        guard let versionList = ClangJson.get(root, "versions"), ClangJson.isArray(versionList) else {
+            throw PackageError("the registry's index for '\(name)' is damaged: it has no 'versions'")
+        }
+
+        var versions: IndexEntry[>..] = []
+        for v in ClangJson.items(versionList) {
+            let (entry, error) = IndexEntry.read(name, v)
+            guard let read = entry else {
+                throw PackageError("the registry's index for '\(name)' is damaged: \(error)")
+            }
+
+            versions.append(read)
+        }
+
+        return PackageIndex(name: name, owners: owners, keys: keys, versions: versions)
+    }
+
+    fn write() -> String {
+        let root = RegistryJson.object([
+            ("name", RegistryJson.string(name)),
+            // The first owner, as the index had it before there could be several.
+            ("owner", owners.isEmpty ? RegistryJson.nothing : RegistryJson.string(owners[0])),
+            ("owners", RegistryJson.strings(owners)),
+            ("keys", RegistryJson.strings(keys)),
+            ("versions", RegistryJson.list(versions.map { $0.write() })),
+        ])
+        return RegistryJson.indented(root) + "\n"
+    }
+
+    /// Checks a version's signature, and that the key that made it is, or
+    /// was, an owner's.
+    fn verify(_ entry: IndexEntry) throws(PackageError) {
+        if !keys.contains(entry.publicKey) {
+            throw PackageError("\(entry.name) \(entry.version.description) is not signed by the package's owner")
+        }
+
+        if !Registry.verifySignature(entry.publicKey, entry.signedText(), entry.signature) {
+            throw PackageError("the signature on \(entry.name) \(entry.version.description) does not verify: the registry has been tampered with")
+        }
+    }
+}
+
+/// What signs a change to a package's owners or a version's yanking: the
+/// text an owner's key signs, which names the state it changes from, so a
+/// request seen once cannot be replayed later to undo a change since.
+struct RegistryRequests {
+    static fn ownerChange(_ name: String, _ action: String, _ owner: String, _ owners: String[>..]) -> String {
+        var sorted = owners
+        sorted.sort()
+        return "sable-owner-v1\nname=\(name)\n\(action)=\(owner)\nowners=\(sorted.joined(separator: ","))\n"
+    }
+
+    static fn yank(_ name: String, _ version: SemVersion, _ yanked: Bool, _ wasYanked: Bool) -> String =>
+        "sable-yank-v1\nname=\(name)\nversion=\(version.description)\nyanked=\(IndexEntry.capital(yanked))\nwas=\(IndexEntry.capital(wasYanked))\n"
+}
+
+/// A registry, wherever it is (IRegistry).
+protocol PackageRegistry {
+    /// Where it is: a directory or a URL, for messages.
+    var location: String { get }
+
+    /// '--offline': it is not to be reached, though it may be there.
+    var offline: Bool { get }
+
+    /// Whether it can be read now.
+    var isAvailable: Bool { get }
+
+    /// A package's index, none when nothing of that name is published.
+    fn index(_ name: String) throws(PackageError) -> PackageIndex?
+
+    /// Adds a version, signed with 'key': its archive and its index entry.
+    fn publish(_ unsigned: IndexEntry, _ archive: U8[>..], _ key: EcdsaPrivateKey<P256>) throws(PackageError) -> IndexEntry
+
+    /// Marks a version yanked (or not): no new resolution chooses it; lock
+    /// files that hold it keep it.
+    fn yank(_ name: String, _ version: SemVersion, _ key: EcdsaPrivateKey<P256>, _ yanked: Bool) throws(PackageError)
+
+    /// Adds an owner (a public key, as Registry.publicKeyOf writes it) or,
+    /// with 'add' false, removes one.
+    fn changeOwner(_ name: String, _ owner: String, _ add: Bool, _ key: EcdsaPrivateKey<P256>) throws(PackageError)
+
+    /// The archive of a version, checked against its signature and checksum.
+    fn download(_ entry: IndexEntry) throws(PackageError) -> U8[>..]
+
+    /// The packages whose names or descriptions hold 'query', best first.
+    fn search(_ query: String, _ limit: Int) throws(PackageError) -> SearchHit[>..]
+}
+
+extension PackageRegistry {
+    /// Why it is not available, for a message.
+    var whyUnavailable: String => offline ? "--offline keeps the registry at '\(location)' from being read" : "the registry at '\(location)' cannot be read"
+
+    /// Every version of 'name' published, yanked or not, oldest first.
+    fn entries(_ name: String) throws(PackageError) -> IndexEntry[>..] {
+        return (try index(name))?.versions ?? []
+    }
+
+    fn entry(_ name: String, _ version: SemVersion) throws(PackageError) -> IndexEntry? {
+        return (try entries(name)).first(where: { $0.version == version })
+    }
+
+    /// The keys that own 'name'.
+    fn owners(_ name: String) throws(PackageError) -> String[>..] {
+        return (try index(name))?.owners ?? []
+    }
+}
+
+/// The registry as a directory (docs/05 §5.5), content-addressed and
+/// append-only: 'index/<name>.json' lists a package's versions, each with
+/// its archive's sha256, its dependencies, and an ECDSA P-256 signature by
+/// an owner's key; 'blobs/<sha256>.tar' holds the archives. A version, once
+/// published, is never changed: yanking only marks it unresolvable for new
+/// lock files. It is a private or local registry, and the store behind
+/// RegistryServer.
+final class Registry: PackageRegistry {
+    let directory: String
+    let offline: Bool
+
+    init(_ directory: String, offline: Bool = false) {
+        self.directory = directory
+        self.offline = offline
+    }
+
+    var location: String => directory
+
+    fn indexPath(_ name: String) -> String {
+        var path = Path.join(directory, "index")
+        let parts = SemVersion.splitAll(name, '/')
+        for i in 0..<parts.count {
+            path = Path.join(path, i == parts.count - 1 ? parts[i] + ".json" : parts[i])
+        }
+
+        return path
+    }
+
+    fn blobPath(_ checksum: String) -> String => Path.join(Path.join(directory, "blobs"), checksum.replacing("sha256:", with: "") + ".tar")
+
+    /// Whether the registry is there to read: offline, it may not be.
+    var isAvailable: Bool => !offline && Directory.exists(Path.join(directory, "index"))
+
+    fn index(_ name: String) throws(PackageError) -> PackageIndex? {
+        guard let text = indexText(name) else {
+            return none
+        }
+
+        return try PackageIndex.parse(name, text)
+    }
+
+    /// The raw JSON of an index, as a network registry serves it.
+    fn indexText(_ name: String) -> String? {
+        let path = indexPath(name)
+        if !File.exists(path) {
+            return none
+        }
+
+        return try? File.read(path)
+    }
+
+    /// The bytes of the archive with this checksum, unchecked; none when
+    /// there is none.
+    fn blob(_ checksum: String) -> U8[>..]? {
+        let path = blobPath(checksum)
+        if !File.exists(path) {
+            return none
+        }
+
+        return try? File.readBytes(path)
+    }
+
+    fn writeIndex(_ index: PackageIndex) throws(PackageError) {
+        let path = indexPath(index.name)
+        // Written whole to a temporary file and moved, so a reader never sees half of it.
+        let temporary = path + ".\("\(UUID.random())".replacing("-", with: "")).tmp"
+        do {
+            try Directory.create(Path.directory(path), recursive: true)
+            try File.write(temporary, index.write())
+            try File.move(from: temporary, to: path, overwrite: true)
+        } catch {
+            throw PackageError("\(path): \(error)")
+        }
+    }
+
+    fn publish(_ unsigned: IndexEntry, _ archive: U8[>..], _ key: EcdsaPrivateKey<P256>) throws(PackageError) -> IndexEntry {
+        return try publishSigned(Registry.sign(unsigned, key), archive)
+    }
+
+    /// An entry signed with 'key'.
+    static fn sign(_ unsigned: IndexEntry, _ key: EcdsaPrivateKey<P256>) -> IndexEntry {
+        var entry = unsigned
+        entry.publicKey = Registry.publicKeyOf(key)
+        entry.signature = ""
+        entry.signature = Registry.signText(key, entry.signedText())
+        return entry
+    }
+
+    /// Adds a version signed elsewhere — by the publisher, before it came
+    /// over the network — once its signature, its owner and its archive are
+    /// checked.
+    fn publishSigned(_ entry: IndexEntry, _ archive: U8[>..]) throws(PackageError) -> IndexEntry {
+        let index = (try self.index(entry.name)) ?? PackageIndex(name: entry.name, owners: [entry.publicKey], keys: [entry.publicKey], versions: [])
+        if index.versions.contains(where: { $0.version == entry.version }) {
+            throw PackageError("\(entry.name) \(entry.version.description) is already published, and a published version never changes: publish a new version")
+        }
+
+        if !index.owners.contains(entry.publicKey) {
+            throw PackageError("\(entry.name) is owned by another key; only its owners may publish it")
+        }
+
+        if !Registry.verifySignature(entry.publicKey, entry.signedText(), entry.signature) {
+            throw PackageError("the signature on \(entry.name) \(entry.version.description) does not verify")
+        }
+
+        if Registry.checksum(archive) != entry.checksum {
+            throw PackageError("the archive of \(entry.name) \(entry.version.description) is not the one its entry describes")
+        }
+
+        let blob = blobPath(entry.checksum)
+        do {
+            try Directory.create(Path.directory(blob), recursive: true)
+            if !File.exists(blob) {
+                try File.writeBytes(blob, archive)
+            }
+        } catch {
+            throw PackageError("\(blob): \(error)")
+        }
+
+        var stored = entry
+        stored.yanked = false
+        var updated = index
+        updated.versions.append(stored)
+        try writeIndex(updated)
+        return entry
+    }
+
+    fn yank(_ name: String, _ version: SemVersion, _ key: EcdsaPrivateKey<P256>, _ yanked: Bool) throws(PackageError) {
+        guard let index = try self.index(name), let current = index.versions.first(where: { $0.version == version }) else {
+            throw PackageError("\(name) \(version.description) is not published")
+        }
+
+        try yankSigned(name, version, yanked, Registry.publicKeyOf(key), Registry.signText(key, RegistryRequests.yank(name, version, yanked, current.yanked)))
+    }
+
+    /// A yank an owner signed: checked, then done.
+    fn yankSigned(_ name: String, _ version: SemVersion, _ yanked: Bool, _ signer: String, _ signature: String) throws(PackageError) {
+        guard let index = try self.index(name) else {
+            throw PackageError("\(name) \(version.description) is not published")
+        }
+
+        guard let position = index.versions.firstIndex(where: { $0.version == version }) else {
+            throw PackageError("\(name) \(version.description) is not published")
+        }
+
+        if !index.owners.contains(signer) {
+            throw PackageError("\(name) is owned by another key; only its owner may yank it")
+        }
+
+        if !Registry.verifySignature(signer, RegistryRequests.yank(name, version, yanked, index.versions[position].yanked), signature) {
+            throw PackageError("the request to yank \(name) \(version.description) is not signed by the key it names, or is stale")
+        }
+
+        var updated = index
+        updated.versions[position].yanked = yanked
+        try writeIndex(updated)
+    }
+
+    fn changeOwner(_ name: String, _ owner: String, _ add: Bool, _ key: EcdsaPrivateKey<P256>) throws(PackageError) {
+        guard let index = try self.index(name) else {
+            throw PackageError("the registry has no package called '\(name)'")
+        }
+
+        let action = add ? "add" : "remove"
+        try changeOwnerSigned(name, owner, add, Registry.publicKeyOf(key), Registry.signText(key, RegistryRequests.ownerChange(name, action, owner, index.owners)))
+    }
+
+    /// An owner change an owner signed: checked, then done.
+    fn changeOwnerSigned(_ name: String, _ owner: String, _ add: Bool, _ signer: String, _ signature: String) throws(PackageError) {
+        guard let index = try self.index(name) else {
+            throw PackageError("the registry has no package called '\(name)'")
+        }
+
+        if !index.owners.contains(signer) {
+            throw PackageError("\(name) is owned by other keys; only an owner may change its owners")
+        }
+
+        if !Registry.verifySignature(signer, RegistryRequests.ownerChange(name, add ? "add" : "remove", owner, index.owners), signature) {
+            throw PackageError("the request to change the owners of \(name) is not signed by the key it names, or is stale")
+        }
+
+        if Registry.publicKeyFrom(owner) == none {
+            throw PackageError("'\(owner)' is not a public key; 'sable owner --key' prints one")
+        }
+
+        var updated = index
+        if add {
+            if index.owners.contains(owner) {
+                return
+            }
+
+            updated.owners.append(owner)
+            if !index.keys.contains(owner) {
+                updated.keys.append(owner)
+            }
+
+            try writeIndex(updated)
+            return
+        }
+
+        if !index.owners.contains(owner) {
+            throw PackageError("that key is not an owner of \(name)")
+        }
+
+        if index.owners.count == 1 {
+            throw PackageError("that is the last owner of \(name): add another before removing it")
+        }
+
+        updated.owners = index.owners.filter { $0 != owner }
+        try writeIndex(updated)
+    }
+
+    /// The archive of a version, checked: its signature is an owner's and
+    /// covers this entry, and its bytes hash to the checksum signed.
+    fn download(_ entry: IndexEntry) throws(PackageError) -> U8[>..] {
+        try verify(entry)
+        guard let bytes = blob(entry.checksum) else {
+            throw PackageError("the registry has no archive for \(entry.name) \(entry.version.description)")
+        }
+
+        if Registry.checksum(bytes) != entry.checksum {
+            throw PackageError("the archive of \(entry.name) \(entry.version.description) does not match its checksum: the registry has been tampered with")
+        }
+
+        return bytes
+    }
+
+    /// Checks an entry's signature, and that the key that made it owns, or
+    /// owned, the package.
+    fn verify(_ entry: IndexEntry) throws(PackageError) {
+        guard let index = try self.index(entry.name) else {
+            throw PackageError("\(entry.name) \(entry.version.description) is not signed by the package's owner")
+        }
+
+        try index.verify(entry)
+    }
+
+    fn search(_ query: String, _ limit: Int) throws(PackageError) -> SearchHit[>..] {
+        let root = Path.join(directory, "index")
+        if !Directory.exists(root) {
+            return []
+        }
+
+        var files: String[>..] = []
+        do {
+            for try found in try Directory.glob(root, "**/*.json") {
+                files.append(NativeBuild.fullPath("\(found.path)"))
+            }
+        } catch {
+            return []
+        }
+
+        var hits: (rank: Int, hit: SearchHit)[>..] = []
+        let fullRoot = NativeBuild.fullPath(root)
+        for file in files {
+            let relative = Workspace.relativePath(file, fullRoot)
+            let name = String(relative.prefix(relative.count - 5))
+            var versions: IndexEntry[>..] = []
+            for entry in try entries(name) {
+                if !entry.yanked {
+                    versions.append(entry)
+                }
+            }
+
+            if versions.isEmpty {
+                continue
+            }
+
+            var latest: IndexEntry? = none
+            for entry in versions {
+                if !entry.version.isPrerelease && (latest == none || latest.version.compare(entry.version) < 0) {
+                    latest = entry
+                }
+            }
+
+            let chosen = latest ?? versions[versions.count - 1]
+            if let rank = Registry.searchRank(name, chosen.description, query, chosen.keywords) {
+                hits.append((rank: rank, hit: SearchHit(name: name, version: chosen.version, description: chosen.description)))
+            }
+        }
+
+        hits.sort(by: { a, b in a.rank != b.rank ? a.rank < b.rank : a.hit.name < b.hit.name })
+        var result: SearchHit[>..] = []
+        for h in hits {
+            if result.count < limit {
+                result.append(h.hit)
+            }
+        }
+
+        return result
+    }
+
+    /// How well a package matches a search, lower first: its name exactly,
+    /// its name holding the words, then its keywords and description; none
+    /// for no match.
+    static fn searchRank(_ name: String, _ description: String?, _ query: String, _ keywords: String[>..]) -> Int? {
+        var words: String[>..] = []
+        for word in SemVersion.splitAll(query.lowercased(), ' ') {
+            if !word.isEmpty {
+                words.append(word)
+            }
+        }
+
+        if words.isEmpty {
+            return 3
+        }
+
+        let lowered = name.lowercased()
+        if lowered == query.trimmed().lowercased() {
+            return 0
+        }
+
+        if words.allSatisfy({ lowered.contains($0) }) {
+            return 1
+        }
+
+        let text = "\(lowered) \(keywords.joined(separator: " ")) \(description?.lowercased() ?? "")"
+        return words.allSatisfy({ text.contains($0) }) ? 2 : none
+    }
+
+    static fn checksum(_ bytes: U8[:]) -> String => "sha256:\(HashAlgorithm.Sha256.digest(of: bytes))"
+
+    static fn publicKeyOf(_ key: EcdsaPrivateKey<P256>) -> String => Base64.encode(key.publicKey.spki)
+
+    static fn signText(_ key: EcdsaPrivateKey<P256>, _ text: String) -> String => Base64.encode(key.sign(text.utf8Bytes()).bytes)
+
+    /// The key a public key's text names; none for one that is not a key.
+    static fn publicKeyFrom(_ text: String) -> EcdsaPublicKey<P256>? {
+        guard let bytes = try? Base64.decode(text) else {
+            return none
+        }
+
+        return try? EcdsaPublicKey<P256>.parse(spki: bytes)
+    }
+
+    /// Whether 'signature' is 'publicKey''s over 'text'; a malformed key or
+    /// signature is not.
+    static fn verifySignature(_ publicKey: String, _ text: String, _ signature: String) -> Bool {
+        guard let key = Registry.publicKeyFrom(publicKey), let bytes = try? Base64.decode(signature), let made = try? EcdsaSignature<P256>(bytes) else {
+            return false
+        }
+
+        return key.isValid(made, for: text.utf8Bytes())
+    }
+
+    /// The publishing key at 'path', made on first use (ECDSA P-256, PKCS #8
+    /// PEM, readable by its owner only), said on 'log' when it is made.
+    static fn loadOrCreateKey(_ path: String, log: Bool = false) throws(PackageError) -> EcdsaPrivateKey<P256> {
+        if File.exists(path) {
+            do {
+                return try EcdsaPrivateKey<P256>.parse(pem: try File.read(path))
+            } catch {
+                throw PackageError("\(path) is not a publishing key: \(error)")
+            }
+        }
+
+        let key = EcdsaPrivateKey<P256>.generate()
+        do {
+            try Directory.create(Path.directory(NativeBuild.fullPath(path)), recursive: true)
+            try File.write(path, key.pem())
+            if Library.hostOs() != "windows" {
+                try File.setPermissions(path, FilePermissions(mode: 0o600))
+            }
+        } catch {
+            throw PackageError("\(path): \(error)")
+        }
+
+        if log {
+            GlobalOptions.status("    Created a publishing key at \(path)")
+        }
+
+        return key
+    }
+
+    // ---- Archives ----------------------------------------------------------------------------------
+
+    /// A deterministic archive of files (relative path → bytes): an
+    /// uncompressed ustar, entries sorted, every time, owner and mode the
+    /// same — so the same files always hash the same. It ends after the two
+    /// empty blocks, as .NET's TarWriter ends one: not padded to a record of
+    /// 10240 bytes as Sable.IO.Archives' writer pads it.
+    static fn pack(_ files: Dictionary<String, U8[>..]>) throws(PackageError) -> U8[>..] {
+        var paths: String[>..] = []
+        for (path, _) in files {
+            paths.append(path)
+        }
+
+        paths.sort()
+        let writer = TarWriter(MemoryStream(), format: .Ustar)
+        var written = 0
+        do {
+            for path in paths {
+                let bytes = files[path]!
+                var entry = TarEntry(path, kind: .File, size: bytes.count)
+                entry.modified = UtcDateTime.fromUnix(946684800)
+                entry.mode = 0o644
+                try writer.add(entry, bytes)
+                written += 512 + (bytes.count + 511) / 512 * 512
+            }
+
+            try writer.finish()
+        } catch {
+            throw PackageError("could not pack the package's files: \(error)")
+        }
+
+        let all = writer.inner.bytes
+        return all[0..<(written + 1024)].toArray()
+    }
+
+    /// The files of an archive, refusing any path that would escape the
+    /// directory it is unpacked into.
+    static fn unpack(_ archive: U8[>..]) throws(PackageError) -> Dictionary<String, U8[>..]> {
+        var files: Dictionary<String, U8[>..]> = [:]
+        var reader = TarReader(MemoryStream(archive))
+        while true {
+            var next: TarEntry? = none
+            do {
+                next = try reader.next()
+            } catch {
+                throw PackageError("the archive is damaged: \(error)")
+            }
+
+            guard let entry = next else {
+                break
+            }
+
+            if entry.kind != .File {
+                throw PackageError("the archive holds '\(entry.name)', which is not a regular file")
+            }
+
+            let name = entry.name
+            if Path.isAbsolute(name) || name.hasPrefix("/") || name.hasPrefix("\\") || SemVersion.splitAll(name, '/').contains(where: { $0 == ".." || $0.isEmpty }) {
+                throw PackageError("the archive holds '\(name)', a path outside the package")
+            }
+
+            do {
+                files[name] = try reader.readToEnd()
+            } catch {
+                throw PackageError("the archive is damaged: \(error)")
+            }
+        }
+
+        return files
+    }
+}

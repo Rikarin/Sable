@@ -1,0 +1,596 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Binder.cs: what a context says a leading dot names
+// ('.Circle', '.Some(x)', BindImplicitMemberAccess, BindOptionalSome), a
+// union value made from its case (BindUnionCaseConstruction,
+// InferUnionCase), and the types a call or a member opens: a 'Type'
+// argument opened as the callee's type parameter, an 'any P.Type''s static
+// members on the type it holds, and what comes back erased (OpenedMember,
+// OpenedCall, Mentions, OpenedResult); which requirements a call through
+// 'any P' can reach (SpeaksOfSelf).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What a requirement's signature lets a call through an existential do
+/// (#299, SE-0352).
+enum ThroughExistential {
+    /// Callable: Self and the associated types appear, if at all, only as
+    /// the whole result or error, which can be erased.
+    Callable
+
+    /// Not callable: a parameter, or a result made of Self ('Self?',
+    /// 'Self[]'), mentions one (S3161).
+    SpeaksOfSelf
+
+    /// Not callable: the result is an associated type with nothing it can be
+    /// erased to (S3165).
+    NotErasable
+}
+
+extension TypeParameterSymbol {
+    /// The type an existential is opened as (#299) to call code generic
+    /// over a protocol's 'Self' on its value: standing for the one type the
+    /// value has at run time, conforming to the existential's protocols
+    /// (the C#'s TypeParameterSymbol.OpenedExistential,
+    /// src/Sable.Symbols/TypeSymbol.cs:461).
+    public static fn openedExistential(_ self_: TypeParameterSymbol, _ protocols: TypeSymbol[>..]) -> TypeParameterSymbol {
+        let opened = TypeParameterSymbol(self_.name, self_.containingSymbol!, none, self_.ordinal)
+        opened.openedFrom = self_
+        opened.constraints = protocols
+        return opened
+    }
+}
+
+extension Binder {
+    // -----------------------------------------------------------------------
+    // Implicit members
+    // -----------------------------------------------------------------------
+
+    fn bindImplicitMemberAccess(_ syntax: ImplicitMemberAccessExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        let node = syntax.node
+
+        // 's.`lazy`' names what 's.lazy' does: the member called 'lazy'.
+        let name = Binder.writtenName(syntax.name.node, raw: false)
+
+        // The context may ask for an optional, and '.Some' is rarely what is
+        // meant; the case belongs to what it wraps.
+        let wanted = Binder.expand(expectedType)
+
+        // ... unless what it wraps has no such case: then '.None' is 'none'.
+        // ('.Some(x)' is a call, bound by bindOptionalSome.)
+        if let noneOf = expectedType as? OptionalTypeSymbol, name == "None", !Binder.hasMember(wanted, name) {
+            return BoundLiteral(node, noneOf, none)
+        }
+
+        if let named = wanted as? NamedTypeSymbol {
+            let members = named.members(named: name)
+            if !members.isEmpty {
+                return bindMemberGroup(node, none, members, named, TypeSubstitution.forType(named))
+            }
+
+            // A static member an extension gives, as 'Hashing<String>.standard()'
+            // would find it: '.standard()' where a Hashing<String> is wanted.
+            if let onType = lookupMemberOfKind(named, name, instance: false) {
+                let statics = onType.members.filter { Binder.isStaticMember($0) }
+                if !statics.isEmpty {
+                    guard let seen = accessible(statics, syntax.name.node) else {
+                        return BoundError(node)
+                    }
+
+                    return bindMemberGroup(node, none, seen, onType.owner, onType.substitution)
+                }
+            }
+
+            // The context does name a type; it just has no such member.
+            error(.ERR_NameNotFound, syntax.name.node.span, "'\(named.toDisplayString())' has no member named '\(name)'")
+            return BoundError(node)
+        }
+
+        error(.ERR_NoContextualType, node.span, "cannot infer what '.\(name)' refers to here")
+        return BoundError(node)
+    }
+
+    /// '.Some(x)' where an optional is wanted, and what it wraps has no
+    /// 'Some' of its own: 'x', wrapped. None for any other call.
+    fn bindOptionalSome(_ syntax: InvocationExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression? {
+        guard let member = ImplicitMemberAccessExpressionSyntax.cast(syntax.expression.node), let identifier = IdentifierNameSyntax.cast(member.name.node), identifier.identifier.text == "Some",
+            let optional = expectedType as? OptionalTypeSymbol, !Binder.hasMember(optional.underlyingType, "Some") else {
+            return none
+        }
+
+        var single: ArgumentSyntax? = none
+        if let list = syntax.argumentList, list.arguments.count == 1, list.arguments[0].nameToken.isNone {
+            single = list.arguments[0]
+        }
+
+        guard let argument = single, syntax.trailingClosure.isNone, syntax.labeledClosures.count == 0 else {
+            error(.ERR_NoMatchingOverload, syntax.node.span, "'.Some' takes one value, the one the optional holds, with no label")
+            return BoundError(syntax.node)
+        }
+
+        let value = bindExpression(argument.expression, expectedType: optional.underlyingType)
+        return convert(convert(value, optional.underlyingType, argument.expression.node), optional, syntax.node)
+    }
+
+    /// True when 'expression' is what a call calls: the 'E.Bad' of
+    /// 'E.Bad(at: 1)', parentheses and all.
+    static fn isCallee(_ expression: ExpressionSyntax) -> Bool {
+        var node = expression.node
+        while let parent = Compilation.syntaxParent(node), let parenthesized = ParenthesizedExpressionSyntax.cast(parent), parenthesized.expression.node == node {
+            node = parent
+        }
+
+        guard let parent = Compilation.syntaxParent(node), let invocation = InvocationExpressionSyntax.cast(parent) else {
+            return false
+        }
+
+        return invocation.expression.node == node
+    }
+
+    // -----------------------------------------------------------------------
+    // Union cases
+    // -----------------------------------------------------------------------
+
+    /// Builds a union value, checking the payload against what the case
+    /// declared.
+    fn bindUnionCaseConstruction(_ syntax: InvocationExpressionSyntax, _ group: BoundUnionCaseGroup, _ given: BoundExpression[>..], _ labels: String?[>..], _ syntaxes: ExpressionSyntax[>..], _ expectedType: TypeSymbol?) -> BoundExpression {
+        let node = syntax.node
+        let unionCase = group.unionCase
+        var arguments = given
+        var unionType = group.type as? NamedTypeSymbol
+        var substitution = TypeSubstitution.empty
+        if let named = unionType {
+            substitution = TypeSubstitution.forType(named)
+        }
+
+        // 'Tree.Node(value: 1, ...)' names the definition, so the arguments
+        // say what its parameters are, exactly as they do for a call.
+        if let definition = unionType, definition.typeArguments.isEmpty, !definition.typeParameters.isEmpty, arguments.count == unionCase.payload.count {
+            var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+
+            // What the context wants settles the parameters the payload does
+            // not mention: 'Outcome.Ok(value: 1)' where 'Outcome<Int, AppError>'
+            // is expected has nothing else to say what 'E' is.
+            let wanted = Binder.expand(expectedType)
+            if let expected = Binder.expand(wanted) as? NamedTypeSymbol, expected.isConstructed, expected.originalDefinition === definition.originalDefinition {
+                for i in 0..<definition.typeParameters.count {
+                    map[definition.typeParameters[i]] = expected.typeArguments[i]
+                }
+            }
+
+            let parameters = definition.typeParameters
+            for i in 0..<arguments.count {
+                _ = TypeSubstitution.unify(unionCase.payload[i].type, said(arguments[i].type, parameters), parameters, &map)
+            }
+
+            // In the union itself its parameters are types like any other.
+            if map.count < parameters.count && !isInScope(parameters[0]) {
+                if !inferUnionCase(node, unionCase, definition, &map, &arguments, syntaxes) {
+                    return BoundError(node, arguments)
+                }
+            }
+
+            if map.count == parameters.count {
+                substitution = TypeSubstitution(map)
+                var typeArguments: TypeSymbol[>..] = []
+                for parameter in parameters {
+                    typeArguments.append(substitution.apply(parameter))
+                }
+
+                unionType = definition.construct(typeArguments)
+            }
+        }
+
+        if arguments.count != unionCase.payload.count {
+            error(.ERR_WrongPayloadCount, node.span, "'\(unionCase.name)' takes \(unionCase.payload.count) value(s), not \(arguments.count)")
+            return BoundError(node, arguments)
+        }
+
+        var converted: BoundExpression[>..] = []
+        for i in 0..<arguments.count {
+            let field = unionCase.payload[i]
+            if i < labels.count, let label = labels[i], label != Binder.trailingClosureLabel, label != field.name {
+                error(.ERR_NameNotFound, arguments[i].syntax.span, "'\(unionCase.name)' has no field named '\(label)'")
+            }
+
+            // What waited for a context, '[.Circle(radius: 1)]', '.None',
+            // has one now: the payload's type.
+            var argument = arguments[i]
+            if arguments[i] is BoundUnboundClosure || removeSpeculated(syntaxes[i]) {
+                argument = bindExpression(syntaxes[i], expectedType: substitution.apply(field.type))
+            }
+
+            converted.append(convert(argument, substitution.apply(field.type), argument.syntax))
+        }
+
+        var made: TypeSymbol = group.type
+        if let constructed = unionType {
+            made = constructed
+        }
+
+        return BoundUnionCaseConstruction(node, made, unionCase, converted)
+    }
+
+    /// What the arguments of a case that took their type from its payload,
+    /// a closure or a literal, say of the union's parameters once bound:
+    /// 'Res.Make(f: { 4 })'. False, and reported (S3022), where nothing says
+    /// what one of them is.
+    fn inferUnionCase(
+        _ syntax: SyntaxNode,
+        _ unionCase: UnionCaseSymbol,
+        _ unionType: NamedTypeSymbol,
+        _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>,
+        _ arguments: inout BoundExpression[>..],
+        _ syntaxes: ExpressionSyntax[>..]
+    ) -> Bool {
+        let parameters = unionType.typeParameters
+
+        // The C#'s HashSet, searched with '==='.
+        var untold: BoundExpression[>..] = []
+        let saved = openTypeParameters
+        var i = 0
+        while i < arguments.count && map.count < parameters.count {
+            if !(arguments[i] is BoundUnboundClosure) {
+                i += 1
+                continue
+            }
+
+            let known = map
+            openTypeParameters = parameters.filter { known[$0] == none }
+            let payload = unionCase.payload[i].type
+            var expected = TypeSubstitution(map).apply(payload)
+            let isLiteral = !Binder.isFunctionSyntax(syntaxes[i])
+            if isLiteral && !(expected is FunctionTypeSymbol) {
+                expected = said(expected, parameters)
+            }
+
+            let reported = diagnosticBag.count + diagnosticBag.suppressedErrors
+            let bound = bindExpression(syntaxes[i], expectedType: expected)
+            if diagnosticBag.count + diagnosticBag.suppressedErrors == reported && (isLiteral || Binder.givesNone(bound)) {
+                untold.append(bound)
+            }
+
+            arguments[i] = bound
+            _ = TypeSubstitution.unify(payload, said(bound.type, parameters), parameters, &map)
+            i += 1
+        }
+
+        openTypeParameters = saved
+        if map.count == parameters.count {
+            return true
+        }
+
+        // An argument that is an error has had it reported.
+        for argument in arguments {
+            if !(argument is BoundUnboundClosure) && TypeSubstitution.containsError(argument.type) && !Binder.isNone(argument) && !untold.contains(where: { $0 === argument }) {
+                return false
+            }
+        }
+
+        for parameter in parameters {
+            if map[parameter] != none {
+                continue
+            }
+
+            var ints: String[>..] = []
+            for _ in parameters {
+                ints.append("Int")
+            }
+
+            var why = ": give it a type, as in '\(unionType.name)<\(ints.joined(separator: ", "))>.\(unionCase.name)'"
+            for k in 0..<arguments.count {
+                if TypeSubstitution.mentions(unionCase.payload[k].type, parameter), let unsaid = Binder.whyUnsaid(arguments[k], syntaxes[k], untold) {
+                    why = unsaid
+                    break
+                }
+            }
+
+            error(.ERR_CannotInferTypeArgument, syntax.span, "cannot infer '\(parameter.name)' of '\(unionType.name)' from '\(unionCase.name)'\(why)")
+        }
+
+        return false
+    }
+
+    // -----------------------------------------------------------------------
+    // Opened types
+    // -----------------------------------------------------------------------
+
+    /// A static member of P's on an 'any P.Type': of the type the value
+    /// holds, opened as P's Self, as a call that is given the value for a
+    /// 'T.Type' opens it. Its result is erased as that call's is.
+    fn openedMember(_ syntax: MemberAccessExpressionSyntax, _ receiver: BoundExpression, _ conformed: TypeSymbol, _ heldSelf: TypeParameterSymbol, _ name: String) -> BoundExpression {
+        let node = syntax.node
+        var opened: TypeParameterSymbol? = none
+        for entry in openedTypes {
+            if entry.argument === receiver && entry.parameter === heldSelf {
+                opened = entry.opened
+                break
+            }
+        }
+
+        if opened == none {
+            let made = TypeParameterSymbol.openedExistential(heldSelf, CompositionTypeSymbol.partsOf(conformed))
+            openedTypes.append(OpenedTypeEntry(receiver, heldSelf, made))
+            opened = made
+        }
+
+        let held = opened!
+        guard let found = lookupMemberOfKind(held, name, instance: false) else {
+            return BoundError(node, [receiver])
+        }
+
+        let statics = found.members.filter { Binder.isStaticMember($0) }
+        if statics.isEmpty {
+            return BoundError(node, [receiver])
+        }
+
+        guard let seen = accessible(statics, syntax.name.node) else {
+            return BoundError(node, [receiver])
+        }
+
+        let through = BoundConversion(syntax.expression.node, MetatypeTypeSymbol(held), receiver, .Open)
+        let member = bindMemberGroup(node, through, seen, found.owner, found.substitution)
+        if let field = member as? BoundFieldAccess {
+            return openedResult(field, name, [held], held.constraints, node)
+        }
+
+        return member
+    }
+
+    /// A call that opens a 'Type' (SYNTAX.md "Opening a type", #297),
+    /// checked: the opened type may be constrained only to protocols that
+    /// are not generic, which the call finds the type's conformances to at
+    /// run time; no other parameter may mention it, as no value of a type
+    /// known only at run time can be written; and a result of it is erased
+    /// to the existential of its protocols (a result of its metatype, to a
+    /// 'Type'). Anything else mentioning it is S3162 or S3163.
+    fn openedCall(_ call: BoundCall, _ resolved: FunctionSymbol, _ substitution: TypeSubstitution, _ syntax: SyntaxNode) -> BoundExpression {
+        var opened: TypeParameterSymbol[>..] = []
+        for parameter in resolved.typeParameters {
+            if let each = substitution.lookup(parameter) as? TypeParameterSymbol, each.openedFrom != none {
+                opened.append(each)
+            }
+        }
+
+        // A static member's own receiver, an 'any P.Type'.
+        if let conversion = call.receiver as? BoundConversion, conversion.conversionKind == .Open, let metatype = conversion.type as? MetatypeTypeSymbol, let received = metatype.instanceType as? TypeParameterSymbol {
+            opened.append(received)
+        }
+
+        if opened.isEmpty {
+            return call
+        }
+
+        let name = resolved.functionKind == .Initializer ? resolved.containingSymbol!.name : resolved.name
+        var ok = true
+        var protocols: TypeSymbol[>..] = []
+        for each in opened {
+            let parameter = each.openedFrom!
+            for constraint in each.constraints {
+                for part in CompositionTypeSymbol.partsOf(constraint) {
+                    if let proto = part as? NamedTypeSymbol, proto.typeKind == .Protocol, !proto.isConstructed, proto.typeParameters.isEmpty {
+                        protocols.append(proto)
+                        continue
+                    }
+
+                    error(.ERR_CannotOpenType, syntax.span, "'\(name)' cannot open a 'Type' as '\(parameter.name)': '\(parameter.name)' must be '\(part.toDisplayString())', and only a protocol that is not generic can be checked of a type known at run time")
+                    ok = false
+                }
+            }
+
+            var i = 0
+            while i < resolved.parameters.count && i < call.arguments.count {
+                if let conversion = call.arguments[i] as? BoundConversion, conversion.conversionKind == .Open, let metatype = conversion.type as? MetatypeTypeSymbol, metatype.instanceType === each {
+                    i += 1
+                    continue
+                }
+
+                if Binder.mentions(substitution.apply(resolved.parameters[i].type), each) {
+                    error(.ERR_CannotOpenType, syntax.span, "'\(name)' cannot open a 'Type' as '\(parameter.name)': parameter '\(resolved.parameters[i].name)' is of '\(parameter.name)' too, and nothing here has a value of a type known only at run time to give it")
+                    ok = false
+                }
+
+                i += 1
+            }
+
+            if resolved.sameTypeRequirements.contains(where: { Binder.mentions(substitution.apply($0.left), each) || Binder.mentions(substitution.apply($0.right), each) }) {
+                error(.ERR_CannotOpenType, syntax.span, "'\(name)' cannot open a 'Type' as '\(parameter.name)': its 'where' clause makes '\(parameter.name)' the same as another type, which a type known only at run time cannot be checked to be")
+                ok = false
+            }
+
+            if let thrown = resolved.thrownType, Binder.mentions(substitution.apply(thrown), each) {
+                error(.ERR_OpenedResultNotErasable, syntax.span, "'\(name)' throws a '\(parameter.name)', which a call that opens a 'Type' as '\(parameter.name)' cannot give back")
+                ok = false
+            }
+        }
+
+        if !ok {
+            return BoundError(syntax, [call])
+        }
+
+        return openedResult(call, name, opened, protocols, syntax)
+    }
+
+    /// Whether a type is made of another.
+    static fn mentions(_ type: TypeSymbol, _ of: TypeParameterSymbol) -> Bool {
+        if TypeSubstitution.containsError(type) {
+            return false
+        }
+
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        map[of] = ErrorTypeSymbol.instance
+        return TypeSubstitution.containsError(TypeSubstitution(map).apply(type))
+    }
+
+    /// What a use of the types a call opened gives back: one of them erased
+    /// to the existential of its protocols; S3163 for one mentioned any
+    /// other way.
+    fn openedResult(_ call: BoundExpression, _ name: String, _ opened: TypeParameterSymbol[>..], _ protocols: TypeSymbol[>..], _ syntax: SyntaxNode) -> BoundExpression {
+        let result = call.type
+
+        // Of its protocols, or of none: 'any Any'.
+        let erased = protocols.count == 1 ? ExistentialTypeSymbol(protocols[0]) : ExistentialTypeSymbol(CompositionTypeSymbol(protocols))
+
+        if opened.count == 1 && result === opened[0] {
+            return BoundConversion(syntax, erased, call, .OpenedErasure)
+        }
+
+        // An optional of it, or an array of them: each value erased.
+        if opened.count == 1, let optional = result as? OptionalTypeSymbol, optional.underlyingType === opened[0] {
+            return BoundConversion(syntax, OptionalTypeSymbol(erased), call, .OpenedErasure)
+        }
+
+        if opened.count == 1, let array = result as? ArrayTypeSymbol, array.arrayKind == .Grow || array.arrayKind == .GrowShrink || array.arrayKind == .Fixed, array.elementType === opened[0] {
+            return BoundConversion(syntax, ArrayTypeSymbol(erased, array.arrayKind), call, .OpenedErasure)
+        }
+
+        if opened.count == 1, let metatype = result as? MetatypeTypeSymbol, metatype.instanceType === opened[0] {
+            return BoundConversion(syntax, core.type, call, .Identity)
+        }
+
+        for each in opened {
+            if Binder.mentions(result, each) {
+                error(.ERR_OpenedResultNotErasable, syntax.span, "'\(name)' gives back a '\(result.toDisplayString())', which mentions '\(each.name)', open here: only a '\(each.name)' itself (as 'any P'), a '\(each.name)?', an array of '\(each.name)' or a '\(each.name).Type' (as a 'Type') can be given back")
+                return BoundError(syntax, [call])
+            }
+        }
+
+        return call
+    }
+
+    /// What a call of a protocol's requirement through 'any P' may do with
+    /// its signature. The existential is opened for the call, so a result
+    /// (or an error) that is exactly 'Self' or one of P's associated types
+    /// is erased back: 'Self' to the existential, an associated type to the
+    /// existential of the protocols it is constrained to (erasedAssociated).
+    /// A parameter that mentions one would need a value of a type only the
+    /// opened value knows, and so would a result that is made of one.
+    fn speaksOfSelf(_ member: Symbol) -> ThroughExistential {
+        guard let proto = member.containingSymbol as? NamedTypeSymbol, proto.typeKind == .Protocol else {
+            return .Callable
+        }
+
+        // The C#'s HashSet, searched with '==='.
+        var own = AssociatedTypes.all(proto)
+        let selfParameter = proto.selfTypeParameter
+        if let held = selfParameter {
+            own.append(held)
+        }
+
+        let ownTypes = own
+        var notErasable = false
+        var speaks = false
+        if let function = member as? FunctionSymbol {
+            // An async one's result is not erased yet: its entry cannot write
+            // a value of Self across a suspension.
+            speaks = function.parameters.contains(where: { Binder.mentionsOwn($0.type, ownTypes) })
+            if !speaks && !covariantResult(function.returnType, ownTypes, selfParameter, &notErasable) {
+                speaks = true
+            }
+
+            if !speaks, let thrown = function.thrownType, !covariant(thrown, ownTypes, selfParameter, &notErasable) {
+                speaks = true
+            }
+
+            if !speaks && function.isAsync {
+                if Binder.mentionsOwn(function.returnType, ownTypes) {
+                    speaks = true
+                } else if let thrownError = function.thrownType, Binder.mentionsOwn(thrownError, ownTypes) {
+                    speaks = true
+                }
+            }
+        } else if let field = member as? FieldSymbol {
+            let writable = field.isComputed ? field.hasSetter : field.isMutable
+            speaks = writable ? Binder.mentionsOwn(field.type, ownTypes) : !covariantResult(field.type, ownTypes, selfParameter, &notErasable)
+        }
+
+        if speaks {
+            return .SpeaksOfSelf
+        }
+
+        return notErasable ? .NotErasable : .Callable
+    }
+
+    /// Or an optional of one, or an array: each value erased.
+    fn covariantResult(_ type: TypeSymbol, _ own: TypeParameterSymbol[>..], _ selfParameter: TypeParameterSymbol?, _ notErasable: inout Bool) -> Bool {
+        var element = type
+        if let optional = type as? OptionalTypeSymbol {
+            element = optional.underlyingType
+        } else if let array = type as? ArrayTypeSymbol, array.arrayKind == .Grow || array.arrayKind == .GrowShrink || array.arrayKind == .Fixed {
+            element = array.elementType
+        }
+
+        return covariant(element, own, selfParameter, &notErasable)
+    }
+
+    /// Nothing of Self's, or exactly Self or an associated type that can be
+    /// erased.
+    fn covariant(_ type: TypeSymbol, _ own: TypeParameterSymbol[>..], _ selfParameter: TypeParameterSymbol?, _ notErasable: inout Bool) -> Bool {
+        if !Binder.mentionsOwn(type, own) {
+            return true
+        }
+
+        if let held = selfParameter, type === held {
+            return true
+        }
+
+        var associated: TypeParameterSymbol? = none
+        if let parameter = type as? TypeParameterSymbol, own.contains(where: { $0 === parameter }) {
+            associated = parameter
+        } else if let dependent = type as? DependentMemberTypeSymbol, let held = selfParameter, dependent.baseType === held, own.contains(where: { $0 === dependent.associated }) {
+            associated = dependent.associated
+        }
+
+        guard let found = associated else {
+            return false
+        }
+
+        notErasable = notErasable || erasedAssociated(found) == none
+
+        return true
+    }
+
+    /// Whether a type mentions Self or one of a protocol's associated types
+    /// (SpeaksOfSelf's own Mentions).
+    static fn mentionsOwn(_ type: TypeSymbol, _ own: TypeParameterSymbol[>..]) -> Bool {
+        if let parameter = type as? TypeParameterSymbol {
+            return own.contains(where: { $0 === parameter })
+        }
+
+        if let dependent = type as? DependentMemberTypeSymbol {
+            return Binder.mentionsOwn(dependent.baseType, own) || own.contains(where: { $0 === dependent.associated })
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return named.typeArguments.contains(where: { Binder.mentionsOwn($0, own) })
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return Binder.mentionsOwn(array.elementType, own)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return Binder.mentionsOwn(optional.underlyingType, own)
+        }
+
+        if let metatype = type as? MetatypeTypeSymbol {
+            return Binder.mentionsOwn(metatype.instanceType, own)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { Binder.mentionsOwn($0, own) })
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            return function.parameterTypes.contains(where: { Binder.mentionsOwn($0, own) }) || Binder.mentionsOwn(function.returnType, own)
+        }
+
+        if let reference = type as? ReferenceTypeSymbol {
+            return Binder.mentionsOwn(reference.referencedType, own)
+        }
+
+        return false
+    }
+}

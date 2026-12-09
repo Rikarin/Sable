@@ -760,6 +760,9 @@ static bool tracking, checking_shared;
 // a plugin's types are, once one is loaded (plugins.c), and those made
 // while a watch of the heap is open.
 static bool tracking_all;
+// Whether the program is a tool whose own objects SABLE_CHECK_LEAKS and
+// SABLE_STATS do not ask about (sable_runtime_tool, leaks.c).
+static bool runtime_tool;
 
 // Whether an allocation is looked at: tracked, or its bytes counted.
 static bool observing;
@@ -843,7 +846,7 @@ SABLE_AT_EXIT(sable_report) {
         report_leaks();
     }
 
-    if (getenv("SABLE_STATS") != NULL) {
+    if (!runtime_tool && getenv("SABLE_STATS") != NULL) {
         fflush(stdout);
         fprintf(stderr, "sable: allocations %lld, retains %lld, releases %lld\n",
             (long long)thread_sum(offsetof(SableThread, allocations)), (long long)sable_retains, (long long)sable_releases);

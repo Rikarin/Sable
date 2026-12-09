@@ -1,0 +1,185 @@
+module Main
+
+// src/Sable.Driver/Commands/PackageCommand.cs: what 'sable build' and
+// 'sable run' do without a file — the package in this directory or the
+// nearest above it — and the options they take there; and what every
+// package command shares (Guard, LoadWorkspace, Report). The other package
+// commands are each in a file of their own: 'tree' PackageTree.sb's, 'tool'
+// ToolCommand.sb's, the commands that edit, publish and install packages
+// NetworkCommands.sb's, and 'check', 'fix', 'lint', 'test', 'doc', 'cache',
+// 'clean', 'debug', 'repl', 'target' and 'toolchain' their commands'.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+
+struct PackageCommand {
+    /// The request; none for a command line that is not one. What follows
+    /// '--' is the program's, when it takes arguments.
+    static fn parseBuildRequest(_ args: String[>..], _ programArguments: inout String[>..], takesProgramArguments: Bool) -> BuildRequest? {
+        var request = BuildRequest()
+        var features: String[>..] = []
+        var noDefault = false
+        var all = false
+        var i = 0
+        while i < args.count {
+            let argument = args[i]
+            if argument == "--" && takesProgramArguments {
+                i += 1
+                while i < args.count {
+                    programArguments.append(args[i])
+                    i += 1
+                }
+
+                break
+            }
+
+            if argument == "-p" || argument == "--package" || argument == "--bin" || argument == "--features" || argument == "-F" {
+                if i + 1 >= args.count {
+                    return none
+                }
+
+                i += 1
+                if argument == "--bin" {
+                    request.bin = args[i]
+                } else if argument == "--features" || argument == "-F" {
+                    features.append(contentsOf: PackageCommand.featureList(args[i]))
+                } else {
+                    request.packageName = args[i]
+                }
+            } else if argument.hasPrefix("--features=") {
+                features.append(contentsOf: PackageCommand.featureList(String(argument.dropFirst(11))))
+            } else if argument == "--locked" {
+                request.locked = true
+            } else if argument == "--no-default-features" {
+                noDefault = true
+            } else if argument == "--all-features" {
+                all = true
+            } else if argument == "--release" || argument == "-r" {
+                request.profile = "release"
+            } else if argument == "--deny-reflection" {
+                request.denyReflection = true
+            } else if argument == "--deny-unsafe" {
+                request.denyUnsafe = true
+            } else if argument == "--profile" || argument == "--target" || argument == "--min-os" || argument == "--sysroot" || argument == "--runtime" {
+                if i + 1 >= args.count {
+                    return none
+                }
+
+                i += 1
+                let value = args[i]
+                if argument == "--profile" {
+                    request.profile = value
+                } else if argument == "--target" {
+                    let (target, error) = NativeTarget.parse(value)
+                    guard let found = target else {
+                        BuildCommand.fail("sable: \(error ?? "")")
+                        return none
+                    }
+
+                    request.target = found
+                } else if argument == "--min-os" {
+                    request.minimumOs = value
+                } else if argument == "--sysroot" {
+                    request.sysroot = value
+                } else {
+                    guard let profile = RuntimeProfiles.parse(value) else {
+                        BuildCommand.fail("sable: --runtime is \(RuntimeProfiles.expected), not '\(value)'")
+                        return none
+                    }
+
+                    request.runtime = profile
+                }
+            } else if argument == "--timings" {
+                request.timings = true
+            } else {
+                return none
+            }
+
+            i += 1
+        }
+
+        request.features = FeatureRequest(features: features, noDefaultFeatures: noDefault, allFeatures: all)
+        return request
+    }
+
+    /// The features '--features' names: split at ',' and ' ', empty ones dropped.
+    static fn featureList(_ text: String) -> String[>..] {
+        var names: String[>..] = []
+        for part in SemVersion.splitAll(text.replacing(" ", with: ","), ',') {
+            if !part.isEmpty {
+                names.append(part)
+            }
+        }
+
+        return names
+    }
+
+    /// Whether 'build' or 'run' should work on a package: no '.sb' file is
+    /// named (before any '--').
+    static fn isPackageMode(_ args: String[>..]) -> Bool {
+        for argument in args {
+            if argument == "--" {
+                return true
+            }
+
+            if argument.hasSuffix(".sb") {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The workspace of this directory (PackageCommand.LoadWorkspace).
+    static fn loadWorkspace() throws(PackageError) -> Workspace => try Workspace.load(NativeBuild.fullPath("."))
+
+    /// A package system's error on standard error, as the C#'s Report
+    /// writes it; the exit code, 1.
+    static fn report(_ error: PackageError) -> Int {
+        Lines.writeError(error.reported)
+        return 1
+    }
+
+    /// The body run, a package system's error it throws reported (Guard):
+    /// the body's exit code, or 1.
+    static fn guard(_ body: () throws(PackageError) -> Int) -> Int {
+        do {
+            return try body()
+        } catch {
+            return PackageCommand.report(error)
+        }
+    }
+
+    /// 'sable build' on a package.
+    static fn buildPackage(_ args: String[>..], _ usage: String) -> Int {
+        var ignored: String[>..] = []
+        let parsed = PackageCommand.parseBuildRequest(args, &ignored, takesProgramArguments: false)
+        guard let request = parsed else {
+            BuildCommand.fail(usage)
+            return 2
+        }
+
+        do {
+            return try PackageBuilder.build(try PackageCommand.loadWorkspace(), request) == none ? 1 : 0
+        } catch {
+            return PackageCommand.report(error)
+        }
+    }
+
+    /// 'sable run' on a package.
+    static fn runPackage(_ args: String[>..], _ usage: String) -> Int {
+        var programArguments: String[>..] = []
+        let parsed = PackageCommand.parseBuildRequest(args, &programArguments, takesProgramArguments: true)
+        guard let request = parsed else {
+            BuildCommand.fail(usage)
+            return 2
+        }
+
+        do {
+            return try PackageBuilder.run(try PackageCommand.loadWorkspace(), request, programArguments)
+        } catch {
+            return PackageCommand.report(error)
+        }
+    }
+}

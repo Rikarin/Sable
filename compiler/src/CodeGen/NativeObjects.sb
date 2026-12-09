@@ -1,0 +1,283 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/NativeObjects.cs: separate compilation's native steps —
+// a unit's IR to an object file, the runtime to one, and objects linked
+// into an executable or a library — and the C compiler's identity, which
+// keys the build cache. A temporary name's Guid is a UUID here.
+
+import Sable.IO
+import Sable.Process
+
+/// Compiles the IR of one unit, and links the objects of many.
+public struct NativeObjects {
+    static let identityAsked: OnceCell<String> = OnceCell()
+
+    /// What 'clang --version' says, asked once per process, by whichever of
+    /// the threads compiling objects asks first (the C#'s Lazy): part of
+    /// what a cached object is keyed by, since another compiler would make
+    /// another.
+    public static var compilerIdentity: String {
+        get {
+            return NativeObjects.identityAsked.getOrInit({
+                var identity = NativeBuild.compilerPath + NativeObjects.unavailable
+                if let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, ["--version"]), exitCode == 0 {
+                    identity = "\(NativeBuild.compilerPath)\n\(output)"
+                }
+
+                return identity
+            })
+        }
+    }
+
+    /// Whether the C compiler runs: 'NativeBuild.isAvailable', from the same
+    /// one question.
+    public static var compilerAvailable: Bool => !NativeObjects.compilerIdentity.hasSuffix(NativeObjects.unavailable)
+
+    static var unavailable: String => ": unavailable"
+
+    /// The flags a unit's IR, and the runtime beside it, are compiled with:
+    /// '-g' at '-O0' for an unoptimised debug build; otherwise the profile's
+    /// level and, where the link takes bitcode, link-time optimisation's —
+    /// so each unit is LLVM bitcode that the link optimises across units
+    /// (ThinLTO, or the whole program at once).
+    public static fn flags(_ options: NativeOptions) -> String[>..] {
+        if options.debugInfo && !options.optimise {
+            var flags: String[>..] = ["-g", "-O0"]
+            flags.append(contentsOf: NativeBuild.sectionFlags(options.targetOrHost))
+            return flags
+        }
+
+        var flags = NativeBuild.compileFlags(options)
+        flags.append(contentsOf: NativeObjects.bitcode(options))
+        return flags
+    }
+
+    /// Link-time optimisation's flags for the options' target, without the
+    /// linker's: what makes an object bitcode.
+    public static fn bitcode(_ options: NativeOptions) -> String[>..] {
+        var flags: String[>..] = []
+        for flag in NativeBuild.ltoFlags(options, options.targetOrHost.platform, NativeBuild.linksBitcodeFor(options.targetOrHost)) {
+            if flag.hasPrefix("-flto") {
+                flags.append(flag)
+            }
+        }
+
+        return flags
+    }
+
+    /// A temporary name beside 'path': this process's, and no other build's.
+    static fn temporaryFor(_ path: String) -> String {
+        let unique = "\(UUID.random())".replacing("-", with: "")
+        return path + ".\(Process.id()).\(unique).tmp"
+    }
+
+    /// Compiles one unit's IR to an object file for the options' target,
+    /// written whole or not at all.
+    public static fn compileIr(_ llvmIr: String, _ objectPath: String, _ options: NativeOptions) -> NativeBuildResult {
+        let target = options.targetOrHost
+        let temporary = NativeObjects.temporaryFor(objectPath)
+        let irPath = temporary + ".ll"
+        let ir = NativeBuild.forTarget(llvmIr, target, inlinesRuntime: NativeObjects.bitcode(options).count > 0)
+        do {
+            try File.write(irPath, NativeBuild.positionIndependentFlags(options).count > 0 ? NativeBuild.withPicLevel(ir) : ir)
+        } catch {
+            return NativeBuildResult(false, "could not write '\(irPath)': \(error)")
+        }
+
+        var arguments = target.clangFlags
+        arguments.append(contentsOf: NativeObjects.flags(options))
+        arguments.append(contentsOf: NativeBuild.positionIndependentFlags(options))
+        arguments.append(contentsOf: target.irFlags)
+        arguments.append(contentsOf: ["-c", "-x", "ir", irPath, "-o", temporary])
+        let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) ?? (-1, NativeBuild.missingCompilerMessage)
+        _ = try? File.remove(irPath)
+        if exitCode != 0 {
+            _ = try? File.remove(temporary)
+            return NativeBuildResult(false, output)
+        }
+
+        if NativeObjects.droppedDebugInfo(output) {
+            _ = try? File.remove(temporary)
+            return NativeBuildResult(false, NativeObjects.droppedDebugInfoMessage(output))
+        }
+
+        do {
+            try File.move(from: temporary, to: objectPath, overwrite: true)
+        } catch {
+            _ = try? File.remove(temporary)
+            return NativeBuildResult(false, "could not move the object to '\(objectPath)': \(error)")
+        }
+
+        return NativeBuildResult(true, output)
+    }
+
+    /// Whether clang said it dropped a unit's debug information: what its IR
+    /// verifier rejects (a subprogram two functions share, a location
+    /// outside its function's scope) it strips, says so in a warning no
+    /// '-W' flag turns into an error, and goes on to write an object with no
+    /// debug information at all.
+    static fn droppedDebugInfo(_ clangOutput: String) -> Bool {
+        return clangOutput.contains("warning: ignoring invalid debug info in ")
+    }
+
+    /// What a build that dropped its debug information fails with: that it
+    /// is the compiler's fault, and clang's reason.
+    static fn droppedDebugInfoMessage(_ clangOutput: String) -> String =>
+        "error: the compiler wrote debug information clang could not use, and clang dropped all of it from the object (a compiler bug):\n\(clangOutput)"
+
+    /// Compiles the runtime's C source to an object file for the options'
+    /// target.
+    public static fn compileRuntime(_ objectPath: String, _ options: NativeOptions) -> NativeBuildResult {
+        let target = options.targetOrHost
+        if !target.hasRuntime {
+            return NativeBuildResult(false, NativeBuild.noRuntime(target))
+        }
+
+        let temporary = NativeObjects.temporaryFor(objectPath)
+        let sources = temporary + ".src"
+        guard let source = try? NativeBuild.writeRuntime(sources) else {
+            return NativeBuildResult(false, "could not write the runtime's source")
+        }
+
+        var arguments = target.clangFlags
+        arguments.append(contentsOf: NativeBuild.sysrootFlags(options))
+        arguments.append(contentsOf: NativeObjects.flags(options))
+        arguments.append(contentsOf: NativeBuild.positionIndependentFlags(options))
+        arguments.append(contentsOf: ["-c", source, "-o", temporary])
+        let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) ?? (-1, NativeBuild.missingCompilerMessage)
+        _ = try? Directory.remove(sources, recursive: true)
+        if exitCode != 0 {
+            _ = try? File.remove(temporary)
+            return NativeBuild.explained(NativeBuildResult(false, output), options)
+        }
+
+        do {
+            try File.move(from: temporary, to: objectPath, overwrite: true)
+        } catch {
+            _ = try? File.remove(temporary)
+            return NativeBuildResult(false, "could not move the object to '\(objectPath)': \(error)")
+        }
+
+        return NativeBuildResult(true, output)
+    }
+
+    /// Links objects into an executable for the options' target, which
+    /// replaces the one there only once it is whole. Objects that are
+    /// bitcode ('flags') are optimised together as they link. 'options':
+    /// what the profile strips, and whether it looks beside the executable
+    /// for shared libraries. 'thinLtoCache': where ThinLTO keeps what it
+    /// optimised for each unit, so that a link after one unit changed
+    /// optimises that unit again and not the rest.
+    public static fn link(_ objects: String[>..], _ outputPath: String, options: NativeOptions? = none, thinLtoCache: String? = none) -> NativeBuildResult {
+        return NativeObjects.link(objects, outputPath, options ?? NativeOptions.of(false, true), thinLtoCache, [], asProgram: true)
+    }
+
+    /// 'kind': what the link makes other than an executable: '-shared' with
+    /// its name, or '-r'. 'asProgram': add the platform's flags for a link
+    /// that makes a program, which a relocatable link must not have.
+    static fn link(_ objects: String[>..], _ outputPath: String, _ options: NativeOptions, _ thinLtoCache: String?, _ kind: String[>..], asProgram: Bool) -> NativeBuildResult {
+        let target = options.targetOrHost
+        // A Windows DLL is linked where it goes, as the whole program's
+        // build links it: lld-link names the DLL, in its exports, and its
+        // import library — what a C program links against — for the file it
+        // writes, so a DLL linked as 'counter.dll.123.tmp' and moved would
+        // have neither counter.lib beside it nor its own name.
+        let temporary = target.platform == .Windows && kind.contains("-shared") ? outputPath : outputPath + ".\(Process.id()).tmp"
+        let lto = NativeBuild.ltoFlags(options, target.family, NativeBuild.linksBitcodeFor(target))
+        var cache: String[>..] = []
+        if let directory = thinLtoCache, options.lto == .Thin && lto.count > 0 {
+            if target.family == .MacOS {
+                cache.append("-Wl,-cache_path_lto," + directory)
+            } else if target.platform == .Windows {
+                cache.append("-Wl,/lldltocache:" + directory)
+            } else {
+                cache.append("-Wl,--thinlto-cache-dir=" + directory)
+            }
+        }
+
+        var arguments = target.clangFlags
+        arguments.append(contentsOf: NativeBuild.sysrootFlags(options))
+        if lto.count > 0 {
+            arguments.append(contentsOf: NativeBuild.compileFlags(options))
+        }
+
+        arguments.append(contentsOf: lto)
+        arguments.append(contentsOf: cache)
+        arguments.append(contentsOf: kind)
+        if asProgram {
+            arguments.append(contentsOf: NativeObjects.linkArguments(objects, temporary, target.platform, options: options))
+        } else {
+            arguments.append(contentsOf: objects)
+            arguments.append(contentsOf: ["-o", temporary])
+        }
+
+        arguments.append(contentsOf: NativeBuild.crossLinkFlags(target, options))
+        let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) ?? (-1, NativeBuild.missingCompilerMessage)
+        if exitCode != 0 {
+            if temporary != outputPath {
+                _ = try? File.remove(temporary)
+            }
+
+            return NativeBuild.explained(NativeBuildResult(false, output), options)
+        }
+
+        if temporary != outputPath {
+            do {
+                try File.move(from: temporary, to: outputPath, overwrite: true)
+            } catch {
+                _ = try? File.remove(temporary)
+                return NativeBuildResult(false, "could not move the executable to '\(outputPath)': \(error)")
+            }
+        }
+
+        if asProgram {
+            NativeBuild.shipBrowserLoader(outputPath, target)
+        }
+
+        return NativeBuildResult(true, output)
+    }
+
+    /// Whether a library for 'target' can be made of separately compiled
+    /// objects ('linkLibrary'): a shared library anywhere, and a static one
+    /// where the link can join the objects into one ('-r'), which
+    /// Microsoft's cannot.
+    public static fn linksLibrary(_ kind: LibraryKind, _ target: NativeTarget) -> Bool {
+        return kind == .Dynamic || target.family == .MacOS || target.family == .Linux
+    }
+
+    /// Makes a library C links of separately compiled objects, the
+    /// runtime's among them, written whole or not at all. A shared library
+    /// is linked as an executable is, '-shared'. A static one is the objects
+    /// joined by a relocatable link ('-r') into one, archived: so a C
+    /// program that takes any of it takes all of it — the unit that sets up
+    /// the globals included — and objects that are bitcode are optimised
+    /// together as they join, as an executable's are.
+    public static fn linkLibrary(_ objects: String[>..], _ outputPath: String, _ kind: LibraryKind, _ options: NativeOptions, thinLtoCache: String? = none) -> NativeBuildResult {
+        let target = options.targetOrHost
+        if kind == .Dynamic {
+            return NativeObjects.link(objects, outputPath, options, thinLtoCache, NativeBuild.sharedFlags(Path.fileName(outputPath), target), asProgram: true)
+        }
+
+        guard let made = try? Temp.directory(startingWith: "sable-library-") else {
+            return NativeBuildResult(false, "could not make a temporary directory")
+        }
+
+        defer {
+            _ = try? made.remove()
+        }
+
+        let joined = Path.join("\(made.path)", "library.o")
+        let linked = NativeObjects.link(objects, joined, options, thinLtoCache, ["-r", "-nostdlib"], asProgram: false)
+        return linked.succeeded ? NativeBuild.archive([joined], outputPath, target) : linked
+    }
+
+    /// The arguments that link 'objects' into 'outputPath' for 'platform':
+    /// the objects, then what the platform needs, as the whole program's
+    /// build links them.
+    public static fn linkArguments(_ objects: String[>..], _ outputPath: String, _ platform: NativePlatform, options: NativeOptions? = none) -> String[>..] {
+        var arguments = objects
+        arguments.append(contentsOf: ["-o", outputPath])
+        arguments.append(contentsOf: NativeBuild.linkFlags(options ?? NativeOptions.of(false, true), platform))
+        return arguments
+    }
+}

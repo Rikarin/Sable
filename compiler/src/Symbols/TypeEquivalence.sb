@@ -1,0 +1,408 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/TypeEquivalence.cs: which generic types a declaration's
+// same-type requirements make one and the same, per docs/03 §3.4: a
+// union-find over type parameters and the associated types read through
+// them.
+//
+// Inside 'fn f<A: Bag, B: Bag>(…) where A.Item == B.Item' an A.Item may go
+// wherever a B.Item is wanted. Each class has one representative, a
+// concrete type when the class has one (so after 'where T == Int' a T is an
+// Int) and otherwise whichever member was named first. 'canonical' rewrites
+// a type to use representatives throughout, so two types are
+// interchangeable exactly when their canonical forms are equal.
+//
+// A protocol's own requirements hold wherever it constrains a type:
+// 'protocol Sequence { associatedtype Iter: Iterator where Iter.Element == Element }'
+// makes an S.Iter.Element an S.Element for every S: Sequence. There may be
+// no end to those (a protocol may constrain an associated type by itself:
+// S.Slice.Slice…), so they are read in as types are met: the first time a
+// type is read through, its protocols' requirements are added, read through
+// it.
+//
+// The C# keys its tables by the types' structural equality. Types here
+// hash by identity, so the tables are lists searched with 'equals': they
+// hold what one declaration's requirements and its protocols bring, a
+// handful of types.
+
+import Sable.Collections
+
+public final class TypeEquivalence {
+    /// How deep reading in goes: what one protocol brings in may be read
+    /// through in turn, and a recursive constraint would go on for ever.
+    static var maxExpansionDepth: Int => 8
+
+    /// Each type met and its parent in the union-find.
+    var parents: (TypeSymbol, TypeSymbol)[>..] = []
+    var conformances: ConformanceRequirement[>..]
+
+    /// The generic types whose protocols' requirements have been read in.
+    var expanded: TypeSymbol[>..] = []
+
+    var expanding: Int = 0
+
+    init(_ requirements: SameTypeRequirement[>..], _ conformances: ConformanceRequirement[>..]) {
+        self.conformances = conformances
+        for requirement in requirements {
+            merge(requirement.left, requirement.right)
+        }
+    }
+
+    /// No requirements of a declaration's own: only what its types'
+    /// protocols bring. A new one each time, since what the protocols bring
+    /// is read in as it is met.
+    public static var empty: TypeEquivalence => TypeEquivalence([], [])
+
+    public static fn forRequirements(_ requirements: SameTypeRequirement[>..], _ conformances: ConformanceRequirement[>..] = []) -> TypeEquivalence {
+        return TypeEquivalence(requirements, conformances)
+    }
+
+    /// The requirements in force inside a symbol, of both kinds.
+    public static fn forSymbol(_ symbol: Symbol?) -> TypeEquivalence {
+        return TypeEquivalence(TypeEquivalence.requirementsOf(symbol), TypeEquivalence.conformanceRequirementsOf(symbol))
+    }
+
+    /// What a 'where' clause adds to a type's constraints:
+    /// 'where C.Item: Comparable' makes a C.Item comparable.
+    public fn extraConstraints(_ type: TypeSymbol) -> TypeSymbol[>..] {
+        // Reading it brings in what its base's protocols require of it.
+        let canonicalType = canonical(type)
+        var found: TypeSymbol[>..] = []
+        var i = 0
+        while i < conformances.count {
+            let requirement = conformances[i]
+            if canonical(requirement.subject).equals(canonicalType) {
+                found.append(requirement.constraint)
+            }
+
+            i += 1
+        }
+
+        return found
+    }
+
+    public static fn conformanceRequirementsOf(_ symbol: Symbol?) -> ConformanceRequirement[>..] {
+        var found: ConformanceRequirement[>..] = []
+        var current = symbol
+        while let at = current {
+            if let function = at as? FunctionSymbol {
+                found.append(contentsOf: function.conformanceRequirements)
+            } else if let type = at as? NamedTypeSymbol {
+                found.append(contentsOf: type.conformanceRequirements)
+            } else if let ext = at as? ExtensionSymbol {
+                found.append(contentsOf: ext.conformanceRequirements)
+            }
+
+            current = at.containingSymbol
+        }
+
+        return found
+    }
+
+    /// The requirements in force inside a symbol: its own and every
+    /// enclosing declaration's.
+    public static fn requirementsOf(_ symbol: Symbol?) -> SameTypeRequirement[>..] {
+        var found: SameTypeRequirement[>..] = []
+        var current = symbol
+        while let at = current {
+            if let function = at as? FunctionSymbol {
+                found.append(contentsOf: function.sameTypeRequirements)
+            } else if let type = at as? NamedTypeSymbol {
+                found.append(contentsOf: type.sameTypeRequirements)
+            } else if let ext = at as? ExtensionSymbol {
+                found.append(contentsOf: ext.sameTypeRequirements)
+            }
+
+            current = at.containingSymbol
+        }
+
+        return found
+    }
+
+    fn indexOf(_ type: TypeSymbol) -> Int? {
+        var i = 0
+        while i < parents.count {
+            if parents[i].0.equals(type) {
+                return i
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    fn find(_ type: TypeSymbol) -> TypeSymbol {
+        guard let index = indexOf(type) else {
+            return type
+        }
+
+        let parent = parents[index].1
+        if parent.equals(type) {
+            return type
+        }
+
+        let root = find(parent)
+        parents[index] = (parents[index].0, root)
+        return root
+    }
+
+    fn setParent(_ type: TypeSymbol, _ parent: TypeSymbol) {
+        if let index = indexOf(type) {
+            parents[index] = (parents[index].0, parent)
+        } else {
+            parents.append((type, parent))
+        }
+    }
+
+    fn merge(_ left: TypeSymbol, _ right: TypeSymbol) {
+        if left.isError || right.isError {
+            return
+        }
+
+        let a = find(left)
+        let b = find(right)
+        if indexOf(a) == none {
+            parents.append((a, a))
+        }
+
+        if indexOf(b) == none {
+            parents.append((b, b))
+        }
+
+        if a.equals(b) {
+            return
+        }
+
+        // A concrete type wins, so the class reads as that type; of two
+        // generic ones the shorter, so an S.Iter.Element reads as S.Element.
+        let aAbstract = AssociatedTypes.isAbstract(a)
+        let bAbstract = AssociatedTypes.isAbstract(b)
+        if aAbstract && (!bAbstract || TypeEquivalence.depth(b) < TypeEquivalence.depth(a)) {
+            setParent(a, b)
+        } else {
+            setParent(b, a)
+        }
+    }
+
+    /// How many associated types a type is read through: S is 0,
+    /// S.Iter.Element 2.
+    static fn depth(_ type: TypeSymbol) -> Int {
+        if let member = type as? DependentMemberTypeSymbol {
+            return 1 + TypeEquivalence.depth(member.baseType)
+        }
+
+        return 0
+    }
+
+    /// True when no requirement could make the type another: it mentions
+    /// no associated type, read through a parameter or named inside its
+    /// protocol.
+    static fn mentionsNoAssociatedType(_ type: TypeSymbol) -> Bool {
+        if type is DependentMemberTypeSymbol {
+            return false
+        }
+
+        if let parameter = type as? TypeParameterSymbol {
+            if let owner = parameter.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
+                return false
+            }
+
+            return true
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return named.typeArguments.allSatisfy({ TypeEquivalence.mentionsNoAssociatedType($0) })
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return TypeEquivalence.mentionsNoAssociatedType(optional.underlyingType)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return TypeEquivalence.mentionsNoAssociatedType(array.elementType)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.allSatisfy({ TypeEquivalence.mentionsNoAssociatedType($0) })
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            return function.parameterTypes.allSatisfy({ TypeEquivalence.mentionsNoAssociatedType($0) }) && TypeEquivalence.mentionsNoAssociatedType(function.returnType)
+        }
+
+        if let reference = type as? ReferenceTypeSymbol {
+            return TypeEquivalence.mentionsNoAssociatedType(reference.referencedType)
+        }
+
+        if let metatype = type as? MetatypeTypeSymbol {
+            return TypeEquivalence.mentionsNoAssociatedType(metatype.instanceType)
+        }
+
+        return true
+    }
+
+    /// Reads in the requirements of the protocols a generic type is
+    /// constrained to, read through it: for S: Sequence, that
+    /// S.Iter.Element == S.Element. Inside a protocol or an extension of
+    /// one, its associated types are its Self's, so its requirements hold
+    /// of them as written.
+    fn expand(_ type: TypeSymbol) {
+        if expanding >= TypeEquivalence.maxExpansionDepth || expanded.contains(where: { $0.equals(type) }) {
+            return
+        }
+
+        expanded.append(type)
+        expanding += 1
+        defer {
+            expanding -= 1
+        }
+
+        var constraints: TypeSymbol[>..] = []
+        if let parameter = type as? TypeParameterSymbol, let owner = parameter.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
+            if let own = owner.selfTypeParameter, own === parameter {
+                // Self is whatever conforms to the protocol.
+                constraints = [owner]
+            } else {
+                // 'Iter', inside Sequence, is Self.Iter.
+                if let own = owner.selfTypeParameter {
+                    expand(own)
+                }
+
+                constraints = parameter.constraints
+            }
+        } else {
+            constraints = AssociatedTypes.constraintsOf(type)
+        }
+
+        // And what a 'where' clause around says of it: in 'extension
+        // Sequence where Element: Sequence', an Element's Iter.Element is
+        // its Element.Element.
+        for requirement in conformances {
+            if requirement.subject.equals(type) {
+                constraints.append(requirement.constraint)
+            }
+        }
+
+        for constraint in constraints {
+            for part in CompositionTypeSymbol.partsOf(constraint) {
+                if let proto = part as? NamedTypeSymbol, proto.typeKind == .Protocol {
+                    readIn(proto, type)
+                }
+            }
+        }
+    }
+
+    /// A protocol's requirements, and those of every protocol it refines,
+    /// read through a type.
+    fn readIn(_ proto: NamedTypeSymbol, _ through: TypeSymbol) {
+        var seen = Set<Symbol>()
+        var pending: NamedTypeSymbol[>..] = [proto]
+        while !pending.isEmpty {
+            let current = pending.removeLast()
+            let definition = current.originalDefinition
+            if !seen.insert(definition) {
+                continue
+            }
+
+            // 'Source<Int>' says what Source's own parameters are, too.
+            let arguments = TypeSubstitution.forType(current)
+            let throughBase = AssociatedTypes.throughBase(definition, through)
+
+            for refined in definition.baseTypes {
+                if let parent = arguments.apply(refined) as? NamedTypeSymbol, parent.typeKind == .Protocol {
+                    pending.append(parent)
+                }
+            }
+
+            for requirement in definition.sameTypeRequirements {
+                merge(throughBase.apply(arguments.apply(requirement.left)), throughBase.apply(arguments.apply(requirement.right)))
+            }
+
+            for requirement in definition.conformanceRequirements {
+                conformances.append(ConformanceRequirement(throughBase.apply(arguments.apply(requirement.subject)), throughBase.apply(arguments.apply(requirement.constraint))))
+            }
+        }
+    }
+
+    /// The type with every part replaced by its class's representative.
+    public fn canonical(_ type: TypeSymbol) -> TypeSymbol {
+        if parents.isEmpty && TypeEquivalence.mentionsNoAssociatedType(type) {
+            return type
+        }
+
+        // What its protocols require of a generic type holds once it is met.
+        if let member = type as? DependentMemberTypeSymbol {
+            expand(member.baseType)
+        } else if type is TypeParameterSymbol {
+            expand(type)
+        }
+
+        return find(rewrite(type))
+    }
+
+    fn canonicalAll(_ types: TypeSymbol[>..]) -> TypeSymbol[>..] {
+        var all: TypeSymbol[>..] = []
+        for type in types {
+            all.append(canonical(type))
+        }
+
+        return all
+    }
+
+    fn rewrite(_ type: TypeSymbol) -> TypeSymbol {
+        // 'B.Item.Element' with B.Item == A.Item reads through A.Item.
+        if let member = type as? DependentMemberTypeSymbol {
+            let baseType = canonical(member.baseType)
+            return baseType.equals(member.baseType) ? type : AssociatedTypes.member(baseType, member.associated)
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return named.isConstructed ? named.originalDefinition.construct(canonicalAll(named.typeArguments)) : type
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return OptionalTypeSymbol(canonical(optional.underlyingType), isImplicitlyUnwrapped: optional.isImplicitlyUnwrapped)
+        }
+
+        if let metatype = type as? MetatypeTypeSymbol {
+            return MetatypeTypeSymbol(canonical(metatype.instanceType))
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return ArrayTypeSymbol(canonical(array.elementType), array.arrayKind, capacity: array.capacity, capacityParameter: array.capacityParameter)
+        }
+
+        if let reference = type as? ReferenceTypeSymbol {
+            return ReferenceTypeSymbol(canonical(reference.referencedType), relativeWidth: reference.relativeWidth, pool: reference.pool)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return TupleTypeSymbol(canonicalAll(tuple.elementTypes), tuple.elementNames)
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            var thrown: TypeSymbol? = none
+            if let given = function.thrownType {
+                thrown = canonical(given)
+            }
+
+            let made = FunctionTypeSymbol(canonicalAll(function.parameterTypes), canonical(function.returnType), isAsync: function.isAsync, thrownType: thrown)
+            made.isRethrows = function.isRethrows
+            made.inOutParameters = function.inOutParameters
+            made.escapingParameters = function.escapingParameters
+            return made
+        }
+
+        if let structural = type as? StructuralUnionTypeSymbol {
+            return StructuralUnionTypeSymbol.create(canonicalAll(structural.cases))
+        }
+
+        return type
+    }
+
+    /// True when the requirements make the two types the same.
+    public fn areSame(_ left: TypeSymbol, _ right: TypeSymbol) -> Bool {
+        return left.equals(right) || canonical(left).equals(canonical(right))
+    }
+}

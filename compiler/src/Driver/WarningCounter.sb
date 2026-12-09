@@ -1,0 +1,132 @@
+module Main
+
+// src/Sable.Driver/WarningCounter.cs: '--deny-warnings' of 'check', 'build'
+// and 'test' (#580). What goes to standard error through 'Lines' (the C#'s
+// Console.Error) is counted as it is written, before '--color' or
+// '--message-format=json' change it: every line that starts 'warning:' or
+// 'warning[S1234]:', a lint's, the compiler's, a manifest's or a
+// generator's alike, so that a command which would have succeeded fails
+// when there were any. Any thread may write: the count is atomic, and the
+// line being written is seen under the lock that standard error is written
+// under (the C#'s _gate, and its Console.Error synchronised).
+
+import Sable.Collections
+import Sable.Concurrency
+
+struct WarningCounter {
+    /// Whether '--deny-warnings' was given (WarningCounter.Current).
+    static var active: Bool = false
+
+    /// The warnings written so far.
+    static let written: Atomic<Int> = Atomic(0)
+
+    /// How many pauses are in effect: what a test prints, run by 'sable
+    /// test', is the test's, not a warning of the build.
+    static let paused: Atomic<Int> = Atomic(0)
+
+    /// The start of the line being written, as much of it as matters.
+    static let start: Mutex<Char[>..]> = Mutex([])
+
+    /// The warnings written so far.
+    static var count: Int => WarningCounter.written.load()
+
+    /// Stops counting until 'resume': what a test prints, run by 'sable
+    /// test', is the test's, not a warning of the build.
+    static fn pause() {
+        _ = WarningCounter.paused.add(1)
+    }
+
+    static fn resume() {
+        _ = WarningCounter.paused.subtract(1)
+    }
+
+    /// "warning[S1234]:" is the longest start of a line that matters.
+    static let kept: Int = 15
+
+    /// Takes '--deny-warnings' out of a command's arguments, from anywhere
+    /// before '--', and counts from then on when it was there (Program.cs).
+    static fn take(_ arguments: String[>..]) -> String[>..] {
+        var end = arguments.count
+        if let dashes = arguments.firstIndex(of: "--") {
+            end = dashes
+        }
+
+        var found = false
+        var kept: String[>..] = []
+        for (i, argument) in arguments.enumerated() {
+            if i < end && argument == "--deny-warnings" {
+                found = true
+            } else {
+                kept.append(argument)
+            }
+        }
+
+        if found {
+            WarningCounter.active = true
+            WarningCounter.written.store(0)
+            WarningCounter.paused.store(0)
+            WarningCounter.start.withLock({ $0 = [] })
+        }
+
+        return found ? kept : arguments
+    }
+
+    /// A command's exit code as '--deny-warnings' leaves it: one that
+    /// would have succeeded fails when there were warnings, saying so last.
+    static fn finish(_ code: Int) -> Int {
+        let wasActive = WarningCounter.active
+        WarningCounter.active = false
+        if code == 0 && wasActive && WarningCounter.count > 0 {
+            Lines.error(WarningCounter.denied(WarningCounter.count))
+            return 1
+        }
+
+        return code
+    }
+
+    /// What a command that failed for its warnings says last.
+    static fn denied(_ count: Int) -> String {
+        return "error: \(count) warning\(count == 1 ? "" : "s"), and --deny-warnings makes any warning an error"
+    }
+
+    /// Text written to standard error, seen.
+    static fn see(_ text: String) {
+        if !WarningCounter.active {
+            return
+        }
+
+        WarningCounter.start.withLock({ start in
+            for c in text {
+                if c == '\n' {
+                    if WarningCounter.paused.load() == 0 && WarningCounter.isWarning(start) {
+                        _ = WarningCounter.written.add(1)
+                    }
+
+                    start = []
+                } else if start.count < WarningCounter.kept {
+                    start.append(c)
+                }
+            }
+        })
+    }
+
+    /// '^warning(\[S\d{4}\])?:'
+    static fn isWarning(_ chars: Char[>..]) -> Bool {
+        let word: Char[:] = ['w', 'a', 'r', 'n', 'i', 'n', 'g']
+        if chars.count < 8 {
+            return false
+        }
+
+        for i in 0..<7 {
+            if chars[i] != word[i] {
+                return false
+            }
+        }
+
+        if chars[7] == ':' {
+            return true
+        }
+
+        return chars.count >= 15 && chars[7] == '[' && TextScan.code(chars, 8) && chars[13] == ']' && chars[14] == ':'
+    }
+}

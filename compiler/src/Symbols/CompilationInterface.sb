@@ -1,0 +1,246 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Compilation.Interface.cs: a compilation that takes the
+// libraries' declarations — the standard library's — from their symbols
+// (LibrarySymbols, docs/05 §5.4) rather than from their files.
+//
+// The symbols answer as those declared from source do. What only a file
+// says is found when it is asked for: a symbol's declarations parse the
+// file (SymbolSource), getDeclaredSymbol gives its declarations their
+// symbols, and getFileScope resolves its imports — so a body, a default
+// argument or a constant's value of the library's is bound from its file as
+// it is in a compilation that declared it.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension Compilation {
+    /// Whether the library's declarations were taken from its interface.
+    public var isAgainstInterface: Bool => interfaceLibrary != none
+
+    /// Whether a file is one of the library's whose declarations were taken
+    /// from its interface.
+    public fn isFromInterface(_ tree: SourceFile) -> Bool {
+        guard let library = interfaceLibrary else {
+            return false
+        }
+
+        return library.contains(tree)
+    }
+
+    /// Whether a declaration was taken from the library's interface.
+    public fn isTakenFromInterface(_ symbol: Symbol) -> Bool {
+        guard let at = symbol.source else {
+            return false
+        }
+
+        return isFromInterface(at.tree)
+    }
+
+    /// The declarations of a file whose declarations were taken from the
+    /// interface — functions, types, fields and constants, as
+    /// getDeclaredSymbol gives them — in document order.
+    public fn interfaceDeclarations(_ tree: SourceFile) -> Symbol[>..] {
+        return interfaceLibrary?.declarationsOf(tree) ?? []
+    }
+
+    /// The accessors of a property or a subscript taken from the interface,
+    /// in document order, and whether each is a protocol's requirement.
+    public fn interfaceAccessors(_ owner: Symbol) -> (accessor: FunctionSymbol, isRequirement: Bool)[>..] {
+        var accessors: FunctionSymbol[>..] = []
+        if let field = owner as? FieldSymbol {
+            accessors = field.interfaceAccessors
+        } else if let subscriptFunction = owner as? FunctionSymbol {
+            accessors = subscriptFunction.interfaceAccessors
+        }
+
+        var found: (accessor: FunctionSymbol, isRequirement: Bool)[>..] = []
+        for accessor in accessors {
+            found.append((accessor: accessor, isRequirement: interfaceLibrary?.requirements.contains(accessor) ?? false))
+        }
+
+        return found
+    }
+
+    /// The declarations that are in no member list: the types array
+    /// extensions declare their members on, and every extension.
+    fn extensionRoots() -> Symbol[>..] {
+        var roots: Symbol[>..] = []
+        for carrier in arrayExtensions {
+            roots.append(carrier)
+        }
+
+        for pending in extensions {
+            if let ext = getDeclaredSymbol(pending.syntax.node) as? ExtensionSymbol {
+                roots.append(ext)
+            }
+        }
+
+        return roots
+    }
+
+    /// What a compilation keeps of the library it takes from an interface.
+    fn attachInterface(_ library: InterfaceLibrary) {
+        for derivation in library.derivations {
+            addDerivation(derivation)
+        }
+
+        for (initializer, inherited) in library.inheritedInitializers {
+            inheritedInits[initializer] = inherited
+        }
+
+        for carrier in library.carriers {
+            arrayExtensions.append(carrier)
+            if !carrier.baseTypes.isEmpty {
+                findArrayMembers(carrier)
+            }
+        }
+    }
+
+    fn declareInterfaceScope(_ tree: SourceFile, _ declared: ModuleSymbol) -> FileScope {
+        let scope = FileScope(tree, declared)
+        fileScopes[tree] = scope
+        if let unit = CompilationUnitSyntax.cast(tree.root) {
+            // Its tiers were checked as the library was compiled (S3239).
+            resolveImports(unit, scope, none)
+        }
+
+        return scope
+    }
+}
+
+/// The libraries a compilation takes from interfaces: their symbols, by the
+/// files they are declared in.
+final class InterfaceLibrary {
+    var libraries: (library: LibrarySymbols, table: Symbol[>..])[>..] = []
+    var declared: Dictionary<SourceFile, Symbol[>..]> = [:]
+    var recorded = Set<SourceFile>()
+    var moduleSet = Set<Symbol>()
+
+    var modules: ModuleSymbol[>..] = []
+
+    /// The types the library's array extensions declare their members on,
+    /// in order.
+    var carriers: NamedTypeSymbol[>..] = []
+
+    var derivations: Derivation[>..] = []
+
+    /// The initialisers its classes inherit.
+    var inheritedInitializers: (FunctionSymbol, InheritedInitializer)[>..] = []
+
+    /// The library's accessors that are protocols' requirements.
+    var requirements = Set<FunctionSymbol>()
+
+    /// The names its functions with an '@autoclosure' parameter are called by.
+    var autoclosureCallees: String[>..] = []
+
+    init() { }
+
+    /// The libraries' modules read: the standard library's first, then each
+    /// after those it names. None when one's bytes do not read.
+    static fn read(_ libraries: LibrarySymbols[>..]) -> InterfaceLibrary? {
+        let made = InterfaceLibrary()
+        for library in libraries {
+            do {
+                let (modules, table) = try library.readModules(made.modules)
+                made.modules.append(contentsOf: modules)
+                made.libraries.append((library: library, table: table))
+            } catch {
+                return none
+            }
+
+            for tree in library.trees {
+                made.declared[tree] = []
+            }
+        }
+
+        for unit in made.modules {
+            made.moduleSet.insert(unit)
+        }
+
+        return made
+    }
+
+    /// Puts the library's declarations in the compilation, once it has its
+    /// core types; false when the facts do not read.
+    fn attach(_ compilation: Compilation) -> Bool {
+        for (library, table) in libraries {
+            do {
+                try library.readFacts(compilation, table, self)
+            } catch {
+                return false
+            }
+        }
+
+        var trees: SourceFile[>..] = []
+        for (tree, _) in declared {
+            trees.append(tree)
+        }
+
+        for tree in trees {
+            var sorted = declared[tree] ?? []
+            if sorted.count > 1 {
+                sorted.sort(by: { a, b in a.source!.start < b.source!.start })
+                declared[tree] = sorted
+            }
+        }
+
+        compilation.attachInterface(self)
+        return true
+    }
+
+    /// A declaration of a file.
+    fn add(_ tree: SourceFile, _ symbol: Symbol) {
+        declared[tree, default: []].append(symbol)
+    }
+
+    fn contains(_ tree: SourceFile) -> Bool {
+        return declared[tree] != none
+    }
+
+    fn declarationsOf(_ tree: SourceFile) -> Symbol[>..] {
+        return declared[tree] ?? []
+    }
+
+    /// Whether a type is one of the library's.
+    fn declares(_ type: NamedTypeSymbol) -> Bool {
+        guard let unit = type.containingModule else {
+            return false
+        }
+
+        return moduleSet.contains(unit)
+    }
+
+    /// A file's scope, its imports resolved.
+    fn scopeOf(_ tree: SourceFile, _ compilation: Compilation) -> FileScope? {
+        if !contains(tree) {
+            return none
+        }
+
+        let name = tree.moduleName
+        for unit in modules {
+            if unit.name == name {
+                return compilation.declareInterfaceScope(tree, unit)
+            }
+        }
+
+        return none
+    }
+
+    /// Gives every declaration of the file a node is in its symbol, the
+    /// first time one of them is asked for; false when there is nothing to
+    /// record for it.
+    fn record(_ node: SyntaxNode, _ compilation: Compilation) -> Bool {
+        guard let tree = compilation.treeOf(node), contains(tree), !recorded.contains(tree) else {
+            return false
+        }
+
+        recorded.insert(tree)
+        for symbol in declared[tree] ?? [] {
+            compilation.recordDeclaration(symbol.declarations[0], symbol)
+        }
+
+        return true
+    }
+}

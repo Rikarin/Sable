@@ -1,0 +1,736 @@
+module Main
+
+// src/Sable.Driver/Bindgen.Macros.cs: the constants of a header's
+// '#define's — those written as a literal, and those clang works out, each
+// macro put in a declaration of its own in a probe that clang reads — and
+// of its 'static const' values. The C#'s regexes of a macro's body
+// (IntegerLiteral, StringLiterals, FloatLiteral, OtherName) are matched by
+// hand here; Define is Sable.Text's Regex, with lookahead.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+extension Bindgen {
+    /// '^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(?![\w(])((?:[^\n\\]|\\\r?\n|\\[^\n])*)', each line.
+    static var define: Regex => try! Regex(#"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(?![\w(])((?:[^\n\\]|\\\r?\n|\\[^\n])*)"#, options: [.Multiline, .Backtracking])
+
+    /// The object-like macros the sources define, in order: a function-like one is no constant.
+    static fn macros(_ sources: BindgenSource[>..]) -> Macro[>..] {
+        var macros: Macro[>..] = []
+        let define = Bindgen.define
+        for source in sources {
+            for found in define.allCaptures(in: source.text) {
+                let joined = (found[2].map { "\($0)" } ?? "").replacing("\\\r\n", with: " ").replacing("\\\n", with: " ")
+                let body = Bindgen.withoutComments(joined).trimmed()
+                if !body.isEmpty {
+                    macros.append(Macro(name: found[1].map { "\($0)" } ?? "", body: body))
+                }
+            }
+        }
+
+        return macros
+    }
+
+    /// C's text without its comments, those in a string or a character left as they are.
+    static fn withoutComments(_ text: String) -> String {
+        let bytes = text.utf8Bytes()
+        let n = bytes.count
+        let builder = TextBuilder()
+        var start = 0
+        var i = 0
+        while i < n {
+            let c = bytes[i]
+            if c == 0x22 || c == 0x27 {
+                var end = i + 1
+                while end < n && bytes[end] != c {
+                    end += bytes[end] == 0x5C ? 2 : 1
+                }
+
+                end = end.min(other: n - 1)
+                i = end + 1
+            } else if c == 0x2F && i + 1 < n && bytes[i + 1] == 0x2F {
+                builder.append(text.slice(from: start, to: i))
+                return builder.build()
+            } else if c == 0x2F && i + 1 < n && bytes[i + 1] == 0x2A {
+                builder.append(text.slice(from: start, to: i))
+                builder.append(" ")
+                guard let close = Bindgen.find(bytes, "*/", i + 2) else {
+                    return builder.build()
+                }
+
+                i = close + 2
+                start = i
+            } else {
+                i += 1
+            }
+        }
+
+        builder.append(text.slice(from: start, to: n))
+        return builder.build()
+    }
+
+    /// Where the text is in the bytes, from 'from' on.
+    static fn find(_ bytes: U8[>..], _ text: String, _ from: Int) -> Int? {
+        let wanted = text.utf8Bytes()
+        var at = from
+        while at + wanted.count <= bytes.count {
+            var same = true
+            for k in 0..<wanted.count {
+                if bytes[at + k] != wanted[k] {
+                    same = false
+                    break
+                }
+            }
+
+            if same {
+                return at
+            }
+
+            at += 1
+        }
+
+        return none
+    }
+
+    /// '^\(?(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\)?$': the literal, with its sign.
+    static fn integerLiteral(_ body: String) -> String? {
+        let b = body.utf8Bytes()
+        let n = b.count
+        var at = 0
+        if at < n && b[at] == 0x28 {
+            at += 1
+        }
+
+        let start = at
+        if at < n && b[at] == 0x2D {
+            at += 1
+        }
+
+        if at + 2 < n && b[at] == 0x30 && (b[at + 1] == 0x78 || b[at + 1] == 0x58) && Bindgen.isHex(b[at + 2]) {
+            at += 2
+            while at < n && Bindgen.isHex(b[at]) {
+                at += 1
+            }
+        } else if at < n && b[at] >= 0x30 && b[at] <= 0x39 {
+            while at < n && b[at] >= 0x30 && b[at] <= 0x39 {
+                at += 1
+            }
+        } else {
+            return none
+        }
+
+        let end = at
+        while at < n && (b[at] == 0x75 || b[at] == 0x55 || b[at] == 0x6C || b[at] == 0x4C) {
+            at += 1
+        }
+
+        if at < n && b[at] == 0x29 {
+            at += 1
+        }
+
+        return at == n ? body.slice(from: start, to: end) : none
+    }
+
+    static fn isHex(_ b: U8) -> Bool => (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+
+    /// The string literals, '"…"' each and white space after it, that the
+    /// body is ('^(?:"(?:[^"\\\n]|\\.)*"\s*)+$'): each literal's inside;
+    /// none where it is not only those.
+    static fn stringLiterals(_ body: String) -> String[>..]? {
+        let b = body.utf8Bytes()
+        let n = b.count
+        var literals: String[>..] = []
+        var at = 0
+        while at < n {
+            if b[at] != 0x22 {
+                return none
+            }
+
+            let start = at + 1
+            at += 1
+            while true {
+                if at >= n || b[at] == 0x0A {
+                    return none
+                }
+
+                if b[at] == 0x22 {
+                    break
+                }
+
+                if b[at] == 0x5C {
+                    if at + 1 >= n || b[at + 1] == 0x0A {
+                        return none
+                    }
+
+                    at = Bindgen.scalarEnd(body, at + 1)
+                    continue
+                }
+
+                at += 1
+            }
+
+            literals.append(body.slice(from: start, to: at))
+            at += 1
+            while at < n && Bindgen.isSpace(b[at]) {
+                at += 1
+            }
+        }
+
+        return literals.isEmpty ? none : literals
+    }
+
+    /// A macro's body that is a string, or several, as Sable writes it;
+    /// none for one that is not, or holds what Sable's cannot.
+    static fn sableString(_ body: String) -> String? {
+        guard let literals = Bindgen.stringLiterals(body) else {
+            return none
+        }
+
+        let text = TextBuilder()
+        text.append("\"")
+        for c in literals {
+            let b = c.utf8Bytes()
+            var i = 0
+            while i < b.count {
+                if b[i] != 0x5C {
+                    let end = Bindgen.scalarEnd(c, i)
+                    text.append(c.slice(from: i, to: end))
+                    i = end
+                    continue
+                }
+
+                i += 1
+                let escape = b[i]
+                if escape == 0x6E || escape == 0x74 || escape == 0x72 || escape == 0x5C || escape == 0x22 {
+                    text.append("\\")
+                    text.append(c.slice(from: i, to: i + 1))
+                    i += 1
+                } else if escape == 0x27 {
+                    text.append("'")
+                    i += 1
+                } else if escape == 0x78 || (escape >= 0x30 && escape <= 0x37) {
+                    // A byte of ASCII, '\x41' or '\101'; another is a byte of UTF-8 alone, which no String holds.
+                    var digits = 0
+                    var value = 0
+                    if escape == 0x78 {
+                        var at = i + 1
+                        while at < b.count && Bindgen.isHex(b[at]) {
+                            digits += 1
+                            at += 1
+                        }
+
+                        if digits == 0 {
+                            // .NET's int.Parse("-") throws: no binding.
+                            return none
+                        }
+
+                        // As an int's 32 bits are parsed: past them, too large.
+                        value = (try? Int.parse(c.slice(from: i + 1, to: at), radix: 16)) ?? 0x80
+                        if digits > 8 {
+                            value = 0x80
+                        }
+                    } else {
+                        var at = i
+                        while at < b.count && digits < 3 && b[at] >= 0x30 && b[at] <= 0x37 {
+                            value = value * 8 + (b[at] as Int - 0x30)
+                            digits += 1
+                            at += 1
+                        }
+                    }
+
+                    if value >= 0x80 {
+                        return none
+                    }
+
+                    text.append("\\u{\(Bindgen.upperHex(value))}")
+                    i += escape == 0x78 ? digits + 1 : digits
+                } else {
+                    return none
+                }
+            }
+        }
+
+        text.append("\"")
+        return text.build()
+    }
+
+    /// A number in hexadecimal, its letters capitals: .NET's 'X' format.
+    static fn upperHex(_ value: Int) -> String {
+        let digits = "0123456789ABCDEF"
+        if value == 0 {
+            return "0"
+        }
+
+        var v = value
+        var text = ""
+        while v > 0 {
+            let d = v % 16
+            text = digits.slice(from: d, to: d + 1) + text
+            v /= 16
+        }
+
+        return text
+    }
+
+    /// Whether a macro's body may be an expression, for clang to work out:
+    /// not a statement, an attribute, a storage class or what would end the
+    /// declaration it is put in.
+    static fn mayBeExpression(_ body: String) -> Bool {
+        if body.contains(character: ';') || body.contains(character: '{') || body.contains(character: '}') || body.contains(character: '#') || body.contains("__attribute__") || body.contains("__declspec") {
+            return false
+        }
+
+        var depth = 0
+        for b in body.utf8Bytes() {
+            depth += b == 0x28 || b == 0x5B ? 1 : b == 0x29 || b == 0x5D ? -1 : 0
+            if depth < 0 {
+                return false
+            }
+        }
+
+        // The first word, '^[A-Za-z_]\w*'.
+        let b = body.utf8Bytes()
+        var end = 0
+        if !b.isEmpty && ((b[0] >= 0x41 && b[0] <= 0x5A) || (b[0] >= 0x61 && b[0] <= 0x7A) || b[0] == 0x5F) {
+            end = 1
+            while end < b.count && Bindgen.isWord(b[end]) {
+                end += 1
+            }
+        }
+
+        let first = body.slice(from: 0, to: end)
+        let storage = ["extern", "static", "inline", "__inline", "__inline__", "typedef", "struct", "union", "enum", "const", "volatile", "register", "_Pragma", "__pragma", "__extension__", "_Noreturn", "_Alignas", "alignas", "_Static_assert", "static_assert"]
+        return depth == 0 && !storage.contains(first)
+    }
+
+    /// What clang makes of each macro that is neither a literal nor a
+    /// string: each is put in a declaration of its own, its type the
+    /// macro's, and in an enum, the halves of its bits; one that is no
+    /// constant has no value, and one that is no expression is not there.
+    static fn probe(_ names: String[>..], _ unit: String, _ given: String[>..]) -> [String: Probed] {
+        var probed: [String: Probed] = [:]
+        var candidates: String[>..] = []
+        var seen = Set<String>()
+        for name in names {
+            if seen.insert(name) {
+                candidates.append(name)
+            }
+        }
+
+        if candidates.isEmpty {
+            return probed
+        }
+
+        guard let directory = try? Temp.directory(startingWith: "sable-bindgen-") else {
+            return probed
+        }
+
+        defer {
+            _ = try? directory.remove()
+        }
+
+        let probe = TextBuilder()
+        probe.append("#include \"\(NativeBuild.fullPath(unit).replacing("\\", with: "/"))\"\n")
+        for i in 0..<candidates.count {
+            let name = candidates[i]
+            let floating = "_Generic((\(name)), float: (\(name)), double: (\(name)), long double: (\(name)), default: 0.0)"
+            probe.append("static __auto_type __sable_probe_\(i) = (\(name)); ")
+            probe.append("enum { __sable_probe_\(i)_h = (int)(((unsigned long long)(\(name))) >> 32), __sable_probe_\(i)_l = (int)(((unsigned long long)(\(name))) & 0xFFFFFFFFu), ")
+            probe.append("__sable_probe_\(i)_f = __builtin_isinf_sign(\(floating)) * 2 + __builtin_isnan(\(floating)) };\n")
+        }
+
+        let file = Path.join("\(directory.path)", "probe.c")
+        if (try? File.write(file, probe.build())) == none {
+            return probed
+        }
+
+        // Errors are expected: they are the macros that are no constants.
+        var arguments = given
+        arguments.append(contentsOf: ["-Xclang", "-ast-dump=json", "-Xclang", "-ast-dump-filter=__sable_probe_", "-fsyntax-only", "-ferror-limit=0", "-Wno-everything", file])
+        guard let (output, _, _) = try? Bindgen.clang(arguments) else {
+            return probed
+        }
+
+        var declarations: [String: ClangNode] = [:]
+        for node in ClangJson.parseAll(output) {
+            if let named = ClangJson.string(node, "name") {
+                declarations[named] = node
+            }
+        }
+
+        for i in 0..<candidates.count {
+            guard let declaration = declarations["__sable_probe_\(i)"], !ClangJson.has(declaration, "isInvalid"), let type = ClangJson.get(declaration, "type"), ClangJson.isObject(type) else {
+                continue
+            }
+
+            let qualType = ClangJson.string(type, "qualType")
+            if qualType == none || qualType == "__auto_type" {
+                continue
+            }
+
+            let high = declarations["__sable_probe_\(i)_h"].flatMap { Bindgen.firstValue($0) }
+            let low = declarations["__sable_probe_\(i)_l"].flatMap { Bindgen.firstValue($0) }
+            var bits: U64? = none
+            if let h = high, let l = low {
+                let hv = (try? Int.parse(h)) ?? 0
+                let lv = (try? Int.parse(l)) ?? 0
+                bits = (((hv unchecked as U32) as U64) << 32) | ((lv unchecked as U32) as U64)
+            }
+
+            var float = 0
+            if let f = declarations["__sable_probe_\(i)_f"].flatMap({ Bindgen.firstValue($0) }) {
+                float = (try? Int.parse(f)) ?? 0
+            }
+
+            probed[candidates[i]] = Probed(type: type, bits: bits, float: float)
+        }
+
+        return probed
+    }
+
+    /// '^\(?([A-Za-z_]\w*)\)?$': the name the body is.
+    static fn otherName(_ body: String) -> String? {
+        let b = body.utf8Bytes()
+        var start = 0
+        var end = b.count
+        if start < end && b[start] == 0x28 {
+            start += 1
+        }
+
+        if end > start && b[end - 1] == 0x29 {
+            end -= 1
+        }
+
+        if start >= end || !((b[start] >= 0x41 && b[start] <= 0x5A) || (b[start] >= 0x61 && b[start] <= 0x7A) || b[start] == 0x5F) {
+            return none
+        }
+
+        for k in start..<end {
+            if !Bindgen.isWord(b[k]) {
+                return none
+            }
+        }
+
+        return body.slice(from: start, to: end)
+    }
+
+    /// A macro that is a limit of a type, 'stdint.h''s, 'limits.h''s or
+    /// 'math.h''s ('UINT32_MAX', 'SIZE_MAX', 'NAN'): Sable's own of the
+    /// type, whose width each platform gives as C's does.
+    static fn limit(_ body: String) -> (String, String)? {
+        guard let name = Bindgen.otherName(body) else {
+            return none
+        }
+
+        let found: (String, String)? = match name {
+            case "INT8_MAX"                               => ("I8", "max")
+            case "INT8_MIN"                               => ("I8", "min")
+            case "UINT8_MAX"                              => ("U8", "max")
+            case "INT16_MAX"                              => ("I16", "max")
+            case "INT16_MIN"                              => ("I16", "min")
+            case "UINT16_MAX"                             => ("U16", "max")
+            case "INT32_MAX"                              => ("I32", "max")
+            case "INT32_MIN"                              => ("I32", "min")
+            case "UINT32_MAX"                             => ("U32", "max")
+            case "INT64_MAX"                              => ("I64", "max")
+            case "INT64_MIN"                              => ("I64", "min")
+            case "UINT64_MAX"                             => ("U64", "max")
+            case "SIZE_MAX", "UINTPTR_MAX"                => ("CSize", "max")
+            case "INTPTR_MAX", "PTRDIFF_MAX", "SSIZE_MAX" => ("CSignedSize", "max")
+            case "INTPTR_MIN", "PTRDIFF_MIN"              => ("CSignedSize", "min")
+            case "SCHAR_MAX"                              => ("CSignedChar", "max")
+            case "SCHAR_MIN"                              => ("CSignedChar", "min")
+            case "UCHAR_MAX"                              => ("CUnsignedChar", "max")
+            case "SHRT_MAX"                               => ("CShort", "max")
+            case "SHRT_MIN"                               => ("CShort", "min")
+            case "USHRT_MAX"                              => ("CUnsignedShort", "max")
+            case "INT_MAX"                                => ("CInt", "max")
+            case "INT_MIN"                                => ("CInt", "min")
+            case "UINT_MAX"                               => ("CUnsignedInt", "max")
+            case "LONG_MAX"                               => ("CLong", "max")
+            case "LONG_MIN"                               => ("CLong", "min")
+            case "ULONG_MAX"                              => ("CUnsignedLong", "max")
+            case "LLONG_MAX"                              => ("CLongLong", "max")
+            case "LLONG_MIN"                              => ("CLongLong", "min")
+            case "ULLONG_MAX"                             => ("CUnsignedLongLong", "max")
+            case "NAN"                                    => ("CFloat", "nan")
+            case "INFINITY", "HUGE_VALF"                  => ("CFloat", "infinity")
+            case "HUGE_VAL"                               => ("CDouble", "infinity")
+            case "FLT_MAX"                                => ("CFloat", "greatestFiniteMagnitude")
+            case "DBL_MAX"                                => ("CDouble", "greatestFiniteMagnitude")
+            default                                       => none
+        }
+
+        guard let (type, member) = found else {
+            return none
+        }
+
+        return (type, "\(type).\(member)")
+    }
+
+    /// '^\(?\s*(-?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?)[fFlL]?\s*\)?$': the number.
+    static fn floatLiteral(_ literal: String) -> String? {
+        let b = literal.utf8Bytes()
+        let n = b.count
+        let digit = { (at: Int) -> Bool in at < n && b[at] >= 0x30 && b[at] <= 0x39 }
+        var at = 0
+        if at < n && b[at] == 0x28 {
+            at += 1
+        }
+
+        while at < n && Bindgen.isSpace(b[at]) {
+            at += 1
+        }
+
+        let start = at
+        if at < n && b[at] == 0x2D {
+            at += 1
+        }
+
+        if digit(at) {
+            while digit(at) {
+                at += 1
+            }
+
+            if at < n && b[at] == 0x2E {
+                at += 1
+                while digit(at) {
+                    at += 1
+                }
+            }
+        } else if at < n && b[at] == 0x2E && digit(at + 1) {
+            at += 1
+            while digit(at) {
+                at += 1
+            }
+        } else {
+            return none
+        }
+
+        if at < n && (b[at] == 0x65 || b[at] == 0x45) {
+            var e = at + 1
+            if e < n && (b[e] == 0x2B || b[e] == 0x2D) {
+                e += 1
+            }
+
+            if digit(e) {
+                while digit(e) {
+                    e += 1
+                }
+
+                at = e
+            }
+        }
+
+        let end = at
+        if at < n && (b[at] == 0x66 || b[at] == 0x46 || b[at] == 0x6C || b[at] == 0x4C) {
+            at += 1
+        }
+
+        while at < n && Bindgen.isSpace(b[at]) {
+            at += 1
+        }
+
+        if at < n && b[at] == 0x29 {
+            at += 1
+        }
+
+        return at == n ? literal.slice(from: start, to: end) : none
+    }
+
+    /// A float's constant: NaN, an infinity, or the literal written as
+    /// Sable writes a float; none for another.
+    static fn floatConstant(_ type: String, _ kind: Int, _ literal: String?) -> String? {
+        if kind == 1 {
+            return "\(type).nan"
+        }
+
+        if kind == 2 || kind == -2 {
+            return "\(kind < 0 ? "-" : "")\(type).infinity"
+        }
+
+        guard let given = literal, let text = Bindgen.floatLiteral(given) else {
+            return none
+        }
+
+        // '1.f', '.5' and '1e5' are '1.0', '0.5' and '1.0e5'.
+        var mantissa = text
+        var power = ""
+        if let exponent = text.firstIndex(where: { $0 == 'e' || $0 == 'E' }) {
+            let e = exponent.utf8Offset
+            mantissa = text.slice(from: 0, to: e)
+            power = "e" + text.slice(from: e + 1, to: text.utf8Count)
+        }
+
+        let negative = mantissa.hasPrefix("-")
+        if negative {
+            mantissa = mantissa.slice(from: 1, to: mantissa.utf8Count)
+        }
+
+        if mantissa.hasPrefix(".") {
+            mantissa = "0" + mantissa
+        }
+
+        if !mantissa.contains(character: '.') {
+            mantissa += ".0"
+        } else if mantissa.hasSuffix(".") {
+            mantissa += "0"
+        }
+
+        return (negative ? "-" : "") + mantissa + power
+    }
+
+    /// A 'static const' value that is not a flag: a constant of its type,
+    /// as clang works its initialiser out; none, with why, for one Sable
+    /// has no constant of.
+    static fn staticConstant(_ node: ClangNode, _ probed: Probed?, _ context: BindgenContext, _ unbindable: [String: String]) -> ((String, String)?, String?) {
+        let mapped = Bindgen.mapSpelling(Bindgen.strip(Bindgen.qualType(node)), context, unbindable, 0)
+        guard let type = mapped.sable else {
+            return (none, "its type is \(mapped.reason ?? "")")
+        }
+
+        let scalar = Bindgen.scalar(type, context)
+        if scalar == "CFloat" || scalar == "CDouble" || scalar == "F32" || scalar == "F64" {
+            // The initialiser's literal, under the casts and the parentheses C puts around it.
+            let inner = ClangJson.objects(node, "inner")
+            var initialiser: ClangNode? = inner.isEmpty ? none : inner[inner.count - 1]
+            while let at = initialiser, ClangJson.kind(at) == "ImplicitCastExpr" || ClangJson.kind(at) == "ParenExpr" || ClangJson.kind(at) == "ConstantExpr" {
+                let next = ClangJson.objects(at, "inner")
+                initialiser = next.isEmpty ? none : next[0]
+            }
+
+            var literal: String? = none
+            if let at = initialiser, ClangJson.kind(at) == "FloatingLiteral" || ClangJson.kind(at) == "IntegerLiteral" {
+                literal = ClangJson.string(at, "value")
+            }
+
+            if let value = Bindgen.floatConstant(scalar, probed?.float ?? 0, literal) {
+                return ((type, value), none)
+            }
+
+            return (none, "its value is not a float's literal")
+        }
+
+        guard let given = probed, let bits = given.bits else {
+            return (none, Bindgen.isInteger(scalar) || scalar == "Bool" ? "its value is not a constant" : "its value is a '\(type)'")
+        }
+
+        let probedType = ClangJson.string(given.type, "desugaredQualType") ?? ClangJson.string(given.type, "qualType") ?? ""
+        let signed = Bindgen.signed(Bindgen.strip(probedType)) ?? false
+        let number = signed ? "\(bits unchecked as Int)" : "\(bits)"
+        if scalar == "Bool" {
+            return ((type, bits != 0 ? "true" : "false"), none)
+        }
+
+        if Bindgen.isInteger(scalar) {
+            return ((type, number), none)
+        }
+
+        if context.kinds[type] == .Enum {
+            return ((type, "\(type)(rawValue: \(number))"), none)
+        }
+
+        return (none, "its value is a '\(type)'")
+    }
+
+    /// C's integer types, as clang spells them: whether each is signed.
+    static fn signed(_ spelled: String) -> Bool? {
+        if spelled == "char" || spelled == "signed char" || spelled == "short" || spelled == "int" || spelled == "long" || spelled == "long long" {
+            return true
+        }
+
+        if spelled == "unsigned char" || spelled == "unsigned short" || spelled == "unsigned int" || spelled == "unsigned long" || spelled == "unsigned long long" || spelled == "_Bool" || spelled == "bool" {
+            return false
+        }
+
+        return spelled.hasPrefix("enum ") ? true : none
+    }
+
+    /// Sable's integers that C's are, as 'map' gives them.
+    static fn isInteger(_ sable: String) -> Bool {
+        return ["I8", "U8", "I16", "U16", "I32", "U32", "I64", "U64", "Int", "UInt", "CChar", "CSignedChar", "CUnsignedChar", "CShort", "CUnsignedShort", "CInt", "CUnsignedInt", "CLong", "CUnsignedLong", "CLongLong", "CUnsignedLongLong", "CSize", "CSignedSize", "CWChar"].contains(sable)
+    }
+
+    /// The constant of a macro clang worked out: its Sable type and value;
+    /// a reason where it is a constant Sable cannot have; neither where it
+    /// is no constant at all (a function, a type, a variable).
+    static fn macroConstant(_ probed: Probed, _ body: String, _ context: BindgenContext, _ unbindable: [String: String]) -> ((String, String)?, String?) {
+        let named = Bindgen.strip(ClangJson.string(probed.type, "qualType") ?? "")
+        let spelled = Bindgen.strip(ClangJson.string(probed.type, "desugaredQualType") ?? named)
+
+        // A pointer, of a cast ('EGL_CAST(EGLDisplay, 0)'): null, or the address, of the type cast to.
+        if spelled.hasSuffix("*") || spelled.contains("(*") {
+            guard let address = probed.bits else {
+                return (none, none) // a function's other name, or a variable's address
+            }
+
+            let pointer = Bindgen.mapSpelling(named, context, unbindable, 0)
+            let value = "\(address unchecked as Int)"
+            guard let type = pointer.sable else {
+                return (none, "its type is \(pointer.reason ?? "")")
+            }
+
+            let namedPointer = context.named[named]?.pointer ?? false
+            if address == 0 && (type.hasPrefix("RawPtr<") || type.hasPrefix("CFunction<") || context.kinds[type] == .Handle || namedPointer) {
+                return ((type, "\(type).null"), none)
+            }
+
+            if type.hasPrefix("RawPtr<") {
+                return ((type, "\(type)(address: \(value))"), none)
+            }
+
+            if namedPointer && context.kinds[type] == .Handle && context.interfaces[named] == none {
+                return ((type, "\(type)(raw: RawPtr<Opaque>(address: \(value)))"), none)
+            }
+
+            return (none, "it is the address \(value) as a '\(named)'")
+        }
+
+        // A float: NaN, an infinity, or the literal the macro is.
+        if spelled == "float" || spelled == "double" {
+            let type = spelled == "float" ? "CFloat" : "CDouble"
+            if let value = Bindgen.floatConstant(type, probed.float, body) {
+                return ((type, value), none)
+            }
+
+            return (none, "its value is a '\(spelled)' that is not a literal")
+        }
+
+        guard let signed = Bindgen.signed(spelled) else {
+            if spelled.contains(character: '(') {
+                return (none, none) // a function
+            }
+
+            return (none, "its value is \(spelled.hasSuffix("]") ? "an array" : "a '\(spelled)'")")
+        }
+
+        guard let bits = probed.bits else {
+            return (none, "its value is not a constant")
+        }
+
+        // Of a cast to a type the header names ('EGL_CAST(EGLint, -1)'): of that type.
+        let number = signed ? "\(bits unchecked as Int)" : "\(bits)"
+        if named != spelled, let typed = Bindgen.mapSpelling(named, context, unbindable, 0).sable {
+            if Bindgen.isInteger(Bindgen.scalar(typed, context)) {
+                return ((typed, number), none)
+            }
+
+            if context.kinds[typed] == .Enum {
+                return ((typed, "\(typed)(rawValue: \(number))"), none)
+            }
+        }
+
+        // An integer is Int, as a literal's is, where it fits; past that, unsigned long long's own type.
+        if signed || bits <= (Int.max as U64) {
+            return (("Int", "\(bits unchecked as Int)"), none)
+        }
+
+        if spelled == "unsigned long long" {
+            return (("CUnsignedLongLong", "\(bits)"), none)
+        }
+
+        return (none, "its value, \(bits), is past Int's, and '\(spelled)' is as wide as each platform makes it")
+    }
+}

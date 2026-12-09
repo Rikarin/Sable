@@ -1,0 +1,120 @@
+module Main
+
+// src/Sable.Driver/DocExamples.cs: 'sable test --doc' (spec/SYNTAX.md §25),
+// the fenced 'sable' blocks of doc comments, each made into a '@test'
+// function of the module whose file it is in, on the lines it was written
+// on, so that an error in an example points where the example is. Which
+// blocks are examples is DocExampleBlocks's to say.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Text
+
+struct DocExamples {
+    /// A file of examples for each one the files' doc comments hold. The
+    /// examples of a module's files are numbered together, per name
+    /// documented: 'doc_parse_1', 'doc_parse_2'. DocExamples.Extract.
+    static fn extract(_ trees: SourceFile[>..]) -> SourceFile[>..] {
+        var counts: Dictionary<String, Int> = [:]
+        var files: SourceFile[>..] = []
+        for tree in trees {
+            files.append(contentsOf: DocExamples.extract(tree, &counts))
+        }
+
+        return files
+    }
+
+    static fn extract(_ tree: SourceFile, _ counts: inout Dictionary<String, Int>) -> SourceFile[>..] {
+        guard let unit = CompilationUnitSyntax.cast(tree.root), let declared = unit.moduleName else {
+            return []
+        }
+
+        var lines: String[>..] = []
+        for line in tree.text.split("\n", maxSplits: Int.max, omittingEmpty: false) {
+            lines.append(String(line))
+        }
+
+        // On one line, so that the example's code can start on the line it
+        // was written on.
+        var imports: String[>..] = []
+        var importsTesting = false
+        for importing in unit.imports {
+            imports.append(importing.node.text.trimmed())
+            if importing.name.node.text.trimmed() == "Sable.Testing" {
+                importsTesting = true
+            }
+        }
+
+        if !importsTesting {
+            imports.append("import Sable.Testing")
+        }
+
+        let moduleName = declared.name.node.text.trimmed()
+        let header = "module \(moduleName) \(imports.joined(separator: " "))"
+        var files: SourceFile[>..] = []
+        var i = 0
+        while i < lines.count {
+            if !DocExampleBlocks.isDocLine(lines[i]) {
+                i += 1
+                continue
+            }
+
+            // A run of doc comment lines, and what it documents: the first
+            // line after it that is not an attribute.
+            let start = i
+            while i < lines.count && DocExampleBlocks.isDocLine(lines[i]) {
+                i += 1
+            }
+
+            let end = i
+            var documented = "file"
+            var j = end
+            while j < lines.count {
+                let text = lines[j].trimmed()
+                if text.isEmpty || text.hasPrefix("@") {
+                    j += 1
+                    continue
+                }
+
+                documented = "item"
+                if let found = DocExamples.declaredName.captures(in: text), let name = found["name"] {
+                    documented = String(name)
+                }
+
+                break
+            }
+
+            for (line, code) in DocExampleBlocks.within(lines, start, end) {
+                let key = "\(moduleName)\n\(documented)"
+                let n = (counts[key] ?? 0) + 1
+                counts[key] = n
+                let name = "doc_\(documented)_\(n)"
+
+                // The '@test fn' line just above the code, which then starts
+                // on the line it was written on.
+                let text = TextBuilder()
+                text.append(header)
+                var at = 1
+                while at < line - 1 {
+                    text.append("\n")
+                    at += 1
+                }
+
+                text.append(line > 2 ? "" : " ")
+                text.append("@test fn \(name)")
+                text.append(DocExamples.awaits.isMatch(code) ? "() async {\n" : "() {\n")
+                text.append(code)
+                text.append("}\n")
+                files.append(SourceFile(tree.path, ParsedFile.parse(text.build(), tree.options), packageName: tree.packageName, workspace: tree.workspace))
+            }
+        }
+
+        return files
+    }
+
+    static var declaredName: Regex => try! Regex(#"\b(fn|struct|class|union|enum|protocol|actor|extension|var|let|const|init|operator)\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)"#)
+
+    /// An example that awaits runs as an async test.
+    static var awaits: Regex => try! Regex(#"\bawait\b"#)
+}

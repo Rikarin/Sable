@@ -1,0 +1,804 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/MemberSymbols.cs: modules, functions, parameters,
+// fields, aliases and the cases of unions and enums.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// A symbol whose type is resolved the first time it is asked for, so that
+/// one declaration can be asked about without binding the whole program.
+public abstract class TypedSymbol: Symbol {
+    var resolved: TypeSymbol? = none
+
+    /// Binds the type when it is first read.
+    public var typeResolver: (() -> TypeSymbol)? = none
+
+    override init(_ declaration: SyntaxNode? = none) {
+        super.init(declaration)
+    }
+
+    public var type: TypeSymbol {
+        get {
+            if let known = resolved {
+                return known
+            }
+
+            let bound = typeResolver.map { $0() } ?? ErrorTypeSymbol.instance
+            resolved = bound
+            // Bound once: what it captured goes with it.
+            typeResolver = none
+            return bound
+        }
+    }
+}
+
+/// A module: the unit of declaration scope, spanning its files.
+public final class ModuleSymbol: Symbol {
+    let moduleName: String
+    var memberList: Symbol[>..] = []
+
+    /// Members by name, built on demand and kept up to date as members are
+    /// added: every name lookup asks it.
+    var byName: Dictionary<String, Symbol[>..]>? = none
+
+    /// Modules this one imports, in declaration order.
+    public var imports: ModuleSymbol[>..] = []
+
+    public init(_ name: String) {
+        moduleName = name
+        super.init(none)
+    }
+
+    public override var kind: SymbolKind => .Module
+
+    public override var name: String => moduleName
+
+    public override var declaredAccessibility: Accessibility => .Public
+
+    public var members: Symbol[>..] => memberList
+
+    public fn addMember(_ member: Symbol) {
+        memberList.append(member)
+        if byName != none {
+            byName![member.name, default: []].append(member)
+        }
+    }
+
+    public fn members(named name: String) -> Symbol[>..] {
+        if byName == none {
+            byName = ModuleSymbol.index(memberList)
+        }
+
+        return byName![name] ?? []
+    }
+
+    static fn index(_ members: Symbol[>..]) -> Dictionary<String, Symbol[>..]> {
+        var index: Dictionary<String, Symbol[>..]> = [:]
+        for member in members {
+            index[member.name, default: []].append(member)
+        }
+
+        return index
+    }
+
+    public fn type(named name: String) -> NamedTypeSymbol? {
+        for member in members(named: name) {
+            if let type = member as? NamedTypeSymbol {
+                return type
+            }
+        }
+
+        return none
+    }
+
+    public override var qualifiedName: String => moduleName
+}
+
+/// Where an 'operator' member sits relative to its operand.
+public enum OperatorFixity: U8 {
+    Infix
+    Prefix
+    Postfix
+}
+
+public enum FunctionKind: U8 {
+    Ordinary
+    Initializer
+    Deinitializer
+    Operator
+    Subscript
+    Accessor
+}
+
+/// A function, method, initialiser, accessor or operator.
+public final class FunctionSymbol: Symbol {
+    let functionName: String
+    unowned let container: Symbol
+    let accessibility: Accessibility
+
+    public let functionKind: FunctionKind
+
+    public var typeParameters: TypeParameterSymbol[>..] = []
+    public var parameters: ParameterSymbol[>..] = []
+
+    public var isStatic: Bool = false
+    public var isAsync: Bool = false
+    public var isMutating: Bool = false
+
+    /// True for a 'mutating' member that a closure inside changes 'self'
+    /// from: for the call, self lives in a box the closures share, written
+    /// back to the caller's value as the call ends.
+    public var selfChangedInClosure: Bool = false
+
+    /// True for a closure that cannot outlive the member it is written in:
+    /// neither it nor any closure around it escapes. Only such a one shares
+    /// the member's self; any other holds a copy of it.
+    public var isContainedClosure: Bool = false
+
+    /// '@polymorphic' (docs/03 §3.4): compiled once, each type parameter a
+    /// box with its witness table.
+    public var isPolymorphic: Bool = false
+    public var isOverride: Bool = false
+    public var isOpen: Bool = false
+
+    /// 'final': no subclass may override it.
+    public var isFinal: Bool = false
+
+    /// 'const fn': it may run in the compiler.
+    public var isConst: Bool = false
+
+    /// 'unsafe fn': callable only inside 'unsafe'.
+    public var isUnsafe: Bool = false
+
+    /// '@extern("c", "name")': the C function this declares.
+    public var foreignName: String? = none
+
+    /// '@export("c", "name")': the name C calls this function by.
+    public var exportName: String? = none
+
+    /// Declared 'rethrows'.
+    public var isRethrows: Bool = false
+
+    var rethrownAlsoKnown: TypeSymbol? = none
+
+    /// Binds 'rethrownAlso' when it is first read; none once it has.
+    public var rethrownAlsoResolver: (() -> TypeSymbol?)? = none
+
+    /// The 'where A == B' requirements on this function's parameters.
+    public var sameTypeRequirements: SameTypeRequirement[>..] = []
+
+    /// The 'where C.Item: P' requirements on associated types.
+    public var conformanceRequirements: ConformanceRequirement[>..] = []
+
+    /// Types and aliases declared inside the body, visible from anywhere in it.
+    public var localTypes: Symbol[>..] = []
+
+    /// For an 'operator' member, where it sits relative to its operand.
+    public var fixity: OperatorFixity = .Infix
+
+    /// True when the declaration has no body, as in a protocol.
+    public var isAbstract: Bool = false
+
+    /// The SIL builtin a Sable.Core '@builtin("name")' declaration lowers to.
+    public var builtin: String? = none
+
+    /// For a subscript read from a library's interface, its accessors,
+    /// which its file's model gives as its own (InterfaceAccessors).
+    public var interfaceAccessors: FunctionSymbol[>..] = []
+
+    var hasSetterKnown: Bool? = none
+    var isExpressionBodiedKnown: Bool? = none
+    var hasBodyKnown: Bool? = none
+
+    var explicitProtocolKnown: TypeSymbol? = none
+
+    /// Binds 'explicitProtocol' when it is first read; none once it has.
+    public var explicitProtocolResolver: (() -> TypeSymbol?)? = none
+
+    var returnTypeKnown: TypeSymbol? = none
+
+    /// Binds the result type when it is first read.
+    public var returnTypeResolver: (() -> TypeSymbol)? = none
+
+    /// The concrete type a 'some P' result hides: what the body's returns
+    /// give, recorded as they are bound.
+    public var hiddenResultType: TypeSymbol? = none
+
+    var isGeneratorKnown: Bool? = none
+
+    /// True for a declared function whose body yields: its call runs
+    /// nothing, so neither waits nor throws.
+    public var isGenerator: Bool {
+        get {
+            if let known = isGeneratorKnown {
+                return known
+            }
+
+            let yields = Generators.yields(function: self)
+            isGeneratorKnown = yields
+            return yields
+        }
+        set {
+            isGeneratorKnown = newValue
+        }
+    }
+
+    var thrownTypeKnown: TypeSymbol? = none
+    var thrownResolved: Bool = false
+    var opaqueTypeParametersKnown: TypeParameterSymbol[>..]? = none
+
+    /// Binds the thrown type when it is first read.
+    public var thrownTypeResolver: (() -> TypeSymbol?)? = none
+
+    public init(_ name: String, _ container: Symbol, _ declaration: SyntaxNode?, _ accessibility: Accessibility, _ functionKind: FunctionKind) {
+        functionName = name
+        self.container = container
+        self.accessibility = accessibility
+        self.functionKind = functionKind
+        super.init(declaration)
+    }
+
+    /// A static function of no parameters that no source declares.
+    public static fn synthesized(_ name: String, _ container: Symbol) -> FunctionSymbol {
+        let function = FunctionSymbol(name, container, none, .Private, .Ordinary)
+        function.isStatic = true
+        return function
+    }
+
+    /// A closure of one parameter that no source declares: what the
+    /// compiler lowers code of its own as, given a value.
+    public static fn synthesizedClosure(_ container: Symbol, _ parameter: String, _ parameterType: TypeSymbol, _ modifier: ParameterModifier, _ returnType: TypeSymbol) -> FunctionSymbol {
+        let function = FunctionSymbol("", container, none, .Private, .Ordinary)
+        function.returnTypeResolver = { returnType }
+        function.parameters = [ParameterSymbol.synthetic(parameter, function, parameterType, modifier)]
+        return function
+    }
+
+    public override var kind: SymbolKind => .Function
+
+    public override var name: String => functionName
+
+    public override var containingSymbol: Symbol? => container
+
+    public override var declaredAccessibility: Accessibility => accessibility
+
+    /// For 'rethrows(E)', E: what it throws of its own besides what its
+    /// closures do. None for plain 'rethrows'.
+    public var rethrownAlso: TypeSymbol? {
+        get {
+            if let resolve = rethrownAlsoResolver {
+                rethrownAlsoResolver = none
+                rethrownAlsoKnown = resolve()
+            }
+
+            return rethrownAlsoKnown
+        }
+    }
+
+    /// For a subscript, whether it declares a 'set'.
+    public var hasSetter: Bool {
+        get {
+            if let known = hasSetterKnown {
+                return known
+            }
+
+            guard let first = declarations.first, let declared = SubscriptDeclarationSyntax.cast(first), let accessors = declared.accessors else {
+                return false
+            }
+
+            for accessor in accessors.accessors {
+                if accessor.keyword.kind == SableKind.SetKeyword.raw {
+                    return true
+                }
+            }
+
+            return false
+        }
+        set {
+            hasSetterKnown = newValue
+        }
+    }
+
+    /// For a subscript, whether it is written '=> e': its own getter.
+    public var isExpressionBodied: Bool {
+        get {
+            if let known = isExpressionBodiedKnown {
+                return known
+            }
+
+            guard let first = declarations.first, let declared = SubscriptDeclarationSyntax.cast(first) else {
+                return false
+            }
+
+            return declared.expressionBody != none
+        }
+        set {
+            isExpressionBodiedKnown = newValue
+        }
+    }
+
+    /// Whether the declaration has a body written for it: a block or '=> e';
+    /// a deinitialiser always does.
+    public var hasBody: Bool {
+        get {
+            if let known = hasBodyKnown {
+                return known
+            }
+
+            return isDeclared && FunctionSymbol.hasBody(in: declarations[0])
+        }
+        set {
+            hasBodyKnown = newValue
+        }
+    }
+
+    /// Whether a function's declaration has a body.
+    public static fn hasBody(in declaration: SyntaxNode) -> Bool {
+        if let function = FunctionDeclarationSyntax.cast(declaration) {
+            return function.body != none || function.expressionBody != none
+        }
+
+        if let initializer = InitDeclarationSyntax.cast(declaration) {
+            return initializer.body != none
+        }
+
+        if DeinitDeclarationSyntax.cast(declaration) != none {
+            return true
+        }
+
+        if let op = OperatorDeclarationSyntax.cast(declaration) {
+            return op.body != none || op.expressionBody != none
+        }
+
+        if let accessor = AccessorSyntax.cast(declaration) {
+            return accessor.body != none || accessor.expressionBody != none
+        }
+
+        return false
+    }
+
+    /// The protocol named before the function's name in an explicit
+    /// implementation, 'fn Drawable.render()'. None for an ordinary function.
+    public var explicitProtocol: TypeSymbol? {
+        get {
+            if let resolve = explicitProtocolResolver {
+                explicitProtocolKnown = resolve()
+                explicitProtocolResolver = none
+            }
+
+            return explicitProtocolKnown
+        }
+    }
+
+    public var returnType: TypeSymbol {
+        get {
+            if let known = returnTypeKnown {
+                return known
+            }
+
+            let bound = returnTypeResolver.map { $0() } ?? ErrorTypeSymbol.instance
+            returnTypeKnown = bound
+            returnTypeResolver = none
+            return bound
+        }
+    }
+
+    /// The declared error type, or none when the function cannot throw.
+    public var thrownType: TypeSymbol? {
+        get {
+            if thrownResolved {
+                return thrownTypeKnown
+            }
+
+            thrownTypeKnown = thrownTypeResolver.flatMap { $0() }
+            thrownResolved = true
+            thrownTypeResolver = none
+            return thrownTypeKnown
+        }
+    }
+
+    /// A parameter of type 'some P' is an anonymous generic parameter
+    /// (docs/03 §3.1): the type parameter standing for each distinct one,
+    /// which a call binds to its argument's type, so the function is
+    /// monomorphised — and a generator's sequence made generic — as a
+    /// generic one is. Two 'some P' of the same P are one type, so they
+    /// share one parameter. Each says what it stands for in
+    /// 'TypeParameterSymbol.opaqueParameter'.
+    public var opaqueTypeParameters: TypeParameterSymbol[>..] {
+        get {
+            if let known = opaqueTypeParametersKnown {
+                return known
+            }
+
+            var opaques: OpaqueTypeSymbol[>..] = []
+            for parameter in parameters {
+                if let opaque = parameter.type as? OpaqueTypeSymbol, opaque.origin == none {
+                    var seen = false
+                    for other in opaques {
+                        if other.equals(opaque) {
+                            seen = true
+                            break
+                        }
+                    }
+
+                    if !seen {
+                        opaques.append(opaque)
+                    }
+                }
+            }
+
+            var made: TypeParameterSymbol[>..] = []
+            for i in 0..<opaques.count {
+                let standing = TypeParameterSymbol(opaques[i].toDisplayString(), self, none, -1 - i)
+                standing.opaqueParameter = opaques[i]
+                made.append(standing)
+            }
+
+            opaqueTypeParametersKnown = made
+            return made
+        }
+    }
+}
+
+public enum ParameterModifier: U8 {
+    None
+    InOut
+    Out
+    Consuming
+    In
+}
+
+public final class ParameterSymbol: TypedSymbol {
+    let parameterName: String
+    unowned let container: Symbol
+
+    /// The external label, when it differs from the name.
+    public let label: String?
+
+    public let ordinal: Int
+
+    public var hasDefaultValue: Bool = false
+    public var isVariadic: Bool = false
+
+    /// Taken by a reference to the caller's value, 'x: T&'.
+    /// The caller's storage: 'inout', 'out', or a 'T&'.
+    public var isCallersStorage: Bool => modifier == .InOut || modifier == .Out || isByReference
+
+    public var isByReference: Bool {
+        get {
+            guard let reference = type as? ReferenceTypeSymbol else {
+                return false
+            }
+
+            return reference.relativeWidth == none
+        }
+    }
+
+    public var modifier: ParameterModifier = .None
+
+    /// '@escaping': a closure passed here may outlive the call.
+    public var isEscaping: Bool = false
+
+    /// '@autoclosure': its argument is written as the closure's result.
+    public var isAutoclosure: Bool = false
+
+    /// '@Sendable': a closure passed here runs alongside the caller.
+    public var isSendable: Bool = false
+
+    public init(_ name: String, _ label: String?, _ container: Symbol, _ declaration: SyntaxNode?, _ ordinal: Int) {
+        parameterName = name
+        self.label = label
+        self.container = container
+        self.ordinal = ordinal
+        super.init(declaration)
+    }
+
+    /// A parameter no source declares, of a given type.
+    public static fn synthetic(_ name: String, _ container: Symbol, _ type: TypeSymbol, _ modifier: ParameterModifier = .None) -> ParameterSymbol {
+        let parameter = ParameterSymbol(name, none, container, none, 0)
+        parameter.typeResolver = { type }
+        parameter.modifier = modifier
+        return parameter
+    }
+
+    public override var kind: SymbolKind => .Parameter
+
+    public override var name: String => parameterName
+
+    public override var containingSymbol: Symbol? => container
+}
+
+/// How a stored reference holds its object.
+public enum ReferenceKind: U8 {
+    /// It keeps the object alive.
+    Strong
+
+    /// 'weak': it does not, and reads as none once the object is gone.
+    Weak
+
+    /// 'unowned': it does not, and reading it once the object is gone traps.
+    Unowned
+
+    /// 'unowned(unsafe)': nothing is counted or checked.
+    UnownedUnsafe
+}
+
+/// A stored or computed member, or a module-level binding.
+public final class FieldSymbol: TypedSymbol {
+    let fieldName: String
+    unowned let container: Symbol
+    let accessibility: Accessibility
+
+    /// True for 'var'; false for 'let' and the terse form.
+    public let isMutable: Bool
+
+    /// A 'const'.
+    public var isConstant: Bool = false
+
+    /// Works out a constant's value when it is first asked for.
+    public var valueResolver: (() -> I128?)? = none
+
+    /// A property whose read may suspend: 'task.value'.
+    public var isAsyncGetter: Bool = false
+
+    /// 'private(set)' and the like: who may write it, when narrower than who
+    /// may read it.
+    public var setterAccessibility: Accessibility? = none
+
+    public var isStatic: Bool = false
+    public var isLazy: Bool = false
+
+    /// '@immortal static let'.
+    public var isImmortal: Bool = false
+
+    /// 'override var'.
+    public var isOverride: Bool = false
+
+    /// 'final'.
+    public var isFinal: Bool = false
+
+    /// How a field of a class type holds its object.
+    public var referenceKind: ReferenceKind = .Strong
+
+    /// '@export("name")' on a module's variable.
+    public var exportName: String? = none
+
+    /// True when the member has accessors rather than storage.
+    public var isComputed: Bool = false
+
+    /// A property whose accessors say 'field': its storage.
+    public var backingField: FieldSymbol? = none
+
+    /// The concrete type a computed property's 'some P' hides.
+    public var hiddenType: TypeSymbol? = none
+
+    /// For a backing field, the property it is the storage of.
+    public var backedProperty: FieldSymbol? = none
+
+    /// True when a computed member declares a 'set'.
+    public var hasSetter: Bool = false
+
+    /// True for a protocol requirement.
+    public var isAbstract: Bool = false
+
+    /// For a computed property Sable.Core declares '@builtin("name")'.
+    public var builtin: String? = none
+
+    public var hasInitializer: Bool = false
+
+    /// A constant read from a unit's interface, which has no syntax: the
+    /// whole number it says it is, if it is one (KnownValue).
+    public var knownValue: I64? = none
+
+    /// A constant read from a library's interface that is a literal: it is
+    /// not computed (IsKnownLiteral).
+    public var isKnownLiteral: Bool = false
+
+    /// For a property read from a library's interface, its accessors, which
+    /// its file's model gives as its own (InterfaceAccessors).
+    public var interfaceAccessors: FunctionSymbol[>..] = []
+
+    public init(_ name: String, _ container: Symbol, _ declaration: SyntaxNode?, _ accessibility: Accessibility, _ isMutable: Bool) {
+        fieldName = name
+        self.container = container
+        self.accessibility = accessibility
+        self.isMutable = isMutable
+        super.init(declaration)
+    }
+
+    public override var kind: SymbolKind => .Field
+
+    public override var name: String => fieldName
+
+    public override var containingSymbol: Symbol? => container
+
+    public override var declaredAccessibility: Accessibility => accessibility
+
+    /// A constant's value when it is a whole number known while types are
+    /// read, else none.
+    public var integerValue: I64? {
+        get {
+            if let known = knownValue {
+                return known
+            }
+
+            guard let resolve = valueResolver, let value = resolve() else {
+                return none
+            }
+
+            return value >= I128(I64.min) && value <= I128(I64.max) ? I64(value) : none
+        }
+    }
+
+    /// What it is called where a person reads it: a backing field by its
+    /// property's name.
+    public var displayName: String => backedProperty?.name ?? name
+}
+
+/// A name introduced by 'alias'.
+public final class AliasSymbol: TypedSymbol {
+    let aliasName: String
+    unowned let container: Symbol
+    let accessibility: Accessibility
+
+    public var typeParameters: TypeParameterSymbol[>..] = []
+
+    public init(_ name: String, _ container: Symbol, _ declaration: SyntaxNode?, _ accessibility: Accessibility) {
+        aliasName = name
+        self.container = container
+        self.accessibility = accessibility
+        super.init(declaration)
+    }
+
+    public override var kind: SymbolKind => .Alias
+
+    public override var name: String => aliasName
+
+    public override var containingSymbol: Symbol? => container
+
+    public override var declaredAccessibility: Accessibility => accessibility
+
+    /// The type this name stands for.
+    public var aliasedType: TypeSymbol => type
+}
+
+/// One case of a 'union', with its payload fields.
+public final class UnionCaseSymbol: Symbol {
+    let caseName: String
+    unowned let container: NamedTypeSymbol
+
+    public var payload: ParameterSymbol[>..] = []
+
+    public init(_ name: String, _ container: NamedTypeSymbol, _ declaration: SyntaxNode?) {
+        caseName = name
+        self.container = container
+        super.init(declaration)
+    }
+
+    public override var kind: SymbolKind => .UnionCase
+
+    public override var name: String => caseName
+
+    public override var containingSymbol: Symbol? => container
+
+    public override var declaredAccessibility: Accessibility => container.declaredAccessibility
+
+    public var hasPayload: Bool => !payload.isEmpty
+}
+
+/// One case of an 'enum'.
+public final class EnumCaseSymbol: Symbol {
+    let caseName: String
+    unowned let container: NamedTypeSymbol
+
+    /// True when the case declared an explicit value.
+    public var hasExplicitValue: Bool = false
+
+    /// The integer the case is: the one it writes, or the one it follows on to.
+    public var rawValue: I64 = 0
+
+    public init(_ name: String, _ container: NamedTypeSymbol, _ declaration: SyntaxNode?) {
+        caseName = name
+        self.container = container
+        super.init(declaration)
+    }
+
+    public override var kind: SymbolKind => .EnumCase
+
+    public override var name: String => caseName
+
+    public override var containingSymbol: Symbol? => container
+
+    public override var declaredAccessibility: Accessibility => container.declaredAccessibility
+}
+
+/// A local binding introduced by a statement.
+public final class LocalSymbol: TypedSymbol {
+    let localName: String
+    unowned let container: Symbol
+
+    public let isMutable: Bool
+
+    /// 'async let': its value comes from a child task.
+    public var isAsyncLet: Bool = false
+
+    /// For an 'async let' whose child may throw, what it throws: reading it tries.
+    public var asyncLetThrownType: TypeSymbol? = none
+
+    /// A reference that may be written through: one a local was given from
+    /// '&x', a 'mutating' member's result, or a region's allocation.
+    public var isWritableReference: Bool = false
+
+    /// The concrete type a 'let s: some P = …' hides.
+    public var hiddenType: TypeSymbol? = none
+
+    public init(_ name: String, _ container: Symbol, _ declaration: SyntaxNode?, _ isMutable: Bool) {
+        localName = name
+        self.container = container
+        self.isMutable = isMutable
+        super.init(declaration)
+    }
+
+    public override var kind: SymbolKind => .Local
+
+    public override var name: String => localName
+
+    public override var containingSymbol: Symbol? => container
+
+    /// A local the compiler makes, of a known type: one a lowering binds a
+    /// value to.
+    public static fn synthesised(_ name: String, _ container: Symbol, _ type: TypeSymbol) -> LocalSymbol {
+        let local = LocalSymbol(name, container, none, false)
+        local.typeResolver = { type }
+        return local
+    }
+}
+
+/// The 'where A == B' of a declaration.
+public struct SameTypeRequirement {
+    public let left: TypeSymbol
+    public let right: TypeSymbol
+
+    public init(_ left: TypeSymbol, _ right: TypeSymbol) {
+        self.left = left
+        self.right = right
+    }
+}
+
+/// The 'where C.Item: P' of a declaration.
+public struct ConformanceRequirement {
+    public let subject: TypeSymbol
+    public let constraint: TypeSymbol
+
+    public init(_ subject: TypeSymbol, _ constraint: TypeSymbol) {
+        self.subject = subject
+        self.constraint = constraint
+    }
+}
+
+extension FunctionSymbol {
+    /// Its type: its parameters' types and its result (MemberSymbols.cs:398,
+    /// FunctionType).
+    public var functionType: FunctionTypeSymbol {
+        get {
+            var types: TypeSymbol[>..] = []
+            var inOut: Bool[>..] = []
+            var escaping: Bool[>..] = []
+            for parameter in parameters {
+                types.append(parameter.type)
+                inOut.append(parameter.modifier == .InOut)
+                // One no source declares (a memberwise initialiser's, a
+                // setter's) is not held to what '@escaping' says, so it is
+                // taken to keep its closure.
+                escaping.append(parameter.isEscaping || parameter.isSynthesized && !parameter.name.hasPrefix("$"))
+            }
+
+            let made = FunctionTypeSymbol(types, returnType, isAsync: isAsync, thrownType: thrownType)
+            made.inOutParameters = FunctionTypeSymbol.inOutOf(inOut)
+            made.escapingParameters = FunctionTypeSymbol.escapingOf(escaping, types)
+            return made
+        }
+    }
+}

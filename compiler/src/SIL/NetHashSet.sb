@@ -1,0 +1,194 @@
+module Compiler.SIL
+
+// No C# file: a set of SIL values that enumerates in the order .NET's
+// HashSet<T> does, for the places where the C# compiler's output follows
+// that order (AsyncLowering's values live across a suspension, and what it
+// keeps of them in the frame).
+//
+// .NET's HashSet keeps its entries in an array, in the order they were
+// added, and enumerates that array: a removal frees its entry, and the next
+// addition takes the entry freed last. A copy of a set made by its
+// constructor clones the array, free entries and all, unless the array is
+// large for the count, when it is copied compacted; and a set whose array
+// is more than three times its count after construction is compacted
+// (TrimExcess). The array grows, keeping its order, to the primes of
+// HashHelpers. Hash codes decide only the buckets, which never decide the
+// order: they are not modelled.
+
+import Sable.Collections
+
+final class NetHashSet {
+    /// The entries, by index: a value, or none for one freed.
+    var entries: SilValue?[>..] = []
+
+    /// The freed entries, the one freed last at the end.
+    var freeList: Int[>..] = []
+
+    /// Where each value is.
+    var index: Dictionary<SilValue, Int> = [:]
+
+    /// The length of .NET's entries array (and of its buckets): 0 before the first addition.
+    var length: Int = 0
+
+    init() { }
+
+    /// A copy, as .NET's 'new HashSet<T>(other, comparer)' makes one of a set with the same comparer.
+    init(copying other: NetHashSet) {
+        if other.count > 0 {
+            let threshold = NetHashSet.expandPrime(other.count + 1)
+            if threshold >= other.length {
+                entries = other.entries
+                freeList = other.freeList
+                index = other.index
+                length = other.length
+            } else {
+                initialize(other.count)
+                for value in other.values {
+                    _ = add(value)
+                }
+            }
+        }
+
+        if entries.count > 0 && length / entries.count > 3 {
+            trimExcess()
+        }
+    }
+
+    var count: Int => entries.count - freeList.count
+
+    var isEmpty: Bool => count == 0
+
+    /// The values, in .NET's order.
+    var values: SilValue[>..] {
+        get {
+            var all: SilValue[>..] = []
+            for entry in entries {
+                if let value = entry {
+                    all.append(value)
+                }
+            }
+
+            return all
+        }
+    }
+
+    fn contains(_ value: SilValue) -> Bool => index[value] != none
+
+    fn add(_ value: SilValue) -> Bool {
+        if length == 0 {
+            initialize(0)
+        }
+
+        if index[value] != none {
+            return false
+        }
+
+        if !freeList.isEmpty {
+            let slot = freeList.removeLast()
+            entries[slot] = value
+            index[value] = slot
+            return true
+        }
+
+        if entries.count == length {
+            length = NetHashSet.expandPrime(entries.count)
+        }
+
+        index[value] = entries.count
+        entries.append(value)
+        return true
+    }
+
+    fn remove(_ value: SilValue) -> Bool {
+        guard let slot = index[value] else {
+            return false
+        }
+
+        entries[slot] = none
+        _ = index.remove(value)
+        freeList.append(slot)
+        return true
+    }
+
+    fn unionWith(_ other: SilValue[>..]) {
+        for value in other {
+            _ = add(value)
+        }
+    }
+
+    fn exceptWith(_ other: SilValue[>..]) {
+        if count == 0 {
+            return
+        }
+
+        for value in other {
+            _ = remove(value)
+        }
+    }
+
+    fn initialize(_ capacity: Int) {
+        length = NetHashSet.prime(capacity)
+        entries = []
+        freeList = []
+        index = [:]
+    }
+
+    fn trimExcess() {
+        let size = NetHashSet.prime(count)
+        if size >= length {
+            return
+        }
+
+        let kept = values
+        initialize(size)
+        for value in kept {
+            index[value] = entries.count
+            entries.append(value)
+        }
+    }
+
+    /// HashHelpers.GetPrime: the least of its primes at least 'minimum'.
+    static fn prime(_ minimum: Int) -> Int {
+        let primes: Int[>..] = [
+            3, 7, 11, 17, 23, 29, 37, 47, 59, 71, 89, 107, 131, 163, 197, 239, 293, 353, 431, 521, 631, 761, 919,
+            1103, 1327, 1597, 1931, 2333, 2801, 3371, 4049, 4861, 5839, 7013, 8419, 10103, 12143, 14591,
+            17519, 21023, 25229, 30293, 36353, 43627, 52361, 62851, 75431, 90523, 108631, 130363, 156437,
+            187751, 225307, 270371, 324449, 389357, 467237, 560689, 672827, 807403, 968897, 1162687, 1395263,
+            1674319, 2009191, 2411033, 2893249, 3471899, 4166287, 4999559, 5999471, 7199369,
+        ]
+        for p in primes {
+            if p >= minimum {
+                return p
+            }
+        }
+
+        var candidate = minimum | 1
+        while true {
+            if NetHashSet.isPrime(candidate) && (candidate - 1) % 101 != 0 {
+                return candidate
+            }
+
+            candidate += 2
+        }
+    }
+
+    static fn isPrime(_ candidate: Int) -> Bool {
+        if (candidate & 1) == 0 {
+            return candidate == 2
+        }
+
+        var divisor = 3
+        while divisor * divisor <= candidate {
+            if candidate % divisor == 0 {
+                return false
+            }
+
+            divisor += 2
+        }
+
+        return true
+    }
+
+    /// HashHelpers.ExpandPrime: the size an array of 'oldSize' grows to.
+    static fn expandPrime(_ oldSize: Int) -> Int => NetHashSet.prime(2 * oldSize)
+}

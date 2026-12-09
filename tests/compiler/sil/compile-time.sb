@@ -1,0 +1,294 @@
+//@ env: SABLE_VERIFY_PASSES=1
+// Compile-time evaluation (SYNTAX.md §21): each 'const' computed and each
+// 'comptime' block run while the program is lowered, in the interpreter;
+// the constants then written where they are read (CompileTimeLoweringTests).
+//=== constants
+//@ run: interpret
+//@ check: clean
+// Tests on one program, each its own declarations:
+// - A constant is computed while compiling and written where it is read:
+//   read = 120; nothing is left to do when the program runs: no global, no
+//   call of factorial in M.read, no $globals.init.
+// - A constant may read another declared after it: twice = 48.
+// - Strings, floats and structs are written as literals: text = hello,
+//   sable; sum = 1.5; no global.
+// - A literal constant is inlined: pi = 3.14; no global.
+// - An array is written where it is read: second = 2; no global.
+// - The const fn is still an ordinary function at run time: readAt(4) = 24.
+// - The platform's constants are known: width = 64 (the C# test also held
+//   Platform.os to the host's, which a test cannot print the same on every
+//   machine; the target-constants cases hold 'os').
+// - A comptime block that passes leaves no code: f = 1, no call of
+//   factorial in M.f.
+// So: no sil_global of the module at all.
+module M
+const fn factorial(_ n: Int) -> Int => n <= 1 ? 1 : n * factorial(n - 1)
+const Table = factorial(5)
+fn read() -> Int => Table
+
+const Twice: Int = Later * 2
+const Later: Int = factorial(4)
+fn twice() -> Int => Twice
+
+struct Point {
+    x: Int
+    y: F64
+}
+const fn greeting(_ name: String) -> String => "hello, " + name
+const fn point() -> Point => Point(x: 3, y: 0.5)
+const Greeting = greeting("sable")
+const Origin = point()
+fn text() -> String => Greeting
+fn sum() -> F64 => Origin.y + 1.0
+
+const Pi = 3.14
+fn pi() -> F64 => Pi
+
+const fn table() -> Int[] => [1, 2, 3]
+const Small = table()
+fn second() -> Int => Small[1]
+
+fn readAt(_ n: Int) -> Int => factorial(n)
+
+fn width() -> Int => Platform.pointerWidth
+
+fn f() -> Int {
+    comptime {
+        if factorial(3) != 6 {
+            compileError("arithmetic is broken")
+        }
+    }
+    return 1
+}
+
+fn main() {
+    print("read = \(read())")
+    print("twice = \(twice())")
+    print("text = \(text())")
+    print("sum = \(sum())")
+    print("pi = \(pi())")
+    print("second = \(second())")
+    print("readAt(4) = \(readAt(4))")
+    print("width = \(width())")
+    print("f = \(f())")
+}
+
+//=== constants-sil
+//@ source: constants
+//@ run: dump sil --each-pass
+//@ view: sil after=lowering sil_global:M.* sil:*globals.init* sil:M.read sil:M.f
+//@ check: clean
+//=== target-constants-linux
+//@ run: dump sil --target x86_64-unknown-linux-gnu
+//@ view: sil sil:M.width sil:M.os sil:M.arch
+//@ check: clean
+// A program built for another machine sees that machine's constants: the
+// core library is parsed for the target its files are, so its '#if os(...)'
+// follows the program's (it once said macOS everywhere). A theory: linux,
+// x86_64, 64; macos, arm64, 64; wasi, wasm32, 32 (the C# test ran the
+// functions; here their literals are read).
+module M
+fn width() -> Int => Platform.pointerWidth
+fn os() -> String => Platform.os
+fn arch() -> String => Platform.arch
+fn main() {
+    _ = width()
+    _ = os()
+    _ = arch()
+}
+
+//=== target-constants-macos
+//@ source: target-constants-linux
+//@ run: dump sil --target arm64-apple-macos
+//@ view: sil sil:M.width sil:M.os sil:M.arch
+//@ check: clean
+//=== target-constants-wasi
+//@ source: target-constants-linux
+//@ run: dump sil --target wasm32-wasi
+//@ view: sil sil:M.width sil:M.os sil:M.arch
+//@ check: clean
+//=== kept-in-a-global
+//@ run: dump sil --each-pass
+//@ view: sil after=lowering sil_global:M.*
+//@ check: clean
+// - One of many elements is kept in a global written whole: one global for
+//   Table, and an 'array_literal' builtin of 300 operands.
+// - A constant no literal can say is kept in a global: one global for
+//   Three.
+module M
+const fn table() -> Int[>..] {
+    var all: Int[>..] = []
+    for i in 0..<300 {
+        all.append(i * 2)
+    }
+    return all
+}
+const Table = table()
+fn read() -> Int => Table[299]
+
+final class Box {
+    let n: Int
+    const init(_ n: Int) { self.n = n }
+}
+const Three = Box(3)
+fn readThree() -> Int => Three.n
+
+fn main() {
+    print(read())
+    print(readThree())
+}
+
+//=== kept-in-a-global-literal
+//@ source: kept-in-a-global
+//@ run: dump sil --each-pass
+//@ view: sil after=lowering sil:*globals.init*
+//@ check: clean
+//=== code-lowered-with-a-constant-is-no-cycle
+//@ run: dump sil --each-pass
+//@ view: sil after=lowering sil_global:M.*
+//@ check: clean
+// Computing Limit makes a Box, so every method of Box is lowered with it,
+// 'over' among them, which reads Limit: no cycle, as computing Limit does
+// not call it. One global.
+module M
+final class Box {
+    let n: Int
+    const init(_ n: Int) { self.n = n }
+    fn over() -> Bool => n > Limit.n
+}
+const Limit = Box(3)
+fn read() -> Bool => Box(5).over()
+fn main() { print(read()) }
+
+//=== class-global-whose-method-reads-a-constant
+//@ run: dump sil --each-pass
+//@ view: sil after=lowering sil:M.scaled
+//@ check: clean
+// #512: a module's global made from a class, one of whose methods reaches a
+// constant (as JsonScan's powersOfTen is reached from a decoder): computing
+// the constant lowers every method of the class, as its vtable may call
+// any; the read there is no cycle. M.scaled is lowered.
+module M
+const powersOfTen: F64[4] = [1.0, 1e1, 1e2, 1e3]
+
+fn scaled(_ digits: Int, _ exponent: Int) -> F64 => F64(digits) / powersOfTen[exponent]
+
+class Chart {
+    let columns: Int[>..]
+    init(columns: Int[>..]) { self.columns = columns }
+    fn value(at exponent: Int) -> F64 => scaled(columns.count, exponent)
+}
+
+let wind = Chart(columns: [1, 2, 3])
+fn read() -> F64 => wind.value(at: 1)
+fn main() { print(read()) }
+
+//=== constant-reached-through-code-lowered-with-another
+//@ run: interpret
+//@ check: clean
+// Computing Limit lowers every method of Box, 'over' among them, which reads
+// Twice, whose initialiser reads Limit: Twice is not a cycle, as computing
+// Limit does not call 'over'; it is computed once Limit is. read = 6.
+module M
+final class Box {
+    let n: Int
+    const init(_ n: Int) { self.n = n }
+    fn over() -> Bool => n > Twice
+}
+const Limit = Box(3)
+const Twice: Int = Limit.n * 2
+fn read() -> Int => Twice
+fn main() { print("read = \(read())") }
+
+//=== division-by-zero
+//@ run: check
+//@ view: claims
+// Division by zero is an error at the constant.
+module M
+const fn zero() -> Int => 0
+const E: Int = 1 / zero()   //! S3201 division by zero
+
+//=== overflow-in-a-const-fn
+//@ run: check
+//@ view: claims
+// Overflow in a const fn is an error at the constant.
+module M
+const fn next(_ n: Int) -> Int => n + 1
+const Big: Int = next(9223372036854775807)   //! S3201 overflow
+
+//=== constant-defined-in-terms-of-itself
+//@ run: check
+//@ view: claims
+// A constant defined in terms of itself is one error (the C# test, of
+// lowering's diagnostics alone, saw one; the program also has the order of
+// its globals' initial values reported, S3411).
+module M
+const A: Int = B + 1   //! S3221 in terms of itself //! S3411 need each other
+const B: Int = A + 1
+
+//=== loop-stops-at-the-step-limit
+//@ run: check
+//@ view: claims
+// A loop that never ends stops at the step limit.
+module M
+const fn spin() -> Int {
+    var i = 0
+    while true {
+        i += 1
+    }
+    return i   //! S6005
+}
+const L: Int = spin()   //! S3221 steps
+
+//=== comptime-compile-error
+//@ run: check
+// A compile error a comptime block reaches is reported at the call (the
+// call's span, in the module's own text): 'no 64-bit please' at line 4,
+// the column of 'compileError('.
+module M
+comptime {
+    if Platform.pointerWidth == 64 {
+        compileError("no 64-bit please")
+    }
+}
+
+//=== comptime-in-a-body
+//@ run: check
+//@ view: claims
+// A comptime block in a body reports its compile error.
+module M
+fn f() {
+    comptime {
+        compileError("broken")   //! S3222 broken
+    }
+}
+
+//=== compile-error-computing-a-constant
+//@ run: check
+//@ view: claims
+// A compile error reached computing a constant is reported.
+module M
+const fn checked(_ n: Int) -> Int {
+    if n < 0 {
+        compileError("negative")   //! S3222 negative
+    }
+    return n
+}
+const N: Int = checked(-1)
+
+//=== compile-error-at-run-time
+//@ run: interpret
+// compileError reached at run time stops the program: read(3) = 3, then a
+// trap that says 'negative'.
+module M
+const fn checked(_ n: Int) -> Int {
+    if n < 0 {
+        compileError("negative")
+    }
+    return n
+}
+fn read(_ n: Int) -> Int => checked(n)
+fn main() {
+    print("read(3) = \(read(3))")
+    print("read(-1) = \(read(-1))")
+}

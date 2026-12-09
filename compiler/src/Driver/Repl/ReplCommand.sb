@@ -1,0 +1,192 @@
+module Main
+
+// src/Sable.Driver/Commands/ReplCommand.cs: 'sable repl', an interactive
+// session, run by the interpreter. The console loop only; ReplSession.sb
+// holds the logic. In a package the session has the package's library, so
+// its modules can be imported.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+
+struct ReplCommand {
+    static fn run(_ arguments: String[>..]) -> Int {
+        let noPackage = arguments.contains("--no-package")
+        var options: String[>..] = []
+        for argument in arguments {
+            if argument != "--no-package" {
+                options.append(argument)
+            }
+        }
+
+        var ignored: String[>..] = []
+        let parsed = PackageCommand.parseBuildRequest(options, &ignored, takesProgramArguments: false)
+        guard let request = parsed, request.bin == none, request.profile == "dev", !(noPackage && !options.isEmpty) else {
+            return ToolCommands.badUsage("repl")
+        }
+
+        var packageFiles: SourceFile[>..] = []
+        var memberName: String? = none
+        if !noPackage && Workspace.findManifestDirectory(".") != none {
+            var loaded: SourceFile[>..]? = none
+            let status = PackageCommand.guard {
+                let (trees, name) = try ReplCommand.packageTrees(request)
+                loaded = trees
+                memberName = name
+                return trees == none ? 1 : 0
+            }
+
+            if status != 0 {
+                return status
+            }
+
+            packageFiles = loaded ?? []
+        } else if !options.isEmpty {
+            Lines.error("sable repl: -p and --features name a package, and there is no package here")
+            return 2
+        }
+
+        let interactive = Console.isInputTerminal
+        if interactive {
+            Lines.out("Sable repl. ':help' for help, ':quit' to leave.")
+            if let member = memberName {
+                var modules: String[>..] = []
+                for tree in packageFiles {
+                    if let name = tree.moduleName, !modules.contains(name) {
+                        modules.append(name)
+                    }
+                }
+
+                modules.sort()
+                Lines.out("In \(member): 'import' any of \(modules.joined(separator: ", ")).")
+            }
+        }
+
+        let session = ReplSession(packageFiles)
+
+        // Ctrl-C stops the entry that is running, not the session; at the
+        // prompt the line editor reads it as a key, and drops the line.
+        // With no entry running, it ends the program, as it would have.
+        let running: Mutex<CancellationTokenSource?> = session.running
+        let registration: SignalRegistration? = try? Console.onInterrupt {
+            if !ReplSession.interrupt(running) {
+                Process.exit(130)
+            }
+        }
+
+        defer {
+            registration?.cancel()
+        }
+
+        let editor: LineEditor? = interactive && Console.isOutputTerminal ? ReplCommand.editor(session) : none
+        var pending = ""
+        while true {
+            let prompt = pending.isEmpty ? "> " : ". "
+            var line: String? = none
+            if let lines = editor {
+                let (read, cancelled) = Console.withRawMode(interruptsAsKeys: true) {
+                    lines.readLine(prompt)
+                }
+
+                if cancelled {
+                    pending = ""
+                    continue
+                }
+
+                line = read
+                if let entered = read, !entered.isEmpty {
+                    ReplCommand.saveHistory(entered)
+                }
+            } else {
+                if interactive {
+                    Console.write(prompt)
+                    Console.flush()
+                }
+
+                line = Console.readLine()
+            }
+
+            guard let text = line else {
+                break
+            }
+
+            pending = pending.isEmpty ? text : pending + "\n" + text
+            if !ReplSession.isComplete(pending) {
+                continue
+            }
+
+            let result = session.submit(pending)
+            pending = ""
+            if result.quit {
+                break
+            }
+
+            if !result.output.isEmpty {
+                if result.failed {
+                    Lines.error(result.output)
+                } else {
+                    Lines.out(result.output)
+                }
+            }
+        }
+
+        return 0
+    }
+
+    /// The package's library and its dependencies' as a debug build parses
+    /// them; none, having printed why, when they do not compile.
+    static fn packageTrees(_ request: BuildRequest) throws(PackageError) -> (SourceFile[>..]?, String) {
+        let workspace = try PackageCommand.loadWorkspace()
+        let member = try PackageOperations.member(workspace, request.packageName)
+        var resolving = request
+        resolving.packageName = member.name
+        let graph = try PackageBuilder.resolve(workspace, resolving)
+        let trees = try PackageBuilder.program(graph, member.name, none, GeneratedSources.nothing)
+        let errors: String[>..] = trees.isEmpty ? [] : Pipeline.check(trees)
+        if !errors.isEmpty {
+            var standardError = StandardError()
+            for error in errors {
+                standardError.write(error + Platform.newline + Platform.newline)
+            }
+
+            Lines.error("error: \(member.name) does not compile, so the session cannot have it; fix it, or start one with --no-package")
+            return (none, member.name)
+        }
+
+        return (trees, member.name)
+    }
+
+    /// The line editor on the console, with the lines of earlier sessions
+    /// to recall.
+    static fn editor(_ session: ReplSession) -> LineEditor {
+        let editor = LineEditor({ try? Console.readKey() }, { text in
+            Console.write(text)
+            Console.flush()
+        }, { typed in session.completions(typed) })
+
+        if File.exists(ReplCommand.historyPath), let lines = try? File.readLines(ReplCommand.historyPath) {
+            let first = lines.count > ReplCommand.historyLength ? lines.count - ReplCommand.historyLength : 0
+            for i in first..<lines.count {
+                editor.addHistory(lines[i])
+            }
+        }
+
+        return editor
+    }
+
+    static let historyLength: Int = 1000
+
+    /// Where the lines entered are kept between sessions: beside the
+    /// package cache, under the Sable home.
+    static var historyPath: String => Path.join(NativeBuild.sableHome, "repl_history")
+
+    static fn saveHistory(_ line: String) {
+        _ = try? Directory.create(Path.directory(ReplCommand.historyPath), recursive: true)
+        let flat = line.replacing("\r\n", with: " ").replacing("\n", with: " ").replacing("\r", with: " ")
+        _ = try? File.append(ReplCommand.historyPath, flat + "\n")
+    }
+}

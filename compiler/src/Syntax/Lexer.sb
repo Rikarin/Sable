@@ -1,0 +1,1852 @@
+module Compiler.Syntax
+
+// src/Sable.Syntax/Lexer.cs, spec/lexical.md: text into tokens with all
+// their trivia, so that the tokens give the text back.
+//
+// The C# lexer reads UTF-16 and this one UTF-8, so positions here are
+// bytes; where C# steps over one char this steps over one scalar, and its
+// spans cover the same characters; C# reads a surrogate pair as one
+// character, as this reads a scalar.
+
+import Sable.Diagnostics
+import Sable.Syntax
+import Sable.Text
+
+/// What a piece of a string literal is: text, or a '\(…)' hole.
+@derive(Equatable, Debug)
+public enum StringPartKind {
+    Literal
+    Interpolation
+}
+
+/// A piece of a string literal: its cooked text (a hole's source), and
+/// where it is in the token's text.
+public struct StringPart {
+    public let kind: StringPartKind
+    public let text: String
+    public let span: TextSpan
+
+    public init(_ kind: StringPartKind, _ text: String, _ span: TextSpan) {
+        self.kind = kind
+        self.text = text
+        self.span = span
+    }
+
+    fn with(text: String) -> StringPart {
+        return StringPart(kind, text, span)
+    }
+}
+
+/// The state of one open '#if'.
+@derive(Equatable)
+enum BranchState {
+    /// This branch's tokens are being lexed.
+    Taking
+
+    /// This branch is inactive, but a later one may still be taken.
+    Skipping
+
+    /// A branch was taken, so every later one is inactive.
+    Done
+}
+
+/// What a scan gives: the kind, the value and a string's parts.
+struct Scanned {
+    let kind: SableKind
+    let value: SyntaxValue?
+    let parts: StringPart[>..]
+
+    init(_ kind: SableKind, _ value: SyntaxValue? = none, _ parts: StringPart[>..] = []) {
+        self.kind = kind
+        self.value = value
+        self.parts = parts
+    }
+}
+
+/// Turns a file's text into tokens.
+public final class Lexer {
+    let text: String
+    let bytes: U8[>..]
+    let length: Int
+    let options: ParseOptions
+    public var diagnostics: SableDiagnostic[>..] = []
+    var position: Int = 0
+
+    /// How deep in '(' and '[' it is.
+    var bracketDepth: Int = 0
+
+    /// Where the token being scanned starts, which its parts' spans are from.
+    var tokenStart: Int = 0
+
+    var conditionals: BranchState[>..] = []
+
+    /// Whether a directive was seen.
+    public var sawDirective: Bool = false
+
+    /// A lexer of the text from the offset: mid-file for an incremental lex.
+    public init(_ text: String, _ options: ParseOptions, start: Int = 0) {
+        self.text = text
+        self.bytes = text.utf8Bytes()
+        self.length = self.bytes.count
+        self.options = options
+        self.position = start
+    }
+
+    /// Whether the stream can join old tokens here: no conditional is open.
+    var isResyncSafe: Bool => conditionals.isEmpty
+
+    /// The file's tokens, the last EndOfFile, each marked where a statement
+    /// ends after it.
+    public static fn tokenize(_ text: String, _ options: ParseOptions) -> (GreenNode[>..], SableDiagnostic[>..]) {
+        let lexer = Lexer(text, options)
+        let tokens = lexer.lexAll()
+        return (tokens, lexer.diagnostics)
+    }
+
+    public fn lexAll() -> GreenNode[>..] {
+        if length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+            report(.ERR_ByteOrderMarkNotAllowed, TextSpan(start: 0, length: 3), "byte order mark is not allowed; save the file as UTF-8 without a BOM")
+        }
+
+        var tokens: GreenNode[>..] = []
+        while true {
+            let token = lexToken()
+            tokens.append(token)
+            if token.kind == SableKind.EndOfFile.raw {
+                break
+            }
+        }
+
+        reportUnterminatedConditionals()
+        Lexer.markTerminators(&tokens)
+        return tokens
+    }
+
+    /// Reports conditionals left open at the end of the file.
+    public fn reportUnterminatedConditionals() {
+        if conditionals.isEmpty {
+            return
+        }
+
+        let last = length == 0 ? 0 : startOfScalar(before: length)
+        report(.ERR_UnterminatedConditional, TextSpan(from: last, to: length), "\(conditionals.count) conditional-compilation directive(s) were never closed with '#endif'")
+    }
+
+    // ---- Reading ----------------------------------------------------------
+
+    var atEnd: Bool => position >= length
+
+    /// The byte at the offset from here, or 0 past the end.
+    fn peek(_ offset: Int) -> U8 {
+        let index = position + offset
+        return index < length ? bytes[index] : 0
+    }
+
+    var current: U8 => peek(0)
+    var next: U8 => peek(1)
+
+    fn byteAt(_ index: Int) -> U8 {
+        return index < length ? bytes[index] : 0
+    }
+
+    fn isAt(_ c: Char) -> Bool {
+        return Int(current) == c.codePoint
+    }
+
+    fn matches(_ literal: String) -> Bool {
+        let other = literal.utf8
+        if position + other.count > length {
+            return false
+        }
+
+        for i in 0..<other.count {
+            if bytes[position + i] != other[i] {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    fn textBetween(_ start: Int, _ end: Int) -> String {
+        return Lexer.slice(text, start, end)
+    }
+
+    /// The scalar starting at the offset.
+    fn scalarAt(_ index: Int) -> Char {
+        return Lexer.scalar(text, index)
+    }
+
+    /// Where the scalar that ends at the offset starts.
+    fn startOfScalar(before index: Int) -> Int {
+        var i = index - 1
+        while i > 0 && (bytes[i] & 0xC0) == 0x80 {
+            i -= 1
+        }
+
+        return i
+    }
+
+    fn report(_ code: ErrorCode, _ span: TextSpan, _ message: String) {
+        diagnostics.append(SableDiagnostic.error(code, span, message))
+    }
+
+    fn warning(_ code: ErrorCode, _ span: TextSpan, _ message: String) {
+        diagnostics.append(SableDiagnostic.warning(code, span, message))
+    }
+
+    /// A string literal's parts, scanned again from its text alone: they are
+    /// a function of the token's text, their spans from its start.
+    public static fn partsOf(_ kind: SableKind, _ text: String) -> StringPart[>..] {
+        if kind != .StringLiteralToken && kind != .MultilineStringLiteralToken {
+            return []
+        }
+
+        let lexer = Lexer(text, ParseOptions(targetOs: "", targetArch: ""))
+        return lexer.scanToken().parts
+    }
+
+    // ---- Tokens -----------------------------------------------------------
+
+    public fn lexToken() -> GreenNode {
+        let leading = lexTrivia(false)
+        tokenStart = position
+        let start = position
+        let scanned = scanToken()
+        let tokenText = textBetween(start, position)
+        let trailing = lexTrivia(true)
+        return GreenNode.token(scanned.kind.raw, tokenText, leading: leading, trailing: trailing, value: scanned.value)
+    }
+
+    fn lexTrivia(_ isTrailing: Bool) -> GreenNode[>..] {
+        var builder: GreenNode[>..] = []
+        while !atEnd {
+            let start = position
+            if isDirectiveAhead() {
+                scanDirective(&builder)
+                continue
+            }
+
+            // Inside an inactive region nothing is a token: whole lines are
+            // disabled text until a directive reopens it.
+            if !isActive {
+                var indented = position
+                while indented < length && (bytes[indented] == 0x20 || bytes[indented] == 0x09) {
+                    indented += 1
+                }
+
+                if indented > position && indented < length && bytes[indented] == 0x23 && isAtLineStart(position) {
+                    let save = position
+                    position = indented
+                    let directive = isDirectiveAhead()
+                    position = save
+                    if directive {
+                        position = indented
+                        builder.append(trivia(.WhitespaceTrivia, start))
+                        continue
+                    }
+                }
+
+                scanDisabledLine()
+                builder.append(trivia(.DisabledTextTrivia, start))
+                continue
+            }
+
+            // A byte order mark is an error, reported once; it is kept as
+            // skipped text so that the tree still gives the file back.
+            if position == 0 && length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+                position = 3
+                builder.append(trivia(.SkippedTokensTrivia, start))
+                continue
+            }
+
+            if position == 0 && matches("#!") {
+                while !atEnd && current != 0x0A && current != 0x0D {
+                    position += 1
+                }
+
+                builder.append(trivia(.ShebangTrivia, start))
+                continue
+            }
+
+            if Lexer.isSpace(current) {
+                while Lexer.isSpace(current) {
+                    position += 1
+                }
+
+                builder.append(trivia(.WhitespaceTrivia, start))
+                continue
+            }
+
+            if current == 0x0D || current == 0x0A {
+                if current == 0x0D && next == 0x0A {
+                    position += 2
+                } else {
+                    position += 1
+                }
+
+                builder.append(trivia(.NewLineTrivia, start))
+
+                // Roslyn's rule: trailing trivia ends at the first line break.
+                if isTrailing {
+                    break
+                }
+
+                continue
+            }
+
+            if current == 0x2F && next == 0x2F {
+                var kind = SableKind.LineCommentTrivia
+                if peek(2) == 0x2F && peek(3) != 0x2F {
+                    kind = .DocCommentTrivia
+                } else if peek(2) == 0x21 {
+                    kind = .ModuleDocCommentTrivia
+                }
+
+                while !atEnd && current != 0x0A && current != 0x0D {
+                    position += 1
+                }
+
+                builder.append(trivia(kind, start))
+                continue
+            }
+
+            if current == 0x2F && next == 0x2A {
+                let kind = peek(2) == 0x2A && peek(3) != 0x2F ? SableKind.DocCommentTrivia : SableKind.BlockCommentTrivia
+                scanBlockComment(start)
+                builder.append(trivia(kind, start))
+                continue
+            }
+
+            break
+        }
+
+        return builder
+    }
+
+    fn trivia(_ kind: SableKind, _ start: Int) -> GreenNode {
+        return GreenNode.trivia(kind.raw, textBetween(start, position))
+    }
+
+    /// A block comment, which nests (spec/lexical.md §8).
+    fn scanBlockComment(_ start: Int) {
+        position += 2
+        var depth = 1
+        while depth > 0 {
+            if atEnd {
+                report(.ERR_UnterminatedBlockComment, TextSpan(start: start, length: 2), "unterminated block comment")
+                return
+            }
+
+            if current == 0x2F && next == 0x2A {
+                depth += 1
+                position += 2
+            } else if current == 0x2A && next == 0x2F {
+                depth -= 1
+                position += 2
+            } else {
+                position += 1
+            }
+        }
+    }
+
+    fn scanToken() -> Scanned {
+        if atEnd {
+            return Scanned(.EndOfFile)
+        }
+
+        let c = current
+        if c == 0x60 {
+            return scanEscapedIdentifier()
+        }
+
+        if SyntaxFacts.isIdentifierStart(scalarAt(position)) {
+            return scanIdentifierOrKeyword()
+        }
+
+        if Lexer.isDigit(c) {
+            return scanNumber()
+        }
+
+        if c == 0x27 {
+            return scanCharLiteral()
+        }
+
+        if c == 0x22 {
+            return matches("\"\"\"") ? scanMultilineString() : scanSimpleString()
+        }
+
+        if c == 0x23 && (peek(1) == 0x22 || isRawStringStart()) {
+            return scanRawString()
+        }
+
+        return Scanned(scanPunctuation())
+    }
+
+    fn isRawStringStart() -> Bool {
+        var i = position
+        while i < length && bytes[i] == 0x23 {
+            i += 1
+        }
+
+        return i < length && bytes[i] == 0x22
+    }
+
+    fn scanIdentifierOrKeyword() -> Scanned {
+        let start = position
+        while !atEnd {
+            let c = scalarAt(position)
+            if !SyntaxFacts.isIdentifierContinue(c) {
+                break
+            }
+
+            position += c.utf8Length
+        }
+
+        let text = textBetween(start, position)
+        let name = isTriviallyNfc(start, position) ? text : text.normalized(.NFC)
+
+        // A lone '_' is the wildcard, not an identifier (spec/lexical.md §3).
+        if name == "_" {
+            return Scanned(.UnderscoreToken)
+        }
+
+        let kind = SyntaxFacts.keywordKind(name)
+        var value: SyntaxValue? = none
+        if kind == .TrueKeyword {
+            value = .Boolean(true)
+        } else if kind == .FalseKeyword {
+            value = .Boolean(false)
+        } else if kind == .IdentifierToken && name != text {
+            // A name spelled other than in NFC carries its NFC form, as an
+            // escaped identifier carries its name without the backticks.
+            value = .Text(name)
+        }
+
+        if kind == .IdentifierToken && SyntaxFacts.isFutureReserved(name) {
+            warning(.None, TextSpan(from: start, to: position), "'\(name)' is reserved for future use and may become a keyword")
+        }
+
+        return Scanned(kind, value)
+    }
+
+    /// Whether the text between the offsets has no scalar from U+0300 on,
+    /// below which nothing decomposes or combines: its first byte would be
+    /// 0xCC or more.
+    fn isTriviallyNfc(_ start: Int, _ end: Int) -> Bool {
+        var i = start
+        while i < end {
+            if bytes[i] >= 0xCC {
+                return false
+            }
+
+            i += 1
+        }
+
+        return true
+    }
+
+    fn scanEscapedIdentifier() -> Scanned {
+        let start = position
+        position += 1
+        let contentStart = position
+        while !atEnd && current != 0x60 && current != 0x0A && current != 0x0D {
+            position += 1
+        }
+
+        if current != 0x60 {
+            report(.ERR_UnterminatedEscapedIdentifier, TextSpan(from: start, to: position), "unterminated escaped identifier; expected a closing '`'")
+            return Scanned(.IdentifierToken)
+        }
+
+        let content = textBetween(contentStart, position)
+        position += 1
+        if content.isEmpty {
+            report(.ERR_EmptyEscapedIdentifier, TextSpan(from: start, to: position), "escaped identifier cannot be empty")
+        }
+
+        return Scanned(.IdentifierToken, .Text(content))
+    }
+
+    // ---- Numbers ----------------------------------------------------------
+
+    fn scanNumber() -> Scanned {
+        let start = position
+        if current == 0x30 && (next == 0x78 || next == 0x58) {
+            return scanRadixOrHexFloat(start)
+        }
+
+        if current == 0x30 && (next == 0x6F || next == 0x4F) {
+            return scanRadix(start, 8)
+        }
+
+        if current == 0x30 && (next == 0x62 || next == 0x42) {
+            return scanRadix(start, 2)
+        }
+
+        return scanDecimal(start)
+    }
+
+    fn scanDecimal(_ start: Int) -> Scanned {
+        scanDigitRun(10)
+        var isFloat = false
+
+        // A '.' is the literal's only when a digit follows, so that '1..<5'
+        // and 'tuple.0' are what they look like (spec/lexical.md §6).
+        if current == 0x2E && Lexer.isDigit(next) {
+            isFloat = true
+            position += 1
+            scanDigitRun(10)
+        }
+
+        if current == 0x65 || current == 0x45 {
+            let save = position
+            position += 1
+            if current == 0x2B || current == 0x2D {
+                position += 1
+            }
+
+            if Lexer.isDigit(current) {
+                isFloat = true
+                scanDigitRun(10)
+            } else {
+                position = save
+            }
+        }
+
+        let literal = textBetween(start, position)
+        let span = TextSpan(from: start, to: position)
+        checkUnderscores(literal, span)
+        checkNoTrailingDigits(start, 10)
+        let cleaned = Lexer.withoutUnderscores(literal)
+
+        if isFloat {
+            do {
+                return Scanned(.FloatLiteralToken, .Float(try F64.parse(cleaned)))
+            } catch {
+                report(.ERR_InvalidFloatLiteral, span, "'\(literal)' is not a valid floating-point literal")
+                return Scanned(.FloatLiteralToken, .Float(0.0))
+            }
+        }
+
+        // A literal is a U64 when it fits one and a U128 when only the
+        // 128-bit types hold it; both are an integer here.
+        var value: U128 = 0
+        for byte in cleaned.utf8 {
+            let digit = U128(byte - 0x30)
+            if value > (U128.max - digit) / 10 {
+                report(.ERR_IntegerLiteralOverflow, span, "integer literal '\(literal)' does not fit in 128 bits")
+                return Scanned(.IntegerLiteralToken, .Integer(0))
+            }
+
+            value = value * 10 + digit
+        }
+
+        return Scanned(.IntegerLiteralToken, .Integer(value))
+    }
+
+    fn scanRadix(_ start: Int, _ radix: Int) -> Scanned {
+        position += 2
+        let digitsStart = position
+        scanDigitRun(radix)
+        let span = TextSpan(from: start, to: position)
+        let digits = textBetween(digitsStart, position)
+        if digits.isEmpty {
+            report(.ERR_NumericLiteralNoDigits, span, "expected at least one base-\(radix) digit after '\(textBetween(start, digitsStart))'")
+            return Scanned(.IntegerLiteralToken, .Integer(0))
+        }
+
+        checkUnderscores(textBetween(start, position), span)
+        checkNoTrailingDigits(start, radix)
+        return Scanned(.IntegerLiteralToken, .Integer(parseRadix(digits, radix, span)))
+    }
+
+    /// Reports a literal that runs straight into letters or digits: there
+    /// are no suffixes, so '0b12' or '1.0f' is never what was meant.
+    fn checkNoTrailingDigits(_ start: Int, _ radix: Int) {
+        if atEnd || !Lexer.isAsciiLetterOrDigit(current) {
+            return
+        }
+
+        let bad = current
+        while !atEnd && (Lexer.isAsciiLetterOrDigit(current) || current == 0x5F) {
+            position += 1
+        }
+
+        let span = TextSpan(from: start, to: position)
+        if Lexer.isDigit(bad) && radix != 10 {
+            report(.ERR_InvalidDigitForBase, span, "'\(Lexer.ascii(bad))' is not a valid base-\(radix) digit")
+        } else {
+            report(.ERR_InvalidFloatLiteral, span, "'\(textBetween(start, position))' is not a valid numeric literal; suffixes are not supported, so write a type annotation or 'as'")
+        }
+    }
+
+    fn scanRadixOrHexFloat(_ start: Int) -> Scanned {
+        position += 2
+        let digitsStart = position
+        scanDigitRun(16)
+        let intDigits = textBetween(digitsStart, position)
+        var isFloat = false
+
+        if current == 0x2E && Lexer.isRadixDigit(next, 16) {
+            isFloat = true
+            position += 1
+            scanDigitRun(16)
+        }
+
+        if current == 0x70 || current == 0x50 {
+            isFloat = true
+            position += 1
+            if current == 0x2B || current == 0x2D {
+                position += 1
+            }
+
+            let expStart = position
+            scanDigitRun(10)
+            if position == expStart {
+                report(.ERR_HexFloatNeedsExponent, TextSpan(from: start, to: position), "hexadecimal floating-point literal requires digits after 'p'")
+            }
+        } else if isFloat {
+            report(.ERR_HexFloatNeedsExponent, TextSpan(from: start, to: position), "hexadecimal floating-point literal requires a binary exponent, e.g. '0x1.8p3'")
+        }
+
+        let span = TextSpan(from: start, to: position)
+        let literal = textBetween(start, position)
+        checkUnderscores(literal, span)
+
+        // A hexadecimal float needs a digit before its point as well as
+        // after it, and underscores are no digits.
+        if !intDigits.utf8.contains(where: { $0 != 0x5F }) {
+            report(.ERR_NumericLiteralNoDigits, span, "expected at least one hexadecimal digit after '0x'")
+            return Scanned(.IntegerLiteralToken, .Integer(0))
+        }
+
+        if isFloat {
+            return Scanned(.FloatLiteralToken, .Float(parseHexFloat(literal, span)))
+        }
+
+        return Scanned(.IntegerLiteralToken, .Integer(parseRadix(intDigits, 16, span)))
+    }
+
+    fn scanDigitRun(_ radix: Int) {
+        while !atEnd && (current == 0x5F || Lexer.isRadixDigit(current, radix)) {
+            position += 1
+        }
+    }
+
+    fn checkUnderscores(_ literal: String, _ span: TextSpan) {
+        let digits = literal.utf8
+        if digits.count > 0 && digits[digits.count - 1] == 0x5F {
+            report(.ERR_TrailingUnderscoreInNumber, span, "numeric literal may not end with '_'")
+        }
+
+        // "Underscores are separators and may not lead" (spec/lexical.md §6).
+        if Lexer.leadsWithUnderscore(literal) {
+            report(.ERR_LeadingUnderscoreInNumber, span, "'_' is a separator in a numeric literal, so it may not lead a digit run")
+        }
+    }
+
+    static fn leadsWithUnderscore(_ literal: String) -> Bool {
+        let digits = literal.utf8
+        let count = digits.count
+        // '0x', '0o' and '0b' are the prefix, not a run of digits.
+        var start = 0
+        if count > 1 && digits[0] == 0x30 {
+            let p = digits[1]
+            if p == 0x78 || p == 0x58 || p == 0x6F || p == 0x4F || p == 0x62 || p == 0x42 {
+                start = 2
+            }
+        }
+
+        for i in start..<count {
+            if digits[i] != 0x5F {
+                continue
+            }
+
+            if i == start || !Lexer.isRadixDigit(digits[i - 1], 16) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    fn parseRadix(_ digits: String, _ radix: Int, _ span: TextSpan) -> U128 {
+        var value: U128 = 0
+        let base = U128(radix)
+        for c in digits.utf8 {
+            if c == 0x5F {
+                continue
+            }
+
+            if !Lexer.isRadixDigit(c, radix) {
+                report(.ERR_InvalidDigitForBase, span, "'\(Lexer.ascii(c))' is not a valid base-\(radix) digit")
+                return 0
+            }
+
+            let digit = U128(Lexer.hexValue(c))
+            if value > (U128.max - digit) / base {
+                report(.ERR_IntegerLiteralOverflow, span, "integer literal does not fit in 128 bits")
+                return 0
+            }
+
+            value = value * base + digit
+        }
+
+        return value
+    }
+
+    /// A hexadecimal float, computed as C# does: the digits into a double,
+    /// times two to the exponent less four for each digit after the point.
+    fn parseHexFloat(_ literal: String, _ span: TextSpan) -> F64 {
+        let all = Lexer.withoutUnderscores(literal).utf8Bytes()
+        var digits: U8[>..] = []
+        var i = 2
+        var exponent = 0
+        var dot = -1
+        while i < all.count && all[i] != 0x70 && all[i] != 0x50 {
+            if all[i] == 0x2E && dot < 0 {
+                dot = digits.count
+            } else {
+                digits.append(all[i])
+            }
+
+            i += 1
+        }
+
+        if i < all.count {
+            // int.TryParse with a leading sign: digits, in the range of an Int32.
+            var j = i + 1
+            var negative = false
+            if j < all.count && (all[j] == 0x2B || all[j] == 0x2D) {
+                negative = all[j] == 0x2D
+                j += 1
+            }
+
+            var magnitude = 0
+            var valid = j < all.count
+            while j < all.count && valid {
+                magnitude = magnitude * 10 + Int(all[j] - 0x30)
+                if magnitude > 2147483648 || (!negative && magnitude > 2147483647) {
+                    valid = false
+                }
+
+                j += 1
+            }
+
+            if !valid {
+                report(.ERR_InvalidFloatLiteral, span, "'\(literal)' has an invalid binary exponent")
+                return 0.0
+            }
+
+            exponent = negative ? -magnitude : magnitude
+        }
+
+        let fractionDigits = dot < 0 ? 0 : digits.count - dot
+        var mantissa = 0.0
+        for c in digits {
+            if !Lexer.isRadixDigit(c, 16) {
+                report(.ERR_InvalidFloatLiteral, span, "'\(literal)' is not a valid hexadecimal floating-point literal")
+                return 0.0
+            }
+
+            mantissa = mantissa * 16.0 + F64(Lexer.hexValue(c))
+        }
+
+        return mantissa * Lexer.powerOfTwo(exponent - 4 * fractionDigits)
+    }
+
+    /// Two to the power, exactly, as Math.Pow(2, n) gives it.
+    static fn powerOfTwo(_ n: Int) -> F64 {
+        if n > 1023 {
+            return F64.infinity
+        }
+
+        if n >= -1022 {
+            return F64.fromBits(U64(n + 1023) << 52)
+        }
+
+        if n >= -1074 {
+            return F64.fromBits(U64(1) << U64(n + 1074))
+        }
+
+        return 0.0
+    }
+
+    // ---- Characters and strings -------------------------------------------
+
+    fn scanCharLiteral() -> Scanned {
+        let start = position
+        position += 1
+        let builder = TextBuilder()
+        while !atEnd && current != 0x27 && current != 0x0A && current != 0x0D {
+            if current == 0x5C {
+                scanEscape(builder)
+            } else {
+                appendScalar(builder)
+            }
+        }
+
+        if current != 0x27 {
+            report(.ERR_UnterminatedChar, TextSpan(from: start, to: position), "unterminated character literal")
+            return Scanned(.CharLiteralToken)
+        }
+
+        position += 1
+        let span = TextSpan(from: start, to: position)
+        let content = builder.build()
+        if content.isEmpty {
+            report(.ERR_EmptyCharLiteral, span, "character literal cannot be empty")
+            return Scanned(.CharLiteralToken)
+        }
+
+        let count = content.count
+        if count > 1 {
+            report(.ERR_CharLiteralTooLong, span, "character literal must hold exactly one Unicode scalar value, but holds \(count)")
+        }
+
+        return Scanned(.CharLiteralToken, .Character(content.first!))
+    }
+
+    /// Appends the scalar here, and steps over it.
+    fn appendScalar(_ builder: TextBuilder) {
+        let c = scalarAt(position)
+        builder.append(c)
+        position += c.utf8Length
+    }
+
+    /// One escape, its cooked value appended.
+    fn scanEscape(_ builder: TextBuilder) {
+        let start = position
+        position += 1
+        if atEnd {
+            report(.ERR_InvalidEscapeSequence, TextSpan(start: start, length: 1), "a backslash must be followed by an escape character")
+            return
+        }
+
+        let c = current
+        if c == 0x30 {
+            builder.append('\0')
+        } else if c == 0x5C {
+            builder.append('\\')
+        } else if c == 0x74 {
+            builder.append('\t')
+        } else if c == 0x6E {
+            builder.append('\n')
+        } else if c == 0x72 {
+            builder.append('\r')
+        } else if c == 0x22 {
+            builder.append('"')
+        } else if c == 0x27 {
+            builder.append('\'')
+        } else if c == 0x75 {
+            scanUnicodeEscape(builder, start)
+            return
+        } else {
+            let other = scalarAt(position)
+            report(.ERR_InvalidEscapeSequence, TextSpan(from: start, to: position + other.utf8Length), "unrecognised escape sequence '\\\(other)'")
+            builder.append(other)
+            position += other.utf8Length
+            return
+        }
+
+        position += 1
+    }
+
+    fn scanUnicodeEscape(_ builder: TextBuilder, _ start: Int) {
+        position += 1
+        if current != 0x7B {
+            report(.ERR_InvalidUnicodeEscape, TextSpan(start: start, length: 2), "unicode escape must be written '\\u{...}'")
+            return
+        }
+
+        position += 1
+        let digitsStart = position
+        while !atEnd && Lexer.isRadixDigit(current, 16) {
+            position += 1
+        }
+
+        let digits = textBetween(digitsStart, position)
+        if current != 0x7D {
+            report(.ERR_InvalidUnicodeEscape, TextSpan(from: start, to: position), "unterminated unicode escape; expected '}'")
+            return
+        }
+
+        position += 1
+        let span = TextSpan(from: start, to: position)
+        let count = digits.utf8Count
+        if count == 0 || count > 6 {
+            report(.ERR_InvalidUnicodeEscape, span, "unicode escape requires between 1 and 6 hexadecimal digits")
+            return
+        }
+
+        var scalar = 0
+        for c in digits.utf8 {
+            scalar = scalar * 16 + Lexer.hexValue(c)
+        }
+
+        guard let rune = Char.fromCodePoint(value: scalar) else {
+            report(.ERR_UnicodeScalarOutOfRange, span, "U+\(Lexer.hex(scalar, 1)) is not a valid Unicode scalar value")
+            return
+        }
+
+        builder.append(rune)
+    }
+
+    fn scanSimpleString() -> Scanned {
+        let start = position
+        position += 1
+        var parts: StringPart[>..] = []
+        let builder = TextBuilder()
+        var rawStart = position
+        while true {
+            if atEnd || current == 0x0A || current == 0x0D {
+                report(.ERR_UnterminatedString, TextSpan(from: start, to: position), "unterminated string literal; use \"\"\" for a multi-line string")
+                flushLiteral(&parts, builder, rawStart)
+                break
+            }
+
+            if current == 0x22 {
+                flushLiteral(&parts, builder, rawStart)
+                position += 1
+                break
+            }
+
+            if current == 0x5C && next == 0x28 {
+                flushLiteral(&parts, builder, rawStart)
+                scanInterpolation(&parts)
+                rawStart = position
+                continue
+            }
+
+            if current == 0x5C {
+                scanEscape(builder)
+                continue
+            }
+
+            appendScalar(builder)
+        }
+
+        return Lexer.finish(.StringLiteralToken, parts)
+    }
+
+    fn scanMultilineString() -> Scanned {
+        let start = position
+        position += 3
+
+        // The opening delimiter is followed by a line break.
+        let afterOpen = position
+        while current == 0x20 || current == 0x09 {
+            position += 1
+        }
+
+        if current == 0x0A || current == 0x0D {
+            if current == 0x0D && next == 0x0A {
+                position += 2
+            } else {
+                position += 1
+            }
+        } else {
+            report(.ERR_MultilineDelimiterMustBeOnOwnLine, TextSpan(start: start, length: 3), "a multi-line string must begin on the line after its opening \"\"\"")
+            position = afterOpen
+        }
+
+        var parts: StringPart[>..] = []
+        let builder = TextBuilder()
+        var terminated = false
+        var closingIndent = 0
+        var rawStart = position
+
+        // Where each line of source starts in the value: its part, and the
+        // offset there.
+        var lineStarts: (Int, Int)[>..] = [(0, 0)]
+        while !atEnd {
+            // A closing delimiter is the first text on its line.
+            if matches("\"\"\"") {
+                let indent = indentBefore(position)
+                if indent >= 0 {
+                    closingIndent = indent
+                    flushLiteral(&parts, builder, rawStart)
+                    position += 3
+                    terminated = true
+                    break
+                }
+            }
+
+            if current == 0x5C && next == 0x28 {
+                flushLiteral(&parts, builder, rawStart)
+                scanInterpolation(&parts)
+                rawStart = position
+                continue
+            }
+
+            if current == 0x5C {
+                // A backslash just before a line break joins the lines.
+                if next == 0x0A || next == 0x0D {
+                    position += 1
+                    if current == 0x0D && next == 0x0A {
+                        position += 2
+                    } else {
+                        position += 1
+                    }
+
+                    lineStarts.append((parts.count, builder.utf8Count))
+                    continue
+                }
+
+                scanEscape(builder)
+                continue
+            }
+
+            let newline = current == 0x0A
+            appendScalar(builder)
+            if newline {
+                lineStarts.append((parts.count, builder.utf8Count))
+            }
+        }
+
+        if !terminated {
+            report(.ERR_UnterminatedString, TextSpan(start: start, length: 3), "unterminated multi-line string literal")
+            flushLiteral(&parts, builder, rawStart)
+        }
+
+        dedent(&parts, lineStarts, closingIndent, TextSpan(from: start, to: position))
+        return Lexer.finish(.MultilineStringLiteralToken, parts)
+    }
+
+    /// How much white space is between the offset and the start of its
+    /// line, or -1 when something else is.
+    fn indentBefore(_ at: Int) -> Int {
+        var indent = 0
+        var i = at - 1
+        while i >= 0 && (bytes[i] == 0x20 || bytes[i] == 0x09) {
+            i -= 1
+            indent += 1
+        }
+
+        return i < 0 || bytes[i] == 0x0A || bytes[i] == 0x0D ? indent : -1
+    }
+
+    /// Takes the closing delimiter's indentation off every line, and the
+    /// line break before the delimiter.
+    fn dedent(_ parts: inout StringPart[>..], _ lineStarts: (Int, Int)[>..], _ indent: Int, _ span: TextSpan) {
+        if parts.isEmpty {
+            return
+        }
+
+        // The last line first, so that a cut leaves the lines before where
+        // they were.
+        var s = lineStarts.count - 1
+        while s >= 0 && indent > 0 {
+            let (index, offset) = lineStarts[s]
+            s -= 1
+            if index >= parts.count {
+                continue
+            }
+
+            let nextStart = s + 2 < lineStarts.count ? lineStarts[s + 2] : (parts.count, 0)
+            let blank = Lexer.isBlankLine(parts, (index, offset), nextStart)
+
+            // A line that opens with a hole has no indentation.
+            let line = parts[index].kind == .Literal ? parts[index].text : ""
+            let units = line.utf8
+            var removed = 0
+            while removed < indent && offset + removed < units.count && (units[offset + removed] == 0x20 || units[offset + removed] == 0x09) {
+                removed += 1
+            }
+
+            if removed < indent && !blank {
+                report(.ERR_InsufficientIndentation, span, "line is indented less than the closing delimiter (expected \(indent) columns)")
+            }
+
+            if removed > 0 {
+                parts[index] = parts[index].with(text: Lexer.slice(line, 0, offset) + Lexer.slice(line, offset + removed, units.count))
+            }
+        }
+
+        // The line break and indentation just before the delimiter go.
+        let last = parts[parts.count - 1]
+        if last.kind == .Literal {
+            let t = last.text.utf8
+            var cut = t.count
+            var seen = 0
+            while cut > 0 && (t[cut - 1] == 0x20 || t[cut - 1] == 0x09) && seen < indent {
+                cut -= 1
+                seen += 1
+            }
+
+            if cut > 0 && t[cut - 1] == 0x0A {
+                cut -= 1
+                if cut > 0 && t[cut - 1] == 0x0D {
+                    cut -= 1
+                }
+            }
+
+            parts[parts.count - 1] = last.with(text: Lexer.slice(last.text, 0, cut))
+        }
+    }
+
+    /// Whether the value between two line starts is white space only: no
+    /// hole and nothing else, so it need not be indented.
+    static fn isBlankLine(_ parts: StringPart[>..], _ from: (Int, Int), _ to: (Int, Int)) -> Bool {
+        var p = from.0
+        while p <= to.0 && p < parts.count {
+            let start = p == from.0 ? from.1 : 0
+            let end = p == to.0 ? to.1 : parts[p].text.utf8Count
+            if start >= end && p == to.0 {
+                break
+            }
+
+            if parts[p].kind != .Literal {
+                return false
+            }
+
+            if start < end && !Lexer.isWhiteSpaceOnly(Lexer.slice(parts[p].text, start, end)) {
+                return false
+            }
+
+            p += 1
+        }
+
+        return true
+    }
+
+    fn scanRawString() -> Scanned {
+        let start = position
+        var hashes = 0
+        while current == 0x23 {
+            hashes += 1
+            position += 1
+        }
+
+        let isMultiline = matches("\"\"\"")
+        let openLength = isMultiline ? 3 : 1
+        position += openLength
+        var closing = isMultiline ? "\"\"\"" : "\""
+        for _ in 0..<hashes {
+            closing = closing + "#"
+        }
+
+        let contentStart = position
+        while !atEnd && !matches(closing) {
+            if !isMultiline && (current == 0x0A || current == 0x0D) {
+                break
+            }
+
+            position += 1
+        }
+
+        if !matches(closing) {
+            report(.ERR_UnterminatedRawString, TextSpan(from: start, to: position), "unterminated raw string literal; expected '\(closing)'")
+            return Scanned(.RawStringLiteralToken, .Text(textBetween(contentStart, position)))
+        }
+
+        let content = textBetween(contentStart, position)
+        position += closing.utf8Count
+        return Scanned(.RawStringLiteralToken, .Text(content))
+    }
+
+    /// A '\(…)' hole: its source as it is, which the parser parses again;
+    /// nested strings and parentheses are only stepped over.
+    fn scanInterpolation(_ parts: inout StringPart[>..]) {
+        let start = position
+        position += 2
+        let innerStart = position
+        var depth = 1
+        while !atEnd && depth > 0 {
+            let c = current
+            if c == 0x28 {
+                depth += 1
+                position += 1
+            } else if c == 0x29 {
+                depth -= 1
+                position += 1
+            } else if c == 0x22 {
+                skipNestedString()
+            } else if c == 0x27 {
+                skipNestedChar()
+            } else if c == 0x0A || c == 0x0D {
+                break
+            } else {
+                position += 1
+            }
+        }
+
+        if depth != 0 {
+            let end = position - start > 2 ? position : start + 2
+            report(.ERR_UnterminatedInterpolation, TextSpan(from: start, to: end), "unterminated string interpolation; expected ')'")
+            // Still a part, so that the token's text is tiled.
+            parts.append(StringPart(.Interpolation, textBetween(innerStart, position), TextSpan(from: start - tokenStart, to: position - tokenStart)))
+            return
+        }
+
+        parts.append(StringPart(.Interpolation, textBetween(innerStart, position - 1), TextSpan(from: start - tokenStart, to: position - tokenStart)))
+    }
+
+    fn skipNestedString() {
+        if matches("\"\"\"") {
+            position += 3
+            while !atEnd && !matches("\"\"\"") {
+                position += 1
+            }
+
+            if matches("\"\"\"") {
+                position += 3
+            }
+
+            return
+        }
+
+        position += 1
+        while !atEnd && current != 0x22 && current != 0x0A && current != 0x0D {
+            position += current == 0x5C ? 2 : 1
+        }
+
+        position = position < length ? position : length
+        if !atEnd && current == 0x22 {
+            position += 1
+        }
+    }
+
+    fn skipNestedChar() {
+        position += 1
+        while !atEnd && current != 0x27 && current != 0x0A && current != 0x0D {
+            position += current == 0x5C ? 2 : 1
+        }
+
+        position = position < length ? position : length
+        if !atEnd && current == 0x27 {
+            position += 1
+        }
+    }
+
+    /// Ends a run of literal text: its cooked text and its source's span,
+    /// so that the parts tile the token.
+    fn flushLiteral(_ parts: inout StringPart[>..], _ builder: TextBuilder, _ rawStart: Int) {
+        if position == rawStart {
+            return
+        }
+
+        parts.append(StringPart(.Literal, builder.build(), TextSpan(from: rawStart - tokenStart, to: position - tokenStart)))
+        builder.clear()
+    }
+
+    static fn finish(_ kind: SableKind, _ parts: StringPart[>..]) -> Scanned {
+        // A string with no holes has its cooked value.
+        for part in parts {
+            if part.kind == .Interpolation {
+                return Scanned(kind, none, parts)
+            }
+        }
+
+        var value = ""
+        for part in parts {
+            value = value + part.text
+        }
+
+        return Scanned(kind, .Text(value), parts)
+    }
+
+    // ---- Punctuation ------------------------------------------------------
+
+    fn scanPunctuation() -> SableKind {
+        let c = current
+        let at = position
+        position += 1
+        if c == 0x28 {
+            bracketDepth += 1
+            return .OpenParenToken
+        }
+
+        if c == 0x29 {
+            if bracketDepth > 0 {
+                bracketDepth -= 1
+            }
+
+            return .CloseParenToken
+        }
+
+        if c == 0x5B {
+            bracketDepth += 1
+            return .OpenBracketToken
+        }
+
+        if c == 0x5D {
+            if bracketDepth > 0 {
+                bracketDepth -= 1
+            }
+
+            return .CloseBracketToken
+        }
+
+        return match c {
+            case 0x7B => .OpenBraceToken
+            case 0x7D => .CloseBraceToken
+            case 0x2C => .CommaToken
+            case 0x3B => .SemicolonToken
+            case 0x3A => .ColonToken
+            case 0x40 => .AtToken
+            case 0x23 => .HashToken
+            case 0x7E => .TildeToken
+            case 0x5C => .BackslashToken
+            case 0x24 => .DollarToken
+            case 0x2E => dot()
+            case 0x3F => question()
+            case 0x2B => orEquals(.PlusToken, .PlusEqualsToken)
+            case 0x2D => minus()
+            case 0x2A => orEquals(.StarToken, .StarEqualsToken)
+            case 0x2F => orEquals(.SlashToken, .SlashEqualsToken)
+            case 0x25 => orEquals(.PercentToken, .PercentEqualsToken)
+            case 0x5E => orEquals(.CaretToken, .CaretEqualsToken)
+            case 0x26 => ampersand()
+            case 0x7C => pipe()
+            case 0x3D => equals()
+            case 0x21 => bang()
+            case 0x3C => less()
+            case 0x3E => greater()
+            default   => unexpected(at)
+        }
+    }
+
+    /// Reports the scalar at the offset as unexpected, the whole of it; a
+    /// control or format character is named by its code point alone.
+    fn unexpected(_ at: Int) -> SableKind {
+        let c = scalarAt(at)
+        position = at + c.utf8Length
+        let category = c.generalCategory
+        let message = category == .Control || category == .Format ? "unexpected character U+\(Lexer.hex(c.codePoint, 4))" : "unexpected character '\(c)' (U+\(Lexer.hex(c.codePoint, 4)))"
+        report(.ERR_UnexpectedCharacter, TextSpan(from: at, to: position), message)
+        return .BadToken
+    }
+
+    fn orEquals(_ alone: SableKind, _ withEquals: SableKind) -> SableKind {
+        if current == 0x3D {
+            position += 1
+            return withEquals
+        }
+
+        return alone
+    }
+
+    fn dot() -> SableKind {
+        if current == 0x2E && next == 0x2E {
+            position += 2
+            return .DotDotDotToken
+        }
+
+        if current == 0x2E && next == 0x3C {
+            position += 2
+            return .DotDotLessToken
+        }
+
+        if current == 0x2E {
+            position += 1
+            return .DotDotToken
+        }
+
+        return .DotToken
+    }
+
+    fn question() -> SableKind {
+        if current == 0x2E {
+            position += 1
+            return .QuestionDotToken
+        }
+
+        if current == 0x3F && next == 0x3D {
+            position += 2
+            return .QuestionQuestionEqualsToken
+        }
+
+        if current == 0x3F {
+            position += 1
+            return .QuestionQuestionToken
+        }
+
+        return .QuestionToken
+    }
+
+    fn minus() -> SableKind {
+        if current == 0x3E {
+            position += 1
+            return .ArrowToken
+        }
+
+        return orEquals(.MinusToken, .MinusEqualsToken)
+    }
+
+    fn ampersand() -> SableKind {
+        if current == 0x26 {
+            position += 1
+            return .AmpersandAmpersandToken
+        }
+
+        // '&+', '&-' and '&*': the wrapping operators, and their compound
+        // assignments.
+        if current == 0x2B || current == 0x2D || current == 0x2A {
+            let wrapping = current
+            position += 1
+            if current == 0x3D {
+                position += 1
+                return wrapping == 0x2B ? .AmpersandPlusEqualsToken : wrapping == 0x2D ? .AmpersandMinusEqualsToken : .AmpersandStarEqualsToken
+            }
+
+            return wrapping == 0x2B ? .AmpersandPlusToken : wrapping == 0x2D ? .AmpersandMinusToken : .AmpersandStarToken
+        }
+
+        return orEquals(.AmpersandToken, .AmpersandEqualsToken)
+    }
+
+    fn pipe() -> SableKind {
+        if current == 0x7C {
+            position += 1
+            return .PipePipeToken
+        }
+
+        return orEquals(.PipeToken, .PipeEqualsToken)
+    }
+
+    fn equals() -> SableKind {
+        if current == 0x3D && next == 0x3D {
+            position += 2
+            return .EqualsEqualsEqualsToken
+        }
+
+        if current == 0x3D {
+            position += 1
+            return .EqualsEqualsToken
+        }
+
+        if current == 0x3E {
+            position += 1
+            return .FatArrowToken
+        }
+
+        return .EqualsToken
+    }
+
+    fn bang() -> SableKind {
+        if current == 0x3D && next == 0x3D {
+            position += 2
+            return .BangEqualsEqualsToken
+        }
+
+        return orEquals(.BangToken, .BangEqualsToken)
+    }
+
+    fn less() -> SableKind {
+        if current == 0x3C && next == 0x3D {
+            position += 2
+            return .LessLessEqualsToken
+        }
+
+        if current == 0x3C {
+            position += 1
+            return .LessLessToken
+        }
+
+        return orEquals(.LessToken, .LessEqualsToken)
+    }
+
+    fn greater() -> SableKind {
+        // '>>' is one token here; the parser splits it where it closes two
+        // lists of generic arguments, as Roslyn does.
+        if current == 0x3E && next == 0x3D {
+            position += 2
+            return .GreaterGreaterEqualsToken
+        }
+
+        if current == 0x3E {
+            position += 1
+            return .GreaterGreaterToken
+        }
+
+        return orEquals(.GreaterToken, .GreaterEqualsToken)
+    }
+
+    // ---- Statement terminators (spec/lexical.md §4) -----------------------
+
+    /// Marks each token after which a newline ends the statement: a token
+    /// whose mark changes is replaced, the rest kept as they are.
+    public static fn markTerminators(_ tokens: inout GreenNode[>..]) {
+        // Rule 3 counts unbalanced ( and [; a '{' in them opens a body of
+        // statements, where newlines end statements again, so each brace
+        // starts its own count and its '}' puts the outer one back.
+        var depth = 0
+        var outer: Int[>..] = []
+        for i in 0..<tokens.count {
+            let terminates = i == tokens.count - 1 || Lexer.terminates(tokens, i, &depth, &outer)
+            if tokens[i].isFlagged != terminates {
+                tokens[i] = tokens[i].flagged(terminates)
+            }
+        }
+    }
+
+    static fn terminates(_ tokens: GreenNode[>..], _ i: Int, _ depth: inout Int, _ outer: inout Int[>..]) -> Bool {
+        let kind = tokens[i].syntaxKind
+        if kind == .OpenParenToken || kind == .OpenBracketToken {
+            depth += 1
+        } else if kind == .CloseParenToken || kind == .CloseBracketToken {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if kind == .OpenBraceToken {
+            outer.append(depth)
+            depth = 0
+        } else if kind == .CloseBraceToken {
+            depth = outer.isEmpty ? 0 : outer.removeLast()
+        } else if kind == .SemicolonToken {
+            return true
+        }
+
+        if i + 1 >= tokens.count {
+            return false
+        }
+
+        let next = tokens[i + 1]
+        if !Lexer.hasNewLine(tokens[i].trailingTrivia) && !Lexer.hasNewLine(next.leadingTrivia) {
+            return false
+        }
+
+        // Rule 3: inside unbalanced ( or [, newlines never terminate.
+        if depth > 0 {
+            return false
+        }
+
+        // A jump ends its statement at a newline, whatever follows.
+        if SyntaxFacts.alwaysTerminates(kind) {
+            return true
+        }
+
+        // Rule 1: the statement must be able to end here.
+        if !SyntaxFacts.canEndStatement(kind) {
+            return false
+        }
+
+        // Rule 2: the next line must not open with a continuation; 'while'
+        // starts a statement of its own, so it continues only the
+        // 'repeat { }' its '}' closes.
+        return !(SyntaxFacts.continuesStatement(next.syntaxKind) && (next.syntaxKind != .WhileKeyword || kind == .CloseBraceToken))
+    }
+
+    static fn hasNewLine(_ trivia: GreenNode[:]) -> Bool {
+        for piece in trivia {
+            if piece.kind == SableKind.NewLineTrivia.raw {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // ---- Conditional compilation (spec/lexical.md §9) ---------------------
+
+    /// Whether no enclosing conditional excludes the text.
+    var isActive: Bool {
+        get {
+            for state in conditionals {
+                if state != .Taking {
+                    return false
+                }
+            }
+
+            return true
+        }
+    }
+
+    /// Whether every conditional below the innermost one is taking.
+    var isEnclosingActive: Bool {
+        get {
+            var i = 0
+            while i < conditionals.count - 1 {
+                if conditionals[i] != .Taking {
+                    return false
+                }
+
+                i += 1
+            }
+
+            return true
+        }
+    }
+
+    /// Whether only white space is between the offset and its line's start.
+    fn isAtLineStart(_ at: Int) -> Bool {
+        return indentBefore(at) >= 0
+    }
+
+    fn isDirectiveAhead() -> Bool {
+        if current != 0x23 || !isAtLineStart(position) {
+            return false
+        }
+
+        let start = position + 1
+        var i = start
+        while i < length {
+            let c = scalarAt(i)
+            if !SyntaxFacts.isIdentifierContinue(c) {
+                break
+            }
+
+            i += c.utf8Length
+        }
+
+        // A directive is first on its line, known or not (spec/lexical.md
+        // §9); the builtins are the exception, so that an expression may
+        // begin a line with '#file'.
+        let name = textBetween(start, i)
+        return !name.isEmpty && name != "file" && name != "line" && name != "column" && name != "function" && name != "module" && name != "expression" && name != "available" && name != "embed"
+    }
+
+    /// A directive's line, applied to the conditionals.
+    fn scanDirective(_ builder: inout GreenNode[>..]) {
+        let start = position
+        position += 1
+        let nameStart = position
+        while !atEnd {
+            let c = scalarAt(position)
+            if !SyntaxFacts.isIdentifierContinue(c) {
+                break
+            }
+
+            position += c.utf8Length
+        }
+
+        let name = textBetween(nameStart, position)
+        let argumentStart = position
+        while !atEnd && current != 0x0A && current != 0x0D {
+            position += 1
+        }
+
+        let argument = Lexer.trimmed(textBetween(argumentStart, position))
+        applyDirective(name, argument, TextSpan(from: start, to: position))
+        sawDirective = true
+        builder.append(trivia(.DirectiveTrivia, start))
+    }
+
+    fn applyDirective(_ name: String, _ argument: String, _ span: TextSpan) {
+        if name == "if" {
+            conditionals.append(.Skipping)
+            if isEnclosingActive {
+                conditionals[conditionals.count - 1] = evaluateCondition(argument, span) ? .Taking : .Skipping
+            } else {
+                conditionals[conditionals.count - 1] = .Done
+            }
+        } else if name == "elseif" {
+            if !requireOpenConditional("#elseif", span) {
+                return
+            }
+
+            let state = conditionals[conditionals.count - 1]
+            if state == .Taking || state == .Done {
+                conditionals[conditionals.count - 1] = .Done
+            } else {
+                conditionals[conditionals.count - 1] = isEnclosingActive && evaluateCondition(argument, span) ? .Taking : .Skipping
+            }
+        } else if name == "else" {
+            if !requireOpenConditional("#else", span) {
+                return
+            }
+
+            let state = conditionals[conditionals.count - 1]
+            conditionals[conditionals.count - 1] = state == .Skipping && isEnclosingActive ? .Taking : .Done
+        } else if name == "endif" {
+            if !requireOpenConditional("#endif", span) {
+                return
+            }
+
+            _ = conditionals.removeLast()
+        } else if name == "error" {
+            if isActive {
+                report(.ERR_UserError, span, Lexer.directiveMessage(argument))
+            }
+        } else if name == "warning" {
+            if isActive {
+                warning(.WRN_UserWarning, span, Lexer.directiveMessage(argument))
+            }
+        } else {
+            report(.ERR_UnknownDirective, span, "unknown directive '#\(name)'")
+        }
+    }
+
+    fn requireOpenConditional(_ directive: String, _ span: TextSpan) -> Bool {
+        if !conditionals.isEmpty {
+            return true
+        }
+
+        report(.ERR_UnmatchedDirective, span, "'\(directive)' has no matching '#if'")
+        return false
+    }
+
+    fn evaluateCondition(_ condition: String, _ span: TextSpan) -> Bool {
+        let (value, problem) = DirectiveCondition.evaluate(condition, options)
+        if let problem = problem {
+            report(.ERR_BadDirectiveCondition, span, problem)
+        }
+
+        return value
+    }
+
+    /// The message of '#error' or '#warning', out of its '("…")'.
+    static fn directiveMessage(_ argument: String) -> String {
+        var message = Lexer.trimmed(argument)
+        let count = message.utf8Count
+        if count >= 2 && message.utf8[0] == 0x28 && message.utf8[count - 1] == 0x29 {
+            message = Lexer.trimmed(Lexer.slice(message, 1, count - 1))
+        }
+
+        let length = message.utf8Count
+        if length >= 2 && message.utf8[0] == 0x22 && message.utf8[length - 1] == 0x22 {
+            message = Lexer.slice(message, 1, length - 1)
+        }
+
+        return message.isEmpty ? "(no message)" : message
+    }
+
+    /// One line of an inactive region.
+    fn scanDisabledLine() {
+        while !atEnd && current != 0x0A && current != 0x0D {
+            position += 1
+        }
+
+        if atEnd {
+            return
+        }
+
+        if current == 0x0D && next == 0x0A {
+            position += 2
+        } else {
+            position += 1
+        }
+    }
+
+    // ---- Text -------------------------------------------------------------
+
+    /// The text between two UTF-8 offsets.
+    public static fn slice(_ text: String, _ start: Int, _ end: Int) -> String {
+        if start >= end {
+            return ""
+        }
+
+        return text[String.Index(utf8Offset: start)..<String.Index(utf8Offset: end)].toString()
+    }
+
+    /// The scalar at a UTF-8 offset.
+    public static fn scalar(_ text: String, _ at: Int) -> Char {
+        return text[String.Index(utf8Offset: at)]
+    }
+
+    static fn isSpace(_ c: U8) -> Bool {
+        return c == 0x20 || c == 0x09 || c == 0x0B || c == 0x0C
+    }
+
+    static fn isDigit(_ c: U8) -> Bool {
+        return c >= 0x30 && c <= 0x39
+    }
+
+    static fn isAsciiLetterOrDigit(_ c: U8) -> Bool {
+        return Lexer.isDigit(c) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+    }
+
+    static fn isRadixDigit(_ c: U8, _ radix: Int) -> Bool {
+        return match radix {
+            case 2  => c == 0x30 || c == 0x31
+            case 8  => c >= 0x30 && c <= 0x37
+            case 10 => Lexer.isDigit(c)
+            case 16 => Lexer.isDigit(c) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66)
+            default => false
+        }
+    }
+
+    static fn hexValue(_ c: U8) -> Int {
+        if c <= 0x39 {
+            return Int(c - 0x30)
+        }
+
+        return c <= 0x46 ? Int(c - 0x41) + 10 : Int(c - 0x61) + 10
+    }
+
+    static fn ascii(_ c: U8) -> String {
+        return "\(Char.fromCodePoint(value: Int(c))!)"
+    }
+
+    /// The number in upper-case hexadecimal, at least so many digits.
+    public static fn hex(_ value: Int, _ digits: Int) -> String {
+        let alphabet = "0123456789ABCDEF".utf8Bytes()
+        var kept: U8[>..] = []
+        var v = value
+        while v > 0 || kept.count < digits {
+            kept.append(alphabet[v % 16])
+            v /= 16
+        }
+
+        kept.reverse()
+        return String.fromUtf8Lossy(kept)
+    }
+
+    static fn withoutUnderscores(_ text: String) -> String {
+        if !text.utf8.contains(0x5F) {
+            return text
+        }
+
+        var kept: U8[>..] = []
+        for b in text.utf8 {
+            if b != 0x5F {
+                kept.append(b)
+            }
+        }
+
+        return String.fromUtf8Lossy(kept)
+    }
+
+    /// White space as .NET's char.IsWhiteSpace has it: Unicode's
+    /// White_Space.
+    public static fn isWhiteSpace(_ c: Char) -> Bool {
+        return c.isWhitespace
+    }
+
+    static fn isWhiteSpaceOnly(_ text: String) -> Bool {
+        for c in text {
+            if !c.isWhitespace {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The text without white space at either end, as .NET's Trim().
+    public static fn trimmed(_ text: String) -> String {
+        var start = 0
+        var end = text.utf8Count
+        while start < end {
+            let c = Lexer.scalar(text, start)
+            if !c.isWhitespace {
+                break
+            }
+
+            start += c.utf8Length
+        }
+
+        while end > start {
+            var i = end - 1
+            while i > start && (text.utf8[i] & 0xC0) == 0x80 {
+                i -= 1
+            }
+
+            if !Lexer.scalar(text, i).isWhitespace {
+                break
+            }
+
+            end = i
+        }
+
+        return Lexer.slice(text, start, end)
+    }
+
+    /// Whether two names are the same, ignoring the case of ASCII letters,
+    /// as the target's names are compared.
+    public static fn equalsIgnoringCase(_ a: String, _ b: String) -> Bool {
+        return a.lowercased() == b.lowercased()
+    }
+}

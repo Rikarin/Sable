@@ -1,0 +1,155 @@
+module Compiler.CodeGen
+
+// What LLVM is told of a value beyond its type (#635), as rustc and Swift
+// tell it: that a reference is not null and points to a whole object
+// ('!nonnull', '!dereferenceable', '!align', and 'nonnull' on a parameter
+// or a result), that a value is not undefined ('noundef'), what range a tag
+// or a length is in ('!range'), and that a load from a vtable, a witness
+// table or type metadata reads what never changes ('!invariant.load').
+//
+// A fact that does not hold is undefined behaviour that LLVM acts on
+// silently, so each is said only where it is known to hold, and nothing is
+// said of:
+//
+// - an optional reference (an enum: null is its 'none'), a weak or an
+//   unowned one (their own storage types), an 'Object' (which may be an
+//   async function's frame), or a reference of a type that mentions a type
+//   parameter;
+// - storage that may hold no value, or bits of another type: a global
+//   (which may be read before it is set), a slab or a coroutine's frame
+//   (whose slots fill as it runs), the fields of an object made with some
+//   left empty ('emptyFrom'), a box, a closure's fields that hold without
+//   owning, a slot that holds without owning, an array's element (an
+//   appended hole is room, not yet a value), an enum's payload area, and
+//   what raw pointers read;
+// - an integer, a float or an aggregate, but for a length in a live
+//   object's header: as a parameter, a result or a load, any of them may
+//   carry the bits of padding, a union or a buffer's unwritten room that a
+//   raw read gave, which are undefined to LLVM, so 'noundef' on them is
+//   left for when the compiler can tell such values apart;
+// - an array's count, which is read frozen (FunctionEmitter.countOf): a
+//   '!noundef' would let LLVM drop the freeze, and a range on a load that
+//   may be poison says nothing through it;
+// - a Bool's range: it is an 'i1' everywhere, in memory too, which LLVM
+//   already knows is 0 or 1.
+//
+// Storage is zeroed when a value is taken from it or destroyed in it
+// (FunctionEmitter's 'load [take]' and 'destroy_addr'), so a reference's
+// storage may hold null after its value has gone; only a read of a value
+// the SIL says is there — a copy, a borrow, a take — is told it is not
+// null. The destroy's own read, which tests for null, is told nothing.
+
+import Compiler.SIL
+
+extension LlvmEmitter {
+    /// The class of a reference of the type that is never null: a class's,
+    /// not an async function's frame's, and not one only metadata lays out.
+    static fn nonNullClass(_ type: SilType) -> ClassType? {
+        guard let classType = type as? ClassType, !classType.isCoroutineFrame, !SilType.mentionsOpaque(classType) else {
+            return none
+        }
+
+        return classType
+    }
+
+    /// What a parameter or a result of the type is said to be: a reference
+    /// that is never null, 'noundef nonnull'; nothing for any other.
+    static fn valueAttributes(_ type: SilType) -> String => LlvmEmitter.nonNullClass(type) == none ? "" : " noundef nonnull"
+
+    /// The same of a function's result, before its type: where the result
+    /// is such a reference returned as itself, not in memory nor beside an
+    /// error.
+    static fn resultAttributes(_ type: FunctionType) -> String {
+        if type.thrown != none || LlvmEmitter.returnsInMemory(type) || LlvmEmitter.nonNullClass(type.result) == none {
+            return ""
+        }
+
+        return "noundef nonnull "
+    }
+
+    /// The bytes and alignment an object of the class is known to have: its
+    /// own layout's size (a subclass's object is larger), and a pointer's
+    /// alignment, which every place an object is made — the heap, a frame,
+    /// a constant — gives it at least.
+    static fn objectBytes(_ classType: ClassType) -> (size: Int, align: Int) => (size: TypeLayout.object(classType).size, align: LlvmEmitter.pointerBytes.min(other: LlvmEmitter.heapAlign))
+
+    /// What a load of a value of the type from the address is told, after
+    /// its TBAA: for a reference that is never null, read from storage that
+    /// holds a value of its type whenever the SIL reads it, that it is not
+    /// null, not undefined, and an object's bytes, aligned; otherwise
+    /// nothing.
+    static fn loadFacts(_ address: SilValue, _ type: SilType) -> String {
+        guard let classType = LlvmEmitter.nonNullClass(type), LlvmEmitter.holdsValue(address) else {
+            return ""
+        }
+
+        let (size, align) = LlvmEmitter.objectBytes(classType)
+        return ", !nonnull !{}, !noundef !{}, !dereferenceable !{i64 \(size)}, !align !{i64 \(align)}"
+    }
+
+    /// Whether the storage holds a value of its own type whenever the SIL
+    /// reads one there: a local's slot that owns what it holds, a
+    /// parameter's storage, an object's field that its initialiser must
+    /// store before anything reads it, or a part of one of those. Not a
+    /// global, an element, an enum's payload, a box, a frame, nor anything
+    /// raw (above).
+    static fn holdsValue(_ address: SilValue) -> Bool {
+        if let slot = address as? AllocStackInst {
+            return !slot.unmanaged
+        }
+
+        if let argument = address as? SilArgument {
+            return argument.block === argument.block.function.entry
+        }
+
+        if let element = address as? RefElementAddrInst {
+            guard let classType = element.reference.type as? ClassType, !classType.isCoroutineFrame, classType.boxed == none, classType.emptyFrom == none else {
+                return false
+            }
+
+            return !classType.unmanagedFields.contains(element.fieldIndex)
+        }
+
+        if let element = address as? StructElementAddrInst {
+            if let pointer = element.address.type as? AddressType, let structType = pointer.pointee as? StructType, !structType.isInline {
+                return LlvmEmitter.holdsValue(element.address)
+            }
+
+            return false
+        }
+
+        if let element = address as? TupleElementAddrInst {
+            return LlvmEmitter.holdsValue(element.address)
+        }
+
+        return false
+    }
+
+    /// '!range' of a tagged enum's tag read from storage that holds one of
+    /// its values: one of its cases' indices (storage zeroed after its value
+    /// was taken reads as case 0, in the range too). Nothing where the cases
+    /// fill the tag's type, which a range cannot say.
+    static fn tagRange(_ enumType: EnumType) -> String {
+        let type = LlvmEmitter.tagType(enumType)
+        let count = enumType.cases.count
+        if count == 0 || (type == "i8" && count >= 256) {
+            return ""
+        }
+
+        return ", !range !{\(type) 0, \(type) \(count)}"
+    }
+
+    /// '!range' and '!noundef' of a length in a live object's header — a
+    /// string's UTF-8 length, an array's capacity, a frame array's count —
+    /// which is never negative and always written.
+    static var lengthFacts: String => ", !range !{i64 0, i64 9223372036854775807}, !noundef !{}"
+
+    /// '!invariant.load': a load from a vtable, a witness table or type
+    /// metadata, or of a metadata's value-witness table, all of which are
+    /// written once, before any Sable code can reach them (a constant, or
+    /// the runtime's record made under its lock and never changed), and
+    /// never freed. Not the object's header word, which is the object's own
+    /// memory and another's after it is freed, nor a cache of the runtime's
+    /// answer, which starts empty.
+    static var invariantLoad: String => ", !invariant.load !{}"
+}

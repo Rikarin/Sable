@@ -1,0 +1,490 @@
+module Main
+
+// src/Sable.Driver/ConsoleOutput.cs: what two of the global options
+// (GlobalOptions.sb) do to the output: standard error coloured as Cargo
+// colours it (ColorWriter), or what goes to it turned into JSON objects,
+// one a line, on standard output (JsonMessageWriter). Program.cs puts the
+// writers in Console.Out's and Console.Error's place
+// (GlobalOptions.install); here 'Lines' (ToolCommands.sb) is Console, and
+// what the C# writes to the raw streams (a dump, a program's output) goes
+// past them as it does there.
+
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+/// What a line writer does with each whole line.
+enum LineWriterKind {
+    /// ColorWriter: to standard error, coloured.
+    Colour
+
+    /// JsonMessageWriter: to standard output, as JSON.
+    Json
+}
+
+/// A diagnostic a JSON writer has seen the header of, and the lines after.
+struct PendingDiagnostic {
+    var severity: String
+    var code: String
+    var message: String
+    var file: String? = none
+    var line: Int = 0
+    var column: Int = 0
+    var rendered: String[>..] = []
+
+    init(_ severity: String, _ code: String, _ message: String) {
+        self.severity = severity
+        self.code = code
+        self.message = message
+    }
+}
+
+/// A writer that hands each whole line it is given to the colouring or
+/// the JSON writer (LineWriter, ColorWriter and JsonMessageWriter). Every
+/// command writes its diagnostics and status lines a line at a time, so
+/// the line is the unit they work on.
+final class LineWriter {
+    let kind: LineWriterKind
+
+    /// JsonMessageWriter's 'passThrough': the command's own output, where
+    /// a line that is not part of a diagnostic is written as it is.
+    let passThrough: Bool
+
+    var pending: U8[>..] = []
+    var diagnostic: PendingDiagnostic? = none
+
+    init(_ kind: LineWriterKind, passThrough: Bool) {
+        self.kind = kind
+        self.passThrough = passThrough
+    }
+
+    fn write(_ text: String) {
+        for byte in text.utf8Bytes() {
+            if byte == 0x0A {
+                var end = pending.count
+                while end > 0 && pending[end - 1] == 0x0D {
+                    end -= 1
+                }
+
+                let line = String.fromUtf8Lossy(pending[0..<end])
+                pending = []
+                writeLine(line)
+            } else {
+                pending.append(byte)
+            }
+        }
+    }
+
+    fn flush() {
+        if !pending.isEmpty {
+            let line = String.fromUtf8Lossy(pending)
+            pending = []
+            writeLine(line)
+        }
+
+        if kind == .Json, let pendingLine = diagnostic {
+            emit(pendingLine)
+            diagnostic = none
+        }
+    }
+
+    fn writeLine(_ line: String) {
+        if kind == .Colour {
+            var errors = StandardError()
+            errors.write(ColorWriter.colour(line) + Platform.newline)
+            return
+        }
+
+        if var pendingLine = diagnostic {
+            if pendingLine.file == none, let (file, number, column) = JsonMessageWriter.location(line) {
+                pendingLine.file = file
+                pendingLine.line = number
+                pendingLine.column = column
+                pendingLine.rendered.append(line)
+                diagnostic = pendingLine
+                return
+            }
+
+            if JsonMessageWriter.isExcerpt(line) || line.hasPrefix("   = ") {
+                pendingLine.rendered.append(line)
+                diagnostic = pendingLine
+                return
+            }
+
+            emit(pendingLine)
+            diagnostic = none
+        }
+
+        if let (severity, code, message) = JsonMessageWriter.header(line) {
+            var opened = PendingDiagnostic(severity, code, message)
+            opened.rendered = [line]
+            diagnostic = opened
+            return
+        }
+
+        if passThrough {
+            LineWriter.writeOut(line)
+            return
+        }
+
+        if line.trimmed().isEmpty {
+            return
+        }
+
+        let json = JsonLine()
+        json.string("type", "diagnostic")
+        if let (severity, file, number, message) = JsonMessageWriter.plain(line) {
+            json.string("severity", severity)
+            json.null("code")
+            json.string("message", message)
+            if let place = file {
+                json.string("file", place)
+                json.number("line", number)
+            }
+
+            json.string("rendered", line)
+            LineWriter.writeOut(json.build())
+            return
+        }
+
+        let message = JsonLine()
+        message.string("type", "message")
+        message.string("text", line)
+        LineWriter.writeOut(message.build())
+    }
+
+    fn emit(_ pendingLine: PendingDiagnostic) {
+        let json = JsonLine()
+        json.string("type", "diagnostic")
+        json.string("severity", pendingLine.severity)
+        json.string("code", pendingLine.code)
+        json.string("message", pendingLine.message)
+        if let file = pendingLine.file {
+            json.string("file", file)
+            json.number("line", pendingLine.line)
+            json.number("column", pendingLine.column)
+        }
+
+        var rendered = ""
+        for (i, line) in pendingLine.rendered.enumerated() {
+            rendered += i == 0 ? line : "\n" + line
+        }
+
+        json.string("rendered", rendered)
+        LineWriter.writeOut(json.build())
+    }
+
+    /// A line to the real standard output.
+    static fn writeOut(_ line: String) {
+        var stdout = StandardOutput()
+        stdout.write(line + Platform.newline)
+    }
+}
+
+/// One JSON object on a line, as Utf8JsonWriter writes it with
+/// JavaScriptEncoder.UnsafeRelaxedJsonEscaping: no white space, a
+/// message's quotes and arrows left readable.
+final class JsonLine {
+    var text: String = "{"
+
+    init() { }
+
+    fn key(_ name: String) {
+        if text != "{" {
+            text += ","
+        }
+
+        text += JsonText.relaxedQuoted(name) + ":"
+    }
+
+    fn string(_ name: String, _ value: String) {
+        key(name)
+        text += JsonText.relaxedQuoted(value)
+    }
+
+    fn number(_ name: String, _ value: Int) {
+        key(name)
+        text += "\(value)"
+    }
+
+    fn null(_ name: String) {
+        key(name)
+        text += "null"
+    }
+
+    fn build() -> String {
+        return text + "}"
+    }
+}
+
+/// Colours standard error as Cargo does: 'error' red, 'warning' yellow, a
+/// location's arrow blue, and the right-aligned verb of a status line
+/// ('   Compiling', '    Finished') green. The text is the same as without
+/// colour; only escape codes are added.
+struct ColorWriter {
+    static let reset: String = "\u{1B}[0m"
+    static let red: String = "\u{1B}[1;31m"
+    static let yellow: String = "\u{1B}[1;33m"
+    static let green: String = "\u{1B}[1;32m"
+    static let blue: String = "\u{1B}[1;34m"
+
+    /// Colours one line of standard error.
+    static fn colour(_ line: String) -> String {
+        let chars = TextScan.chars(line)
+
+        // '^(error|warning)(\[S\d{4}\])?(:)'
+        for level in ["error", "warning"] {
+            guard line.hasPrefix(level) else {
+                continue
+            }
+
+            var at = level.count
+            if at + 7 <= chars.count && chars[at] == '[' && TextScan.code(chars, at + 1) && chars[at + 6] == ']' {
+                at += 7
+            }
+
+            if at < chars.count && chars[at] == ':' {
+                let colour = level == "error" ? ColorWriter.red : ColorWriter.yellow
+                return colour + TextScan.text(chars, 0, at + 1) + ColorWriter.reset + TextScan.text(chars, at + 1, chars.count)
+            }
+        }
+
+        // The status verb is right-aligned to twelve columns: '   Compiling app'.
+        let units = TextScan.utf16(line)
+        if units.count > 12 && units[12] == 0x20 && units[0] == 0x20 {
+            var start = 0
+            while start < 12 && TextScan.isWhiteUnit(units[start]) {
+                start += 1
+            }
+
+            var verb = start < 12 && units[start] >= 0x41 && units[start] <= 0x5A && 12 - start > 1
+            var i = start + 1
+            while verb && i < 12 {
+                verb = units[i] >= 0x61 && units[i] <= 0x7A
+                i += 1
+            }
+
+            if verb {
+                return ColorWriter.green + TextScan.text(chars, 0, 12) + ColorWriter.reset + TextScan.text(chars, 12, chars.count)
+            }
+        }
+
+        // '^(\s*)(-->|\|)'
+        var at = 0
+        while at < chars.count && TextScan.isWhite(chars[at]) {
+            at += 1
+        }
+
+        if at + 3 <= chars.count && chars[at] == '-' && chars[at + 1] == '-' && chars[at + 2] == '>' {
+            return TextScan.text(chars, 0, at) + ColorWriter.blue + "-->" + ColorWriter.reset + TextScan.text(chars, at + 3, chars.count)
+        }
+
+        if at < chars.count && chars[at] == '|' {
+            return TextScan.text(chars, 0, at) + ColorWriter.blue + "|" + ColorWriter.reset + TextScan.text(chars, at + 1, chars.count)
+        }
+
+        return line
+    }
+}
+
+/// The lines of a diagnostic as Diagnostic.Format writes them, read back
+/// (JsonMessageWriter's regular expressions).
+struct JsonMessageWriter {
+    /// '^(error|warning|info|note)\[(S\d{4})\]: (.*)$'
+    static fn header(_ line: String) -> (String, String, String)? {
+        let chars = TextScan.chars(line)
+        for level in ["error", "warning", "info", "note"] {
+            let at = level.count
+            // '[S1234]: ' after the level, then the message.
+            if line.hasPrefix(level) && at + 9 <= chars.count && chars[at] == '[' && TextScan.code(chars, at + 1) && chars[at + 6] == ']' && chars[at + 7] == ':' && chars[at + 8] == ' ' {
+                return (level, TextScan.text(chars, at + 1, at + 6), TextScan.text(chars, at + 9, chars.count))
+            }
+        }
+
+        return none
+    }
+
+    /// '^\s*--> (.+):(\d+):(\d+)$'
+    static fn location(_ line: String) -> (String, Int, Int)? {
+        let chars = TextScan.chars(line)
+        var at = 0
+        while at < chars.count && TextScan.isWhite(chars[at]) {
+            at += 1
+        }
+
+        if !(at + 4 <= chars.count && chars[at] == '-' && chars[at + 1] == '-' && chars[at + 2] == '>' && chars[at + 3] == ' ') {
+            return none
+        }
+
+        let start = at + 4
+        var end = chars.count
+        var columnStart = end
+        while columnStart > start && TextScan.isDigit(chars[columnStart - 1]) {
+            columnStart -= 1
+        }
+
+        if columnStart == end || columnStart - 1 <= start || chars[columnStart - 1] != ':' {
+            return none
+        }
+
+        end = columnStart - 1
+        var lineStart = end
+        while lineStart > start && TextScan.isDigit(chars[lineStart - 1]) {
+            lineStart -= 1
+        }
+
+        if lineStart == end || lineStart - 1 <= start || chars[lineStart - 1] != ':' {
+            return none
+        }
+
+        guard let number = TextScan.number(chars, lineStart, end), let column = TextScan.number(chars, columnStart, chars.count) else {
+            return none
+        }
+
+        return (TextScan.text(chars, start, lineStart - 1), number, column)
+    }
+
+    /// '^\s*(\d+ )?\|'
+    static fn isExcerpt(_ line: String) -> Bool {
+        let chars = TextScan.chars(line)
+        var at = 0
+        while at < chars.count && TextScan.isWhite(chars[at]) {
+            at += 1
+        }
+
+        if at < chars.count && chars[at] == '|' {
+            return true
+        }
+
+        var digits = at
+        while digits < chars.count && TextScan.isDigit(chars[digits]) {
+            digits += 1
+        }
+
+        return digits > at && digits + 1 < chars.count && chars[digits] == ' ' && chars[digits + 1] == '|'
+    }
+
+    /// '^(error|warning): (?:(.+?):(\d+): )?(.*)$': the severity, the file
+    /// and line where there are both, and the message.
+    static fn plain(_ line: String) -> (String, String?, Int, String)? {
+        let chars = TextScan.chars(line)
+        for level in ["error", "warning"] {
+            let at = level.count
+            if !(line.hasPrefix(level) && at + 2 <= chars.count && chars[at] == ':' && chars[at + 1] == ' ') {
+                continue
+            }
+
+            let start = at + 2
+            // The shortest file that ':<digits>: ' follows.
+            var colon = start + 1
+            while colon < chars.count {
+                if chars[colon] == ':' {
+                    var digits = colon + 1
+                    while digits < chars.count && TextScan.isDigit(chars[digits]) {
+                        digits += 1
+                    }
+
+                    if digits > colon + 1 && digits + 1 < chars.count && chars[digits] == ':' && chars[digits + 1] == ' ' {
+                        if let number = TextScan.number(chars, colon + 1, digits) {
+                            return (level, TextScan.text(chars, start, colon), number, TextScan.text(chars, digits + 2, chars.count))
+                        }
+                    }
+                }
+
+                colon += 1
+            }
+
+            return (level, none, 0, TextScan.text(chars, start, chars.count))
+        }
+
+        return none
+    }
+}
+
+/// What the writers read a line with: its characters, and runs of them.
+struct TextScan {
+    static fn chars(_ text: String) -> Char[>..] {
+        var chars: Char[>..] = []
+        for c in text {
+            chars.append(c)
+        }
+
+        return chars
+    }
+
+    static fn text(_ chars: Char[>..], _ start: Int, _ end: Int) -> String {
+        let text = TextBuilder()
+        var i = start
+        while i < end {
+            text.append(chars[i])
+            i += 1
+        }
+
+        return text.build()
+    }
+
+    /// The UTF-16 units of a text, as .NET's string indexes it.
+    static fn utf16(_ text: String) -> Int[>..] {
+        var units: Int[>..] = []
+        for c in text {
+            let point = c.codePoint
+            if point >= 0x10000 {
+                units.append(0xD800 + ((point - 0x10000) >> 10))
+                units.append(0xDC00 + ((point - 0x10000) & 0x3FF))
+            } else {
+                units.append(point)
+            }
+        }
+
+        return units
+    }
+
+    /// 'S' and four digits at 'at'.
+    static fn code(_ chars: Char[>..], _ at: Int) -> Bool {
+        if at + 5 > chars.count || chars[at] != 'S' {
+            return false
+        }
+
+        for i in 1...4 {
+            if !TextScan.isDigit(chars[at + i]) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// '\d', of the digits int.Parse reads after it: ASCII's.
+    static fn isDigit(_ c: Char) -> Bool {
+        return c.codePoint >= 0x30 && c.codePoint <= 0x39
+    }
+
+    /// '\s', as .NET's regular expressions have it.
+    static fn isWhite(_ c: Char) -> Bool {
+        return c.isWhitespace
+    }
+
+    static fn isWhiteUnit(_ unit: Int) -> Bool {
+        if unit >= 0xD800 && unit <= 0xDFFF {
+            return false
+        }
+
+        return Char.fromCodePoint(value: unit)?.isWhitespace ?? false
+    }
+
+    /// The digits' value, as int.Parse reads them; none past Int32.
+    static fn number(_ chars: Char[>..], _ start: Int, _ end: Int) -> Int? {
+        var value = 0
+        var i = start
+        while i < end {
+            value = value * 10 + (chars[i].codePoint - 0x30)
+            if value > 2147483647 {
+                return none
+            }
+
+            i += 1
+        }
+
+        return value
+    }
+}

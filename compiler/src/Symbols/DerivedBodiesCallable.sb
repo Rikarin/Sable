@@ -1,0 +1,529 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/DerivedBodies.Callable.cs: what
+// '@reflectable(callable)' makes (docs/06 §6.3): Sable.Core's 'Callable',
+// whose 'describeCallables()' gives each public initialiser, method and
+// operator the type declares (and an enum's cases), and whose 'callMember'
+// and 'callMemberAsync' call the one of an index: a match on it, each arm
+// taking the arguments out of their boxes as the types the member has and
+// calling it as code written out would. A public instance property is two
+// members: its getter and, where code outside may write it, its setter.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// A member — a function, or a property's getter or setter — whether a call
+/// of it waits, and why it cannot be called, if it cannot.
+struct CallableMember {
+    let member: Symbol
+    let waits: Bool
+    let refusal: String?
+    let setter: Bool
+
+    init(_ member: Symbol, _ waits: Bool, _ refusal: String?, setter: Bool = false) {
+        self.member = member
+        self.waits = waits
+        self.refusal = refusal
+        self.setter = setter
+    }
+
+    var function: FunctionSymbol? => member as? FunctionSymbol
+
+    var property: FieldSymbol? => member as? FieldSymbol
+
+    var enumCase: EnumCaseSymbol? => member as? EnumCaseSymbol
+}
+
+extension DerivedBodies {
+    var callableHelpers: NamedTypeSymbol => compilation.getModule("Sable.Core")!.type(named: "CallableMember")!
+
+    fn callable(_ member: DerivedMember, _ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundStatement[>..] {
+        let members = callableMembers(type, selfType)
+        if member == .DescribeCallables {
+            var described: BoundExpression[>..] = []
+            for each in members {
+                described.append(describe(each, selfType))
+            }
+
+            return [BoundReturn(at, BoundArray(at, function.returnType, described))]
+        }
+
+        let waits = member == .CallMemberAsync
+        var arms: BoundMatchArm[>..] = []
+        for i in 0..<members.count {
+            let each = members[i]
+            if each.refusal == none && each.waits == waits {
+                arms.append(BoundMatchArm(at, [BoundLiteralPattern(at, core.int, LiteralValue.Int64(i), false)], none, callArm(each, selfType)))
+            }
+        }
+
+        let missing = BoundReturn(at, tried(helper("missing", [], [])))
+        if arms.isEmpty {
+            return [missing]
+        }
+
+        arms.append(BoundMatchArm(at, [], none, BoundBlock(at, [], [missing])))
+        return [statement(BoundMatch(at, core.void, BoundParameterAccess(at, function.parameters[0]), arms))]
+    }
+
+    /// The public initialisers, methods, operators and instance properties a
+    /// type and its extensions declare, and an enum's cases, in the order
+    /// declared: a property's getter, then its setter where that is public too.
+    fn callableMembers(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> CallableMember[>..] {
+        var found: CallableMember[>..] = []
+        for each in type.members {
+            if let f = each as? FunctionSymbol {
+                let kind = f.functionKind
+                guard kind == .Ordinary || kind == .Initializer || kind == .Operator, f.declaredAccessibility == .Public else {
+                    continue
+                }
+
+                if let derivation = compilation.getDerivation(f) {
+                    let made = derivation.member
+                    if made == .DescribeCallables || made == .CallMember || made == .CallMemberAsync {
+                        continue
+                    }
+                }
+
+                found.append(CallableMember(f, f.isAsync || DerivedBodies.isolated(f, type), refusal(f, type, selfType)))
+                continue
+            }
+
+            // An enum's case, made by calling it: what a list of them offers to choose from.
+            if let enumCase = each as? EnumCaseSymbol {
+                if type.typeKind == .Enum {
+                    found.append(CallableMember(enumCase, false, none))
+                }
+
+                continue
+            }
+
+            if let property = each as? FieldSymbol, !property.isStatic, !property.isConstant, property.backedProperty == none, property.declaredAccessibility == .Public {
+                found.append(CallableMember(property, property.isAsyncGetter || DerivedBodies.isolatedRead(property, type), propertyRefusal(property, type, selfType, setter: false)))
+                if property.isMutable && (!property.isComputed || property.hasSetter) && (property.setterAccessibility ?? .Public) == .Public {
+                    found.append(CallableMember(property, false, propertyRefusal(property, type, selfType, setter: true), setter: true))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// An actor's 'var' read from outside it: on the actor, so the read
+    /// waits. Its 'let' is read where it is.
+    static fn isolatedRead(_ property: FieldSymbol, _ type: NamedTypeSymbol) -> Bool {
+        return type.typeKind == .Actor && property.isMutable && !property.isNonisolated
+    }
+
+    /// Whether an extension holds only of some instances of the type.
+    static fn inConstrainedExtension(_ member: Symbol) -> Bool {
+        guard let extended = member.containingSymbol as? ExtensionSymbol else {
+            return false
+        }
+
+        return extended.isConstrained
+    }
+
+    /// Why a property's getter or setter cannot be called with boxed
+    /// arguments, if it cannot.
+    fn propertyRefusal(_ property: FieldSymbol, _ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol, setter: Bool) -> String? {
+        let of = TypeSubstitution.forType(selfType).apply(property.type)
+        if DerivedBodies.inConstrainedExtension(property) {
+            return "its extension holds only of some instances of the type"
+        }
+
+        if DerivedBodies.unboxable(of) {
+            return "it is of type '\(property.type.toDisplayString())', which 'any Any' does not hold"
+        }
+
+        if Binder.onMainActor(property) && !property.isNonisolated {
+            return "it is isolated to the main actor"
+        }
+
+        if type.typeKind == .Actor && !property.isNonisolated {
+            if setter {
+                return "it is isolated to its actor, whose own code alone writes it"
+            }
+
+            if DerivedBodies.isolatedRead(property, type) && !Sendability.isSendable(of) {
+                return "it is of type '\(property.type.toDisplayString())', which is not Sendable, and it is isolated to its actor"
+            }
+        }
+
+        return none
+    }
+
+    /// Whether a call from outside its actor hops: what is isolated to an
+    /// actor, or to the main one.
+    static fn isolated(_ function: FunctionSymbol, _ type: NamedTypeSymbol) -> Bool {
+        return !function.isStatic && function.functionKind == .Ordinary && !function.isNonisolated
+            && (type.typeKind == .Actor || Binder.onMainActor(function))
+    }
+
+    /// Why a member cannot be called with boxed arguments, if it cannot.
+    fn refusal(_ function: FunctionSymbol, _ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> String? {
+        let members = TypeSubstitution.forType(selfType)
+        if !function.typeParameters.isEmpty {
+            return "it is generic over type parameters of its own"
+        }
+
+        if DerivedBodies.inConstrainedExtension(function) {
+            return "its extension holds only of some instances of the type"
+        }
+
+        if function.functionKind == .Initializer && type.isAbstract {
+            return "its class is abstract"
+        }
+
+        if function.functionKind != .Initializer && DerivedBodies.unboxable(members.apply(function.returnType)) {
+            return "its result is of type '\(function.returnType.toDisplayString())', which 'any Any' does not hold"
+        }
+
+        for parameter in function.parameters {
+            if parameter.modifier == .InOut || parameter.modifier == .Out {
+                return "it changes its argument '\(parameter.name)'"
+            }
+
+            if parameter.isVariadic {
+                return "its parameter '\(parameter.name)' is variadic"
+            }
+
+            if DerivedBodies.unboxable(members.apply(parameter.type)) {
+                return "its parameter '\(parameter.name)' is of type '\(parameter.type.toDisplayString())', which 'any Any' does not hold"
+            }
+        }
+
+        // What crosses into an actor, and back out: only what its type says may.
+        if DerivedBodies.isolated(function, type) {
+            var crossings: (TypeSymbol, String)[>..] = []
+            for parameter in function.parameters {
+                crossings.append((parameter.type, "its parameter '\(parameter.name)'"))
+            }
+
+            crossings.append((function.returnType, "its result"))
+            for (crossing, what) in crossings {
+                if !crossing.equals(core.void) && !Sendability.isSendable(members.apply(crossing)) {
+                    let isolation = Binder.onMainActor(function) ? "the main actor" : "its actor"
+                    return "\(what) is of type '\(crossing.toDisplayString())', which is not Sendable, and it is isolated to \(isolation)"
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// What a box does not hold: a value that is moved, not copied, a view,
+    /// a reference, a function, a hidden type.
+    static fn unboxable(_ type: TypeSymbol) -> Bool {
+        if Copyability.isNoncopyable(type) {
+            return true
+        }
+
+        if type is OpaqueTypeSymbol || type is ReferenceTypeSymbol || type is FunctionTypeSymbol || type is MetatypeTypeSymbol || type is ErrorTypeSymbol {
+            return true
+        }
+
+        if let array = type as? ArrayTypeSymbol, array.arrayKind == .Slice {
+            return true
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return DerivedBodies.unboxable(optional.underlyingType)
+        }
+
+        return false
+    }
+
+    /// A type as a value of 'Type': 'Int.self'.
+    fn typeValue(_ type: TypeSymbol, _ members: TypeSubstitution) -> BoundExpression {
+        return BoundConversion(at, core.type, BoundMetatype(at, members.apply(type)), .Identity)
+    }
+
+    /// 'CallableMember.described("move", "mutating fn move(by d: Int)", ["d"], [Int.self], Void.self, flags, "")'.
+    fn describe(_ member: CallableMember, _ selfType: NamedTypeSymbol) -> BoundExpression {
+        let members = TypeSubstitution.forType(selfType)
+        let strings = ArrayTypeSymbol(core.string, .Grow)
+        let types = ArrayTypeSymbol(core.type, .Grow)
+
+        if let enumCase = member.enumCase {
+            var arguments: BoundExpression[>..] = [
+                literal(enumCase.name),
+                literal("case \(enumCase.name)"),
+                BoundArray(at, strings, []),
+                BoundArray(at, types, []),
+                typeValue(selfType, members),
+                literal(1 | 256),
+                literal(""),
+            ]
+            arguments.append(contentsOf: memberAttributes(enumCase))
+            return helper("described", [], arguments)
+        }
+
+        if let property = member.property {
+            // 'var count: Int { get }', and its setter 'var count: Int { set }', given 'newValue'.
+            let of = members.apply(property.type)
+            let callableProperty = member.refusal == none
+            let propertyFlags = (member.setter && !selfType.isReferenceType ? 2 : 0) | (member.waits ? 4 : 0) | (member.setter ? 128 : 64)
+            var names: BoundExpression[>..] = []
+            if member.setter {
+                names.append(literal("newValue"))
+            }
+
+            var parameterTypes: BoundExpression[>..] = []
+            if callableProperty && member.setter {
+                parameterTypes.append(typeValue(of, members))
+            }
+
+            let resultType: TypeSymbol = callableProperty && !member.setter ? of : core.void
+            var arguments: BoundExpression[>..] = [
+                literal(property.name),
+                literal("var \(property.name): \(of.toDisplayString()) { \(member.setter ? "set" : "get") }"),
+                BoundArray(at, strings, names),
+                BoundArray(at, types, parameterTypes),
+                typeValue(resultType, members),
+                literal(propertyFlags),
+                literal(member.refusal ?? ""),
+            ]
+            arguments.append(contentsOf: memberAttributes(property))
+            return helper("described", [], arguments)
+        }
+
+        let function = member.function!
+        let isInitializer = function.functionKind == .Initializer
+        let flags = (function.isStatic || function.functionKind == .Operator ? 1 : 0)
+            | (function.isMutating ? 2 : 0)
+            | (member.waits ? 4 : 0)
+            | (function.thrownType == none ? 0 : 8)
+            | (isInitializer ? 16 : 0)
+            | (function.functionKind == .Operator ? 32 : 0)
+        let isCallable = member.refusal == none
+        var names: BoundExpression[>..] = []
+        var parameterTypes: BoundExpression[>..] = []
+        for parameter in function.parameters {
+            names.append(literal(parameter.name))
+            if isCallable {
+                parameterTypes.append(typeValue(parameter.type, members))
+            }
+        }
+
+        var resultType: TypeSymbol = core.void
+        if isInitializer {
+            resultType = selfType
+        } else if isCallable {
+            resultType = function.returnType
+        }
+
+        var arguments: BoundExpression[>..] = [
+            literal(isInitializer ? "init" : function.name),
+            literal(DerivedBodies.callableSignature(function, members)),
+            BoundArray(at, strings, names),
+            BoundArray(at, types, parameterTypes),
+            typeValue(resultType, members),
+            literal(flags),
+            literal(member.refusal ?? ""),
+        ]
+        arguments.append(contentsOf: memberAttributes(function))
+        return helper("described", [], arguments)
+    }
+
+    /// The attributes written on a member, as 'TypeInfo' has a type's: their
+    /// names as written, and the program's own as values, each made again by
+    /// its initialiser whenever the members are described.
+    fn memberAttributes(_ member: Symbol) -> BoundExpression[>..] {
+        var written: BoundExpression[>..] = []
+        for attribute in member.attributes {
+            if !attribute.fromExtension {
+                written.append(literal(attribute.written))
+            }
+        }
+
+        let names = BoundArray(at, ArrayTypeSymbol(core.string, .Grow), written)
+        guard let proto = core.attribute else {
+            return [names]
+        }
+
+        let existential = ExistentialTypeSymbol(proto)
+        var made: BoundExpression[>..] = []
+        for (_, value) in compilation.userAttributesOf(member) {
+            made.append(BoundConversion(value.syntax, existential, value, .Existential))
+        }
+
+        let values = BoundArray(at, ArrayTypeSymbol(existential, .Grow), made)
+        return [names, values]
+    }
+
+    /// A member as it would be declared: 'mutating fn move(by dx: Int) throws'.
+    static fn callableSignature(_ function: FunctionSymbol, _ members: TypeSubstitution) -> String {
+        var parameters: String[>..] = []
+        for p in function.parameters {
+            var label = ""
+            if let l = p.label, l != p.name {
+                label = l + " "
+            }
+
+            let type = members.apply(p.type)
+            var how = ""
+            if p.modifier == .InOut {
+                how = "inout "
+            } else if p.modifier == .Out {
+                how = "out "
+            } else if p.modifier == .Consuming {
+                how = "consuming "
+            }
+
+            var written = type.toDisplayString()
+            if p.isVariadic, let array = type as? ArrayTypeSymbol {
+                written = array.elementType.toDisplayString() + "..."
+            }
+
+            parameters.append("\(label)\(p.name): \(how)\(written)")
+        }
+
+        var head = "fn \(function.name)"
+        if function.functionKind == .Initializer {
+            head = "init"
+        } else if function.functionKind == .Operator {
+            head = "operator \(function.name) "
+        }
+
+        var result = ""
+        if function.functionKind != .Initializer && function.returnType.toDisplayString() != "Void" {
+            result = " -> \(members.apply(function.returnType).toDisplayString())"
+        }
+
+        let isStatic = function.isStatic && function.functionKind == .Ordinary ? "static " : ""
+        let isMutating = function.isMutating ? "mutating " : ""
+        let isAsync = function.isAsync ? " async" : ""
+        let throwing = function.thrownType == none ? "" : " throws"
+        return isStatic + isMutating + "\(head)(\(parameters.joined(separator: ", ")))\(isAsync)\(throwing)\(result)"
+    }
+
+    /// Declares a local of an arm, given its value (the C#'s Keep).
+    fn keep(_ name: String, _ of: TypeSymbol, _ value: BoundExpression, _ locals: inout LocalSymbol[>..], _ statements: inout BoundStatement[>..], isMutable: Bool = false) -> LocalSymbol {
+        let made = LocalSymbol(name, function, none, isMutable)
+        made.typeResolver = { of }
+        locals.append(made)
+        statements.append(BoundLocalDeclaration(at, made, value))
+        return made
+    }
+
+    /// 'return CallableMember.boxed(try CallableMember.receiver(receiver, S.self).move(try CallableMember.argument(arguments, 0, Int.self)))';
+    /// a mutating one's receiver is a local of its own, put back.
+    fn callArm(_ member: CallableMember, _ selfType: NamedTypeSymbol) -> BoundBlock {
+        if let property = member.property {
+            return propertyArm(member, property, selfType)
+        }
+
+        if let enumCase = member.enumCase {
+            return BoundBlock(at, [], [BoundReturn(at, helper("boxed", [selfType], [BoundLiteral(at, selfType, LiteralValue.Token(SyntaxValue.Text(enumCase.name)))]))])
+        }
+
+        let called = member.function!
+        let members = TypeSubstitution.forType(selfType)
+        let boxed = function.parameters[1]
+        var statements: BoundStatement[>..] = []
+        var locals: LocalSymbol[>..] = []
+
+        var receiver: LocalSymbol? = none
+        if !called.isStatic && called.functionKind == .Ordinary {
+            let value = tried(helper("receiver", [selfType], [BoundParameterAccess(at, boxed), BoundMetatype(at, selfType)]))
+            receiver = keep("receiver", selfType, value, &locals, &statements, isMutable: called.isMutating)
+        }
+
+        var arguments: LocalSymbol[>..] = []
+        for i in 0..<called.parameters.count {
+            let of = members.apply(called.parameters[i].type)
+            let value = tried(helper("argument", [of], [BoundParameterAccess(at, function.parameters[2]), literal(i), BoundMetatype(at, of)]))
+            arguments.append(keep("argument\(i)", of, value, &locals, &statements))
+        }
+
+        let result: TypeSymbol = called.functionKind == .Initializer ? selfType : members.apply(called.returnType)
+        var target: BoundExpression = BoundTypeExpression(at, selfType)
+        if let kept = receiver {
+            target = local(kept)
+        }
+
+        var passed: BoundExpression[>..] = []
+        for argument in arguments {
+            passed.append(local(argument))
+        }
+
+        let direct = BoundCall(at, target, called, passed, type: result)
+        direct.substitution = members
+        var call: BoundExpression = direct
+        if member.waits {
+            call = BoundUnaryOperator(at, result, .Await, call)
+        }
+
+        if called.thrownType != none {
+            call = tried(call)
+        }
+
+        var value: BoundExpression? = none
+        if result.equals(core.void) {
+            statements.append(statement(call))
+            value = helper("nothing", [], [])
+        } else {
+            value = helper("boxed", [result], [local(keep("result", result, call, &locals, &statements))])
+        }
+
+        if let kept = receiver, called.isMutating {
+            statements.append(statement(BoundAssignment(at, BoundParameterAccess(at, boxed), helper("boxed", [selfType], [local(kept)]))))
+        }
+
+        statements.append(BoundReturn(at, value))
+        return BoundBlock(at, locals, statements)
+    }
+
+    /// 'return CallableMember.boxed(try CallableMember.receiver(receiver, S.self).count)';
+    /// a setter assigns the argument taken out of its box, and puts a
+    /// value's receiver back.
+    fn propertyArm(_ member: CallableMember, _ property: FieldSymbol, _ selfType: NamedTypeSymbol) -> BoundBlock {
+        let of = TypeSubstitution.forType(selfType).apply(property.type)
+        let boxed = function.parameters[1]
+        let putBack = member.setter && !selfType.isReferenceType
+        var locals: LocalSymbol[>..] = []
+        var statements: BoundStatement[>..] = []
+
+        let receiverValue = tried(helper("receiver", [selfType], [BoundParameterAccess(at, boxed), BoundMetatype(at, selfType)]))
+        let receiver = keep("receiver", selfType, receiverValue, &locals, &statements, isMutable: putBack)
+        var access: BoundExpression = BoundFieldAccess(at, local(receiver), property, type: of)
+        if !member.setter {
+            if member.waits {
+                access = BoundUnaryOperator(at, of, .Await, access)
+            }
+
+            let result = keep("result", of, access, &locals, &statements)
+            statements.append(BoundReturn(at, helper("boxed", [of], [local(result)])))
+            return BoundBlock(at, locals, statements)
+        }
+
+        let argument = tried(helper("argument", [of], [BoundParameterAccess(at, function.parameters[2]), literal(0), BoundMetatype(at, of)]))
+        let value = keep("value", of, argument, &locals, &statements)
+        statements.append(statement(BoundAssignment(at, access, local(value))))
+        if putBack {
+            statements.append(statement(BoundAssignment(at, BoundParameterAccess(at, boxed), helper("boxed", [selfType], [local(receiver)]))))
+        }
+
+        statements.append(BoundReturn(at, helper("nothing", [], [])))
+        return BoundBlock(at, locals, statements)
+    }
+
+    /// A call to one of CallableMember's static functions.
+    fn helper(_ name: String, _ typeArguments: TypeSymbol[>..], _ arguments: BoundExpression[>..]) -> BoundExpression {
+        let helpers = callableHelpers
+        let called = DerivedBodies.memberOf(helpers, name)
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        var i = 0
+        while i < called.typeParameters.count && i < typeArguments.count {
+            map[called.typeParameters[i]] = typeArguments[i]
+            i += 1
+        }
+
+        let substitution = TypeSubstitution(map)
+        let call = BoundCall(at, BoundTypeExpression(at, helpers), called, arguments, type: substitution.apply(called.returnType))
+        call.substitution = substitution
+        return call
+    }
+}

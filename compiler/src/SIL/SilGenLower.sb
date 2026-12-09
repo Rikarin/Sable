@@ -1,0 +1,600 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.cs, lines 5079-5570: FunctionLowering's 'Lower',
+// which lowers a function's body, TakeSelf and SelfFieldByField, and the
+// Emitting section (5357): instructions appended where lowering is, slots,
+// locals bound and found, and what every exit does.
+//
+// The C#'s 'Return', 'If', 'Switch', 'Do' and 'Yield' are named with
+// backquotes, being keywords: returnValue(…). A C# list a callee fills
+// ('borrows') is an inout array. 'Branch''s 'params' arguments are
+// variadic.
+//
+// Nothing of this range is left to port; what it calls of other ranges
+// (generators, unspecialised code, closures, the expressions) is called by
+// the C#'s names.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension FunctionLowering {
+    fn lower(_ body: BoundBlock) {
+        let entryBlock = function.addBlock()
+        entry = entryBlock
+        let parameterTypes = function.type.parameters
+        var next = 0
+
+        // A generator's body is given the iterator it keeps its state in, first.
+        if let state = generatorState {
+            iterator = entryBlock.addArgument(parameterTypes[next])
+            next += 1
+            if state.boxed {
+                leave = entryBlock.addArgument(parameterTypes[next])
+                next += 1
+            }
+        }
+
+        // Initialising an object: it comes first, already allocated.
+        var ownedByClass = false
+        if let owner = SilGen.ownerOf(symbol), owner.typeKind == .Class || owner.typeKind == .Actor {
+            ownedByClass = true
+        }
+
+        initializing = symbol.functionKind == .Initializer && function.type.result == SilType.unit && parameterTypes.count > 0 && parameterTypes[0] is ClassType && ownedByClass
+
+        if SilGen.hasSelf(symbol) || initializing {
+            let selfArgument = entryBlock.addArgument(parameterTypes[next])
+            next += 1
+            if bridged?.opaqueSelfValue == true {
+                bridgeSelf = selfArgument
+            } else if selfArgument.type is AddressType {
+                selfAddress = selfArgument
+            } else {
+                selfValue = selfArgument
+            }
+        }
+
+        if bridged?.takesNoParameters != true {
+            for parameter in symbol.parameters {
+                let argument = entryBlock.addArgument(parameterTypes[next])
+                next += 1
+                parameters[parameter] = argument
+                if let bridge = bridged, bridge.opaqueParameters.contains(parameter) {
+                    bridgeParameters.append((parameter: parameter, value: argument))
+                }
+            }
+        }
+
+        // Unspecialised code's metadata and witness tables, after its own parameters.
+        genericParameters(parameterTypes, &next)
+
+        current = entryBlock
+        bridgeArguments()
+
+        // A move-only parameter the function owns lives in a slot, like a
+        // local, so that moving it out is checked as a local's move is; so
+        // does a 'consuming' one the body moves, so that 'move' hands on
+        // the caller's value rather than a copy of it.
+        for i in 0..<symbol.parameters.count {
+            let parameter = symbol.parameters[i]
+            guard let parameterValue = parameters[parameter] else {
+                continue
+            }
+
+            let argument = parameterValue as! SilArgument
+            let index = entryBlock.arguments.firstIndex(where: { $0 === argument }) ?? -1
+            if function.type.isOwned(index) && (SilGen.isMoveOnly(argument.type) || (!argument.type.isTrivial && FunctionLowering.movesParameter(body, parameter))) {
+                let slot = newSlot(argument.type, parameter.name)
+                _ = emit(StoreInst(argument, slot, .Assign))
+                spilled[parameter] = slot
+                _ = spilledArguments.insert(argument)
+                _ = parameters.remove(parameter)
+            } else if !FunctionLowering.isByAddress(parameter) && sub(parameter.type) is ExistentialTypeSymbol && !(argument.type is AddressType) && FunctionLowering.changesParameter(body, parameter) {
+                // An existential the body changes — 'value.name = "x"',
+                // 'value.bump()' — lives in a slot of its own, as a 'let'
+                // local of that type does: a setter or a mutating
+                // requirement takes its box where it is (#485).
+                let ownedArgument = function.type.isOwned(index)
+                let slot = newSlot(argument.type, parameter.name)
+                var stored: SilValue = argument
+                if !ownedArgument && !argument.type.isTrivial {
+                    stored = emit(CopyValueInst(argument))
+                }
+
+                _ = emit(StoreInst(stored, slot, .Init))
+                spilled[parameter] = slot
+                if ownedArgument {
+                    _ = spilledArguments.insert(argument)
+                }
+
+                _ = parameters.remove(parameter)
+            }
+        }
+
+        current = entryBlock
+        boxed = generator.boxedLocals(symbol, body)
+
+        // An inout parameter a closure captures is copied in to a box the
+        // closures share, and is that box's value for the rest of the
+        // call; the exits copy it back out to the caller's storage.
+        let boxedInout: ParameterSymbol[>..] = generator.boxedInoutParameters(symbol, body)
+        for parameter in boxedInout {
+            guard let original = parameters[parameter], let boxedType = lowerType(parameter.type) else {
+                continue
+            }
+
+            // Moved in, as a self below is: a copy would be a second
+            // reference to what it holds, which the first change of it
+            // would have to copy for.
+            let box = emit(AllocRefInst(generator.boxType(boxedType)))
+            let kind: LoadKind? = boxedType.isTrivial ? none : LoadKind.Take
+            _ = emit(StoreInst(emit(LoadInst(original, kind)), emit(RefElementAddrInst(box, 0)), .Assign))
+            parameterBoxes[parameter] = (box: box, original: original)
+            parameters[parameter] = emit(RefElementAddrInst(box, 0))
+        }
+
+        // A closure's code takes its context last: as any object, or, for
+        // an instance of a generic local function, which is called
+        // directly, as the class it is.
+        if let closureInfo = closure {
+            let contextArgument = entryBlock.addArgument(next < parameterTypes.count ? parameterTypes[next] : SilType.object)
+            if let contextType = closureInfo.context {
+                if contextArgument.type == contextType {
+                    context = contextArgument
+                } else {
+                    context = emit(UncheckedRefCastInst(contextArgument, contextType))
+                }
+            }
+
+            unpackIndirectCaptures()
+
+            // A mutating member's self, shared in a box: the closure
+            // reads and changes it there, holding the box for its call.
+            if let contextValue = context, let capturedSelf = closureInfo.captures[CaptureKey.SelfKey], capturedSelf.boxed {
+                let box = emit(LoadInst(emit(RefElementAddrInst(contextValue, capturedSelf.field))))
+                selfBox = box
+                selfAddress = emit(RefElementAddrInst(box, 0))
+            }
+        } else if symbol.selfChangedInClosure, let selfAt = selfAddress, let selfPointer = selfAt.type as? AddressType {
+            // A closure inside changes self: for the call, self is a box
+            // the closures share, moved in now and back out to the
+            // caller's storage at every exit: moved, not copied, so that
+            // what it holds has no second reference a change would have
+            // to copy for, and a move-only self may be.
+            let boxedSelf = selfPointer.pointee
+            let box = emit(AllocRefInst(generator.boxType(boxedSelf)))
+            let kind: LoadKind? = boxedSelf.isTrivial ? none : LoadKind.Take
+            _ = emit(StoreInst(emit(LoadInst(selfAt, kind)), emit(RefElementAddrInst(box, 0)), .Assign))
+            selfBox = box
+            selfOriginal = selfAt
+            selfAddress = emit(RefElementAddrInst(box, 0))
+        }
+
+        // A struct's initialiser builds 'self' in a slot of its own, field
+        // by field.
+        if symbol.functionKind == .Initializer && !initializing && bridged == none {
+            var made = function.type.result
+            if let result = indirectResult, let pointer = result.type as? AddressType {
+                made = pointer.pointee
+            }
+
+            selfAddress = newSlot(made, "self")
+        }
+
+        // The entry point first gives every global its initial value.
+        var isEntry = false
+        if let entrySymbol = generator.entrySymbol, entrySymbol === symbol {
+            isEntry = true
+        }
+
+        if isEntry && !generator.globalFields.isEmpty && !SilGen.isGlobalInit(function.name) && !generator.lazyGlobals && !generator.patch {
+            let unit = FunctionType([], SilType.unit)
+            _ = emit(ApplyInst(emit(FunctionRefInst(SilGen.globalsInit, unit)), SilType.unit))
+        }
+
+        // 'var name = "x"': every initialiser of the type that declares it
+        // stores the initial value first, before its own body runs — but
+        // one that hands the work to another, 'self.init(…)', leaves it
+        // to that one.
+        var container: Symbol? = symbol.containingSymbol
+        if let extended = container as? ExtensionSymbol {
+            container = extended.extendedType
+        }
+
+        if symbol.functionKind == .Initializer && bridged == none && !SilGen.delegates(body), let owner = container as? NamedTypeSymbol {
+            let selfType = SilGen.selfType(symbol, substitution)
+            for member in owner.originalDefinition.members {
+                if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed, field.hasInitializer, let initial = generator.fieldInitializer(field) {
+                    let selfAccess = BoundSelfAccess(initial.syntax, selfType, isMutable: true)
+                    self.statement(BoundExpressionStatement(initial.syntax, BoundAssignment(initial.syntax, BoundFieldAccess(initial.syntax, selfAccess, field), initial)))
+                }
+            }
+
+            // A subclass whose superclass is made with the implicit
+            // 'init()' need not call it: one that does not has it called
+            // for it, which gives the superclass's fields their values.
+            var superclass: NamedTypeSymbol? = none
+            for base in owner.baseTypes {
+                if let named = base as? NamedTypeSymbol, named.typeKind == .Class {
+                    superclass = named
+                    break
+                }
+            }
+
+            if let superType = superclass {
+                var implicitInit: FunctionSymbol? = none
+                for member in superType.originalDefinition.members(named: "init") {
+                    if let candidate = member as? FunctionSymbol, candidate.isSynthesized, candidate.parameters.isEmpty, generator.compilation.inheritedInitializers[candidate] == none {
+                        implicitInit = candidate
+                        break
+                    }
+                }
+
+                let callsSuper = SilGen.descendants(body).contains(where: { node in
+                    if let call = node as? BoundCall, call.function.functionKind == .Initializer, let receiver = call.receiver, receiver is BoundSuperAccess {
+                        return true
+                    }
+
+                    return false
+                })
+
+                if let made = implicitInit, !callsSuper {
+                    let call = BoundCall(body.syntax, BoundSuperAccess(body.syntax, superType), made, [], type: core.void)
+                    call.substitution = TypeSubstitution.forType(superType)
+                    self.statement(BoundExpressionStatement(body.syntax, call))
+                }
+            }
+        }
+
+        self.body = body
+        if !bridgeBody() {
+            self.statement(body)
+        }
+
+        // Falling off the end: fine for a function returning nothing, and
+        // for an initialiser, which returns what it built. For one with a
+        // result the binder has said every path returns, so the end
+        // cannot be reached.
+        if current != none {
+            if initializing {
+                returnValue(none)
+            } else if symbol.functionKind == .Initializer {
+                returnValue(takeSelf())
+            } else if function.type.result == SilType.unit || generatorState != none {
+                returnValue(none)
+            } else {
+                jump(UnreachableInst())
+            }
+        }
+
+        // The exits, built last, so that they free every slot the body made.
+        if let returnAt = returnBlock {
+            current = returnAt
+            location = none
+            writeBackInoutParameters()
+            destroyOwnedParameters()
+            deallocate()
+            // The program ends once every task has, and then its globals go.
+            if isEntry && !SilGen.isGlobalInit(function.name) {
+                _ = emit(BuiltinInst("task_drain", SilType.unit))
+            }
+
+            if isEntry && !generator.globalFields.isEmpty && !SilGen.isGlobalInit(function.name) && !generator.lazyGlobals && !generator.patch && !generator.outlivesMain {
+                let unit = FunctionType([], SilType.unit)
+                _ = emit(ApplyInst(emit(FunctionRefInst(SilGen.globalsDeinit, unit)), SilType.unit))
+            }
+
+            // A generator that has finished stays finished.
+            if generatorState != none {
+                storeState(SilGen.generatorDone)
+            }
+
+            var returned: SilValue? = none
+            if !returnAt.arguments.isEmpty {
+                returned = returnAt.arguments[0]
+            }
+
+            jump(ReturnInst(returned))
+        }
+
+        if let throwAt = throwBlock {
+            current = throwAt
+            writeBackInoutParameters()
+            destroyOwnedParameters()
+            deallocate()
+            if generatorState != none {
+                storeState(SilGen.generatorDone)
+            }
+
+            jump(ThrowInst(throwAt.arguments[0]))
+        }
+
+        if generatorState != none && !failed {
+            split()
+        }
+
+        if failed {
+            // Leave a function that verifies, so the rest still can.
+            function.blocks.removeAll()
+            let stub = function.addBlock()
+            for parameter in function.type.parameters {
+                _ = stub.addArgument(parameter)
+            }
+
+            _ = stub.append(UnreachableInst())
+        }
+    }
+
+    /// What an initialiser returns: the value or object it built, taken
+    /// out of its slot.
+    fn takeSelf() -> SilValue {
+        let slot = selfAddress!
+        let type = (slot.type as! AddressType).pointee
+
+        // A struct with a deinit is a value once every field is set: built
+        // again from its fields, as a literal is, it is made live, so its
+        // deinit runs when it goes.
+        if let made = selfFieldByField() {
+            var fields: SilValue[>..] = []
+            for i in 0..<made.fields.count {
+                let field = emit(StructElementAddrInst(slot, i))
+                fields.append(emit(LoadInst(field, made.fields[i].type.isTrivial ? LoadKind.Trivial : LoadKind.Take)))
+            }
+
+            return emit(StructInst(made, fields))
+        }
+
+        return emit(LoadInst(slot, type.isTrivial ? LoadKind.Trivial : LoadKind.Take))
+    }
+
+    /// The struct an initialiser builds when it has a deinit: its slot
+    /// holds fields, not yet a value, so it is taken and destroyed field by
+    /// field — a throw part way lets go of the fields set so far without
+    /// running the deinit. (The type's deinit may not be lowered yet, so it
+    /// is asked of the declaration.)
+    fn selfFieldByField() -> StructType? {
+        guard let selfAt = selfAddress, let pointer = selfAt.type as? AddressType, let made = pointer.pointee as? StructType else {
+            return none
+        }
+
+        var container: Symbol? = symbol.containingSymbol
+        if let extended = container as? ExtensionSymbol {
+            container = extended.extendedType
+        }
+
+        guard let owner = container as? NamedTypeSymbol else {
+            return none
+        }
+
+        for member in owner.originalDefinition.members {
+            if let function = member as? FunctionSymbol, function.functionKind == .Deinitializer {
+                return made
+            }
+        }
+
+        return none
+    }
+
+    // ---- Emitting (SilGen.cs:5357) -----------------------------------------
+
+    fn fail(_ at: SyntaxNode, _ what: String) {
+        if !failed {
+            generator.unsupported(at, what)
+        }
+
+        failed = true
+    }
+
+    fn emit<T: SilInstruction>(_ instruction: T) -> T {
+        // After a jump nothing is reachable until a label; code there is
+        // lowered into a block of its own, which is then dropped.
+        if current == none {
+            current = function.addBlock()
+        }
+
+        let block = current!
+        let made = instruction as SilInstruction
+        if made.location == none {
+            made.location = location
+        }
+
+        // A UnitValue is only a marker, defined nowhere: where one is used
+        // as a value — 'let x = f()' for an f returning nothing, '(f(), 1)',
+        // '[f()]' — it is the empty tuple, made here.
+        for i in 0..<made.operands.count {
+            if made.operands[i] is UnitValue {
+                let unit = TupleInst(TupleType([]), [])
+                unit.location = made.location
+                made.setOperand(i, block.append(unit))
+            }
+        }
+
+        return block.append(instruction)
+    }
+
+    fn jump(_ terminator: SilInstruction) {
+        _ = emit(terminator)
+        current = none
+    }
+
+    fn branch(_ target: SilBlock, _ arguments: SilValue...) {
+        jump(BranchInst(target, arguments.toArray()))
+    }
+
+    /// 'branch' with its arguments in a list, as the C#'s 'params' takes
+    /// them either way.
+    fn branch(_ target: SilBlock, _ arguments: SilValue[>..]) {
+        jump(BranchInst(target, arguments))
+    }
+
+    /// A stack slot, allocated in the entry block so that one place frees
+    /// them all.
+    fn newSlot(_ type: SilType, _ variable: String? = none) -> AllocStackInst {
+        let slot = AllocStackInst(type, variableName: variable)
+        slot.block = entry
+        slot.location = location
+        entry!.instructions.insert(slot, at: allocations.count)
+        allocations.append(slot)
+        return slot
+    }
+
+    fn slotFor(_ local: LocalSymbol, _ at: SyntaxNode) -> AllocStackInst? {
+        if let slot = slots[local] {
+            return slot
+        }
+
+        guard let type = lowerType(local.type) else {
+            fail(at, "a local of type '\(local.type.toDisplayString())'")
+            return none
+        }
+
+        var slotType: SilType = type
+        if boxed.contains(local) {
+            slotType = generator.boxType(type)
+        }
+
+        let slot = newSlot(slotType, local.name)
+        slots[local] = slot
+        return slot
+    }
+
+    /// Gives a local a value where it is bound: a declaration, a pattern, a
+    /// loop's element. A local closures share gets a fresh box each time,
+    /// so that each closure sees the binding it was made in.
+    fn bindLocal(_ local: LocalSymbol, _ value: SilValue?, _ at: SyntaxNode, declaration: Bool = false) {
+        guard let slot = slotFor(local, at) else {
+            return
+        }
+
+        endsWithScope(slot)
+
+        if boxed.contains(local) {
+            let allocation = AllocRefInst(slot.elementType as! ClassType)
+            allocation.unassigned = value == none
+            let box = emit(allocation)
+            if let given = value {
+                _ = emit(StoreInst(owned(given), emit(RefElementAddrInst(box, 0)), .Assign))
+            }
+
+            _ = emit(StoreInst(box, slot, .Assign))
+            return
+        }
+
+        if let given = value {
+            store(given, slot, declaration: declaration)
+        }
+    }
+
+    /// Where a local's value is: its slot; its box, reached through the slot
+    /// or, in a closure, through the context; or, for a value a closure
+    /// captured, its place in the context. A box is borrowed until the
+    /// caller ends 'borrows'.
+    fn localAddress(_ local: LocalSymbol, _ at: SyntaxNode, _ borrows: inout SilValue[>..]) -> SilValue? {
+        if let closureInfo = closure, let capture = closureInfo.captures[CaptureKey.Of(local)] {
+            let field = emit(RefElementAddrInst(context!, capture.field))
+            if !capture.boxed {
+                return field
+            }
+
+            let capturedBox = hold(emit(LoadInst(field)))
+            borrows.append(capturedBox)
+            return emit(RefElementAddrInst(capturedBox, 0))
+        }
+
+        guard let slot = slotFor(local, at) else {
+            return none
+        }
+
+        if !boxed.contains(local) {
+            return slot
+        }
+
+        let box = hold(emit(LoadInst(slot)))
+        borrows.append(box)
+        return emit(RefElementAddrInst(box, 0))
+    }
+
+    /// Where a parameter a closure captured is: its place in the context,
+    /// or, for an inout one, its box's field. A box is borrowed until the
+    /// caller ends 'borrows'.
+    fn capturedParameterAddress(_ captured: Capture, _ borrows: inout SilValue[>..]) -> SilValue {
+        let field = emit(RefElementAddrInst(context!, captured.field))
+        if !captured.boxed {
+            return field
+        }
+
+        let box = hold(emit(LoadInst(field)))
+        borrows.append(box)
+        return emit(RefElementAddrInst(box, 0))
+    }
+
+    fn loadLocal(_ access: BoundLocalAccess) -> SilValue? {
+        var borrows: SilValue[>..] = []
+        guard let address = localAddress(access.local, access.syntax, &borrows) else {
+            return none
+        }
+
+        // A weak or unowned capture reads as its storage says.
+        let value = readField(address)
+        endAll(borrows)
+        return value
+    }
+
+    /// Copies each boxed inout parameter's value back out to the caller's
+    /// storage, and lets go of the box.
+    fn writeBackInoutParameters() {
+        for (_, held) in parameterBoxes {
+            _ = emit(StoreInst(emit(LoadInst(emit(RefElementAddrInst(held.box, 0)))), held.original, .Assign))
+            _ = emit(DestroyValueInst(held.box))
+        }
+
+        if let box = selfBox {
+            if let original = selfOriginal {
+                let trivial = (original.type as! AddressType).pointee.isTrivial
+                let kind: LoadKind? = trivial ? none : LoadKind.Take
+                _ = emit(StoreInst(emit(LoadInst(emit(RefElementAddrInst(box, 0)), kind)), original, trivial ? StoreKind.Assign : StoreKind.Init))
+            }
+
+            _ = emit(DestroyValueInst(box))
+        }
+    }
+
+    fn destroyOwnedParameters() {
+        let entryBlock = entry!
+        for i in 0..<entryBlock.arguments.count {
+            if function.type.isOwned(i) && !spilledArguments.contains(entryBlock.arguments[i]) {
+                _ = emit(DestroyValueInst(entryBlock.arguments[i]))
+            }
+        }
+    }
+
+    /// Destroys what every non-trivial slot holds, then frees the slots, in
+    /// reverse.
+    fn deallocate() {
+        for k in 0..<allocations.count {
+            let i = allocations.count - 1 - k
+            let slot = allocations[i]
+            if slot.elementType.isTrivial || slot.unmanaged || scoped.contains(slot) {
+                continue
+            }
+
+            if let selfAt = selfAddress, selfAt === slot, let made = selfFieldByField() {
+                for field in 0..<made.fields.count {
+                    if !made.fields[field].type.isTrivial {
+                        _ = emit(DestroyAddrInst(emit(StructElementAddrInst(slot, field))))
+                    }
+                }
+
+                continue
+            }
+
+            _ = emit(DestroyAddrInst(slot))
+        }
+
+        for k in 0..<allocations.count {
+            _ = emit(DeallocStackInst(allocations[allocations.count - 1 - k]))
+        }
+    }
+}

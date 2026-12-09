@@ -10,11 +10,8 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-sable="${SABLE:-}"
-if [[ -z "$sable" ]]; then
-    dotnet build "$root/src/Sable.Driver" -m:2 >/dev/null
-    sable="$root/src/Sable.Driver/bin/Debug/net11.0/sable"
-fi
+. "$root/tools/sable-executable.sh"
+sable="$(sable_executable Debug)"
 
 cc="${CC:-clang}"
 out="$(mktemp -d)"

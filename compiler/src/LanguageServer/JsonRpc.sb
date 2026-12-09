@@ -1,0 +1,382 @@
+module Main
+
+// src/Sable.LanguageServer/JsonRpc.cs: JSON-RPC 2.0 over standard input and
+// output, framed as the Language Server Protocol frames it: a
+// 'Content-Length' header, a blank line, and that many bytes of UTF-8 JSON.
+// The C#'s JsonElement and JsonNode are Sable.Serialize's JsonValue here.
+//
+// Reading is a thread of its own (LanguageServer.sb), which hands each
+// frame's body over as text; the loop parses it. Writing is the loop's
+// alone, one message at a time.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+/// What the reader found next: a message's body, a header it could not
+/// read, or the end of the input.
+union Frame {
+    Body(String)
+    Unreadable(String)
+    End
+
+    /// Not read: the lowering under way has ended (InlayHints.sb).
+    Lowered
+
+    /// Not read: an analysis being built has been (Analysis.sb).
+    Built
+
+    /// Not read: the library's index has been built (CodeActions.sb).
+    Indexed
+}
+
+/// Reads the frames of standard input.
+final class FrameReader {
+    let input: FileHandle
+    var buffer: U8[>..] = []
+    var at: Int = 0
+    var ended: Bool = false
+
+    /// The longest body read, 256 MiB: past it a length is taken as wrong
+    /// rather than allocated.
+    static let maxLength: Int = 1 << 28
+
+    init(_ input: FileHandle) {
+        self.input = input
+    }
+
+    /// More of the input in the buffer, no more than 'most' bytes; false at
+    /// its end. Standard input's read(upTo:) waits for all it asks for (the
+    /// runtime reads it with fread), so a header is read a byte at a time
+    /// and a body by its length: asking for more would wait on bytes the
+    /// client has not sent.
+    fn fill(_ most: Int) -> Bool {
+        if ended {
+            return false
+        }
+
+        do {
+            let chunk = try input.read(upTo: most)
+            if chunk.isEmpty {
+                ended = true
+                return false
+            }
+
+            if at > 0 {
+                var rest: U8[>..] = []
+                rest.reserveCapacity(buffer.count - at + chunk.count)
+                for i in at..<buffer.count {
+                    rest.append(buffer[i])
+                }
+
+                buffer = rest
+                at = 0
+            }
+
+            buffer.append(contentsOf: chunk)
+            return true
+        } catch {
+            ended = true
+            return false
+        }
+    }
+
+    /// A line of the headers, its line break left out; none at the end of
+    /// the input with nothing read.
+    fn readLine() -> String? {
+        var line: U8[>..] = []
+        while true {
+            if at >= buffer.count && !fill(1) {
+                return line.isEmpty ? none : String.fromUtf8Lossy(line)
+            }
+
+            let b = buffer[at]
+            at += 1
+            if b == 0x0A {
+                if !line.isEmpty && line[line.count - 1] == 0x0D {
+                    _ = line.removeLast()
+                }
+
+                return String.fromUtf8Lossy(line)
+            }
+
+            line.append(b)
+        }
+    }
+
+    /// A Content-Length as .NET's int.TryParse with NumberStyles.None reads
+    /// it: digits alone, no more than 'maxLength'.
+    static fn lengthOf(_ value: String) -> Int? {
+        if value.isEmpty {
+            return none
+        }
+
+        var n = 0
+        for b in value.utf8 {
+            if b < 0x30 || b > 0x39 {
+                return none
+            }
+
+            n = n * 10 + Int(b - 0x30)
+            if n > FrameReader.maxLength {
+                return none
+            }
+        }
+
+        return n
+    }
+
+    /// The next frame.
+    fn read() -> Frame {
+        var length = -1
+        var unreadable: String? = none
+        while true {
+            guard let line = readLine() else {
+                return .End
+            }
+
+            if line.isEmpty {
+                if length >= 0 || unreadable != none {
+                    break
+                }
+
+                continue
+            }
+
+            guard let parts = line.splitOnce(":") else {
+                continue
+            }
+
+            if parts.0.isEmpty || !parts.0.trimmed().equalsIgnoringAsciiCase("Content-Length") {
+                continue
+            }
+
+            let written = parts.1.trimmed()
+            if let n = FrameReader.lengthOf(written) {
+                length = n
+                unreadable = none
+            } else {
+                length = -1
+                unreadable = written
+            }
+        }
+
+        if let value = unreadable {
+            // The headers are read; the body, of a length not known, is left
+            // in the stream. Framing from here is best effort, as the C#'s.
+            return .Unreadable("'\(value)' is not a Content-Length (0 to \(FrameReader.maxLength))")
+        }
+
+        var body: U8[>..] = []
+        body.reserveCapacity(length)
+        while body.count < length {
+            if at >= buffer.count && !fill(length - body.count) {
+                return .End
+            }
+
+            let take = buffer.count - at < length - body.count ? buffer.count - at : length - body.count
+            for i in at..<at + take {
+                body.append(buffer[i])
+            }
+
+            at += take
+        }
+
+        return .Body(String.fromUtf8Lossy(body))
+    }
+}
+
+/// Writes messages to standard output, each whole.
+final class FrameWriter {
+    let output: FileHandle
+
+    init(_ output: FileHandle) {
+        self.output = output
+    }
+
+    fn write(_ message: JsonValue) {
+        let body = NetJson.render(message).utf8Bytes()
+        var bytes = "Content-Length: \(body.count)\r\n\r\n".utf8Bytes()
+        bytes.append(contentsOf: body)
+        do {
+            try output.write(bytes)
+            try output.flush()
+        } catch {
+            // The client is gone; the loop finds the input's end next.
+        }
+    }
+}
+
+/// A request that failed in a way the protocol has a code for.
+struct LspError: Error {
+    let code: Int
+    let message: String
+
+    init(_ code: Int, _ message: String) {
+        self.code = code
+        self.message = message
+    }
+
+    static let parseError: Int = -32700
+    static let invalidRequest: Int = -32600
+    static let methodNotFound: Int = -32601
+    static let invalidParams: Int = -32602
+    static let internalError: Int = -32603
+    static let serverNotInitialized: Int = -32002
+    static let requestFailed: Int = -32803
+    static let requestCancelled: Int = -32800
+
+    /// Never sent: what the request needs is being made on another thread
+    /// (an analysis, a lowering), and it is answered once that is done, as
+    /// the C#'s awaits it.
+    static let pending: Int = 0
+
+    static var waiting: LspError => LspError(LspError.pending, "")
+}
+
+/// The C#'s JsonElement extensions (Json in JsonRpc.cs), and building
+/// messages.
+struct Lsp {
+    /// A property of an object, if it is there and not null.
+    static fn get(_ value: JsonValue?, _ name: String) -> JsonValue? {
+        guard let known = value, let found = field(known, name) else {
+            return none
+        }
+
+        return isNull(found) ? none : found
+    }
+
+    static fn string(_ value: JsonValue?, _ name: String) -> String? {
+        guard let found = Lsp.get(value, name) else {
+            return none
+        }
+
+        return asText(found)
+    }
+
+    static fn int(_ value: JsonValue?, _ name: String) -> Int? {
+        guard let found = Lsp.get(value, name), let n = asNumber(found) else {
+            return none
+        }
+
+        return Int(n)
+    }
+
+    static fn bool(_ value: JsonValue?, _ name: String) -> Bool {
+        guard let found = Lsp.get(value, name) else {
+            return false
+        }
+
+        return asBool(found) ?? false
+    }
+
+    /// Whether the value is an object.
+    static fn isObject(_ value: JsonValue?) -> Bool {
+        guard let known = value else {
+            return false
+        }
+
+        return kindOf(known) == "object"
+    }
+
+    /// The items of an array, none for anything else.
+    static fn items(_ value: JsonValue?) -> JsonValue[>..] {
+        guard let known = value else {
+            return []
+        }
+
+        return itemsOf(known)
+    }
+
+    static fn number(_ n: Int) -> JsonValue => integer(n)
+
+    static fn obj(_ members: Member[>..]) -> JsonValue => object(members)
+
+    static fn position(_ position: LspPosition) -> JsonValue {
+        return object([member("line", integer(position.line)), member("character", integer(position.character))])
+    }
+
+    static fn range(_ range: LspRange) -> JsonValue {
+        return object([member("start", Lsp.position(range.start)), member("end", Lsp.position(range.end))])
+    }
+
+    static fn readPosition(_ value: JsonValue?) -> LspPosition => LspPosition(Lsp.int(value, "line") ?? 0, Lsp.int(value, "character") ?? 0)
+
+    static fn readRange(_ value: JsonValue?) -> LspRange => LspRange(Lsp.readPosition(Lsp.get(value, "start")), Lsp.readPosition(Lsp.get(value, "end")))
+
+    /// An id as a key: its JSON text, as the C#'s JsonElement.ToString
+    /// gives a number's or a string's text.
+    static fn keyOf(_ id: JsonValue) -> String {
+        if let written = asText(id) {
+            return written
+        }
+
+        return render(id)
+    }
+}
+
+/// JSON as System.Text.Json writes a JsonNode with its default encoder, on
+/// one line: what the C# server sends, byte for byte, and what its
+/// diagnostics' result ids hash. Every character past ASCII is escaped
+/// (\uXXXX, a pair of them past U+FFFF), and so are the ones HTML gives a
+/// meaning to: the double quote, '&', the apostrophe, '+', '<', '>' and
+/// the backtick.
+struct NetJson {
+    static fn render(_ value: JsonValue) -> String {
+        var bytes: U8[>..] = []
+        NetJson.write(value, &bytes)
+        return String.fromUtf8Lossy(bytes)
+    }
+
+    static fn write(_ value: JsonValue, _ bytes: inout U8[>..]) {
+        match value {
+            case .Null        => bytes.append(contentsOf: "null".utf8Bytes())
+            case .Bool(let b) => bytes.append(contentsOf: (b ? "true" : "false").utf8Bytes())
+            case .Number(let n) => {
+                if n.abs() < 9007199254740992.0 {
+                    let whole = n as Int
+                    if whole as F64 == n {
+                        bytes.append(contentsOf: "\(whole)".utf8Bytes())
+                        return
+                    }
+                }
+
+                bytes.append(contentsOf: render(value).utf8Bytes())
+            }
+            case .Text(let t) => bytes.append(contentsOf: JsonText.quoted(t).utf8Bytes())
+            case .Array(let items) => {
+                bytes.append(0x5B)
+                for (i, item) in items.enumerated() {
+                    if i > 0 {
+                        bytes.append(0x2C)
+                    }
+
+                    NetJson.write(item, &bytes)
+                }
+
+                bytes.append(0x5D)
+            }
+            case .Object(let members) => {
+                bytes.append(0x7B)
+                for (i, m) in members.enumerated() {
+                    if i > 0 {
+                        bytes.append(0x2C)
+                    }
+
+                    bytes.append(contentsOf: JsonText.quoted(m.key).utf8Bytes())
+                    bytes.append(0x3A)
+                    NetJson.write(m.value, &bytes)
+                }
+
+                bytes.append(0x7D)
+            }
+            default => bytes.append(contentsOf: render(value).utf8Bytes())
+        }
+    }
+
+    static let hex: U8[>..] = "0123456789ABCDEF".utf8Bytes()
+}

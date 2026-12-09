@@ -1,0 +1,371 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilInterpreter.Simd.cs. The C#'s SimdValue compares its
+// lanes by value (IEquatable): here the core's 'same' does, as it does any
+// two values (SilInterpreter.sb). C#'s ulong and BigInteger are U64 and
+// BigInt.
+
+import Sable.Collections
+import Sable.Math
+
+/// A VectorType's value: its lanes, each held as a scalar of the lane's
+/// type is. Never changed in place.
+final class SimdValue {
+    let lanes: AnyValue[>..]
+
+    init(_ lanes: AnyValue[>..]) {
+        self.lanes = lanes
+    }
+}
+
+/// The SIMD builtins (SimdBuiltins), lane by lane: each lane-wise one is its
+/// scalar builtin in every lane, so that what the interpreter computes is
+/// what the native vector instructions do.
+extension SilInterpreter {
+    /// A scalar builtin on scalars, as the interpreter computes it anywhere.
+    static fn scalarBuiltin(_ name: String, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        if let intrinsic = try SilInterpreter.numericIntrinsic(name, operands) {
+            return intrinsic.value
+        }
+
+        if let numeric = try SilInterpreter.numeric(name, operands) {
+            return numeric.value
+        }
+
+        return try SilInterpreter.builtin(name, operands)
+    }
+
+    static fn lanesOf(_ value: AnyValue) -> AnyValue[>..] => (value! as! SimdValue).lanes
+
+    fn simd(_ builtin: BuiltinInst, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        let op = SimdBuiltins.op(builtin.name)
+        match op {
+            case "splat" => {
+                var lanes: AnyValue[>..] = []
+                for _ in 0..<(builtin.type as! VectorType).count {
+                    lanes.append(operands[0])
+                }
+
+                return SimdValue(lanes)
+            }
+
+            case "load" => {
+                let count = (builtin.type as! VectorType).count
+                let run = try SilInterpreter.elementsOf(operands[0])
+                let at = SilInterpreter.integer(operands[1])
+                if at < 0 || at > run.count - count {
+                    throw SilTrap("array index out of range")
+                }
+
+                var lanes: AnyValue[>..] = []
+                for i in 0..<count {
+                    lanes.append(run.buffer!.elements[run.start + at + i])
+                }
+
+                return SimdValue(lanes)
+            }
+
+            case "store", "store_unique" => {
+                let lanes = SilInterpreter.lanesOf(operands[1])
+                let at = SilInterpreter.integer(operands[2])
+                if at < 0 || at > Int.max - lanes.count {
+                    throw SilTrap("array index out of range")
+                }
+
+                // The last element's index checked, and the elements made
+                // unique, as a write of it would.
+                let (array, last) = try writable(builtin.operands[0], SilInterpreter.reference(operands[0]), at + lanes.count - 1)
+                for i in 0..<lanes.count {
+                    array.elements[last - lanes.count + 1 + i] = lanes[i]
+                }
+
+                return none
+            }
+
+            case "extract" => {
+                let lanes = SilInterpreter.lanesOf(operands[0])
+                return lanes[try SilInterpreter.laneIndex(SilInterpreter.integer(operands[1]), lanes.count)]
+            }
+
+            case "insert" => {
+                var lanes = SilInterpreter.lanesOf(operands[0])
+                lanes[try SilInterpreter.laneIndex(SilInterpreter.integer(operands[2]), lanes.count)] = operands[1]
+                return SimdValue(lanes)
+            }
+
+            case "select" => {
+                let mask = SilInterpreter.lanesOf(operands[0])
+                let chosen = SilInterpreter.lanesOf(operands[1])
+                let other = SilInterpreter.lanesOf(operands[2])
+                var lanes: AnyValue[>..] = []
+                for i in 0..<mask.count {
+                    lanes.append(SilInterpreter.flag(mask[i]) ? chosen[i] : other[i])
+                }
+
+                return SimdValue(lanes)
+            }
+
+            case "swizzle" => {
+                let lanes = SilInterpreter.lanesOf(operands[0])
+                let indices = SilInterpreter.lanesOf(operands[1])
+                var result: AnyValue[>..] = []
+                for index in indices {
+                    result.append(lanes[try SilInterpreter.laneIndex(SilInterpreter.anyInteger(index), lanes.count)])
+                }
+
+                return SimdValue(result)
+            }
+
+            case "lookup" => {
+                let table = SilInterpreter.lanesOf(operands[0])
+                let indices = SilInterpreter.lanesOf(operands[1])
+                var result: AnyValue[>..] = []
+                for index in indices {
+                    let i = SilInterpreter.integer(index)
+                    result.append(i < table.count ? table[i] : 0)
+                }
+
+                return SimdValue(result)
+            }
+
+            case "mask_bits" => {
+                let lanes = SilInterpreter.lanesOf(operands[0])
+                var bits: U64 = 0
+                for i in 0..<lanes.count {
+                    bits |= SilInterpreter.flag(lanes[i]) ? U64(1) << U64(i) : 0
+                }
+
+                return bits
+            }
+
+            case "concat" => {
+                var lanes = SilInterpreter.lanesOf(operands[0])
+                lanes.append(contentsOf: SilInterpreter.lanesOf(operands[1]))
+                return SimdValue(lanes)
+            }
+
+            case "low_half", "high_half" => {
+                let lanes = SilInterpreter.lanesOf(operands[0])
+                let half = lanes.count / 2
+                var result: AnyValue[>..] = []
+                let from = op == "low_half" ? 0 : half
+                let to = op == "low_half" ? half : lanes.count
+                for i in from..<to {
+                    result.append(lanes[i])
+                }
+
+                return SimdValue(result)
+            }
+
+            case "zip_low", "zip_high" => {
+                let a = SilInterpreter.lanesOf(operands[0])
+                let b = SilInterpreter.lanesOf(operands[1])
+                let from = op == "zip_low" ? 0 : a.count / 2
+                var lanes = AnyValue[>..](repeating: none, count: a.count)
+                for i in 0..<a.count / 2 {
+                    lanes[2 * i] = a[from + i]
+                    lanes[2 * i + 1] = b[from + i]
+                }
+
+                return SimdValue(lanes)
+            }
+
+            case "unzip_even", "unzip_odd" => {
+                let a = SilInterpreter.lanesOf(operands[0])
+                let b = SilInterpreter.lanesOf(operands[1])
+                let parity = op == "unzip_even" ? 0 : 1
+                var lanes = AnyValue[>..](repeating: none, count: a.count)
+                for i in 0..<a.count / 2 {
+                    lanes[i] = a[2 * i + parity]
+                    lanes[a.count / 2 + i] = b[2 * i + parity]
+                }
+
+                return SimdValue(lanes)
+            }
+
+            // Two neighbours' products added: I16s' sum wraps in 32 bits, the
+            // bytes' saturates in 16, as pmaddwd and pmaddubsw do.
+            case "multiply_add_adjacent" => {
+                let a = SilInterpreter.lanesOf(operands[0])
+                let b = SilInterpreter.lanesOf(operands[1])
+                let wide = (builtin.type as! VectorType).element == SilType.i32
+                var lanes: AnyValue[>..] = []
+                for i in 0..<a.count / 2 {
+                    let sum = SilInterpreter.integer(a[2 * i]) * SilInterpreter.integer(b[2 * i]) + SilInterpreter.integer(a[2 * i + 1]) * SilInterpreter.integer(b[2 * i + 1])
+                    if wide {
+                        lanes.append(Int.truncating(I32.truncating(sum)))
+                    } else {
+                        lanes.append(sum < -32768 ? -32768 : sum > 32767 ? 32767 : sum)
+                    }
+                }
+
+                return SimdValue(lanes)
+            }
+
+            case "sum_absolute_differences" => {
+                let a = SilInterpreter.lanesOf(operands[0])
+                let b = SilInterpreter.lanesOf(operands[1])
+                var lanes: AnyValue[>..] = []
+                for i in 0..<a.count / 8 {
+                    var sum: U64 = 0
+                    for j in 8 * i..<8 * i + 8 {
+                        let difference = SilInterpreter.integer(a[j]) - SilInterpreter.integer(b[j])
+                        sum += U64(difference < 0 ? -difference : difference)
+                    }
+
+                    lanes.append(sum)
+                }
+
+                return SimdValue(lanes)
+            }
+
+            case "convert" => {
+                let from = (builtin.operands[0].type as! VectorType).element
+                let to = (builtin.type as! VectorType).element
+                var lanes: AnyValue[>..] = []
+                for lane in SilInterpreter.lanesOf(operands[0]) {
+                    lanes.append(try SilInterpreter.wrapNumber(lane, from, to))
+                }
+
+                return SimdValue(lanes)
+            }
+
+            default => { }
+        }
+
+        if op == "reinterpret" {
+            let held = builtin.operands[0].type as! VectorType
+            let seen = builtin.type as! VectorType
+            var bits = BigInt(0)
+            let width = SimdBuiltins.laneBits(held.element)
+            let lanes = SilInterpreter.lanesOf(operands[0])
+            var i = held.count - 1
+            while i >= 0 {
+                bits = (bits << width) | BigInt(SilInterpreter.bitsOfLane(held.element, lanes[i]))
+                i -= 1
+            }
+
+            let each = SimdBuiltins.laneBits(seen.element)
+            let mask = (BigInt(1) << 64) - BigInt(1)
+            var result: AnyValue[>..] = []
+            for j in 0..<seen.count {
+                let low = (bits >> (j * each)) & mask
+                result.append(try SilInterpreter.laneOfBits(seen.element, U64.truncating(low.wideBitPattern)))
+            }
+
+            return SimdValue(result)
+        }
+
+        let element = (builtin.operands[0].type as! VectorType).element
+        if SimdBuiltins.reductions.contains(op) {
+            return try SilInterpreter.reduce(op, element, SilInterpreter.lanesOf(operands[0]))
+        }
+
+        // Lane-wise: the scalar builtin in each lane. A division checks every
+        // divisor for zero first, as the native code does before it divides.
+        let scalar = SimdBuiltins.scalarOf(builtin.name, element)
+        var all: AnyValue[>..][>..] = []
+        for operand in operands {
+            all.append(SilInterpreter.lanesOf(operand))
+        }
+
+        if (op == "div" || op == "rem") && SilType.isInteger(element) {
+            for d in all[1] {
+                if let l = d as? Int, l == 0 {
+                    throw SilTrap("division by zero")
+                }
+
+                if let u = d as? U64, u == 0 {
+                    throw SilTrap("division by zero")
+                }
+            }
+        }
+
+        var result: AnyValue[>..] = []
+        for i in 0..<all[0].count {
+            var given: AnyValue[>..] = []
+            for lanes in all {
+                given.append(lanes[i])
+            }
+
+            result.append(try SilInterpreter.scalarBuiltin(scalar, given))
+        }
+
+        return SimdValue(result)
+    }
+
+    /// A lane's bits, in the low bits of the result.
+    static fn bitsOfLane(_ element: SilType, _ lane: AnyValue) -> U64 {
+        if SilType.isFloat(element) {
+            return SilInterpreter.bitsOfLane(SilType.u64, SilInterpreter.byteOrder("bitcast_\(element.description)_U\(SilType.floatBits(element)!)", [lane])!.value)
+        }
+
+        let mask = U64.max >> U64(64 - SilType.integerInfo(element)!.bits)
+        if let unsigned = lane as? U64 {
+            return unsigned & mask
+        }
+
+        return U64.truncating(SilInterpreter.integer(lane)) & mask
+    }
+
+    /// The lane of these bits, the low ones of the value, held as the
+    /// interpreter holds one of its type.
+    static fn laneOfBits(_ element: SilType, _ bits: U64) throws(SilTrap) -> AnyValue {
+        if SilType.isFloat(element) {
+            let width = SilType.floatBits(element)!
+            let low = bits & (U64.max >> U64(64 - width))
+            let given: AnyValue = width == 64 ? low : Int.truncating(low)
+            return SilInterpreter.byteOrder("bitcast_U\(width)_\(element.description)", [given])!.value
+        }
+
+        return try SilInterpreter.wrapNumber(bits, SilType.u64, element)
+    }
+
+    /// A lane's index, which traps outside 0..<count.
+    static fn laneIndex(_ index: Int, _ count: Int) throws(SilTrap) -> Int {
+        if index >= 0 && index < count {
+            return index
+        }
+
+        throw SilTrap("SIMD lane index out of range")
+    }
+
+    /// Every lane combined: an integer's in order (its sum wrapping, which no
+    /// order changes); a float's in halves, lane i with lane i + N/2, down
+    /// to one — the order the native code adds them in. Three lanes are
+    /// (a + b) + c.
+    static fn reduce(_ op: String, _ element: SilType, _ lanes: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        let name = element.description
+        var scalar: String
+        match op {
+            case "reduce_add" => scalar = SilType.isFloat(element) ? "add_\(name)" : "wrapping_add_\(name)"
+            case "reduce_min" => scalar = "min_\(name)"
+            case "reduce_max" => scalar = "max_\(name)"
+            case "reduce_and" => scalar = "and_\(name)"
+            case "reduce_or"  => scalar = "or_\(name)"
+            default           => scalar = "xor_\(name)"
+        }
+
+        if !SilType.isFloat(element) || (lanes.count & (lanes.count - 1)) != 0 {
+            var accumulated = lanes[0]
+            for i in 1..<lanes.count {
+                accumulated = try SilInterpreter.scalarBuiltin(scalar, [accumulated, lanes[i]])
+            }
+
+            return accumulated
+        }
+
+        var current = lanes
+        while current.count > 1 {
+            let half = current.count / 2
+            var next: AnyValue[>..] = []
+            for i in 0..<half {
+                next.append(try SilInterpreter.scalarBuiltin(scalar, [current[i], current[half + i]]))
+            }
+
+            current = next
+        }
+
+        return current[0]
+    }
+}

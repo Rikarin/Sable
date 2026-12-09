@@ -1,0 +1,827 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//=== tasks-interleave-where-they-wait
+//@ env: SABLE_WORKERS=0
+module Test
+actor Counter {
+    var count = 0
+    fn bump() -> Int {
+        count = count + 1
+        return count
+    }
+}
+
+fn work(_ n: Int) async -> Int {
+    await Task.yield()
+    return n * 2
+}
+
+fn worker(_ name: String, _ rounds: Int, _ counter: Counter) async -> Int {
+    var last = 0
+    for i in 0..<rounds {
+        print("\(name) \(i)")
+        last = await counter.bump()
+        await Task.yield()
+    }
+    return last
+}
+@main
+fn main() async {
+    let c = Counter()
+    let x = await c.bump()
+    async let y = work(21)
+    let z = await y
+    print("\(x + z)")
+    let a = Task.spawn { await worker("a", 3, c) }
+    let b = Task.spawn { await worker("b", 2, c) }
+    let total = await a.value + await b.value
+    print("total \(total) count \(await c.bump())")
+    let late = Task.spawn { "late \(await work(1))" }
+    print(await late.value)
+}
+//=== an-actors-property-is-read-by-waiting-for-the-actor
+module Test
+actor Counter {
+    var count = 0
+    fn bump() -> Int {
+        count = count + 1
+        return count
+    }
+}
+
+fn work(_ n: Int) async -> Int {
+    await Task.yield()
+    return n * 2
+}
+
+fn worker(_ name: String, _ rounds: Int, _ counter: Counter) async -> Int {
+    var last = 0
+    for i in 0..<rounds {
+        print("\(name) \(i)")
+        last = await counter.bump()
+        await Task.yield()
+    }
+    return last
+}
+@main
+fn main() async {
+    let c = Counter()
+    let bumped = await c.bump()
+    print("\(bumped) \(await c.count)")
+}
+//=== a-task-nobody-awaits-still-runs-before-the-program-ends
+//@ env: SABLE_WORKERS=0
+module Test
+
+@main
+fn main() async {
+    let ignored = Task.spawn {
+        print("background 1")
+        await Task.yield()
+        print("background 2")
+        return 0
+    }
+    print("main")
+}
+//=== a-task-whose-body-gives-nothing-can-be-awaited
+//@ env: SABLE_WORKERS=0
+// A Task<Void>: its result is a Void?, whose 'Some' carries nothing.
+module Test
+
+@main
+fn main() async {
+    let t = Task.spawn { print("hi") }
+    print("spawned")
+    await t.value
+    print("after")
+    let unawaited = Task.spawn { print("quiet") }
+}
+//=== a-cancelled-task-sees-it-and-stops-sleeping
+module Test
+import Sable.Time
+import Sable.Concurrency
+@main
+fn main() async {
+    let start = Instant.now()
+    print(Task.isCancelled)
+    let sleeper = Task.spawn {
+        print("started")
+        do {
+            try await Task.sleep(nanoseconds: 10_000_000_000)
+        } catch {
+            print("woke \(Task.isCancelled): \(error.description())")
+        }
+        return 1
+    }
+    await Task.yield()
+    sleeper.cancel()
+    sleeper.cancel()
+    print(await sleeper.value)
+
+    // Cancelled before it starts: it sees it from the start, and does not sleep.
+    let (both, count) = await withTaskGroup(of: Bool.self) { group in
+        group.cancelAll()
+        group.spawn {
+            let slept = (try? await Task.sleep(nanoseconds: 10_000_000_000)) != none
+            return !slept && Task.isCancelled
+        }
+        group.spawn { Task.isCancelled }
+        var all = true
+        var count = 0
+        for await cancelled in group {
+            all = all && cancelled
+            count += 1
+        }
+        return (all, count)
+    }
+    print(both)
+    print(count)
+    print(start.elapsed > Duration.seconds(5))
+}
+//=== many-tasks-do-not-need-a-thread-each
+module Test
+
+@main
+fn main() async {
+    var tasks: Task<Int>[>..] = []
+    for i in 0..<20000 {
+        tasks.append(Task.spawn { i })
+    }
+    var sum = 0
+    for task in tasks {
+        sum += await task.value
+    }
+    print(sum)
+}
+//=== a-trap-in-a-task-stops-the-program
+//@ env: SABLE_WORKERS=0
+module Test
+
+@main
+fn main() async {
+    let failing = Task.spawn {
+        let values: Int[>..] = []
+        return values[3]
+    }
+    print("before")
+    print(await failing.value)
+}
+//=== await-is-written-for-an-actors-method
+//@ run: check
+//@ view: claims
+module Test
+actor Counter {
+    var count = 0
+    fn bump() -> Int {
+        count = count + 1
+        return count
+    }
+}
+
+fn work(_ n: Int) async -> Int {
+    await Task.yield()
+    return n * 2
+}
+
+fn worker(_ name: String, _ rounds: Int, _ counter: Counter) async -> Int {
+    var last = 0
+    for i in 0..<rounds {
+        print("\(name) \(i)")
+        last = await counter.bump()
+        await Task.yield()
+    }
+    return last
+}
+@main
+fn main() async {
+    let c = Counter()
+    c.bump()   //! S3034 'bump', isolated to its actor, is async, so the expression needs 'await'
+}
+//=== await-is-written-for-a-tasks-value
+//@ run: check
+//@ view: claims
+module Test
+actor Counter {
+    var count = 0
+    fn bump() -> Int {
+        count = count + 1
+        return count
+    }
+}
+
+fn work(_ n: Int) async -> Int {
+    await Task.yield()
+    return n * 2
+}
+
+fn worker(_ name: String, _ rounds: Int, _ counter: Counter) async -> Int {
+    var last = 0
+    for i in 0..<rounds {
+        print("\(name) \(i)")
+        last = await counter.bump()
+        await Task.yield()
+    }
+    return last
+}
+@main
+fn main() async {
+    let t = Task.spawn { 1 }
+    print(t.value)   //! S3034 reading 'value' is async, so the expression needs 'await'
+}
+//=== await-is-written-for-an-async-let
+//@ run: check
+//@ view: claims
+module Test
+actor Counter {
+    var count = 0
+    fn bump() -> Int {
+        count = count + 1
+        return count
+    }
+}
+
+fn work(_ n: Int) async -> Int {
+    await Task.yield()
+    return n * 2
+}
+
+fn worker(_ name: String, _ rounds: Int, _ counter: Counter) async -> Int {
+    var last = 0
+    for i in 0..<rounds {
+        print("\(name) \(i)")
+        last = await counter.bump()
+        await Task.yield()
+    }
+    return last
+}
+@main
+fn main() async {
+    async let y = work(1)
+    print(y)   //! S3034 'y', an 'async let', is async, so the expression needs 'await'
+}
+//=== await-is-written-for-an-actors-property
+//@ run: check
+//@ view: claims
+module Test
+actor Counter {
+    var count = 0
+    fn bump() -> Int {
+        count = count + 1
+        return count
+    }
+}
+
+fn work(_ n: Int) async -> Int {
+    await Task.yield()
+    return n * 2
+}
+
+fn worker(_ name: String, _ rounds: Int, _ counter: Counter) async -> Int {
+    var last = 0
+    for i in 0..<rounds {
+        print("\(name) \(i)")
+        last = await counter.bump()
+        await Task.yield()
+    }
+    return last
+}
+@main
+fn main() async {
+    let c = Counter()
+    print(c.count)   //! S3034 reading 'count', isolated to the actor 'Counter', is async, so the expression needs 'await'
+}
+//=== only-an-actor-changes-its-state
+//@ run: check
+//@ view: claims
+module Test
+actor Counter {
+    var count = 0
+    fn bump() -> Int {
+        count = count + 1
+        return count
+    }
+}
+
+fn work(_ n: Int) async -> Int {
+    await Task.yield()
+    return n * 2
+}
+
+fn worker(_ name: String, _ rounds: Int, _ counter: Counter) async -> Int {
+    var last = 0
+    for i in 0..<rounds {
+        print("\(name) \(i)")
+        last = await counter.bump()
+        await Task.yield()
+    }
+    return last
+}
+@main
+fn main() async {
+    let c = Counter()
+    c.count = 3   //! S3206 'count' is the state of the actor 'Counter', which only it changes
+}
+//=== an-async-getter-waits-where-its-task-may
+module Test
+class Later {
+    var n: Int = 41
+    var value: Int {
+        async get {
+            await Task.yield()
+            return n + 1
+        }
+    }
+}
+@main
+fn main() async {
+    let later = Later()
+    let other = Task.spawn {
+        print("a")
+        return 0
+    }
+    let got = await later.value
+    let zero = await other.value
+    print("got \(got + zero)")
+}
+//=== an-await-chain-of-10-rounds
+// chain's start makes its frame on the task's slab (sable_frame_alloc), and
+// neither it nor its resume function calls the heap allocator: no line may
+// match sable_alloc, malloc or calloc.
+// What each await suspends and resumes with is kept in frames on the task's
+// slab: a thousand rounds allocate no more than ten, and the seven frames of
+// chain(6) down to chain(0) take one chunk past the slab's first, made once.
+module Test
+fn chain(_ depth: Int, _ label: String) async -> Int {
+    if depth == 0 {
+        await Task.yield()
+        return label.count
+    }
+    let below = await chain(depth - 1, label)
+    return below + depth
+}
+@main
+fn main() async {
+    let other = Task.spawn {
+        var turns = 0
+        for _ in 0..<10 {
+            await Task.yield()
+            turns += 1
+        }
+        return turns
+    }
+    var total = 0
+    for round in 0..<10 {
+        total += await chain(6, "chain")
+    }
+    print("\(total) \(await other.value)")
+}
+//=== an-await-chain-of-1000-rounds
+module Test
+fn chain(_ depth: Int, _ label: String) async -> Int {
+    if depth == 0 {
+        await Task.yield()
+        return label.count
+    }
+    let below = await chain(depth - 1, label)
+    return below + depth
+}
+@main
+fn main() async {
+    let other = Task.spawn {
+        var turns = 0
+        for _ in 0..<1000 {
+            await Task.yield()
+            turns += 1
+        }
+        return turns
+    }
+    var total = 0
+    for round in 0..<1000 {
+        total += await chain(6, "chain")
+    }
+    print("\(total) \(await other.value)")
+}
+//=== settling-waits-until-no-other-task-can-go-on
+module Test
+
+@main
+fn main() async {
+    let steps = Atomic(0)
+    let never = WaitList()
+    for i in 0..<20 {
+        let _ = Task.detached {
+            for _ in 0..<200 {
+                await Task.yield()
+            }
+            let child = Task.spawn {
+                await Task.yield()
+                let _ = steps.update { $0 + 1 }
+            }
+            await child.value
+            let _ = steps.update { $0 + 1 }
+            if i % 2 == 0 {
+                await never.park()
+            }
+        }
+    }
+    await Task.settle()
+    print(steps.load())
+
+    // From other tasks, each alone.
+    let running = Atomic(0)
+    let most = Atomic(0)
+    var settlers: Task<Void>[>..] = []
+    for _ in 0..<8 {
+        settlers.append(Task.spawn {
+            for _ in 0..<50 {
+                await Task.settle()
+                let now = running.update { $0 + 1 } + 1
+                let _ = most.update { $0 > now ? $0 : now }
+                let _ = running.update { $0 - 1 }
+            }
+        })
+    }
+    for settler in settlers {
+        await settler.value
+    }
+    print(most.load())
+    await Task.settle()
+    print("done")
+}
+//=== settling-waits-until-no-other-task-can-go-on-0-workers
+//@ agree:
+//@ env: SABLE_WORKERS=0
+module Test
+
+@main
+fn main() async {
+    let steps = Atomic(0)
+    let never = WaitList()
+    for i in 0..<20 {
+        let _ = Task.detached {
+            for _ in 0..<200 {
+                await Task.yield()
+            }
+            let child = Task.spawn {
+                await Task.yield()
+                let _ = steps.update { $0 + 1 }
+            }
+            await child.value
+            let _ = steps.update { $0 + 1 }
+            if i % 2 == 0 {
+                await never.park()
+            }
+        }
+    }
+    await Task.settle()
+    print(steps.load())
+
+    // From other tasks, each alone.
+    let running = Atomic(0)
+    let most = Atomic(0)
+    var settlers: Task<Void>[>..] = []
+    for _ in 0..<8 {
+        settlers.append(Task.spawn {
+            for _ in 0..<50 {
+                await Task.settle()
+                let now = running.update { $0 + 1 } + 1
+                let _ = most.update { $0 > now ? $0 : now }
+                let _ = running.update { $0 - 1 }
+            }
+        })
+    }
+    for settler in settlers {
+        await settler.value
+    }
+    print(most.load())
+    await Task.settle()
+    print("done")
+}
+//=== settling-waits-until-no-other-task-can-go-on-1-workers
+//@ agree:
+//@ env: SABLE_WORKERS=1
+module Test
+
+@main
+fn main() async {
+    let steps = Atomic(0)
+    let never = WaitList()
+    for i in 0..<20 {
+        let _ = Task.detached {
+            for _ in 0..<200 {
+                await Task.yield()
+            }
+            let child = Task.spawn {
+                await Task.yield()
+                let _ = steps.update { $0 + 1 }
+            }
+            await child.value
+            let _ = steps.update { $0 + 1 }
+            if i % 2 == 0 {
+                await never.park()
+            }
+        }
+    }
+    await Task.settle()
+    print(steps.load())
+
+    // From other tasks, each alone.
+    let running = Atomic(0)
+    let most = Atomic(0)
+    var settlers: Task<Void>[>..] = []
+    for _ in 0..<8 {
+        settlers.append(Task.spawn {
+            for _ in 0..<50 {
+                await Task.settle()
+                let now = running.update { $0 + 1 } + 1
+                let _ = most.update { $0 > now ? $0 : now }
+                let _ = running.update { $0 - 1 }
+            }
+        })
+    }
+    for settler in settlers {
+        await settler.value
+    }
+    print(most.load())
+    await Task.settle()
+    print("done")
+}
+//=== settling-waits-until-no-other-task-can-go-on-8-workers
+//@ agree:
+//@ env: SABLE_WORKERS=8
+module Test
+
+@main
+fn main() async {
+    let steps = Atomic(0)
+    let never = WaitList()
+    for i in 0..<20 {
+        let _ = Task.detached {
+            for _ in 0..<200 {
+                await Task.yield()
+            }
+            let child = Task.spawn {
+                await Task.yield()
+                let _ = steps.update { $0 + 1 }
+            }
+            await child.value
+            let _ = steps.update { $0 + 1 }
+            if i % 2 == 0 {
+                await never.park()
+            }
+        }
+    }
+    await Task.settle()
+    print(steps.load())
+
+    // From other tasks, each alone.
+    let running = Atomic(0)
+    let most = Atomic(0)
+    var settlers: Task<Void>[>..] = []
+    for _ in 0..<8 {
+        settlers.append(Task.spawn {
+            for _ in 0..<50 {
+                await Task.settle()
+                let now = running.update { $0 + 1 } + 1
+                let _ = most.update { $0 > now ? $0 : now }
+                let _ = running.update { $0 - 1 }
+            }
+        })
+    }
+    for settler in settlers {
+        await settler.value
+    }
+    print(most.load())
+    await Task.settle()
+    print("done")
+}
+//=== a-task-settling-goes-on-as-main-returns
+module Test
+
+@main
+fn main() async {
+    let _ = Task.detached {
+        await Task.settle()
+        print("settled")
+    }
+    Runtime.sleep(nanoseconds: 5_000_000)
+    print("main")
+}
+//=== an-async-closure-in-generic-code-waits
+module Test
+protocol Waiter: Sendable {
+    fn wait() async throws(CancellationError)
+}
+struct Napper: Waiter {
+    fn wait() async throws(CancellationError) {
+        try await Task.sleep(nanoseconds: 1_000_000)
+    }
+}
+fn later<W: Waiter>(_ waiter: W, _ value: Int) -> Task<Int> {
+    return Task.detached {
+        try? await waiter.wait()
+        return value
+    }
+}
+@main
+fn main() async {
+    print(await later(Napper(), 7).value)
+}
+//=== an-async-closure-in-generic-code-waits-unspecialised
+//@ env: SABLE_GENERICS=unspecialised
+module Test
+protocol Waiter: Sendable {
+    fn wait() async throws(CancellationError)
+}
+struct Napper: Waiter {
+    fn wait() async throws(CancellationError) {
+        try await Task.sleep(nanoseconds: 1_000_000)
+    }
+}
+fn later<W: Waiter>(_ waiter: W, _ value: Int) -> Task<Int> {
+    return Task.detached {
+        try? await waiter.wait()
+        return value
+    }
+}
+@main
+fn main() async {
+    print(await later(Napper(), 7).value)
+}
+//=== a-closure-that-awaits-chooses-the-async-overload
+module Test
+fn run(_ body: () -> Int) -> String {
+    let _ = body()
+    return "sync"
+}
+fn run(_ body: async () -> Int) async -> String {
+    let _ = await body()
+    return "async"
+}
+fn one() async -> Int { return 1 }
+@main
+fn main() async {
+    print(run { 1 })
+    print(await run { await one() })
+    print(await run {
+        var total = 0
+        for _ in 0..<2 { total += await one() }
+        return total
+    })
+    print(run {
+        let nested: async () -> Int = { await one() }
+        return 2
+    })
+}
+//=== overloads-do-not-stand-in-for-defaults
+// A requirement with a default is not implemented by a type's overload of
+// another requirement of its name, nor by its overload of the same labels
+// for another requirement's parameter types; and an initialiser of a
+// constrained extension settles the type parameters of the type it makes.
+module Test
+protocol Sleeper {
+    fn sleep(until moment: Int)
+    fn sleep(for length: String)
+}
+extension Sleeper {
+    fn sleep(for length: String) { sleep(until: 10) }
+}
+struct Plain: Sleeper {
+    fn sleep(until moment: Int) { print("until \(moment)") }
+}
+struct Both: Sleeper {
+    fn sleep(until moment: Int) { }
+    fn sleep(for length: String) { print("for \(length)") }
+}
+fn go<S: Sleeper>(_ s: S, _ length: String) { s.sleep(for: length) }
+struct A { let x: Int }
+struct B { let y: String }
+protocol Visitor {
+    mutating fn visit(_ a: A) -> Bool
+    mutating fn visit(_ b: B) -> Bool
+}
+extension Visitor {
+    mutating fn visit(_ a: A) -> Bool { return true }
+    mutating fn visit(_ b: B) -> Bool { return true }
+    mutating fn walk() -> Int {
+        var n = 0
+        if visit(A { x: 1 }) { n += 1 }
+        if visit(B { y: "b" }) { n += 10 }
+        return n
+    }
+}
+struct OnlyB: Visitor {
+    var seen = 0
+    mutating fn visit(_ b: B) -> Bool {
+        seen += 1
+        return false
+    }
+}
+struct Neither: Visitor { }
+struct Holder<T> {
+    let value: T
+    init(value: T) { self.value = value }
+}
+extension Holder where T == Int {
+    init(doubled: Bool = false) { self.init(value: doubled ? 10 : 5) }
+}
+@main
+fn main() {
+    Plain().sleep(until: 3)
+    go(Plain(), "1")
+    let boxed: any Sleeper = Plain()
+    boxed.sleep(for: "1")
+    go(Both(), "1")
+    var v = OnlyB()
+    print(v.walk())
+    print(v.seen)
+    var w = Neither()
+    print(w.walk())
+    let plain = Holder()
+    print(plain.value)
+    print(Holder(value: 9).value)
+}
+//=== overloads-do-not-stand-in-for-defaults-unspecialised
+//@ env: SABLE_GENERICS=unspecialised
+// A requirement with a default is not implemented by a type's overload of
+// another requirement of its name, nor by its overload of the same labels
+// for another requirement's parameter types; and an initialiser of a
+// constrained extension settles the type parameters of the type it makes.
+module Test
+protocol Sleeper {
+    fn sleep(until moment: Int)
+    fn sleep(for length: String)
+}
+extension Sleeper {
+    fn sleep(for length: String) { sleep(until: 10) }
+}
+struct Plain: Sleeper {
+    fn sleep(until moment: Int) { print("until \(moment)") }
+}
+struct Both: Sleeper {
+    fn sleep(until moment: Int) { }
+    fn sleep(for length: String) { print("for \(length)") }
+}
+fn go<S: Sleeper>(_ s: S, _ length: String) { s.sleep(for: length) }
+struct A { let x: Int }
+struct B { let y: String }
+protocol Visitor {
+    mutating fn visit(_ a: A) -> Bool
+    mutating fn visit(_ b: B) -> Bool
+}
+extension Visitor {
+    mutating fn visit(_ a: A) -> Bool { return true }
+    mutating fn visit(_ b: B) -> Bool { return true }
+    mutating fn walk() -> Int {
+        var n = 0
+        if visit(A { x: 1 }) { n += 1 }
+        if visit(B { y: "b" }) { n += 10 }
+        return n
+    }
+}
+struct OnlyB: Visitor {
+    var seen = 0
+    mutating fn visit(_ b: B) -> Bool {
+        seen += 1
+        return false
+    }
+}
+struct Neither: Visitor { }
+struct Holder<T> {
+    let value: T
+    init(value: T) { self.value = value }
+}
+extension Holder where T == Int {
+    init(doubled: Bool = false) { self.init(value: doubled ? 10 : 5) }
+}
+@main
+fn main() {
+    Plain().sleep(until: 3)
+    go(Plain(), "1")
+    let boxed: any Sleeper = Plain()
+    boxed.sleep(for: "1")
+    go(Both(), "1")
+    var v = OnlyB()
+    print(v.walk())
+    print(v.seen)
+    var w = Neither()
+    print(w.walk())
+    let plain = Holder()
+    print(plain.value)
+    print(Holder(value: 9).value)
+}
+//=== an-await-chain-of-10-rounds-counted
+//@ source: an-await-chain-of-10-rounds
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations|frame chunks
+//=== an-await-chain-of-1000-rounds-counted
+//@ source: an-await-chain-of-1000-rounds
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations|frame chunks
+//=== an-awaits-frame-is-on-the-slab-in-the-ir
+//@ source: an-await-chain-of-10-rounds
+//@ run: dump ir --function Test.chain --function Test.chain$resume
+//@ view: grep ^define|@sable_frame_alloc\(|@sable_alloc\(|@malloc\(|@calloc\(

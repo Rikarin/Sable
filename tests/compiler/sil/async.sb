@@ -1,0 +1,313 @@
+//@ env: SABLE_VERIFY_PASSES=1
+//@ run: interpret
+// Async functions as state machines (#276): the coroutine split a
+// generator's body has, made after the passes. A function that may suspend
+// is a start, which makes its frame on its task's slab, and a resume
+// function; one that cannot is an ordinary function (AsyncLoweringTests).
+//=== await-chain
+//@ check: clean
+// An await chain suspends and resumes at each level: the tasks' lines
+// interleave, 'total 23'. (The C# test also held the interpreter's deepest
+// frame count to 1..5, which no command shows.)
+// A function that may suspend is a start and a resume function: M.middle is
+// '(Int) -> AsyncHead$of$Int', not async; it makes its frame (one alloc_ref
+// of M.middle$frame) and calls nothing; M.middle$resume is
+// '(Object) -> Bool' and has no alloc_stack, every slot a field of the frame.
+// An async function that cannot suspend is an ordinary function: 'twice 20'
+// last; no M.double$resume nor M.twice$resume, and M.twice's type is not
+// async.
+module M
+fn leaf(_ n: Int) async -> Int {
+    await Task.yield()
+    return n + 1
+}
+fn middle(_ n: Int) async -> Int {
+    let a = await leaf(n)
+    let b = await leaf(a)
+    return a + b
+}
+fn top(_ name: String, _ n: Int) async -> Int {
+    var total = 0
+    for i in 0..<n {
+        total += await middle(i)
+        print("\(name) \(i)")
+    }
+    return total
+}
+@main
+fn main() async {
+    let a = Task.spawn { await top("a", 3) }
+    let b = Task.spawn { await top("b", 2) }
+    print("spawned")
+    let total = await a.value + await b.value
+    print("total \(total)")
+    print("twice \(await twice(5))")
+}
+fn double(_ n: Int) async -> Int {
+    return n * 2
+}
+fn twice(_ n: Int) async -> Int {
+    return await double(await double(n))
+}
+
+//=== await-chain-optimised
+//@ source: await-chain
+//@ run: interpret -O2
+//@ check: clean
+//=== start-and-resume
+//@ source: await-chain
+//@ run: dump sil
+//@ view: sil sil:M.middle sil:M.middle$resume sil:M.double* sil:M.twice*
+//@ check: clean
+//=== values-live-across-an-await
+//@ check: clean
+// Values live across an await are kept in the frame.
+module M
+fn later(_ s: String) async -> String {
+    await Task.yield()
+    return s + "!"
+}
+@main
+fn main() async {
+    let other = Task.spawn { print("other") }
+    var parts: String[>..] = []
+    for word in ["a", "b"] {
+        parts.append("\(word) \(await later(word)) \(word.count)")
+    }
+    print(parts.count)
+    print("\(parts[0]) / \(parts[1]) \(await later("end"))")
+    await other.value
+}
+
+//=== async-throwing-call
+//@ check: clean
+// An async throwing call passes its error on: 3, then 'failed: too big'.
+module M
+union Failed {
+    Because(why: String)
+}
+fn risky(_ n: Int) async throws(Failed) -> Int {
+    await Task.yield()
+    if n > 2 {
+        throw .Because(why: "too big")
+    }
+    return n
+}
+fn sum(_ n: Int) async throws(Failed) -> Int {
+    var total = 0
+    for i in 0...n {
+        total += try await risky(i)
+    }
+    return total
+}
+@main
+fn main() async {
+    do {
+        print(try await sum(2))
+        print(try await sum(5))
+    } catch .Because(let why) {
+        print("failed: \(why)")
+    }
+}
+
+//=== sleepers-wake-by-deadline
+//@ check: clean
+// Sleepers wake in the order of their deadlines: fast, slow, done.
+module M
+@main
+fn main() async {
+    let slow = Task.spawn {
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        print("slow")
+    }
+    let fast = Task.spawn {
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        print("fast")
+    }
+    await slow.value
+    await fast.value
+    print("done")
+}
+
+//=== stuck-tasks-are-dropped
+//@ check: clean
+// Every frame can be dropped part-way: its drop function destroys what it
+// holds where it stopped (the callee frame it waits in, the owned values
+// live there, its slots). Two tasks waiting on each other are dropped as the
+// program ends, and nothing leaks: 'main ends', no leak reported; M.wait has
+// a drop function, M.wait$drop, '(Object) -> ()'. (The C# test also held
+// the interpreter's count of dropped tasks to 2, which no command shows.)
+module M
+class Box {
+    var task: Task<Int>? = none
+}
+fn wait(_ other: Task<Int>, _ label: String) async -> Int {
+    let held = [label, label + "!"]
+    let n = await other.value
+    return n + held.count
+}
+@main
+fn main() async {
+    let box = Box()
+    let a = Task.detached {
+        // Shared on purpose, on one thread: the cycle dropped here.
+        var other: Task<Int>? = none
+        unsafe {
+            other = box.task
+            box.task = none
+        }
+        return await wait(other!, "a")
+    }
+    let b = Task.detached { await wait(a, "b") }
+    box.task = b
+    print("main ends")
+}
+
+//=== stuck-tasks-are-dropped-optimised
+//@ source: stuck-tasks-are-dropped
+//@ run: interpret -O2
+//@ check: clean
+//=== stuck-tasks-drop-function
+//@ source: stuck-tasks-are-dropped
+//@ run: dump sil
+//@ view: sil sil:M.wait$drop
+//@ check: clean
+//=== async-let
+//@ check: clean
+// 'async let' is a child task, spawned where it is declared, read by waiting
+// for it, and cancelled and waited for as its scope ends. The SIL of M.main
+// (its resume function) has a 'task_spawn' builtin, at -O0 and -O2.
+module M
+fn work(_ name: String) async -> String {
+    print("\(name) starts")
+    await Task.yield()
+    print("\(name) ends")
+    return name
+}
+fn unread() async {
+    async let never = work("unread")
+    print("leaving")
+}
+@main
+fn main() async {
+    async let a = work("a")
+    print("declared")
+    print(await a)
+    await unread()
+}
+
+//=== async-let-optimised
+//@ source: async-let
+//@ run: interpret -O2
+//@ check: clean
+//=== async-let-spawns
+//@ source: async-let
+//@ run: dump sil
+//@ view: sil sil:M.main$resume
+//@ check: clean
+//=== async-let-spawns-optimised
+//@ source: async-let
+//@ run: dump sil -O2
+//@ view: sil sil:M.main$resume
+//@ check: clean
+//=== actor-hops
+//@ check: clean
+// Three tests on one program, each its own functions:
+// - An actor's isolated method meets an async requirement, and what reaches
+//   it through the protocol hops into the actor: the witness of the actor's
+//   table, which an existential's call goes through, and a generic function
+//   specialised for the actor. A struct's witness of the same requirement
+//   does not hop. Prints 1, 2, 1, 1.
+// - A 'nonisolated' member of an actor runs wherever its caller does, so its
+//   calls of the actor's isolated members hop as calls from outside do
+//   (AsyncMutex.withLock: without the hop, tasks ran 'lock' and 'unlock' at
+//   once, two holding the lock and wake-ups lost). Prints 1.
+// - A call into an actor from outside it hops onto the actor and back
+//   (SilGen.Actors.cs), and so does a read of its state; a call the actor
+//   makes to itself, or to what is 'nonisolated', does not. Prints 1, 3, 3,
+//   counter.
+// As lowered: two 'task_hop' or more in the witnesses of M.Counter and in
+// viaGeneric$of$M.Counter, none in those of M.Plain; four or more in
+// Gate.around; none in any function of Tally, and six in fromOutside (two
+// calls and a read, each there and back).
+module M
+protocol Counting {
+    fn bump(_ by: Int) async -> Int
+}
+actor Counter: Counting {
+    var count = 0
+    fn bump(_ by: Int) -> Int {
+        count += by
+        return count
+    }
+}
+struct Plain: Counting {
+    fn bump(_ by: Int) -> Int => by
+}
+
+fn viaGeneric<C: Counting>(_ c: C) async -> Int => await c.bump(1)
+fn viaExistential(_ c: any Counting) async -> Int => await c.bump(1)
+
+fn requirement() async {
+    let counter = Counter()
+    print(await viaGeneric(counter))
+    print(await viaExistential(counter))
+    print(await viaGeneric(Plain()))
+    print(await viaExistential(Plain()))
+}
+
+actor Gate {
+    var locked = false
+    fn lock() { locked = true }
+    fn unlock() { locked = false }
+}
+
+extension Gate {
+    nonisolated fn around(_ body: async () -> Int) async -> Int {
+        await self.lock()
+        let result = await body()
+        await self.unlock()
+        return result
+    }
+}
+
+fn viaNonisolated() async {
+    let gate = Gate()
+    print(await gate.around { 1 })
+}
+
+actor Tally {
+    var n = 0
+    fn bump() -> Int {
+        n += 1
+        return n
+    }
+    fn twice() -> Int {
+        let _ = bump()
+        return bump()
+    }
+    nonisolated fn name() -> String {
+        return "counter"
+    }
+}
+
+fn fromOutside() async {
+    let c = Tally()
+    print(await c.bump())
+    print(await c.twice())
+    print(await c.n)
+    print(c.name())
+}
+
+@main
+fn main() async {
+    await requirement()
+    await viaNonisolated()
+    await fromOutside()
+}
+
+//=== actor-hops-sil
+//@ source: actor-hops
+//@ run: dump sil --each-pass
+//@ view: sil after=lowering sil:*witness$M.Counter$* sil:*witness$M.Plain$* sil:*viaGeneric$of$M.* sil:*Gate.around* sil:*Tally* sil:M.fromOutside
+//@ check: clean

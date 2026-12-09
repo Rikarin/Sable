@@ -1,0 +1,236 @@
+module Compiler.SIL
+
+// src/Sable.SIL/BorrowWalks.cs.
+//
+// The C#'s HashSet of slots, walked in the order the slots were added, is a
+// list here, with a set beside it to ask. Its ConditionalWeakTable keyed by
+// module, which keeps a summary per module for the pass, is a list of
+// modules and their summaries.
+
+import Sable.Collections
+
+/// Loop ARC for a read-only walk: a local that only ever holds objects
+/// reachable from what the caller lends — 'var p = list', then 'p =
+/// n.next' each time round — holds them unretained.
+///
+/// A walk retains each object it steps onto and releases the one it steps
+/// off, though nothing it does could free either: every object it visits is
+/// held by a field of the one before, back to a borrowed parameter the
+/// caller keeps. So long as no field anywhere changes and no deinit runs
+/// while the function does — the same whole function rule as BorrowFields,
+/// apart from the walking locals' own stores, which stop releasing — that
+/// chain holds.
+///
+/// A local qualifies when every value stored to it is "rooted": a copy of a
+/// borrowed parameter, a copy of a field of a rooted object, a payload or
+/// projection of a rooted value, a borrow of another qualifying local, or
+/// an empty case such as 'none'. The set is worked out optimistically —
+/// every candidate assumed rooted, those with a store that is not dropped,
+/// until none change — since a walk reads its own local to find the next
+/// object. Each one then becomes 'alloc_stack [unmanaged]': stored without
+/// a copy (a field's copy becomes a borrow), never destroyed. A list walk
+/// does no ARC at all; before, it retained and released every node.
+public final class BorrowWalks: SilPass {
+    var summaries: (silModule: SilModule, writes: FieldWrites)[>..] = []
+
+    public init() { }
+
+    public var name: String => "borrow-walks"
+
+    public fn run(_ function: SilFunction) {
+        guard let silModule = function.owningModule, function.blocks.count > 0 else {
+            return
+        }
+
+        let uses = Uses(function)
+        var slotList: AllocStackInst[>..] = []
+        var slots = Set<AllocStackInst>()
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let slot = instruction as? AllocStackInst, BorrowFields.referential(slot.elementType), BorrowWalks.walkable(slot, uses), slots.insert(slot) {
+                    slotList.append(slot)
+                }
+            }
+        }
+
+        if slots.count == 0 {
+            return
+        }
+
+        // Drop each slot a store of which is not rooted, until none is dropped.
+        var changed = true
+        while changed {
+            changed = false
+            for slot in slotList {
+                if !slots.contains(slot) {
+                    continue
+                }
+
+                let rooted = uses.of(slot).allSatisfy({ u in
+                    if let store = u as? StoreInst {
+                        return BorrowWalks.stored(store, slots, uses, function)
+                    }
+
+                    return true
+                })
+
+                if !rooted {
+                    _ = slots.remove(slot)
+                    changed = true
+                }
+            }
+        }
+
+        var kept: AllocStackInst[>..] = []
+        for slot in slotList {
+            if slots.contains(slot) {
+                kept.append(slot)
+            }
+        }
+
+        // Only those still owning their objects change; if none does, nothing to gain.
+        if !kept.contains(where: { s in !s.unmanaged }) {
+            return
+        }
+
+        let writes = summaryOf(silModule)
+        if BorrowFields.mayWrite(function, writes, ignoring: slots) {
+            return
+        }
+
+        for slot in kept {
+            if slot.unmanaged {
+                continue
+            }
+
+            slot.unmanaged = true
+            for user in uses.of(slot) {
+                if let store = user as? StoreInst, let copy = store.value as? CopyValueInst {
+                    // The value itself stored, within the borrows it comes from.
+                    BorrowFields.endAfter(BorrowFields.endsBeforeStore(copy.value, store, uses)!, store)
+                    store.setOperand(0, copy.value)
+                    SilEdit.remove(copy.block!, copy)
+                } else if let store = user as? StoreInst, let load = store.value as? LoadInst, load.kind == .Copy {
+                    // A field's copy becomes a borrow, ended once it is stored.
+                    let loadBlock = load.block!
+                    let borrow = SilEdit.placed(LoadBorrowInst(load.address), loadBlock, load.location)
+                    loadBlock.instructions[SilEdit.indexOf(loadBlock.instructions, load)] = borrow
+                    store.setOperand(0, borrow)
+                    let storeBlock = store.block!
+                    storeBlock.instructions.insert(SilEdit.placed(EndBorrowInst(borrow), storeBlock, store.location), at: SilEdit.indexOf(storeBlock.instructions, store) + 1)
+                } else if let destroy = user as? DestroyAddrInst {
+                    SilEdit.remove(destroy.block!, destroy)
+                }
+            }
+        }
+    }
+
+    /// The summary of the module, made once for this pass.
+    fn summaryOf(_ silModule: SilModule) -> FieldWrites {
+        for known in summaries {
+            if known.silModule === silModule {
+                return known.writes
+            }
+        }
+
+        let writes = BorrowFields.summarise(silModule)
+        summaries.append((silModule: silModule, writes: writes))
+        return writes
+    }
+
+    /// A slot only the function's own loads, stores and destroys touch,
+    /// never moved out of: so its stores are all that put a value in it, and
+    /// nothing takes ownership of what it holds.
+    static fn walkable(_ slot: AllocStackInst, _ uses: Uses) -> Bool {
+        return uses.of(slot).allSatisfy({ user in
+            if let load = user as? LoadInst {
+                return load.kind != .Take
+            }
+
+            if user is LoadBorrowInst || user is DestroyAddrInst || user is DeallocStackInst {
+                return true
+            }
+
+            if let store = user as? StoreInst {
+                return store.address === slot && !(store.value === slot)
+            }
+
+            return false
+        })
+    }
+
+    /// True when the store puts a rooted value in the slot in a form this
+    /// pass can stop owning: the value itself for a slot already unmanaged;
+    /// else a copy, or a field's copy, used for nothing else.
+    static fn stored(_ store: StoreInst, _ slots: Set<AllocStackInst>, _ uses: Uses, _ function: SilFunction) -> Bool {
+        let slot = store.address as! AllocStackInst
+        // An empty case holds no object.
+        if let empty = store.value as? EnumInst, empty.payload == none {
+            return uses.of(empty).count == 1
+        }
+
+        if slot.unmanaged {
+            return BorrowWalks.rooted(store.value, slots, function)
+        }
+
+        if let copy = store.value as? CopyValueInst {
+            return uses.of(copy).count == 1 && copy.block! === store.block! && BorrowWalks.rooted(copy.value, slots, function)
+                && BorrowFields.endsBeforeStore(copy.value, store, uses) != none
+        }
+
+        if let load = store.value as? LoadInst, load.kind == .Copy, let field = load.address as? RefElementAddrInst {
+            return uses.of(load).count == 1 && load.block! === store.block! && BorrowWalks.rooted(field.reference, slots, function)
+        }
+
+        return false
+    }
+
+    /// A value kept alive, for the whole call, by a chain of fields from a borrowed parameter.
+    static fn rooted(_ value: SilValue, _ slots: Set<AllocStackInst>, _ function: SilFunction) -> Bool {
+        if let argument = value as? SilArgument, argument.block === function.entry {
+            let index = function.entry.arguments.firstIndex(where: { $0 === argument }) ?? -1
+            return !function.type.isOwned(index) && !(argument.type is AddressType)
+        }
+
+        if let payload = value as? SilArgument, payload.isGuaranteed {
+            if payload.block.arguments.count != 1 {
+                return false
+            }
+
+            var switched: SilValue[>..] = []
+            for b in function.blocks {
+                if let s = b.terminator as? SwitchEnumInst, s.cases.contains(where: { c in c.target === payload.block }) {
+                    switched.append(s.value)
+                }
+            }
+
+            return switched.count == 1 && BorrowWalks.rooted(switched[0], slots, function)
+        }
+
+        if let borrow = value as? LoadBorrowInst {
+            if let slot = borrow.address as? AllocStackInst {
+                return slots.contains(slot)
+            }
+
+            if let field = borrow.address as? RefElementAddrInst {
+                return BorrowWalks.rooted(field.reference, slots, function)
+            }
+
+            return false
+        }
+
+        if let extract = value as? StructExtractInst {
+            return BorrowWalks.rooted(extract.operands[0], slots, function)
+        }
+
+        if let extract = value as? TupleExtractInst {
+            return BorrowWalks.rooted(extract.operands[0], slots, function)
+        }
+
+        if value is UpcastInst || value is UncheckedRefCastInst {
+            return BorrowWalks.rooted((value as! SilInstruction).operands[0], slots, function)
+        }
+
+        return false
+    }
+}

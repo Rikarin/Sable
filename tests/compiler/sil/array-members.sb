@@ -1,0 +1,170 @@
+//@ env: SABLE_VERIFY_PASSES=1
+// The array family's members, declared in Sable (lib/Sable.Core/Array.sb) by
+// array extensions: the '@builtin's in place at each use, as the compiler's
+// own lowering was; the rest monomorphised per element type, as any generic
+// is; both run by the interpreter (ArrayMemberLoweringTests).
+//=== values
+//@ run: interpret
+//@ check: clean
+module M
+
+fn churn(_ n: Int) -> Int {
+    var xs: Int[>..] = []
+    var i = 0
+    while i < n {
+        xs.append(i)
+        i = i + 1
+    }
+    let last = xs.removeLast()
+    let part = xs.slice(from: 1, to: 3)
+    let counted = xs.count + part.count
+    xs.clear()
+    return last * 100 + counted * 10 + xs.count
+}
+
+fn probe(_ n: Int) -> Int {
+    var xs: Int[>..] = []
+    var names: String[>..<] = []
+    var i = 0
+    while i < n {
+        xs.append(i * 2)
+        names.append("n\(i)")
+        i = i + 1
+    }
+    var score = 0
+    if xs.contains(4) { score = score + 1 }
+    if !xs.contains(5) { score = score + 10 }
+    if names.contains("n2") { score = score + 100 }
+    if !names.isEmpty { score = score + 1000 }
+    let empty: Int[] = []
+    if empty.isEmpty && !empty.contains(1) { score = score + 10000 }
+    return score
+}
+
+fn text() -> String {
+    let bytes: U8[>..] = [104, 195, 169, 226, 130, 172, 240, 159, 152, 128, 33, 255]
+    return bytes.toString()
+}
+
+extension<T: Comparable> T[:] {
+    fn largest() -> T {
+        var best = self[0]
+        for x in self {
+            if best < x {
+                best = x
+            }
+        }
+        return best
+    }
+}
+
+extension<T> T[>..] {
+    mutating fn pushTwice(_ item: T) {
+        append(item)
+        self.append(item)
+    }
+    fn doubled() -> Int { return count * 2 }
+}
+
+fn ownExtension() -> Int {
+    var xs: Int[>..] = [3, 9, 4]
+    xs.pushTwice(1)
+    var words: String[>..] = ["b", "c", "a"]
+    let top: String = words.largest()
+    return xs.largest() * 100 + xs.doubled() * 10 + top.count
+}
+
+// A collection type called is its 'init()': an empty growable array, as
+// '[]' makes, or an empty dictionary (#272).
+fn sizes() -> Int {
+    var xs = Int[>..]()
+    xs.append(4)
+    var ys = String[>..<]()
+    ys.append("y")
+    ys.append("z")
+    var counts = [String: Int]()
+    counts["a"] = 1
+    let tally = ["a", "b", "a"].reduce(into: [String: Int]()) { $0[$1, default: 0] += 1 }
+    return xs.count * 1000 + ys.count * 100 + counts.count * 10 + tally["a"]!
+}
+
+fn main() {
+    print("TheBuiltinMembersAreTheBuiltinsInPlace: churn(10) = \(churn(10))")
+    print("TheSableMembersAreMonomorphisedPerElement: probe(4) = \(probe(4)), probe(0) = \(probe(0))")
+    print("BytesReadAsText: \(text())")
+    print("AProgramsOwnArrayExtensionLowers: \(ownExtension())")
+    print("ACollectionTypeCalledIsAnEmptyOne: \(sizes())")
+}
+
+// The next case, lowered, is this program's SIL as lowered, before any pass:
+// TheSableMembersAreMonomorphisedPerElement: M.probe refers to a 'contains'
+// ending '$of$Int' and one ending '$of$String'.
+//=== lowered
+//@ source: values
+//@ run: dump sil --each-pass
+//@ view: sil after=lowering sil:M.probe
+//@ check: clean
+
+//=== builtins-in-place
+//@ run: dump sil --each-pass
+//@ view: sil after=lowering sil:M.churn sil:*append* sil:*count*
+//@ check: clean
+// TheBuiltinMembersAreTheBuiltinsInPlace, as lowered: M.churn's 'array_'
+// builtins are, in order, array_empty, array_append, array_remove_last,
+// array_slice, array_count, array_count, array_clear, array_count, and it has
+// no 'apply'; no function whose name holds 'append' or 'count' is made (none
+// follows M.churn). A program of its own, so that nothing else reaches such a
+// function (a dictionary's 'count').
+module M
+
+fn churn(_ n: Int) -> Int {
+    var xs: Int[>..] = []
+    var i = 0
+    while i < n {
+        xs.append(i)
+        i = i + 1
+    }
+    let last = xs.removeLast()
+    let part = xs.slice(from: 1, to: 3)
+    let counted = xs.count + part.count
+    xs.clear()
+    return last * 100 + counted * 10 + xs.count
+}
+
+fn main() {
+    print(churn(10))
+}
+
+//=== builtin-that-disagrees-append
+//@ run: dump sil
+//@ view: claims
+// AnArrayBuiltinThatDisagreesIsAnError: an array '@builtin' whose
+// declaration disagrees with the builtin's signature is one error, S7002
+// (ERR_BuiltinSignatureMismatch), that names the builtin's signature. A
+// program declaring Sable.Core itself, as the C# test's did.
+module Sable.Core
+extension<E> E[>..] {
+    @builtin("array_append")   //! S7002 (*[Int], Int) -> ()
+    public fn add(element: E)
+}
+fn main() {}
+
+//=== builtin-that-disagrees-count
+//@ run: dump sil
+//@ view: claims
+module Sable.Core
+extension<E> E[:] {
+    @builtin("array_count")   //! S7002 -> Bool
+    public var size: Bool { get }
+}
+fn main() {}
+
+//=== builtin-that-disagrees-remove-last
+//@ run: dump sil
+//@ view: claims
+module Sable.Core
+extension<E> E[>..] {
+    @builtin("array_remove_last")   //! S7002 -> Bool
+    public mutating fn take() -> Bool
+}
+fn main() {}

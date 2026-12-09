@@ -1,0 +1,283 @@
+module Main
+
+// src/Sable.LanguageServer/BodyEdit.cs: how the workspace now differs from
+// an older analysis's snapshot, when every difference is inside members'
+// bodies, so that references and rename answer from that analysis without
+// a compilation of their own.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// How the workspace now differs from an older analysis's snapshot, when
+/// every difference is inside members' bodies: every declaration is as that
+/// analysis has it, so its symbols are still the right ones. Each edited
+/// member is bound again, speculatively, against the old compilation; the
+/// rest of each edited file is the old one, moved by what the edits before
+/// it added.
+///
+/// A body cannot change what anything outside it means: a function with a
+/// block body declares its result (no result is 'Void'), and an accessor's
+/// property or subscript declares its type. A field's initializer, an
+/// expression body and a closure can make a type, so an edit in one of
+/// those is not taken.
+final class BodyEdits {
+    let edits: BodyEdit[>..]
+
+    init(_ edits: BodyEdit[>..]) {
+        self.edits = edits
+    }
+
+    /// The edit of a document as the analysis has it, if it changed.
+    fn ofOld(_ old: LspDocument) -> BodyEdit? => edits.first(where: { $0.old === old })
+
+    /// The edit that made a document as it is now, if it changed.
+    fn ofCurrent(_ document: LspDocument) -> BodyEdit? => edits.first(where: { $0.document.file === document.file })
+
+    /// The edit whose new text a node is in, if any.
+    fn containing(_ node: SyntaxNode) -> BodyEdit? {
+        let root = node.root
+        return edits.first(where: { $0.document.file.root == root })
+    }
+
+    /// Whether an analysis of an older snapshot answers for this one about
+    /// declarations and references: the same packages and files, and each
+    /// file that changed, changed inside members' bodies only. The result's
+    /// 'edits' are those changes, or none when nothing changed.
+    static fn between(_ analysis: Analysis, _ snapshot: LspSnapshot) -> (answers: Bool, edits: BodyEdits?) {
+        let older = analysis.snapshot
+        if analysis.generated || older.layout !== snapshot.layout || older.documents.count != snapshot.documents.count {
+            return (answers: false, edits: none)
+        }
+
+        var changed: BodyEdit[>..] = []
+        var outside = false
+        for (key, document) in snapshot.documents {
+            guard let old = older.documents[key] else {
+                return (answers: false, edits: none)
+            }
+
+            if old.file === document.file {
+                continue
+            }
+
+            if !analysis.contains(old.file) {
+                // A file the package does not compile itself, which may
+                // still be one its dependencies' trees were read from.
+                outside = true
+                continue
+            }
+
+            guard let edit = BodyEdit.between(old, document) else {
+                return (answers: false, edits: none)
+            }
+
+            changed.append(edit)
+        }
+
+        if outside && !analysis.isCurrentIn(BodyEdits.withOld(snapshot, changed)) {
+            return (answers: false, edits: none)
+        }
+
+        return (answers: true, edits: changed.isEmpty ? none : BodyEdits(changed))
+    }
+
+    /// The snapshot with the edited documents as they were, to ask whether
+    /// the rest is current.
+    static fn withOld(_ snapshot: LspSnapshot, _ changed: BodyEdit[>..]) -> LspSnapshot {
+        var documents = snapshot.documents
+        for edit in changed {
+            documents[LspWorkspace.keyOf(edit.old.uri)] = edit.old
+        }
+
+        return LspSnapshot(documents: documents, generation: snapshot.generation, layout: snapshot.layout)
+    }
+}
+
+/// One document's edits inside members' bodies: see BodyEdits.
+final class BodyEdit {
+    /// The document as the analysis has it.
+    let old: LspDocument
+
+    /// The document as it is.
+    let document: LspDocument
+
+    let members: (before: SyntaxNode, after: SyntaxNode)[>..]
+    var speculative: Dictionary<SyntaxNode, SemanticModel> = [:]
+
+    init(_ old: LspDocument, _ document: LspDocument, _ members: (before: SyntaxNode, after: SyntaxNode)[>..]) {
+        self.old = old
+        self.document = document
+        self.members = members
+    }
+
+    /// The edit from one text of a document to another, if the two are the
+    /// same but inside the bodies of members, which keep their order and
+    /// declarations; none if they differ anywhere else.
+    static fn between(_ old: LspDocument, _ document: LspDocument) -> BodyEdit? {
+        let oldMembers = Analysis.membersOf(old.file.root)
+        let newMembers = Analysis.membersOf(document.file.root)
+        if oldMembers.count != newMembers.count || BodyEdit.skeleton(old.file, oldMembers) != BodyEdit.skeleton(document.file, newMembers) {
+            return none
+        }
+
+        var members: (before: SyntaxNode, after: SyntaxNode)[>..] = []
+        for i in 0..<oldMembers.count {
+            let (a, b) = (oldMembers[i], newMembers[i])
+            if a.kind != b.kind {
+                return none
+            }
+
+            if a.fullText != b.fullText {
+                members.append((before: a, after: b))
+            }
+        }
+
+        // None changed, when the file was parsed again with the same text —
+        // opened after it was read from disk: an edit that moves nothing.
+        return BodyEdit(old, document, members)
+    }
+
+    /// A file's text with what is inside each member's body left out, as
+    /// the pieces between the bodies: two texts with the same skeleton
+    /// differ inside bodies alone.
+    static fn skeleton(_ tree: SourceFile, _ members: SyntaxNode[>..]) -> String[>..] {
+        let text = tree.parsed.text
+        var pieces: String[>..] = []
+        var at = 0
+        for member in members {
+            for body in BodyEdit.bodies(member) {
+                pieces.append(TextSpan(start: at, length: body.openBraceToken.span.end - at).of(text))
+                at = body.closeBraceToken.span.start
+            }
+        }
+
+        pieces.append(TextSpan(start: at, length: text.utf8Count - at).of(text))
+        return pieces
+    }
+
+    /// The blocks of a member whose content cannot change a declaration's
+    /// type, outermost only, in order.
+    static fn bodies(_ member: SyntaxNode) -> BlockSyntax[>..] {
+        var found: BlockSyntax[>..] = []
+        for child in LanguageServer.childNodes(member) {
+            if let block = BlockSyntax.cast(child) {
+                if BodyEdit.isBody(block) && !block.openBraceToken.isMissing && !block.closeBraceToken.isMissing {
+                    found.append(block)
+                }
+
+                continue
+            }
+
+            found.append(contentsOf: BodyEdit.bodies(child))
+        }
+
+        return found
+    }
+
+    /// A block whose content cannot change a declaration's type: see
+    /// BodyEdits.
+    static fn isBody(_ block: BlockSyntax) -> Bool {
+        guard let parent = LanguageServer.syntaxParent(block.node) else {
+            return false
+        }
+
+        if let function = FunctionDeclarationSyntax.cast(parent) {
+            return function.body?.node == block.node
+        }
+
+        if let initializer = InitDeclarationSyntax.cast(parent) {
+            return initializer.body?.node == block.node
+        }
+
+        if let deinitializer = DeinitDeclarationSyntax.cast(parent) {
+            return deinitializer.body?.node == block.node
+        }
+
+        if let op = OperatorDeclarationSyntax.cast(parent) {
+            return op.body?.node == block.node
+        }
+
+        if let accessor = AccessorSyntax.cast(parent) {
+            guard accessor.body?.node == block.node, let list = LanguageServer.syntaxParent(parent), let owner = LanguageServer.syntaxParent(list) else {
+                return false
+            }
+
+            if SubscriptDeclarationSyntax.cast(owner) != none {
+                return true
+            }
+
+            if let field = FieldDeclarationSyntax.cast(owner) {
+                return field.declarator.typeAnnotation != none
+            }
+        }
+
+        return false
+    }
+
+    /// The edited member a position of the document as it is falls in, if
+    /// any.
+    fn newMemberAt(_ offset: Int) -> SyntaxNode? {
+        for (_, member) in members {
+            if member.span.start <= offset && offset <= member.span.end {
+                return member
+            }
+        }
+
+        return none
+    }
+
+    /// Whether a span of the old document falls in an edited member, which
+    /// the new text replaces.
+    fn inOldMember(_ span: TextSpan) -> Bool => members.contains(where: { span.end > $0.before.span.start && span.start < $0.before.span.end })
+
+    /// The edited members as they are now.
+    var newMembers: SyntaxNode[>..] {
+        get {
+            var all: SyntaxNode[>..] = []
+            for (_, member) in members {
+                all.append(member)
+            }
+
+            return all
+        }
+    }
+
+    /// Where an offset of the document as it is, outside the edited
+    /// members, was in the old one.
+    fn toOld(_ offset: Int) -> Int {
+        var shift = 0
+        for (old, member) in members {
+            if member.fullSpan.end <= offset {
+                shift += member.fullSpan.length - old.fullSpan.length
+            }
+        }
+
+        return offset - shift
+    }
+
+    /// Where a span of the old document, outside the edited members, is now.
+    fn toNew(_ span: TextSpan) -> TextSpan {
+        var shift = 0
+        for (old, member) in members {
+            if old.fullSpan.end <= span.start {
+                shift += member.fullSpan.length - old.fullSpan.length
+            }
+        }
+
+        return TextSpan(start: span.start + shift, length: span.length)
+    }
+
+    /// An edited member bound as it is, against the analysis.
+    fn speculativeModel(_ analysis: Analysis, _ member: SyntaxNode) -> SemanticModel {
+        if let known = speculative[member] {
+            return known
+        }
+
+        let original = members.first(where: { $0.after == member })!.before
+        let model = analysis.model(old.file).getSpeculativeModel(original, member)
+        speculative[member] = model
+        return model
+    }
+}

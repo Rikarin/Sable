@@ -1,0 +1,148 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/LibraryTiers.cs: the tier of each module of the standard
+// library, as lib/package.sb lists them ('modules: [.core("..."),
+// .extension("...")]', Sable.Build's Module). The C# embeds the file in its
+// assembly; the port with '#embed'.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What may import a module of the standard library: any module, or only
+/// another extension.
+public enum ModuleTier {
+    /// A module of the core: it never imports an extension module, directly
+    /// or through another.
+    Core
+
+    /// A module built on the core, which no core module imports.
+    Extension
+}
+
+/// The one list of the standard library's modules and their tiers, read
+/// from the file's syntax rather than evaluating it, so that every
+/// compilation can tell a core module that imports an extension one (S3239).
+public struct LibraryTiers {
+    static let resource: String = "lib/package.sb"
+    static let embedded: String = #embed("../../../lib/package.sb")
+
+    /// The list's text: the embedded file, or a checkout's (LibrarySource).
+    static var text: String => LibrarySource.file(LibraryTiers.embedded, LibraryTiers.resource)
+
+    static let listed: OnceCell<(String, ModuleTier)[>..]> = OnceCell()
+    static let byName: OnceCell<Dictionary<String, ModuleTier>> = OnceCell()
+
+    /// Every module the list names, with its tier, in the order written.
+    public static var modules: (String, ModuleTier)[>..] => LibraryTiers.listed.getOrInit { LibraryTiers.load() }
+
+    /// The tier of a module of the standard library; none for any other
+    /// module, or one the list leaves out.
+    public static fn tierOf(_ unit: String?) -> ModuleTier? {
+        guard let name = unit else {
+            return none
+        }
+
+        let index = LibraryTiers.byName.getOrInit {
+            var index: Dictionary<String, ModuleTier> = [:]
+            for (name, tier) in LibraryTiers.modules {
+                index[name] = tier
+            }
+
+            return index
+        }
+
+        return index[name]
+    }
+
+    /// The modules 'text', a package.sb, lists with their tiers. It must be
+    /// written as the library's is: one 'let manifest = Package { ... }'
+    /// whose 'modules' is a literal list of '.core("name")' and
+    /// '.extension("name")', each named once. Written some other way, it is
+    /// a fatal error (the C#'s FormatException).
+    public static fn read(_ text: String, _ fileName: String) -> (String, ModuleTier)[>..] {
+        let parsed = ParsedFile.parse(text, ParseOptions(targetOs: "", targetArch: ""))
+        guard let unit = CompilationUnitSyntax.cast(SyntaxTree(parsed.text, parsed.root, path: fileName).root) else {
+            fatalError("\(fileName): declares no `let manifest = Package { ... }`")
+        }
+
+        var manifest: RecordExpressionSyntax? = none
+        for member in unit.members {
+            guard let field = FieldDeclarationSyntax.cast(member) else {
+                continue
+            }
+
+            guard let binding = BindingPatternSyntax.cast(field.declarator.pattern.node), binding.identifier.text == "manifest" else {
+                continue
+            }
+
+            if let initializer = field.declarator.initializer {
+                manifest = RecordExpressionSyntax.cast(initializer.value.node)
+            }
+
+            break
+        }
+
+        guard let record = manifest else {
+            fatalError("\(fileName): declares no `let manifest = Package { ... }`")
+        }
+
+        var list: ArrayExpressionSyntax? = none
+        for field in record.fields {
+            if field.nameToken.text == "modules" {
+                if let expression = field.expression {
+                    list = ArrayExpressionSyntax.cast(expression.node)
+                }
+
+                break
+            }
+        }
+
+        guard let elements = list else {
+            fatalError("\(fileName): its Package has no `modules: [...]`, a literal list")
+        }
+
+        var modules: (String, ModuleTier)[>..] = []
+        var seen = Set<String>()
+        for element in elements.elements {
+            guard let (kind, name) = LibraryTiers.entry(element.node) else {
+                fatalError("\(fileName): `\(element.node.text.trimmed())` is not `.core(\"name\")` or `.extension(\"name\")`")
+            }
+
+            if seen.contains(name) {
+                fatalError("\(fileName): '\(name)' is listed twice")
+            }
+
+            seen.insert(name)
+            modules.append((name, kind == "core" ? .Core : .Extension))
+        }
+
+        return modules
+    }
+
+    /// '.core("name")' or '.extension("name")': the kind and the name.
+    static fn entry(_ node: SyntaxNode) -> (String, String)? {
+        guard let invocation = InvocationExpressionSyntax.cast(node),
+            let member = ImplicitMemberAccessExpressionSyntax.cast(invocation.expression.node),
+            let identifier = IdentifierNameSyntax.cast(member.name.node),
+            let list = invocation.argumentList, list.arguments.count == 1 else {
+            return none
+        }
+
+        let kind = identifier.identifier.text
+        let argument = list.arguments[0]
+        if kind != "core" && kind != "extension" || argument.nameToken != none {
+            return none
+        }
+
+        guard let name = Compilation.stringLiteral(argument.expression.node) else {
+            return none
+        }
+
+        return (kind, name)
+    }
+
+    static fn load() -> (String, ModuleTier)[>..] {
+        return LibraryTiers.read(LibraryTiers.text, LibraryTiers.resource)
+    }
+}

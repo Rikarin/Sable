@@ -1,0 +1,218 @@
+module Main
+
+// src/Sable.Driver/Library.cs and the loading half of
+// src/Sable.Symbols/CoreLibrary.cs: the standard library's files a program
+// needs, Sable.Core's in every compilation.
+//
+// The C# carries lib/ as resources; the port carries it with '#embed'
+// (docs/selfhost.md), every file named 'lib/...' as the resources are, so
+// the compiler finds its library wherever it runs.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Syntax
+
+struct Library {
+    /// A file's text as .NET's File.ReadAllText gives it: a byte order mark
+    /// left out, each ill-formed sequence U+FFFD.
+    static fn source(_ path: String) -> String {
+        do {
+            let bytes = try File.readBytes(path)
+            if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+                return String.fromUtf8Lossy(bytes[3...])
+            }
+
+            return String.fromUtf8Lossy(bytes)
+        } catch {
+            return ""
+        }
+    }
+
+    /// Every file of the standard library, its generators' too, by its
+    /// path in 'lib/', in ordinal order: the embedded ones, or a checkout's
+    /// (LibrarySource).
+    static var files: (path: String, text: String)[>..] => LibrarySource.files(Library.embedded, "lib", matching: "**/*.sb")
+
+    /// The library the compiler carries.
+    static let embedded: (path: String, text: String)[>..] = #embed(directory: "../../lib", matching: "**/*.sb")
+
+    /// The names of the library's modules: every directory of 'lib/' that
+    /// has a file, each once, in the files' order.
+    static fn moduleNames() -> String[>..] {
+        var names: String[>..] = []
+        for file in Library.files {
+            let parts = file.path.split(separator: '/')
+            if parts.count > 1 && !names.contains(parts[0]) {
+                names.append(parts[0])
+            }
+        }
+
+        return names
+    }
+
+    /// A module's files for the target the options name and their build
+    /// profile, in the order the C# resources are, each parsed only when
+    /// something asks for its nodes (SyntaxTree.Deferred): Sable.Core's are
+    /// 'lib/Sable.Core/*.sb', any other's every file under its directory but
+    /// its generators. Their '#if os(...)' follows the target and '#if DEBUG'
+    /// the profile; nothing else of the options reaches them. Only the files
+    /// that test the profile are parsed for each (CoreLibrary.parseForProfile).
+    ///
+    /// Loaded once a process for each module, target and profile, and
+    /// shared by every compilation that has them (the C#'s ModuleFor and
+    /// CoreLibrary.TreesFor): a file parsed for one is parsed for all.
+    /// Any thread may ask (the C#'s ConcurrentDictionary of Lazy): the
+    /// files are made under the lock, their parse deferred.
+    static fn module(_ name: String, _ options: ParseOptions) -> SourceFile[>..] {
+        let profile = CoreLibrary.profileOf(options)
+        let key = "\(name)|\(options.targetOs)|\(options.targetArch)|\(profile)"
+        if let known = Library.loaded.withLock({ $0[key] }) {
+            return known
+        }
+
+        // The files without a profile first, outside the lock: those of a
+        // profile share what does not test it.
+        let plain = ParseOptions(targetOs: options.targetOs, targetArch: options.targetArch)
+        let shared: SourceFile[>..]? = profile.isEmpty ? none : Library.module(name, plain)
+        return Library.loaded.withLock({ loaded in
+            if let known = loaded[key] {
+                return known
+            }
+
+            let files = Library.load(name, plain, profile, shared)
+            loaded[key] = files
+            return files
+        })
+    }
+
+    /// The modules loaded, by module, target and profile.
+    static let loaded: Mutex<Dictionary<String, SourceFile[>..]>> = Mutex([:])
+
+    static fn load(_ name: String, _ plain: ParseOptions, _ profile: String, _ shared: SourceFile[>..]?) -> SourceFile[>..] {
+        let directory = name + "/"
+        var files: SourceFile[>..] = []
+        for file in Library.files {
+            if !file.path.hasPrefix(directory) || file.path.contains("/generators/") {
+                continue
+            }
+
+            // Sable.Core's own directory, not those below it.
+            if name == CoreLibrary.moduleName && file.path.slice(from: directory.count, to: file.path.count).contains("/") {
+                continue
+            }
+
+            let index = files.count
+            var sharing: (() -> SourceFile)? = none
+            if let unprofiled = shared {
+                sharing = { () -> SourceFile in unprofiled[index] }
+            }
+
+            files.append(CoreLibrary.parseForProfile(file.text, "lib/" + file.path, plain, profile, sharing))
+        }
+
+        return files
+    }
+
+    /// Whether a file is one of the library the compiler carries, parsed
+    /// for the target and profile of 'options' — Sable.Core's for its own
+    /// (the C#'s IsEmbedded).
+    static fn isEmbedded(_ tree: SourceFile, _ options: ParseOptions) -> Bool {
+        guard tree.path.hasPrefix("lib/"), let name = CoreLibrary.moduleOf(tree), CoreLibrary.isStandardLibrary(name) else {
+            return false
+        }
+
+        let embedded = Library.module(name, name == CoreLibrary.moduleName ? tree.options : options)
+        return embedded.contains(where: { $0 === tree })
+    }
+
+    /// The library's files a program needs: every module it imports,
+    /// transitively, then Sable.Core's, which every compilation has.
+    ///
+    /// A file of the library the program brings of its own ('lib/' read
+    /// from disk, as 'sable check lib/Sable.Text' does) stands in for the
+    /// one of its module and name (Library.brought, CoreLibrary.isBrought),
+    /// and the rest of its module comes with it.
+    static fn forProgram(_ program: SourceFile[>..], _ options: ParseOptions) -> SourceFile[>..] {
+        let brought = Library.brought(program, options)
+        var needed: SourceFile[>..] = []
+        var seen = Set<String>([CoreLibrary.moduleName])
+        var pending: String[>..] = []
+        for file in program {
+            pending.append(contentsOf: Library.importsOf(file))
+        }
+
+        for entry in brought.entries {
+            pending.append(entry.module)
+        }
+
+        var next = 0
+        while next < pending.count {
+            let name = pending[next]
+            next += 1
+            if seen.contains(name) {
+                continue
+            }
+
+            seen.insert(name)
+            for file in Library.module(name, options) {
+                if CoreLibrary.isBrought(file, brought) {
+                    continue
+                }
+
+                needed.append(file)
+                pending.append(contentsOf: Library.importsOf(file))
+            }
+        }
+
+        for file in Library.module(CoreLibrary.moduleName, options) {
+            if !CoreLibrary.isBrought(file, brought) {
+                needed.append(file)
+            }
+        }
+
+        return needed
+    }
+
+    /// The library files the program brings its own of
+    /// (CoreLibrary.brought), against the embedded modules: what of the
+    /// program is embedded already brings nothing.
+    static fn brought(_ program: SourceFile[>..], _ options: ParseOptions) -> BroughtFiles {
+        return CoreLibrary.brought(program.filter({ !Library.isEmbedded($0, options) }), { Library.module($0, options) })
+    }
+
+    /// The modules a file imports, in order, read off its header.
+    static fn importsOf(_ file: SourceFile) -> String[>..] {
+        return file.header.imports
+    }
+
+    /// The operating system running the compiler, as os(...) names it
+    /// (ParseOptions.HostOs).
+    static fn hostOs() -> String {
+        #if os(windows)
+        return "windows"
+        #elseif os(macos)
+        return "macos"
+        #elseif os(linux)
+        return "linux"
+        #else
+        return "unknown"
+        #endif
+    }
+
+    /// The architecture running the compiler, as arch(...) names it
+    /// (ParseOptions.HostArch).
+    static fn hostArch() -> String {
+        #if arch(arm64)
+        return "arm64"
+        #elseif arch(x86_64)
+        return "x86_64"
+        #elseif arch(wasm32)
+        return "wasm32"
+        #else
+        return "unknown"
+        #endif
+    }
+}

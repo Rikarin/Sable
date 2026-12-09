@@ -1,0 +1,156 @@
+//@ env: SABLE_VERIFY_PASSES=1
+// From tests/Sable.SIL.Tests/PassTests.cs: at -O2 constants fold, common
+// values are computed once, and a counted loop checks its indices once
+// before it; the program computes what it did, and what overflows or
+// reads out of range still traps as it runs. In 'folding' the tests'
+// programs are one, their declarations renamed apart; each C# probe is a
+// call 'main' prints, labelled. The traps are programs of their own, one
+// trap each.
+//
+// folding-sil, what each test holds the SIL to:
+// - ConstantsFoldAndDecidedBranchesGo: M.pick is one block with no
+//   builtin; M.overflows keeps its one builtin "add_Int" (arithmetic that
+//   overflows is left to trap as the program runs);
+// - CommonValuesAreComputedOnceAndArgumentsThatNeverChangeGo: one builtin
+//   "mul_Int" in M.twice; no builtin in M.divided; one builtin "div_Int"
+//   in M.byZero; no tuple_extract in M.pair; the blocks of M.steady but its
+//   entry have two arguments at most (the header takes the count and the
+//   total; 5 is a literal in the body);
+// - ACountedLoopChecksItsIndicesOnceBeforeIt: four builtin "array_get" in
+//   M.dot, two of them 'builtin [in_bounds] "array_get"'.
+
+//=== folding
+//@ run: interpret -O2
+//@ check: clean
+module M
+
+// ConstantsFoldAndDecidedBranchesGo: constants fold, and the branches
+// they decide go with what they skip.
+fn pick() -> Int {
+    let x = 2
+    if x * 3 == 6 {
+        return 10
+    }
+    return 20
+}
+fn overflows() -> Int {
+    let big = 9223372036854775807
+    return big + 1
+}
+
+// CommonValuesAreComputedOnceAndArgumentsThatNeverChangeGo: what is
+// computed twice is computed once; division, remainder and shifts of
+// literals fold, but not by zero; a field of a tuple made here is what it
+// was made from; a loop's value that never changes is no argument of its
+// header.
+fn twice(_ a: Int, _ b: Int) -> Int { return (a * b + 1) + (a * b + 1) }
+fn divided() -> Int { return 100 / 7 + 100 % 7 + (1 << 4) }
+fn byZero(_ a: Int) -> Int { return a / 0 }
+fn pair(_ x: Int) -> Int {
+    let p = (x, x + 1)
+    return p.0 + p.1
+}
+fn steady(_ n: Int) -> Int {
+    var k = 5
+    var i = 0
+    var t = 0
+    while i < n {
+        t = t + k
+        i = i + 1
+    }
+    return t
+}
+
+// ACountedLoopChecksItsIndicesOnceBeforeIt: a counted loop over arrays is
+// versioned: before it, one check that every index it will use is in
+// range picks a copy whose accesses are not checked again; the loop as
+// written runs otherwise.
+fn dot(_ a: Int[:], _ b: Int[:]) -> Int {
+    var total = 0
+    var i = 0
+    while i < a.count {
+        total = total + a[i] * b[i]
+        i = i + 1
+    }
+    return total
+}
+fn run(_ n: Int) -> Int {
+    var a: Int[>..] = []
+    var b: Int[>..] = []
+    var i = 0
+    while i < 10 {
+        a.append(i)
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        b.append(2)
+        i = i + 1
+    }
+    return dot(a, b)
+}
+
+fn main() {
+    print("pick() = \(pick())")
+    print("twice(3, 2) = \(twice(3, 2))")
+    print("divided() = \(divided())")
+    print("pair(3) = \(pair(3))")
+    print("steady(4) = \(steady(4))")
+    print("run(10) = \(run(10))")
+    // Reached by lowering, so in the dump; never run.
+    if steady(0) != 0 {
+        print("\(overflows()) \(byZero(1))")
+    }
+}
+
+//=== folding-sil
+//@ source: folding
+//@ run: dump sil -O2
+//@ check: clean
+//@ view: sil sil:M.pick sil:M.overflows sil:M.twice sil:M.divided sil:M.byZero sil:M.pair sil:M.steady sil:M.dot
+
+//=== overflow-traps
+//@ run: interpret -O2
+// ConstantsFoldAndDecidedBranchesGo: arithmetic that overflows is left to
+// trap as the program runs.
+module M
+fn overflows() -> Int {
+    let big = 9223372036854775807
+    return big + 1
+}
+fn main() {
+    print("overflows() = \(overflows())")
+}
+
+//=== index-out-of-range-traps
+//@ run: interpret -O2
+// ACountedLoopChecksItsIndicesOnceBeforeIt: where an index is out of range
+// the loop as written runs, and traps 'array index out of range'.
+module M
+fn dot(_ a: Int[:], _ b: Int[:]) -> Int {
+    var total = 0
+    var i = 0
+    while i < a.count {
+        total = total + a[i] * b[i]
+        i = i + 1
+    }
+    return total
+}
+fn run(_ n: Int) -> Int {
+    var a: Int[>..] = []
+    var b: Int[>..] = []
+    var i = 0
+    while i < 10 {
+        a.append(i)
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        b.append(2)
+        i = i + 1
+    }
+    return dot(a, b)
+}
+fn main() {
+    print("run(9) = \(run(9))")
+}

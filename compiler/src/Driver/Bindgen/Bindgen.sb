@@ -1,0 +1,846 @@
+module Main
+
+// src/Sable.Driver/Bindgen.cs: 'sable bindgen' (docs/05 §5.1), Sable
+// declarations for what a C header declares — '@extern("c")' functions,
+// structs, unions, enums, handles, function-pointer tables and the
+// constants of its '#define's. The header is read by clang itself
+// ('-ast-dump=json'), as the C# reads it, its JSON by Sable.Serialize
+// (BindgenJson.sb). This file is Bindgen.cs's start: Generate, running
+// clang, the headers '-H' lists, the module's name, the files of the dump
+// and the names of records; BindgenAst.sb is FromAst, BindgenTypes.sb the
+// mapping of C's types, BindgenEmit.sb what is written of tables,
+// interfaces and Objective-C, BindgenMacros.sb and BindgenLayouts.sb
+// Bindgen.Macros.cs and Bindgen.Layouts.cs.
+
+import Compiler.CodeGen
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Process
+import Sable.Text
+
+/// A C header that could not be read: clang's errors, or no clang
+/// (BindgenException).
+struct BindgenError: Error {
+    let message: String
+
+    init(_ message: String) {
+        self.message = message
+    }
+
+    fn description() -> String {
+        return message
+    }
+}
+
+/// How Bindgen binds, beyond the headers: 'sable bindgen''s flags
+/// (BindgenOptions).
+struct BindgenOptions {
+    /// Directories whose headers are bound too where the headers given
+    /// include them ('--bind-from'): an umbrella's, SDL's 'SDL.h'.
+    var bindFrom: String[>..] = []
+
+    /// Directories whose headers another module binds ('--import'): a type
+    /// the headers take from one of them is that module's, by the name it
+    /// binds it as ('Vulkan.VkInstance'), and is not declared again.
+    var imports: BindgenImport[>..] = []
+
+    /// The name of a table of every function, looked up in a library opened
+    /// as the program runs ('--dynamic'), in place of '@extern' functions.
+    var dynamic: String? = none
+
+    /// The declarations are the module's own, not public ('--internal').
+    var internalOnly: Bool = false
+}
+
+/// A module that binds the headers of a directory: '--import
+/// Vulkan=include/vulkan' (BindgenImport).
+struct BindgenImport {
+    let importedModule: String
+    let directory: String
+}
+
+/// A header bound: its full path and its text (Bindgen.Source).
+struct BindgenSource {
+    let path: String
+    let text: String
+
+    /// Its text as clang's offsets count it, in bytes.
+    let bytes: U8[>..]
+
+    init(_ path: String, _ text: String) {
+        self.path = path
+        self.text = text
+        bytes = text.utf8Bytes()
+    }
+}
+
+/// A C type as Sable has it, or why it cannot cross (Bindgen.Mapped).
+struct Mapped {
+    var sable: String?
+    var reason: String?
+
+    /// A pointer, or a struct with one in it.
+    var pointer: Bool = false
+
+    static fn of(_ sable: String) -> Mapped => Mapped(sable: sable, reason: none)
+
+    static fn no(_ reason: String) -> Mapped => Mapped(sable: none, reason: reason)
+
+    /// This, a pointer or not.
+    fn withPointer(_ pointer: Bool = true) -> Mapped {
+        var made = self
+        made.pointer = pointer
+        return made
+    }
+}
+
+/// What a Sable name the binding declares is, for its zero (Bindgen.Declared).
+enum Declared {
+    Struct,
+    Union,
+    Enum,
+    Flags,
+    Handle,
+}
+
+/// A C type's size and alignment, and what its scalars are: "f32", "f64",
+/// "int" or "mixed" (Bindgen.CLayout).
+struct CLayout {
+    var size: Int
+    var align: Int
+    var scalars: String
+}
+
+/// A record packed, or aligned, its own way that is bound: the size and
+/// alignment clang lays it out with, and the attribute that lays it out so.
+struct OwnLayout {
+    let size: Int
+    let align: Int
+    let attribute: String?
+}
+
+/// An object-like macro a bound header defines: its name, and its body
+/// without comments (Bindgen.Macro).
+struct Macro {
+    let name: String
+    let body: String
+}
+
+/// What clang makes of a macro's body: its type, its value's bits where
+/// that is an integer constant (or an address), and, for a float, 1 where
+/// it is NaN and ±2 where it is infinite (Bindgen.Probed).
+struct Probed {
+    let type: ClangNode
+    let bits: U64?
+    let float: Int
+}
+
+/// A function bound: for the dispatch tables (Bindgen.BoundFunction).
+struct BoundFunction {
+    let name: String
+    let sableName: String
+    let parameters: (String, String)[>..]
+    let result: String?
+    let firstType: String?
+}
+
+/// What the binding has found out so far (Bindgen.Context).
+final class BindgenContext {
+    /// Every typedef clang saw, the header's and its includes': what each name stands for.
+    var typedefs: [String: ClangNode] = [:]
+
+    /// The header's structs and unions, by clang's id, with their Sable names.
+    var structs: [String: String] = [:]
+
+    /// A record's name by its C spelling: 'struct Size', 'union Value', and the typedef naming it.
+    var structByName: [String: String] = [:]
+
+    /// Every record clang saw with a body, by id.
+    var records: [String: ClangNode] = [:]
+
+    /// The records declared in a field of another, by clang's spelling of the field's type.
+    var recordBySpelling: [String: ClangNode] = [:]
+
+    /// Those records, by the id of the struct they are in, in order.
+    var nested: [String: ClangNode[>..]] = [:]
+
+    /// The header's records by id, as C spells their type for a probe.
+    var cSpelling: [String: String] = [:]
+
+    /// The records packed, or aligned, their own way that are bound, by id.
+    var ownLayouts: [String: OwnLayout] = [:]
+
+    /// The header's named enums, by clang's id and by their C spelling, with their Sable names.
+    var enums: [String: String] = [:]
+
+    var enumByName: [String: String] = [:]
+
+    /// Anonymous enums: their constants are the module's.
+    var enumIds: Set<String> = Set<String>()
+
+    /// Typedef names bound as themselves: handles, flags and function pointers.
+    var named: [String: Mapped] = [:]
+
+    /// What each name the binding declares is.
+    var kinds: [String: Declared] = [:]
+
+    /// The bound structs with a pointer in them, by their Sable names.
+    var withPointers: Set<String> = Set<String>()
+
+    /// What a pointer points at that Sable has nothing for: an empty enum of its name.
+    var opaque: SortedSet<String> = SortedSet<String>()
+
+    /// The cases of each enum the binding declares, by its Sable name.
+    var cases: [String: String[>..]] = [:]
+
+    /// Interface tables, JNI's: the typedef of a pointer to a table whose
+    /// functions are given a pointer to it first, with the table's struct
+    /// and the header it is in.
+    var interfaces: [String: ClangNode] = [:]
+
+    var interfaceSources: [String: BindgenSource] = [:]
+
+    /// Objective-C's classes and protocols, every one clang saw, by name.
+    var objcClasses: [String: ClangNode] = [:]
+
+    var objcProtocols: [String: ClangNode] = [:]
+
+    /// Those the binding declares a type for: the headers' own.
+    var objcBound: Set<String> = Set<String>()
+
+    /// Those, in the order first declared.
+    var objcBoundOrder: String[>..] = []
+
+    /// The aliases of a number, the module's and imported ones, by their Sable names: the number.
+    var scalars: [String: String] = [:]
+
+    /// The typedefs of the headers another module binds ('--import'), by name: the module and the typedef.
+    var importedTypedefs: [String: (String, ClangNode)] = [:]
+
+    /// Their named structs, unions and enums, by C's spelling ('struct VkExtent2D'): the module and the declaration.
+    var importedTags: [String: (String, ClangNode)] = [:]
+
+    /// What each of those is, once asked: the other module's type, or one
+    /// of no type where it binds none.
+    var importedTypes: [String: Mapped] = [:]
+
+    /// The modules whose types the binding names: each one it imports.
+    var usedModules: SortedSet<String> = SortedSet<String>()
+
+    /// Every struct and union clang saw with a body, and every enum, by C's spelling.
+    var definedTags: Set<String> = Set<String>()
+
+    /// Every enum clang saw, named or not, by id.
+    var enumDecls: Set<String> = Set<String>()
+
+    init() { }
+
+    /// Whether a struct's Sable name is one of the header's.
+    fn isStructName(_ name: String) -> Bool {
+        for (_, value) in structs {
+            if value == name {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether an enum's Sable name is one of the header's.
+    fn isEnumName(_ name: String) -> Bool {
+        for (_, value) in enums {
+            if value == name {
+                return true
+            }
+        }
+
+        return false
+    }
+}
+
+struct Bindgen {
+    /// The Sable source binding the headers together, as one module: what
+    /// each declares, its types shared (JNI's 'jni.h' and the NDK's
+    /// 'android/native_window_jni.h', which uses them). With 'objc' they
+    /// are Objective-C's: their classes and protocols are bound too.
+    static fn generate(_ headers: String[>..], _ moduleName: String, _ clangArguments: String[>..], objc: Bool, _ options: BindgenOptions) throws(BindgenError) -> String {
+        for header in headers {
+            if !File.exists(header) {
+                throw BindgenError("no such file '\(header)'")
+            }
+        }
+
+        // Several headers are read as one unit that includes each.
+        var umbrella: TempDirectory? = none
+        if headers.count > 1 {
+            umbrella = try? Temp.directory(startingWith: "sable-bindgen-")
+            if umbrella == none {
+                throw BindgenError("could not make a directory to read the headers in")
+            }
+        }
+
+        defer {
+            if let made = umbrella {
+                _ = try? made.remove()
+            }
+        }
+
+        var unit = headers[0]
+        if let made = umbrella {
+            unit = Path.join("\(made.path)", objc ? "bindgen.m" : "bindgen.c")
+            var includes = ""
+            for header in headers {
+                includes += "#include \"\(NativeBuild.fullPath(header).replacing("\\", with: "/"))\"\n"
+            }
+
+            if (try? File.write(unit, includes)) == none {
+                throw BindgenError("could not write '\(unit)'")
+            }
+        }
+
+        var language: String[>..] = ["-x", objc ? "objective-c" : "c"]
+
+        // Objective-C is Apple's: clang reads it for Windows' target as for
+        // none (clang 23 crashes dumping it), and the headers are Apple's.
+        if objc && NativeTarget.host.platform != .MacOS && !clangArguments.contains(where: { $0.hasPrefix("--target") || $0 == "-target" }) {
+            language.append("--target=arm64-apple-macosx14")
+        }
+
+        // Which headers it includes, in order, where some of theirs are bound too ('-H').
+        var arguments: String[>..] = ["-Xclang", "-ast-dump=json", "-fsyntax-only"]
+        if !options.bindFrom.isEmpty {
+            arguments.append("-H")
+        }
+
+        arguments.append(contentsOf: language)
+        arguments.append(contentsOf: clangArguments)
+        arguments.append(unit)
+        let (json, errors, exitCode) = try Bindgen.clang(arguments)
+        if exitCode != 0 {
+            var kept: String[>..] = []
+            for line in errors.split(separator: '\n') {
+                if !line.hasPrefix(".") {
+                    kept.append(line)
+                }
+            }
+
+            throw BindgenError("clang could not read '\(headers.joined(separator: "', '"))':\n\(kept.joined(separator: "\n").trimmedEnd())")
+        }
+
+        guard let root = ClangJson.parse(json) else {
+            throw BindgenError("clang's dump of '\(headers.joined(separator: "', '"))' is no JSON")
+        }
+
+        var sources: BindgenSource[>..] = []
+        for header in headers {
+            sources.append(BindgenSource(NativeBuild.fullPath(header), Bindgen.readText(header)))
+        }
+
+        for included in Bindgen.included(errors, options.bindFrom) {
+            if !sources.contains(where: { Bindgen.samePath($0.path, included) }) {
+                sources.append(BindgenSource(included, Bindgen.readText(included)))
+            }
+        }
+
+        // The macros of what the headers include before their own.
+        var ordered: BindgenSource[>..] = []
+        for i in headers.count..<sources.count {
+            ordered.append(sources[i])
+        }
+
+        for i in 0..<headers.count {
+            ordered.append(sources[i])
+        }
+
+        let macros = Bindgen.macros(ordered)
+        var probeArguments = language
+        probeArguments.append(contentsOf: clangArguments)
+        var names: String[>..] = []
+        for header in headers {
+            names.append(Path.fileName(header))
+        }
+
+        let probeUnit = unit
+        return Bindgen.fromAst(root, sources, umbrella != none, names.joined(separator: ", "), moduleName, macros, { asked in Bindgen.probe(asked, probeUnit, probeArguments) }, options)
+    }
+
+    /// A file's text; "" where it cannot be read.
+    static fn readText(_ path: String) -> String {
+        return (try? File.read(path)) ?? ""
+    }
+
+    /// What clang writes, and its errors, given the arguments.
+    static fn clang(_ arguments: String[>..]) throws(BindgenError) -> (String, String, Int) {
+        let program = NativeBuild.compilerPath
+        NativeBuild.logCommand(program, arguments)
+        do {
+            let done = try Process.run(program, arguments)
+            return (done.output, done.errors, done.status.code ?? -1)
+        } catch {
+            throw BindgenError("cannot run '\(program)', which reads the header; set CC to a clang")
+        }
+    }
+
+    static fn samePath(_ a: String, _ b: String) -> Bool {
+        return NativeTarget.host.platform == .Windows ? a.lowercased() == b.lowercased() : a == b
+    }
+
+    /// The headers clang's '-H' says were included that are in one of the
+    /// directories, each after those it includes, as clang finishes reading
+    /// them: a macro naming another's is after it.
+    static fn included(_ listing: String, _ directories: String[>..]) -> String[>..] {
+        var roots: String[>..] = []
+        for directory in directories {
+            roots.append(Bindgen.directoryRoot(directory))
+        }
+
+        var found: String[>..] = []
+        var opened: (Int, String)[>..] = []
+        for line in listing.split(separator: '\n') {
+            let trimmed = line.trimmedEnd(where: { $0 == '\r' })
+            var dots = 0
+            while dots < trimmed.utf8Count && trimmed.utf8[dots] == 0x2E {
+                dots += 1
+            }
+
+            if dots == 0 || dots >= trimmed.utf8Count || trimmed.utf8[dots] != 0x20 {
+                continue
+            }
+
+            while !opened.isEmpty && opened[opened.count - 1].0 >= dots {
+                Bindgen.finish(opened.removeLast().1, roots, &found)
+            }
+
+            opened.append((dots, Bindgen.fullPathOf(trimmed.slice(from: dots + 1, to: trimmed.utf8Count).replacing("\\\\", with: "\\"))))
+        }
+
+        while !opened.isEmpty {
+            Bindgen.finish(opened.removeLast().1, roots, &found)
+        }
+
+        return found
+    }
+
+    /// A directory's full path, ending with one separator: what the paths
+    /// of the files under it start with.
+    static fn directoryRoot(_ directory: String) -> String {
+        let separator = NativeTarget.host.platform == .Windows ? "\\" : "/"
+        var full = NativeBuild.fullPath(directory)
+        while full.utf8Count > 1 && (full.hasSuffix("/") || full.hasSuffix(separator)) && !Bindgen.isRoot(full) {
+            full = full.slice(from: 0, to: full.utf8Count - 1)
+        }
+
+        return full.hasSuffix(separator) ? full : full + separator
+    }
+
+    /// Whether a path is a root, '/' or 'C:\', which keeps its separator.
+    static fn isRoot(_ path: String) -> Bool {
+        return path == "/" || path == "\\" || (path.utf8Count == 3 && path.utf8[1] == 0x3A)
+    }
+
+    static fn finish(_ path: String, _ roots: String[>..], _ found: inout String[>..]) {
+        let windows = NativeTarget.host.platform == .Windows
+        var under = false
+        for root in roots {
+            if windows ? path.lowercased().hasPrefix(root.lowercased()) : path.hasPrefix(root) {
+                under = true
+            }
+        }
+
+        if under && !found.contains(where: { Bindgen.samePath($0, path) }) && File.exists(path) {
+            found.append(path)
+        }
+    }
+
+    /// The module name a header's file name suggests: 'my_lib.h' is 'MyLib'.
+    static fn moduleNameFor(_ header: String) -> String {
+        var file = Path.fileName(header)
+        if let dot = file.lastIndex(of: ".") {
+            file = file.slice(from: 0, to: dot.utf8Offset)
+        }
+
+        var name = ""
+        for part in file.split(omittingEmpty: true, where: { $0 == '-' || $0 == '_' || $0 == '.' || $0 == ' ' }) {
+            let text = "\(part)"
+            let first = text.slice(from: 0, to: Bindgen.scalarEnd(text, 0))
+            name += first.uppercased() + text.slice(from: first.utf8Count, to: text.utf8Count)
+        }
+
+        if name.isEmpty {
+            return "C"
+        }
+
+        let first = name.utf8[0]
+        let letter = (first >= 0x41 && first <= 0x5A) || (first >= 0x61 && first <= 0x7A)
+        return letter ? name : "C" + name
+    }
+
+    /// Where the scalar starting at the byte ends.
+    static fn scalarEnd(_ text: String, _ at: Int) -> Int {
+        var end = at + 1
+        while end < text.utf8Count && (text.utf8[end] & 0xC0) == 0x80 {
+            end += 1
+        }
+
+        return end
+    }
+
+    /// A path from the root, as .NET's Path.GetFullPath makes it; the path
+    /// as it is where it cannot be (FullPath).
+    static fn fullPathOf(_ file: String) -> String {
+        if file.isEmpty {
+            return file
+        }
+
+        return NativeBuild.fullPath(file)
+    }
+
+    /// The file each declaration is in. clang's JSON names a location's
+    /// file only where it is not the file of the location written before
+    /// it, anywhere in the dump, so the dump is read in order.
+    static fn files(_ nodes: ClangNode[>..]) -> String?[>..] {
+        var last: String? = none
+        var files: String?[>..] = []
+        for node in nodes {
+            // A macro's expansion is where the declaration is; its spelling is written first.
+            if let loc = ClangJson.get(node, "loc"), ClangJson.isObject(loc) {
+                Bindgen.visit(ClangJson.get(loc, "spellingLoc"), &last)
+                var at = loc
+                if let expansion = ClangJson.get(loc, "expansionLoc"), ClangJson.isObject(expansion) {
+                    at = expansion
+                }
+
+                files.append(ClangJson.has(at, "offset") ? (ClangJson.string(at, "file") ?? last) : none)
+            } else {
+                files.append(none)
+            }
+
+            Bindgen.visit(node, &last)
+        }
+
+        return files
+    }
+
+    static fn visit(_ value: ClangNode?, _ last: inout String?) {
+        guard let node = value else {
+            return
+        }
+
+        if ClangJson.isObject(node) {
+            if ClangJson.has(node, "offset") {
+                if let file = ClangJson.string(node, "file") {
+                    last = file
+                }
+
+                for (_, inner) in ClangJson.members(node) {
+                    if ClangJson.isObject(inner) && ClangJson.has(inner, "offset") {
+                        Bindgen.visit(inner, &last)
+                    }
+                }
+
+                return
+            }
+
+            for (key, inner) in ClangJson.members(node) {
+                if key != "includedFrom" {
+                    Bindgen.visit(inner, &last)
+                }
+            }
+        } else if ClangJson.isArray(node) {
+            for inner in ClangJson.items(node) {
+                Bindgen.visit(inner, &last)
+            }
+        }
+    }
+
+    /// The structs and unions declared in the fields of the record, and in
+    /// theirs: each a type of its own, named by its own name or, with none,
+    /// by the struct's and the field's ('WGPUNativeDisplayHandle_data').
+    static fn nestedRecords(_ record: ClangNode, _ outer: String, _ context: BindgenContext) {
+        let parts = ClangJson.objects(record, "inner")
+        for p in 0..<parts.count {
+            let tag = ClangJson.string(parts[p], "tagUsed")
+            if ClangJson.kind(parts[p]) != "RecordDecl" || !ClangJson.has(parts[p], "completeDefinition") || (tag != "struct" && tag != "union") {
+                continue
+            }
+
+            // The field it is the type of is the one after it; an array of it too.
+            var field: ClangNode? = none
+            for f in (p + 1)..<parts.count {
+                if ClangJson.kind(parts[f]) == "FieldDecl" {
+                    field = parts[f]
+                    break
+                }
+            }
+
+            guard let fieldNode = field, !ClangJson.has(fieldNode, "isImplicit"), let fieldName = ClangJson.string(fieldNode, "name"), !fieldName.isEmpty else {
+                continue
+            }
+
+            var spelled = Bindgen.strip(Bindgen.qualType(fieldNode))
+            if let (element, _) = Bindgen.arrayType(spelled) {
+                spelled = Bindgen.strip(element)
+            }
+
+            let ownName = ClangJson.string(parts[p], "name") ?? ""
+            let name = Bindgen.identifier(ownName.isEmpty ? "\(outer)_\(fieldName)" : ownName)
+            let id = ClangJson.id(parts[p])
+            context.structs[id] = name
+            context.structByName[spelled] = name
+            context.kinds[name] = tag == "union" ? .Union : .Struct
+            context.records[id] = parts[p]
+            context.recordBySpelling[spelled] = parts[p]
+            let outerId = ClangJson.id(record)
+            if !ownName.isEmpty {
+                context.cSpelling[id] = (tag ?? "") + " " + ownName
+            } else if let outerSpelling = context.cSpelling[outerId] {
+                // An element of the field's type, through each of its array's dimensions.
+                let dimensions = Bindgen.dimensions(Bindgen.qualType(fieldNode))
+                context.cSpelling[id] = "__typeof__(((\(outerSpelling) *)0)->\(fieldName)\("[0]".repeated(dimensions)))"
+            }
+
+            var list = context.nested[outerId] ?? []
+            list.append(parts[p])
+            context.nested[outerId] = list
+            Bindgen.nestedRecords(parts[p], name, context)
+        }
+    }
+
+    /// How many '[n]' or '[]' a type's spelling has.
+    static fn dimensions(_ spelled: String) -> Int {
+        var count = 0
+        var at = 0
+        let n = spelled.utf8Count
+        while at < n {
+            if spelled.utf8[at] == 0x5B {
+                var end = at + 1
+                while end < n && spelled.utf8[end] >= 0x30 && spelled.utf8[end] <= 0x39 {
+                    end += 1
+                }
+
+                if end < n && spelled.utf8[end] == 0x5D {
+                    count += 1
+                    at = end + 1
+                    continue
+                }
+            }
+
+            at += 1
+        }
+
+        return count
+    }
+
+    /// A record's or enum's name: its own, or the typedef's that owns it.
+    static fn ownName(_ node: ClangNode, _ own: ClangNode[>..], _ at: Int) -> String? {
+        if let named = ClangJson.string(node, "name"), !named.isEmpty {
+            return named
+        }
+
+        let id = ClangJson.id(node)
+        for t in (at + 1)..<own.count {
+            if ClangJson.kind(own[t]) == "TypedefDecl" && Bindgen.ownedTag(ClangJson.at(ClangJson.get(own[t], "inner"), 0)) == id {
+                return ClangJson.string(own[t], "name")
+            }
+        }
+
+        return none
+    }
+
+    /// The id of the struct, union or enum a typedef names, whether or not it declares it too.
+    static fn taggedId(_ typedef: ClangNode) -> String? {
+        let inner = ClangJson.at(ClangJson.get(typedef, "inner"), 0)
+        if let owned = Bindgen.ownedTag(inner) {
+            return owned
+        }
+
+        if let id = ClangJson.string(ClangJson.get(ClangJson.at(ClangJson.get(inner, "inner"), 0), "decl"), "id") {
+            return id
+        }
+
+        return ClangJson.string(ClangJson.get(inner, "decl"), "id")
+    }
+
+    /// The struct, union or enum a typedef declares as it names it: clang's
+    /// 'ownedTagDecl', or, in newer clangs (23), the type's 'decl' where it is 'isTagOwned'.
+    static fn ownedTag(_ type: ClangNode?) -> String? {
+        if let id = ClangJson.string(ClangJson.get(type, "ownedTagDecl"), "id") {
+            return id
+        }
+
+        return ClangJson.has(type, "isTagOwned") ? ClangJson.string(ClangJson.get(type, "decl"), "id") : none
+    }
+
+    /// The first integer value under a node: a constant's initial value.
+    static fn firstValue(_ node: ClangNode) -> String? {
+        let kind = ClangJson.kind(node)
+        if let value = ClangJson.string(node, "value"), kind == "IntegerLiteral" || kind == "ConstantExpr" {
+            return value
+        }
+
+        for inner in ClangJson.objects(node, "inner") {
+            if let found = Bindgen.firstValue(inner) {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    /// A chained struct's 'sType' constant: the case of the enum whose
+    /// name, its words joined, is the struct's after the enum's own name
+    /// ('VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO' for 'VkInstanceCreateInfo'),
+    /// or the enum's name and the rest of the struct's ('WGPUSType_ShaderSourceWGSL').
+    static fn structureType(_ structure: String, _ enumName: String, _ context: BindgenContext) -> String? {
+        guard let cases = context.cases[enumName] else {
+            return none
+        }
+
+        let s = structure.utf8Bytes()
+        let e = enumName.utf8Bytes()
+        var shared = 0
+        while shared < s.count && shared < e.count && s[shared] == e[shared] {
+            shared += 1
+        }
+
+        // At a word's start: 'VkStructureType' and 'VkSubmitInfo' share 'Vk', not 'VkS'.
+        while shared > 0 && shared < e.count && !(e[shared] >= 0x41 && e[shared] <= 0x5A) {
+            shared -= 1
+        }
+
+        let stem = enumName.slice(from: shared, to: e.count).lowercased()
+        let wanted = structure.lowercased()
+        for c in cases {
+            let key = c.replacing("_", with: "").lowercased()
+            if let found = key.firstRange(of: stem) {
+                let at = found.lowerBound.utf8Offset
+                if at > 0 && key.slice(from: 0, to: at) + key.slice(from: at + stem.utf8Count, to: key.utf8Count) == wanted {
+                    return c
+                }
+            }
+
+            // The enum's name and the struct's after its prefix: 'WGPUSType_ShaderSourceWGSL' for 'WGPUShaderSourceWGSL'.
+            if c.hasPrefix(enumName + "_") {
+                let rest = c.slice(from: e.count + 1, to: c.utf8Count)
+                if !rest.isEmpty && s.count > rest.utf8Count && structure.hasSuffix(rest) && enumName.hasPrefix(structure.slice(from: 0, to: s.count - rest.utf8Count)) {
+                    return c
+                }
+            }
+        }
+
+        // The prefix most of the cases share, and the struct's name after the enum's prefix:
+        // OpenXR's 'XR_TYPE_INSTANCE_CREATE_INFO' for 'XrInstanceCreateInfo' of 'XrStructureType'.
+        let common = Bindgen.commonPrefix(cases)
+        let after = structure.slice(from: shared, to: s.count).lowercased()
+        if common.isEmpty || after.isEmpty {
+            return none
+        }
+
+        for c in cases {
+            if c.hasPrefix(common) && c.slice(from: common.utf8Count, to: c.utf8Count).replacing("_", with: "").lowercased() == after {
+                return c
+            }
+        }
+
+        return none
+    }
+
+    /// The longest prefix, to an underscore, that most of an enum's cases start with: 'XR_TYPE_'.
+    static fn commonPrefix(_ cases: String[>..]) -> String {
+        var common = ""
+        var length = 1
+        while true {
+            // Each common of 'length' words, counted, the first of the most
+            // counted where several are counted as often (MaxBy).
+            var counts: [String: Int] = [:]
+            var order: String[>..] = []
+            for c in cases {
+                let words = c.split(separator: '_')
+                if words.count > length {
+                    var p = ""
+                    for w in 0..<length {
+                        p += words[w] + "_"
+                    }
+
+                    if counts[p] == none {
+                        order.append(p)
+                    }
+
+                    counts[p] = (counts[p] ?? 0) + 1
+                }
+            }
+
+            var most: String? = none
+            var mostCount = 0
+            for p in order {
+                if counts[p]! > mostCount {
+                    most = p
+                    mostCount = counts[p]!
+                }
+            }
+
+            guard let best = most else {
+                return common
+            }
+
+            if mostCount * 2 <= cases.count {
+                return common
+            }
+
+            common = best
+            length += 1
+        }
+    }
+
+    /// A node's 'type'.'qualType'.
+    static fn qualType(_ node: ClangNode) -> String {
+        return ClangJson.string(ClangJson.get(node, "type"), "qualType") ?? ""
+    }
+
+    /// A record's fields.
+    static fn fields(_ record: ClangNode) -> ClangNode[>..] {
+        var found: ClangNode[>..] = []
+        for f in ClangJson.objects(record, "inner") {
+            if ClangJson.kind(f) == "FieldDecl" {
+                found.append(f)
+            }
+        }
+
+        return found
+    }
+
+    /// Whether a field is a bit-field.
+    static fn isBitfield(_ field: ClangNode) -> Bool => ClangJson.has(field, "isBitfield")
+
+    /// A node's name, "" for none.
+    static fn nameOf(_ node: ClangNode) -> String => ClangJson.string(node, "name") ?? ""
+
+    /// A C name as a Sable identifier: one that is a Sable keyword gets a '_' after it.
+    static fn identifier(_ name: String) -> String {
+        return SyntaxFacts.keywordKind(name) != SableKind.IdentifierToken || SyntaxFacts.isFutureReserved(name) ? name + "_" : name
+    }
+
+    /// The declarations without 'public' where it starts a line: the module's own.
+    static fn withoutTopLevelPublic(_ text: String) -> String {
+        let output = TextBuilder()
+        var start = 0
+        let n = text.utf8Count
+        while start < n {
+            var end = start
+            while end < n && text.utf8[end] != 0x0A {
+                end += 1
+            }
+
+            if end < n {
+                end += 1
+            }
+
+            let line = text.slice(from: start, to: end)
+            output.append(line.hasPrefix("public ") ? line.slice(from: 7, to: line.utf8Count) : line)
+            start = end
+        }
+
+        return output.build()
+    }
+}

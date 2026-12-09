@@ -1,0 +1,225 @@
+module Compiler.SIL
+
+// src/Sable.SIL/BorrowLocals.cs.
+
+import Sable.Collections
+
+/// A binding that copies what another local holds — 'if let n = p', 'while
+/// let n = p' — borrows it instead, for as long as that local is not
+/// changed: a retain and a release fewer per binding.
+///
+/// The binding's slot holds a copy of the payload of a borrow of the other
+/// slot. The copy is only needed if the binding is read after the other
+/// slot is written — assigned, taken from, destroyed — since until then the
+/// other slot keeps the object alive. The other slot must be the
+/// function's own (its address used only to load, store and destroy it),
+/// so that only those instructions change it; and every read of the
+/// binding must be reached from the binding's store along no path that
+/// writes it.
+///
+/// Then the slot holds the reference unretained, as BorrowFields leaves
+/// one: 'alloc_stack [unmanaged]', stored without the copy, never
+/// destroyed. A list walk — 'while let n = p { …; p = n.next }' — reads 'n'
+/// only before 'p' moves on, so it retains a node once, not twice.
+public final class BorrowLocals: SilPass {
+    public init() { }
+
+    public var name: String => "borrow-locals"
+
+    public fn run(_ function: SilFunction) {
+        if function.blocks.count == 0 {
+            return
+        }
+
+        let uses = Uses(function)
+        var slots: AllocStackInst[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let slot = instruction as? AllocStackInst {
+                    slots.append(slot)
+                }
+            }
+        }
+
+        for slot in slots {
+            if slot.unmanaged || !BorrowFields.referential(slot.elementType) {
+                continue
+            }
+
+            var store: StoreInst? = none
+            var fits = true
+            for user in uses.of(slot) {
+                if let stored = user as? StoreInst, stored.address === slot, store == none {
+                    store = stored
+                } else if user is LoadBorrowInst || user is DestroyAddrInst || user is DeallocStackInst {
+                    continue
+                } else {
+                    fits = false
+                }
+            }
+
+            guard fits, let stored = store, let copy = stored.value as? CopyValueInst, uses.of(copy).count == 1, copy.block! === stored.block!,
+                let owner = BorrowLocals.borrowedSlot(copy.value), !(owner === slot), BorrowLocals.local(owner, uses),
+                BorrowLocals.unchanged(function, slot, stored, copy, owner) else {
+                continue
+            }
+
+            slot.unmanaged = true
+            stored.setOperand(0, copy.value)
+            SilEdit.remove(copy.block!, copy)
+            for user in uses.of(slot) {
+                if let destroy = user as? DestroyAddrInst {
+                    SilEdit.remove(destroy.block!, destroy)
+                }
+            }
+        }
+    }
+
+    /// The slot a value is borrowed from: a 'load_borrow' of it, or the payload a switch on one hands its case.
+    static fn borrowedSlot(_ value: SilValue) -> AllocStackInst? {
+        if let borrow = value as? LoadBorrowInst, let slot = borrow.address as? AllocStackInst {
+            return slot
+        }
+
+        if let payload = value as? SilArgument, payload.isGuaranteed, payload.block.arguments.count == 1 {
+            var switched: SilValue[>..] = []
+            for b in payload.block.function.blocks {
+                if let s = b.terminator as? SwitchEnumInst, s.cases.contains(where: { c in c.target === payload.block }) {
+                    switched.append(s.value)
+                }
+            }
+
+            if switched.count == 1, let borrow = switched[0] as? LoadBorrowInst, let slot = borrow.address as? AllocStackInst {
+                return slot
+            }
+
+            return none
+        }
+
+        return none
+    }
+
+    /// A slot only the function's own instructions read and write: nothing else is given its address.
+    static fn local(_ slot: AllocStackInst, _ uses: Uses) -> Bool {
+        return uses.of(slot).allSatisfy({ user in
+            if user is LoadInst || user is LoadBorrowInst || user is DestroyAddrInst || user is DeallocStackInst {
+                return true
+            }
+
+            if let store = user as? StoreInst {
+                return store.address === slot && !(store.value === slot)
+            }
+
+            return false
+        })
+    }
+
+    /// True when ending this borrow ends the value: it is the value, or the borrow a switch hands the value from.
+    static fn borrows(_ ended: SilValue, _ value: SilValue) -> Bool {
+        if ended === value {
+            return true
+        }
+
+        guard let payload = value as? SilArgument, payload.isGuaranteed else {
+            return false
+        }
+
+        for b in payload.block.function.blocks {
+            if let s = b.terminator as? SwitchEnumInst, s.value === ended, s.cases.contains(where: { c in c.target === payload.block }) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn writes(_ instruction: SilInstruction, _ owner: AllocStackInst) -> Bool {
+        if let store = instruction as? StoreInst {
+            return store.address === owner
+        }
+
+        if let destroy = instruction as? DestroyAddrInst {
+            return destroy.address === owner
+        }
+
+        if let load = instruction as? LoadInst, load.kind == .Take {
+            return load.address === owner
+        }
+
+        return false
+    }
+
+    /// True when the owner is not written between the copy and the store,
+    /// nor on any path from the store to a read of the binding. A forward
+    /// analysis of "the owner may have changed since the binding was
+    /// stored", true at the entry, where nothing is stored yet.
+    static fn unchanged(_ function: SilFunction, _ slot: AllocStackInst, _ store: StoreInst, _ copy: CopyValueInst, _ owner: AllocStackInst) -> Bool {
+        // Nor does the borrow end before the store, which would then store
+        // what it no longer borrows: the copy outlived it.
+        let instructions = store.block!.instructions
+        var i = SilEdit.indexOf(instructions, copy) + 1
+        while i < SilEdit.indexOf(instructions, store) {
+            if BorrowLocals.writes(instructions[i], owner) {
+                return false
+            }
+
+            if let ended = instructions[i] as? EndBorrowInst, BorrowLocals.borrows(ended.borrowed, copy.value) {
+                return false
+            }
+
+            i += 1
+        }
+
+        let order = SilVerifier.reversePostorder(function)
+        var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        for block in order {
+            predecessors[block] = []
+        }
+
+        for block in order {
+            for successor in block.successors {
+                predecessors[successor, default: []].append(block)
+            }
+        }
+
+        // Grows from false to a fixed point; then each read is checked.
+        var failed = false
+        var changedOut: Dictionary<SilBlock, Bool> = [:]
+        for block in order {
+            changedOut[block] = false
+        }
+
+        fn walk(_ block: SilBlock, check: Bool) -> Bool {
+            var changed = block === function.entry || (predecessors[block] ?? []).contains(where: { p in changedOut[p] ?? false })
+            for instruction in block.instructions {
+                if instruction === store {
+                    changed = false
+                } else if BorrowLocals.writes(instruction, owner) {
+                    changed = true
+                } else if check && changed, let read = instruction as? LoadBorrowInst, read.address === slot {
+                    failed = true
+                }
+            }
+
+            return changed
+        }
+
+        var again = true
+        while again {
+            again = false
+            for block in order {
+                let changed = walk(block, check: false)
+                if changed != (changedOut[block] ?? false) {
+                    changedOut[block] = changed
+                    again = true
+                }
+            }
+        }
+
+        for block in order {
+            _ = walk(block, check: true)
+        }
+
+        return !failed
+    }
+}

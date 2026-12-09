@@ -1,0 +1,131 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Visibility.cs: where a declaration is visible from, per
+// spec/SYNTAX.md §2: public everywhere, package across the workspace,
+// internal within the module, private within the enclosing declaration —
+// which, for one at the top level, is its file.
+//
+// A member an extension declares belongs to the extended type, but its
+// module is the extension's: 'extension String { fn twice() }' in an app
+// gives String an internal member of the app, not of the core.
+
+struct Visibility {
+    /// The module that decides who sees a symbol: its own, or its extension's.
+    static fn moduleOf(_ symbol: Symbol) -> ModuleSymbol? {
+        var at: Symbol? = symbol
+        while let here = at {
+            if let ext = here as? ExtensionSymbol, let unit = ext.declaringModule {
+                return unit
+            }
+
+            if let unit = here as? ModuleSymbol {
+                return unit
+            }
+
+            at = here.containingSymbol
+        }
+
+        return none
+    }
+
+    /// The file a symbol was written in, or its container's when the
+    /// compiler made it.
+    static fn fileOf(_ symbol: Symbol, _ compilation: Compilation) -> SourceFile? {
+        var at: Symbol? = symbol
+        while let here = at {
+            if here.isDeclared {
+                return compilation.treeOf(here.declarations[0])
+            }
+
+            at = here.containingSymbol
+        }
+
+        return none
+    }
+
+    /// True when 'symbol' may be seen from a file, at 'accessibility' (its
+    /// own, or an accessor's), for the levels that do not depend on where in
+    /// the file: everything except a private member of a type, which the
+    /// binder decides by the declarations around the use.
+    static fn isVisible(_ symbol: Symbol, _ accessibility: Accessibility, _ scope: FileScope?, _ compilation: Compilation) -> Bool {
+        guard let fileScope = scope else {
+            return true
+        }
+
+        match accessibility {
+            case .Public => {
+                return true
+            }
+            case .Package => {
+                guard let declared = Visibility.fileOf(symbol, compilation) else {
+                    return true
+                }
+
+                // The workspace a file belongs to is part of how it was
+                // parsed; the files of one workspace see each other's
+                // package members, and the standard library's modules each
+                // other's.
+                return declared.workspace == fileScope.tree.workspace
+                    || CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(declared)) && CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(fileScope.tree))
+            }
+            case .Internal => {
+                guard let unit = Visibility.moduleOf(symbol) else {
+                    return true
+                }
+
+                return unit === fileScope.moduleSymbol
+            }
+            case .Private => {
+                // At the top level the enclosing declaration is the file. A test
+                // harness's is written to call what its module's files declare.
+                if !(symbol.containingSymbol is ModuleSymbol) || fileScope.tree.path.hasPrefix("<harness:") {
+                    return true
+                }
+
+                guard let file = Visibility.fileOf(symbol, compilation) else {
+                    return true
+                }
+
+                return file === fileScope.tree
+            }
+        }
+    }
+
+    static fn isVisible(_ symbol: Symbol, _ scope: FileScope?, _ compilation: Compilation) -> Bool {
+        return Visibility.isVisible(symbol, symbol.declaredAccessibility, scope, compilation)
+    }
+
+    /// How an access level is named in a diagnostic.
+    static fn describe(_ symbol: Symbol, _ accessibility: Accessibility) -> String {
+        match accessibility {
+            case .Private => {
+                if symbol.containingSymbol is ModuleSymbol {
+                    return "private to its file"
+                }
+
+                return "private to '\(Visibility.ownerName(symbol))'"
+            }
+            case .Internal => {
+                return "internal to '\(Visibility.moduleOf(symbol)?.name ?? Visibility.ownerName(symbol))'"
+            }
+            case .Package => {
+                return "visible only within its workspace"
+            }
+            case .Public => {
+                return "visible"
+            }
+        }
+    }
+
+    static fn ownerName(_ symbol: Symbol) -> String {
+        guard let container = symbol.containingSymbol else {
+            return "its module"
+        }
+
+        if let ext = container as? ExtensionSymbol {
+            return ext.extendedType.name
+        }
+
+        return container.name
+    }
+}

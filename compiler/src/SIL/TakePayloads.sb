@@ -1,0 +1,173 @@
+module Compiler.SIL
+
+// src/Sable.SIL/TakePayloads.cs: a switch on an owned enum that each case
+// destroys takes the enum apart instead.
+//
+// The C#'s Dictionary<SilBlock, DestroyValueInst> of each case's destroy,
+// which Take walks in the order its entries were added, is a list of the
+// pairs here, in that order.
+
+import Sable.Collections
+
+/// A switch on an owned enum that each case destroys, in the case's own
+/// block, takes the enum apart instead ('switch_enum [take]'): each case
+/// is given its payload owned, and destroys that where it destroyed the
+/// enum — or, where all it did with the payload was copy it once, keeps
+/// the copy's place for the payload itself, a retain and a release fewer.
+/// 'if let task = newValue { … }' of a setter inlined into its caller,
+/// which made the optional to pass it, is one.
+///
+/// Every case must be entered from the switch alone and destroy the enum
+/// exactly once, or only trap, given nothing to destroy — the none case of
+/// 'x!'; the default, if any, may stand only for cases that carry nothing to
+/// destroy. The pass runs last of the ARC passes, so that the
+/// ones before see every switch borrow its payload.
+public final class TakePayloads: SilPass {
+    public init() { }
+
+    public var name: String => "take-payloads"
+
+    public fn run(_ function: SilFunction) {
+        var uses: Uses? = none
+        for block in function.blocks {
+            guard let switchEnum = block.terminator as? SwitchEnumInst, !switchEnum.takes else {
+                continue
+            }
+
+            let value = switchEnum.value
+            guard let enumType = value.type as? EnumType, !value.type.isTrivial, SilVerifier.ownershipOf(value) == .Owned else {
+                continue
+            }
+
+            let known = uses ?? Uses(function)
+            uses = known
+            guard let destroys = TakePayloads.destroys(function, switchEnum, enumType, known) else {
+                continue
+            }
+
+            TakePayloads.take(switchEnum, destroys)
+            uses = none
+        }
+    }
+
+    /// The destroy of the enum in each of the switch's cases, or none when the switch cannot take it.
+    static fn destroys(_ function: SilFunction, _ switchEnum: SwitchEnumInst, _ enumType: EnumType, _ uses: Uses) -> (target: SilBlock, destroy: DestroyValueInst)[>..]? {
+        var targets: SilBlock[>..] = switchEnum.cases.map({ $0.target })
+        if let fallback = switchEnum.defaultTarget {
+            // What the default stands for must carry nothing to destroy.
+            let listed = Set<Int>(switchEnum.cases.map({ $0.caseIndex }))
+            for i in 0..<enumType.cases.count {
+                if listed.contains(i) {
+                    continue
+                }
+
+                if let payload = enumType.cases[i].payload, !payload.isTrivial {
+                    return none
+                }
+            }
+
+            targets.append(fallback)
+        }
+
+        if Set<SilBlock>(targets).count != targets.count {
+            return none
+        }
+
+        if let home = switchEnum.block, targets.contains(home) {
+            return none
+        }
+
+        var destroys: Dictionary<SilBlock, DestroyValueInst> = [:]
+        var ordered: (target: SilBlock, destroy: DestroyValueInst)[>..] = []
+        for user in uses.of(switchEnum.value) {
+            if user == switchEnum {
+                continue
+            }
+
+            guard let destroy = user as? DestroyValueInst, !destroy.uncounted, let at = destroy.block, targets.contains(at), destroys[at] == none else {
+                return none
+            }
+
+            destroys[at] = destroy
+            ordered.append((target: at, destroy: destroy))
+        }
+
+        // A case without a destroy only traps, and is given nothing to destroy.
+        for target in targets {
+            if destroys[target] == none && (!(target.terminator is UnreachableInst) || target.arguments.contains(where: { !$0.type.isTrivial })) {
+                return none
+            }
+        }
+
+        if destroys.isEmpty {
+            return none
+        }
+
+        // Each case is entered from the switch alone.
+        for target in targets {
+            if function.blocks.count(where: { $0.successors.contains(target) }) != 1 {
+                return none
+            }
+        }
+
+        // A borrowed payload is used only in its case's block, before the enum is destroyed.
+        for (_, target) in switchEnum.cases {
+            guard target.arguments.count == 1, target.arguments[0].isGuaranteed, let destroy = destroys[target] else {
+                continue
+            }
+
+            let payload = target.arguments[0]
+            let end = target.instructions.firstIndex(of: destroy) ?? -1
+            if uses.of(payload).contains(where: { u in !TakePayloads.isIn(u, target) || (target.instructions.firstIndex(of: u) ?? -1) > end }) {
+                return none
+            }
+        }
+
+        return ordered
+    }
+
+    /// Whether the instruction is in the block.
+    static fn isIn(_ instruction: SilInstruction, _ block: SilBlock) -> Bool {
+        if let at = instruction.block {
+            return at == block
+        }
+
+        return false
+    }
+
+    static fn take(_ switchEnum: SwitchEnumInst, _ destroys: (target: SilBlock, destroy: DestroyValueInst)[>..]) {
+        switchEnum.takes = true
+        for (target, destroy) in destroys {
+            let at = target.instructions.firstIndex(of: destroy) ?? -1
+            if target.arguments.count != 1 || !target.arguments[0].isGuaranteed {
+                // Nothing the case is given needs destroying.
+                _ = target.instructions.remove(at: at)
+                continue
+            }
+
+            let borrowed = target.arguments[0]
+            let payload = SilArgument(target, borrowed.type)
+            target.arguments[0] = payload
+            Uses.replace(target.function, borrowed, payload)
+            destroy.setOperand(0, payload)
+
+            // A payload only copied, once: the copy is the payload.
+            let users = target.instructions.filter({ i in
+                i.operands.contains(where: { o in o == payload })
+            })
+
+            if users.count == 2, let copy = users[0] as? CopyValueInst, let last = users[1] as? DestroyValueInst, last == destroy {
+                Uses.replace(target.function, copy, payload)
+                TakePayloads.remove(copy, target)
+                TakePayloads.remove(destroy, target)
+            }
+        }
+    }
+
+    /// The C#'s List.Remove: the instruction, gone from the block.
+    static fn remove(_ instruction: SilInstruction, _ block: SilBlock) {
+        if let at = block.instructions.firstIndex(of: instruction) {
+            _ = block.instructions.remove(at: at)
+        }
+    }
+}

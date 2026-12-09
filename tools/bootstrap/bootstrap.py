@@ -58,8 +58,7 @@ stages   builds compiler/ with the bootstrap compiler (stage 1; by default
          the release rather than ships.
 
 compare  whether two builds of a program are the same program: the same
-         bytes, or on macOS the same sections where the loader maps them
-         (same_program says why).
+         bytes (same_program says why not).
 
 The releases are Rikarin/Sable's, or SABLE_REPOSITORY's when it is set
 (as tools/release/install.sh finds them); the pinned checksums hold either way.
@@ -234,71 +233,23 @@ def pin(version, pinned_in=PIN):
     say(f"pinned {version} ({len(archives)} archives) in {pinned_in}")
 
 
-MACH_O = bytes([0xCF, 0xFA, 0xED, 0xFE])
-
-
-def u32(data, at):
-    return int.from_bytes(data[at:at + 4], "little")
-
-
-def u64(data, at):
-    return int.from_bytes(data[at:at + 8], "little")
-
-
-def macho_contents(data):
-    """A Mach-O executable's sections: the load commands (its UUID) and
-    __LINKEDIT (the symbols, the debug map naming each object file and its
-    time, the code signature) left out."""
-    if u32(data, 0) != 0xFEEDFACF:
-        raise ValueError("not a 64-bit Mach-O file")
-    count, at = u32(data, 16), 32
-    sections = []
-    for _ in range(count):
-        command, size = u32(data, at), u32(data, at + 4)
-        LC_SEGMENT_64 = 0x19
-        if command == LC_SEGMENT_64:
-            for i in range(u32(data, at + 64)):
-                section = at + 72 + i * 80
-                name = data[section + 16:section + 32].rstrip(b"\0").decode() + "," + data[section:section + 16].rstrip(b"\0").decode()
-                address, length, offset, flags = u64(data, section + 32), u64(data, section + 40), u32(data, section + 48), u32(data, section + 64)
-                zerofill = (flags & 0xFF) in (0x1, 0xC, 0x12)  # S_ZEROFILL, S_GB_ZEROFILL, S_THREAD_LOCAL_ZEROFILL
-                sections.append((name, address, length, b"" if zerofill else data[offset:offset + length]))
-        at += size
-    return sections
-
-
 def same_program(first, second):
     """None when two builds of compiler/ are the same program, else why not.
 
-    On Linux and Windows two builds of one program by one compiler are the
-    same bytes (#686): nothing the build writes depends on where it ran, on
-    the names of its temporary files or cache entries (which hash the
-    compiler that made them), or on when it ran. So there they must be
-    byte for byte the same. On macOS the debug map names each object by its
-    path in the build cache, with its time, and the UUID and code signature
-    hash those: what is compared there is what the loader maps, every
-    section that is loaded, at its address, outside the load commands and
-    __LINKEDIT (docs/selfhost.md, "Bootstrapping")."""
+    Two builds of one program by one compiler are the same bytes (#686):
+    nothing the build writes depends on where it ran, on the names of its
+    temporary files or cache entries (which hash the compiler that made
+    them), or on when it ran. So they must be byte for byte the same."""
     with open(first, "rb") as file:
         a = file.read()
     with open(second, "rb") as file:
         b = file.read()
     if a == b:
         return None
-
-    if a[:4] != MACH_O:
-        if len(a) != len(b):
-            return f"they differ: {len(a)} bytes and {len(b)}"
-        at = next(i for i in range(len(a)) if a[i] != b[i])
-        return f"they differ, first at byte {at:#x}"
-    ours, theirs = macho_contents(a), macho_contents(b)
-    if [s[:3] for s in ours] != [s[:3] for s in theirs]:
-        return f"their sections differ: {[s[:3] for s in ours]} and {[s[:3] for s in theirs]}"
-    for (name, address, _, x), (_, _, _, y) in zip(ours, theirs):
-        if x != y:
-            at = next(i for i in range(min(len(x), len(y))) if x[i] != y[i])
-            return f"section {name} differs, first at {address + at:#x}"
-    return None
+    if len(a) != len(b):
+        return f"they differ: {len(a)} bytes and {len(b)}"
+    at = next(i for i in range(len(a)) if a[i] != b[i])
+    return f"they differ, first at byte {at:#x}"
 
 
 def reads_library_source(bootstrap):

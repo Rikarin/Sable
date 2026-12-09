@@ -15,8 +15,12 @@ import Sable.Text
 /// ```
 public struct BufferedReader<Inner: Reader>: Reader {
     var inner: Inner
+
+    // The bytes read and not yet taken are buffer[position..<filled]; the
+    // buffer is read into again from its start once they are.
     var buffer: U8[>..]
     var position: Int
+    var filled: Int
     let capacity: Int
 
     /// Reading the reader 64 KiB at a time, or 'capacity' bytes.
@@ -24,6 +28,7 @@ public struct BufferedReader<Inner: Reader>: Reader {
         self.inner = inner
         self.buffer = []
         self.position = 0
+        self.filled = 0
         self.capacity = capacity > 0 ? capacity : 1
     }
 
@@ -35,29 +40,38 @@ public struct BufferedReader<Inner: Reader>: Reader {
     // More read into the buffer when what it holds is used up: false at
     // the end.
     mutating fn fill() throws(IoError) -> Bool {
-        if position < buffer.count {
+        if position < filled {
             return true
         }
 
-        buffer = try inner.read(upTo: capacity)
+        if buffer.isEmpty {
+            buffer = U8[>..](repeating: 0, count: capacity)
+        }
+
+        filled = try inner.read(into: &buffer[0...])
         position = 0
-        return !buffer.isEmpty
+        return filled > 0
     }
 
-    /// Up to 'count' bytes, from the buffer, or read when it is empty.
-    public mutating fn read(upTo count: Int) throws(IoError) -> U8[>..] {
-        if position >= buffer.count && count >= capacity {
-            return try inner.read(upTo: count)
+    /// Up to as many bytes as the slice has, from the buffer, or read when
+    /// it is empty: straight into the slice when it holds a buffer's worth.
+    public mutating fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
+        if bytes.isEmpty {
+            return 0
+        }
+
+        if position >= filled && bytes.count >= capacity {
+            return try inner.read(into: &bytes)
         }
 
         if !(try fill()) {
-            return []
+            return 0
         }
 
-        let end = position + count < buffer.count ? position + count : buffer.count
-        let bytes = buffer[position..<end].toArray()
-        position = end
-        return bytes
+        let n = bytes.count < filled - position ? bytes.count : filled - position
+        bytes[0..<n] = buffer[position..<position + n]
+        position += n
+        return n
     }
 
     /// The bytes up to and with the delimiter, or to the end; none when the
@@ -65,7 +79,7 @@ public struct BufferedReader<Inner: Reader>: Reader {
     public mutating fn readUntil(_ delimiter: U8) throws(IoError) -> U8[>..] {
         var run: U8[>..] = []
         while try fill() {
-            let rest = buffer[position...]
+            let rest = buffer[position..<filled]
             if let at = rest.firstIndex(of: delimiter) {
                 run.append(contentsOf: rest[..<(at + 1)])
                 position = position + at + 1
@@ -73,7 +87,7 @@ public struct BufferedReader<Inner: Reader>: Reader {
             }
 
             run.append(contentsOf: rest)
-            position = buffer.count
+            position = filled
         }
 
         return run
@@ -87,7 +101,7 @@ public struct BufferedReader<Inner: Reader>: Reader {
         }
 
         // A line that ends in the buffer is decoded where it lies.
-        if let at = buffer[position...].firstIndex(of: 0x0A) {
+        if let at = buffer[position..<filled].firstIndex(of: 0x0A) {
             let start = position
             var end = start + at
             position = end + 1
@@ -227,15 +241,15 @@ public struct MemoryStream: Reader, Writer, Seekable {
         self.position = 0
     }
 
-    public mutating fn read(upTo count: Int) throws(IoError) -> U8[>..] {
-        if position >= bytes.count || count <= 0 {
-            return []
+    public mutating fn read(into buffer: inout U8[:]) throws(IoError) -> Int {
+        if position >= bytes.count || buffer.isEmpty {
+            return 0
         }
 
-        let end = position + count < bytes.count ? position + count : bytes.count
-        let read = bytes[position..<end].toArray()
-        position = end
-        return read
+        let n = buffer.count < bytes.count - position ? buffer.count : bytes.count - position
+        buffer[0..<n] = bytes[position..<position + n]
+        position += n
+        return n
     }
 
     public mutating fn write(_ written: U8[:]) throws(IoError) {

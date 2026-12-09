@@ -1244,6 +1244,52 @@ SableString *sable_string_from_uint(uint64_t value) {
     return string_from_magnitude(value, false);
 }
 
+// ---- A number's text in the frame
+//
+// Where the compiler found that nothing keeps a number's text past the
+// function that made it (docs/04 §3.7), it is written into the caller's
+// frame: 'memory' is the room of a string's header and SABLE_FRAME_TEXT
+// bytes more, enough for any integer of 64 bits and any F64. Like every
+// object made there, it is never freed, and its last release only ends it.
+// It is ASCII, so no scalar position is ever remembered for it.
+
+enum { SABLE_FRAME_TEXT = 32 };
+_Static_assert(FLOAT_TEXT <= SABLE_FRAME_TEXT, "an F64's text fits in a frame's string");
+
+static SableString *frame_header(void *memory, int length) {
+    SableString *string = sable_stack_object(memory, &sable_string_metadata, (int64_t)sizeof(SableString));
+    string->length = length;
+    string->count = length;
+    return string;
+}
+
+static SableString *frame_magnitude(void *memory, uint64_t magnitude, bool negative) {
+    int length = count_digits(magnitude) + negative;
+    SableString *string = frame_header(memory, length);
+    write_digits(magnitude, string->bytes + length);
+    if (negative) {
+        string->bytes[0] = '-';
+    }
+
+    return string;
+}
+
+SableString *sable_string_from_int_in(void *memory, int64_t value) {
+    return frame_magnitude(memory, value < 0 ? 0 - (uint64_t)value : (uint64_t)value, value < 0);
+}
+
+SableString *sable_string_from_uint_in(void *memory, uint64_t value) {
+    return frame_magnitude(memory, value, false);
+}
+
+SableString *sable_string_from_f64_in(void *memory, double value) {
+    char text[FLOAT_TEXT];
+    int length = format_f64(value, text);
+    SableString *string = frame_header(memory, length);
+    memcpy(string->bytes, text, (size_t)length);
+    return string;
+}
+
 SableString *sable_string_from_bool(bool value) {
     return make_cstring(value ? "true" : "false");
 }

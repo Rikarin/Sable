@@ -16,9 +16,12 @@ module Compiler.SIL
 /// (memory.c's 'sable_release_reuse' and 'sable_alloc_reusing').
 ///
 /// The memory is kept only from the release to the allocation, in one
-/// block, with no call between: no more is held, for no longer, than a
-/// frame already holds — the "frame-limited" reuse of Lorenzen and Leijen,
-/// which bounds peak memory. The two are paired as written: an
+/// block, paired with no call between: no more is held, for no longer, than
+/// a frame already holds — the "frame-limited" reuse of Lorenzen and Leijen,
+/// which bounds peak memory. A release paired is then moved up past calls,
+/// where nothing can tell ('releaseEarly'): the memory it keeps across them
+/// is the object's, which the frame held over them before. The two are
+/// paired as written: an
 /// 'alloc_ref [reuse]' is made in what the last 'destroy_value [reuse]'
 /// before it in its block kept.
 ///
@@ -76,7 +79,216 @@ public final class ReuseMemory: SilPass {
 
                 i += 1
             }
+
+            let releases = block.instructions.filter({ $0 is DestroyValueInst || $0 is DestroyAddrInst }).filter({ ReuseMemory.isPaired($0) })
+            for release in releases {
+                ReuseMemory.releaseEarly(function, block, release)
+                ReuseMemory.markTaken(block, release)
+            }
         }
+    }
+
+    /// Moves a paired release up past the calls before it, to just after
+    /// what last reads the object: 'Node(n.value + 1, bump(n.left),
+    /// bump(n.right))' reads both children of 'n' before either call, and
+    /// releases 'n' then. Where 'n' was the last reference, each child is
+    /// then held by its copy alone, and arrives at the call unique, to be
+    /// rebuilt in its own memory in turn; 'n''s memory is kept across the
+    /// calls for the node made after them (Perceus's reuse of a node below
+    /// the root). Its reads, of fields declared 'let', which no call can
+    /// change, are moved up with it.
+    ///
+    /// Only where nothing can tell the release came sooner: what it may
+    /// free runs no deinit and is held by no weak or unowned reference
+    /// ('ForwardCopies.movesUnseen'), and nothing uses the object, or the
+    /// slot holding it, between but such reads.
+    static fn releaseEarly(_ function: SilFunction, _ block: SilBlock, _ release: SilInstruction) {
+        guard let (root, rootType) = ReuseMemory.released(release), let at = block.instructions.firstIndex(of: release), ForwardCopies.movesUnseen(function, rootType) else {
+            return
+        }
+
+        // Where the object is had from: after its making in the block, or
+        // the last store into its slot before the release; else the block's
+        // start.
+        var start = 0
+        var k = at - 1
+        while k >= 0 {
+            let instruction = block.instructions[k]
+            if instruction == root {
+                start = k + 1
+                break
+            }
+
+            if let store = instruction as? StoreInst, store.address == root {
+                start = k + 1
+                break
+            }
+
+            k -= 1
+        }
+
+        // What reads the object between: borrows of the slot, addresses
+        // of 'let' fields, loads from them and the ends of the borrows.
+        var reads: SilValue[>..] = [root]
+        var isRead: Bool[>..] = []
+        for j in start..<at {
+            let instruction = block.instructions[j]
+            let read = ReuseMemory.reads(instruction, root, reads)
+            if read {
+                // What is loaded is a copy, or bits: not the object.
+                if instruction is LoadBorrowInst || instruction is RefElementAddrInst {
+                    reads.append(instruction)
+                }
+            } else if instruction.operands.contains(where: { o in
+                reads.contains(where: { $0 == o })
+            }) {
+                return
+            }
+
+            isRead.append(read)
+        }
+
+        // The first instruction that is not a read: the reads after it, and
+        // the release, are moved before it — where a call is passed over.
+        guard let first = isRead.firstIndex(where: { !$0 }) else {
+            return
+        }
+
+        // A release whose object nothing reads gives no call a field: it
+        // stays.
+        var passesACall = false
+        var loads = false
+        for j in 0..<isRead.count {
+            let instruction = block.instructions[start + j]
+            if !isRead[j] && (instruction is ApplyInst || instruction is PartialApplyInst) {
+                passesACall = true
+            }
+
+            if isRead[j] && instruction is LoadInst {
+                loads = true
+            }
+        }
+
+        if !passesACall || !loads {
+            return
+        }
+
+        var moved: SilInstruction[>..] = []
+        var j = isRead.count - 1
+        while j >= first {
+            if isRead[j] {
+                moved.insert(block.instructions.remove(at: start + j), at: 0)
+            }
+
+            j -= 1
+        }
+
+        _ = block.instructions.remove(at: block.instructions.firstIndex(of: release)!)
+        moved.append(release)
+        for m in 0..<moved.count {
+            block.instructions.insert(moved[m], at: start + first + m)
+        }
+    }
+
+    /// Names, on a paired release, the copies of the object's fields read
+    /// just before it — the run of reads that ends at it — that hold a
+    /// class reference the object owns: where the object turns out unique,
+    /// they are taken rather than copied and released ('taking').
+    static fn markTaken(_ block: SilBlock, _ release: SilInstruction) {
+        guard let (root, _) = ReuseMemory.released(release), let at = block.instructions.firstIndex(of: release) else {
+            return
+        }
+
+        var first = at
+        while first > 0 && ReuseMemory.mayRead(block.instructions[first - 1]) {
+            first -= 1
+        }
+
+        // The run read forward: what does not read the object ends it, and
+        // the run starts again after it.
+        var reads: SilValue[>..] = [root]
+        var taken: SilValue[>..] = []
+        var fields: Int[>..] = []
+        for j in first..<at {
+            let instruction = block.instructions[j]
+            if !ReuseMemory.reads(instruction, root, reads) {
+                reads = [root]
+                taken = []
+                fields = []
+                continue
+            }
+
+            if instruction is LoadBorrowInst || instruction is RefElementAddrInst {
+                reads.append(instruction)
+            }
+
+            if let load = instruction as? LoadInst, load.kind == .Copy, let field = load.address as? RefElementAddrInst, let classType = field.reference.type as? ClassType,
+                classType.ownsField(field.fieldIndex), ForwardCopies.classHeld(classType.fields[field.fieldIndex].type) != none, !fields.contains(field.fieldIndex) {
+                fields.append(field.fieldIndex)
+                taken.append(load)
+            }
+        }
+
+        if let destroy = release as? DestroyValueInst {
+            destroy.taking = taken
+        } else if let destroy = release as? DestroyAddrInst {
+            destroy.taking = taken
+        }
+    }
+
+    /// Whether the instruction is of a kind that reads an object: a borrow,
+    /// a field's address, a load that leaves what it loads, a borrow's end.
+    public static fn mayRead(_ instruction: SilInstruction) -> Bool {
+        if let load = instruction as? LoadInst {
+            return load.kind != .Take
+        }
+
+        return instruction is LoadBorrowInst || instruction is RefElementAddrInst || instruction is EndBorrowInst
+    }
+
+    /// What a paired release releases — the value, or the slot holding
+    /// it — and the type of what is released.
+    static fn released(_ release: SilInstruction) -> (SilValue, SilType)? {
+        if let destroy = release as? DestroyValueInst {
+            return (destroy.value, destroy.value.type)
+        }
+
+        if let destroy = release as? DestroyAddrInst, let slot = ReuseMemory.ownedSlot(destroy.address) {
+            return (slot, slot.elementType)
+        }
+
+        return none
+    }
+
+    /// Whether the instruction reads the object 'root' is, or holds, given
+    /// what reads it already ('reads'): a borrow of its slot, the address of
+    /// a 'let' field, a load of one, the end of a borrow.
+    static fn reads(_ instruction: SilInstruction, _ root: SilValue, _ reads: SilValue[>..]) -> Bool {
+        let known: (SilValue) -> Bool = { v in
+            reads.contains(where: { $0 == v })
+        }
+
+        if let borrow = instruction as? LoadBorrowInst {
+            return root is AllocStackInst && borrow.address == root
+        }
+
+        if let field = instruction as? RefElementAddrInst {
+            guard known(field.reference), !(field.reference is AllocStackInst), let classType = field.reference.type as? ClassType else {
+                return false
+            }
+
+            return classType.letFields.contains(field.fieldIndex)
+        }
+
+        if let load = instruction as? LoadInst {
+            return load.kind != .Take && load.address is RefElementAddrInst && known(load.address)
+        }
+
+        if let end = instruction as? EndBorrowInst {
+            return end.borrowed is LoadBorrowInst && known(end.borrowed)
+        }
+
+        return false
     }
 
     /// Whether the instruction is one half of a pair.
@@ -262,32 +474,59 @@ public final class ReuseMemory: SilPass {
     }
 
     /// Whether the slot is sure to hold nothing, or none, as the
-    /// instruction runs: what last used it in the block is its making, or
-    /// a store of none.
+    /// instruction runs: what last used it before is its making, or a store
+    /// of none — in the block, or, from its start, in the block that alone
+    /// leads to it, and so on a few blocks back ('held = none' before an
+    /// 'if', the slot's end in each branch).
     static fn isEmpty(_ slot: AllocStackInst, _ instruction: SilInstruction) -> Bool {
-        guard let block = instruction.block, let at = block.instructions.firstIndex(of: instruction) else {
+        guard let first = instruction.block, let at = first.instructions.firstIndex(of: instruction) else {
             return false
         }
 
+        var block = first
         var j = at - 1
-        while j >= 0 {
-            let before = block.instructions[j]
-            if before == slot {
-                return true
-            }
-
-            if before.operands.contains(where: { $0 == slot }) {
-                if let store = before as? StoreInst, store.address == slot, let made = store.value as? EnumInst {
-                    return made.operands.isEmpty
+        var steps = 0
+        while true {
+            while j >= 0 {
+                let before = block.instructions[j]
+                if before == slot {
+                    return true
                 }
 
+                if before.operands.contains(where: { $0 == slot }) {
+                    if let store = before as? StoreInst, store.address == slot, let made = store.value as? EnumInst {
+                        return made.operands.isEmpty
+                    }
+
+                    return false
+                }
+
+                j -= 1
+            }
+
+            guard steps < 8, let only = ReuseMemory.onlyPredecessor(block) else {
                 return false
             }
 
-            j -= 1
+            block = only
+            j = block.instructions.count - 1
+            steps += 1
+        }
+    }
+
+    /// The one block that branches to the block, or none: the entry, or a
+    /// block more than one leads to.
+    static fn onlyPredecessor(_ block: SilBlock) -> SilBlock? {
+        var found: SilBlock? = none
+        var count = 0
+        for each in block.function.blocks {
+            if each.successors.contains(where: { $0 === block }) {
+                found = each
+                count += 1
+            }
         }
 
-        return false
+        return count == 1 ? found : none
     }
 
     /// Whether the value is defined in the block at or after 'at'.

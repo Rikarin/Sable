@@ -1554,8 +1554,12 @@ and binds a unit whose object it keeps from that source rather than from
 the unit's own: the compiled units are type-checked and lowered against the
 others' interfaces. A unit found to need compiling is parsed from its
 source; so is the whole program, when a build falls back to compiling it
-whole. The unit holding the entry point, which sets up every global, orders
-them by what their initial values read through the functions they call
+whole. A global of the standard library, or of a package other than the
+one holding the entry point, is set up the first time code reaches it, by
+the initialiser its own unit lowers (#755, #769): a dependency's unit taken
+from the cache shows no body to order it by. The unit holding the entry
+point, which sets up the program's own globals as it starts, orders them
+by what their initial values read through the functions they call
 (S3411): it reads those functions' bodies in other units from their files as
 written, bound as the declarations the interfaces gave, and notes the files
 it read beside its object (`<key>.reads`, each with its hash); it is compiled
@@ -1875,8 +1879,11 @@ program is linked with `-dead_strip`; on Linux and Windows every unit and
 the runtime are compiled with a section per function and datum
 (`-ffunction-sections -fdata-sections`) and linked with `--gc-sections` (but
 not a debug build, whose debug information GNU ld would leave at address 0) and
-`/OPT:REF` (not `/OPT:ICF`, which could fold two types' metadata or witness
-tables into one address); wasm-ld leaves out what nothing reaches unasked.
+`/OPT:REF`, which folds functions of the same code into one as well (ICF;
+no metadata or witness table folds, as each names its type or points to its
+metadata), but not in a debug build, linked with `/OPT:NOICF` so that a
+debugger and a backtrace tell them apart (#762); wasm-ld leaves out what
+nothing reaches unasked.
 What the units' constructors register (witness tables, describers, error
 erasers) stays, as `.init_array` and `.CRT$XCU` are roots, and so does the
 debugger's table of types (`llvm.used`, `SHF_GNU_RETAIN`). Linux programs

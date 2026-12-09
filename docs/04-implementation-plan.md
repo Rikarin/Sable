@@ -818,7 +818,10 @@ so the caller owns the allocation; then `alloc_ref [stack]`,
 `inline_new_stack` and `array_literal_stack` put what does not escape in
 the frame. An empty array appended to or given room where it is kept is
 made there as a literal of no elements: its header in the frame, its
-elements on the heap once it grows past the room it was given. Made in a loop, it is promoted when it is gone before the loop
+elements on the heap once it grows past the room it was given. A number's
+text (`string_from_Int` and the like, an integer of up to 64 bits or an
+F64) is written into the frame as `string_from_frame_Int`: a string's header
+and 32 bytes, more than any of them needs. Made in a loop, it is promoted when it is gone before the loop
 comes round, however many blocks the body has: every value holding it is
 made where the allocation's block dominates (or made and gone in one
 block), and each local slot holding it is emptied of it on every path back
@@ -962,11 +965,46 @@ runtime destroys it as ever and makes the new object in its block
 allocation. A release just after the allocation, with only the new
 object's fields stored between — `p = Point(p.x + 1, p.y)` — is moved
 before it first. Classes with a deinit of their own are left alone. None of
-the programs above has such a pair (binary-trees' trees are made in one
-function and let go of in another); a loop that rebuilds one object 1000
-times allocates 17 objects rather than 1017 (`reuse-tests`). Dropping a
-value at its last use, which Perceus does and which would pair a tree
-rewrite's nodes, is not done: Sable's values live to the end of their scope.
+the programs above has such a pair: binary-trees' trees are made in `build`
+and let go of in `run`'s loop, so no release meets an allocation in its own
+frame, and its 14,723,792 allocations are 0.10.0's less 35, its peak memory
+16,104 KiB to 16,180. A loop that rebuilds one object 1000 times allocates
+8 objects rather than 1017 (`reuse-tests`). `programs/tree-rewrite`, a
+search tree of 65,536 keys bumped 20 times and inserted into 20,000 times,
+each round consuming the old tree, allocates 75,536 objects rather than
+0.10.0's 1,851,543, retains none rather than 2,213,149, and peaks at
+11,356 KiB rather than 14,140; its Rust port moves its boxes and changes
+them in place, its C port changes its nodes in place, and its .NET port
+makes each node anew.
+
+For the release to be the last, the object must reach the callee that
+rebuilds it alone. `tree = bump(tree)`, `bump` taking `consuming Node?`,
+moves the tree into the call where the slot's value is dead after it — the
+store that follows overwrites it — rather than copying it (#753;
+`ForwardCopies.tryMoveToConsumer`, Swift's copy propagation), where the
+move cannot be seen: no deinit runs as the value or anything it holds
+goes, and no weak or unowned reference may be to them. `BorrowParameters`
+leaves such a parameter owned when its function makes an object of its
+size class, whose memory its release may give. Below the root, a paired
+release is moved up past the calls before its allocation, to just after
+the object's last read, its reads of `let` fields moved up with it:
+`Node(n.value + 1, bump(n.left), bump(n.right))` copies both children out
+of `n` and releases `n` before either call, so that where `n` was unique
+each child is held by its copy alone and is rebuilt in its own memory in
+turn, `n`'s memory kept across the calls for the node made after them
+(Perceus's reuse token). The same conditions hold as for the move: no
+deinit, no weak or unowned reference. The release names the copies of
+`n`'s fields read just before it, `destroy_addr [reuse] [taking %8, %11]`,
+and they are taken where `n` is unique (Perceus's drop specialisation):
+the SIL still says copies, then a release, and the interpreter runs it so,
+but the loads are emitted without their retains, and the release first asks
+the runtime whether it will be the last (`sable_reuse_unique`, the checks
+`sable_release_reuse` makes, changing nothing). Where it will, the fields
+taken are emptied, so that the release frees none of them; where not, each
+copy is retained then. The tree of `reuse-tests`, bumped 10 times and
+inserted into 100 times, allocates 1,123 objects rather than 12,715 — the
+1,023 it is built of and the 100 leaves inserted — and retains none rather
+than 12,820, releasing 12,825 times rather than 25,645.
 
 ### 3.8 Exit criteria
 
@@ -3623,8 +3661,9 @@ across units (a unit assumes the worst, and the program is compiled whole
 when that rejects it); lowering units in parallel; packages built once
 for several binaries or members (the entry unit depends on every unit,
 and each binary's units are keyed by the program it is in); a `.dSYM` for
-separately compiled builds (lldb reads DWARF from the cached objects
-through the debug map; `sable clean` removes them); `sable test` and
+separately compiled builds (lldb reads DWARF through the debug map from
+the objects, which the link keeps in `.<program>.objects` beside the
+program; `sable clean` removes them); `sable test` and
 `sable bench` still compile whole.
 
 ### Source generators, as implemented

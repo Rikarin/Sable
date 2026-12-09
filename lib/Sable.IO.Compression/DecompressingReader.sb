@@ -21,8 +21,17 @@ public struct DecompressingReader<Decoder: Decompressor, Inner: Reader>: Reader 
 
     /// The reader the compressed bytes come from.
     public var inner: Inner
-    var input: U8[>..]
+
+    // The compressed bytes read are input[position..<filled], read into
+    // again from its start once they are used up: 8 KiB, as .NET's
+    // DeflateStream reads, unless the input is made beforehand (a zip's
+    // entry makes it no bigger than its compressed bytes). What is
+    // decompressed is written into 'output', which is kept from one read to
+    // the next with room for as many as a read asks for.
+    package var input: U8[>..]
     var position: Int
+    var filled: Int
+    var output: ByteBuffer
     var ended: Bool
 
     /// Reading the reader, and decompressing by the decoder.
@@ -31,47 +40,58 @@ public struct DecompressingReader<Decoder: Decompressor, Inner: Reader>: Reader 
         self.decoder = decoder
         input = []
         position = 0
+        filled = 0
+        output = ByteBuffer()
         ended = false
     }
 
     /// The bytes read after the end of the stream, which are no part of it.
     /// There are none until the end was read.
-    public var unread: U8[:] => input[position...]
+    public var unread: U8[:] => input[position..<filled]
 
-    public mutating fn read(upTo count: Int) throws(IoError) -> U8[>..] {
-        if count <= 0 || ended {
-            return []
+    public mutating fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
+        if bytes.isEmpty || ended {
+            return 0
         }
 
-        var buffer = ByteBuffer()
         while true {
             var step: CompressionProgress
             do {
-                step = try decoder.decompress(input[position...], into: &buffer, limit: count)
+                output.reserveCapacity(bytes.count)
+                step = try decoder.decompress(input[position..<filled], into: &output, limit: bytes.count)
             } catch {
                 throw error.asIoError
             }
 
             position += step.consumed
             if step.produced > 0 {
-                return buffer.takeBytes()
+                let n = output.count
+                bytes[0..<n] = output.bytes[0..<n]
+                output.clear()
+                return n
             }
 
-            if step.status == .Finished && (!Decoder.isConcatenable || position < input.count) {
+            if step.status == .Finished && (!Decoder.isConcatenable || position < filled) {
                 ended = true
-                return []
+                return 0
             }
 
-            if step.consumed == 0 || position >= input.count {
-                input = try inner.read(upTo: 65536)
-                position = 0
+            if step.consumed == 0 || position >= filled {
+                // The input read again from its start: a decoder that
+                // takes none of it has kept what it needs.
                 if input.isEmpty {
+                    input = U8[>..](repeating: 0, count: 8192)
+                }
+
+                position = 0
+                filled = try inner.read(into: &input[0...])
+                if filled == 0 {
                     if !decoder.isFinished {
                         throw .UnexpectedEof
                     }
 
                     ended = true
-                    return []
+                    return 0
                 }
             }
         }

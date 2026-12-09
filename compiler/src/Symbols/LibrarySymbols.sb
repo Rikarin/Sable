@@ -120,7 +120,7 @@ final class Utf16Offsets {
 public final class LibrarySymbols {
     /// The format's version: bump when what is written, or what it means,
     /// changes.
-    static let version: Int = 2
+    static let version: Int = 3
 
     let symbols: U8[>..]
     let facts: U8[>..]
@@ -170,9 +170,12 @@ public final class LibrarySymbols {
     /// The symbols of the standard library, 'library' — the core's files
     /// come with it — declared from its source; none when it does not
     /// declare cleanly, or has what they do not hold.
-    public static fn of(_ library: SourceFile[>..], _ options: ParseOptions) -> LibrarySymbols? {
+    /// 'constants': the values of its computed constants, by
+    /// LibrarySymbols.constantKey, as the compilation it was lowered in
+    /// computed them.
+    public static fn of(_ library: SourceFile[>..], _ options: ParseOptions, constants: Dictionary<String, U8[>..]> = [:]) -> LibrarySymbols? {
         let compilation = Compilation(library, options)
-        return LibrarySymbols.of(compilation, compilation.syntaxTrees, standard: true)
+        return LibrarySymbols.of(compilation, compilation.syntaxTrees, standard: true, constants: constants)
     }
 
     /// With LibrarySymbolsMode.Interface, the symbols of the standard
@@ -201,9 +204,9 @@ public final class LibrarySymbols {
     /// program compiled with it, whose declarations it never names. What a
     /// build writes for a dependency it compiles, from the compilation it
     /// compiles the program with.
-    public static fn of(_ compilation: Compilation, _ library: SourceFile[>..]) -> LibrarySymbols? => LibrarySymbols.of(compilation, library, standard: false)
+    public static fn of(_ compilation: Compilation, _ library: SourceFile[>..], constants: Dictionary<String, U8[>..]> = [:]) -> LibrarySymbols? => LibrarySymbols.of(compilation, library, standard: false, constants: constants)
 
-    static fn of(_ compilation: Compilation, _ trees: SourceFile[>..], standard: Bool) -> LibrarySymbols? {
+    static fn of(_ compilation: Compilation, _ trees: SourceFile[>..], standard: Bool, constants: Dictionary<String, U8[>..]>) -> LibrarySymbols? {
         var files = Set<SourceFile>()
         for tree in trees {
             files.insert(tree)
@@ -257,7 +260,7 @@ public final class LibrarySymbols {
         let writer = SymbolWriter(modules, context: compilation.modules, roots: roots)
         let bytes = writer.writeBinary()
         do {
-            return LibrarySymbols(trees, bytes, try LibrarySymbols.writeFacts(compilation, trees, writer.table))
+            return LibrarySymbols(trees, bytes, try LibrarySymbols.writeFacts(compilation, trees, writer.table, constants))
         } catch {
             return none
         }
@@ -318,7 +321,17 @@ public final class LibrarySymbols {
 
     /// 'files' are the library's files of the compilation: what is declared
     /// in one of the others is not the library's.
-    static fn writeFacts(_ compilation: Compilation, _ files: SourceFile[>..], _ table: Symbol[>..]) throws(NotHeld) -> U8[>..] {
+    /// Where a constant is declared, the same in any compilation of its
+    /// file: what the values a library's symbols carry are found by.
+    public static fn constantKey(_ compilation: Compilation, _ field: FieldSymbol) -> String? {
+        guard field.declarations.count == 1, let tree = compilation.treeOf(field.declarations[0]) else {
+            return none
+        }
+
+        return "\(tree.path)	\(field.declarations[0].span.start)"
+    }
+
+    static fn writeFacts(_ compilation: Compilation, _ files: SourceFile[>..], _ table: Symbol[>..], _ constants: Dictionary<String, U8[>..]>) throws(NotHeld) -> U8[>..] {
         let output = BinaryOutput()
         var trees: Dictionary<SourceFile, Int> = [:]
         var offsets: Dictionary<SourceFile, Utf16Offsets> = [:]
@@ -379,6 +392,15 @@ public final class LibrarySymbols {
                     }
 
                     output.bool(literal)
+                    // A computed one's value, where it can be said, so a
+                    // program reads it rather than computing it again.
+                    if !literal, let key = LibrarySymbols.constantKey(compilation, field), let value = constants[key] {
+                        output.bool(true)
+                        output.compact(value.count)
+                        output.append(value)
+                    } else if !literal {
+                        output.bool(false)
+                    }
                 } else {
                     try LibrarySymbols.writeAccessors(output, compilation, field, offsetsOf)
                 }
@@ -787,6 +809,10 @@ public final class LibrarySymbols {
                 }
             } else if let constant = symbol as? FieldSymbol, constant.isConstant {
                 constant.isKnownLiteral = try input.bool()
+                if !constant.isKnownLiteral && try input.bool() {
+                    constant.computedValue = try input.take(try input.compact())
+                }
+
                 let binder = compilation.typeBinder
                 constant.valueResolver = { binder.valueOf(constant) }
             } else if let field = symbol as? FieldSymbol {

@@ -65,6 +65,11 @@ public final class FunctionEmitter {
 
     var frameArraysMade: HeaderlessArrays? = none
 
+    /// The frame's block of each headerless array that grows, made where it
+    /// is first asked for: its growth and its destroy, which may come first
+    /// in the function's text, tell it from the heap's array it may become.
+    var frameBlocks: Dictionary<BuiltinInst, String> = [:]
+
     var soleBlockSlotsMade: Set<SilValue>? = none
 
     var soleBlocksMade: Set<SilInstruction>? = none
@@ -125,7 +130,11 @@ extension FunctionEmitter {
     /// store of one, or a destroy — which may run a deinit — may share or
     /// replace it. An 'array_set' says for itself.
     static fn keepsSole(_ instruction: SilInstruction) -> Bool {
-        if instruction is IntegerLiteralInst || instruction is FloatLiteralInst || instruction is MetadataInst || instruction is FunctionRefInst || instruction is GlobalAddrInst || instruction is CondFailInst {
+        if let global = instruction as? GlobalAddrInst {
+            return !FunctionEmitter.setsUp(global)
+        }
+
+        if instruction is IntegerLiteralInst || instruction is FloatLiteralInst || instruction is MetadataInst || instruction is FunctionRefInst || instruction is CondFailInst {
             return true
         }
 
@@ -295,6 +304,9 @@ extension FunctionEmitter {
     /// The headerless array literal a value is, or a slot holds: its elements alone, as many as its operands.
     fn frameArray(_ value: SilValue) -> BuiltinInst? => frameArrays.holders[value]
 
+    /// Whether a value is a headerless array, or a slice of one: viewed with no count.
+    fn viewsFrame(_ value: SilValue) -> Bool => frameArrays.holders[value] != none || frameArrays.slices.contains(value)
+
     /// The layout of a headerless array lent to a function: a header, of which that function reads the count and the elements' address, and the elements.
     fn lentArrayType(_ literal: BuiltinInst) -> String => "{ %SableArrayHeader, [\(frameCapacity(literal)) x \(LlvmEmitter.type((literal.type as! ArrayType).element))] }"
 
@@ -384,10 +396,41 @@ extension FunctionEmitter {
         return frameElement(literal, elements, index, check)
     }
 
+    /// The capacity a headerless array lent or grown is made with: what the
+    /// frame has room for. One that grows holding counted elements has none
+    /// past its own where every object is tracked (sable_heap_tracked, for
+    /// the heap's snapshots), so that its first append makes it an array of
+    /// the heap, which the snapshots see holding them.
+    fn frameRoom(_ literal: BuiltinInst) -> String {
+        let capacity = frameCapacity(literal)
+        if !frameArrays.grown.contains(literal) || (literal.type as! ArrayType).element.isTrivial || capacity == literal.operands.count {
+            return "\(capacity)"
+        }
+
+        let tracked = fresh()
+        let observed = fresh()
+        let room = fresh()
+        line("\(tracked) = load i8, ptr @sable_heap_tracked")
+        line("\(observed) = icmp ne i8 \(tracked), 0")
+        line("\(room) = select i1 \(observed), i64 \(literal.operands.count), i64 \(capacity)")
+        return room
+    }
+
+    /// The frame's block of a headerless array that grows: its header and its room.
+    fn frameBlock(_ literal: BuiltinInst) -> String {
+        if let made = frameBlocks[literal] {
+            return made
+        }
+
+        let made = scratch(lentArrayType(literal), align: LlvmEmitter.heapAlign)
+        frameBlocks[literal] = made
+        return made
+    }
+
     /// The elements of a headerless array released, each where it is.
-    /// 'emptied': one that grows, emptied to be appended to again, is made
-    /// as it was made, empty: its count 0, its elements in its room.
-    fn destroyFrameArray(_ literal: BuiltinInst, _ array: String, _ mayBeNull: Bool, emptied: Bool = false) {
+    /// 'emptied': the slot of one that grows, emptied to be appended to
+    /// again, which holds it again as it was made, empty: its count 0.
+    fn destroyFrameArray(_ literal: BuiltinInst, _ array: String, _ mayBeNull: Bool, emptied: String? = none) {
         let element = (literal.type as! ArrayType).element
         let grows = frameArrays.grown.contains(literal)
         if element.isTrivial && !grows {
@@ -401,6 +444,21 @@ extension FunctionEmitter {
             line("\(empty) = icmp eq ptr \(array), null")
             line("br i1 \(empty), label %\(done), label %\(release)")
             continueAt(release)
+        }
+
+        // Grown out of the frame: an array of the heap, released.
+        var gone: String? = none
+        if grows {
+            let moved = fresh()
+            let release = newLabel("arraymoved")
+            let inFrame = newLabel("arrayinframe")
+            gone = newLabel("arraygone")
+            line("\(moved) = icmp ne ptr \(array), \(frameBlock(literal))")
+            line("br i1 \(moved), label %\(release), label %\(inFrame)")
+            continueAt(release)
+            line("call void @sable_release(ptr \(array))")
+            line("br label %\(gone!)")
+            continueAt(inFrame)
         }
 
         let elements = frameElements(literal, array)
@@ -444,30 +502,38 @@ extension FunctionEmitter {
             }
         }
 
-        // Its elements moved out of the frame: their buffer freed.
+        // Its elements moved out of the frame to a buffer: the buffer freed.
         if grows {
             let room = fresh()
             let moved = fresh()
             let free = newLabel("arrayfree")
-            let freed = newLabel("arrayfreed")
             line("\(room) = getelementptr inbounds \(lentArrayType(literal)), ptr \(array), i32 0, i32 1")
             line("\(moved) = icmp ne ptr \(elements), \(room)")
-            line("br i1 \(moved), label %\(free), label %\(freed)")
+            line("br i1 \(moved), label %\(free), label %\(gone!)")
             continueAt(free)
             line("call void @sable_frame_array_free(ptr \(array), i64 \(LlvmEmitter.size(element)))")
-            line("br label %\(freed)")
-            continueAt(freed)
-            if emptied {
-                let countField = fresh()
-                let capacityField = fresh()
-                let elementsField = fresh()
-                line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 1")
-                line("store i64 0, ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
-                line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 2")
-                line("store i64 \(frameCapacity(literal)), ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)")
-                line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 3")
-                line("store ptr \(room), ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
-            }
+        }
+
+        if let gone = gone {
+            line("br label %\(gone)")
+            continueAt(gone)
+        }
+
+        // Emptied: the frame's again, as it was made, empty.
+        if let slot = emptied {
+            let frame = frameBlock(literal)
+            let room = fresh()
+            let countField = fresh()
+            let capacityField = fresh()
+            let elementsField = fresh()
+            line("\(room) = getelementptr inbounds \(lentArrayType(literal)), ptr \(frame), i32 0, i32 1")
+            line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(frame), i32 0, i32 1")
+            line("store i64 0, ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
+            line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(frame), i32 0, i32 2")
+            line("store i64 \(frameRoom(literal)), ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)")
+            line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(frame), i32 0, i32 3")
+            line("store ptr \(room), ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
+            line("store ptr \(frame), ptr \(slot), !tbaa \(LlvmEmitter.tbaaReference)")
         }
 
         if let done = done {
@@ -1432,8 +1498,9 @@ extension FunctionEmitter {
             // §2.3): nothing else the callee can reach is the same storage.
             // That is LLVM's noalias, and what lets it keep an array's buffer
             // and count in registers across writes to elements.
-            // A reference that is never null is said so, and not undefined (LlvmEmitterFacts.sb).
-            parameters.append(argument.type is AddressType ? "ptr noalias\(FunctionEmitter.dereferenceable(argument)) %p\(i)" : "\(LlvmEmitter.parameterType(argument.type))\(LlvmEmitter.valueAttributes(argument.type))\(FunctionEmitter.dereferenceable(argument)) %p\(i)")
+            // A reference that is never null is said so, and not undefined;
+            // a value held in memory and lent is only read (LlvmEmitterFacts.sb).
+            parameters.append(argument.type is AddressType ? "ptr noalias\(FunctionEmitter.dereferenceable(argument)) %p\(i)" : "\(LlvmEmitter.parameterType(argument.type))\(LlvmEmitter.valueAttributes(argument.type))\(LlvmEmitter.borrowedAttributes(argument))\(FunctionEmitter.dereferenceable(argument)) %p\(i)")
 
             // A wide mask comes as its bits (MaskBits): its lanes again, first.
             if let bits = LlvmEmitter.maskBits(argument.type) {
@@ -1671,6 +1738,34 @@ extension FunctionEmitter {
         text.append(LlvmLifetimes.mark(body.build(), lifetimeSlots, clearedSlots))
         text.append("}\n")
         return text.build()
+    }
+
+    /// Whether reaching a global sets it up first: one set up on first use
+    /// (SilModule.lazyGlobals), reached anywhere but in its own initialiser,
+    /// which sets it, and its own deinit, which runs only once it was.
+    static fn setsUp(_ global: GlobalAddrInst) -> Bool {
+        guard let function = global.block?.function, let silModule = function.owningModule, silModule.lazyGlobals.contains(global.global) else {
+            return false
+        }
+
+        return function.name != SilGen.globalInitPrefix + global.global && function.name != SilGen.globalDeinitPrefix + global.global
+    }
+
+    /// Sets up a global on first use, unless it is: its token read, and
+    /// 'sable_global_once' called with its initialiser while not 1.
+    fn setUpOnFirstUse(_ name: String) {
+        let token = emitter.globalToken(name)
+        let state = fresh()
+        let ready = fresh()
+        let start = newLabel("global.start")
+        let done = newLabel("global.ready")
+        line("\(state) = load atomic i64, ptr \(token) acquire, align 8")
+        line("\(ready) = icmp eq i64 \(state), 1")
+        line("br i1 \(ready), label %\(done), label %\(start), !prof !{!\"branch_weights\", i32 2000, i32 1}")
+        continueAt(start)
+        line("call void @sable_global_once(ptr \(token), ptr @\(LlvmEmitter.global(SilGen.globalInitPrefix + name)))")
+        line("br label %\(done)")
+        continueAt(done)
     }
 
     fn fresh() -> String {

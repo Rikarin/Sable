@@ -14,7 +14,9 @@ tools/gdb/sable_gdb.py, which a Linux program carries.
 From a PDB (Windows), where CodeView keeps no typedef of a variable's type,
 it names a value's type as Sable writes it by the type less its suffix
 below ('[Int]$list' is '[Int]'), and a function without the 'sable.' of the
-public symbol lldb names it by; a scalar stays as lldb names it, by C.
+public symbol lldb names it by; a scalar, which a PDB names by C's type,
+by Sable's (SCALAR_NAMES: Int and I64 are one type there, as are UInt and
+U64).
 
 What the compiler's DWARF says, and what this file builds on (see
 src/Sable.CodeGen/LlvmEmitter.Debug.cs): every Sable type that needs help to
@@ -220,6 +222,26 @@ def _is_sable(module):
 def _find_type(target, name):
     """A type by the name its metadata carries; None when the program has none."""
     return _types(target).get(name) if name else None
+
+
+def _function_names(target):
+    """From a PDB: a function's name as Sable writes it, 'Gen.show<Int>', by its symbol, 'sable.Gen.show$of$~M', for each whose symbol is not 'sable.' and its name.
+
+    The compiler keeps them with the types, as members named by the symbol:
+    lldb names a function by its symbol there, which says type arguments
+    and shortens names its own way ('sable.~b.Stack.push$of$~M'), and the
+    PDB's record of it has a generic's name alone.
+    """
+    types = _types(target)
+    known = _function_names_cache.get(id(types))
+    if known is None:
+        known = {name: sbtype.GetName() for name, sbtype in types.items() if name.startswith("sable.")}
+        _function_names_cache.clear()
+        _function_names_cache[id(types)] = known
+    return known
+
+
+_function_names_cache = {}
 
 
 # ---------------------------------------------------------------------------
@@ -454,7 +476,7 @@ def _substitute(text, arguments):
 
 # What a type's name ends in that says what kind of thing it is: a PDB names
 # a value's type by it, where DWARF has the typedef over it, the Sable name.
-KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|closure|existential|inline|generic)$")
+KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|some|closure|existential|inline|generic)$")
 
 
 def _sable_name(name):
@@ -483,7 +505,9 @@ def frame_name(frame, internal_dict):
     it is shown without the 'sable.', as the PDB's own record of it has it.
     """
     global _frame_format
-    name = _unprefixed(frame.GetFunctionName() or "")
+    symbol = frame.GetFunctionName() or ""
+    written = _function_names(frame.GetThread().GetProcess().GetTarget()).get(symbol) if symbol.startswith("sable.") else None
+    name = written or _unprefixed(symbol)
     # A thunk the compiler made is its own name.
     arguments = _type_arguments(frame) if not name.startswith("$") and ("<" in name or "$generic" in name) else {}
     if not arguments:
@@ -491,13 +515,24 @@ def frame_name(frame, internal_dict):
             _frame_format = lldb.SBFormat("${function.name-with-args}", lldb.SBError())
         stream = lldb.SBStream()
         described = frame.GetDescriptionWithFormat(_frame_format, stream).Success()
-        return _unprefixed(stream.GetData() or "" if described else frame.GetDisplayFunctionName() or "")
+        text = stream.GetData() or "" if described else frame.GetDisplayFunctionName() or ""
+        return written + text[len(symbol):] if written and text.startswith(symbol) else _unprefixed(text)
     shown = _substitute(name, arguments)
     if shown == name:
         # A function with no type arguments in its name: an initialiser's body, a closure.
         shown = "%s<%s>" % (name.replace("$generic", ""), ", ".join(arguments[n] for n in arguments))
     given = ["%s=%s" % (a.GetName(), _describe(a)[:ARGUMENT_LIMIT]) for a in frame.GetVariables(True, False, False, True)]
     return "%s(%s)" % (shown, ", ".join(given)) if given else shown
+
+
+def return_value(thread, internal_dict):
+    """The line 'finish' shows a function's result on, as a variable is shown; none when it has none."""
+    value = thread.GetStopReturnValue()
+    if not value or not value.IsValid():
+        return ""
+    stream = lldb.SBStream()
+    value.GetDescription(stream)
+    return "\nReturn value: " + (stream.GetData() or "").rstrip("\n")
 
 
 def _unprefixed(name):
@@ -614,6 +649,59 @@ def string_summary(valobj, internal_dict):
         address = _raw(valobj).GetValueAsUnsigned(0)
         return "<null>" if address == 0 else "<invalid string at 0x%x>" % address
     return _quote(text)
+
+
+# From a PDB a scalar's type is C's: CodeView keeps no typedef of a
+# variable's type, so an Int is a 'long long' there (DWARF has the typedef
+# 'Int' over it). The C names are named back. Two Sable types are one C
+# type, and so one to lldb on Windows: Int and I64 are both 'long long',
+# shown as Int; UInt and U64 'unsigned long long', shown as UInt. A Char is
+# C's char32_t, shown as Sable writes it ('x'). lldb's own
+# expressions still see C's types, and compute with them as C does.
+SCALAR_NAMES = {
+    "long long": "Int",
+    "unsigned long long": "UInt",
+    "signed char": "I8",
+    "unsigned char": "U8",
+    "short": "I16",
+    "unsigned short": "U16",
+    "int": "I32",
+    "unsigned int": "U32",
+    "__int128": "I128",
+    "unsigned __int128": "U128",
+    "bool": "Bool",
+    "double": "F64",
+    "float": "F32",
+    "char32_t": "Char",
+}
+
+SCALARS = "^(%s)$" % "|".join(SCALAR_NAMES)
+
+
+class ScalarProvider(object):
+    """A scalar from a PDB: its value as lldb has it, its type named as Sable names it ('Int', not 'long long')."""
+
+    def __init__(self, valobj, internal_dict):
+        self.valobj = valobj
+
+    def update(self):
+        return False
+
+    def num_children(self, max_children=None):
+        return 0
+
+    def has_children(self):
+        return False
+
+    def get_child_index(self, name):
+        return -1
+
+    def get_child_at_index(self, index):
+        return None
+
+    def get_type_name(self):
+        name = self.valobj.GetTypeName() or ""
+        return SCALAR_NAMES.get(name, name)
 
 
 class StringProvider(object):
@@ -985,7 +1073,14 @@ class ObjectProvider(object):
             return False
         reference = self.valobj
         made = False
-        if _canonical_name(self.valobj) != dynamic + "$ref":
+        # Its class's reference is named by the class's symbol in DWARF
+        # ('Box$of$Int$ref'), as Sable writes it from a PDB ('Box<Int>$ref').
+        # An optional of its class is its reference too: from a PDB a type
+        # of its own, 'C?$ref', whose $object is the class's. Typed again,
+        # it would lose the expression path its depth is counted in.
+        known = _find_type(self.valobj.GetTarget(), dynamic)
+        own = known.GetCanonicalType().GetName() if known is not None else dynamic + "$ref"
+        if _canonical_name(self.valobj) not in (own, own[:-len("$ref")] + "?$ref"):
             # Its own class's; one made at run time, as its metadata has it.
             known = _reference_of_type(self.valobj, self.valobj.GetName(), address)
             made = known is None
@@ -1260,7 +1355,8 @@ def object_summary(valobj, internal_dict):
     raw = _raw(valobj)
     address = _object_address(raw)
     if address == 0:
-        return "none" if (raw.GetType().GetName() or "").endswith("?") else "<null>"
+        # An optional class: the class's typedef 'C?' in DWARF, 'C?$ref' from a PDB.
+        return "none" if _sable_name(raw.GetType().GetName() or "").endswith("?") else "<null>"
     process = valobj.GetProcess()
     name = _metadata_name(process, address)
     if name is None or _object_info(process, address) is None:
@@ -1268,7 +1364,7 @@ def object_summary(valobj, internal_dict):
     # The metadata names a generic class's instance as its symbols do,
     # Box$of$String; its type is named as Sable writes it.
     sbtype = _find_type(valobj.GetTarget(), name)
-    return sbtype.GetName() if sbtype is not None and sbtype.GetName() else name
+    return _sable_name(sbtype.GetName()) if sbtype is not None and sbtype.GetName() else name
 
 
 # ---------------------------------------------------------------------------
@@ -1316,7 +1412,7 @@ class ClosureProvider(object):
                     if (child.GetName() or "").startswith("$"):
                         continue
                     # One captured by reference lives in a box: shown is what it holds.
-                    if _canonical_name(child).startswith("Box$of$") and _object_address(child) != 0:
+                    if _canonical_name(child).startswith(("Box$of$", "Box<")) and _object_address(child) != 0:
                         child = _object_body(child).GetChildMemberWithName("value").Clone(child.GetName())
                     self.children.append(child)
         return False
@@ -1648,6 +1744,37 @@ def tuple_summary(valobj, internal_dict):
     return _describe(raw)
 
 
+def some_summary(valobj, internal_dict):
+    """An optional String from a PDB, 'String?$some': none, or the string."""
+    held = _raw(valobj).GetChildMemberWithName("$some")
+    return "none" if held.GetValueAsUnsigned(0) == 0 else string_summary(held, internal_dict)
+
+
+class SomeProvider(object):
+    """An optional String from a PDB: named 'String?', with no children of its own."""
+
+    def __init__(self, valobj, internal_dict):
+        self.valobj = valobj
+
+    def get_type_name(self):
+        return _type_name(self.valobj)
+
+    def update(self):
+        return False
+
+    def has_children(self):
+        return False
+
+    def num_children(self, max_children=None):
+        return 0
+
+    def get_child_index(self, name):
+        return -1
+
+    def get_child_at_index(self, index):
+        return None
+
+
 def weak_summary(valobj, internal_dict):
     raw = _raw(valobj)
     if raw.GetValueAsUnsigned(0) == 0:
@@ -1685,6 +1812,7 @@ def _register(debugger, module):
         ("\\$inline_(bounded[0-9]+|grow)$", "inline_array_summary", "-e"),
         ("\\$union$", "union_summary", ""),
         ("\\$optional$", "optional_summary", ""),
+        ("\\$some$", "some_summary", ""),
         ("\\$ref$", "object_summary", "-e"),
         ("\\$closure$", "closure_summary", ""),
         ("\\$existential$", "existential_summary", "-e"),
@@ -1699,6 +1827,7 @@ def _register(debugger, module):
         ("\\$bounded$", "BoundedProvider"),
         ("\\$union$", "UnionProvider"),
         ("\\$optional$", "OptionalProvider"),
+        ("\\$some$", "SomeProvider"),
         ("\\$ref$", "ObjectProvider"),
         ("\\$closure$", "ClosureProvider"),
         ("\\$existential$", "ExistentialProvider"),
@@ -1712,6 +1841,13 @@ def _register(debugger, module):
         # Only for a PDB, which names a String 'SableString *': lldb shows no
         # struct on one line that has a child with a provider.
         synthetics.append(("^SableString \\*$", "StringProvider"))
+        # A scalar is C's there: named back (SCALAR_NAMES), and a byte shown
+        # as its number rather than as a character.
+        synthetics.append((SCALARS, "ScalarProvider"))
+        run('type format add -w %s -f decimal "signed char"' % CATEGORY)
+        run('type format add -w %s -f unsigned "unsigned char"' % CATEGORY)
+        # A Char is C's char32_t there, which lldb shows as U+0078 U'x'.
+        run('type summary add -w %s -p -r -v -x "^char32_t$" -F %s.char_summary' % (CATEGORY, module))
     for regex, function, flags in summaries:
         run('type summary add -w %s -p -r %s -x "%s" -F %s.%s' % (CATEGORY, flags, regex, module, function))
     for regex, provider in synthetics:
@@ -1728,6 +1864,20 @@ def _register(debugger, module):
         if "${function.name-with-args}" in text:
             text = text.replace("${function.name-with-args}", "${script.frame:%s.frame_name}" % module)
             debugger.SetInternalVariable("frame-format", text, debugger.GetInstanceName())
+
+    # From a PDB, 'finish' shows a function's result by C's type, '(long
+    # long) $0 = 3': the format's ${thread.return-value} is printed without
+    # the category's names. There it is shown as a variable is, '(Int) $0 = 3'.
+    if sys.platform == "win32":
+        shown = debugger.GetInternalVariableValue("thread-stop-format", debugger.GetInstanceName())
+        text = shown.GetStringAtIndex(0) if shown is not None and shown.GetSize() > 0 else ""
+        text = text[1:-1] if len(text) > 1 and text.startswith('"') and text.endswith('"') else text
+        # Its newline as the setting shows it, escaped, or not.
+        for returned in ("{\\nReturn value: ${thread.return-value}}", "{\nReturn value: ${thread.return-value}}"):
+            if returned in text:
+                text = text.replace(returned, "${script.thread:%s.return_value}" % module)
+                debugger.SetInternalVariable("thread-stop-format", text, debugger.GetInstanceName())
+                break
 
     # 'b Demo.describe' stops in every instance of a generic function. Its
     # DWARF name is the generic's, its linkage name the instance's, which a
@@ -1775,9 +1925,22 @@ def break_command(debugger, command, result, internal_dict):
     """'b', as lldb's own, but for a function's Sable name: every instance of it, 'Demo.describe<Int>' and 'Demo.describe<T>' alike."""
     text = command.strip()
     bare = text[1:-1] if len(text) > 1 and text[0] == text[-1] and text[0] in "'\"" else text
-    if SABLE_FUNCTION.match(bare):
-        windows = "windows" in (debugger.GetSelectedTarget().GetTriple() or "")
-        forwarded = "breakpoint set --func-regex '%s'" % break_pattern(bare, symbols=windows)
+    target = debugger.GetSelectedTarget()
+    windows = "windows" in (target.GetTriple() or "")
+    # From a PDB a function's symbol says type arguments, and shortens
+    # names, its own way ('sable.Demo.describe$of$~L'): it is found by its
+    # name as Sable writes it ('Demo.describe<String>'), and set by symbol.
+    written = _function_names(target) if windows else {}
+    exact = sorted(s for s, shown in written.items() if shown == bare)
+    if exact:
+        forwarded = "breakpoint set " + " ".join("--name '%s'" % s for s in exact)
+    elif SABLE_FUNCTION.match(bare):
+        pattern = break_pattern(bare, symbols=windows)
+        named = re.compile(break_pattern(bare))
+        symbols = sorted(s for s, shown in written.items() if named.match(shown))
+        if symbols:
+            pattern = "%s|^(%s)$" % (pattern, "|".join(re.escape(s) for s in symbols))
+        forwarded = "breakpoint set --func-regex '%s'" % pattern
     else:
         forwarded = "_regexp-break " + command
     debugger.GetCommandInterpreter().HandleCommand(forwarded, result)

@@ -7,35 +7,44 @@ import Sable.IO.Compression
 /// or a byte at a time; a 7z coder's input, or a tar archive decompressed.
 final class ArchiveInput: Reader {
     var inner: any Reader
+
+    // The bytes read a byte at a time are buffer[at..<filled].
     var buffer: U8[>..]
     var at: Int
+    var filled: Int
 
     init(_ inner: any Reader) {
         self.inner = inner
         buffer = []
         at = 0
+        filled = 0
     }
 
-    fn read(upTo count: Int) throws(IoError) -> U8[>..] {
-        if count <= 0 {
-            return []
+    fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
+        if bytes.isEmpty {
+            return 0
         }
 
-        if at < buffer.count {
-            let n = buffer.count - at < count ? buffer.count - at : count
+        if at < filled {
+            let n = filled - at < bytes.count ? filled - at : bytes.count
+            bytes[0..<n] = buffer[at..<at + n]
             at += n
-            return buffer[at - n..<at].toArray()
+            return n
         }
 
-        return try inner.read(upTo: count)
+        return try inner.read(into: &bytes)
     }
 
     /// The next byte, or -1 at the end.
     fn byte() throws(IoError) -> Int {
-        if at >= buffer.count {
-            buffer = try inner.read(upTo: 65536)
-            at = 0
+        if at >= filled {
             if buffer.isEmpty {
+                buffer = U8[>..](repeating: 0, count: 65536)
+            }
+
+            filled = try inner.read(into: &buffer[0...])
+            at = 0
+            if filled == 0 {
                 return -1
             }
         }
@@ -57,18 +66,19 @@ final class SevenZipPacked: Reader {
         end = offset + count
     }
 
-    fn read(upTo count: Int) throws(IoError) -> U8[>..] {
-        if at >= end || count <= 0 {
-            return []
+    fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
+        if at >= end || bytes.isEmpty {
+            return 0
         }
 
-        let bytes = try source.read(at: at, upTo: end - at < count ? end - at : count)
-        if bytes.isEmpty {
+        let most = end - at < bytes.count ? end - at : bytes.count
+        let got = try source.read(at: at, into: &bytes[0..<most])
+        if got == 0 {
             throw .InvalidData(what: "the 7z archive ends before its packed streams do")
         }
 
-        at += bytes.count
-        return bytes
+        at += got
+        return got
     }
 }
 
@@ -82,18 +92,19 @@ final class SevenZipSized: Reader {
         left = size
     }
 
-    fn read(upTo count: Int) throws(IoError) -> U8[>..] {
-        if left <= 0 || count <= 0 {
-            return []
+    fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
+        if left <= 0 || bytes.isEmpty {
+            return 0
         }
 
-        let bytes = try inner.read(upTo: count < left ? count : left)
-        if bytes.isEmpty {
+        let most = bytes.count < left ? bytes.count : left
+        let got = try inner.read(into: &bytes[0..<most])
+        if got == 0 {
             throw .InvalidData(what: "a 7z coder made fewer bytes than its folder says")
         }
 
-        left -= bytes.count
-        return bytes
+        left -= got
+        return got
     }
 }
 
@@ -115,10 +126,14 @@ final class SevenZipFilter: Reader {
         ended = false
     }
 
-    fn read(upTo count: Int) throws(IoError) -> U8[>..] {
+    fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
+        if bytes.isEmpty {
+            return 0
+        }
+
         while readyAt >= ready.count {
             if ended {
-                return []
+                return 0
             }
 
             let more = try input.read(upTo: 65536)
@@ -137,9 +152,10 @@ final class SevenZipFilter: Reader {
             readyAt = 0
         }
 
-        let n = ready.count - readyAt < count ? ready.count - readyAt : count
+        let n = ready.count - readyAt < bytes.count ? ready.count - readyAt : bytes.count
+        bytes[0..<n] = ready[readyAt..<readyAt + n]
         readyAt += n
-        return ready[readyAt - n..<readyAt].toArray()
+        return n
     }
 }
 

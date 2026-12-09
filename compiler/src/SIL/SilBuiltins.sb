@@ -253,7 +253,7 @@ public struct SilBuiltins {
     public static let arrayOperations: String[>..] = [
         "array_empty", "array_count", "array_get", "array_get_borrowed", "array_get_in_bounds", "array_append", "array_set_unique", "array_element_addr", "array_element_addr_unique",
         "array_make_unique", "array_set", "array_remove_last", "array_clear", "array_truncate", "array_slice", "array_slice_borrowed", "slice_of", "slice_of_borrowed", "array_of_slice",
-        "slice_of_take", "array_of_slice_take", "array_capacity", "array_reserve", "array_rotate", "array_store_slice", "array_lend_range", "array_return_range", "slice_lend_range",
+        "slice_of_take", "array_of_slice_take", "array_capacity", "array_reserve", "array_append_room", "array_rotate", "array_store_slice", "array_lend_range", "array_return_range", "slice_lend_range",
         "slice_return_range", "array_append_utf8", "array_append_repeating", "array_append_holes", "array_take", "array_append_all", "array_mismatch", "array_shares", "array_init_once",
         "array_unshare", "region_alloc", "fixed_repeating", "fixed_lend", "fixed_lend_slice", "fixed_lend_mut", "fixed_lend_mut_copy", "fixed_restore",
     ]
@@ -262,6 +262,22 @@ public struct SilBuiltins {
     /// ('wrapping_add_Int'), which never trap: see WrappingArithmetic.
     public static let wrappingPrefix: String = "wrapping_"
 
+    /// The prefix of a number's text written into the frame
+    /// ('string_from_frame_Int'): PromoteToStack's form of 'string_from_Int'
+    /// where nothing keeps the text past the function.
+    public static let textInFramePrefix: String = "string_from_frame_"
+
+    /// Whether a number's text always fits the room a frame gives it (the
+    /// runtime's SABLE_FRAME_TEXT, 32 bytes): an integer of up to 64 bits,
+    /// or an F64.
+    public static fn textFitsFrame(_ type: SilType) -> Bool {
+        if let integer = SilType.integerInfo(type) {
+            return integer.bits <= 64
+        }
+
+        return type == SilType.f64
+    }
+
     /// Whether two values of the type are equal exactly when their bits
     /// are: no float is (NaN, and zero's two signs).
     public static fn comparesByBits(_ type: SilType) -> Bool => SilType.integerInfo(type) != none || type == SilType.bool || type == SilType.char
@@ -269,6 +285,9 @@ public struct SilBuiltins {
     /// What 'blackBox(value)' lowers to: an address the optimiser knows
     /// nothing of the use of (SilGen's BlackBox).
     public static let blackBox: String = "black_box"
+
+    /// What the initialiser of a global set up on first use hands its deinit to.
+    public static let globalAtExit: String = "global_at_exit"
 
     /// A builtin with fixed operand types, by name.
     public static fn find(_ name: String) -> Signature? => SilBuiltins.table[name]
@@ -679,6 +698,12 @@ public struct SilBuiltins {
             return count == 1 ? Signature([operands[0]], SilType.unit) : none
         }
 
+        // A global set up on first use (SilModule.lazyGlobals): its deinit,
+        // run as the program ends.
+        if name == SilBuiltins.globalAtExit {
+            return count == 1 && operands[0] is FunctionType ? Signature([operands[0]], SilType.unit) : none
+        }
+
         // 'ObjectIdentity(object)': where the object is, as an Int (#578).
         if name == "object_address" {
             return count == 1 && operands[0] is ClassType ? Signature([operands[0]], SilType.int) : none
@@ -842,6 +867,17 @@ public struct SilBuiltins {
             // must grow it; an inline array's bound.
             case "array_capacity" => {
                 if SilBuiltins.growing(operands, false) != none || count == 1 && operands[0] is FixedArrayType {
+                    return Signature([operands[0]], SilType.int)
+                }
+            }
+
+            // How many elements can be appended where they go with no
+            // check, the buffer neither grown nor copied: its room left,
+            // where the array alone holds a buffer no other thread may
+            // reach; 0 otherwise. VersionLoops' check before a loop that
+            // appends.
+            case "array_append_room" => {
+                if SilBuiltins.element(operands, 0, true, arrayOnly: true) != none {
                     return Signature([operands[0]], SilType.int)
                 }
             }
@@ -1834,6 +1870,10 @@ public struct SilBuiltins {
         add("string_from_Char", string, [char])
         for number in SilType.numbers {
             add("string_from_\(number.description)", string, [number])
+            if SilBuiltins.textFitsFrame(number) {
+                // The same, written into the frame (PromoteToStack).
+                add("\(SilBuiltins.textInFramePrefix)\(number.description)", string, [number])
+            }
         }
 
         add("string_from_Bool", string, [bool])
@@ -1907,6 +1947,10 @@ public struct SilBuiltins {
         add("file_error_code", int, [])
         add("file_open", int, [string, int, int])
         add("file_read", byteArray, [int, int, int])
+        // Bytes of a file read into a slice, made the only reference to its
+        // run first, from the position (an offset of -1) or the offset: how
+        // many, 0 at the end, -1 on failure.
+        add("bytes_file_read", int, [SilType.address(bytes), int, int])
         add("file_write", int, [int, bytes, int])
         add("file_seek", int, [int, int, int])
         add("file_sync", bool, [int])

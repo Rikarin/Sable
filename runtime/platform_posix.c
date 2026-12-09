@@ -4,11 +4,10 @@
 
 #include <dirent.h>
 #include <dlfcn.h>
-#if defined(__ANDROID__)
-#include <unwind.h>
-#else
+#if !defined(__ANDROID__)
 #include <execinfo.h>
 #endif
+#include <unwind.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -110,22 +109,131 @@ __attribute__((noinline)) static int capture_frames(void **frames, int capacity)
 static bool program_symbol(const void *at, const char **symbol, const void **start, const void **image);
 #endif
 
+#if defined(__APPLE__)
+// The start of the function of the Mach-O image 'header' that holds 'at',
+// from its LC_FUNCTION_STARTS: every function's start, as ULEB128 deltas
+// from the start of __TEXT, ascending, ending at a 0. NULL where the image
+// has none, or 'at' is before its first function. (The unwind tables
+// cannot say: the linker folds adjacent functions with the same unwind
+// encoding into one entry, which starts at the first of them.)
+static const void *function_start_in(const struct mach_header_64 *header, const char *at) {
+    // Not an image of the shared cache (MH_DYLIB_IN_CACHE), whose
+    // __LINKEDIT is the cache's: a system library's symbols are taken as
+    // the unwind tables say.
+    if (header == NULL || header->magic != MH_MAGIC_64 || (header->flags & 0x80000000u) != 0) {
+        return NULL;
+    }
+
+    const struct segment_command_64 *text = NULL, *linkedit = NULL;
+    const struct linkedit_data_command *starts = NULL;
+    const uint8_t *command = (const uint8_t *)(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        const struct load_command *load = (const struct load_command *)command;
+        if (load->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *segment = (const struct segment_command_64 *)load;
+            if (strncmp(segment->segname, "__TEXT", 16) == 0) {
+                text = segment;
+            } else if (strncmp(segment->segname, "__LINKEDIT", 16) == 0) {
+                linkedit = segment;
+            }
+        } else if (load->cmd == LC_FUNCTION_STARTS) {
+            starts = (const struct linkedit_data_command *)load;
+        }
+
+        command += load->cmdsize;
+    }
+
+    if (text == NULL || linkedit == NULL || starts == NULL || starts->datasize == 0
+        || starts->dataoff < linkedit->fileoff || starts->dataoff + starts->datasize > linkedit->fileoff + linkedit->filesize) {
+        return NULL;
+    }
+
+    uintptr_t slide = (uintptr_t)header - (uintptr_t)text->vmaddr;
+    const uint8_t *data = (const uint8_t *)(uintptr_t)(linkedit->vmaddr + slide + (starts->dataoff - linkedit->fileoff));
+    const uint8_t *end = data + starts->datasize;
+    uint64_t address = text->vmaddr, wanted = (uint64_t)((uintptr_t)at - slide), found = 0;
+    while (data < end) {
+        uint64_t delta = 0;
+        unsigned shift = 0;
+        while (data < end && shift < 64) {
+            uint8_t byte = *data++;
+            delta |= (uint64_t)(byte & 0x7f) << shift;
+            shift += 7;
+            if ((byte & 0x80) == 0) {
+                break;
+            }
+        }
+
+        if (delta == 0) {
+            break;
+        }
+
+        address += delta;
+        if (address > wanted) {
+            break;
+        }
+
+        found = address;
+    }
+
+    return found == 0 ? NULL : (const void *)(uintptr_t)(found + slide);
+}
+#endif
+
+// Whether the symbol dladdr gave is the function the address is in. It
+// gives the nearest symbol before the address, which for a function with
+// none of its own (an internal one, not exported, or its symbol stripped)
+// is another function's (#766). The symbol's size says, where the system
+// gives it (glibc's dladdr1); on Apple's systems, the image's list of
+// function starts (function_start_in); otherwise the unwind tables'
+// function holding the address must start at the symbol. Where none can
+// tell, it is not taken.
+static bool symbol_holds(const char *at, const Dl_info *info) {
+    if (info->dli_sname == NULL || info->dli_saddr == NULL) {
+        return false;
+    }
+
+#if defined(__APPLE__)
+    const void *start = function_start_in((const struct mach_header_64 *)info->dli_fbase, at);
+    if (start != NULL) {
+        return start == info->dli_saddr;
+    }
+#endif
+
+#if defined(__GLIBC__)
+    Dl_info again;
+    const ElfW(Sym) *entry = NULL;
+    if (dladdr1(at, &again, (void **)&entry, RTLD_DL_SYMENT) != 0 && entry != NULL && entry->st_size > 0 && again.dli_saddr == info->dli_saddr) {
+        return (uintptr_t)at - (uintptr_t)info->dli_saddr < (uintptr_t)entry->st_size;
+    }
+#endif
+
+    return _Unwind_FindEnclosingFunction((void *)at) == info->dli_saddr;
+}
+
 // A frame as 'sable.Module.function at file:line:column' where the line
 // table places it (a debug build's), 'sable.Module.function + offset' where
-// only the symbol is known, its address otherwise. The return address is
-// looked up one byte back: after a call that never returns, it is past the
-// end of the caller, inside whatever comes next; one byte back is in the
-// call, whose line is the one that made it.
+// only the symbol is known, and otherwise the file of the image it is in
+// and its offset there ('program + 0x1a2b'), which a symbolizer turns into
+// a function, or its address. A symbol is taken only where it is the
+// function's (symbol_holds). The return address is looked up one byte
+// back: after a call that never returns, it is past the end of the caller,
+// inside whatever comes next; one byte back is in the call, whose line is
+// the one that made it.
 static void name_frame(void *frame, char *text, size_t size) {
     const char *at = (const char *)frame - 1;
     Dl_info info;
     char place[300];
     const char *symbol = NULL;
     const void *start = NULL, *image = NULL;
+    const char *file = NULL;
     if (dladdr(at, &info) != 0) {
-        symbol = info.dli_sname;
-        start = info.dli_saddr;
         image = info.dli_fbase;
+        file = info.dli_fname;
+        if (symbol_holds(at, &info)) {
+            symbol = info.dli_sname;
+            start = info.dli_saddr;
+        }
     }
 
 #if defined(__linux__)
@@ -137,8 +245,8 @@ static void name_frame(void *frame, char *text, size_t size) {
 #endif
 
     // A program whose local symbols are stripped (#300) has none of its own
-    // functions': dladdr gives the nearest left before it, or none. The
-    // debug information names the function.
+    // functions': dladdr's nearest left before it is not taken
+    // (symbol_holds). The debug information names the function.
     const char *function = NULL;
     const void *function_start = NULL;
     if ((symbol == NULL || strncmp(symbol, "sable", 5) != 0) && frame_function(at, image, &function, &function_start)
@@ -155,6 +263,9 @@ static void name_frame(void *frame, char *text, size_t size) {
         } else {
             snprintf(text, size, "%s + %ld", symbol, (long)(at + 1 - (const char *)start));
         }
+    } else if (file != NULL && file[0] != '\0' && image != NULL) {
+        const char *base = strrchr(file, '/');
+        snprintf(text, size, "%s + 0x%lx", base != NULL ? base + 1 : file, (unsigned long)((const char *)frame - (const char *)image));
     } else {
         snprintf(text, size, "%p", frame);
     }

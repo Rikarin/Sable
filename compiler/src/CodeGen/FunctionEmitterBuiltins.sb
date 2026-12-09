@@ -128,6 +128,11 @@ extension FunctionEmitter {
             return
         }
 
+        if builtin.name.hasPrefix(SilBuiltins.textInFramePrefix) {
+            textInFrame(builtin, operands[0], result())
+            return
+        }
+
         if numericIntrinsic(builtin, operands, result) {
             return
         }
@@ -753,10 +758,16 @@ extension FunctionEmitter {
             return
         }
 
+        // A global set up on first use: its deinit, run as the program ends.
+        if builtin.name == SilBuiltins.globalAtExit {
+            line("call void @sable_global_at_exit(ptr \(operands[0]))")
+            return
+        }
+
         if builtin.name.hasPrefix("class_is:") {
             let target = function.owningModule!.findType(builtin.name.slice(from: "class_is:".count, to: builtin.name.count))! as! ClassType
             let metadata = fresh()
-            line("\(metadata) = load ptr, ptr \(operands[0])")
+            line("\(metadata) = load ptr, ptr \(operands[0])\(LlvmEmitter.headerWordFacts)")
 
             // A class nothing in the whole program inherits from is its
             // object's class exactly, or not: one comparison, which a
@@ -979,7 +990,46 @@ extension FunctionEmitter {
                 line("br i1 \(lengths), label %\(bytes), label %\(decided)")
                 continueAt(bytes)
                 let called = fresh()
-                line("\(called) = call zeroext i1 @sable_string_equal(ptr \(operands[0]), ptr \(operands[1]))")
+                let literal = builtin.operands.first(where: { $0 is StringLiteralInst }) as? StringLiteralInst
+                let count = literal?.value.utf8Count ?? 0
+                if count >= 1 && count <= 16 {
+                    // A literal of at most 16 bytes, which the other has as
+                    // many of: compared in at most two loads of each, the
+                    // second overlapping the first where the count is no
+                    // power of two, and no call. The literal's loads fold.
+                    let width = count >= 8 ? 8 : count >= 4 ? 4 : count >= 2 ? 2 : 1
+                    var offsets: Int[>..] = [0]
+                    if count != width {
+                        offsets.append(count - width)
+                    }
+
+                    var halves: String[>..] = []
+                    for offset in offsets {
+                        var loaded: String[>..] = []
+                        for operand in operands {
+                            let base = fresh()
+                            let at = fresh()
+                            let value = fresh()
+                            line("\(base) = getelementptr inbounds %SableStringHeader, ptr \(operand), i64 1")
+                            line("\(at) = getelementptr inbounds i8, ptr \(base), i64 \(offset)")
+                            line("\(value) = load i\(width * 8), ptr \(at), align 1")
+                            loaded.append(value)
+                        }
+
+                        let half = fresh()
+                        line("\(half) = icmp eq i\(width * 8) \(loaded[0]), \(loaded[1])")
+                        halves.append(half)
+                    }
+
+                    if halves.count == 1 {
+                        line("\(called) = and i1 \(halves[0]), true")
+                    } else {
+                        line("\(called) = and i1 \(halves[0]), \(halves[1])")
+                    }
+                } else {
+                    line("\(called) = call zeroext i1 @sable_string_equal(ptr \(operands[0]), ptr \(operands[1]))")
+                }
+
                 line("br label %\(decided)")
                 continueAt(decided)
                 line("\(equal) = phi i1 [ true, %\(start) ], [ false, %\(measure) ], [ \(called), %\(bytes) ]")
@@ -1117,7 +1167,7 @@ extension FunctionEmitter {
 
             // Bytes read from a socket into a slice, made the only
             // reference to its run first: none read into an empty one.
-            case "bytes_net_read", "bytes_net_receive", "bytes_net_receive_many" => {
+            case "bytes_net_read", "bytes_net_receive", "bytes_net_receive_many", "bytes_file_read" => {
                 let type = (builtin.operands[0].type as! AddressType).pointee as! SliceType
                 let slice = fresh()
                 let empty = fresh()
@@ -1133,8 +1183,9 @@ extension FunctionEmitter {
                 let first = sliceMutableElement(operands[0], "0", type)
                 let called = builtin.name == "bytes_net_read" ? "sable_net_read_into"
                     : builtin.name == "bytes_net_receive" ? "sable_net_receive_into"
+                    : builtin.name == "bytes_file_read" ? "sable_file_read_into"
                     : "sable_net_receive_many"
-                let slot = builtin.name == "bytes_net_receive_many" ? ", i64 \(operands[2])" : ""
+                let slot = builtin.name == "bytes_net_receive_many" || builtin.name == "bytes_file_read" ? ", i64 \(operands[2])" : ""
                 line("\(read) = call i64 @\(called)(i64 \(operands[1]), ptr \(first), i64 \(count)\(slot))")
                 let from = currentLabel
                 line("br label %\(after)")

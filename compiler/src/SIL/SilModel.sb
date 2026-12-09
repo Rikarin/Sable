@@ -373,6 +373,14 @@ public final class SilModule {
     /// one may be borrowed across any call (BorrowLoads).
     public var constantGlobals: Set<String> = Set<String>()
 
+    /// The globals set up when first reached, not as the program starts
+    /// (SilGen.setUpOnFirstUse): 'sil_global [lazy] @M.x : $T'. Reaching
+    /// one ('global_addr') runs its own initialiser, '$global.init.<name>',
+    /// once, the first time; the entry point sets none of them up, and the
+    /// initialiser hands the runtime its deinit, if it has one, to run as
+    /// the program ends.
+    public var lazyGlobals: Set<String> = Set<String>()
+
     /// The C functions the module calls ('@extern', SYNTAX.md §24), by the
     /// name the module calls each by, with its C symbol and its signature:
     /// 'sil_extern @M.c_abs : $(I32) -> I32 = "abs"'. A call is an ordinary
@@ -474,6 +482,10 @@ public final class SilModule {
     public var asyncLowered: Bool = false
 
     var deinits: Dictionary<SilType, Bool>? = none
+
+    /// The classes a weak or unowned reference anywhere in the module
+    /// refers to, once found ('mayBeHeldWeakly').
+    var weakReferents: ClassType[>..]? = none
 
     public init() { }
 
@@ -682,6 +694,54 @@ public final class SilModule {
         byName[function.name] = function
         function.owningModule = self
         return function
+    }
+
+    /// True when a weak or unowned reference may refer to an object of the
+    /// class: one of the module's fields, slots or values of such a
+    /// reference is to the class, a superclass or a subclass of it. Such an
+    /// object's last release is seen: the reference reads none, or traps.
+    public fn mayBeHeldWeakly(_ classType: ClassType) -> Bool {
+        if weakReferents == none {
+            var found: ClassType[>..] = []
+            for t in types {
+                if let c = t as? ClassType {
+                    for f in c.fields {
+                        SilModule.collectReferent(f.type, &found)
+                    }
+                } else if let s = t as? StructType {
+                    for f in s.fields {
+                        SilModule.collectReferent(f.type, &found)
+                    }
+                }
+            }
+
+            for function in functions {
+                for block in function.blocks {
+                    for instruction in block.instructions {
+                        SilModule.collectReferent(instruction.type, &found)
+                    }
+                }
+            }
+
+            weakReferents = found
+        }
+
+        return weakReferents!.contains(where: { $0.isSubclassOf(classType) || classType.isSubclassOf($0) })
+    }
+
+    /// The class a weak or unowned reference of the type, or the address of
+    /// one, refers to, added to 'found'.
+    static fn collectReferent(_ type: SilType, _ found: inout ClassType[>..]) {
+        var at = type
+        if let pointer = at as? AddressType {
+            at = pointer.pointee
+        }
+
+        if let weakType = at as? WeakStorageType, let referent = weakType.optional.cases[0].payload as? ClassType {
+            found.append(referent)
+        } else if let unownedType = at as? UnownedStorageType {
+            found.append(unownedType.referent)
+        }
     }
 
     /// True when destroying a value of the type may run a 'deinit' — code

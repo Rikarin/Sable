@@ -613,9 +613,26 @@ extension FunctionLowering {
             operandTypes.append(value.type)
         }
 
-        let resolved = SilBuiltins.find(name) ?? SilBuiltins.resolve(name, operandTypes, simd ? declared : none)
+        // An array, inline or not, given where a builtin of one signature
+        // wants a slice ('extension U8[:]' called on a 'U8[>..]'): viewed
+        // whole, as a member of 'Element[:]' is given it (#754). A builtin
+        // resolved from its operands takes the array as it is.
+        let fixed = SilBuiltins.find(name)
+        var passed = borrowed
+        var views: SilValue[>..] = []
+        if let wants = fixed {
+            var i = 0
+            while i < passed.count && i < wants.operands.count {
+                passed[i] = asSliceReceiver(passed[i], wants.operands[i], &views)
+                operandTypes[i] = passed[i].type
+                i += 1
+            }
+        }
+
+        let resolved = fixed ?? SilBuiltins.resolve(name, operandTypes, simd ? declared : none)
         guard agrees(name, resolved, declared, at), let signature = resolved else {
             failed = true
+            endAll(views)
             endAll(borrowed)
             return none
         }
@@ -626,13 +643,14 @@ extension FunctionLowering {
         // check the emitter leaves out.
         var applied: BuiltinInst
         if name == "array_get_in_bounds" {
-            applied = BuiltinInst("array_get", result, borrowed)
+            applied = BuiltinInst("array_get", result, passed)
             applied.inBounds = true
         } else {
-            applied = BuiltinInst(name, result, borrowed)
+            applied = BuiltinInst(name, result, passed)
         }
 
         _ = emit(applied)
+        endAll(views)
         endAll(borrowed)
         return result == SilType.unit ? UnitValue.instance : applied
     }
@@ -654,10 +672,26 @@ extension FunctionLowering {
 
         beginDeferred(borrows)
 
+        // The place of an array, inline or not, where a builtin of one
+        // signature wants a slice's: viewed whole, and put back after it, as
+        // a mutating member of 'Element[:]' is given it (#754). The view is
+        // taken once the other operands are evaluated, as a call's is.
+        let fixed = SilBuiltins.find(name)
+        var viewing: SilValue[>..] = []
+        var target = address
+        if let wants = fixed, wants.operands.count > 0 {
+            guard let viewed = asMutableSliceReceiver(at, address, wants.operands[0], &viewing) else {
+                endAll(borrows)
+                return none
+            }
+
+            target = viewed
+        }
+
         // What the builtin keeps is evaluated owned; it can only be known
         // from the operands, so the consumed positions are the array
         // operations' own: an appended element.
-        var values: SilValue[>..] = [address]
+        var values: SilValue[>..] = [target]
         var held: SilValue[>..] = []
         for i in 1..<operands.count {
             let consumed = name == "array_append" && i == 1
@@ -667,11 +701,19 @@ extension FunctionLowering {
                 return none
             }
 
-            values.append(consumed ? owned(value) : value)
-            if !consumed {
+            if consumed {
+                values.append(owned(value))
+            } else {
                 held.append(value)
+                if let wants = fixed, i < wants.operands.count {
+                    values.append(asSliceReceiver(value, wants.operands[i], &held))
+                } else {
+                    values.append(value)
+                }
             }
         }
+
+        beginAccesses(viewing)
 
         var valueTypes: SilType[>..] = []
         for value in values {
@@ -682,6 +724,7 @@ extension FunctionLowering {
         guard agrees(name, resolved, declared, at), let signature = resolved else {
             failed = true
             endAll(held)
+            endAll(viewing)
             endAll(borrows)
             return none
         }
@@ -697,6 +740,7 @@ extension FunctionLowering {
 
         let applied = emit(BuiltinInst(name, signature.result, values))
         endAll(held)
+        endAll(viewing)
         endAll(borrows)
         return signature.result == SilType.unit ? UnitValue.instance : applied
     }

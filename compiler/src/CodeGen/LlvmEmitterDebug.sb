@@ -77,11 +77,15 @@ extension LlvmEmitter {
 /// - '[T]': '[T]$list', holding '$buffer', a pointer to '[T]$buffer' —
 ///   header, count, capacity, elements; null when empty.
 /// - A class 'C': 'C$ref', holding '$object', a pointer to 'C$object' —
-///   header, then every field, a superclass's first.
+///   header, then every field, a superclass's first. 'C' is the class's
+///   symbol ('Box$of$Int'), under its typedef 'Box<Int>'; in CodeView,
+///   which keeps no typedef of a variable's type, 'Box<Int>$ref'.
 /// - A union 'U': 'U$union' — '$tag', an enumeration of the case names,
 ///   then '$payload', a C union of the cases' payloads.
 /// - 'T?': 'T?$optional', laid out as a union; an optional class reference
-///   is the reference, null for none.
+///   is the reference, null for none: in CodeView 'C?$ref', as the class's
+///   own typedef is not kept there. An optional String is the String, null
+///   for none: in CodeView 'String?$some', holding it as '$some'.
 /// - '(A) -> R': '(A) -> R$closure' — '$function' and the '$context' object.
 /// - 'any P': 'any P$existential' — 'box', the box that holds the value
 ///   ('any$box$of$T'), 'type', the value's metadata, and a witness table
@@ -121,6 +125,10 @@ final class DebugInfo {
     /// The types' nodes, by the types' text; "" for a type with no values.
     var types: Dictionary<String, String> = [:]
 
+    /// Each class's object (classObject), by the class's SIL name: what
+    /// its optional's reference points to too, in CodeView.
+    var objects: Dictionary<String, String> = [:]
+
     /// The types a formatter may look up by name ('keep'), with the names they go by.
     var kept: Dictionary<String, SilType> = [:]
     var unitMade: String? = none
@@ -129,6 +137,13 @@ final class DebugInfo {
     /// Each function's subprogram, by name and variant: its own code and
     /// every copy the inliner made of it share it.
     var subprograms: Dictionary<String, String> = [:]
+
+    /// From a PDB, lldb names a function by its symbol, which says a
+    /// generic instance's type arguments, and shortens names, its own way
+    /// ('sable.Gen.show$of$~M', 'sable.~b.Stack.push$of$~M'): the name as
+    /// Sable writes it ('Gen.show<Int>') of each function whose symbol is
+    /// not 'sable.' and that, by its symbol, kept with the types (metadata).
+    var functionNames: Dictionary<String, String> = [:]
 
     /// The lexical blocks' nodes, by function, variant and scope
     /// ('blockKey'), made as an instruction or a variable is first in one.
@@ -324,11 +339,14 @@ final class DebugInfo {
         // end but not from the start, and lldb steps on through it into the
         // method; a 'finish' from the method returns to line 0, which it
         // steps out of to the caller. (A newer LLVM ends the prologue on the
-        // scope line, where lldb would stop; it needs nothing.)
+        // scope line, where lldb would stop; it needs nothing.) CodeView
+        // has no trampoline, and lldb steps out of a thunk that is one
+        // line-0 row, as from an older LLVM's DWARF: its prologue has a
+        // line too.
         var trampoline = ""
         if let target = function.trampolineTarget {
             trampoline = "targetFuncName: \(DebugInfo.quote(target)), "
-            if LlvmEmitter.thunkPrologueHasALine(NativeBuild.compilerVersion) {
+            if codeView || LlvmEmitter.thunkPrologueHasALine(NativeBuild.compilerVersion) {
                 scopeLine = 1
             }
         }
@@ -339,6 +357,11 @@ final class DebugInfo {
         let display = function.displayName ?? function.name
         let generic = LlvmEmitter.genericName(display)
         let linkage = generic == display ? "" : "linkageName: \(DebugInfo.quote(display)), "
+        let symbol = LlvmEmitter.symbolPrefix + SymbolNames.mangle(function.name + suffix)
+        if codeView && symbol != LlvmEmitter.symbolPrefix + display {
+            functionNames[symbol] = display
+        }
+
         let subroutineNode = subroutine(function.type)
         let unitNode = unit
         let body = "!DISubprogram(name: \(DebugInfo.quote(generic)), \(linkage)scope: \(fileNode), file: \(fileNode), "
@@ -566,7 +589,7 @@ final class DebugInfo {
             let reference = reserve()
             types[key] = reference
             let objectType = classObject(classType)
-            let handle = structure(classType.name + "$ref", 8, [member("$object", pointer(objectType), 8, 0)])
+            let handle = structure((codeView ? DebugInfo.displayName(classType) : classType.name) + "$ref", 8, [member("$object", pointer(objectType), 8, 0)])
             define(reference, "!DIDerivedType(tag: DW_TAG_typedef, name: \(DebugInfo.quote(DebugInfo.displayName(classType))), baseType: \(handle))")
             return reference
         }
@@ -618,6 +641,9 @@ final class DebugInfo {
 
     fn classObject(_ type: ClassType) -> String {
         let objectType = reserve()
+        // Known before its fields are described: one may be an optional of
+        // the class, which points to it.
+        objects[type.description] = objectType
         var members: String[>..] = [member("$header", objectHeader, LlvmEmitter.objectHeaderSize, 0, artificial: true)]
         var end = LlvmEmitter.objectHeaderSize
 
@@ -840,6 +866,19 @@ final class DebugInfo {
     /// union of a tag and a payload.
     fn describeEnum(_ enumType: EnumType) -> String? {
         if LlvmEmitter.isNullable(enumType) {
+            // CodeView keeps no typedef of a variable's type, which would
+            // leave an optional class the class: there it is a reference of
+            // its own, 'C?$ref', that a formatter shows none for when null.
+            // An optional String likewise, 'String?$some'.
+            let payload = enumType.cases[LlvmEmitter.someCase(enumType)].payload!
+            if codeView, let classType = payload as? ClassType, self.type(classType) != none, let objectType = objects[classType.description] {
+                return structure(DebugInfo.displayName(enumType) + "$ref", 8, [member("$object", pointer(objectType), 8, 0)])
+            }
+
+            if codeView, payload == SilType.string {
+                return structure(DebugInfo.displayName(enumType) + "$some", 8, [member("$some", self.type(payload), 8, 0)])
+            }
+
             return typedef(DebugInfo.displayName(enumType), self.type(enumType.cases[LlvmEmitter.someCase(enumType)].payload!))
         }
 
@@ -1130,13 +1169,17 @@ final class DebugInfo {
     /// type, a pointer to it — every class, by its object metadata's name,
     /// and every type with metadata, by that's. A type no variable has is
     /// dropped by 'dsymutil', retained type or not; one a global variable
-    /// has is kept.
+    /// has is kept. In a PDB too, the one place a formatter finds a type by
+    /// its metadata's name; there it also has a member per function whose
+    /// symbol is not its name ('functionNames'), by the symbol, a pointer to
+    /// an empty struct named as Sable writes the function.
     fn metadata() -> String {
         let output = TextBuilder()
         let dwarf = node(codeView ? "!{i32 2, !\"CodeView\", i32 1}" : "!{i32 7, !\"Dwarf Version\", i32 5}")
         let version = node("!{i32 2, !\"Debug Info Version\", i32 3}")
         var allGlobals = globals
-        let holderSize = 8 * (kept.count + 1)
+        let slots = kept.count + functionNames.count + 1
+        let holderSize = 8 * slots
         var holderMembers: String[>..] = [member("$dynamic", pointer(dynamic), 8, 0)]
         var names: String[>..] = []
         for (name, _) in kept {
@@ -1148,6 +1191,16 @@ final class DebugInfo {
             holderMembers.append(member(names[i], pointer(self.type(kept[names[i]]!)), 8, 8 * (i + 1)))
         }
 
+        var symbols: String[>..] = []
+        for (symbol, _) in functionNames {
+            symbols.append(symbol)
+        }
+
+        symbols.sort()
+        for i in 0..<symbols.count {
+            holderMembers.append(member(symbols[i], pointer(structure(functionNames[symbols[i]]!, 0, [])), 8, 8 * (names.count + 1 + i)))
+        }
+
         let holder = structure("$SableTypes", holderSize, holderMembers)
         let unitNode = unit
         let variable = node(
@@ -1156,7 +1209,12 @@ final class DebugInfo {
         )
         let expression = node("!DIGlobalVariableExpression(var: \(variable), expr: !DIExpression())")
         allGlobals.append(expression)
-        output.append("\n@\"sable.debug.types\" = internal constant [\(kept.count + 1) x i64] zeroinitializer, !dbg \(expression)\n")
+        // Kept by the linker: elsewhere 'llvm.used' keeps it, but COFF has
+        // no such mark for a local symbol, and '/OPT:REF' drops the COMDAT
+        // section '-fdata-sections' gives it, leaving it in the PDB at no
+        // address. A section named is not a COMDAT, and is never dropped.
+        let section = codeView ? ", section \".rdata\"" : ""
+        output.append("\n@\"sable.debug.types\" = internal constant [\(slots) x i64] zeroinitializer\(section), !dbg \(expression)\n")
         if gdbScripts {
             // gdb's inline script (SECTION_SCRIPT_ID_PYTHON_TEXT, 4): the
             // line of its name, then its text, then a NUL; one copy in the

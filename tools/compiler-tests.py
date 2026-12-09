@@ -409,8 +409,11 @@ def run_unit(unit, sable, keep):
                 result.failure = "\n".join(filter(None, [result.failure, *problems]))
             return [result]
         try:
+            # A case given no input reads none: not the runner's own, which
+            # may be a pipe left open that a read would wait on (#763).
             completed = subprocess.run(
                 sable + arguments, cwd=cwd, env=env, input=stdin,
+                stdin=subprocess.DEVNULL if stdin is None else None,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
             stdout, stderr, status = completed.stdout, completed.stderr, completed.returncode
         except subprocess.TimeoutExpired:
@@ -1936,7 +1939,7 @@ def check_tiles(out, *_):
 
 
 def again(sable, arguments, cwd, env, data):
-    run = subprocess.run(sable + arguments, cwd=cwd, env=env, input=data,
+    run = subprocess.run(sable + arguments, cwd=cwd, env=env, input=data, stdin=subprocess.DEVNULL if data is None else None,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
     return run.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
 

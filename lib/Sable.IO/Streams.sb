@@ -2,25 +2,31 @@ module Sable.IO
 
 // What reads and writes bytes: a file, memory, a buffer over either, the
 // standard streams; and the async pair, which a TCP stream is. Rust's Read,
-// Write and Seek, .NET's Stream split in three. A read gives the bytes it
-// got as an array of their own, rather than filling one the caller holds:
-// the bytes a read fills would otherwise be in an array another copy of it
-// shares. An async reader can fill a slice too, which the caller has made
-// its own (it is inout), for one that reads a stream through a buffer it
-// keeps, as TLS does its records.
+// Write and Seek, .NET's Stream split in three. A read fills a slice the
+// caller holds, which it has made its own (it is inout), so that a loop
+// reads into one buffer it keeps rather than into an array a read: .NET's
+// Stream.Read(Span<byte>). A read that gives the bytes as an array of their
+// own is made on that.
 
-/// Bytes read in order, as many as are ready up to a count at a time.
+/// Bytes read in order, as many as are ready, into the caller's buffer.
 ///
 /// ```sable
 /// var stream = MemoryStream([1, 2, 3])
-/// assert(try! stream.read(upTo: 2) == [1, 2])
+/// var buffer = U8[>..](repeating: 0, count: 2)
+/// assert(try! stream.read(into: &buffer[0...]) == 2 && buffer == [1, 2])
 /// assert(try! stream.readToEnd() == [3])
-/// assert(try! stream.read(upTo: 2).isEmpty)
+/// assert(try! stream.read(into: &buffer[0...]) == 0)
 /// ```
 public protocol Reader {
-    /// Up to 'count' bytes: some, as soon as any are ready, and none only
-    /// at the end.
-    mutating fn read(upTo count: Int) throws(IoError) -> U8[>..]
+    /// Up to as many bytes as the slice has, read into its start: some, as
+    /// soon as any are ready, how many; none only at the end, or when the
+    /// slice is empty.
+    mutating fn read(into bytes: inout U8[:]) throws(IoError) -> Int
+
+    /// Every byte to the end, as an array of their own. A reader that knows
+    /// how many are left (an archive's entry) has its own, which makes room
+    /// for them at once.
+    mutating fn readToEnd() throws(IoError) -> U8[>..]
 }
 
 /// Bytes written in order, some held back until they are flushed.
@@ -86,48 +92,117 @@ public protocol AsyncWriter {
 }
 
 extension Reader {
+    /// Up to 'count' bytes, as an array of their own: some, as soon as any
+    /// are ready, and none only at the end.
+    ///
+    /// ```sable
+    /// var stream = MemoryStream([1, 2, 3])
+    /// assert(try! stream.read(upTo: 2) == [1, 2])
+    /// assert(try! stream.read(upTo: 2) == [3])
+    /// assert(try! stream.read(upTo: 2).isEmpty)
+    /// ```
+    public mutating fn read(upTo count: Int) throws(IoError) -> U8[>..] {
+        if count <= 0 {
+            return []
+        }
+
+        var bytes = U8[>..](repeating: 0, count: count)
+        let got = try self.read(into: &bytes[0...])
+        bytes.removeLast(count - got)
+        return bytes
+    }
+
+    /// At least 'least' bytes read into the slice's start, as many more as
+    /// are ready up to its count, unless the stream ends first: how many
+    /// (.NET's Stream.ReadAtLeast). Fewer than 'least' only at the end, or
+    /// `.UnexpectedEof` then if 'throwOnEnd'.
+    ///
+    /// ```sable
+    /// var stream = MemoryStream([1, 2, 3])
+    /// var buffer = U8[>..](repeating: 0, count: 4)
+    /// assert(try! stream.readAtLeast(2, into: &buffer[0...]) == 3)
+    /// assert(try! stream.readAtLeast(1, into: &buffer[0...], throwOnEnd: false) == 0)
+    /// ```
+    public mutating fn readAtLeast(_ least: Int, into bytes: inout U8[:], throwOnEnd: Bool = true) throws(IoError) -> Int {
+        precondition(least >= 0 && least <= bytes.count, "at least \(least) of \(bytes.count) bytes")
+        var total = 0
+        while total < least {
+            let got = try self.read(into: &bytes[total...])
+            if got == 0 {
+                if throwOnEnd {
+                    throw IoError.UnexpectedEof
+                }
+
+                return total
+            }
+
+            total += got
+        }
+
+        return total
+    }
+
     /// Every byte to the end.
     public mutating fn readToEnd() throws(IoError) -> U8[>..] {
-        var all: U8[>..] = []
+        return try self.readAll(expecting: 8192)
+    }
+
+    /// Every byte to the end, read into room for 'count' of them, no more
+    /// than a mebibyte at first (a count can be what a header says), doubled
+    /// when it is used up: a reader's `readToEnd()`. Room for exactly as
+    /// many as there are is enough: the read that finds the end goes into
+    /// the last byte's place, which is kept aside.
+    package mutating fn readAll(expecting count: Int) throws(IoError) -> U8[>..] {
+        var all = U8[>..](repeating: 0, count: count.max(other: 1).min(other: 1 << 20))
+        var used = 0
         while true {
-            let bytes = try self.read(upTo: 65536)
-            if bytes.isEmpty {
+            if used == all.count {
+                let last = all[used - 1]
+                if try self.read(into: &all[used - 1..<used]) == 0 {
+                    return all
+                }
+
+                // A byte more: the room doubled, the byte put after the
+                // one kept aside.
+                let more = all[used - 1]
+                all[used - 1] = last
+                all.append(repeating: 0, count: all.count)
+                all[used] = more
+                used += 1
+            }
+
+            let got = try self.read(into: &all[used...])
+            if got == 0 {
+                all.removeLast(all.count - used)
                 return all
             }
 
-            all.append(contentsOf: bytes)
+            used += got
         }
     }
 
     /// Exactly 'count' bytes; `.UnexpectedEof` if the stream ends first.
     public mutating fn readExactly(_ count: Int) throws(IoError) -> U8[>..] {
-        var all: U8[>..] = []
-        while all.count < count {
-            let bytes = try self.read(upTo: count - all.count)
-            if bytes.isEmpty {
-                throw IoError.UnexpectedEof
-            }
-
-            all.append(contentsOf: bytes)
-        }
-
+        var all = U8[>..](repeating: 0, count: count)
+        _ = try self.readAtLeast(count, into: &all[0...])
         return all
     }
 }
 
 /// Every byte of the reader written to the writer, which is flushed: how
-/// many (Rust's io::copy).
+/// many (Rust's io::copy), through one buffer of 64 KiB.
 @discardable
 public fn copy<R: Reader, W: Writer>(from reader: inout R, to writer: inout W) throws(IoError) -> Int {
     var total = 0
+    var buffer = U8[>..](repeating: 0, count: 65536)
     while true {
-        let bytes = try reader.read(upTo: 1 << 20)
-        if bytes.isEmpty {
+        let got = try reader.read(into: &buffer[0...])
+        if got == 0 {
             try writer.flush()
             return total
         }
 
-        try writer.write(bytes)
-        total = total + bytes.count
+        try writer.write(buffer[0..<got])
+        total = total + got
     }
 }

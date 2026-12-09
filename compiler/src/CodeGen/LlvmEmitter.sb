@@ -73,6 +73,10 @@ public final class LlvmEmitter {
     var nextAliasNode: Int = 9100000
 
     var silModule: SilModule? = none
+
+    /// The objects '@immortal' globals hold that are laid out as globals of
+    /// their own, and the globals that are constants so (#761).
+    var staticObjects: StaticObjects = StaticObjects.empty
     var reachable: Set<String>? = none
     var inherited: Set<ClassType>? = none
 
@@ -320,6 +324,7 @@ extension LlvmEmitter {
     fn emitModule(_ silModule: SilModule) -> String {
         AsyncLowering.run(silModule)
         self.silModule = silModule
+        staticObjects = StaticObjects.of(silModule)
 
         // Code compiled once, for a call that opens a Type or polymorphic recursion, may make a generic class's object.
         silModule.unspecialisedGenerics = silModule.functions.contains(where: { $0.isUnspecialised })
@@ -450,13 +455,24 @@ extension LlvmEmitter {
         // Globals: zero until the entry point's start initialises them.
         // Separately compiled, every unit has the globals, and the linker keeps one of each.
         // One C sees ('@export var') is named for C, and visible to it.
+        // One whose value is objects laid out as globals is a constant, their
+        // addresses, from the start (StaticObjects).
+        output.append(staticObjects.declarations())
         for (globalName, globalType) in silModule.globals {
             let exported = isExportedGlobal(globalName)
             let linkage = silModule.unit != none ? exported ? "linkonce_odr" : "linkonce_odr hidden" : exported ? "dso_local" : "internal"
             output.append(globalStorage(globalName))
-            output.append(" = \(linkage) global ")
-            output.append(LlvmEmitter.type(globalType))
-            output.append(" zeroinitializer")
+            if let constant = staticObjects.constants[globalName] {
+                output.append(" = \(linkage) constant ")
+                output.append(LlvmEmitter.type(globalType))
+                output.append(" ")
+                output.append(constant)
+            } else {
+                output.append(" = \(linkage) global ")
+                output.append(LlvmEmitter.type(globalType))
+                output.append(" zeroinitializer")
+            }
+
             output.append(comdat(globalStorage(globalName), linkage))
             output.append(LlvmEmitter.storageAlign(globalType))
             if let variable = debug?.globalVariable(globalName, globalType, local: silModule.unit == none) {
@@ -465,6 +481,12 @@ extension LlvmEmitter {
             }
 
             output.append("\n")
+            // One set up on first use: its token, 0 until a thread starts
+            // its initialiser, 1 once it is set up (sable_global_once).
+            if silModule.lazyGlobals.contains(globalName) {
+                let token = globalToken(globalName)
+                output.append("\(token) = \(linkage) global i64 0\(comdat(token, linkage)), align 8\n")
+            }
         }
 
         output.append(globals.build())
@@ -870,6 +892,8 @@ extension LlvmEmitter {
         declare void @sable_heap_visit(ptr)
         declare void @sable_heap_visit_unowned(ptr)
         declare void @sable_make_immortal(ptr)
+        declare void @sable_global_once(ptr, ptr)
+        declare void @sable_global_at_exit(ptr)
         declare void @sable_array_destroy(ptr)
         declare void @sable_unowned_retain(ptr)
         declare void @sable_unowned_release(ptr)
@@ -894,6 +918,7 @@ extension LlvmEmitter {
         declare i64 @sable_file_error_code()
         declare i64 @sable_file_open(ptr, i64, i64)
         declare ptr @sable_file_read(i64, i64, i64, ptr)
+        declare i64 @sable_file_read_into(i64, ptr, i64, i64)
         declare i64 @sable_file_write(i64, ptr, i64, i64, i64)
         declare i64 @sable_file_seek(i64, i64, i64)
         declare zeroext i1 @sable_file_sync(i64)
@@ -1024,6 +1049,9 @@ extension LlvmEmitter {
         declare ptr @sable_string_from_char(i32)
         declare ptr @sable_string_from_int(i64)
         declare ptr @sable_string_from_f64(double)
+        declare ptr @sable_string_from_int_in(ptr returned, i64)
+        declare ptr @sable_string_from_uint_in(ptr returned, i64)
+        declare ptr @sable_string_from_f64_in(ptr returned, double)
         declare ptr @sable_string_from_bool(i1 zeroext)
         declare zeroext i1 @sable_string_to_int(ptr, ptr)
         declare zeroext i1 @sable_string_to_f64(ptr, i64, i64, ptr)
@@ -1356,6 +1384,9 @@ extension LlvmEmitter {
             // what is returned is the memory the token points to.
             text.append("declare ptr @sable_release_reuse(ptr, i64) nounwind\n")
             text.append("declare nonnull align 8 ptr @sable_alloc_reusing(ptr, ptr, i64) nounwind\n")
+            // Whether that release will keep the memory: a release that
+            // takes fields asks first (FunctionEmitter.takeFields).
+            text.append("declare zeroext i1 @sable_reuse_unique(ptr, i64) nounwind\n")
             // Out of line, the runtime's own: the count added to (atomically,
             // relaxed, for a shared object) and the retains counted (relaxed);
             // the object kept nowhere, nothing freed, no trap, no wait.
@@ -1381,9 +1412,14 @@ extension LlvmEmitter {
             // the memory it is given is what it returns.
             text.append("declare ptr @sable_stack_object(ptr returned, ptr, i64)\n")
             text.append("declare ptr @sable_stack_array(ptr returned, ptr, i64)\n")
-            // arrays.c: a frame array with no header grown out of its room, and the buffer it moved to freed.
-            text.append("declare void @sable_frame_array_grow(ptr nocapture, i64, ptr) cold nounwind\n")
+            // arrays.c: a frame array with no header grown out of its room, into an array of the heap.
+            text.append("declare void @sable_frame_array_grow(ptr nocapture, ptr, ptr, ptr) cold nounwind\n")
             text.append("declare void @sable_frame_array_free(ptr nocapture readonly, i64) nounwind\n")
+            text.append("declare void @sable_frame_array_reserve(ptr nocapture, ptr, ptr, ptr, i64) nounwind\n")
+            text.append("declare void @sable_frame_array_truncate(ptr nocapture, ptr, i64)\n")
+            text.append("declare void @sable_frame_array_append_all(ptr nocapture, ptr, ptr, ptr, ptr nocapture readonly, i64, i64)\n")
+            // objects.c: whether every object is tracked, for the heap's snapshots (SABLE_CHECK_LEAKS).
+            text.append("@sable_heap_tracked = external global i8\n")
             return text.build()
         }
     }
@@ -1525,6 +1561,9 @@ extension LlvmEmitter {
 
     /// A global's storage, as an LLVM value: by its C name when C sees it.
     fn globalStorage(_ name: String) -> String => isExportedGlobal(name) ? "@\"\(silModule!.exports[name]!)\"" : "@" + LlvmEmitter.global("global." + name)
+
+    /// The token of a global set up on first use (SilModule.lazyGlobals).
+    fn globalToken(_ name: String) -> String => "@" + LlvmEmitter.global("global." + name + "$once")
 
     public static var symbolPrefix: String => "sable."
 }

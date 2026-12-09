@@ -176,6 +176,50 @@ fn gRPCWebTrailersAreTheLastFrame() async throws {
     expect(other.trailers!.count == 1 && other.trailers!["x"] == "y")
 }
 
+/// A reader of the bytes given, so many a read: each read's chunk ends
+/// where the one before left off, so a frame's bytes lie across them.
+final class Pieces: AsyncReader {
+    let bytes: U8[>..]
+    let size: Int
+    var at: Int = 0
+
+    init(_ bytes: U8[>..], _ size: Int) {
+        self.bytes = bytes
+        self.size = size
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        let stop = at + size < bytes.count ? at + size : bytes.count
+        let piece = bytes[at..<stop].toArray()
+        at = stop
+        return piece
+    }
+}
+
+@test
+fn framesSplitAcrossChunksAtEveryByteReadAsInOne() async throws {
+    var fields = HttpHeaders()
+    fields.add("grpc-status", "0")
+    var bytes = GrpcFrame.encode([1, 2, 3, 4, 5, 6, 7])
+    bytes.append(contentsOf: GrpcFrame.encode([]))
+    bytes.append(contentsOf: GrpcFrame.encode([9]))
+    bytes.append(contentsOf: GrpcFrame.encodeTrailers(fields))
+    for size in 1...bytes.count {
+        var frames = GrpcFrameReader(Pieces(bytes, size))
+        expect(try await frames.next()! == [1, 2, 3, 4, 5, 6, 7], "size \(size)")
+        expect(try await frames.next()! == [], "size \(size)")
+        expect(try await frames.next()! == [9], "size \(size)")
+        expect(try await frames.next() == none, "size \(size)")
+        expect(frames.trailers!["grpc-status"] == "0", "size \(size)")
+    }
+
+    // A body that ends inside a prefix, or inside a message.
+    for cut in [3, 8] {
+        var frames = GrpcFrameReader(Pieces(bytes[0..<cut].toArray(), 2))
+        _ = await expectThrows(GrpcStatus.self) { _ = try await frames.next() }
+    }
+}
+
 // ---- Name resolution and load balancing ---------------------------------------------
 
 alias Who = GrpcCall<GrpcHealthCheckRequest, GrpcHealthCheckRequest>

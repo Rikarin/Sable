@@ -140,6 +140,11 @@ public final class VersionLoops: SilPass {
         let offsets: BuiltinInst[>..]
         let liveOut: SilValue[>..]
 
+        /// The appends whose room is checked before the loop, and each
+        /// local array they append to with how many of them a turn makes.
+        var appends: BuiltinInst[>..] = []
+        var appended: (slot: AllocStackInst, perTurn: Int)[>..] = []
+
         init(
             _ header: SilBlock,
             _ body: Body,
@@ -490,11 +495,13 @@ public final class VersionLoops: SilPass {
         // check before than it saves, and a call costs more than a comparison.
         // Of such a loop, one whose overflow would be checked after it is versioned all the same, as its copy can
         // vectorise; and one that divides by what it does not change, as its copy checks the divisor once.
-        if accesses.count == 0 {
+        let (appends, appended) = VersionLoops.appendsOf(header, body, dominators)
+        if accesses.count == 0 && appends.isEmpty {
             return none
         }
 
-        if strict && !extended && !VersionLoops.divides(body) {
+        // A loop that appends saves a call and the array's header read again at each append, whatever it checks.
+        if strict && !extended && !VersionLoops.divides(body) && appends.isEmpty {
             let plan = VersionLoops.plan(header, body.set, test.whenTrue, index, { VersionLoops.holds(accesses, $0) })
             var planned = 0
             if let found = plan {
@@ -557,7 +564,76 @@ public final class VersionLoops: SilPass {
             return none
         }
 
-        return Loop(header, body, preheader, test, index, bound, accesses, arrays, offsets, liveOut)
+        let loop = Loop(header, body, preheader, test, index, bound, accesses, arrays, offsets, liveOut)
+        loop.appends = appends
+        loop.appended = appended
+        return loop
+    }
+
+    /// The appends a loop with no loop inside it makes to arrays of trivial
+    /// elements in slots of its function's frame (a local 'var'), each of
+    /// which the loop only appends to: at most one time round for each. An
+    /// append checks its array's room and whether the array alone holds its
+    /// buffer, and calls the runtime to grow or copy it when not; a call,
+    /// which LLVM cannot see through, has it read the array's count and
+    /// write it back at every append ('bytes.append(b)' a hundred times,
+    /// 3.7 cycles each). Where the room is there for every turn left, its
+    /// buffer the array's alone (array_append_room), the copy appends with
+    /// no check and no call, and the count stays in a register.
+    static fn appendsOf(_ header: SilBlock, _ body: Body, _ dominators: Dictionary<SilBlock, Set<SilBlock>>) -> (appends: BuiltinInst[>..], appended: (slot: AllocStackInst, perTurn: Int)[>..]) {
+        var appends: BuiltinInst[>..] = []
+        var appended: (slot: AllocStackInst, perTurn: Int)[>..] = []
+        for block in body.blocks {
+            for successor in block.successors {
+                if successor !== header && body.contains(successor) && dominators[block]!.contains(successor) {
+                    return (appends: [], appended: [])
+                }
+            }
+        }
+
+        for block in body.blocks {
+            for instruction in block.instructions {
+                guard let append = instruction as? BuiltinInst, append.name == "array_append", !append.inBounds, let slot = append.operands[0] as? AllocStackInst,
+                    !VersionLoops.inside(slot, body), let array = (slot.type as? AddressType)?.pointee as? ArrayType, array.element.isTrivial else {
+                    continue
+                }
+
+                if let at = appended.firstIndex(where: { $0.slot === slot }) {
+                    appended[at] = (slot: slot, perTurn: appended[at].perTurn + 1)
+                } else {
+                    appended.append((slot: slot, perTurn: 1))
+                }
+
+                appends.append(append)
+            }
+        }
+
+        // Each array is the first operand of its appends, and no other use in the loop.
+        var kept: BuiltinInst[>..] = []
+        var keptArrays: (slot: AllocStackInst, perTurn: Int)[>..] = []
+        for each in appended {
+            var alone = true
+            for block in body.blocks {
+                for user in block.instructions {
+                    for i in 0..<user.operands.count {
+                        if user.operands[i] === each.slot && (i != 0 || !VersionLoops.holds(appends, user)) {
+                            alone = false
+                        }
+                    }
+                }
+            }
+
+            if alone {
+                keptArrays.append(each)
+                for append in appends {
+                    if append.operands[0] === each.slot {
+                        kept.append(append)
+                    }
+                }
+            }
+        }
+
+        return (appends: kept, appended: keptArrays)
     }
 
     static fn inside(_ value: SilValue, _ body: Body) -> Bool => VersionLoops.insideBlocks(value, body.set)
@@ -1436,7 +1512,7 @@ public final class VersionLoops: SilPass {
             for instruction in original.instructions {
                 let copy = instruction.clone({ $0 }, { b in blocks[b] ?? b })
                 copy.inlinedSite = instruction.inlinedSite
-                if let builtin = copy as? BuiltinInst, VersionLoops.holds(accesses, instruction) {
+                if let builtin = copy as? BuiltinInst, VersionLoops.holds(accesses, instruction) || VersionLoops.holds(loop.appends, instruction) {
                     builtin.inBounds = true
                 }
 
@@ -1599,6 +1675,21 @@ public final class VersionLoops: SilPass {
             }
 
             let fits = add(BuiltinInst("cmp_le_Int", SilType.bool, [limit, count]))
+            ok = add(BuiltinInst("and_Bool", SilType.bool, [ok, fits]))
+        }
+
+        // An array appended to has room for each turn's appends to the
+        // last: 'n - start <= room / perTurn', which no overflow can reach.
+        for each in loop.appended {
+            let room = add(BuiltinInst("array_append_room", SilType.int, [each.slot]))
+            var turns = room
+            if each.perTurn > 1 {
+                let perTurn = add(IntegerLiteralInst(SilType.int, each.perTurn))
+                turns = add(BuiltinInst("div_Int", SilType.int, [room, perTurn]))
+            }
+
+            let trips = add(BuiltinInst("wrapping_sub_Int", SilType.int, [limit, start]))
+            let fits = add(BuiltinInst("cmp_le_Int", SilType.bool, [trips, turns]))
             ok = add(BuiltinInst("and_Bool", SilType.bool, [ok, fits]))
         }
 

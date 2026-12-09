@@ -1239,8 +1239,8 @@ change to the C# that compiler/ and lib/ need: it can when, with it,
 Stages 2 and 3 run without it: stage 1 embeds the checkout's lib/ and
 runtime/, and builds with them.
 
-Stages 2 and 3 are compared byte for byte on Linux and Windows: two
-builds of one program by one compiler are the same bytes there (#686).
+Stages 2 and 3 are compared byte for byte: two builds of one program by
+one compiler are the same bytes (#686).
 What used to differ was the link's record of where and when it ran and of
 the names its inputs had: the link's time, the PDB's GUID and its path,
 which held the linking process's id (`hello.exe.<pid>.pdb`); the name of
@@ -1256,11 +1256,12 @@ runtime is compiled where its source is by its path from there, objects
 are archived by their own names, and a link runs in a directory of its
 own with each input there under a name that is its place among the
 inputs (`NativeBuild.linkIn`), lld-link with `/Brepro`, `/PDBALTPATH`
-and `/PDBSOURCEPATH`. On macOS the debug map still names each object by
-its path in the build cache, which is keyed by the compiler that built
-it, with its time, and the UUID and code signature hash those, so
-`bootstrap.py compare` compares what the loader maps there: every loaded
-section, at its address, outside the load commands and `__LINKEDIT`.
+and `/PDBSOURCEPATH`. On macOS a program with debug information has a
+debug map, which names each object by its path, with its time, and which
+the UUID and code signature hash: its link takes its objects from
+`.<program>.objects` beside it, where they stay for dsymutil and lldb to
+read, under names that are their places among the inputs, and runs with
+`ZERO_AR_DATE`, which writes their times as 0 (lldb checks no time of 0).
 A build with debug information names its source files where they are, for
 a debugger to find: it is the same bytes when built again in the same
 place, and a build without (`--release`) wherever it is built.

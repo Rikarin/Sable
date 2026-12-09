@@ -234,6 +234,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sable-baseline-") as directory:
         scratch = pathlib.Path(directory)
         sable = options.compiler or sable_executable.sable("Release")
+        # A path given relative to this checkout, made whole: the incremental
+        # measures run the compiler from a workspace of their own.
+        if os.sep in sable or "/" in sable:
+            sable = str(pathlib.Path(sable).resolve())
         name = options.name or ("port-release" if options.compiler is None else pathlib.Path(options.compiler).stem)
         tree = pathlib.Path(options.tree).resolve() if options.tree else ROOT
         for needed in ("examples/01-hello.sb", "examples/06-shop.sb", *(f"lib/{m}" for m in MODULES)):

@@ -18,8 +18,15 @@ import Sable.Net.Http
 /// ```
 public struct GrpcFrameReader {
     let source: any AsyncReader
-    var buffer: U8[>..] = []
+
+    // What has been read and not yet taken: the body's chunks as they came,
+    // 'chunk' read from 'at', then those 'later', mostly none. A prefix or a
+    // message across two of them is read across them, not joined into one
+    // first.
+    var chunk: U8[>..] = []
+    var later: U8[>..][>..] = []
     var at: Int = 0
+    var buffered: Int = 0
 
     /// The longest message taken; one longer fails with
     /// `resourceExhausted`.
@@ -45,15 +52,32 @@ public struct GrpcFrameReader {
     /// The next message; none once the body has ended between messages.
     public mutating fn next() async throws(GrpcStatus) -> U8[>..]? {
         if !(try await fill(5)) {
-            if buffer.count == at {
+            if buffered == 0 {
                 return none
             }
 
             throw GrpcStatus(.internalError, "the stream ended inside a message's prefix")
         }
 
-        let flag = buffer[at]
-        let length = Int(buffer[at + 1]) << 24 | Int(buffer[at + 2]) << 16 | Int(buffer[at + 3]) << 8 | Int(buffer[at + 4])
+        var flag: U8 = 0
+        var length = 0
+        if chunk.count - at >= 5 {
+            flag = chunk[at]
+            length = Int(chunk[at + 1]) << 24 | Int(chunk[at + 2]) << 16 | Int(chunk[at + 3]) << 8 | Int(chunk[at + 4])
+        } else {
+            // Across chunks: read where it lies, the chunks not joined.
+            var all: U8[>..][>..] = [chunk]
+            all.append(contentsOf: later)
+            var reader = ByteSequenceReader(ByteSequence(segments: all), endian: .Big)
+            do {
+                try reader.skip(at)
+                flag = try reader.readU8()
+                length = Int(try reader.readU32())
+            } catch {
+                throw GrpcStatus(.internalError, "a message's prefix cannot be read: \(error.description())")
+            }
+        }
+
         if length > maxMessageSize {
             throw GrpcStatus(.resourceExhausted, "a message of \(length) bytes is longer than the \(maxMessageSize) taken")
         }
@@ -62,8 +86,8 @@ public struct GrpcFrameReader {
             throw GrpcStatus(.internalError, "the stream ended inside a message")
         }
 
-        let message = buffer[at + 5..<at + 5 + length].toArray()
-        at += 5 + length
+        take(5)
+        let message = takeMessage(length)
         if flag == 0 {
             lastMessageCompressed = false
             return message
@@ -125,32 +149,71 @@ public struct GrpcFrameReader {
         return fields
     }
 
-    /// At least so many bytes buffered past `at`; false if the body ended
-    /// first.
-    mutating fn fill(_ count: Int) async throws(GrpcStatus) -> Bool {
-        while buffer.count - at < count {
-            if at > 0 && at == buffer.count {
-                buffer = []
-                at = 0
-            }
+    /// So many bytes taken: the chunks they end let go of.
+    mutating fn take(_ count: Int) {
+        at += count
+        buffered -= count
+        while at >= chunk.count && !later.isEmpty {
+            at -= chunk.count
+            chunk = later.remove(at: 0)
+        }
+    }
 
-            var chunk: U8[>..] = []
+    /// A message of so many bytes, taken: a chunk that is the message and
+    /// no more is the message, not copied; one in a chunk is copied out of
+    /// it, and one across chunks gathered from them into one array.
+    mutating fn takeMessage(_ length: Int) -> U8[>..] {
+        if length == 0 {
+            return []
+        }
+
+        var message: U8[>..] = []
+        if at == 0 && chunk.count == length {
+            message = move chunk
+            chunk = later.isEmpty ? [] : later.remove(at: 0)
+            buffered -= length
+            return message
+        }
+
+        if chunk.count - at >= length {
+            message = chunk[at..<at + length].toArray()
+            take(length)
+            return message
+        }
+
+        // Across chunks: each one's part appended in turn, once.
+        message.reserveCapacity(length)
+        while message.count < length {
+            let part = chunk.count - at < length - message.count ? chunk.count - at : length - message.count
+            message.append(contentsOf: chunk[at..<at + part])
+            take(part)
+        }
+
+        return message
+    }
+
+    /// At least so many bytes read and not yet taken; false if the body
+    /// ended first.
+    mutating fn fill(_ count: Int) async throws(GrpcStatus) -> Bool {
+        while buffered < count {
+            var more: U8[>..] = []
             do {
-                chunk = try await source.read(upTo: 65536)
+                more = try await source.read(upTo: 65536)
             } catch {
                 throw GrpcStatus.of(error)
             }
 
-            if chunk.isEmpty {
+            if more.isEmpty {
                 return false
             }
 
-            if at > 0 {
-                buffer = buffer[at...].toArray()
+            buffered += more.count
+            if at == chunk.count && later.isEmpty {
+                chunk = move more
                 at = 0
+            } else {
+                later.append(more)
             }
-
-            buffer.append(contentsOf: chunk)
         }
 
         return true

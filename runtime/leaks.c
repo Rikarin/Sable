@@ -153,6 +153,7 @@ static void set_clear(ObjectSet *set) {
 static void leaks_start(void) {
     const char *leaks = getenv("SABLE_CHECK_LEAKS");
     tracking_all = leaks != NULL && strcmp(leaks, "0") != 0;
+    sable_heap_tracked = tracking_all;
     births_checked = leaks != NULL && strcmp(leaks, "backtraces") == 0;
     tracking = tracking_all;
     checking_shared = getenv("SABLE_CHECK_SHARED") != NULL;
@@ -256,6 +257,7 @@ void sable_runtime_tool(void) {
     spin_lock(&tracked_lock);
     runtime_tool = true;
     tracking_all = false;
+    sable_heap_tracked = false;
     births_checked = false;
     set_clear(&leak_set);
     if (watch_depth == 0) {

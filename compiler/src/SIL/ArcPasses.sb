@@ -1725,11 +1725,14 @@ public final class ForwardCopies: SilPass {
     /// A local's last use, a call's 'consuming' argument: the value is moved
     /// into the call, not copied for it, so that what the callee is given it
     /// holds alone — a buffer it changes in place rather than copying it
-    /// first. Nothing may use the slot between the load and its destroy, in
-    /// the load's block; and the value must hold no object but arrays'
-    /// buffers and strings: one an object holds, the move could free sooner
-    /// than the scope says — under an 'unowned' reference to it, or before
-    /// its deinit was to run.
+    /// first, a node it rebuilds in the same memory (ReuseMemory). The
+    /// slot's value is dead after: destroyed, or overwritten — 'tree =
+    /// bump(tree)', whose store then finds the slot empty (#753). Nothing
+    /// may use the slot between the load and that, in the load's block; and
+    /// the move must not be seen: the value holds no object but arrays'
+    /// buffers and strings, or a class reference that no deinit runs for and
+    /// no weak or unowned reference is to, which the move may free sooner
+    /// than the scope says.
     static fn tryMoveToConsumer(_ function: SilFunction, _ block: SilBlock, _ index: Int, _ load: LoadInst, _ uses: Uses) -> Bool {
         let slot = load.address as! AllocStackInst
         let users = uses.of(load)
@@ -1738,7 +1741,7 @@ public final class ForwardCopies: SilPass {
         }
 
         let call = users[0]
-        if !(call is ApplyInst || call is TryApplyInst) || !Uses.consumes(call, load) || !ForwardCopies.holdsNoObject(load.type) {
+        if !(call is ApplyInst || call is TryApplyInst) || !Uses.consumes(call, load) || !(ForwardCopies.holdsNoObject(load.type) || ForwardCopies.movesUnseen(function, load.type)) {
             return false
         }
 
@@ -1750,6 +1753,18 @@ public final class ForwardCopies: SilPass {
                 block.instructions[index] = taken
                 Uses.replace(function, load, taken)
                 SilEdit.remove(block, destroy)
+                return true
+            }
+
+            // Overwritten: what was there is the call's now, and the store
+            // fills the slot it left empty.
+            if let store = instruction as? StoreInst, store.kind == .Assign, store.address === slot {
+                let taken = SilEdit.placed(LoadInst(slot, .Take), block, load.location)
+                block.instructions[index] = taken
+                Uses.replace(function, load, taken)
+                let initial = StoreInst(store.value, store.address, .Init)
+                initial.intoFresh = store.intoFresh
+                block.instructions[k] = SilEdit.placed(initial, block, store.location)
                 return true
             }
 
@@ -1771,6 +1786,67 @@ public final class ForwardCopies: SilPass {
         }
 
         return false
+    }
+
+    /// Whether moving a value of the type, a class reference or an optional
+    /// one, can free its object sooner unseen: no deinit runs as it goes,
+    /// nor as anything it holds goes, and no weak or unowned reference may
+    /// be to it.
+    static fn movesUnseen(_ function: SilFunction, _ type: SilType) -> Bool {
+        guard let silModule = function.owningModule else {
+            return false
+        }
+
+        guard let referent = ForwardCopies.classHeld(type), !silModule.mayRunDeinit(type) else {
+            return false
+        }
+
+        // Nor to anything it holds, which may go with it: what its fields,
+        // and a subclass's, hold.
+        var reached: ClassType[>..] = [referent]
+        var i = 0
+        while i < reached.count {
+            if silModule.mayBeHeldWeakly(reached[i]) || reached.count > 64 {
+                return false
+            }
+
+            for t in silModule.types {
+                if let subclass = t as? ClassType, subclass.isSubclassOf(reached[i]), !reached.contains(where: { $0 === subclass }) {
+                    reached.append(subclass)
+                }
+            }
+
+            for field in reached[i].fields {
+                guard let held = ForwardCopies.classHeld(field.type) else {
+                    if !ForwardCopies.holdsNoObject(field.type) && !field.type.isTrivial {
+                        return false
+                    }
+
+                    continue
+                }
+
+                if !reached.contains(where: { $0 === held }) {
+                    reached.append(held)
+                }
+            }
+
+            i += 1
+        }
+
+        return true
+    }
+
+    /// The class of a class reference or an optional one.
+    static fn classHeld(_ type: SilType) -> ClassType? {
+        if let classType = type as? ClassType {
+            return classType
+        }
+
+        if SilVerifier.isOptionalClass(type), let optional = type as? EnumType {
+            return optional.cases[0].payload as? ClassType
+        }
+
+        return none
     }
 
     /// Whether a value holds nothing that can be referred to but by it: trivial bits, strings, arrays of such, and aggregates of them.

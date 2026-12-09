@@ -207,6 +207,10 @@ public final class SilInterpreter {
     /// globals to; none for a program of its own.
     public var carried: Session? = none
 
+    /// The deinits of the globals set up on first use, in the order they
+    /// were set up: run as the program ends, the last first.
+    var globalsAtExit: String[>..] = []
+
     var stateMade: Session? = none
 
     var state: Session {
@@ -229,9 +233,15 @@ public final class SilInterpreter {
     public let errorOutput: TextBuilder = TextBuilder()
 
     /// Standard input, for 'Runtime.readLine' and reads of handle 0: the
-    /// C#'s TextReader is the text, read from 'inputAt' on.
+    /// text, read from 'inputAt' on.
     public var input: String = ""
     var inputAt: Int = 0
+
+    /// Where standard input comes from when the program first reads it,
+    /// in place of 'input': the process's own, read to its end only then,
+    /// so that a program that reads none runs whatever its input is — a
+    /// pipe left open included.
+    public var readInput: (() -> String)? = none
 
     /// The program's arguments, after its own name.
     public var arguments: String[>..] = []
@@ -1870,6 +1880,12 @@ extension SilInterpreter {
 
         try release(target.type.result, result, 0)
 
+        // The globals set up on first use that hold what is released, the
+        // last set up first, as the runtime destroys them.
+        while !globalsAtExit.isEmpty {
+            _ = try call(silModule.find(globalsAtExit.removeLast())!, [], 0)
+        }
+
         // The hook let go of as the program ends, as the runtime does before
         // it counts what is left.
         if let hook = trapHook {
@@ -2374,8 +2390,9 @@ extension SilInterpreter {
                 state.globals[global.global] = globalSlot
             }
 
-            // A session's global is set up as it is first reached.
-            if carried != none && state.initialised.insert(global.global), let setUp = silModule.find(SilGen.globalInitPrefix + global.global) {
+            // A session's global is set up as it is first reached, and so
+            // is one set up on first use (SilModule.lazyGlobals).
+            if (carried != none || silModule.lazyGlobals.contains(global.global)) && state.initialised.insert(global.global), let setUp = silModule.find(SilGen.globalInitPrefix + global.global) {
                 _ = try call(setUp, [], depth + 1)
             }
 
@@ -3867,6 +3884,10 @@ extension SilInterpreter {
                 return 0
             }
 
+            // No room is said to be there: the loop VersionLoops checks it
+            // for runs as written, which appends as any append does.
+            case "array_append_room" => return 0
+
             case "array_reserve" => {
                 let minimum = SilInterpreter.integer(operands[1])
                 if minimum > 0 {
@@ -4035,6 +4056,10 @@ extension SilInterpreter {
             return try netIntoSlice(builtin, operands)
         }
 
+        if name == "bytes_file_read" {
+            return try fileIntoSlice(builtin, operands)
+        }
+
         if name.hasPrefix("net_") {
             return try net(name, operands)
         }
@@ -4079,6 +4104,12 @@ extension SilInterpreter {
             }
 
             return true
+        }
+
+        // Run as the program ends, the last first (runHere).
+        if name == SilBuiltins.globalAtExit {
+            globalsAtExit.append(operands[0]! as! String)
+            return none
         }
 
         if name.hasPrefix("class_is:") {

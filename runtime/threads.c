@@ -173,6 +173,78 @@ static inline SableThread *current_thread(void) {
     return thread != NULL ? thread : make_thread();
 }
 
+// ---- Globals set up on first use ------------------------------------------------
+
+// A library's global with an initialiser is set up the first time code
+// reaches it, not as the program starts (SilGen.setUpOnFirstUse): compiled
+// code reads the global's token, and calls here unless it is 1, set up. The
+// token is 0 until a thread starts the initialiser, then that thread's state
+// until it is done: another thread that reaches the global meanwhile waits,
+// and the thread itself, reaching it again from its own initialiser, is a
+// cycle, which traps rather than waits for ever.
+__attribute__((noinline)) void sable_global_once(int64_t *token, void (*initialiser)(void)) {
+    int64_t self = (int64_t)(intptr_t)current_thread();
+    int64_t seen = 0;
+    if (__atomic_compare_exchange_n(token, &seen, self, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
+        initialiser();
+        __atomic_store_n(token, 1, __ATOMIC_RELEASE);
+        return;
+    }
+
+    if (seen == self) {
+        sable_trap("a global's initial value needs the global itself");
+    }
+
+    int spins = 0;
+    while (__atomic_load_n(token, __ATOMIC_ACQUIRE) != 1) {
+        if (++spins > 64) {
+            thread_yield();
+            spins = 0;
+        } else {
+            spin_pause();
+        }
+    }
+}
+
+// The deinits of the globals set up on first use that hold what is
+// released, in the order they were set up: run as the program ends, the
+// last first, before the leak check counts what is left (objects.c).
+static SpinLock global_deinits_lock;
+static void (**global_deinits)(void);
+static int64_t global_deinit_count, global_deinit_room;
+
+void sable_global_at_exit(void (*deinit)(void)) {
+    spin_lock(&global_deinits_lock);
+    if (global_deinit_count == global_deinit_room) {
+        int64_t room = global_deinit_room == 0 ? 16 : global_deinit_room * 2;
+        void (**grown)(void) = realloc(global_deinits, (size_t)room * sizeof *grown);
+        if (grown == NULL) {
+            spin_unlock(&global_deinits_lock);
+            sable_trap("out of memory");
+        }
+
+        global_deinits = grown;
+        global_deinit_room = room;
+    }
+
+    global_deinits[global_deinit_count++] = deinit;
+    spin_unlock(&global_deinits_lock);
+}
+
+static void run_global_deinits(void) {
+    for (;;) {
+        spin_lock(&global_deinits_lock);
+        if (global_deinit_count == 0) {
+            spin_unlock(&global_deinits_lock);
+            return;
+        }
+
+        void (*deinit)(void) = global_deinits[--global_deinit_count];
+        spin_unlock(&global_deinits_lock);
+        deinit();
+    }
+}
+
 // A count only its thread changes, read by another as the program ends.
 static inline void thread_count(int64_t *count, int64_t by) {
     __atomic_store_n(count, *count + by, __ATOMIC_RELAXED);

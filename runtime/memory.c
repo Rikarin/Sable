@@ -865,6 +865,24 @@ void sable_release_last(void *pointer) {
 
 // ---- Reuse ---------------------------------------------------------------
 
+// Whether 'sable_release_reuse' of the object, for an allocation of 'size'
+// bytes, will keep its memory: the release is its last, of an object only
+// this thread reaches that nothing holds weakly or unowned. Compiled code
+// asks before a release that takes fields (Perceus's drop specialisation):
+// where it will, the fields copied out are emptied rather than retained,
+// and released with nothing. Reads only; what it answers holds as long as
+// nothing but this thread's code runs, and the release is right either way.
+bool sable_reuse_unique(void *pointer, int64_t size) {
+    SableObject *object = pointer;
+    if (object == NULL) {
+        return false;
+    }
+
+    unsigned class = small_class(size);
+    return class != 0 && object_flags(object) == class << SABLE_CLASS_SHIFT && object->strong == 1 && this_thread_get() != NULL
+        && release_nesting < RELEASE_NESTING && object->type != &sable_lent_array_metadata;
+}
+
 // Compiled code's 'destroy_value [reuse]' (ReuseMemory, docs/04 §3.7): a
 // release followed in its block by the allocation of an object of 'size'
 // bytes. An object of the same size class that this is the last release of,

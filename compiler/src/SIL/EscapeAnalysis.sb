@@ -140,6 +140,15 @@ public final class PromoteToStack: SilPass {
                         literal.rename("array_literal_stack")
                         promoted.append((made: literal as SilInstruction, holders: found.holders))
                     }
+                } else if let text = instruction as? BuiltinInst, PromoteToStack.numberText(text) {
+                    // A number's text: never longer than the room the frame
+                    // gives it (SilBuiltins.textFitsFrame), so written there
+                    // where nothing keeps it past the function.
+                    let found = PromoteToStack.promotable(text, inLoop, uses, summaries, function, &dominators)
+                    if found.promotable {
+                        text.rename(SilBuiltins.textInFramePrefix + text.operands[0].type.description)
+                        promoted.append((made: text as SilInstruction, holders: found.holders))
+                    }
                 }
             }
         }
@@ -472,6 +481,15 @@ public final class PromoteToStack: SilPass {
         }
 
         return "passed to a closure or a requirement's witness"
+    }
+
+    /// Whether a builtin makes the text of a number whose text fits the frame: 'string_from_Int', 'string_from_U8'…
+    static fn numberText(_ builtin: BuiltinInst) -> Bool {
+        if builtin.operands.count != 1 || !SilBuiltins.textFitsFrame(builtin.operands[0].type) {
+            return false
+        }
+
+        return builtin.name == "string_from_" + builtin.operands[0].type.description
     }
 
     /// Whether an empty array stored in a slot is then filled there: appended to or given room.
@@ -1402,32 +1420,28 @@ public final class PromoteToStack: SilPass {
         }
     }
 
-    /// Whether an array literal is changed in a slot it is stored in —
-    /// written, addressed or appended to — with every append outside a
-    /// loop, so that the appends are counted and room is left for them
-    /// (StackHeaders.room): made in the frame, it changes there with no copy
-    /// to the heap.
+    /// Whether an array literal is changed in a slot it is stored in:
+    /// written, addressed or appended to. Made in the frame, it changes
+    /// there with no copy to the heap: appended to a counted number of times,
+    /// with room left for them (StackHeaders.room); appended to in a loop, as
+    /// an empty array filled there is, with room for a few more and its
+    /// elements moved to the heap once they outgrow it (StackHeaders.grownRoom,
+    /// #752). Kept a constant of the program, its first change would copy it
+    /// to the heap, header and elements.
     static fn changedInPlace(_ literal: BuiltinInst, _ uses: Uses) -> Bool {
-        var changed = false
         for user in uses.of(literal) {
             guard let store = user as? StoreInst, let slot = store.address as? AllocStackInst, store.value === literal else {
                 continue
             }
 
             for use in uses.of(slot) {
-                guard let change = use as? BuiltinInst, PromoteToStack.changes(change.name), change.operands[0] === slot else {
-                    continue
+                if let change = use as? BuiltinInst, PromoteToStack.changes(change.name), change.operands[0] === slot {
+                    return true
                 }
-
-                if change.name == "array_append" && PromoteToStack.inLoop(change.block!) {
-                    return false
-                }
-
-                changed = true
             }
         }
 
-        return changed
+        return false
     }
 
     /// The builtins that change an array in the slot they are given.

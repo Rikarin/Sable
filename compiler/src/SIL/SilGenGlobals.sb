@@ -50,13 +50,33 @@ extension SilGen {
                     continue
                 }
 
-                if !all && !ownsOrWhole(tree) {
+                // One set up on first use is set up by its own unit: another,
+                // the one the program starts in too, makes its storage only
+                // where its code names it.
+                if (!all || setUpOnFirstUse(field)) && !ownsOrWhole(tree) {
+                    _ = otherGlobals.insert(field)
+                    continue
+                }
+
+                // Compile-time evaluation sets up no global of a file of the
+                // standard library it does not check: none it computes reads
+                // one, and one it names is declared then.
+                if evaluation != none && !field.isConstant && isUnchecked(tree) && CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)) {
                     _ = otherGlobals.insert(field)
                     continue
                 }
 
                 if let name = declareGlobal(field) {
-                    globalFields.append((field: field, name: name, model: bodyModel(model, field.declarations[0])))
+                    if silModule.lazyGlobals.contains(name) {
+                        if !patch {
+                            firstUseGlobals.append((field: field, name: name, model: bodyModel(model, field.declarations[0])))
+                        }
+                    } else {
+                        // A library's constant whose value is written needs
+                        // no syntax of its own, nor its file read.
+                        let held = isGivenConstant(field) ? model : bodyModel(model, field.declarations[0])
+                        globalFields.append((field: field, name: name, model: held))
+                    }
                 }
             }
         }
@@ -91,6 +111,10 @@ extension SilGen {
         let name = "\(owner).\(field.name)"
         globalsByField[field] = (name: name, type: type)
         silModule.globals.append((name: name, type: type))
+        if setUpOnFirstUse(field) {
+            _ = silModule.lazyGlobals.insert(name)
+        }
+
         if !field.isMutable && !field.isLazy && field.exportName == none {
             _ = silModule.constantGlobals.insert(name)
         }
@@ -204,6 +228,104 @@ extension SilGen {
         }
     }
 
+    /// Whether a global is set up the first time code reaches it, as
+    /// Swift's are, rather than as the program starts: one with an initial
+    /// value to compute of the standard library's, or, where units are
+    /// lowered apart, of a package other than the one the program starts in
+    /// (SilModule.lazyGlobals). Only the unit whose file declares it lowers
+    /// its initialiser, so a program built against the library's interface
+    /// reads no file of the library for it, and one that never reaches it
+    /// runs none of it. A dependency's unit comes from the cache, and the
+    /// unit that sets up the program's globals cannot read the bodies their
+    /// order would need of it (#769); the program's own units it reads as
+    /// written (#522). Every unit decides the same from the declaration and
+    /// the entry point's package, which a dependency's never is.
+    fn setUpOnFirstUse(_ field: FieldSymbol) -> Bool {
+        if lazyGlobals || evaluation != none || !field.hasInitializer || field.isConstant || field.exportName != none {
+            return false
+        }
+
+        return SilGen.isStandardLibraryMember(field) || ofAnotherPackage(field)
+    }
+
+    /// Whether the symbol is declared in a module of the standard library,
+    /// found without its file: through what contains it, or, in an
+    /// extension, the module that declares it.
+    static fn isStandardLibraryMember(_ symbol: Symbol) -> Bool {
+        var at: Symbol? = symbol
+        while let here = at {
+            if let declared = here as? ExtensionSymbol, let declaring = declared.declaringModule {
+                return CoreLibrary.isStandardLibrary(declaring.name)
+            }
+
+            if let declaring = here as? ModuleSymbol {
+                return CoreLibrary.isStandardLibrary(declaring.name)
+            }
+
+            at = here.containingSymbol
+        }
+
+        return false
+    }
+
+    /// Whether units are lowered apart and a global is a package's other
+    /// than the one the program starts in (setUpOnFirstUse).
+    fn ofAnotherPackage(_ field: FieldSymbol) -> Bool {
+        guard unit != none, !field.declarations.isEmpty, let tree = compilation.treeOf(field.declarations[0]), let owner = tree.packageName else {
+            return false
+        }
+
+        return owner != entryPackage
+    }
+
+    /// The initialiser of each global set up on first use whose file this
+    /// lowering owns: '$global.init.<name>', which stores its initial value
+    /// the first time the global is reached (sable_global_once). One that
+    /// holds what is released has a deinit too, '$global.deinit.<name>',
+    /// which the initialiser hands the runtime to run as the program ends
+    /// (sable_global_at_exit), the last set up first.
+    fn lowerFirstUseInitialisers() {
+        let unitType = FunctionType([], SilType.unit)
+        for global in firstUseGlobals {
+            guard let initial = global.model.getFieldInitializer(global.field), let container = global.field.containingSymbol,
+                let declared = globalsByField[global.field] else {
+                continue
+            }
+
+            let target = BoundFieldAccess(initial.syntax, none, global.field)
+            let assignment = BoundExpressionStatement(initial.syntax, BoundAssignment(initial.syntax, target, initial))
+            let own = SilFunction(SilGen.globalInitPrefix + global.name, unitType)
+            FunctionLowering(self, FunctionSymbol.synthesized(SilGen.globalInitPrefix + global.name, container), own, textOf(global.model.tree), TypeSubstitution.empty)
+                .lower(BoundBlock(initial.syntax, [], [assignment]))
+            own.removeUnreachableBlocks()
+            makeImmortal(own, [global.field])
+            var made: SilFunction[>..] = [own]
+            if !declared.type.isTrivial && !global.field.isImmortal {
+                let teardown = SilFunction(SilGen.globalDeinitPrefix + global.name, unitType)
+                let entry = teardown.addBlock()
+                _ = entry.append(DestroyAddrInst(entry.append(GlobalAddrInst(declared.name, declared.type))))
+                _ = entry.append(ReturnInst(none))
+                made.append(teardown)
+                for block in own.blocks {
+                    guard let returned = block.instructions.last as? ReturnInst else {
+                        continue
+                    }
+
+                    _ = block.instructions.removeLast()
+                    _ = block.append(BuiltinInst(SilBuiltins.globalAtExit, SilType.unit, [block.append(FunctionRefInst(teardown.name, unitType))]))
+                    _ = block.append(returned)
+                }
+            }
+
+            for function in made {
+                _ = silModule.add(function)
+                if let info = silModule.unit {
+                    _ = info.owned.insert(function.name)
+                }
+            }
+        }
+    }
+
     public fn globalOf(_ field: FieldSymbol) -> (name: String, type: SilType)? {
         if globalsByField[field] == none && otherGlobals.remove(field) {
             _ = declareGlobal(field)
@@ -238,10 +360,24 @@ extension SilGen {
 
         let ordered = orderGlobals()
 
+        // Where the initialiser is said to be: the first global's
+        // declaration, or the entry point's for a library's constant whose
+        // value is written, whose file need not be read.
+        var syntax = initFor.declarations.first ?? compilation.syntaxTrees[0].root
+        if !isGivenConstant(globalFields[0].field) {
+            syntax = globalFields[0].field.declarations[0]
+        }
+
         // Lowered in the entry point's context: a function of no parameters.
         let unit = FunctionType([], SilType.unit)
         var statements: BoundStatement[>..] = []
         for global in ordered {
+            if isGivenConstant(global.field) {
+                let target = BoundFieldAccess(syntax, none, global.field)
+                statements.append(BoundExpressionStatement(syntax, BoundAssignment(syntax, target, target)))
+                continue
+            }
+
             if var initial = global.model.getFieldInitializer(global.field) {
                 let target = BoundFieldAccess(initial.syntax, none, global.field)
                 // A constant, computed already, reads as what it came to.
@@ -274,7 +410,6 @@ extension SilGen {
         }
 
         let source = textOf(globalFields[0].model.tree)
-        let syntax = globalFields[0].field.declarations[0]
         let initFunction = SilFunction(SilGen.globalsInit, unit)
         writingGlobals = true
         FunctionLowering(self, initFor, initFunction, source, TypeSubstitution.empty).lower(BoundBlock(syntax, [], statements))

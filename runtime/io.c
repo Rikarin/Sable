@@ -468,6 +468,28 @@ SableArray *sable_file_read(int64_t file, int64_t most, int64_t offset, const Sa
     return bytes;
 }
 
+// Up to 'most' bytes read into 'into', from the position (offset < 0) or
+// the offset: how many, 0 at the end, -1 on failure (bytes_file_read).
+int64_t sable_file_read_into(int64_t file, char *into, int64_t most, int64_t offset) {
+    FileError *error = file_error_cleared();
+    if (most <= 0) {
+        return 0;
+    }
+
+    int64_t got;
+    if (offset < 0 && is_standard(file, 0)) {
+        got = (int64_t)fread(into, 1, (size_t)most, stdin);
+        if (got == 0 && ferror(stdin)) {
+            error->kind = FILE_ERROR_OTHER;
+            got = -1;
+        }
+    } else {
+        got = file_read(file, into, most, offset, error);
+    }
+
+    return got < 0 ? -1 : got;
+}
+
 // Some of the slice's bytes written at the position (offset < 0) or the
 // offset: how many, or -1.
 int64_t sable_file_write(int64_t file, const SableArray *buffer, int64_t start, int64_t count, int64_t offset) {

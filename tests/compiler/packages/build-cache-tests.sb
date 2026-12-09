@@ -252,6 +252,62 @@ extension Int {
 }
 
 fn main() { print(2.twice()) }
+//=== a-warm-build-parses-no-file-of-the-standard-library-whatever-it-imports
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// A program importing Sable.Crypto, whose globals' initial values and
+// constants are computed, reads none of the library's source either: a
+// global of the standard library is set up the first time code reaches it,
+// by an initialiser its own unit compiled, and the unit the program starts
+// in neither sets it up nor destroys it; a constant's value is read from
+// the library's symbols, not computed again (#755). Both programs reach a
+// global, the cipher's thread-local key; the second, with the leak check
+// on, destroys it as it ends. (A generic of the library's the program
+// specialises is still lowered from its source.)
+cd first
+sable build | -
+$ target/dev/app
+cd second
+sable build --timings | grep library files parsed\s+0$
+env SABLE_CHECK_LEAKS=1
+$ target/dev/app
+//--- first/sable.toml
+[package]
+name = "app"
+version = "0.1.0"
+//--- first/src/main.sb
+module App
+
+import Sable.Crypto
+
+fn main() {
+    let key: U8[>..] = [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]
+    let nonce: U8[>..] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+    let cipher = try! ChaCha20Poly1305(key: SymmetricKey(key))
+    var text: U8[>..] = [97, 98, 99]
+    var tag: U8[>..] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    try! cipher.seal(inPlace: &text[0..<3], nonce: nonce, associatedData: [], tag: &tag[0..<16])
+    print(Int(text[0]))
+}
+//--- second/sable.toml
+[package]
+name = "app"
+version = "0.1.0"
+//--- second/src/main.sb
+module App
+
+import Sable.Crypto
+
+fn main() {
+    let key: U8[>..] = [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]
+    let nonce: U8[>..] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+    let cipher = try! ChaCha20Poly1305(key: SymmetricKey(key))
+    var text: U8[>..] = [97, 98, 99]
+    var tag: U8[>..] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    try! cipher.seal(inPlace: &text[0..<3], nonce: nonce, associatedData: [], tag: &tag[0..<16])
+    print(Int(text[0]) * 256 + Int(tag[0]))
+}
 //=== a-warm-build-parses-no-file-of-a-kept-dependency
 //@ steps
 //@ env: SABLE_HOME={case}/home
@@ -494,4 +550,137 @@ public fn region(_ x: Int = 20) -> Int {
 
 public fn other() -> Int {
     return 0
+}
+//=== a-warm-build-sets-up-the-librarys-globals-before-a-programs-global-reads-them
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1800
+// A program's global whose initial value calls the library finds the
+// library's globals set up, in a warm build as in a cold one (#767): the
+// second project reuses the library's unit, whose bodies the entry unit
+// once could not read, and set up Sable.Crypto's curve identifiers before
+// Sable.Serialize.Asn1's 'maximumArcs', which read 0. The library's globals
+// are set up when code first reaches them (#755), so no order is needed.
+cd first
+sable build | -
+$ target/dev/first
+cd second
+sable build | -
+$ target/dev/second
+//--- first/sable.toml
+[package]
+name = "first"
+version = "0.1.0"
+//--- first/src/main.sb
+module App
+
+import Sable.Crypto
+
+let key: EcdsaPrivateKey<P256> = EcdsaPrivateKey<P256>.generate()
+
+@main
+fn main() {
+    print("first: \(key.publicKey == key.publicKey)")
+}
+//--- second/sable.toml
+[package]
+name = "second"
+version = "0.1.0"
+//--- second/src/main.sb
+module App
+
+import Sable.Crypto
+
+let key: EcdsaPrivateKey<P256> = EcdsaPrivateKey<P256>.generate()
+
+@main
+fn main() {
+    print("second: \(key.publicKey == key.publicKey)")
+}
+//=== a-warm-build-sets-up-a-packages-globals-before-another-packages-global-reads-them
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// A package's global whose initial value calls into another package reads
+// that package's global set up, in a warm build as in a cold one (#769):
+// the second project takes both packages' units from the cache, whose
+// bodies its entry unit could not read to order the globals, and set
+// 'User.doubled' up before 'Base.limit', reading 0. A global of a package
+// other than the program's is set up when code first reaches it.
+cd published/base-1.0.0
+sable publish --allow-dirty --no-verify | -
+cd published/user-1.0.0
+sable publish --allow-dirty --no-verify | -
+cd first
+sable build | -
+$ target/dev/first
+cd second
+sable build | -
+$ target/dev/second
+//--- published/base-1.0.0/sable.toml
+[package]
+name = "base"
+version = "1.0.0"
+[dependencies]
+//--- published/base-1.0.0/src/lib.sb
+module Base
+
+fn computeLimit() -> Int {
+    var total = 0
+    for i in 0..<16 {
+        total += i
+    }
+    return total
+}
+
+public let limit: Int = computeLimit()
+//--- published/user-1.0.0/sable.toml
+[package]
+name = "user"
+version = "1.0.0"
+[dependencies]
+base = "1"
+//--- published/user-1.0.0/src/lib.sb
+module User
+
+import Base
+
+fn twice() -> Int {
+    return limit * 2
+}
+
+public let doubled: Int = twice()
+//--- first/sable.toml
+[package]
+name = "first"
+version = "0.1.0"
+[dependencies]
+user = "1"
+base = "1"
+//--- first/src/main.sb
+module App
+
+import User
+import Base
+
+@main
+fn main() {
+    print("first: \(doubled) \(limit)")
+}
+//--- second/sable.toml
+[package]
+name = "second"
+version = "0.1.0"
+[dependencies]
+user = "1"
+base = "1"
+//--- second/src/main.sb
+module App
+
+import User
+import Base
+
+@main
+fn main() {
+    print("second: \(doubled) \(limit)")
 }

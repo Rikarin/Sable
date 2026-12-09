@@ -760,6 +760,11 @@ static bool tracking, checking_shared;
 // a plugin's types are, once one is loaded (plugins.c), and those made
 // while a watch of the heap is open.
 static bool tracking_all;
+// The same, read by compiled code: a frame array with no header that holds
+// counted elements (StackHeaders.findArrays) is given no room in the frame
+// then, so that its first append makes it an array of the heap, which the
+// heap's snapshots see holding them.
+bool sable_heap_tracked;
 // Whether the program is a tool whose own objects SABLE_CHECK_LEAKS and
 // SABLE_STATS do not ask about (sable_runtime_tool, leaks.c).
 static bool runtime_tool;
@@ -832,6 +837,7 @@ static int64_t slabs_held, slabs_most, slabs_returned;
 // says how many: tests run every program this way. With SABLE_STATS set, it
 // says what ARC did. Run as the program exits (platform.h).
 SABLE_AT_EXIT(sable_report) {
+    run_global_deinits();
     while (exit_hook_count > 0) {
         exit_hooks[--exit_hook_count].hook();
     }

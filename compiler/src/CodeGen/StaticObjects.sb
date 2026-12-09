@@ -1,0 +1,356 @@
+module Compiler.CodeGen
+
+import Compiler.SIL
+import Sable.Collections
+
+/// The objects an '@immortal' global holds that are laid out in memory of
+/// their own, as globals, rather than allocated as the program starts
+/// (#761): the global then holds their addresses from the first, an LLVM
+/// constant, so that a read of it folds and a field of one of its objects
+/// is one load from a known address.
+///
+/// Found in the globals' initialiser of a whole program: a global made
+/// immortal there, stored once and nowhere else, whose value is objects
+/// made in that function, once each (no block of theirs in a loop), or a
+/// struct of such, field by field. Such an object is still made there,
+/// at the same point: 'sable_stack_object' sets its header in its memory
+/// (counted as born, never freed), its '$initialize' fills its fields, and
+/// 'make_immortal' then makes it immortal as any other, one of the
+/// immortals, whose fields are shared as threads begin and which the leak
+/// walk starts from. Only the store to the global goes: its value is the
+/// global's from the start. The SIL is unchanged, so the interpreter runs
+/// it as before.
+final class StaticObjects {
+    /// Each object so laid out, and the name of its memory.
+    var objects: Dictionary<AllocRefInst, String> = [:]
+
+    /// Each global whose value is constant so, and its constant.
+    var constants: Dictionary<String, String> = [:]
+
+    /// The stores to those globals, which are not emitted.
+    var stores: Set<StoreInst> = Set<StoreInst>()
+
+    static var empty: StaticObjects => StaticObjects()
+
+    static fn of(_ silModule: SilModule) -> StaticObjects {
+        let found = StaticObjects()
+        if silModule.unit != none || silModule.isLibrary || silModule.hotPatch || silModule.hotManifest != none || silModule.pluginUnit != none {
+            return found
+        }
+
+        guard let initializer = silModule.find(SilGen.globalsInit) else {
+            return found
+        }
+
+        found.find(initializer, silModule)
+        return found
+    }
+
+    fn find(_ initializer: SilFunction, _ silModule: SilModule) {
+        // The globals made immortal where the initialiser returns.
+        var immortal: String[>..] = []
+        for block in initializer.blocks {
+            for instruction in block.instructions {
+                if let builtin = instruction as? BuiltinInst, builtin.name == "make_immortal", builtin.operands.count == 1,
+                    let borrowed = builtin.operands[0] as? LoadBorrowInst, let global = borrowed.address as? GlobalAddrInst {
+                    immortal.append(global.global)
+                }
+            }
+        }
+
+        if immortal.isEmpty {
+            return
+        }
+
+        let shapes = Shapes(initializer)
+        for global in immortal {
+            if constants[global] != none || !silModule.constantGlobals.contains(global) || silModule.exports[global] != none {
+                continue
+            }
+
+            guard let store = shapes.onlyStore(global), let shape = shapes.shape(store.value, claimed: objects) else {
+                continue
+            }
+
+            var made: AllocRefInst[>..] = []
+            StaticObjects.objectsOf(shape, &made)
+            if made.isEmpty {
+                continue
+            }
+
+            for (i, object) in made.enumerated() {
+                objects[object] = "@" + LlvmEmitter.global("static.\(global).\(i)")
+            }
+
+            constants[global] = constantOf(shape)
+            _ = stores.insert(store)
+        }
+    }
+
+    static fn objectsOf(_ shape: Shape, _ made: inout AllocRefInst[>..]) {
+        match shape {
+            case .Object(let object) => {
+                if !made.contains(where: { $0 === object }) {
+                    made.append(object)
+                }
+            }
+            case .Fields(_, let parts) => {
+                for part in parts {
+                    StaticObjects.objectsOf(part, &made)
+                }
+            }
+        }
+    }
+
+    fn constantOf(_ shape: Shape) -> String {
+        match shape {
+            case .Object(let object) => return objects[object]!
+            case .Fields(let type, let parts) => {
+                var written: String[>..] = []
+                for i in 0..<parts.count {
+                    written.append("\(LlvmEmitter.partType(type.fields[i].type)) \(constantOf(parts[i]))")
+                }
+
+                return "{ \(written.joined(separator: ", ")) }"
+            }
+        }
+    }
+
+    /// The memory of each object so laid out, as LLVM globals: zero, as the
+    /// heap's blocks are aligned.
+    fn declarations() -> String {
+        var text = ""
+        var named: (name: String, object: AllocRefInst)[>..] = []
+        for (object, name) in objects {
+            named.append((name: name, object: object))
+        }
+
+        named.sort(by: { $0.name < $1.name })
+        for entry in named {
+            text += "\(entry.name) = internal global \(LlvmEmitter.objectType(entry.object.classType)) zeroinitializer, align \(LlvmEmitter.heapAlign)\n"
+        }
+
+        return text
+    }
+}
+
+/// What a global's value is made of: an object, or a struct's fields.
+union Shape {
+    Object(made: AllocRefInst)
+    Fields(type: StructType, parts: Shape[>..])
+}
+
+/// The initialiser's values, read for what they are made of.
+final class Shapes {
+    let function: SilFunction
+
+    /// The blocks in a loop: an object made in one is made more than once.
+    var looping: Set<SilBlock> = Set<SilBlock>()
+
+    /// Each instruction's place: its block, and its index there.
+    var places: Dictionary<SilValue, (block: SilBlock, index: Int)> = [:]
+
+    /// The instructions that use each value.
+    var users: Dictionary<SilValue, SilInstruction[>..]> = [:]
+
+    init(_ function: SilFunction) {
+        self.function = function
+        for block in function.blocks {
+            for (index, instruction) in block.instructions.enumerated() {
+                places[instruction] = (block: block, index: index)
+                for operand in instruction.operands {
+                    users[operand, default: []].append(instruction)
+                }
+            }
+        }
+
+        for block in function.blocks {
+            if Shapes.reaches(block.successors, block) {
+                _ = looping.insert(block)
+            }
+        }
+    }
+
+    /// Whether 'target' is reached from any of 'starts'.
+    static fn reaches(_ starts: SilBlock[>..], _ target: SilBlock) -> Bool {
+        var seen = Set<SilBlock>()
+        var work = starts
+        while !work.isEmpty {
+            let next = work.removeLast()
+            if next === target {
+                return true
+            }
+
+            if seen.insert(next) {
+                work.append(contentsOf: next.successors)
+            }
+        }
+
+        return false
+    }
+
+    fn usersOf(_ value: SilValue) -> SilInstruction[>..] {
+        if let found = users[value] {
+            return found
+        }
+
+        return []
+    }
+
+    fn once(_ instruction: SilInstruction) -> Bool {
+        guard let place = places[instruction] else {
+            return false
+        }
+
+        return !looping.contains(place.block)
+    }
+
+    /// The one store of the global's value, made once, where every other use
+    /// of the global only reads it or checks access to it.
+    fn onlyStore(_ global: String) -> StoreInst? {
+        var found: StoreInst? = none
+        for block in function.blocks {
+            for instruction in block.instructions {
+                guard let address = instruction as? GlobalAddrInst, address.global == global else {
+                    continue
+                }
+
+                for user in usersOf(address) {
+                    if let store = user as? StoreInst, store.address === address {
+                        if found != none || !once(store) {
+                            return none
+                        }
+
+                        found = store
+                        continue
+                    }
+
+                    if user is LoadBorrowInst || (user is LoadInst && (user as! LoadInst).kind != .Take) {
+                        continue
+                    }
+
+                    if let builtin = user as? BuiltinInst, builtin.name == "access_check_modify" || builtin.name == "access_check_read" {
+                        continue
+                    }
+
+                    return none
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// What a value is made of; none for anything but objects made once
+    /// and structs of them.
+    fn shape(_ value: SilValue, claimed: Dictionary<AllocRefInst, String>) -> Shape? {
+        if let object = value as? AllocRefInst {
+            if object.onStack || object.reuse || object.classType.isCoroutineFrame || SilType.mentionsOpaque(object.classType) || claimed[object] != none || !once(object) {
+                return none
+            }
+
+            return Shape.Object(made: object)
+        }
+
+        if let made = value as? StructInst {
+            let layout = LlvmEmitter.layoutOf(made.structType)
+            if layout.explicit || made.operands.count != made.structType.fields.count {
+                return none
+            }
+
+            var parts: Shape[>..] = []
+            for operand in made.operands {
+                guard let part = shape(operand, claimed: claimed) else {
+                    return none
+                }
+
+                parts.append(part)
+            }
+
+            return Shape.Fields(type: made.structType, parts: parts)
+        }
+
+        // A struct put together in a slot, field by field, and taken out.
+        if let load = value as? LoadInst, load.kind != .Trivial, let slot = load.address as? AllocStackInst, let type = slot.elementType as? StructType {
+            guard let fields = slotStores(slot, before: load) else {
+                return none
+            }
+
+            return slotShape(type, "", fields, claimed)
+        }
+
+        return none
+    }
+
+    /// The stores into a slot, each by the path of fields it stores to, all
+    /// in the block of the load and before it; none where anything else
+    /// writes to the slot or a part of it.
+    fn slotStores(_ slot: AllocStackInst, before load: LoadInst) -> Dictionary<String, SilValue>? {
+        guard let at = places[load] else {
+            return none
+        }
+
+        var stored: Dictionary<String, SilValue> = [:]
+        var work: (address: SilValue, path: String)[>..] = [(address: slot, path: "")]
+        while !work.isEmpty {
+            let next = work.removeLast()
+            let address = next.address
+            let path = next.path
+            for user in usersOf(address) {
+                if let field = user as? StructElementAddrInst {
+                    work.append((address: field, path: "\(path).\(field.fieldIndex)"))
+                    continue
+                }
+
+                if let store = user as? StoreInst, store.address === address {
+                    guard let place = places[store], place.block === at.block, place.index < at.index, stored[path] == none else {
+                        return none
+                    }
+
+                    stored[path] = store.value
+                    continue
+                }
+
+                if user === load || user is DestroyAddrInst || user is DeallocStackInst {
+                    continue
+                }
+
+                return none
+            }
+        }
+
+        return stored
+    }
+
+    fn slotShape(_ type: StructType, _ path: String, _ stored: Dictionary<String, SilValue>, _ claimed: Dictionary<AllocRefInst, String>) -> Shape? {
+        if let whole = stored[path] {
+            return shape(whole, claimed: claimed)
+        }
+
+        let layout = LlvmEmitter.layoutOf(type)
+        if layout.explicit || type.fields.isEmpty {
+            return none
+        }
+
+        var parts: Shape[>..] = []
+        for i in 0..<type.fields.count {
+            let fieldPath = "\(path).\(i)"
+            if let value = stored[fieldPath] {
+                guard let part = shape(value, claimed: claimed) else {
+                    return none
+                }
+
+                parts.append(part)
+                continue
+            }
+
+            guard let nested = type.fields[i].type as? StructType, let part = slotShape(nested, fieldPath, stored, claimed) else {
+                return none
+            }
+
+            parts.append(part)
+        }
+
+        return Shape.Fields(type: type, parts: parts)
+    }
+}

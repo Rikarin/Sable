@@ -8,7 +8,7 @@ static class LibraryProcessSpawn {
     static async Task<string> RunAsync() {
         long total = 0;
         for (var i = 0; i < 100; i++) {
-            var start = new ProcessStartInfo("/bin/echo") {
+            var start = new ProcessStartInfo("echo") {
                 RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
             };
             start.ArgumentList.Add(i.ToString());

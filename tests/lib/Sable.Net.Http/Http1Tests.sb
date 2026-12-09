@@ -322,3 +322,58 @@ fn aBodyReadPastItsBufferGrowsNoArrayForWhatIsKept() async throws {
     expect(head.headers["X-Long"]?.utf8Count == 20_000)
     expect(try await reader.body(.Length(2)).text() == "ok")
 }
+
+// MARK: Messages across segments
+
+@test
+fn aRequestSplitAcrossSegmentsAtEveryByteParsesAsOneInASegment() async throws {
+    let long = "0123456789abcdefghijklmnopqrstuvwxyz0123"
+    let first = "\r\nPOST /up?x=1 HTTP/1.1\r\nHost: example.org\r\nTransfer-Encoding: chunked\r\nX-Long: \(long)\r\n\r\n"
+    let body = "5;ext=1\r\nhello\r\n10\r\n0123456789abcdef\r\n0\r\nX-T: 1\r\nX-U: two\r\n\r\n"
+    let second = "GET /next HTTP/1.0\nAccept: */*\n\n"
+    let bytes = (first + body + second).utf8Bytes()
+    // Each size puts a segment's end after each byte of the first head in turn.
+    for size in 1...bytes.count + 1 {
+        let pipe = Pipe()
+        try await pipe.writer.write(bytes)
+        await pipe.writer.complete()
+        let reader = Http1Reader(pipe.reader, segmentSize: size)
+        let head = (try await reader.readRequestHead())!
+        expect(head.method == .post && head.target == "/up?x=1" && head.version == .Http11, "size \(size)")
+        expect(head.headers["host"] == "example.org" && head.headers["x-long"] == long, "size \(size)")
+        let read = reader.body(try Http1.requestFraming(head))
+        expect(try await read.text() == "hello0123456789abcdef", "size \(size)")
+        expect(read.trailers["x-t"] == "1" && read.trailers["x-u"] == "two", "size \(size)")
+        let next = (try await reader.readRequestHead())!
+        expect(next.method == .get && next.target == "/next" && next.version == .Http10 && next.headers["accept"] == "*/*", "size \(size)")
+        expect(try await reader.readRequestHead() == none, "size \(size)")
+    }
+}
+
+@test
+fn aResponseSplitAcrossSegmentsAtEveryByteParsesAsOneInASegment() async throws {
+    let bytes = "HTTP/1.1 201 Made Here\r\nContent-Length: 3\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n\r\nabcHTTP/1.1 204 No Content\r\n\r\n".utf8Bytes()
+    for size in 1...bytes.count + 1 {
+        let pipe = Pipe()
+        try await pipe.writer.write(bytes)
+        await pipe.writer.complete()
+        let reader = Http1Reader(pipe.reader, segmentSize: size)
+        let head = try await reader.readResponseHead()
+        expect(head.status == .created && head.reason == "Made Here", "size \(size)")
+        expect(head.headers.values(for: "set-cookie") == ["a=1", "b=2"], "size \(size)")
+        expect(try await reader.body(try Http1.responseFraming(head, method: .get)).text() == "abc", "size \(size)")
+        let next = try await reader.readResponseHead()
+        expect(next.status == .noContent && next.reason == "No Content", "size \(size)")
+    }
+}
+
+@test
+fn aBadChunkSizeAcrossSegmentsIsAnErrorWithItsText() async throws {
+    let pipe = Pipe()
+    try await pipe.writer.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n".utf8Bytes())
+    await pipe.writer.complete()
+    let reader = Http1Reader(pipe.reader, segmentSize: 3)
+    let head = try await reader.readResponseHead()
+    let body = reader.body(try Http1.responseFraming(head, method: .get))
+    await expectThrows(saying: "'zz' is not a chunk's size") { _ = try await body.text() }
+}

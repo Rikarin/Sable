@@ -31,10 +31,18 @@ function channel() {
 function binary(resource) {
   const folder = folderOf(resource);
   const configured = vscode.workspace.getConfiguration("sable", folder?.uri).get("path", "sable") || "sable";
-  let expanded = configured.replace(/\$\{workspaceFolder\}/g, folder?.uri.fsPath ?? "");
-  if (expanded.startsWith("~/")) {
+  // What a variable or '~' stands for is joined to the rest with the
+  // system's separator, as a path built here is ('${workspaceFolder}/x' is
+  // 'C:\w\x' on Windows); a path written out whole is left as it is.
+  const variable = "${workspaceFolder}";
+  let expanded = configured;
+  if (expanded.startsWith(variable) && folder) {
+    expanded = path.join(folder.uri.fsPath, expanded.slice(variable.length));
+  } else if (expanded.startsWith("~/") || (process.platform === "win32" && expanded.startsWith("~\\"))) {
     expanded = path.join(require("os").homedir(), expanded.slice(2));
   }
+
+  expanded = expanded.split(variable).join(folder?.uri.fsPath ?? "");
 
   if (expanded !== "sable" || onPath("sable")) {
     return expanded;

@@ -1,0 +1,310 @@
+module Main
+
+// The build cache under '$SABLE_HOME/cache' (#182; CodeGen/BuildCache.sb):
+// entries keyed by everything that makes them, the compiler's own build
+// among it, written whole for builds running at once, shared by every
+// project, and collected by 'sable cache'. The items of v0.9.3's
+// tests/Sable.CodeGen.Tests/BuildCacheTests.cs that #690 lists, each on a
+// cache in a directory of the test's own; what a build shows of the cache
+// is tests/compiler/packages/build-cache-tests.sb's. In module Main, where
+// 'sable cache' is (CacheCommand). Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Testing
+import Sable.Time
+
+fn cacheKeyFor(_ cache: BuildCache, _ source: String = "source") -> CacheKey =>
+    cache.key("library", "sable-std", "0.5.0", CacheKey.checksum(source), "x86_64-unknown-linux-gnu", ["opt=0", "debug=True"])
+
+/// An entry's making: its archive written.
+fn madeEntry(_ directory: String, _ text: String = "archive") -> NativeBuildResult {
+    do {
+        try File.write(Path.join(directory, "libsable_std.a"), text)
+        return NativeBuildResult(true, "")
+    } catch {
+        return NativeBuildResult(false, "\(error)")
+    }
+}
+
+fn directoriesIn(_ root: String) -> String[>..] {
+    var found: String[>..] = []
+    for name in (try? Directory.list(root)) ?? [] where Directory.exists(Path.join(root, name)) {
+        found.append(Path.join(root, name))
+    }
+
+    found.sort(by: { a, b in InterfaceDump.ordinalLess(a, b) })
+    return found
+}
+
+fn ordinalSorted(_ list: String[>..]) -> String[>..] {
+    var sorted = list
+    sorted.sort(by: { a, b in InterfaceDump.ordinalLess(a, b) })
+    return sorted
+}
+
+@test
+fn theCompilerIdentityIsAHashOfEveryPartOfTheCompiler() {
+    let parts: (name: String, content: String)[>..] = [
+        (name: "version", content: "0.5.0"), (name: "sable", content: "\u{1}\u{2}\u{3}"), (name: "sable:lib/Sable.IO/File.sb", content: "fn a()"),
+        (name: "Sable.CodeGen:Sable.CodeGen.runtime/memory.c", content: "int x;"),
+    ]
+    let identity = CompilerIdentity.of(parts)
+    expect(identity == CompilerIdentity.of(parts))
+
+    // An executable rebuilt, a file of lib/ or of the runtime changed, the
+    // same version number: each is another compiler.
+    for i in 0..<parts.count {
+        var changed = parts
+        changed[i] = (name: parts[i].name, content: parts[i].content + "\u{0}")
+        expect(CompilerIdentity.of(changed) != identity, parts[i].name)
+    }
+
+    let current = CompilerIdentity.current
+    expect(current.utf8Count == 64 && current.allSatisfy({ ($0.codePoint >= 0x30 && $0.codePoint <= 0x39) || ($0.codePoint >= 0x61 && $0.codePoint <= 0x66) }), current)
+    expect(BuildCache(Path.join("unused", "cache")).identity == current)
+}
+
+/// A rebuilt compiler — whose identity is another, whatever its version
+/// says — finds none of the entries an earlier build of it wrote, makes its
+/// own, and prunes the earlier one's.
+@test
+fn aRebuiltCompilerIgnoresEveryEntryAnEarlierBuildWrote() throws {
+    try withTemporaryDirectory({ root in
+        let earlier = BuildCache(root, identity: CompilerIdentity.of([(name: "sable", content: "\u{1}")]))
+        let rebuilt = BuildCache(root, identity: CompilerIdentity.of([(name: "sable", content: "\u{2}")]))
+        let (old, made) = earlier.getOrCreate(cacheKeyFor(earlier), "dev", { madeEntry($0, "old") })
+        expect(made.succeeded)
+
+        let calls = Mutex(0)
+        let (current, _) = rebuilt.getOrCreate(cacheKeyFor(rebuilt), "dev", { directory in
+            calls.withLock({ $0 += 1 })
+            return madeEntry(directory, "new")
+        })
+
+        expect(calls.withLock({ $0 }) == 1)
+        expect(old != current)
+        expect(try File.read(Path.join(current, "libsable_std.a")) == "new")
+
+        // Built again, it is found.
+        let (again, _) = rebuilt.getOrCreate(cacheKeyFor(rebuilt), "dev", { _ in
+            fail("made twice")
+            return NativeBuildResult(false, "made twice")
+        })
+
+        expect(again == current)
+
+        let entries = rebuilt.entries()
+        require(entries.count == 2, "\(entries.count) entries")
+        expect(entries.first(where: { $0.directory == old })?.current == false)
+        expect(entries[0].kind == "library" && entries[0].packageName == "sable-std" && entries[0].profile == "dev")
+
+        let (removed, bytes) = rebuilt.prune(30)
+        expect(removed == [old], "\(removed)")
+        expect(bytes > 0)
+        let left = rebuilt.entries()
+        expect(left.count == 1 && left[0].directory == current)
+        expect(!Directory.exists(old))
+    })
+}
+
+@test
+fn everyPartOfTheKeyNamesAnotherEntry() {
+    let cache = BuildCache(Path.join("unused", "cache"), identity: "a")
+    let key = cacheKeyFor(cache)
+    let k = key
+    let others: CacheKey[>..] = [
+        CacheKey("runtime", k.packageName, k.version, k.sourceChecksum, k.compilerIdentity, k.target, k.options, k.features, k.dependencies),
+        CacheKey(k.kind, "other", k.version, k.sourceChecksum, k.compilerIdentity, k.target, k.options, k.features, k.dependencies),
+        CacheKey(k.kind, k.packageName, "0.6.0", k.sourceChecksum, k.compilerIdentity, k.target, k.options, k.features, k.dependencies),
+        CacheKey(k.kind, k.packageName, k.version, CacheKey.checksum("edited"), k.compilerIdentity, k.target, k.options, k.features, k.dependencies),
+        CacheKey(k.kind, k.packageName, k.version, k.sourceChecksum, "b", k.target, k.options, k.features, k.dependencies),
+        CacheKey(k.kind, k.packageName, k.version, k.sourceChecksum, k.compilerIdentity, "aarch64-apple-darwin", k.options, k.features, k.dependencies),
+        CacheKey(k.kind, k.packageName, k.version, k.sourceChecksum, k.compilerIdentity, k.target, ["opt=3", "debug=True"], k.features, k.dependencies),
+        CacheKey(k.kind, k.packageName, k.version, k.sourceChecksum, k.compilerIdentity, k.target, k.options, ["fancy"], k.dependencies),
+        CacheKey(k.kind, k.packageName, k.version, k.sourceChecksum, k.compilerIdentity, k.target, k.options, k.features, ["0123"]),
+    ]
+    var hashes = Set<String>([key.hash])
+    for other in others {
+        hashes.insert(other.hash)
+    }
+
+    expect(hashes.count == others.count + 1)
+    expect(CacheKey(k.kind, k.packageName, k.version, k.sourceChecksum, k.compilerIdentity, k.target, k.options, k.features, k.dependencies).hash == key.hash)
+}
+
+/// Builds running at once that each need an entry each make it, in
+/// directories of their own; the first to rename its into place keeps it,
+/// the others' are thrown away, and nothing half-made is left. Which build
+/// wins is the scheduler's; that one does, whole, is not.
+@test
+fn buildsRunningAtOnceShareAnEntryWrittenWhole() throws {
+    try withTemporaryDirectory({ root in
+        let cache = BuildCache(root, identity: "a")
+        let key = cacheKeyFor(cache)
+        var threads: JoinHandle<(directory: String, succeeded: Bool), Never>[>..] = []
+        for i in 0..<8 {
+            threads.append(Thread.spawn({ () -> (directory: String, succeeded: Bool) in
+                let (directory, result) = cache.getOrCreate(key, "dev", { made in
+                    do {
+                        try File.write(Path.join(made, "part1"), "\(i)")
+                        try File.write(Path.join(made, "part2"), "\(i)")
+                        return NativeBuildResult(true, "")
+                    } catch {
+                        return NativeBuildResult(false, "\(error)")
+                    }
+                })
+
+                return (directory: directory, succeeded: result.succeeded)
+            }))
+        }
+
+        var directories = Set<String>()
+        for thread in threads {
+            let result = thread.join()
+            expect(result.succeeded)
+            directories.insert(result.directory)
+        }
+
+        require(directories.count == 1, "\(directories.count) directories")
+        let directory = directoriesIn(root)
+        require(directory.count == 1, "\(directory)")
+        expect(directories.contains(directory[0]))
+        expect(try File.read(Path.join(directory[0], "part1")) == (try File.read(Path.join(directory[0], "part2"))))
+    })
+}
+
+@test
+fn anEntryThatFailedIsNotKept() throws {
+    try withTemporaryDirectory({ root in
+        let cache = BuildCache(root, identity: "a")
+        let (_, result) = cache.getOrCreate(cacheKeyFor(cache), "dev", { directory in
+            _ = madeEntry(directory)
+            return NativeBuildResult(false, "clang failed")
+        })
+
+        expect(!result.succeeded)
+        expect(directoriesIn(root).isEmpty, "\(directoriesIn(root))")
+    })
+}
+
+@test
+fn pruneRemovesWhatNoBuildUsedAndWhatAStoppedBuildLeft() throws {
+    try withTemporaryDirectory({ root in
+        let cache = BuildCache(root, identity: "a")
+        let (stale, _) = cache.getOrCreate(cacheKeyFor(cache, "stale"), "dev", { madeEntry($0) })
+        let (used, _) = cache.getOrCreate(cacheKeyFor(cache, "used"), "release", { madeEntry($0) })
+        let now = UtcDateTime.now()
+        try File.setModified(Path.join(stale, ".used"), now.adding(Duration.days(-40)))
+
+        // A build stopped half-way through making an entry, two hours ago.
+        let interrupted = AtomicDirectory.temporaryFor(Path.join(root, cacheKeyFor(cache, "stopped").hash))
+        try Directory.create(interrupted)
+        try File.setModified(interrupted, now.adding(Duration.hours(-2)))
+
+        // And a fetched package, which is the package cache's to collect.
+        let fetched = Path.join(root, "numbers-1.0.0")
+        try Directory.create(fetched)
+
+        let (removed, _) = cache.prune(30)
+        expect(ordinalSorted(removed) == ordinalSorted([stale, interrupted]), "\(removed)")
+        expect(Directory.exists(used))
+        expect(Directory.exists(fetched))
+
+        expect(cache.clean() > 0)
+        expect(cache.entries().isEmpty)
+        expect(Directory.exists(fetched))
+    })
+}
+
+/// The records that the standard library checks cleanly
+/// ('library-checked') are kept per compiler: prune drops another build's,
+/// and what an earlier layout left at the top, and keeps this compiler's;
+/// clean drops every one.
+@test
+fn pruneDropsAnotherCompilersLibraryCheckedRecordsAndCleanDropsAll() throws {
+    try withTemporaryDirectory({ root in
+        let records = Path.join(root, LibraryCheck.checkedDirectory)
+        let own = Path.join(records, CompilerIdentity.current)
+        let other = Path.join(records, "0".repeated(64))
+        let legacy = Path.join(records, "0123abcd")
+        try Directory.create(own, recursive: true)
+        try Directory.create(other, recursive: true)
+        try File.write(Path.join(own, "a"), "")
+        try File.write(Path.join(other, "a"), "")
+        try File.write(legacy, "")
+
+        expect(ordinalSorted(CacheCommand.removeChecked(root, all: false)) == ordinalSorted([other, legacy]))
+        expect(File.exists(Path.join(own, "a")))
+        expect(CacheCommand.removeChecked(root, all: true) == [own])
+        expect(!Directory.exists(records))
+    })
+}
+
+/// A release's prebuilt entries, beside the compiler, are used as they are
+/// and never written.
+@test
+fn aPrebuiltEntryIsReadAndNeverWritten() throws {
+    try withTemporaryDirectory({ root in
+        let prebuilt = BuildCache(joinedPath([root, "release", "cache"]), identity: "a")
+        let (shipped, _) = prebuilt.getOrCreate(cacheKeyFor(prebuilt), "dev", { madeEntry($0) })
+
+        let user = BuildCache(joinedPath([root, "home", "cache"]), identity: "a", prebuilt: [prebuilt.root])
+        let (found, result) = user.getOrCreate(cacheKeyFor(user), "dev", { _ in
+            fail("built again")
+            return NativeBuildResult(false, "built again")
+        })
+
+        expect(result.succeeded)
+        expect(found == shipped)
+        expect(!Directory.exists(user.root))
+    })
+}
+
+/// An archive smaller than its objects together lacks one, and is not
+/// kept: Apple's ar, given a newer LLVM's bitcode than its own, warns,
+/// writes the symbol table alone and succeeds, and every program linked
+/// against that runtime then lacked all of it.
+@test
+fn anArchiveThatLeftAnObjectOutIsRefused() throws {
+    try withTemporaryDirectory({ directory in
+        let objects: String[>..] = [Path.join(directory, "a.o"), Path.join(directory, "b.o")]
+        for path in objects {
+            try File.writeBytes(path, U8[>..](repeating: 0, count: 300))
+        }
+
+        let archive = Path.join(directory, "lib.a")
+        try File.writeBytes(archive, U8[>..](repeating: 0, count: 96))
+        expect(NativeBuild.isShort(archive, objects))
+        try File.writeBytes(archive, U8[>..](repeating: 0, count: 700))
+        expect(!NativeBuild.isShort(archive, objects))
+
+        // The llvm-ar clang names, when it names a path to one.
+        expect(NativeBuild.archiverIn("llvm-ar\n") == none)
+        expect(NativeBuild.archiverIn(Path.join(directory, "llvm-ar")) == none)
+        expect(NativeBuild.archiverIn(objects[0] + "\n") == objects[0])
+        // Windows's clang leaves the .exe off: C:\Program Files\LLVM\bin\llvm-ar.
+        try File.writeBytes(Path.join(directory, "llvm-ar.exe"), [])
+        let windows = NativeBuild.host == .Windows
+        expect(NativeBuild.archiverIn(Path.join(directory, "llvm-ar")) == (windows ? Path.join(directory, "llvm-ar.exe") : none))
+    })
+}
+
+/// The runtime of an optimised build, its bitcode where the link takes it,
+/// is whole in its archive.
+@test
+fn theRuntimesArchiveHoldsItsObjects() throws {
+    try skip(if: !NativeBuild.isAvailable(), "no clang to build the runtime with")
+    try withTemporaryDirectory({ root in
+        var options = NativeOptions()
+        options.optLevel = "2"
+        let lto = NativeBuild.ltoFlags(options, NativeTarget.host.platform, NativeBuild.linksBitcode)
+        let runtime = NativeBuild.runtime(options, lto, BuildCache(root))
+        expect(runtime.result.succeeded, runtime.result.output)
+        expect(!NativeBuild.isShort(runtime.archive, runtime.objects))
+    })
+}

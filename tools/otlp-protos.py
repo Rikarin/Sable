@@ -154,7 +154,7 @@ def main() -> None:
     subprocess.run([str(SABLE), "check"], cwd=scratch, check=True)
 
     generated = scratch / "target" / "generated" / "otlpproto" / "protobuf"
-    text = HEADER + "\n" + body(generated / "OtlpProto.protobuf.sb") + "\n" + body(generated / "OtlpProto.grpc.sb")
+    text = HEADER + "\n" + body(generated / "OtlpProtoGen_OtlpProto.protobuf.sb") + "\n" + body(generated / "OtlpProtoGen_OtlpProto.grpc.sb")
     OUT.write_text(text, encoding="utf-8", newline="\n")
     subprocess.run([str(SABLE), "fmt", str(OUT)], cwd=ROOT, check=True)
     print(f"wrote {OUT.relative_to(ROOT)}")

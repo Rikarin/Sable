@@ -15,6 +15,7 @@ import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.CommandLine
 import Sable.Concurrency
 import Sable.IO
 import Sable.Process
@@ -61,134 +62,159 @@ struct TestOptions {
 struct TestCommand {
     static var usage: String => Commands.find("test")!.help()
 
-    /// The harness's options passed on as they are, and whether each takes a value.
-    static let harnessOptions: (String, Bool)[>..] = [("--list", false), ("--exact", false), ("--show-output", false), ("--in-process", false), ("--explicit", false), ("--filter", true), ("--seed", true), ("--cases-scale", true)]
+    /// The harness's options, passed on as they are in the order given:
+    /// its flags, and those that take a value.
+    static let harnessFlags: String[>..] = ["list", "exact", "show-output", "in-process", "explicit"]
+    static let harnessValues: String[>..] = ["filter", "seed", "cases-scale"]
+
+    /// The runner's own options, which each run of the selection is given
+    /// first.
+    static let runnerNames: String[>..] = ["max-parallel", "timeout", "coverage", "cover", "lcov", "cobertura", "attachments", "json", "junit", "trx"]
+
+    /// The options each run of the selection is given as they were, after
+    /// its own: how the harness is built and run.
+    static let passedNames: String[>..] = ["exact", "show-output", "in-process", "explicit", "seed", "cases-scale", "debug", "exclusivity", "vectorize-report", "target", "bless", "opt-level", "release", "harness-out"]
 
     static fn badUsage() -> Int {
         Lines.writeError("\(TestCommand.usage)\(Platform.newline)")
         return 2
     }
 
-    /// 'sable test' with these arguments; with 'generatorCases' and
-    /// 'harness', as TestOptions says.
-    static fn run(_ given: String[>..], generatorCases: Set<String>? = none, harness: Bool = true) -> Int {
-        // '--affected' before any '--' (TestCommandAffected.sb).
-        let (arguments, affectedJson) = TestCommand.affectedListing(given)
-        if TestCommand.asksAffected(TestCommand.runnerOptions(arguments, reporting: false).rest) {
-            return TestCommand.affected(arguments, json: affectedJson)
+    /// 'sable test' as parsed; with 'generatorCases' and 'harness', as
+    /// TestOptions says.
+    static fn run(_ parsed: ParsedArguments, generatorCases: Set<String>? = none, harness: Bool = true) -> Int {
+        // '--affected' (TestCommandAffected.sb).
+        if let base = parsed.value("affected") {
+            return TestCommand.affected(parsed, base)
         }
 
         var options = TestOptions()
         options.generatorCases = generatorCases
         options.harness = harness
-        options.jobs = Platform.processorCount
-        var i = 0
-        while i < arguments.count {
-            let argument = arguments[i]
-            let hasValue = i + 1 < arguments.count
-            if (argument == "-j" || argument == "--jobs" || argument == "--max-parallel") && hasValue, let jobs = arguments[i + 1].toInt(), jobs > 0 {
-                options.jobs = jobs
-                i += 1
-            } else if argument == "--timeout" && hasValue, let seconds = try? F64.parse(arguments[i + 1]), seconds > 0 {
-                options.timeout = Int.clamping(seconds * 10_000_000.0) * 100
-                options.timeoutText = TestCommand.decimal(seconds, 6)
-                i += 1
-            } else if argument == "--coverage" {
-                options.coverage = true
-            } else if argument == "--cover" && hasValue {
-                i += 1
-                guard let covered = TestCommand.libraryFiles(arguments[i]) else {
-                    return 2
-                }
+        if let failed = TestCommand.readRunner(parsed, &options) {
+            return failed
+        }
 
-                options.covered.append(covered)
-                options.coverage = true
-            } else if argument == "--lcov" && hasValue {
-                i += 1
-                options.lcov = NativeBuild.fullPath(arguments[i])
-            } else if argument == "--cobertura" && hasValue {
-                i += 1
-                options.cobertura = NativeBuild.fullPath(arguments[i])
-                options.coverage = true
-            } else if argument == "--attachments" && hasValue {
-                i += 1
-                options.attachments = NativeBuild.fullPath(arguments[i])
-            } else if argument == "-g" {
-                options.debug = true
-            } else if argument == "--exclusivity=checked" || argument == "--exclusivity=unchecked" {
-                options.exclusivity = argument == "--exclusivity=checked"
-            } else if argument == "--json" && hasValue {
-                i += 1
-                if arguments[i] == "-" {
-                    options.events = true
-                } else {
-                    options.reports.append(TestReport(format: .Json, path: NativeBuild.fullPath(arguments[i])))
-                }
-            } else if (argument == "--junit" || argument == "--trx") && hasValue {
-                i += 1
-                options.reports.append(TestReport(format: argument == "--junit" ? .Junit : .Trx, path: NativeBuild.fullPath(arguments[i])))
-            } else if argument == "--vectorize-report" {
-                options.vectorizeReport = true
-                options.optimise = true
-            } else if argument == "--target" {
-                if !hasValue {
-                    return TestCommand.badUsage()
-                }
+        if let failed = TestCommand.read(parsed, &options) {
+            return failed
+        }
 
-                i += 1
-                let (target, error) = NativeTarget.parse(arguments[i])
-                guard let parsed = target else {
-                    var errors = StandardError()
-                    errors.write("sable: \(error ?? "")\(Platform.newline)")
-                    return TestCommand.badUsage()
-                }
+        if !options.files.isEmpty {
+            return TestCommand.runFiles(options)
+        }
 
-                options.target = parsed
-            } else if argument == "-j" || argument == "--jobs" || argument == "--max-parallel" || argument == "--timeout" || argument == "--cover" || argument == "--lcov" || argument == "--cobertura" || argument == "--attachments" || argument == "--junit" || argument == "--trx" || argument == "--json" {
+        return TestCommand.runPackages(options)
+    }
+
+    /// A command line of 'sable test''s own, parsed and run: an
+    /// '--affected' run's each.
+    static fn run(_ arguments: String[>..], generatorCases: Set<String>? = none, harness: Bool = true) -> Int {
+        var line: String[>..] = ["test"]
+        line.append(contentsOf: arguments)
+        do {
+            return TestCommand.run(try Commands.sable.parse(line), generatorCases: generatorCases, harness: harness)
+        } catch {
+            return Commands.answer(error, line)
+        }
+    }
+
+    /// The runner's own options (runnerNames), into the
+    /// options; the exit code of a command line that is not one, having
+    /// said why.
+    static fn readRunner(_ parsed: ParsedArguments, _ options: inout TestOptions) -> Int? {
+        options.jobs = GlobalOptions.current.jobs ?? Platform.processorCount
+        if let text = parsed.value("max-parallel") {
+            guard let jobs = text.toInt(), jobs > 0 else {
                 return TestCommand.badUsage()
-            } else if argument == "--" {
-                i += 1
-                while i < arguments.count {
-                    options.harnessArguments.append(arguments[i])
-                    i += 1
-                }
+            }
 
-                break
-            } else if argument == "--doc" {
-                options.docExamples = true
-            } else if argument == "--bless" {
-                options.bless = true
-            } else if argument == "-O0" {
-                options.optimise = false
-            } else if argument == "--release" {
-                options.optimise = true
-            } else if argument == "-p" || argument == "--package" {
-                if !hasValue {
-                    return TestCommand.badUsage()
-                }
+            options.jobs = jobs
+        }
 
-                i += 1
-                options.packageName = arguments[i]
-            } else if argument == "--harness-out" {
-                if !hasValue {
-                    return TestCommand.badUsage()
-                }
-
-                i += 1
-                options.output = NativeBuild.fullPath(arguments[i])
-            } else if let option = TestCommand.harnessOptions.first(where: { $0.0 == argument }) {
-                options.harnessArguments.append(argument)
-                if option.1 {
-                    if !hasValue {
-                        return TestCommand.badUsage()
-                    }
-
-                    i += 1
-                    options.harnessArguments.append(arguments[i])
-                }
-            } else if argument.hasPrefix("-") {
+        if let text = parsed.value("timeout") {
+            guard let seconds = try? F64.parse(text), seconds > 0 else {
                 return TestCommand.badUsage()
-            } else if argument.hasSuffix(".sb") {
+            }
+
+            options.timeout = Int.clamping(seconds * 10_000_000.0) * 100
+            options.timeoutText = TestCommand.decimal(seconds, 6)
+        }
+
+        options.coverage = parsed.flag("coverage")
+        for named in parsed.values("cover") {
+            guard let covered = TestCommand.libraryFiles(named) else {
+                return 2
+            }
+
+            options.covered.append(covered)
+            options.coverage = true
+        }
+
+        if let path = parsed.value("lcov") {
+            options.lcov = NativeBuild.fullPath(path)
+        }
+
+        if let path = parsed.value("cobertura") {
+            options.cobertura = NativeBuild.fullPath(path)
+            options.coverage = true
+        }
+
+        if let path = parsed.value("attachments") {
+            options.attachments = NativeBuild.fullPath(path)
+        }
+
+        // '--json -' is the run as events; a path, its results there.
+        for (option, value) in parsed.occurrences(["json", "junit", "trx"]) {
+            let path = value ?? ""
+            if option == "json" && path == "-" {
+                options.events = true
+            } else if option == "json" {
+                options.reports.append(TestReport(format: .Json, path: NativeBuild.fullPath(path)))
+            } else {
+                options.reports.append(TestReport(format: option == "junit" ? .Junit : .Trx, path: NativeBuild.fullPath(path)))
+            }
+        }
+
+        return none
+    }
+
+    /// The rest of the command line, into the options: how the harness is
+    /// built, the files and directories named, the harness's options in
+    /// the order given, then the names that select tests and what follows
+    /// '--'. The exit code of one that is not one, having said why.
+    static fn read(_ parsed: ParsedArguments, _ options: inout TestOptions) -> Int? {
+        options.debug = parsed.flag("debug")
+        if let kept = parsed.value("exclusivity") {
+            options.exclusivity = kept == "checked"
+        }
+
+        options.vectorizeReport = parsed.flag("vectorize-report")
+        // '-O0', '--release' and '--vectorize-report': the last says.
+        for (option, _) in parsed.occurrences(["opt-level", "release", "vectorize-report"]) {
+            options.optimise = option != "opt-level"
+        }
+
+        if let named = parsed.value("target") {
+            let (target, error) = NativeTarget.parse(named)
+            guard let found = target else {
+                var errors = StandardError()
+                errors.write("sable: \(error ?? "")\(Platform.newline)")
+                return TestCommand.badUsage()
+            }
+
+            options.target = found
+        }
+
+        options.docExamples = parsed.flag("doc")
+        options.bless = parsed.flag("bless")
+        options.packageName = parsed.value("package")
+        if let path = parsed.value("harness-out") {
+            options.output = NativeBuild.fullPath(path)
+        }
+
+        options.harnessArguments.append(contentsOf: TestCommand.written(parsed, TestCommand.harnessOptions))
+        for argument in parsed.values("inputs") {
+            if argument.hasSuffix(".sb") {
                 options.files.append(argument)
             } else if Directory.exists(argument) {
                 // A directory stands for every source file under it, as one program.
@@ -203,15 +229,33 @@ struct TestCommand {
                 // Anything else selects tests by name.
                 options.harnessArguments.append(argument)
             }
-
-            i += 1
         }
 
-        if !options.files.isEmpty {
-            return TestCommand.runFiles(options)
+        options.harnessArguments.append(contentsOf: parsed.values("harness"))
+        return none
+    }
+
+    /// The harness's options, flags then those with a value.
+    static var harnessOptions: String[>..] {
+        get {
+            var names = TestCommand.harnessFlags
+            names.append(contentsOf: TestCommand.harnessValues)
+            return names
+        }
+    }
+
+    /// The options and flags named, as they were given, in that order:
+    /// '--name' and its value; for a command line handed on.
+    static fn written(_ parsed: ParsedArguments, _ names: String[>..]) -> String[>..] {
+        var written: String[>..] = []
+        for (option, value) in parsed.occurrences(names) {
+            written.append("--" + option)
+            if let given = value {
+                written.append(given)
+            }
         }
 
-        return TestCommand.runPackages(options)
+        return written
     }
 
     /// Every '.sb' file under a directory, in the order .NET's

@@ -14,6 +14,7 @@ import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.CommandLine
 import Sable.Concurrency
 import Sable.IO
 import Sable.Process
@@ -91,104 +92,25 @@ struct BuildCommand {
         Lines.writeError(message + Platform.newline)
     }
 
-    /// The options; none for a command line that is not one (having said
-    /// why, where the C# says it).
-    static fn parse(_ args: String[>..], takesProgramArguments: Bool) -> BuildOptions? {
-        var input: String? = none
-        var output: String? = none
-        var emit: String? = none
-        var level: String? = none
-        var debug = false
-        var exclusivity: Bool? = none
-        var triple: String? = none
-        var minimumOs: String? = none
-        var sysroot: String? = none
-        var denyReflection = false
-        var denyUnsafe = false
-        var runtime: String? = none
-        var profileGenerate: String? = none
-        var profileUse: String? = none
-        var shared: String[>..] = []
-        var pluginHost = false
-        var hot = false
-        var timings = false
-        var arguments: String[>..] = []
-        var i = 0
-        while i < args.count {
-            let argument = args[i]
-            let hasValue = i + 1 < args.count
-            if argument == "--" && takesProgramArguments {
-                // Everything after '--' is the program's.
-                i += 1
-                while i < args.count {
-                    arguments.append(args[i])
-                    i += 1
-                }
+    /// What only a file's build takes, of 'build' and 'run'.
+    static let fileOnly: String[>..] = ["opt-level", "debug", "exclusivity", "profile-generate", "profile-use", "shared", "plugin-host", "hot", "output", "emit", "vectorize-report"]
 
-                break
-            } else if argument == "-o" && hasValue && !takesProgramArguments {
-                i += 1
-                output = args[i]
-            } else if argument == "--emit" && hasValue && !takesProgramArguments {
-                i += 1
-                emit = args[i]
-            } else if argument == "--target" && hasValue {
-                i += 1
-                triple = args[i]
-            } else if argument == "--min-os" && hasValue {
-                i += 1
-                minimumOs = args[i]
-            } else if argument == "--sysroot" && hasValue {
-                i += 1
-                sysroot = args[i]
-            } else if argument == "--runtime" && hasValue {
-                i += 1
-                runtime = args[i]
-            } else if argument == "--deny-reflection" {
-                denyReflection = true
-            } else if argument == "--deny-unsafe" {
-                denyUnsafe = true
-            } else if argument == "-O0" || argument == "-O1" || argument == "-O2" || argument == "-O3" || argument == "-Os" || argument == "-Oz" {
-                level = argument.slice(from: 2, to: argument.count)
-            } else if argument == "-g" {
-                debug = true
-            } else if argument == "--exclusivity=checked" {
-                exclusivity = true
-            } else if argument == "--exclusivity=unchecked" {
-                exclusivity = false
-            } else if argument == "--profile-generate" {
-                profileGenerate = ""
-            } else if argument.hasPrefix("--profile-generate=") && argument.count > "--profile-generate=".count {
-                profileGenerate = argument.slice(from: "--profile-generate=".count, to: argument.count)
-            } else if argument == "--profile-use" && hasValue {
-                i += 1
-                profileUse = args[i]
-            } else if argument == "--shared" && hasValue {
-                i += 1
-                shared.append(args[i])
-            } else if argument == "--plugin-host" {
-                pluginHost = true
-            } else if argument == "--hot" {
-                hot = true
-            } else if argument == "--vectorize-report" && !takesProgramArguments {
-                emit = "vectorize-report"
-            } else if argument == "--timings" && !takesProgramArguments {
-                timings = true
-            } else {
-                if input != none || argument.hasPrefix("-") {
-                    return none
-                }
+    /// What 'run' does not take of 'build''s, with a file.
+    static let notRun: String[>..] = ["output", "emit", "vectorize-report", "timings"]
 
-                input = argument
-            }
-
-            i += 1
-        }
-
-        guard let file = input else {
+    /// The options of a file's build; none for a command line that is not
+    /// one (having said why, where the C# says it): what only a package's
+    /// build takes, or 'build''s alone for 'run'.
+    static fn parse(_ parsed: ParsedArguments, takesProgramArguments: Bool) -> BuildOptions? {
+        guard let file = parsed.value("file") else {
             return none
         }
 
+        if PackageCommand.gives(parsed, PackageCommand.packageOnly) || (takesProgramArguments && PackageCommand.gives(parsed, BuildCommand.notRun)) {
+            return none
+        }
+
+        let emit = parsed.flag("vectorize-report") ? "vectorize-report" : parsed.value("emit")
         if let emitted = emit {
             if emitted != "sil" && emitted != "llvm-ir" && emitted != "obj" && emitted != "vectorize-report" && emitted != "staticlib" && emitted != "dylib" && emitted != "plugin" && emitted != "patch" {
                 return none
@@ -196,17 +118,17 @@ struct BuildCommand {
         }
 
         var target: NativeTarget? = none
-        if let named = triple {
-            let (parsed, error) = NativeTarget.parse(named)
-            guard let found = parsed else {
+        if let named = parsed.value("target") {
+            let (found, error) = NativeTarget.parse(named)
+            guard let known = found else {
                 BuildCommand.fail("sable: \(error ?? "")")
                 return none
             }
 
-            target = found
+            target = known
         }
 
-        if let written = minimumOs {
+        if let written = parsed.value("min-os") {
             let (applied, error) = MinimumOs.apply(target, written, "--min-os")
             guard let found = applied else {
                 BuildCommand.fail("sable: \(error ?? "")")
@@ -217,41 +139,46 @@ struct BuildCommand {
         }
 
         var profile = RuntimeProfile.Full
-        if let name = runtime {
-            guard let parsed = RuntimeProfiles.parse(name) else {
+        if let name = parsed.value("runtime") {
+            guard let found = RuntimeProfiles.parse(name) else {
                 BuildCommand.fail("sable: --runtime is \(RuntimeProfiles.expected), not '\(name)'")
                 return none
             }
 
-            profile = parsed
+            profile = found
         }
 
         // A debug build is unoptimised unless it asks for a level: then the
         // passes run, and the debugger sees what they leave. A
         // vectorisation report is of the optimised build.
-        let optLevel = level ?? (debug && emit != "vectorize-report" ? "0" : "2")
-        var options = BuildOptions(input: file, output: output, emit: emit, optLevel: optLevel, debug: debug, exclusivity: exclusivity, programArguments: arguments)
+        let debug = parsed.flag("debug")
+        let optLevel = parsed.value("opt-level") ?? (debug && emit != "vectorize-report" ? "0" : "2")
+        var exclusivity: Bool? = none
+        if let kept = parsed.value("exclusivity") {
+            exclusivity = kept == "checked"
+        }
+
+        var options = BuildOptions(input: file, output: parsed.value("output"), emit: emit, optLevel: optLevel, debug: debug, exclusivity: exclusivity, programArguments: parsed.values("arguments"))
         options.target = target
-        options.sysroot = sysroot
-        options.denyReflection = denyReflection
-        options.denyUnsafe = denyUnsafe
+        options.sysroot = parsed.value("sysroot")
+        options.denyReflection = parsed.flag("deny-reflection")
+        options.denyUnsafe = parsed.flag("deny-unsafe")
         options.runtime = profile
-        options.profileGenerate = profileGenerate
-        options.profileUse = profileUse
-        options.shared = shared
-        options.pluginHost = pluginHost
-        options.hot = hot
-        options.timings = timings ? BuildTimings() : none
+        options.profileGenerate = parsed.value("profile-generate")
+        options.profileUse = parsed.value("profile-use")
+        options.shared = parsed.values("shared")
+        options.pluginHost = parsed.flag("plugin-host")
+        options.hot = parsed.flag("hot")
+        options.timings = parsed.flag("timings") ? BuildTimings() : none
         return options
     }
 
-    static fn run(_ arguments: String[>..]) -> Int {
-        if PackageCommand.isPackageMode(arguments) {
-            return PackageCommand.buildPackage(arguments, BuildCommand.usage)
+    static fn run(_ parsed: ParsedArguments) -> Int {
+        if PackageCommand.isPackageMode(parsed) {
+            return PackageCommand.buildPackage(parsed, BuildCommand.usage)
         }
 
-        let parsed = BuildCommand.parse(arguments, takesProgramArguments: false)
-        guard let options = parsed else {
+        guard let options = BuildCommand.parse(parsed, takesProgramArguments: false) else {
             BuildCommand.fail(BuildCommand.usage)
             return 2
         }
@@ -618,13 +545,12 @@ struct BuildCommand {
 struct RunCommand {
     static var usage: String => Commands.find("run")!.help()
 
-    static fn run(_ arguments: String[>..]) -> Int {
-        if PackageCommand.isPackageMode(arguments) {
-            return PackageCommand.runPackage(arguments, RunCommand.usage)
+    static fn run(_ parsed: ParsedArguments) -> Int {
+        if PackageCommand.isPackageMode(parsed) {
+            return PackageCommand.runPackage(parsed, RunCommand.usage)
         }
 
-        let parsed = BuildCommand.parse(arguments, takesProgramArguments: true)
-        guard let options = parsed else {
+        guard let options = BuildCommand.parse(parsed, takesProgramArguments: true) else {
             BuildCommand.fail(RunCommand.usage)
             return 2
         }

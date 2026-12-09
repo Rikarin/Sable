@@ -16,6 +16,7 @@ import Compiler.CodeGen
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.CommandLine
 import Sable.Concurrency
 import Sable.IO
 import Sable.Process
@@ -42,16 +43,25 @@ struct DebugCommand {
         }
     }
 
-    static fn run(_ arguments: String[>..]) -> Int {
-        let writePlugin = arguments.count == 2 && arguments[0] == "--write-plugin"
-            || arguments.count == 3 && arguments[0] == "--write-plugin" && arguments[2] == "--gdb"
-            || arguments.count == 3 && arguments[0] == "--gdb" && arguments[1] == "--write-plugin"
-        if writePlugin {
-            let gdbFirst = arguments[0] == "--gdb"
-            return DebugCommand.writePlugin(arguments[gdbFirst ? 2 : 1], arguments.count == 3 ? NativeBuild.gdbPluginSource : NativeBuild.lldbPluginSource)
+    /// Every option and flag of its own.
+    static let everything: String[>..] = ["package", "bin", "features", "no-default-features", "all-features", "locked", "gdb", "batch", "command", "write-plugin", "lldbinit"]
+
+    static fn run(_ parsed: ParsedArguments) -> Int {
+        let gdb = parsed.flag("gdb")
+        if let path = parsed.value("write-plugin") {
+            // '--write-plugin <path>', with '--gdb' alone beside it.
+            if parsed.occurrences(["gdb", "write-plugin"]).count != parsed.occurrences(DebugCommand.everything).count || parsed.contains("file") || parsed.contains("arguments") {
+                return ToolCommands.badUsage("debug")
+            }
+
+            return DebugCommand.writePlugin(path, gdb ? NativeBuild.gdbPluginSource : NativeBuild.lldbPluginSource)
         }
 
-        if arguments.count == 1 && arguments[0] == "--lldbinit" {
+        if parsed.flag("lldbinit") {
+            if parsed.occurrences(DebugCommand.everything).count != 1 || parsed.contains("file") || parsed.contains("arguments") {
+                return ToolCommands.badUsage("debug")
+            }
+
             // Written again each time, so that the line keeps loading this compiler's plugin.
             let kept = Path.join(Path.join(NativeBuild.sableHome, "lldb"), "sable_lldb.py")
             let written = DebugCommand.writePlugin(kept, NativeBuild.lldbPluginSource)
@@ -63,55 +73,13 @@ struct DebugCommand {
             return 0
         }
 
-        var input: String? = none
-        var batch = false
-        var gdb = false
-        var commands: String[>..] = []
-        var programArguments: String[>..] = []
-        var packageOptions: String[>..] = []
-        var i = 0
-        while i < arguments.count {
-            let argument = arguments[i]
-            if argument == "--" {
-                i += 1
-                while i < arguments.count {
-                    programArguments.append(arguments[i])
-                    i += 1
-                }
-
-                break
-            }
-
-            if argument == "--batch" {
-                batch = true
-            } else if argument == "--gdb" {
-                gdb = true
-            } else if argument == "-o" && i + 1 < arguments.count {
-                i += 1
-                commands.append(arguments[i])
-            } else if (argument == "-p" || argument == "--package" || argument == "--bin" || argument == "--features" || argument == "-F") && i + 1 < arguments.count {
-                packageOptions.append(argument)
-                i += 1
-                packageOptions.append(arguments[i])
-            } else if argument == "--no-default-features" || argument == "--all-features" || argument == "--locked" {
-                packageOptions.append(argument)
-            } else {
-                if input != none || argument.hasPrefix("-") {
-                    return ToolCommands.badUsage("debug")
-                }
-
-                input = argument
-            }
-
-            i += 1
-        }
-
-        guard let file = input else {
+        let batch = parsed.flag("batch")
+        let commands = parsed.values("command")
+        let programArguments = parsed.values("arguments")
+        guard let file = parsed.value("file") else {
             // A package's binary, built with its profile (dev by default):
             // its options are 'sable run''s.
-            var ignored: String[>..] = []
-            let parsed = PackageCommand.parseBuildRequest(packageOptions, &ignored, takesProgramArguments: false)
-            guard let request = parsed, Workspace.findManifestDirectory(".") != none else {
+            guard let request = PackageCommand.request(parsed), Workspace.findManifestDirectory(".") != none else {
                 return ToolCommands.badUsage("debug")
             }
 
@@ -128,7 +96,7 @@ struct DebugCommand {
             return DebugCommand.launch(program, gdb, batch, commands, programArguments)
         }
 
-        if !packageOptions.isEmpty {
+        if PackageCommand.gives(parsed, PackageCommand.selectionOptions) {
             return ToolCommands.badUsage("debug")
         }
 

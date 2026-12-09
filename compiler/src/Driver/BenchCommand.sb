@@ -16,6 +16,7 @@ import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.CommandLine
 import Sable.Concurrency
 import Sable.IO
 import Sable.IO.Archives
@@ -61,16 +62,15 @@ struct BenchJob {
 struct BenchCommand {
     static var usage: String => Commands.find("bench")!.help()
 
-    /// The harness's options passed on as they are, and whether each takes
-    /// a value. BenchCommand.HarnessOptions.
-    static let harnessOptions: (String, Bool)[>..] = [
-        ("--list", false), ("--describe", false), ("--exact", false), ("--in-process", false), ("--filter", true),
-        ("--save-baseline", true), ("--baseline", true), ("--baseline-dir", true), ("--quick", false), ("--samples", true),
-        ("--sample-ms", true), ("--warm-up-ms", true), ("--budget-ms", true), ("--metric", true), ("--outliers", true),
-        ("--launches", true), ("--counters", false), ("--threshold", true), ("--fail-on-regression", false), ("--markdown", true),
-        ("--csv", true), ("--json", true), ("--history", true),
+    /// The harness's options, passed on as they are in the order given:
+    /// its flags, and those that take a value. BenchCommand.HarnessOptions.
+    static let harnessFlags: String[>..] = ["list", "describe", "exact", "in-process", "quick", "counters", "fail-on-regression"]
+
+    static let harnessValues: String[>..] = [
+        "filter", "save-baseline", "baseline", "baseline-dir", "samples", "sample-ms", "warm-up-ms", "budget-ms", "metric", "outliers",
+        "launches", "threshold", "markdown", "csv", "json", "history",
         // The command's own: what a history's rows begin with.
-        ("--stamp", true),
+        "stamp",
     ]
 
     /// '--sil' and '--asm': what the benchmarks chosen were compiled to, in
@@ -93,48 +93,37 @@ struct BenchCommand {
     /// own.
     static var keepsHarness: Bool => !BenchCommand.sil && !BenchCommand.asm
 
-    /// BenchCommand.Run.
-    static fn run(_ arguments: String[>..]) -> Int {
+    /// BenchCommand.Run: '--job' and '--compare', in the order given, are
+    /// the jobs; a '--compare' with a file is a baseline instead.
+    static fn run(_ parsed: ParsedArguments) -> Int {
         var jobs: BenchJob[>..] = []
-        BenchCommand.sil = false
-        BenchCommand.asm = false
-        var rest: String[>..] = []
-        var i = 0
-        while i < arguments.count {
-            let argument = arguments[i]
-            if argument == "--sil" {
-                BenchCommand.sil = true
-            } else if argument == "--asm" {
-                BenchCommand.asm = true
-            } else if argument == "--job" && i + 1 < arguments.count {
-                i += 1
-                guard let job = BenchCommand.parseJob(arguments[i]) else {
+        BenchCommand.sil = parsed.flag("sil")
+        BenchCommand.asm = parsed.flag("asm")
+        var baselines: String[>..] = []
+        for (option, value) in parsed.occurrences(["job", "compare"]) {
+            let given = value ?? ""
+            if option == "job" {
+                guard let job = BenchCommand.parseJob(given) else {
                     return BenchCommand.badUsage()
                 }
 
                 jobs.append(job)
-            } else if argument == "--compare" && i + 1 < arguments.count {
-                i += 1
-                let with = arguments[i]
-                if File.exists(with) {
-                    rest.append(contentsOf: ["--baseline", NativeBuild.fullPath(with)])
-                } else {
-                    jobs.append(BenchJob(name: with, buildFlags: [], variables: [], reference: with, compiler: none))
-                    jobs.append(BenchJob(name: "this", buildFlags: [], variables: [], reference: none, compiler: none))
-                }
-            } else if argument == "--job" || argument == "--compare" {
-                return BenchCommand.badUsage()
-            } else if argument == "--history" {
-                rest.append(contentsOf: ["--stamp", BenchCommand.stamp(), argument])
+            } else if File.exists(given) {
+                baselines.append(contentsOf: ["--baseline", NativeBuild.fullPath(given)])
             } else {
-                rest.append(argument)
+                jobs.append(BenchJob(name: given, buildFlags: [], variables: [], reference: given, compiler: none))
+                jobs.append(BenchJob(name: "this", buildFlags: [], variables: [], reference: none, compiler: none))
             }
-
-            i += 1
         }
 
+        guard var options = BenchCommand.parse(parsed) else {
+            return BenchCommand.badUsage()
+        }
+
+        baselines.append(contentsOf: options.harnessArguments)
+        options.harnessArguments = baselines
         if jobs.isEmpty {
-            return BenchCommand.runHarness(rest)
+            return BenchCommand.runHarness(options)
         }
 
         for at in 0..<jobs.count {
@@ -146,7 +135,7 @@ struct BenchCommand {
             }
         }
 
-        return BenchCommand.runJobs(rest, jobs)
+        return BenchCommand.runJobs(options, jobs)
     }
 
     /// '--job name=words'. BenchCommand.ParseJob.
@@ -201,65 +190,43 @@ struct BenchCommand {
     }
 
     /// The command line, for bench: HarnessCommand.Parse; none for one that
-    /// is not one.
-    static fn parse(_ arguments: String[>..]) -> BenchOptions? {
+    /// is not one. The harness's options go to it in the order given, a
+    /// history's stamped; then the names that select benchmarks, and what
+    /// follows '--'.
+    static fn parse(_ parsed: ParsedArguments) -> BenchOptions? {
         var options = BenchOptions()
-        var level: String? = none
-        var i = 0
-        while i < arguments.count {
-            let argument = arguments[i]
-            if argument == "--" {
-                i += 1
-                while i < arguments.count {
-                    options.harnessArguments.append(arguments[i])
-                    i += 1
-                }
+        var names = BenchCommand.harnessFlags
+        names.append(contentsOf: BenchCommand.harnessValues)
+        for (option, value) in parsed.occurrences(names) {
+            if option == "history" {
+                options.harnessArguments.append(contentsOf: ["--stamp", BenchCommand.stamp()])
+            }
 
-                break
-            } else if argument == "-O0" {
-                options.optimise = false
-                level = "0"
-            } else if argument == "-O1" || argument == "-O2" || argument == "-O3" || argument == "-Os" || argument == "-Oz" {
-                options.optimise = true
-                level = String(argument.dropFirst(2))
-            } else if argument == "--release" {
-                options.optimise = true
-            } else if argument == "--vectorize-report" {
-                options.vectorizeReport = true
-                options.optimise = true
-            } else if argument == "-g" {
-                options.debug = true
-            } else if argument == "-p" || argument == "--package" {
-                if i + 1 >= arguments.count {
-                    return none
-                }
+            options.harnessArguments.append("--" + option)
+            if let given = value {
+                options.harnessArguments.append(given)
+            }
+        }
 
-                i += 1
-                options.packageName = arguments[i]
-            } else if argument == "--exclusivity=checked" {
-                options.exclusivity = true
-            } else if argument == "--exclusivity=unchecked" {
-                options.exclusivity = false
-            } else if argument == "--harness-out" {
-                if i + 1 >= arguments.count {
-                    return none
-                }
+        let level = parsed.value("opt-level")
+        options.optimise = level != "0"
+        options.vectorizeReport = parsed.flag("vectorize-report")
+        if options.vectorizeReport || parsed.flag("release") {
+            options.optimise = true
+        }
 
-                i += 1
-                options.output = NativeBuild.fullPath(arguments[i])
-            } else if let option = BenchCommand.harnessOptions.first(where: { $0.0 == argument }) {
-                options.harnessArguments.append(argument)
-                if option.1 {
-                    if i + 1 >= arguments.count {
-                        return none
-                    }
+        options.debug = parsed.flag("debug")
+        options.packageName = parsed.value("package")
+        if let kept = parsed.value("exclusivity") {
+            options.exclusivity = kept == "checked"
+        }
 
-                    i += 1
-                    options.harnessArguments.append(arguments[i])
-                }
-            } else if argument.hasPrefix("-") {
-                return none
-            } else if argument.hasSuffix(".sb") {
+        if let path = parsed.value("harness-out") {
+            options.output = NativeBuild.fullPath(path)
+        }
+
+        for argument in parsed.values("inputs") {
+            if argument.hasSuffix(".sb") {
                 options.files.append(argument)
             } else if Directory.exists(argument) {
                 // A directory stands for every source file under it, as one program.
@@ -274,9 +241,9 @@ struct BenchCommand {
                 // Anything else selects benchmarks by name.
                 options.harnessArguments.append(argument)
             }
-
-            i += 1
         }
+
+        options.harnessArguments.append(contentsOf: parsed.values("harness"))
 
         // A benchmark is of the code 'sable build' makes: every pass of its level.
         options.optLevel = level ?? (options.optimise && !options.debug ? "2" : "0")
@@ -285,11 +252,7 @@ struct BenchCommand {
 
     /// HarnessCommand.Run: the files named, or the package (one: a
     /// benchmark is of one package).
-    static fn runHarness(_ arguments: String[>..]) -> Int {
-        guard let options = BenchCommand.parse(arguments) else {
-            return BenchCommand.badUsage()
-        }
-
+    static fn runHarness(_ options: BenchOptions) -> Int {
         if !options.files.isEmpty {
             guard let program = HarnessPrograms.ofFiles(options.files, optimise: options.optimise) else {
                 return 1
@@ -507,8 +470,8 @@ struct BenchCommand {
     /// A harness built for each job, by this compiler or the one it names,
     /// and the last of them run with the others to start.
     /// BenchCommand.RunJobs.
-    static fn runJobs(_ arguments: String[>..], _ jobs: BenchJob[>..]) -> Int {
-        guard let options = BenchCommand.parse(arguments), options.output == none else {
+    static fn runJobs(_ options: BenchOptions, _ jobs: BenchJob[>..]) -> Int {
+        if options.output != none {
             return BenchCommand.badUsage()
         }
 

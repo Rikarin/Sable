@@ -138,15 +138,23 @@ test("the language server is started as 'sable lsp' with the editor's settings",
   const client = recorded.clients[0];
   assert.equal(client.serverOptions.run.command, "/opt/sable/bin/sable");
   assert.deepEqual(client.serverOptions.run.args, ["lsp"]);
-  assert.deepEqual(client.clientOptions.initializationOptions, { inlayHints: { enable: true }, lints: { enable: true }, diagnostics: { workspace: true }, targets: {} });
+  assert.deepEqual(client.clientOptions.initializationOptions, { inlayHints: { enable: true, types: true, closureTypes: true, parameterNames: true, roots: true }, lints: { enable: true }, diagnostics: { workspace: true }, targets: {} });
   assert.equal(client.clientOptions.synchronize.configurationSection, "sable");
   assert.ok(client.isRunning());
 });
 
 test("inlay hints and lints can be turned off, and the server turned off", async () => {
-  const off = load({ folders: [tree({})], settings: { "sable.inlayHints.enable": false, "sable.lints.enable": false, "sable.diagnostics.workspace": false } });
+  const off = load({
+    folders: [tree({})],
+    settings: { "sable.inlayHints.enable": false, "sable.inlayHints.roots": false, "sable.lints.enable": false, "sable.diagnostics.workspace": false },
+  });
   await off.modules.extension.activate(context(os.tmpdir()));
-  assert.deepEqual(off.recorded.clients[0].clientOptions.initializationOptions, { inlayHints: { enable: false }, lints: { enable: false }, diagnostics: { workspace: false }, targets: {} });
+  assert.deepEqual(off.recorded.clients[0].clientOptions.initializationOptions, {
+    inlayHints: { enable: false, types: true, closureTypes: true, parameterNames: true, roots: false },
+    lints: { enable: false },
+    diagnostics: { workspace: false },
+    targets: {},
+  });
 
   const none = load({ folders: [tree({})], settings: { "sable.server.enable": false } });
   await none.modules.extension.activate(context(os.tmpdir()));
@@ -245,7 +253,7 @@ test("the target a package is analysed for is chosen, kept in the workspace's st
     },
   });
   await modules.extension.activate(context(os.tmpdir(), state));
-  assert.deepEqual(recorded.statusItems.map((i) => [i.id, i.selector]), [["sable.target", { language: "sable" }]]);
+  assert.deepEqual(recorded.statusItems.find((i) => i.id === "sable.target").selector, { language: "sable" });
 
   await recorded.commands.get("sable.chooseTarget")();
   assert.equal(picks.length, 3);
@@ -253,8 +261,9 @@ test("the target a package is analysed for is chosen, kept in the workspace's st
   assert.deepEqual(state["sable.targets"], chosen);
   const told = recorded.sent.find((s) => s.method === "workspace/didChangeConfiguration");
   assert.deepEqual(told.params, { settings: { sable: { targets: chosen } } });
-  assert.equal(recorded.statusItems[0].text, "macos arm64 · feature(default)");
-  assert.equal(recorded.statusItems[0].detail, "package app");
+  const target = recorded.statusItems.find((i) => i.id === "sable.target");
+  assert.equal(target.text, "macos arm64 · feature(default)");
+  assert.equal(target.detail, "package app");
 
   // The next session's server starts with it.
   const next = load({ folders: [tree({})] });
@@ -338,6 +347,61 @@ test("a listed task runs sable in a terminal of its own, shows what it prints, a
   // No server: all three are listed.
   const listed = recorded.diagnostics.get("sable build");
   assert.deepEqual(listed.get(path.join(root, "src", "main.sb")).map((d) => d.code), ["S3004", "S7003"]);
+});
+
+test("the language status item shows the file's package and the server's state; the status bar only an error", async () => {
+  const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN });
+  const { modules, recorded, vscode } = load({ folders: [root], editor: editor(path.join(root, "src", "main.sb"), MAIN) });
+  await modules.extension.activate(context(os.tmpdir()));
+
+  const item = recorded.statusItems.find((i) => i.id === "sable.server");
+  assert.deepEqual(item.selector, { language: "sable" });
+  assert.equal(item.text, "$(package) demo");
+  assert.match(item.detail, /running/);
+  assert.equal(item.command.command, "sable.restartServer");
+  const bar = recorded.statusBarItems.find((i) => i.id === "sable.status");
+  assert.equal(bar.visible, false);
+
+  // A file in no package.
+  vscode.window.activeTextEditor = editor(path.join(os.tmpdir(), "loose.sb"), MAIN);
+  await recorded.editorListeners.fire(vscode.window.activeTextEditor);
+  assert.equal(item.text, "no package");
+
+  // The server stops: an error, in the item and in the status bar.
+  await recorded.clients[0].stop();
+  assert.equal(item.severity, vscode.LanguageStatusSeverity.Error);
+  assert.equal(bar.visible, true);
+  assert.equal(bar.command, "sable.restartServer");
+});
+
+test("Collect Logs traces the server while asked, then writes one file and opens its folder", async () => {
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), "sable-logs-"));
+  const { modules, recorded } = load({
+    folders: [tree({})],
+    settings: { "sable.lints.enable": false },
+    answer: (text) => (/being recorded/.test(text) ? "Done" : undefined),
+  });
+  await modules.extension.activate(context(storage));
+  modules.sable.channel().appendLine("[Trace] Sending request 'textDocument/hover'");
+
+  const file = await recorded.commands.get("sable.collectLogs")();
+  assert.deepEqual(recorded.traces, ["verbose", "off"], "verbose while asked, then the setting's");
+  assert.equal(path.dirname(file), path.join(storage, "logs"));
+  const text = fs.readFileSync(file, "utf8");
+  for (const heading of ["## Versions", "## System", "## Settings", "## Analysis targets", "## The Sable output channel"]) {
+    assert.ok(text.includes(heading), heading);
+  }
+
+  assert.match(text, /VS Code: 1\.99\.0-mock/);
+  assert.match(text, /\[Trace\] Sending request 'textDocument\/hover'/);
+  assert.match(text, /"sable\.lints\.enable": false/);
+  const revealed = recorded.executed.find((e) => e.id === "revealFileInOS");
+  assert.equal(revealed.args[0].fsPath, file);
+
+  // Cancelled: nothing written.
+  const cancelled = load({ folders: [tree({})] });
+  await cancelled.modules.extension.activate(context(fs.mkdtempSync(path.join(os.tmpdir(), "sable-logs-"))));
+  assert.equal(await cancelled.recorded.commands.get("sable.collectLogs")(), undefined);
 });
 
 test("in a workspace of several folders, each folder's sable.path is its own", () => {

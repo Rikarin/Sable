@@ -4,6 +4,11 @@
 
 - Diagnostics of the build, check, test and bench tasks are listed once: what the language server
   lists already is left out, and a build's own (code generation, linking) stays.
+- **Sable: Collect Logs**, one file to attach to an issue.
+- A switch for each kind of inlay hint: `sable.inlayHints.types`, `closureTypes`, `parameterNames`
+  and `roots`.
+- The server's state and the file's package are a language status item (the `{}` by the language's
+  name); the status-bar item is shown only while the server is down.
 - Typing `///` above a declaration inserts a doc comment's skeleton (the server's
   `sable/onAutoInsert`), with the cursor on the summary.
 - Branches of `#if` that are not taken are dimmed (the `excludedCode` semantic token), and a

@@ -12,6 +12,7 @@ const debug = require("./debug");
 const autoInsert = require("./autoInsert");
 const targets = require("./targets");
 const build = require("./build");
+const logs = require("./logs");
 
 /** @param {vscode.ExtensionContext} context */
 async function activate(context) {
@@ -22,6 +23,7 @@ async function activate(context) {
   autoInsert.register(context);
   targets.register(context);
   build.register(context);
+  logs.register(context);
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration(async (event) => {

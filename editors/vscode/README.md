@@ -19,7 +19,11 @@ through `sable` too.
   code after reads comes back). **Organize imports** sorts the imports and drops the unused ones;
   to run it on save, add `"source.organizeImports": "explicit"` to `editor.codeActionsOnSave`.
   Each edit is formatted when the file was.
-- **Inlay hints** for inferred types, and for the roots the compiler infers.
+- **Inlay hints** for inferred types (of locals, and of closures), for the parameter an argument
+  without a label is for, and for the roots the compiler infers; each kind can be turned off.
+- **Status**: the `{}` by the language's name in the status bar shows the package the file is in,
+  how the language server is doing (with **Restart**), and what the file is analysed for. A
+  status-bar item appears only while the server is down.
 - **Doc comments**: typing `///` above a function, an initializer, a subscript or a type that has no
   doc comment yet inserts a skeleton, with the cursor on the summary: a `- parameter` line for each
   parameter, `- returns:` and `- throws:` where they apply, and an empty `sable` example (Tab moves
@@ -94,11 +98,30 @@ starts the debug adapter with the plugin imported.
 | --- | --- | --- |
 | `sable.path` | `sable` | The `sable` binary. `${workspaceFolder}` and `~` are expanded; in a workspace of several folders, each folder may set its own. |
 | `sable.server.enable` | `true` | Run the language server. |
-| `sable.inlayHints.enable` | `true` | Inlay hints: inferred types, and the roots a returned reference may point into. |
+| `sable.inlayHints.enable` | `true` | Inlay hints, all of them; each kind has its own switch: |
+| `sable.inlayHints.types` | `true` | A local's type, where it is inferred. |
+| `sable.inlayHints.closureTypes` | `true` | A closure's parameter and result types, where they are inferred. |
+| `sable.inlayHints.parameterNames` | `true` | The parameter an argument without a label is for, unless the argument already says it. |
+| `sable.inlayHints.roots` | `true` | What a reference a local holds, or a function returns, may refer into. |
 | `sable.lints.enable` | `true` | Report `sable check`'s lints as you type, at the package's `[lints]` levels. |
 | `sable.diagnostics.workspace` | `true` | Report the problems of every file in the workspace, not only of the open ones. |
 | `sable.codeLens.enable` | `true` | Run and Debug above `main`. |
 | `sable.trace.server` | `off` | Log the language server's messages to the Sable output. |
+
+## Reporting a problem
+
+**Sable: Collect Logs** records the language server's messages (a verbose trace) while you do again
+what went wrong; choose **Done** and it writes one file, `sable-logs-<time>.txt`, in the
+extension's log folder, and opens that folder. The file holds, each under a heading:
+
+- the versions: `sable --version` (and which binary), VS Code's, the extension's;
+- the system and architecture;
+- the `sable.*` settings, and the target each package is analysed for;
+- everything the **Sable** output channel showed since the extension started (its latest 4 MB),
+  the server's log and the trace among it.
+
+It holds your file paths and whatever the trace carried, which can be your code: read it before
+you attach it to an issue.
 
 ## Development
 

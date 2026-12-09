@@ -10,10 +10,64 @@ const path = require("path");
 /** @type {vscode.OutputChannel | undefined} */
 let output;
 
-/** The channel the extension's own messages and the commands it runs go to. */
+/** What the channel has shown, its latest part, for Collect Logs (logs.js). */
+let kept = "";
+const KEPT = 4 * 1024 * 1024;
+
+/** @param {string} text */
+function keep(text) {
+  kept += text;
+  if (kept.length > KEPT) {
+    kept = kept.slice(kept.length - KEPT);
+  }
+}
+
+/**
+ * The channel the extension's own messages, the commands it runs and the
+ * language server's log and trace go to. What it shows is kept, too.
+ * @returns {vscode.OutputChannel}
+ */
 function channel() {
-  output ??= vscode.window.createOutputChannel("Sable");
+  if (!output) {
+    const shown = vscode.window.createOutputChannel("Sable");
+    output = {
+      get name() {
+        return shown.name;
+      },
+      append(value) {
+        keep(value);
+        shown.append(value);
+      },
+      appendLine(value) {
+        keep(`${value}\n`);
+        shown.appendLine(value);
+      },
+      replace(value) {
+        kept = value;
+        shown.replace(value);
+      },
+      clear() {
+        kept = "";
+        shown.clear();
+      },
+      show(...args) {
+        /** @type {any} */ (shown).show(...args);
+      },
+      hide() {
+        shown.hide();
+      },
+      dispose() {
+        shown.dispose();
+      },
+    };
+  }
+
   return output;
+}
+
+/** What the channel has shown since the extension started (its latest 4 MB). */
+function logged() {
+  return kept;
 }
 
 /**
@@ -232,4 +286,4 @@ function packageName(root) {
   }
 }
 
-module.exports = { binary, folderOf, channel, run, stream, packageRoot, packageName, isPackage, manifestIn, MANIFEST_GLOB };
+module.exports = { binary, folderOf, channel, logged, run, stream, packageRoot, packageName, isPackage, manifestIn, MANIFEST_GLOB };

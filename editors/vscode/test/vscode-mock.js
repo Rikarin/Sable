@@ -188,6 +188,7 @@ const TaskGroup = { Build: { id: "build" }, Test: { id: "test" }, Clean: { id: "
 const TaskScope = { Global: 1, Workspace: 2 };
 const TaskRevealKind = { Always: 1, Silent: 2, Never: 3 };
 const StatusBarAlignment = { Left: 1, Right: 2 };
+const LanguageStatusSeverity = { Information: 0, Warning: 1, Error: 2 };
 const ProgressLocation = { SourceControl: 1, Window: 10, Notification: 15 };
 const DebugConfigurationProviderTriggerKind = { Initial: 1, Dynamic: 2 };
 const TestRunProfileKind = { Run: 1, Debug: 2, Coverage: 3 };
@@ -269,6 +270,9 @@ function create(world = {}) {
     changeListeners: new EventEmitter(),
     editorListeners: new EventEmitter(),
     statusItems: [],
+    statusBarItems: [],
+    // The language client's trace, each time it is set.
+    traces: [],
     // Diagnostic collections, by name: each a Map of a file's path to its diagnostics.
     diagnostics: new Map(),
     // What the language client sent the server: requests and notifications.
@@ -341,7 +345,11 @@ function create(world = {}) {
     activeTextEditor: world.editor,
     onDidChangeActiveTextEditor: recorded.editorListeners.event,
     createOutputChannel: (name) => ({ name, text: "", append(t) { this.text += t; }, appendLine(t) { this.text += `${t}\n`; }, show() {}, dispose() {} }),
-    createStatusBarItem: (id) => ({ id, show() { this.visible = true; }, dispose() {} }),
+    createStatusBarItem: (id) => {
+      const item = { id, visible: false, show() { this.visible = true; }, hide() { this.visible = false; }, dispose() {} };
+      recorded.statusBarItems.push(item);
+      return item;
+    },
     showInformationMessage: message("info"),
     showWarningMessage: message("warning"),
     showErrorMessage: message("error"),
@@ -354,6 +362,8 @@ function create(world = {}) {
   };
 
   const vscode = {
+    version: "1.99.0-mock",
+    LanguageStatusSeverity,
     Disposable,
     EventEmitter,
     Uri,
@@ -469,6 +479,10 @@ function create(world = {}) {
         return world.answers?.[method]?.(params) ?? null;
       }
 
+      async setTrace(trace) {
+        recorded.traces.push(trace);
+      }
+
       async sendNotification(method, params) {
         recorded.sent.push({ method, params });
       }
@@ -512,7 +526,7 @@ function load(world) {
   };
 
   const modules = {};
-  for (const name of ["sable", "freshness", "targets", "client", "commands", "tasks", "coverage", "testing", "debug", "autoInsert", "build", "extension"]) {
+  for (const name of ["sable", "freshness", "targets", "client", "commands", "tasks", "coverage", "testing", "debug", "autoInsert", "build", "status", "logs", "extension"]) {
     modules[name] = require(path.join(source, name));
   }
 
@@ -533,6 +547,7 @@ function context(storage, state = {}) {
     },
     globalStorageUri: Uri.file(path.join(storage, "global")),
     storageUri: Uri.file(path.join(storage, "workspace")),
+    logUri: Uri.file(path.join(storage, "logs")),
     extensionUri: Uri.file(path.join(__dirname, "..")),
   };
 }

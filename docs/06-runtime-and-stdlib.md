@@ -1792,6 +1792,41 @@ through another (S3239), so a conformance joining the two lives in the
 extension:
 Sable.DependencyInjection makes `Logger.Of` `Injectable`.
 
+### Naming a type at a call
+
+A library function whose type parameter no other argument fixes takes it
+as a metatype, `_ type: T.Type`, not as an explicit type argument
+(`f<T>()`, which the language allows, SYNTAX.md §12) nor from the result
+alone. A metatype costs nothing (a constant in a specialised instance, the
+metadata the callee needs anyway in an unspecialised one) and does what a
+type argument cannot: it opens a `Type` known only at run time
+(`Json.decode(t, from: text)` with `t: Type`), it names one parameter and
+leaves the others to be inferred (`withThrowingTaskGroup(of: Int.self) {...}`
+infers the group's result), and it is an argument like any other, labelled
+and placed where it reads.
+
+Its label says what the type is to the call:
+
+- `_` where the type is what the call is about: `Json.decode(_:from:)`,
+  `container.resolve(_:)`, `TypeInfo.of(_:)`, `body.json(_:)`,
+  `table.column(_:)`.
+- `as:` for a value read, reinterpreted or looked up as the type:
+  `RawPtr.load(as:)`, `Array.reinterpreted(as:)`, `reader.integer(as:)`,
+  `arguments.value(_:as:)`, `library.variable(_:as:)`,
+  `client.getJson(_:as:)`, `any.unpack(as:)`.
+- `of:` for the type of the elements or children: `withTaskGroup(of:_:)`,
+  `TypeInfo.attributes(of:)`, `meter.counter(_:of:)`,
+  `Json.elements(of:reading:)`, `quantizer.image(of:)`.
+- `to:` for a conversion: `RawPtr.cast(to:)`, `Image.converted(to:)`.
+- The role, where a function takes the types of a closure's parts:
+  `withContinuation(returning:throwing:_:)`, `factory(_:taking:)`.
+
+Inference from the result alone is kept for `StringProtocol.parse()`, whose
+result is nearly always annotated (`let port: Int = try text.parse()`), and
+for code inside a module; anywhere else the result's type is a metatype
+argument. Where `parse()`'s result is not annotated, `text.parse<Int>()`
+names it.
+
 ### Benchmarks
 
 A benchmark (`@bench`, docs/05 §5.1) takes a `Bencher` and gives its `iterate`

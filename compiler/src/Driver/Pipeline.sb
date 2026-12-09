@@ -101,6 +101,12 @@ struct Pipeline {
     /// gives (the C#'s DumpCommand and CheckedLibraryWhole). A build
     /// compiles once, as the C#'s does: its '--emit sil' after a first
     /// build in a cache has the library lowered whole.
+    ///
+    /// 'eachPassTo': with 'eachPass', where the module after lowering and
+    /// after each pass is written as it is printed, rather than kept in the
+    /// text returned (#676): a large program's, after every pass, is more
+    /// than one string holds. A compile that will be made again prints no
+    /// pass, so that each is written once.
     static fn compile(
         _ given: SourceFile[>..],
         _ eachPass: Bool,
@@ -114,11 +120,16 @@ struct Pipeline {
         library: Bool = false,
         paragraphs: Bool = false,
         profile: (any SilPass)? = none,
-        again: Bool = false
+        again: Bool = false,
+        eachPassTo: ((String) -> Void)? = none
     ) -> (String, SilModule?, Bool) {
-        var result = Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, none)
-        if again && result.3 && !result.2 {
-            result = Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, none)
+        let holds = again && eachPassTo != none
+        var result = Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, none, eachPassTo: eachPassTo, holdIfWhole: holds)
+        // Made again when it checked the library whole: when it succeeded,
+        // as always; when it failed too, where its passes were held back,
+        // so that they are written.
+        if again && result.3 && (!result.2 || holds) {
+            result = Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, none, eachPassTo: eachPassTo)
         }
 
         return (result.0, result.1, result.2)
@@ -187,7 +198,9 @@ struct Pipeline {
         _ profile: (any SilPass)?,
         _ warning: Bool?,
         _ collected: PipelineErrors? = none,
-        timings: BuildTimings? = none
+        timings: BuildTimings? = none,
+        eachPassTo: ((String) -> Void)? = none,
+        holdIfWhole: Bool = false
     ) -> (String, SilModule?, Bool, Bool, String[>..]) {
         // 'warning': none, the warnings are not wanted; true, they are
         // written first; false, only returned. 'collected': the errors are
@@ -312,16 +325,28 @@ struct Pipeline {
         started = BuildTimings.start(timings)
         SilPassManager.removeUnreachable(silModule)
         BuildTimings.end(timings, "remove unreachable", started)
-        if eachPass {
-            output.append("// after lowering\n")
-            output.append(SilPrinter.print(silModule))
+        // Each pass's module, written where 'eachPassTo' says as it is
+        // printed, else kept in the output; none in a compile that checked
+        // the library whole and will be made again ('holdIfWhole').
+        let writesPasses = eachPass && !(holdIfWhole && checkedWhole)
+        let written = { (text: String) in
+            if let sink = eachPassTo {
+                sink(text)
+            } else {
+                output.append(text)
+            }
+        }
+
+        if writesPasses {
+            written("// after lowering\n")
+            written(SilPrinter.print(silModule))
         }
 
         started = BuildTimings.start(timings)
         do {
-            try SilPassManager.run(silModule, SilPassManager.forLevel(optLevel, profile), eachPass ? { passName, passed in
-                output.append("// after \(passName)\n")
-                output.append(SilPrinter.print(passed))
+            try SilPassManager.run(silModule, SilPassManager.forLevel(optLevel, profile), writesPasses ? { passName, passed in
+                written("// after \(passName)\n")
+                written(SilPrinter.print(passed))
             } : none, finished: BuildTimings.lap(timings, "pass: "))
         } catch {
             errors.internalError("internal error: \(error)")

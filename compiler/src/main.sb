@@ -334,7 +334,18 @@ fn dump(_ parsed: ParsedArguments) -> Int {
             }
         }
     } else if layer == "sil" && inputs.count == 1 {
-        let (text, _, failed) = sil(inputs[0], options, eachPass, level ?? "0")
+        // With --each-pass, each pass's module is written as it is printed
+        // (#676): all of them, for a large program, are more than one
+        // string holds.
+        let found = FoundFunctions()
+        let streamed = { (piece: String) in
+            let chosen = TextBuilder()
+            keepFunctions(chosen, piece, false, functions, found)
+            var stdout = StandardOutput()
+            stdout.write(chosen.build())
+        }
+
+        let (text, _, failed) = sil(inputs[0], options, eachPass, level ?? "0", eachPassTo: eachPass ? streamed : none)
         if failed {
             output.append(text)
             var stdout = StandardOutput()
@@ -342,7 +353,8 @@ fn dump(_ parsed: ParsedArguments) -> Int {
             return 1
         }
 
-        status = onlyFunctions(output, text, false, functions)
+        keepFunctions(output, text, false, functions, found)
+        status = missingFunctions(found, false, functions)
     } else if layer == "ir" && inputs.count == 1 {
         // The program's IR after the passes of its opt-level, as 'sable
         // build --emit llvm-ir' writes it: no debug information, the
@@ -542,10 +554,10 @@ fn bound(_ path: String, _ options: ParseOptions) -> String {
 
 /// The program lowered to SIL and through the passes of the opt-level
 /// ('Pipeline.compile'), the file as given its name.
-fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool, _ optLevel: String, printing: Bool = true) -> (String, SilModule?, Bool) {
+fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool, _ optLevel: String, printing: Bool = true, eachPassTo: ((String) -> Void)? = none) -> (String, SilModule?, Bool) {
     let text = Library.source(path)
     let tree = SourceFile(path.replacing("\\", with: "/"), ParsedFile.parse(text, options), directory: BuildCommand.directoryOf(path))
-    return Pipeline.compile([tree], eachPass, optLevel: optLevel, printing: printing, again: true)
+    return Pipeline.compile([tree], eachPass, optLevel: optLevel, printing: printing, again: true, eachPassTo: eachPassTo)
 }
 
 /// Of a SIL or IR dump, the functions of the names given, each from its
@@ -555,12 +567,25 @@ fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool, _ optLevel: St
 /// 'sable.' its symbol has. Returns the exit status: 1 when a name is of no
 /// function. DumpCommand.OnlyFunctions.
 fn onlyFunctions(_ output: TextBuilder, _ text: String, _ ir: Bool, _ names: String[>..]) -> Int {
+    let found = FoundFunctions()
+    keepFunctions(output, text, ir, names, found)
+    return missingFunctions(found, ir, names)
+}
+
+/// The names of the functions 'keepFunctions' kept, over every piece of a
+/// dump it was given.
+final class FoundFunctions {
+    var names = Set<String>()
+}
+
+/// Of a piece of a SIL or IR dump, whole lines, what 'onlyFunctions'
+/// keeps, appended to the output; the names kept added to 'found'.
+fn keepFunctions(_ output: TextBuilder, _ text: String, _ ir: Bool, _ names: String[>..], _ found: FoundFunctions) {
     if names.isEmpty {
         output.append(text)
-        return 0
+        return
     }
 
-    var found = Set<String>()
     let lines = text.split("\n")
     var i = 0
     while i < lines.count {
@@ -586,7 +611,7 @@ fn onlyFunctions(_ output: TextBuilder, _ text: String, _ ir: Bool, _ names: Str
             continue
         }
 
-        found.insert(chosen)
+        found.names.insert(chosen)
         while i < lines.count {
             output.append(lines[i])
             output.append("\n")
@@ -600,10 +625,14 @@ fn onlyFunctions(_ output: TextBuilder, _ text: String, _ ir: Bool, _ names: Str
         output.append("\n")
         i += 1
     }
+}
 
+/// The exit status of a dump limited to functions: 1, each named, when a
+/// name given is of no function kept.
+fn missingFunctions(_ found: FoundFunctions, _ ir: Bool, _ names: String[>..]) -> Int {
     var status = 0
     for name in names {
-        if !found.contains(name) {
+        if !found.names.contains(name) {
             printFailure("sable: no function '\(name)' in the \(ir ? "IR" : "SIL")")
             status = 1
         }

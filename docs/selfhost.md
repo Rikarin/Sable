@@ -374,9 +374,13 @@ sil` and `dump ir` take `-O<level>`, and lower for an optimised build
 above `-O0`. At `-O1` and `-O2`, in the specialised generics mode, every
 program of `tests/corpus`, `tests/programs` and `examples` gives the C#'s
 SIL after each pass and its IR, `examples/08-traceroute.sb`'s error
-included (neither compiled it then). `examples/10-chat.sb` and `10-orders-controllers.sb` are held
-to the C#'s IR only: the C# driver runs out of memory writing their SIL
-after every pass.
+included (neither compiled it then). `examples/10-chat.sb` and
+`10-orders-controllers.sb` were held to the C#'s IR only: the C# driver ran
+out of memory writing their SIL after every pass, which it built as one
+string. The port writes each pass's SIL as the pass ends (#676): `dump sil
+examples/10-chat.sb -O2 --each-pass` writes its 1.1 GB in under six minutes
+on Windows x86_64, at most 1.7 GB in memory. With the C# gone, the two are
+not compared after each pass.
 
 Without `--each-pass` the C#'s SIL of a program with async functions
 carries more than the port's (1,181 more functions at `-O0` for 10-chat):

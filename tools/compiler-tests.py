@@ -1867,7 +1867,11 @@ class LspSession:
 def check_clean(out, err, status, *_):
     lines = [l for l in (out + err).split("\n") if re.match(r"^error(\[| S\d)", l)]
     if status != 0 or lines:
-        return f"exit {status}" + "".join("\n    " + l for l in lines[:5])
+        if not lines:
+            # Nothing says why: the end of standard error does, which the
+            # case's view (view: none) would otherwise hide.
+            lines = [l for l in err.rstrip("\n").split("\n") if l.strip()][-8:]
+        return f"exit {status}" + "".join("\n    " + l for l in lines[:8])
     return None
 
 

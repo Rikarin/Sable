@@ -1778,7 +1778,7 @@ Sable.Interop       C's types by name (CInt, CLong, CChar, CSize, CWChar),
                     CStr, CString, withCString, withWideCString,
                     withCStrings, CFunction and cFunction, CCallback,
                     withCallback, DynamicLibrary (open, symbol, function,
-                    variable), OwnedFd, OwnedHandle (Windows)
+                    variable, address), OwnedFd, OwnedHandle (Windows)
 Sable.Reflect       the reflection surface described above
 ```
 

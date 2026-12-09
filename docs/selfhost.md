@@ -2135,9 +2135,7 @@ casts: in Sable a `union` of value kinds.
    as one does (8.5 GB before), and leaves nothing behind
    (`SABLE_CHECK_LEAKS`).
 7. Smaller: regexes compiled at build time, an enum's cases listed,
-   redirecting the console, socket readiness (the interpreter polls), a
-   dynamic library's symbol as an address (`DynamicLibrary` calls it but
-   does not give it).
+   redirecting the console, socket readiness (the interpreter polls).
 
 ### What the C# leans on in the language
 

@@ -1262,7 +1262,27 @@ calls `f`, and stores where it read.
 
 `_ = f()` drops what `f` gives: the value is made and destroyed, and the
 expression gives nothing. It is how the result of a function that is not
-`@discardable` is left unused on purpose. `_` is no expression anywhere else.
+`@discardable` is left unused on purpose.
+
+A tuple of places on the left of `=` takes the right side apart, as Swift's
+does: `(a, b) = f()` gives `a` the first element and `b` the second.
+
+```sable
+(a, b) = (b, a)                 // swaps
+(p.x, xs[i]) = pair()           // any place an assignment could write
+((a, b), _) = nested()          // nested; '_' drops its element
+```
+
+Each element is a place a plain `=` could write, a `_`, or a tuple of them
+(written with parentheses, or not). The right side is evaluated whole first,
+then each place is given its element, left to right, as by an assignment of
+its own: an element is converted to its place's type, and what the places
+are typed tells a tuple written out what its literals are (`(small, _) = (1,
+2)` with `small: U8`). The right side must be a tuple of the same shape
+(S3004), and only `=` takes a tuple apart (S3010). An element that is not
+such a place is named (S3010). A `let` declared with no value may be one of
+the places, and the rule of §3 holds: each place counts as its assignment.
+`_` is no expression anywhere else.
 
 Custom operators are **not** supported. Precedence is fixed by the grammar.
 

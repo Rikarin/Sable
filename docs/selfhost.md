@@ -1600,7 +1600,10 @@ To be done after the deletion, each in its issue:
    command wrote) and `check: absent <path>`, and a stderr grep for
    output with addresses. The registry tests then run `sable registry
    serve` (the port has it) as a `before:` in the background, on
-   loopback.
+   loopback. Done in #687 with `steps`: `file`/`files` show what a
+   command wrote or left, `start`, `send`, `signal`, `wait` and `end`
+   drive a program in the background, and `sable dump ir --after-llvm`
+   shows the IR after clang's passes, which item 5 no longer drops.
 3. **Keep as cases, newly written** what guards the library's interface
    (AGENTS.md "The library's interface"): `LibrarySymbolsTests` and
    `LibrarySourceTests` as `cli/` cases of a build with
@@ -1615,8 +1618,7 @@ To be done after the deletion, each in its issue:
    compiler/fuzz`.
 5. **Drop**: timing and throughput (no test may depend on the clock),
    harness internals (the port's harness is tested by its output),
-   interpreter and SABLE_STATS counters, IR after clang -O2, red-node
-   identity, the C# lint plugins and the visualiser (gone). The debugger
+   interpreter and SABLE_STATS counters, red-node identity, the C# lint plugins and the visualiser (gone). The debugger
    tests (DebuggerTests, GdbTests) are not dropped: they become
    `requires: lldb` (or `gdb`) cases where what they check is a command's
    output (the test job installs lldb; `cli/gdb-scripts-tests.sb` is one

@@ -37,3 +37,197 @@ module App
 struct S { }
 
 fn main() { }
+//=== a-generator-is-given-the-declaration-as-written
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// SourceGeneratorTests: a generator that writes what it was given into the
+// file it writes, as comments: the declaration's keyword, name, module,
+// file, parameters, conformances, imports, attributes (with each argument's
+// label, text and string), fields and cases, as written. A declaration
+// whose attribute no generator answers is given to none. (The program is
+// what a generator is given, not one that checks: its own errors are not
+// shown.)
+cd app
+sable check -q | -
+files target/generated
+file target/generated/app/echo/Pair.echo.sb target/generated/app/echo/Shape.echo.sb target/generated/app/echo/Level.echo.sb | grep ^// (?!Written)
+//--- app/sable.toml
+[package]
+name = "app"
+version = "1.0.0"
+
+[dependencies]
+gen = { path = "../gen" }
+//--- app/src/file0.sb
+module App
+
+import Sable.Text
+
+@echo(tag: "a\tb", 3)
+public struct Pair<A, B>: Equatable {
+    public var first: A
+    let second: B? = none
+    static let count = 2
+    var computed: Int => 1
+    @rename("s") var third: String
+}
+
+@echo
+union Shape {
+    @tag Circle(radius: F64),
+    Point,
+    Rect(F64, F64)
+}
+
+@echo
+enum Level {
+    Low = 1,
+    High
+}
+
+@other
+struct Ignored { }
+//--- gen/sable.toml
+[package]
+name = "gen"
+version = "1.0.0"
+//--- gen/generators/echo.sb
+module Echo
+
+import Sable.Generators
+import Sable.Text
+
+@generator("echo")
+fn echo(_ d: Declaration, into output: inout Output) {
+    let t = TextBuilder()
+    t.appendLine("// \(d.keyword) \(d.name) in \(d.moduleName) public=\(d.isPublic) from \(d.file)")
+    t.appendLine("// parameters [\(d.typeParameters.joined(separator: ","))]")
+    t.appendLine("// conformances [\(d.conformances.joined(separator: ","))]")
+    t.appendLine("// imports \(d.imports.joined(separator: ","))")
+    for a in d.attributes {
+        var arguments: String[>..] = []
+        for argument in a.arguments {
+            arguments.append("\(argument.label)=\(argument.text)/\(argument.string ?? "-")")
+        }
+        t.appendLine("// attribute \(a.name)(\(arguments.joined(separator: ";")))")
+    }
+    for f in d.fields {
+        t.appendLine("// field \(f.name): \(f.type) var=\(f.isMutable) default=\(f.hasDefault) public=\(f.isPublic) attributes=\(f.attributes.count)")
+    }
+    for c in d.cases {
+        var payload: String[>..] = []
+        for p in c.payload {
+            payload.append("\(p.name):\(p.type)")
+        }
+        t.appendLine("// case \(c.name)(\(payload.joined(separator: ","))) raw=\(c.rawValue ?? "-") attributes=\(c.attributes.count)")
+    }
+    output.add(file: "\(d.name).echo.sb", t.build())
+}
+//=== an-attribute-in-a-generated-file-starts-no-generator
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// What a generator wrote is compiled, but never given to a generator: the
+// '@more' it writes makes no 'SMoreMore.sb'.
+cd app
+sable check -q
+files target/generated
+//--- app/sable.toml
+[package]
+name = "app"
+version = "1.0.0"
+//--- app/src/lib.sb
+module App
+
+@more
+public struct S { }
+//--- app/generators/more.sb
+module More
+
+import Sable.Generators
+
+@generator("more")
+fn more(_ d: Declaration, into output: inout Output) {
+    output.add(file: "\(d.name)More.sb", "@more\npublic struct \(d.name)More { }\n")
+}
+//=== a-file-no-longer-generated-is-removed
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// The generated file of a declaration that is gone is removed at the next
+// check.
+cd top
+sable check -q
+files target/generated
+copy {case}/edits/lib.sb {case}/app/src/lib.sb
+sable check -q
+files target/generated
+//--- describe/sable.toml
+[package]
+name = "describe"
+version = "1.0.0"
+//--- describe/src/lib.sb
+module Describe
+
+public fn version() -> Int { return 1 }
+//--- describe/generators/describe.sb
+module Describe
+
+import Sable.Generators
+import Sable.Text
+
+@generator("describe", members: ["hidden"])
+fn describe(_ declaration: Declaration, into output: inout Output) {
+    let text = TextBuilder()
+    let label = declaration.trigger.string(named: "label") ?? declaration.name
+    text.appendLine("extension \(declaration.typeName) {")
+    text.appendLine("    fn describe() -> String {")
+    var parts: String[>..] = []
+    for field in declaration.fields {
+        if field.attribute(named: "hidden") == none {
+            parts.append("\(field.name): \\(self.\(field.name))")
+        }
+    }
+    let all = parts.joined(separator: ", ")
+    text.appendLine("        return \"\(label) { \(all) }\"")
+    text.appendLine("    }")
+    text.appendLine("}")
+    output.add(file: "\(declaration.name).describe.sb", text.build())
+}
+//--- app/sable.toml
+[package]
+name = "app"
+version = "1.0.0"
+
+[dependencies]
+describe = { path = "../describe" }
+//--- app/src/lib.sb
+module App
+
+@describe
+public struct Point {
+    public var x: Int
+    public var y: Int
+}
+
+public fn origin() -> String { return Point(x: 0, y: 0).describe() }
+//--- top/sable.toml
+[package]
+name = "top"
+version = "1.0.0"
+
+[dependencies]
+app = { path = "../app" }
+//--- top/src/main.sb
+module Top
+
+import App
+
+fn main() {
+    print(origin())
+}
+//--- edits/lib.sb
+module App
+
+public fn origin() -> String { return "none" }

@@ -1,24 +1,28 @@
 // @ts-check
 // Tasks: `sable build`, `run`, `test`, `check`, `bench`, `fmt` and `clean`
-// for every package in the workspace, with the compiler's diagnostics
-// matched into the Problems panel by `$sable`.
+// for every package in the workspace. Build, check, test and bench list
+// their diagnostics in Problems through build.js, leaving out what the
+// language server lists already (#700); run's are matched by `$sable`.
 "use strict";
 
 const vscode = require("vscode");
 const path = require("path");
 const sable = require("./sable");
+const build = require("./build");
 
 const TYPE = "sable";
 
-/** @type {{ command: string, group?: vscode.TaskGroup, matcher: boolean, detail: string }[]} */
+// How each lists diagnostics: "listed" through build.js, "matcher" by
+// `$sable` (run, whose program may read its terminal), "none".
+/** @type {{ command: string, group?: vscode.TaskGroup, diagnostics: "listed" | "matcher" | "none", detail: string }[]} */
 const COMMANDS = [
-  { command: "build", group: vscode.TaskGroup.Build, matcher: true, detail: "compile the package" },
-  { command: "check", group: vscode.TaskGroup.Build, matcher: true, detail: "type-check and lint, without generating code" },
-  { command: "run", matcher: true, detail: "compile and run" },
-  { command: "test", group: vscode.TaskGroup.Test, matcher: true, detail: "run the @test functions" },
-  { command: "bench", matcher: true, detail: "run the @bench functions" },
-  { command: "fmt", matcher: false, detail: "format every source file" },
-  { command: "clean", group: vscode.TaskGroup.Clean, matcher: false, detail: "remove target/" },
+  { command: "build", group: vscode.TaskGroup.Build, diagnostics: "listed", detail: "compile the package" },
+  { command: "check", group: vscode.TaskGroup.Build, diagnostics: "listed", detail: "type-check and lint, without generating code" },
+  { command: "run", diagnostics: "matcher", detail: "compile and run" },
+  { command: "test", group: vscode.TaskGroup.Test, diagnostics: "listed", detail: "run the @test functions" },
+  { command: "bench", diagnostics: "listed", detail: "run the @bench functions" },
+  { command: "fmt", diagnostics: "none", detail: "format every source file" },
+  { command: "clean", group: vscode.TaskGroup.Clean, diagnostics: "none", detail: "remove target/" },
 ];
 
 /**
@@ -31,13 +35,16 @@ const COMMANDS = [
 function task(command, args, cwd, scope, definition) {
   const known = COMMANDS.find((c) => c.command === command);
   const name = args.length > 0 ? `${command} ${args.join(" ")}` : command;
+  // A command the extension does not know is matched by `$sable`, as run is.
+  const diagnostics = known?.diagnostics ?? "matcher";
+  const binary = sable.binary(cwd);
   const created = new vscode.Task(
     /** @type {vscode.TaskDefinition} */ (definition ?? { type: TYPE, command, args, cwd }),
     scope,
     name,
     "sable",
-    new vscode.ProcessExecution(sable.binary(cwd), [command, ...args], { cwd }),
-    known?.matcher === false ? [] : ["$sable"],
+    diagnostics === "listed" ? build.execution(binary, [command, ...args], cwd) : new vscode.ProcessExecution(binary, [command, ...args], { cwd }),
+    diagnostics === "matcher" ? ["$sable"] : [],
   );
   if (known) {
     created.detail = known.detail;

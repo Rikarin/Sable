@@ -1,0 +1,215 @@
+// @ts-check
+// A task's diagnostics, listed once (#700). The language server reports a
+// file's errors as you type; a `sable build`, `check`, `test` or `bench`
+// task reports them again. Such a task runs in a terminal of the
+// extension's own, which reads what sable prints as the `$sable` problem
+// matcher would, and lists in Problems (as "sable build") only what the
+// server does not: the codes only a build reports (code generation's and
+// linking's, which the server names through `sable/buildOnlyDiagnosticCodes`),
+// diagnostics without a code, and every diagnostic of a file the server
+// does not diagnose.
+"use strict";
+
+const vscode = require("vscode");
+const cp = require("child_process");
+const path = require("path");
+
+/** @typedef {{ file: string, line: number, column: number, severity: string, code: string | undefined, message: string }} Found */
+
+/** @type {vscode.DiagnosticCollection | undefined} */
+let collection;
+
+/** What each task's run listed, by its directory and command, so that the next run replaces it. */
+/** @type {Map<string, vscode.Uri[]>} */
+const listed = new Map();
+
+/** The codes only a build reports, as the server last said, or undefined before it has. */
+/** @type {Set<string> | undefined} */
+let buildOnly;
+
+/** @param {vscode.ExtensionContext} context */
+function register(context) {
+  collection = vscode.languages.createDiagnosticCollection("sable build");
+  context.subscriptions.push(collection);
+}
+
+/**
+ * Asks the server which codes only a build reports. Without an answer,
+ * the ranges the compiler gives them: S7000-S8999, code generation and
+ * linking.
+ * @param {{ sendRequest(method: string, params?: unknown): Promise<any> }} client
+ */
+async function learn(client) {
+  try {
+    const answer = await client.sendRequest("sable/buildOnlyDiagnosticCodes");
+    buildOnly = Array.isArray(answer?.codes) ? new Set(answer.codes.map(String)) : undefined;
+  } catch {
+    buildOnly = undefined;
+  }
+}
+
+/** @param {string} code */
+function isBuildOnly(code) {
+  if (buildOnly) {
+    return buildOnly.has(code);
+  }
+
+  const n = Number(code.slice(1));
+  return n >= 7000 && n < 9000;
+}
+
+/**
+ * The diagnostics in what sable printed: a `severity[S####]: message` line,
+ * then its ` --> file:line:column` (what `$sable` matches), the file
+ * resolved against the task's directory. A diagnostic without a code is
+ * read too, where one has a place.
+ * @param {string} output
+ * @param {string} cwd
+ * @returns {Found[]}
+ */
+function parse(output, cwd) {
+  const found = [];
+  /** @type {{ severity: string, code: string | undefined, message: string } | undefined} */
+  let pending;
+  for (const line of output.split(/\r?\n/)) {
+    const head = /^(error|warning|info|hint)(?:\[(S\d+)\])?: (.*)$/.exec(line);
+    if (head) {
+      pending = { severity: head[1], code: head[2], message: head[3] };
+      continue;
+    }
+
+    const place = /^\s*--> (.+):(\d+):(\d+)$/.exec(line);
+    if (place && pending) {
+      found.push({ ...pending, file: path.resolve(cwd, place[1]), line: Number(place[2]), column: Number(place[3]) });
+      pending = undefined;
+    }
+  }
+
+  return found;
+}
+
+/**
+ * Whether the language server lists a diagnostic already: it is running,
+ * it diagnoses the file (an open one, or any with
+ * `sable.diagnostics.workspace`), and the code is one it reports.
+ * @param {Found} found
+ */
+function coveredByServer(found) {
+  if (!require("./client").running() || !found.code || isBuildOnly(found.code)) {
+    return false;
+  }
+
+  // An open file; or, with 'sable.diagnostics.workspace', any in a folder
+  // of the workspace (not a dependency's from elsewhere).
+  if ((vscode.workspace.textDocuments ?? []).some((d) => d.uri.fsPath === found.file)) {
+    return true;
+  }
+
+  const workspace = vscode.workspace.getConfiguration("sable").get("diagnostics.workspace", true);
+  return workspace && vscode.workspace.getWorkspaceFolder(vscode.Uri.file(found.file)) !== undefined;
+}
+
+/**
+ * Lists what a task's run found and the server does not, in place of what
+ * the task's previous run listed.
+ * @param {string} key
+ * @param {Found[]} found
+ */
+function publish(key, found) {
+  for (const uri of listed.get(key) ?? []) {
+    collection?.delete(uri);
+  }
+
+  /** @type {Map<string, vscode.Diagnostic[]>} */
+  const byFile = new Map();
+  for (const each of found) {
+    if (coveredByServer(each)) {
+      continue;
+    }
+
+    const at = new vscode.Position(Math.max(each.line - 1, 0), Math.max(each.column - 1, 0));
+    const diagnostic = new vscode.Diagnostic(new vscode.Range(at.line, at.character, at.line, at.character), each.message, severityOf(each.severity));
+    diagnostic.source = "sable";
+    if (each.code) {
+      diagnostic.code = each.code;
+    }
+
+    byFile.set(each.file, [...(byFile.get(each.file) ?? []), diagnostic]);
+  }
+
+  const uris = [];
+  for (const [file, diagnostics] of byFile) {
+    const uri = vscode.Uri.file(file);
+    collection?.set(uri, diagnostics);
+    uris.push(uri);
+  }
+
+  listed.set(key, uris);
+}
+
+/** @param {string} severity */
+function severityOf(severity) {
+  return severity === "error"
+    ? vscode.DiagnosticSeverity.Error
+    : severity === "warning"
+      ? vscode.DiagnosticSeverity.Warning
+      : severity === "info"
+        ? vscode.DiagnosticSeverity.Information
+        : vscode.DiagnosticSeverity.Hint;
+}
+
+/**
+ * How a task runs `sable <args>` in `cwd`: in a terminal of the
+ * extension's own, which lists its diagnostics as above when it ends. The
+ * command is on it as a ProcessExecution has it (`process`, `args`,
+ * `options.cwd`), for what looks.
+ * @param {string} binary
+ * @param {string[]} args
+ * @param {string} cwd
+ */
+function execution(binary, args, cwd) {
+  const created = new vscode.CustomExecution(async () => terminal(binary, args, cwd));
+  return Object.assign(created, { process: binary, args, options: { cwd } });
+}
+
+/**
+ * @param {string} binary
+ * @param {string[]} args
+ * @param {string} cwd
+ * @returns {vscode.Pseudoterminal}
+ */
+function terminal(binary, args, cwd) {
+  const written = new vscode.EventEmitter();
+  const closed = new vscode.EventEmitter();
+  /** @type {cp.ChildProcess | undefined} */
+  let child;
+  return {
+    onDidWrite: written.event,
+    onDidClose: closed.event,
+    open() {
+      let output = "";
+      const show = (/** @type {Buffer} */ chunk) => {
+        const text = chunk.toString("utf8");
+        output += text;
+        written.fire(text.replace(/\r?\n/g, "\r\n"));
+      };
+      written.fire(`> ${[binary, ...args].join(" ")}\r\n`);
+      child = cp.spawn(binary, args, { cwd, env: process.env });
+      child.stdout?.on("data", show);
+      child.stderr?.on("data", show);
+      child.on("error", (error) => {
+        written.fire(`${error.message}\r\n`);
+        closed.fire(1);
+      });
+      child.on("close", (code) => {
+        publish(`${cwd}\n${args[0]}`, parse(output, cwd));
+        closed.fire(code ?? 1);
+      });
+    },
+    close() {
+      child?.kill();
+    },
+  };
+}
+
+module.exports = { register, learn, parse, publish, execution, isBuildOnly };

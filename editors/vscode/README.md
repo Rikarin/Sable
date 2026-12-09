@@ -41,7 +41,9 @@ through `sable` too.
   outcomes of the decisions on a line (an `if` either way, each `match` arm, the right side of `&&`)
   happened, from `target/coverage/lcov.info`.
 - **Tasks** for `build`, `check`, `run`, `test`, `bench`, `fmt` and `clean` in every package
-  (Terminal → Run Task → sable). Their diagnostics reach the Problems panel through `$sable`.
+  (Terminal → Run Task → sable). What `build`, `check`, `test` and `bench` report is listed in
+  Problems once: an error the language server lists already is not listed again, and a build's own
+  (code generation, linking) is. `run`'s diagnostics are matched by `$sable`.
 - **Debugging** with lldb: Sable's formatters are loaded, so a `String` shows its text, a list its
   elements, and a union its case.
 - **Snippets**, and highlighting for Sable code blocks in Markdown.

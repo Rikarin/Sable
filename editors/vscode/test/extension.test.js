@@ -269,6 +269,77 @@ test("the excluded-code token type is declared, dimmed as a comment", () => {
   assert.match(scopes.scopes.excludedCode[0], /^comment\./);
 });
 
+const CHECKED = [
+  "error[S3004]: cannot convert 'Int' to 'String'",
+  "  --> src/main.sb:4:21",
+  "",
+  "error[S7003]: instantiating 'f' never ends",
+  "  --> src/main.sb:9:5",
+  "",
+  "warning[S3300]: constant 'x' is never read",
+  "   --> ../elsewhere/lib.sb:2:9",
+  "",
+  "error: could not check the package: it has errors",
+].join("\n");
+
+test("a task's output is read as $sable reads it, a diagnostic without a code too", () => {
+  const { modules } = load({ folders: [] });
+  const found = modules.build.parse(CHECKED + "\nerror: linking failed\n  --> src/main.sb:1:1\n", "/w/app");
+  assert.deepEqual(
+    found.map((f) => [f.severity, f.code, path.relative("/w", f.file).split(path.sep).join("/"), f.line, f.column]),
+    [
+      ["error", "S3004", "app/src/main.sb", 4, 21],
+      ["error", "S7003", "app/src/main.sb", 9, 5],
+      ["warning", "S3300", "elsewhere/lib.sb", 2, 9],
+      ["error", undefined, "app/src/main.sb", 1, 1],
+    ],
+  );
+});
+
+test("a task lists what the server does not: a build's own codes, and files it does not diagnose", async () => {
+  const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN });
+  const { modules, recorded } = load({ folders: [root], answers: { "sable/buildOnlyDiagnosticCodes": () => ({ codes: ["S7003"] }) } });
+  await modules.extension.activate(context(os.tmpdir()));
+  await modules.build.learn(modules.client.running());
+  const listed = recorded.diagnostics.get("sable build");
+
+  modules.build.publish("check", modules.build.parse(CHECKED, root));
+  const main = listed.get(path.join(root, "src", "main.sb"));
+  assert.deepEqual(main.map((d) => [d.code, d.range.start.line, d.range.start.character]), [["S7003", 8, 4]], "S3004 is the server's to list");
+  assert.deepEqual(listed.get(path.resolve(root, "..", "elsewhere", "lib.sb")).map((d) => d.code), ["S3300"], "a file outside the workspace");
+
+  // The next run replaces it; with the server stopped, everything is listed.
+  await modules.client.stop();
+  modules.build.publish("check", modules.build.parse(CHECKED.split("\n").slice(0, 2).join("\n"), root));
+  assert.deepEqual(listed.get(path.join(root, "src", "main.sb")).map((d) => d.code), ["S3004"]);
+  assert.equal(listed.get(path.resolve(root, "..", "elsewhere", "lib.sb")), undefined);
+});
+
+test("without the server's answer, S7000-S8999 are a build's own", () => {
+  const { modules } = load({ folders: [] });
+  assert.ok(modules.build.isBuildOnly("S7000") && modules.build.isBuildOnly("S8999"));
+  assert.ok(!modules.build.isBuildOnly("S3004") && !modules.build.isBuildOnly("S9000"));
+});
+
+test("a listed task runs sable in a terminal of its own, shows what it prints, and lists it when it ends", async () => {
+  const root = tree({ "fake.js": `console.log(${JSON.stringify(CHECKED)}); process.exit(1);\n` });
+  const { modules, recorded } = load({ folders: [] });
+  modules.build.register(context(os.tmpdir()));
+  const execution = modules.build.execution(process.execPath, [path.join(root, "fake.js")], root);
+  const terminal = await execution.callback();
+  let shown = "";
+  terminal.onDidWrite((text) => (shown += text));
+  const code = await new Promise((resolve) => {
+    terminal.onDidClose(resolve);
+    terminal.open();
+  });
+  assert.equal(code, 1);
+  assert.match(shown, /error\[S3004\]: cannot convert 'Int' to 'String'\r\n/);
+  // No server: all three are listed.
+  const listed = recorded.diagnostics.get("sable build");
+  assert.deepEqual(listed.get(path.join(root, "src", "main.sb")).map((d) => d.code), ["S3004", "S7003"]);
+});
+
 test("in a workspace of several folders, each folder's sable.path is its own", () => {
   const first = tree({ "src/a.sb": MAIN });
   const second = tree({ "src/b.sb": MAIN });
@@ -331,7 +402,10 @@ test("tasks are offered for every package of every folder", async () => {
   assert.equal(build.execution.process, "/second/sable");
   assert.deepEqual(build.execution.args, ["build"]);
   assert.equal(build.execution.options.cwd, path.join(second, "tools", "gen"));
-  assert.deepEqual(build.problemMatchers, ["$sable"]);
+  // Build lists its diagnostics itself, leaving out the server's (#700); run is matched by $sable.
+  assert.deepEqual(build.problemMatchers, []);
+  assert.ok(build.execution instanceof vscode.CustomExecution);
+  assert.deepEqual(tasks.find((t) => t.definition.command === "run").problemMatchers, ["$sable"]);
   assert.deepEqual(tasks.find((t) => t.definition.command === "fmt").problemMatchers, []);
 
   // A tasks.json entry is resolved against its own folder.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Diagnostics of the build, check, test and bench tasks are listed once: what the language server
+  lists already is left out, and a build's own (code generation, linking) stays.
 - Typing `///` above a declaration inserts a doc comment's skeleton (the server's
   `sable/onAutoInsert`), with the cursor on the summary.
 - Branches of `#if` that are not taken are dimmed (the `excludedCode` semantic token), and a

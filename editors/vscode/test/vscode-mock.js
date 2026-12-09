@@ -165,6 +165,19 @@ class ProcessExecution {
   }
 }
 
+class CustomExecution {
+  constructor(callback) {
+    this.callback = callback;
+  }
+}
+
+class Diagnostic {
+  constructor(range, message, severity) {
+    Object.assign(this, { range, message, severity });
+  }
+}
+const DiagnosticSeverity = { Error: 0, Warning: 1, Information: 2, Hint: 3 };
+
 class Task {
   constructor(definition, scope, name, source, execution, problemMatchers) {
     Object.assign(this, { definition, scope, name, source, execution, problemMatchers });
@@ -256,6 +269,8 @@ function create(world = {}) {
     changeListeners: new EventEmitter(),
     editorListeners: new EventEmitter(),
     statusItems: [],
+    // Diagnostic collections, by name: each a Map of a file's path to its diagnostics.
+    diagnostics: new Map(),
     // What the language client sent the server: requests and notifications.
     sent: [],
   };
@@ -309,6 +324,7 @@ function create(world = {}) {
     onDidChangeConfiguration: recorded.configurationListeners.event,
     onDidSaveTextDocument: recorded.saveListeners.event,
     onDidChangeTextDocument: recorded.changeListeners.event,
+    textDocuments: world.documents ?? [],
     onDidChangeWorkspaceFolders: new EventEmitter().event,
     createFileSystemWatcher: (glob) => ({ glob, dispose() {} }),
     saveAll: async () => true,
@@ -357,6 +373,9 @@ function create(world = {}) {
     BranchCoverage,
     Task,
     ProcessExecution,
+    CustomExecution,
+    Diagnostic,
+    DiagnosticSeverity,
     TaskGroup,
     TaskScope,
     TaskRevealKind,
@@ -380,6 +399,11 @@ function create(world = {}) {
     languages: {
       registerCodeLensProvider: (selector, provider) => (recorded.codeLensProviders.push({ selector, provider }), new Disposable()),
       registerCodeActionsProvider: (selector, provider, metadata) => (recorded.codeActionProviders.push({ selector, provider, metadata }), new Disposable()),
+      createDiagnosticCollection: (name) => {
+        const files = new Map();
+        recorded.diagnostics.set(name, files);
+        return { name, set: (uri, list) => files.set(uri.fsPath, list), delete: (uri) => files.delete(uri.fsPath), dispose() {} };
+      },
       createLanguageStatusItem: (id, selector) => {
         const item = { id, selector, dispose() {} };
         recorded.statusItems.push(item);
@@ -488,7 +512,7 @@ function load(world) {
   };
 
   const modules = {};
-  for (const name of ["sable", "freshness", "targets", "client", "commands", "tasks", "coverage", "testing", "debug", "autoInsert", "extension"]) {
+  for (const name of ["sable", "freshness", "targets", "client", "commands", "tasks", "coverage", "testing", "debug", "autoInsert", "build", "extension"]) {
     modules[name] = require(path.join(source, name));
   }
 

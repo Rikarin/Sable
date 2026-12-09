@@ -8,6 +8,7 @@ const { LanguageClient, TransportKind, State } = require("vscode-languageclient/
 const sable = require("./sable");
 const freshness = require("./freshness");
 const targets = require("./targets");
+const build = require("./build");
 
 /** @type {LanguageClient | undefined} */
 let client;
@@ -62,7 +63,12 @@ async function start(context) {
       case State.Running:
         showStatus("$(check) Sable", `The language server is running: ${command} lsp`, "sable.showOutput");
         // The client is not running yet as the state changes.
-        setImmediate(() => targets.show());
+        setImmediate(() => {
+          targets.show();
+          if (client) {
+            build.learn(client);
+          }
+        });
         break;
       case State.Stopped:
         showStatus("$(error) Sable", "The language server stopped. Click to restart it.", "sable.restartServer");

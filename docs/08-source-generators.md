@@ -363,11 +363,17 @@ versions. `sable test --bless` writes `expected/` from what the generators
 produce, to start a case or to accept a change after reading the diff. Then
 `sable test` runs the package's `@test` functions as usual.
 
-The case's files are compiled too, with what the generators wrote. Without
-that, a generator could write code that does not compile and its snapshot
-would still pass. A case that should not compile, because it tests a
-generator's error, says so with an `expected/diagnostics.txt` that has an
-error in it.
+The case's files are compiled too, with what the generators wrote and with
+the package's own library and its dependencies, so a case may import the
+package that declares the generators, and code a generator writes against
+the package's types is checked against them. Without that, a generator
+could write code that does not compile and its snapshot would still pass. A
+case that should not compile, because it tests a generator's error, says so
+with an `expected/diagnostics.txt` that has an error in it.
+
+`expected/` holds what the generators wrote, as they wrote it. `sable fmt`
+leaves a case's `expected/` alone, as it leaves `target/generated/`, so a
+generator need not write formatted code for its snapshot to pass.
 
 ## 8.9 Diagnostics
 

@@ -30,9 +30,11 @@ struct GeneratorSnapshots {
     /// Runs every case of the package in 'packageDirectory', reporting each
     /// to standard output; with 'bless', writes each case's 'expected/'
     /// from what the generators produce; with 'only', the cases whose
-    /// directories it names alone. None when the package has no cases, or
-    /// none of those.
-    static fn run(_ packageName: String, _ packageDirectory: String, _ bless: Bool, only: Set<String>? = none) -> SnapshotOutcome? {
+    /// directories it names alone. 'library' gives the package's library,
+    /// with its dependencies', which a case's files are compiled with: it is
+    /// asked once, by the first case that compiles. None when the package
+    /// has no cases, or none of those.
+    static fn run(_ packageName: String, _ packageDirectory: String, _ bless: Bool, only: Set<String>? = none, library: @escaping () -> SourceFile[>..] = { [] }) -> SnapshotOutcome? {
         let tests = GeneratorSet.testsDirectory(packageDirectory)
         if !Directory.exists(tests) {
             return none
@@ -58,9 +60,18 @@ struct GeneratorSnapshots {
         var passed = 0
         var failed = 0
         var blessed = 0
+        var known: SourceFile[>..]? = none
+        let libraryOnce = { () -> SourceFile[>..] in
+            if known == none {
+                known = library()
+            }
+
+            return known!
+        }
+
         for directory in cases {
             let name = "generators/tests/\(Path.fileName(directory))"
-            let actual = GeneratorSnapshots.produce(packageName, generatorSet, directory)
+            let actual = GeneratorSnapshots.produce(packageName, generatorSet, directory, library: libraryOnce)
             if bless {
                 GeneratorSnapshots.write(directory, actual)
                 Lines.write("test \(name) ... blessed\n")
@@ -95,8 +106,10 @@ struct GeneratorSnapshots {
     }
 
     /// What a case's 'expected/' should hold: each generated file by its
-    /// path within it, and the diagnostics.
-    static fn produce(_ packageName: String, _ generatorSet: GeneratorSet?, _ directory: String) -> Dictionary<String, String> {
+    /// path within it, and the diagnostics. The case's files and what the
+    /// generators wrote are compiled with 'library', the package's own
+    /// library and its dependencies' (#648).
+    static fn produce(_ packageName: String, _ generatorSet: GeneratorSet?, _ directory: String, library: () -> SourceFile[>..] = { [] }) -> Dictionary<String, String> {
         var files: Dictionary<String, String> = [:]
         var options = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch())
         if let given = generatorSet {
@@ -138,11 +151,13 @@ struct GeneratorSnapshots {
             generated.append(SourceFile("\(GeneratorSnapshots.expected)/\(path)", ParsedFile.parse(file.text, file.origin.options)))
         }
 
-        // What the generators wrote has to compile with the case: a snapshot
-        // of code that does not is no test of it.
+        // What the generators wrote has to compile with the case, and with
+        // the package the generators belong to, which a case may import: a
+        // snapshot of code that does not is no test of it.
         if !result.hasErrors && !trees.isEmpty {
             var program = trees
             program.append(contentsOf: generated)
+            program.append(contentsOf: library())
             for error in Pipeline.check(program) {
                 diagnostics.append(GeneratorSnapshots.summary(error))
                 diagnostics.append("\n")

@@ -2294,7 +2294,12 @@ writes it (and `sable cache warm`) records them in
 program that cannot change how it binds or lowers
 (`Compilation.ReachesIntoLibrary`): a build of one file and `sable check`
 bind only the program's bodies, and lower only the library functions it
-reaches. So does the **language server**: its SIL checks — use after move,
+reaches. The build that checks the library whole, the first in a cache (or
+each, with `SABLE_CHECK_LIBRARY` set), then compiles the program again
+that way before any pass, so that it builds the same program as every build
+after it (#750): lowered whole, the passes met the library's functions in
+another order and numbered what they made otherwise. The **language
+server** checks no more than a build does: its SIL checks — use after move,
 overlapping accesses, roots — lower the package with the library on demand
 (`LanguageServerOptions.LibraryCheck`), and a server that checked the
 library whole with nothing to say records it for the next. Its compilation

@@ -12,7 +12,8 @@ module Main
 // '$SABLE_HOME/cache/library-checked/<identity>/', under the compiler's
 // identity (CompilerIdentity), so that the next process need not learn it
 // again. With 'SABLE_CHECK_LIBRARY' set, nothing is known, and every program
-// has the library checked with it.
+// has the library checked with it; the program is still made, after, as one
+// that knew it checks (Pipeline.compileOnce, #750).
 //
 // It is kept for the process too, by the library's trees themselves, which
 // are parsed once and kept (Library.module). The standard library's files
@@ -40,10 +41,15 @@ final class LibraryCheck {
     /// The name of the record that says the library checks cleanly.
     let lasting: String
 
-    init(_ library: SourceFile[>..], _ key: String, _ lasting: String) {
+    /// 'SABLE_CHECK_LIBRARY': the library is checked with every program,
+    /// and what that finds is not kept.
+    let always: Bool
+
+    init(_ library: SourceFile[>..], _ key: String, _ lasting: String, always: Bool = false) {
         self.library = library
         self.key = key
         self.lasting = lasting
+        self.always = always
     }
 
     /// The directory of the build cache the records are in.
@@ -71,10 +77,6 @@ final class LibraryCheck {
             return none
         }
 
-        if let checking = Environment.variable("SABLE_CHECK_LIBRARY"), !checking.isEmpty {
-            return none
-        }
-
         let options = own[0].options
         var library: SourceFile[>..] = []
         for tree in compilation.syntaxTrees {
@@ -99,7 +101,8 @@ final class LibraryCheck {
 
         others.sort()
         let key = "\(LibraryCheck.idsOf(embedded))|\(others.joined(separator: ","))|\(LibraryCheck.bindOptions)"
-        return LibraryCheck(library, key, LibraryCheck.lastingKey(embedded, others, options))
+        let always = Environment.variable("SABLE_CHECK_LIBRARY").map({ !$0.isEmpty }) ?? false
+        return LibraryCheck(library, key, LibraryCheck.lastingKey(embedded, others, options), always: always)
     }
 
     /// The numbers of the library's trees, in order, each its own for as
@@ -159,11 +162,13 @@ final class LibraryCheck {
     /// The library's files, whose bodies are left alone, when it is known to
     /// check cleanly; none when it is not known yet.
     var skipped: ((SourceFile) -> Bool)? {
-        get {
-            if !isKnown() {
-                return none
-            }
+        get => isKnown() ? files : none
+    }
 
+    /// The library's files: those a compile made again after checking them
+    /// lowers on demand, known now or not ('always').
+    var files: (SourceFile) -> Bool {
+        get {
             let files = library
             return { tree in
                 files.contains(where: { $0 === tree })
@@ -172,6 +177,10 @@ final class LibraryCheck {
     }
 
     fn isKnown() -> Bool {
+        if always {
+            return false
+        }
+
         let known = key
         if LibraryCheck.checkedTrees.withLock({ $0.contains(known) }) {
             return true
@@ -190,6 +199,10 @@ final class LibraryCheck {
     /// or, if it cannot be written, learnt again. 'cache': the build cache
     /// the record goes beside, '$SABLE_HOME/cache' unless said.
     fn passed(cache: String? = none) {
+        if always {
+            return
+        }
+
         let known = key
         _ = LibraryCheck.checkedTrees.withLock({ $0.insert(known) })
         let directory = cache.map({ Path.join(Path.join($0, LibraryCheck.checkedDirectory), CompilerIdentity.current) }) ?? LibraryCheck.records

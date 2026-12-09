@@ -470,6 +470,65 @@ fn main() async {
     box.task = b
     print("main ends")
 }
+//=== a-dropped-task-shares-what-its-call-stored-in-a-shared-objects-field
+//@ run: run -O0
+//@ agree:
+//@ env: SABLE_CHECK_SHARED=1 SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+// A task dropped as the program ends while it waits in a call given the
+// address of a field of an object other threads reach: what the callee
+// stored there before it suspended (an array of its own, appended to from
+// empty) was shared as it suspended, as the call's end would have shared
+// it, so the object holds nothing counted by one thread as it goes (the
+// keep-alive of Sable.Web's RealtimeTests, whose Http1Reader read into its
+// segment so, #771). Built at -O0, where readInto stays a call of its own.
+// Optimised, fill and readInto are inlined into the task's body before
+// ShareStores runs: the append is then a builtin given the field's address
+// in that body, shared right after it ('share_into_at'), before the wait,
+// so the task still suspends there but holds nothing unshared, and the
+// case did not trap even without the fix.
+module Test
+class Box {
+    var task: Task<Int>? = none
+}
+
+final class Reader {
+    var buffer: U8[>..] = []
+
+    static fn readInto(_ segment: inout U8[>..], _ blocker: Task<Int>) async -> Int {
+        segment.append(repeating: 0, count: 16)
+        let n = await blocker.value
+        segment.removeLast(16 - n)
+        return n
+    }
+
+    fn fill(_ blocker: Task<Int>) async -> Int {
+        return await Reader.readInto(&buffer, blocker)
+    }
+}
+
+@main
+fn main() async {
+    let box = Box()
+    let reader = Reader()
+    var a: Task<Int>? = none
+    unsafe {
+        a = Task.detached {
+            var other: Task<Int>? = none
+            unsafe {
+                other = box.task
+                box.task = none
+            }
+            return await reader.fill(other!)
+        }
+    }
+    let first = a!
+    let b = Task.detached {
+        let n = await first.value
+        return n
+    }
+    box.task = b
+    print("main ends")
+}
 //=== reading-an-async-let-whose-child-may-throw-needs-try
 //@ run: check
 module Test

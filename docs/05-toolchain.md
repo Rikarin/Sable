@@ -1293,8 +1293,12 @@ at the base. With no merge base (a shallow checkout: CI fetches with
   run apart (`sable test <directory>`), every file under it its own.
 
 A unit depends on those declaring a module it imports or names in full
-(`UnitGraph.Direct`, as an incremental build finds them, §5.4), across a
-workspace's members too. Every library module is seen by every unit; a test
+(`UnitGraph.direct`, as an incremental build finds them, §5.4), across a
+workspace's members too. A name written in full is of the longest module it
+starts with: `Nest.B.Leaf`, and `module Nest.B` itself, are of `Nest.B`,
+not of `Nest`, whose names `Nest.B` does not see. A module nested in another
+so depends on it only as any module does, by importing it or naming
+something of it in full. Every library module is seen by every unit; a test
 module by the other test modules of its package; a program by nothing but
 itself. The units a change touches, and every unit that depends on one of
 them, directly or through others, are affected, by the whole of what they

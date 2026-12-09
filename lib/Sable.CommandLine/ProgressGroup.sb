@@ -1,0 +1,357 @@
+module Sable.CommandLine
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Time
+
+/// Progress bars drawn together, one line each, for work done side by
+/// side: indicatif's `MultiProgress`. A `ProgressBar` alone is a group of
+/// one.
+///
+/// The lines are redrawn in place (a carriage return, the cursor moved up,
+/// each line erased to its end) at most once an 'interval' (a tenth of a
+/// second) however often the bars move, and each fits the target's width,
+/// asked again at each redraw. A line printed with `println`, or written
+/// inside `suspend`, goes above the bars, which are drawn again below it:
+/// what a program says of failures and warnings while the work goes on.
+/// `finish()` leaves the bars as they are last drawn, `clear()` erases them;
+/// a group dropped while it is drawn erases them too.
+///
+/// Nothing is written where the target is not drawn on
+/// (`ProgressTarget.hidden`, what `standardError()` is outside a
+/// terminal), so a program's output to a file or a pipe is the same with
+/// bars or without. Its bars may be moved from any task.
+///
+/// ```sable
+/// var written = ""
+/// let clock = TestClock()
+/// let group = ProgressGroup(target: ProgressTarget(unicode: false, columns: { 60 }, write: { written += $0 }), clock: clock)
+/// let units = group.add(total: 4, label: "Building")
+/// let clang = group.add(total: 2, label: "clang")
+/// units.advance()
+/// clang.advance()
+/// group.println("warning: unused value")
+/// group.finish()
+/// assert(written.contains("warning: unused value\n"))
+/// assert(written.contains("Building [=====>              ] 1/4"))
+/// assert(written.contains("   clang [==========>         ] 1/2"))
+/// ```
+@immutable
+public final class ProgressGroup {
+    let target: ProgressTarget
+    let interval: Duration
+
+    // How long after the group was made it is now, on its clock.
+    let elapsed: () -> Duration
+    let state: Mutex<ProgressLines>
+
+    /// A group drawn on the target (standard error, if a terminal), whose
+    /// time is the clock's: `TestClock` in a test. It is redrawn at most
+    /// once an 'interval'.
+    public init<C: Clock>(target: ProgressTarget = ProgressTarget.standardError(), clock: C, interval: Duration = Duration.milliseconds(100)) {
+        self.target = target
+        self.interval = interval
+        let start = clock.now()
+        elapsed = { clock.now().durationSince(start) }
+        state = Mutex(ProgressLines())
+    }
+
+    /// A group on the monotonic clock.
+    public convenience init(target: ProgressTarget = ProgressTarget.standardError()) {
+        self.init(target: target, clock: MonotonicClock())
+    }
+
+    deinit {
+        state.withLock { lines in
+            if lines.drawn > 0 && !lines.finished {
+                target.write(ProgressGroup.erasing(lines.drawn))
+            }
+        }
+    }
+
+    /// Whether its bars are drawn anywhere: false on a hidden target.
+    public var isDrawn: Bool => target.isDrawn
+
+    /// A bar added below the others: 'total' steps (none for not known,
+    /// which shows a spinner), its label before it, right-aligned in
+    /// twelve columns as Cargo's status lines are, and a message after
+    /// the counts.
+    public fn add(total: Int?, label: String = "", message: String = "") -> ProgressBar {
+        let index = state.withLock { lines in
+            lines.bars.append(ProgressState(label: label, message: message, total: total, started: elapsed()))
+            return lines.bars.count - 1
+        }
+
+        return ProgressBar(group: self, index: index, alone: false)
+    }
+
+    /// A line printed above the bars, which are drawn again below it;
+    /// nothing where the group is not drawn.
+    public fn println(_ line: String) {
+        suspend { target.write(line + "\n") }
+    }
+
+    /// The bars erased while the body writes (to the same terminal, or
+    /// standard output), then drawn again below what it wrote: the body is
+    /// run though nothing is drawn, so that what it writes is written
+    /// either way.
+    public fn suspend<R>(_ body: () -> R) -> R {
+        return state.withLock { lines in
+            if lines.drawn > 0 {
+                target.write(ProgressGroup.erasing(lines.drawn))
+                lines.drawn = 0
+            }
+
+            let result = body()
+            draw(&lines, force: true)
+            return result
+        }
+    }
+
+    /// The bars drawn as they stand and left there, the cursor on the line
+    /// below them; nothing is drawn after.
+    public fn finish() {
+        state.withLock { lines in
+            if lines.finished {
+                return
+            }
+
+            draw(&lines, force: true)
+            if lines.drawn > 0 {
+                target.write("\n")
+            }
+
+            lines.drawn = 0
+            lines.finished = true
+        }
+    }
+
+    /// The bars erased, the cursor where the first was; nothing is drawn
+    /// after.
+    public fn clear() {
+        state.withLock { lines in
+            if lines.drawn > 0 {
+                target.write(ProgressGroup.erasing(lines.drawn))
+            }
+
+            lines.drawn = 0
+            lines.finished = true
+        }
+    }
+
+    // A bar's state changed, and the group drawn if an interval has passed
+    // since it last was, or 'force' says.
+    fn update(_ index: Int, force: Bool = false, _ change: (inout ProgressState, Duration) -> Void) {
+        state.withLock { lines in
+            change(&lines.bars[index], elapsed())
+            draw(&lines, force: force)
+        }
+    }
+
+    fn read<R>(_ index: Int, _ body: (ProgressState) -> R) -> R {
+        return state.withLock { lines in body(lines.bars[index]) }
+    }
+
+    // The bar's line, as it is drawn now in so many columns.
+    fn line(_ index: Int, width: Int) -> String {
+        return state.withLock { lines in lines.bars[index].render(width: width, now: elapsed(), unicode: target.unicode) }
+    }
+
+    fn draw(_ lines: inout ProgressLines, force: Bool) {
+        if !target.isDrawn || lines.finished {
+            return
+        }
+
+        let now = elapsed()
+        if !force {
+            if let last = lines.lastDrawn, now - last < interval {
+                return
+            }
+        }
+
+        lines.lastDrawn = now
+        // One column short of the width: a line that fills it wraps on some
+        // terminals, and the cursor would no longer be where it is counted.
+        let width = target.columns - 1
+        var text = lines.drawn > 1 ? "\u{1B}[\(lines.drawn - 1)A\r" : "\r"
+        var count = 0
+        for bar in lines.bars {
+            if bar.cleared {
+                continue
+            }
+
+            if count > 0 {
+                text += "\u{1B}[K\n"
+            }
+
+            text += bar.render(width: width, now: now, unicode: target.unicode)
+            count += 1
+        }
+
+        // Erased to the end of the screen: the rest of the last line, and
+        // the lines of bars cleared since the last drawing.
+        text += "\u{1B}[J"
+        target.write(text)
+        lines.drawn = count
+    }
+
+    // What erases so many lines drawn, the cursor on the last of them: back
+    // to the first, and everything from there on.
+    static fn erasing(_ drawn: Int) -> String {
+        return drawn > 1 ? "\u{1B}[\(drawn - 1)A\r\u{1B}[J" : "\r\u{1B}[J"
+    }
+}
+
+// The bars of a group, and what was last drawn of them.
+struct ProgressLines {
+    var bars: ProgressState[>..] = []
+
+    // How many lines were drawn, the cursor on the last.
+    var drawn: Int = 0
+    var lastDrawn: Duration? = none
+    var finished: Bool = false
+}
+
+// A bar: where it is, and what it says.
+struct ProgressState {
+    var label: String
+    var message: String
+    var position: Int = 0
+    var total: Int?
+    var started: Duration
+
+    // How long it took, once finished: its time stops there.
+    var took: Duration? = none
+    var cleared: Bool = false
+
+    init(label: String, message: String, total: Int?, started: Duration) {
+        self.label = label
+        self.message = message
+        self.total = total
+        self.started = started
+    }
+
+    static let blocks: String[>..] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
+    static let spinner: String[>..] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    static let asciiSpinner: String[>..] = ["|", "/", "-", "\\"]
+
+    // The line, at most 'width' columns: the label, the bar (or a spinner,
+    // for a total not known), the counts, the message and the time. Where
+    // they do not fit, the bar narrows to leave the message ten columns,
+    // and goes under five cells; the message is cut, and goes under four
+    // columns; then the time goes, then the label. The counts stay.
+    fn render(width: Int, now: Duration, unicode: Bool) -> String {
+        let time = took ?? (now - started)
+        let label = self.label.isEmpty ? "" : self.label.paddedStart(toWidth: 12) + " "
+        var counts = "\(position)"
+        var mark = ""
+        if let total = total {
+            counts += "/\(total)"
+        } else {
+            let frames = unicode ? ProgressState.spinner : ProgressState.asciiSpinner
+            mark = frames[(time.totalMilliseconds / 100) % frames.count] + " "
+        }
+
+        var clock = "  " + ProgressState.clock(time)
+        if let left = estimate(time) {
+            clock += ", " + ProgressState.clock(left) + " left"
+        }
+
+        var fixed = label.count + mark.count + counts.count + clock.count
+        if fixed > width {
+            clock = ""
+            fixed = label.count + mark.count + counts.count
+        }
+
+        if fixed > width {
+            return mark + counts
+        }
+
+        // The bar: twenty cells and its brackets, fewer where the message
+        // would have fewer than ten columns left, none under five.
+        var bar = ""
+        if let total = total {
+            let room = width - fixed - 3
+            let cells = room >= 30 ? 20 : room - 10
+            if cells >= 5 {
+                bar = ProgressState.bar(position, of: total, cells: cells, unicode: unicode) + " "
+            }
+        }
+
+        var line = label + mark + bar + counts
+        let room = width - line.count - clock.count - 1
+        // A message of fewer than four columns says nothing: it goes.
+        if !message.isEmpty && room >= 4 {
+            line += " " + ProgressState.cut(message, to: room, unicode: unicode)
+        }
+
+        return line + clock
+    }
+
+    // How long is left, once enough is done to say: five steps, or a
+    // twentieth of them, and a second.
+    fn estimate(_ time: Duration) -> Duration? {
+        guard let total = total, took == none, position > 0, position < total else {
+            return none
+        }
+
+        if (position < 5 && position * 20 < total) || time.totalSeconds < 1 {
+            return none
+        }
+
+        return Duration.nanoseconds(time.totalNanoseconds / position * (total - position))
+    }
+
+    // '[████▌     ]', or '[====>     ]'.
+    static fn bar(_ position: Int, of total: Int, cells: Int, unicode: Bool) -> String {
+        let done = total <= 0 ? cells * 8 : (position < 0 ? 0 : (position > total ? total : position)) * cells * 8 / total
+        let full = done / 8
+        if unicode {
+            let part = done % 8
+            let rest = cells - full - (part > 0 ? 1 : 0)
+            return "[" + "█".repeated(full) + ProgressState.blocks[part] + " ".repeated(rest) + "]"
+        }
+
+        if full >= cells {
+            return "[" + "=".repeated(cells) + "]"
+        }
+
+        return "[" + "=".repeated(full) + ">" + " ".repeated(cells - full - 1) + "]"
+    }
+
+    // The text in so many columns (four or more): cut, with an ellipsis,
+    // where it is longer.
+    static fn cut(_ text: String, to columns: Int, unicode: Bool) -> String {
+        if text.count <= columns {
+            return text
+        }
+
+        let ellipsis = unicode ? "…" : "..."
+        var kept = ""
+        var count = 0
+        let room = columns - ellipsis.count
+        for c in text {
+            if count >= room {
+                break
+            }
+
+            kept += "\(c)"
+            count += 1
+        }
+
+        return kept + ellipsis
+    }
+
+    // '0:41', '12:05', '1:02:03'.
+    static fn clock(_ time: Duration) -> String {
+        let seconds = time.totalSeconds < 0 ? 0 : time.totalSeconds
+        let hours = seconds / 3600
+        let minutes = seconds / 60 % 60
+        let rest = "\(seconds % 60)".paddedStart(toWidth: 2, with: '0')
+        if hours > 0 {
+            return "\(hours):" + "\(minutes)".paddedStart(toWidth: 2, with: '0') + ":" + rest
+        }
+
+        return "\(minutes):" + rest
+    }
+}

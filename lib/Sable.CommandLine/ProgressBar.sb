@@ -1,0 +1,147 @@
+module Sable.CommandLine
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Time
+
+/// A line that shows how far some work has got, redrawn in place: its
+/// label, a bar, the steps done of how many, a message, the time it has
+/// taken and, once enough is done to say, how long is left. Where the
+/// total is not known, a spinner and the steps stand for the bar.
+/// indicatif's `ProgressBar`.
+///
+/// It is drawn on standard error where that is a terminal
+/// (`ProgressTarget.standardError()`), and nowhere else: a file, a pipe or
+/// a CI log gets nothing of it. It is redrawn at most ten times a second,
+/// however often it moves, and fits the terminal's width: the message is
+/// cut, never the counts. With block characters where the terminal takes
+/// UTF-8 (`[████▌     ]`), else ASCII (`[====>     ]`).
+///
+/// A line printed with `println` goes above the bar, which is drawn again
+/// below it. `finish()` leaves it drawn as it ends, `clear()` erases it; a
+/// bar dropped while it is drawn is erased. Several bars drawn together
+/// are a `ProgressGroup`'s. It may be moved from any task.
+///
+/// ```sable
+/// var written = ""
+/// let clock = TestClock()
+/// let target = ProgressTarget(unicode: false, columns: { 50 }, write: { written += $0 })
+/// let bar = ProgressBar(total: 8, label: "Testing", target: target, clock: clock)
+/// for _ in 0..<6 {
+///     bar.advance()
+/// }
+/// assert(bar.position == 6)
+/// assert(bar.line(width: 49) == "     Testing [==========>   ] 6/8  0:00")
+/// bar.finish()
+/// assert(written.hasSuffix("6/8  0:00\u{1B}[J\n"))
+/// ```
+@immutable
+public final class ProgressBar {
+    let group: ProgressGroup
+    let index: Int
+
+    // Whether its group is its own: finishing the bar finishes it.
+    let alone: Bool
+
+    init(group: ProgressGroup, index: Int, alone: Bool) {
+        self.group = group
+        self.index = index
+        self.alone = alone
+    }
+
+    /// A bar of 'total' steps (none for not known, which shows a spinner)
+    /// drawn on the target, standard error if a terminal by default, whose
+    /// time is the clock's: `TestClock` in a test. The label goes before
+    /// it, right-aligned in twelve columns as Cargo's status lines are.
+    public convenience init<C: Clock>(total: Int?, label: String = "", message: String = "", target: ProgressTarget = ProgressTarget.standardError(), clock: C) {
+        let group = ProgressGroup(target: target, clock: clock)
+        let index = group.state.withLock { lines in
+            lines.bars.append(ProgressState(label: label, message: message, total: total, started: Duration.zero))
+            return lines.bars.count - 1
+        }
+
+        self.init(group: group, index: index, alone: true)
+    }
+
+    /// A bar on the monotonic clock.
+    public convenience init(total: Int?, label: String = "", message: String = "", target: ProgressTarget = ProgressTarget.standardError()) {
+        self.init(total: total, label: label, message: message, target: target, clock: MonotonicClock())
+    }
+
+    /// The steps done.
+    public var position: Int => group.read(index, { $0.position })
+
+    /// The steps there are; none where it is not known.
+    public var total: Int? => group.read(index, { $0.total })
+
+    /// What it says after the counts.
+    public var message: String => group.read(index, { $0.message })
+
+    /// Whether it is finished or cleared: it no longer moves.
+    public var isFinished: Bool => group.read(index, { $0.took != none || $0.cleared })
+
+    /// So many more steps done.
+    public fn advance(by count: Int = 1) {
+        group.update(index, { bar, _ in bar.position += count })
+    }
+
+    /// The steps done, said outright.
+    public fn setPosition(_ position: Int) {
+        group.update(index, { bar, _ in bar.position = position })
+    }
+
+    /// The steps there are, once known or when they change.
+    public fn setTotal(_ total: Int?) {
+        group.update(index, { bar, _ in bar.total = total })
+    }
+
+    /// What it says after the counts: what is being done now.
+    public fn setMessage(_ message: String) {
+        group.update(index, { bar, _ in bar.message = message })
+    }
+
+    /// A line printed above the bar, which is drawn again below it; nothing
+    /// where it is not drawn.
+    public fn println(_ line: String) {
+        group.println(line)
+    }
+
+    /// The bar erased while the body writes, then drawn again below what
+    /// it wrote (`ProgressGroup.suspend`).
+    public fn suspend<R>(_ body: () -> R) -> R {
+        return group.suspend(body)
+    }
+
+    /// Its time stopped and it drawn as it stands, at once. Alone, it is
+    /// left on its line and the cursor goes to the next, and nothing is
+    /// drawn after.
+    public fn finish() {
+        group.update(index, force: true, { bar, now in
+            if bar.took == none {
+                bar.took = now - bar.started
+            }
+        })
+
+        if alone {
+            group.finish()
+        }
+    }
+
+    /// The bar erased, and no longer drawn: the lines of its group below it
+    /// move up.
+    public fn clear() {
+        if alone {
+            group.update(index, { bar, now in bar.cleared = true })
+            group.clear()
+            return
+        }
+
+        group.update(index, force: true, { bar, now in bar.cleared = true })
+    }
+
+    /// Its line as it would be drawn now in so many columns, without the
+    /// escape sequences that draw it.
+    public fn line(width: Int) -> String {
+        return group.line(index, width: width)
+    }
+}

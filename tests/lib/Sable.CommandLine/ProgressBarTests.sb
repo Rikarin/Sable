@@ -1,0 +1,401 @@
+module ProgressBarTests
+
+// ProgressBar, ProgressGroup and ProgressTarget (Sable.CommandLine): what
+// is drawn, as text with its escape sequences, on a target that writes
+// into a string, on a TestClock; how a line fits its width; when it is
+// drawn at all. Run with
+//     tools/stdlib-coverage.sh Sable.CommandLine
+
+import Sable.CommandLine
+import Sable.Concurrency
+import Sable.Testing
+import Sable.Time
+
+let escape = "\u{1B}"
+
+// What a target has been given to write.
+final class Sink {
+    var text: String = ""
+    var columns: Int? = 60
+
+    fn target(unicode: Bool = false) -> ProgressTarget {
+        return ProgressTarget(unicode: unicode, columns: { self.columns }, write: { self.text += $0 })
+    }
+
+    // What was written since the last call.
+    fn take() -> String {
+        let taken = text
+        text = ""
+        return taken
+    }
+}
+
+// ---- The target ------------------------------------------------------------
+
+@test
+fn aHiddenTargetWritesNothing() {
+    let target = ProgressTarget.hidden
+    expect(!target.isDrawn && !target.unicode)
+    target.write("anything")
+    let bar = ProgressBar(total: 3, target: target, clock: TestClock())
+    bar.advance()
+    bar.println("a line")
+    expect(bar.suspend { 42 } == 42)
+    bar.finish()
+    expect(bar.isFinished)
+}
+
+@test
+fn aTargetIsEightyColumnsWhereItDoesNotSay() {
+    let sink = Sink()
+    sink.columns = none
+    expect(sink.target().columns == 80)
+    sink.columns = 0
+    expect(sink.target().columns == 80)
+    sink.columns = 132
+    expect(sink.target().columns == 132)
+}
+
+@test(arguments: [
+    (true, [:], true),
+    (false, [:], false),
+    (true, ["TERM": "dumb"], false),
+    (true, ["TERM": "xterm-256color"], true),
+    (true, ["CI": "true"], false),
+    (true, ["CI": ""], true),
+])
+fn barsAreDrawnOnATerminalOutsideCi(_ isTerminal: Bool, _ variables: [String: String], _ drawn: Bool) {
+    expect(ProgressTarget.shouldDraw(isTerminal: isTerminal, variables: { variables[$0] }) == drawn)
+}
+
+@test(arguments: [
+    (true, [:], true),
+    (false, [:], false),
+    (false, ["LANG": "en_US.UTF-8"], true),
+    (false, ["LANG": "C.utf8"], true),
+    (false, ["LANG": "C"], false),
+    (false, ["LC_ALL": "C", "LANG": "en_US.UTF-8"], false),
+    (false, ["LC_ALL": "", "LC_CTYPE": "de_DE.UTF-8"], true),
+])
+fn blockCharactersWhereTheLocaleIsUtf8(_ windows: Bool, _ variables: [String: String], _ unicode: Bool) {
+    expect(ProgressTarget.takesUnicode(windows: windows, variables: { variables[$0] }) == unicode)
+}
+
+@test
+fn standardErrorIsDrawnOnlyWhenForcedOutsideATerminal() {
+    // The tests' standard error is a pipe: hidden, unless forced.
+    let forced = ProgressTarget.standardError(force: true)
+    expect(forced.isDrawn)
+    expect(forced.columns > 0)
+}
+
+// ---- A line ------------------------------------------------------------------
+
+@test(arguments: [
+    (0, "[>                   ]"),
+    (1, "[==>                 ]"),
+    (5, "[==========>         ]"),
+    (10, "[====================]"),
+    (12, "[====================]"),
+    (-1, "[>                   ]"),
+])
+fn theAsciiBarFillsWithTheSteps(_ position: Int, _ bar: String) {
+    let sink = Sink()
+    let progress = ProgressBar(total: 10, target: sink.target(), clock: TestClock())
+    progress.setPosition(position)
+    let line = progress.line(width: 59)
+    expect(line.hasPrefix(bar), "\(line)")
+}
+
+@test(arguments: [
+    (0, "[                    ]"),
+    (1, "[█▎                  ]"),
+    (7, "[████████▊           ]"),
+    (16, "[████████████████████]"),
+])
+fn theBlockBarFillsWithEighthsOfACell(_ position: Int, _ bar: String) {
+    let sink = Sink()
+    let progress = ProgressBar(total: 16, target: sink.target(unicode: true), clock: TestClock())
+    progress.setPosition(position)
+    expect(progress.line(width: 59).hasPrefix(bar))
+}
+
+@test
+fn thePartsOfACellAreItsEighths() {
+    let sink = Sink()
+    let progress = ProgressBar(total: 160, target: sink.target(unicode: true), clock: TestClock())
+    let blocks = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
+    for eighth in 1..<8 {
+        progress.setPosition(eighth)
+        expect(progress.line(width: 59).hasPrefix("[" + blocks[eighth] + " "))
+    }
+}
+
+@test
+fn aBarOfNoStepsIsFull() {
+    let progress = ProgressBar(total: 0, target: Sink().target(), clock: TestClock())
+    expect(progress.line(width: 59).hasPrefix("[====================] 0/0"))
+}
+
+@test
+fn theLabelIsRightAlignedAndTheMessageFollowsTheCounts() {
+    let progress = ProgressBar(total: 31, label: "Building", message: "Sable.Collections", target: Sink().target(), clock: TestClock())
+    progress.advance(by: 14)
+    expect(progress.line(width: 79) == "    Building [=========>          ] 14/31 Sable.Collections  0:00")
+    progress.setMessage("clang")
+    expect(progress.message == "clang")
+    expect(progress.line(width: 79) == "    Building [=========>          ] 14/31 clang  0:00")
+}
+
+@test
+fn aNarrowLineCutsTheMessageThenTheBarThenTheTimeThenTheLabel() {
+    let progress = ProgressBar(total: 31, label: "Building", message: "Sable.Collections and more", target: Sink().target(), clock: TestClock())
+    progress.advance(by: 14)
+    expect(progress.line(width: 60) == "    Building [=========>          ] 14/31 Sable.Col...  0:00")
+    expect(progress.line(width: 45) == "    Building [===>    ] 14/31 Sable....  0:00")
+    expect(progress.line(width: 36) == "    Building 14/31 Sable.Co...  0:00")
+    expect(progress.line(width: 28) == "    Building 14/31  0:00")
+    expect(progress.line(width: 24) == "    Building 14/31  0:00")
+    expect(progress.line(width: 20) == "    Building 14/31")
+    expect(progress.line(width: 10) == "14/31")
+    expect(progress.line(width: 2) == "14/31")
+}
+
+@test
+fn aCutMessageEndsInAnEllipsis() {
+    let progress = ProgressBar(total: 2, message: "abcdefghijklmnopqrstuvwxyz", target: Sink().target(unicode: true), clock: TestClock())
+    expect(progress.line(width: 21) == "0/2 abcdefghij…  0:00")
+    expect(progress.line(width: 14) == "0/2 abc…  0:00")
+    expect(progress.line(width: 13) == "0/2  0:00")
+    let ascii = ProgressBar(total: 2, message: "abcdefghijklmnopqrstuvwxyz", target: Sink().target(), clock: TestClock())
+    expect(ascii.line(width: 21) == "0/2 abcdefgh...  0:00")
+    expect(ascii.line(width: 14) == "0/2 a...  0:00")
+}
+
+@test
+async fn aTotalNotKnownShowsASpinner() {
+    let clock = TestClock()
+    let ascii = ProgressBar(total: none, label: "Resolving", target: Sink().target(), clock: clock)
+    let blocks = ProgressBar(total: none, target: Sink().target(unicode: true), clock: clock)
+    ascii.advance(by: 3)
+    expect(ascii.total == none)
+    expect(ascii.line(width: 59) == "   Resolving | 3  0:00")
+    expect(blocks.line(width: 59) == "⠋ 0  0:00")
+    await clock.advance(by: Duration.milliseconds(100))
+    expect(ascii.line(width: 59) == "   Resolving / 3  0:00")
+    expect(blocks.line(width: 59) == "⠙ 0  0:00")
+    await clock.advance(by: Duration.milliseconds(200))
+    expect(ascii.line(width: 59) == "   Resolving \\ 3  0:00")
+    ascii.setTotal(10)
+    expect(ascii.total == 10)
+    expect(ascii.line(width: 59).hasPrefix("   Resolving [======>"))
+}
+
+@test
+async fn theTimeIsMinutesAndSecondsThenHours() {
+    let clock = TestClock()
+    let progress = ProgressBar(total: none, target: Sink().target(), clock: clock)
+    await clock.advance(by: Duration.seconds(41))
+    expect(progress.line(width: 59).hasSuffix("  0:41"))
+    await clock.advance(by: Duration.minutes(11) + Duration.seconds(24))
+    expect(progress.line(width: 59).hasSuffix("  12:05"))
+    await clock.advance(by: Duration.minutes(50) - Duration.seconds(2))
+    expect(progress.line(width: 59).hasSuffix("  1:02:03"))
+}
+
+@test
+async fn anEstimateOnceEnoughIsDone() {
+    let clock = TestClock()
+    let progress = ProgressBar(total: 100, target: Sink().target(), clock: clock)
+    progress.advance(by: 2)
+    await clock.advance(by: Duration.seconds(4))
+    // Two steps of a hundred: too few to say.
+    expect(progress.line(width: 59).hasSuffix("2/100  0:04"))
+    progress.advance(by: 3)
+    expect(progress.line(width: 59).hasSuffix("5/100  0:04, 1:16 left"))
+    let large = ProgressBar(total: 10, target: Sink().target(), clock: clock)
+    large.advance()
+    // A tenth, but within the first second.
+    expect(large.line(width: 59).hasSuffix("1/10  0:00"))
+    await clock.advance(by: Duration.seconds(2))
+    expect(large.line(width: 59).hasSuffix("1/10  0:02, 0:18 left"))
+    large.setPosition(10)
+    expect(large.line(width: 59).hasSuffix("10/10  0:02"))
+}
+
+@test
+async fn aFinishedBarsTimeStops() {
+    let clock = TestClock()
+    let progress = ProgressBar(total: 4, target: Sink().target(), clock: clock)
+    progress.advance()
+    await clock.advance(by: Duration.seconds(3))
+    expect(!progress.isFinished)
+    progress.finish()
+    expect(progress.isFinished)
+    await clock.advance(by: Duration.seconds(30))
+    expect(progress.line(width: 59).hasSuffix("1/4  0:03"))
+}
+
+// ---- Drawing ---------------------------------------------------------------
+
+@test
+async fn aBarIsRedrawnAtMostOnceAnInterval() {
+    let sink = Sink()
+    let clock = TestClock()
+    let progress = ProgressBar(total: 4, target: sink.target(), clock: clock)
+    progress.advance()
+    expect(sink.take() == "\r[=====>              ] 1/4  0:00\(escape)[J")
+    progress.advance()
+    await clock.advance(by: Duration.milliseconds(99))
+    progress.advance()
+    expect(sink.take() == "")
+    await clock.advance(by: Duration.milliseconds(1))
+    progress.advance()
+    expect(sink.take() == "\r[====================] 4/4  0:00\(escape)[J")
+    progress.finish()
+    expect(sink.take() == "\r[====================] 4/4  0:00\(escape)[J\r[====================] 4/4  0:00\(escape)[J\n")
+    progress.advance()
+    progress.println("after")
+    expect(sink.take() == "after\n")
+}
+
+@test
+fn aLinePrintedGoesAboveTheBar() {
+    let sink = Sink()
+    let progress = ProgressBar(total: 2, target: sink.target(), clock: TestClock())
+    progress.println("before")
+    expect(sink.take() == "before\n\r[>                   ] 0/2  0:00\(escape)[J")
+    progress.println("warning: unused")
+    expect(sink.take() == "\r\(escape)[Jwarning: unused\n\r[>                   ] 0/2  0:00\(escape)[J")
+    let written = progress.suspend {
+        sink.text += "by hand\n"
+        return 7
+    }
+
+    expect(written == 7)
+    expect(sink.take() == "\r\(escape)[Jby hand\n\r[>                   ] 0/2  0:00\(escape)[J")
+}
+
+@test
+fn aClearedBarIsErased() {
+    let sink = Sink()
+    let progress = ProgressBar(total: 2, target: sink.target(), clock: TestClock())
+    progress.advance()
+    _ = sink.take()
+    progress.clear()
+    expect(progress.isFinished)
+    expect(sink.take() == "\r\(escape)[J")
+    progress.advance()
+    expect(sink.take() == "")
+}
+
+@test
+fn aBarDroppedWhileDrawnIsErased() {
+    let sink = Sink()
+    do {
+        let progress = ProgressBar(total: 2, target: sink.target(), clock: TestClock())
+        progress.advance()
+    }
+
+    expect(sink.take() == "\r[==========>         ] 1/2  0:00\(escape)[J\r\(escape)[J")
+    do {
+        let progress = ProgressBar(total: 2, target: sink.target(), clock: TestClock())
+        progress.advance()
+        progress.finish()
+    }
+
+    expect(!sink.take().hasSuffix("\r\(escape)[J"))
+}
+
+@test
+async fn theWidthIsAskedAtEachDrawing() {
+    let sink = Sink()
+    let clock = TestClock()
+    let progress = ProgressBar(total: 2, message: "a long message about the work", target: sink.target(), clock: clock)
+    progress.advance()
+    expect(sink.take() == "\r[==========>         ] 1/2 a long message about th...  0:00\(escape)[J")
+    sink.columns = 30
+    await clock.advance(by: Duration.seconds(1))
+    progress.advance()
+    expect(sink.take() == "\r[=======] 2/2 a long...  0:01\(escape)[J")
+}
+
+// ---- A group -----------------------------------------------------------------
+
+@test
+async fn aGroupDrawsItsBarsOneALine() {
+    let sink = Sink()
+    let clock = TestClock()
+    let group = ProgressGroup(target: sink.target(), clock: clock)
+    expect(group.isDrawn)
+    let units = group.add(total: 4, label: "Building")
+    let clang = group.add(total: none, label: "clang", message: "app.ll")
+    units.advance()
+    expect(sink.take() == "\r    Building [=====>              ] 1/4  0:00\(escape)[K\n       clang | 0 app.ll  0:00\(escape)[J")
+    await clock.advance(by: Duration.milliseconds(100))
+    clang.advance()
+    expect(sink.take() == "\(escape)[1A\r    Building [=====>              ] 1/4  0:00\(escape)[K\n       clang / 1 app.ll  0:00\(escape)[J")
+    group.println("error: no such thing")
+    expect(sink.take() == "\(escape)[1A\r\(escape)[Jerror: no such thing\n\r    Building [=====>              ] 1/4  0:00\(escape)[K\n       clang / 1 app.ll  0:00\(escape)[J")
+    // A cleared bar's line goes, and the rest move up.
+    units.clear()
+    expect(units.isFinished && !clang.isFinished)
+    expect(sink.take() == "\(escape)[1A\r       clang / 1 app.ll  0:00\(escape)[J")
+    clang.finish()
+    expect(sink.take() == "\r       clang / 1 app.ll  0:00\(escape)[J")
+    group.finish()
+    expect(sink.take() == "\r       clang / 1 app.ll  0:00\(escape)[J\n")
+    group.finish()
+    expect(sink.take() == "")
+}
+
+@test
+fn aGroupClearedIsErasedAndDrawsNoMore() {
+    let sink = Sink()
+    let group = ProgressGroup(target: sink.target(), clock: TestClock())
+    let first = group.add(total: 2)
+    let second = group.add(total: 2)
+    first.advance()
+    _ = sink.take()
+    group.clear()
+    expect(sink.take() == "\(escape)[1A\r\(escape)[J")
+    second.advance()
+    group.println("quiet")
+    expect(sink.take() == "quiet\n")
+}
+
+@test
+fn aGroupOnTheMonotonicClockDrawsNothingWhereHidden() {
+    let group = ProgressGroup(target: ProgressTarget.hidden)
+    expect(!group.isDrawn)
+    let bar = group.add(total: 1)
+    bar.advance()
+    expect(bar.position == 1)
+    group.finish()
+    let alone = ProgressBar(total: 1, target: ProgressTarget.hidden)
+    alone.clear()
+    expect(alone.isFinished)
+}
+
+@test
+async fn barsMoveFromManyTasks() {
+    let sink = Sink()
+    let group = ProgressGroup(target: ProgressTarget.hidden, clock: TestClock())
+    let bar = group.add(total: 400)
+    await withTaskGroup(of: Int.self) { tasks in
+        for _ in 0..<4 {
+            tasks.spawn {
+                for _ in 0..<100 {
+                    bar.advance()
+                }
+
+                return 0
+            }
+        }
+
+        await tasks.waitForAll()
+    }
+
+    expect(bar.position == 400)
+    expect(sink.text == "")
+}

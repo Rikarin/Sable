@@ -1602,7 +1602,9 @@ Sable.Hosting       ApplicationBuilder and Host (services started in order,
 Sable.CommandLine   ArgumentParser (options, flags, arguments by position,
                     subcommands; environment fallbacks, defaults, choices,
                     response files; help, usage, --version; errors that
-                    suggest what was meant), ParsedArguments, ArgumentToken
+                    suggest what was meant), ParsedArguments, ArgumentToken;
+                    ProgressBar, ProgressGroup, ProgressTarget (bars redrawn
+                    in place on a terminal, nothing elsewhere)
 Sable.Configuration ConfigurationBuilder and Configuration (providers layered,
                     case-insensitive keys, reload, changes, watch, debugView),
                     ConfigurationSection.bind (Serializable), providers of
@@ -4110,6 +4112,17 @@ the usage and a pointer to `--help` to the standard error with 2.
   within a third of its length.
 - **Response files.** With `responseFiles()`, `@path` is the file's words,
   split at spaces outside quotes, `#` lines left out, as .NET reads them.
+- **Progress.** `ProgressBar` is indicatif's (#711): a line redrawn in
+  place at most ten times a second (a `Clock`'s time, `TestClock` in a
+  test), its label, a bar of block characters where the locale is UTF-8
+  (else ASCII), the steps, a message cut to the terminal's width (never the
+  counts), the time and, once enough is done, how long is left; a spinner
+  for a total not known. `ProgressGroup` draws several, one a line;
+  `println` and `suspend` write above them. They draw on a
+  `ProgressTarget`: `standardError()` is the terminal's (a Windows
+  console's escape sequences turned on), or `hidden`, which writes
+  nothing, outside a terminal, with `TERM=dumb` or in CI. A bar dropped
+  while drawn is erased; one left by a panic or Ctrl-C is not yet.
 - **Not yet.** A declarative form (a generator over a struct's fields, as
   the issue sketches with `@derive(CommandLine)`), shell completion
   scripts, and styling the help when it is written to a terminal.

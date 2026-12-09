@@ -54,6 +54,17 @@ object a line on standard output — `severity`, `code`, `message`, `file`,
 `--offline`; and `sable -V` prints the version. None of them changes what a
 build produces.
 
+Where standard error is a terminal, `sable build` draws a progress line
+while units compile (`Building [====>   ] 14/31 Sable.Collections, clang
+4`: the program's checking and each unit a step) and `sable test` one while
+tests run (`Testing [====>   ] 812/1203 806 passed, 2 failed`), with
+Sable.CommandLine's `ProgressBar` (#711). What is written meanwhile goes
+above it, a failed test's report as soon as it fails, and a test run's
+summary is followed by its five slowest tests. It is erased before the
+`Finished` line. With `-q`, `--color never`, `NO_COLOR`, `TERM=dumb`, `CI`
+set, `--message-format json` or `--json -`, or standard error not a
+terminal, none is drawn and the output is what it is without it.
+
 `sable check`, `sable build` and `sable test` also take `--deny-warnings`
 (#580), as `rustc -D warnings` and `dotnet build -warnaserror` do: any
 warning the command reports — a lint's at the `warn` level, the compiler's

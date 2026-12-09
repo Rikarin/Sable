@@ -358,8 +358,10 @@ one module, their types shared (`jni.h` with the NDK's
 UIKit): each class and protocol is a struct of an object's pointer with a
 method of each message it takes, its superclasses', protocols' and
 categories' too, labelled by the selector (`add:to:` is `add(_:to:)`) and sent
-through `objc_msgSend` declared of the message's C type (`objc_msgSend_stret`
-on x86-64 for a struct returned in memory). A `#define` is a constant: of an
+through `objc_msgSend` of the message's C type (`objc_msgSend_stret`
+on x86-64 for a struct returned in memory), as Sable.Interop's `ObjCRuntime`
+finds it in libobjc opened as the program runs: nothing is linked with it, so
+a program that sends nothing builds and runs where there is none. A `#define` is a constant: of an
 integer literal, of a string, of another constant's name, or of what clang
 works out of an expression (`SDL_UINT64_C(0x20)`, `(1 << 4)`); a cast is of
 the type cast to (`EGL_CAST(EGLDisplay, 0)` a null `RawPtr<Opaque>`), a

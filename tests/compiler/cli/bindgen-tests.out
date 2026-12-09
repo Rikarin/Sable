@@ -260,7 +260,8 @@ usage: sable bindgen [--objc] <header.h>... [-o <file.sb>] [--module <name>] [--
   -o <file.sb>       write the declarations there (default: standard output)
   --module <name>    the module they are in (default: from the last header's name: my_lib.h is MyLib)
   --objc             the headers are Objective-C's (Metal, AppKit, UIKit): their classes and
-                     protocols are bound too, each message a method that sends it
+                     protocols are bound too, each message a method that sends it through
+                     Sable.Interop's ObjCRuntime (libobjc opened as the program runs)
   --bind-from <dir>  bind too what the headers include from there: an umbrella header's
                      (SDL3/SDL.h, with --bind-from <include>/SDL3)
   --import <Module>=<dir>
@@ -386,7 +387,8 @@ usage: sable bindgen [--objc] <header.h>... [-o <file.sb>] [--module <name>] [--
   -o <file.sb>       write the declarations there (default: standard output)
   --module <name>    the module they are in (default: from the last header's name: my_lib.h is MyLib)
   --objc             the headers are Objective-C's (Metal, AppKit, UIKit): their classes and
-                     protocols are bound too, each message a method that sends it
+                     protocols are bound too, each message a method that sends it through
+                     Sable.Interop's ObjCRuntime (libobjc opened as the program runs)
   --bind-from <dir>  bind too what the headers include from there: an umbrella header's
                      (SDL3/SDL.h, with --bind-from <include>/SDL3)
   --import <Module>=<dir>
@@ -1099,19 +1101,23 @@ public struct Thing: Equatable {
     }
 }
 
-// Objective-C's runtime, which the messages are sent through.
-@extern("c", "sel_registerName")
-unsafe fn objcRegisterSelector(_ name: RawPtr<CChar>) -> RawPtr<Opaque>
-
-@extern("c", "objc_getClass")
-unsafe fn objcGetClass(_ name: RawPtr<CChar>) -> RawPtr<Opaque>
+// Objective-C's runtime, which the messages are sent through: Sable.Interop's ObjCRuntime,
+// libobjc opened as the program runs, so nothing is linked with it and a program that sends
+// nothing builds and runs where there is none. A selector is null there.
+fn objcRuntime() -> ObjCRuntime {
+    unsafe {
+        return try! ObjCRuntime.load()
+    }
+}
 
 fn objcSelector(_ name: String) -> RawPtr<Opaque> {
-    return name.withCString { (text: CStr) -> RawPtr<Opaque> in unsafe { return objcRegisterSelector(text.pointer) } }
+    unsafe {
+        return (try? ObjCRuntime.load())?.selector(name).raw ?? RawPtr<Opaque>.null
+    }
 }
 
 fn objcClassNamed(_ name: String) -> RawPtr<Opaque> {
-    return name.withCString { (text: CStr) -> RawPtr<Opaque> in unsafe { return objcGetClass(text.pointer) } }
+    return objcRuntime().classNamed(name)?.raw ?? RawPtr<Opaque>.null
 }
 let objcSelector_assumed: RawPtr<Opaque> = objcSelector("assumed")
 let objcSelector_current: RawPtr<Opaque> = objcSelector("current")
@@ -1120,13 +1126,30 @@ let objcSelector_shared: RawPtr<Opaque> = objcSelector("shared")
 let objcSelector_takeText_: RawPtr<Opaque> = objcSelector("takeText:")
 let objcSelector_takeThing_: RawPtr<Opaque> = objcSelector("takeThing:")
 
-@extern("c", "objc_msgSend")
-unsafe fn objcSend0(_ receiver: RawPtr<Opaque>, _ selector: RawPtr<Opaque>) -> Thing
+unsafe fn objcSend0(_ receiver: RawPtr<Opaque>, _ selector: RawPtr<Opaque>) -> Thing {
+    unsafe {
+        let send: (RawPtr<Opaque>, RawPtr<Opaque>) -> Thing = objcRuntime().messageSender()
+        return send(receiver, selector)
+    }
+}
 
-@extern("c", "objc_msgSend")
-unsafe fn objcSend1(_ receiver: RawPtr<Opaque>, _ selector: RawPtr<Opaque>, _ p0: RawPtr<CChar>)
+unsafe fn objcSend1(_ receiver: RawPtr<Opaque>, _ selector: RawPtr<Opaque>, _ p0: RawPtr<CChar>) {
+    unsafe {
+        let send: (RawPtr<Opaque>, RawPtr<Opaque>, RawPtr<CChar>) -> Void = objcRuntime().messageSender()
+        send(receiver, selector, p0)
+    }
+}
 
-@extern("c", "objc_msgSend")
-unsafe fn objcSend2(_ receiver: RawPtr<Opaque>, _ selector: RawPtr<Opaque>, _ p0: Thing)
+unsafe fn objcSend2(_ receiver: RawPtr<Opaque>, _ selector: RawPtr<Opaque>, _ p0: Thing) {
+    unsafe {
+        let send: (RawPtr<Opaque>, RawPtr<Opaque>, Thing) -> Void = objcRuntime().messageSender()
+        send(receiver, selector, p0)
+    }
+}
 //--- stderr
        Wrote a-pointer-with-a-nullability-qualifier-is-the-pointer.sb
+//=== an-objective-c-binding-links-nothing-and-opens-the-runtime-as-the-program-runs
+//--- sable bindgen --objc thing.h --module Things -o src/things.sb | -
+//--- sable run -q
+true
+true

@@ -594,10 +594,11 @@ extension Bindgen {
     /// takes — its own, its categories', its protocols' and its
     /// superclasses' — named by the selector's first part and labelled by
     /// the rest ('add:to:' is 'add(_:to:)'), a class's own messages
-    /// static. Each sends the message through 'objc_msgSend' declared of
-    /// the method's C type, as C must call it ('objc_msgSend_stret' on
-    /// x86-64 for a struct returned in memory), its selector registered
-    /// once, as the program starts.
+    /// static. Each sends the message through 'objc_msgSend' of the
+    /// method's C type, as C must call it ('objc_msgSend_stret' on x86-64
+    /// for a struct returned in memory), as ObjCRuntime finds it in libobjc
+    /// opened as the program runs; its selector registered once, as the
+    /// program starts.
     static fn objc(_ body: TextBuilder, _ all: ClangNode[>..], _ context: BindgenContext, _ unbindable: [String: String], _ skipped: inout String[>..]) {
         var categories: [String: ClangNode[>..]] = [:]
         for n in all {
@@ -743,9 +744,14 @@ extension Bindgen {
                         declaredParameters.append("_ p\(i): \(types[i])")
                     }
 
-                    let declared = "unsafe fn \(sender)(\(declaredParameters.joined(separator: ", ")))\(result.map { " -> \($0)" } ?? "")\n"
-                    declarations.append("\n")
-                    declarations.append(stret ? "#if arch(x86_64)\n@extern(\"c\", \"objc_msgSend_stret\")\n\(declared)#else\n@extern(\"c\", \"objc_msgSend\")\n\(declared)#endif\n" : "@extern(\"c\", \"objc_msgSend\")\n\(declared)")
+                    var sent: String[>..] = ["receiver", "selector"]
+                    for i in 0..<types.count {
+                        sent.append("p\(i)")
+                    }
+
+                    declarations.append("\nunsafe fn \(sender)(\(declaredParameters.joined(separator: ", ")))\(result.map { " -> \($0)" } ?? "") {\n")
+                    declarations.append("    unsafe {\n        let send: (\(signatureTypes.joined(separator: ", "))) -> \(result ?? "Void") = objcRuntime().\(stret ? "structureMessageSender" : "messageSender")()\n")
+                    declarations.append("        \(result == none ? "" : "return ")send(\(sent.joined(separator: ", ")))\n    }\n}\n")
                 }
 
                 var names: String[>..] = []
@@ -778,19 +784,23 @@ extension Bindgen {
 
         body.append("""
 
-            // Objective-C's runtime, which the messages are sent through.
-            @extern("c", "sel_registerName")
-            unsafe fn objcRegisterSelector(_ name: RawPtr<CChar>) -> RawPtr<Opaque>
-
-            @extern("c", "objc_getClass")
-            unsafe fn objcGetClass(_ name: RawPtr<CChar>) -> RawPtr<Opaque>
+            // Objective-C's runtime, which the messages are sent through: Sable.Interop's ObjCRuntime,
+            // libobjc opened as the program runs, so nothing is linked with it and a program that sends
+            // nothing builds and runs where there is none. A selector is null there.
+            fn objcRuntime() -> ObjCRuntime {
+                unsafe {
+                    return try! ObjCRuntime.load()
+                }
+            }
 
             fn objcSelector(_ name: String) -> RawPtr<Opaque> {
-                return name.withCString { (text: CStr) -> RawPtr<Opaque> in unsafe { return objcRegisterSelector(text.pointer) } }
+                unsafe {
+                    return (try? ObjCRuntime.load())?.selector(name).raw ?? RawPtr<Opaque>.null
+                }
             }
 
             fn objcClassNamed(_ name: String) -> RawPtr<Opaque> {
-                return name.withCString { (text: CStr) -> RawPtr<Opaque> in unsafe { return objcGetClass(text.pointer) } }
+                return objcRuntime().classNamed(name)?.raw ?? RawPtr<Opaque>.null
             }
 
             """)

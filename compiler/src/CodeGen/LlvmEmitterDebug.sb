@@ -138,6 +138,13 @@ final class DebugInfo {
     /// every copy the inliner made of it share it.
     var subprograms: Dictionary<String, String> = [:]
 
+    /// From a PDB, lldb names a function by its symbol, which says a
+    /// generic instance's type arguments, and shortens names, its own way
+    /// ('sable.Gen.show$of$~M', 'sable.~b.Stack.push$of$~M'): the name as
+    /// Sable writes it ('Gen.show<Int>') of each function whose symbol is
+    /// not 'sable.' and that, by its symbol, kept with the types (metadata).
+    var functionNames: Dictionary<String, String> = [:]
+
     /// The lexical blocks' nodes, by function, variant and scope
     /// ('blockKey'), made as an instruction or a variable is first in one.
     var blocks: Dictionary<String, String> = [:]
@@ -350,6 +357,11 @@ final class DebugInfo {
         let subroutineNode = subroutine(function.type)
         let unitNode = unit
         let body = "!DISubprogram(name: \(DebugInfo.quote(generic)), \(linkage)scope: \(fileNode), file: \(fileNode), "
+        let symbol = LlvmEmitter.symbolPrefix + SymbolNames.mangle(function.name + suffix)
+        if codeView && symbol != LlvmEmitter.symbolPrefix + display {
+            functionNames[symbol] = display
+        }
+
             + "line: \(line), type: \(subroutineNode), scopeLine: \(scopeLine), \(artificial ? "flags: DIFlagArtificial, " : "")spFlags: DISPFlagDefinition, unit: \(unitNode), \(trampoline))"
         let made = node(body.replacing(", )", with: ")"), distinct: true)
         subprograms[function.name + suffix] = made
@@ -863,6 +875,10 @@ final class DebugInfo {
             return typedef(DebugInfo.displayName(enumType), self.type(enumType.cases[LlvmEmitter.someCase(enumType)].payload!))
         }
 
+            if codeView, payload == SilType.string {
+                return structure(DebugInfo.displayName(enumType) + "$some", 8, [member("$some", self.type(payload), 8, 0)])
+            }
+
         // In a Bool's niche: an enumeration of the byte's values, the
         // payload's and the other cases'. In a Char's, the Char.
         if let niche = LlvmEmitter.niche(enumType) {
@@ -875,10 +891,6 @@ final class DebugInfo {
                 node("!DIEnumerator(name: \(DebugInfo.quote(enumType.cases[niche.someIndex].name + "(true)")), value: 1)"),
             ]
             for i in 0..<enumType.cases.count {
-            if codeView, payload == SilType.string {
-                return structure(DebugInfo.displayName(enumType) + "$some", 8, [member("$some", self.type(payload), 8, 0)])
-            }
-
                 if i != niche.someIndex {
                     values.append(node("!DIEnumerator(name: \(DebugInfo.quote(enumType.cases[i].name)), value: \(niche.valueOf(enumType, i)))"))
                 }
@@ -1155,13 +1167,16 @@ final class DebugInfo {
     /// and every type with metadata, by that's. A type no variable has is
     /// dropped by 'dsymutil', retained type or not; one a global variable
     /// has is kept. In a PDB too, the one place a formatter finds a type by
-    /// its metadata's name.
+    /// its metadata's name; there it also has a member per function whose
+    /// symbol is not its name ('functionNames'), by the symbol, a pointer to
+    /// an empty struct named as Sable writes the function.
     fn metadata() -> String {
         let output = TextBuilder()
         let dwarf = node(codeView ? "!{i32 2, !\"CodeView\", i32 1}" : "!{i32 7, !\"Dwarf Version\", i32 5}")
         let version = node("!{i32 2, !\"Debug Info Version\", i32 3}")
         var allGlobals = globals
-        let holderSize = 8 * (kept.count + 1)
+        let slots = kept.count + functionNames.count + 1
+        let holderSize = 8 * slots
         var holderMembers: String[>..] = [member("$dynamic", pointer(dynamic), 8, 0)]
         var names: String[>..] = []
         for (name, _) in kept {
@@ -1176,6 +1191,16 @@ final class DebugInfo {
         let holder = structure("$SableTypes", holderSize, holderMembers)
         let unitNode = unit
         let variable = node(
+        var symbols: String[>..] = []
+        for (symbol, _) in functionNames {
+            symbols.append(symbol)
+        }
+
+        symbols.sort()
+        for i in 0..<symbols.count {
+            holderMembers.append(member(symbols[i], pointer(structure(functionNames[symbols[i]]!, 0, [])), 8, 8 * (names.count + 1 + i)))
+        }
+
             "!DIGlobalVariable(name: \"sable.debug.types\", scope: \(unitNode), file: \(firstFile!), line: 0, type: \(holder), isLocal: true, isDefinition: true)",
             distinct: true
         )
@@ -1186,7 +1211,7 @@ final class DebugInfo {
         // section '-fdata-sections' gives it, leaving it in the PDB at no
         // address. A section named is not a COMDAT, and is never dropped.
         let section = codeView ? ", section \".rdata\"" : ""
-        output.append("\n@\"sable.debug.types\" = internal constant [\(kept.count + 1) x i64] zeroinitializer\(section), !dbg \(expression)\n")
+        output.append("\n@\"sable.debug.types\" = internal constant [\(slots) x i64] zeroinitializer\(section), !dbg \(expression)\n")
         if gdbScripts {
             // gdb's inline script (SECTION_SCRIPT_ID_PYTHON_TEXT, 4): the
             // line of its name, then its text, then a NUL; one copy in the

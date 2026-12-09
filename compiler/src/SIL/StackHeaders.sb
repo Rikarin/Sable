@@ -34,7 +34,7 @@ public struct StackHeaders {
         for function in silModule.functions {
             var summary: Bool[>..] = []
             for p in function.type.parameters {
-                summary.append(function.blocks.isEmpty || !StackHeaders.isReference(p) && !(p is ThickFunctionType) && !StackHeaders.inRegisters(p))
+                summary.append(function.blocks.isEmpty || !StackHeaders.isReference(p) && !(p is ThickFunctionType) && !StackHeaders.inRegisters(p) && !StackHeaders.sliceInRegisters(p))
             }
 
             summaries[function.name] = summary
@@ -66,7 +66,7 @@ public struct StackHeaders {
                     }
 
                     let argument = function.entry.arguments[i]
-                    let reads = argument.type is ArrayType ? StackHeaders.followArray(argument, functionUses, summaries).reads : StackHeaders.follow(argument, functionUses, summaries).reads
+                    let reads = argument.type is ArrayType || argument.type is SliceType ? StackHeaders.followArray(argument, functionUses, summaries).reads : StackHeaders.follow(argument, functionUses, summaries).reads
                     if reads {
                         summary[i] = true
                         summaries[function.name] = summary
@@ -327,6 +327,14 @@ public struct StackHeaders {
             // for, grows: laid out as one lent, its elements' address in the
             // header too, which a growth moves to the heap.
             let grows = flow.grows || flow.appends > StackHeaders.mostAppends
+
+            // Sliced: a slice reads its elements where they are, after the
+            // array is let go of, too, and sees no write to it. Its elements
+            // are trivial, then, never written, moved or emptied.
+            if flow.sliced && (grows || flow.writes || !(literal.type as! ArrayType).element.isTrivial || flow.destroys.contains(where: { $0 is StoreInst })) {
+                continue
+            }
+
             _ = result.arrays.insert(literal)
             if flow.lent || grows {
                 _ = result.lent.insert(literal)
@@ -339,11 +347,19 @@ public struct StackHeaders {
             }
 
             for holder in flow.holders {
-                result.holders[holder] = literal
+                if holder.type is SliceType {
+                    _ = result.slices.insert(holder)
+                } else if let slot = holder as? AllocStackInst, slot.elementType is SliceType { } else {
+                    result.holders[holder] = literal
+                }
             }
 
             for destroy in flow.destroys {
                 result.destroys[destroy] = literal
+            }
+
+            for destroy in flow.sliceDestroys {
+                _ = result.sliceDestroys.insert(destroy)
             }
         }
 
@@ -356,6 +372,15 @@ public struct StackHeaders {
     /// The bytes a headerless array appended to in a loop has in the frame
     /// for its appends before its elements move to the heap.
     public static let grownRoom: Int = 128
+
+    /// A slice of such an array.
+    static fn sliceInRegisters(_ type: SilType) -> Bool {
+        guard let slice = type as? SliceType else {
+            return false
+        }
+
+        return StackHeaders.inRegisters(ArrayType(slice.element))
+    }
 
     /// An array whose elements are held in registers: one that may be its elements alone.
     static fn inRegisters(_ type: SilType) -> Bool {
@@ -414,6 +439,8 @@ public struct StackHeaders {
                     push(user)
                 } else if let destroy = user as? DestroyAddrInst, destroy.uncounted && !parameter {
                     flow.destroys.append(destroy)
+                } else if let destroy = user as? DestroyAddrInst, !parameter {
+                    flow.countedDestroys.append(destroy)
                 } else if user is DeallocStackInst { } else if let append = user as? BuiltinInst, append.name == "array_append", !parameter && first(append, slot) && !StackHeaders.cycles(append.block!) {
                     // Appended to, outside any loop: counted, so that the
                     // array is given room for them and grows where it is.
@@ -425,6 +452,7 @@ public struct StackHeaders {
                 } else if let change = user as? BuiltinInst, change.name == "array_set" || change.name == "array_set_unique" || change.name == "array_element_addr" || change.name == "array_element_addr_unique" || change.name == "array_make_unique",
                     !parameter && first(change, slot) {
                     // Written or addressed in place: the only reference, its elements where they were made.
+                    flow.writes = true
                 } else if let room = user as? BuiltinInst, room.name == "array_append_room", !parameter && first(room, slot) {
                     // Asked how many appends need no check (VersionLoops):
                     // none, of one in the frame, so its loop runs as written.
@@ -462,8 +490,84 @@ public struct StackHeaders {
             return true
         }
 
-        fn valueOnly(_ user: SilInstruction, _ value: SilValue) -> Bool {
+        // A slot that holds a slice of it: read, and let go of with no release.
+        fn sliceSlotOnly(_ slot: AllocStackInst) -> Bool {
+            for user in uses.of(slot) {
+                if let store = user as? StoreInst, store.address === slot && !(store.value === slot) {
+                    stores.append(store)
+                } else if user is LoadBorrowInst {
+                    push(user)
+                } else if let load = user as? LoadInst, load.kind == .Take {
+                    push(user)
+                } else if let destroy = user as? DestroyAddrInst, slot.unmanaged || !parameter {
+                    flow.sliceDestroys.append(destroy)
+                } else if !(user is DeallocStackInst) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        // A slice of it, which holds it with no count: counted, read, lent
+        // to a function that only counts and reads it, appended from, sliced
+        // again (borrowed, in a parameter's function, which does not know
+        // the slice is of such an array), stored in a slot, and let go of.
+        fn sliceOnly(_ user: SilInstruction, _ value: SilValue) -> Bool {
             if let read = user as? BuiltinInst, read.name == "array_count" || read.name == "array_get" || read.name == "array_get_borrowed", first(read, value) {
+                return true
+            }
+
+            if user is EndBorrowInst {
+                return true
+            }
+
+            if let destroy = user as? DestroyValueInst, !parameter {
+                flow.sliceDestroys.append(destroy)
+                return true
+            }
+
+            if let store = user as? StoreInst, store.value === value, let slot = store.address as? AllocStackInst {
+                push(slot)
+                return true
+            }
+
+            if let view = user as? BuiltinInst, view.name == "array_slice_borrowed" || view.name == "array_slice" && !parameter, first(view, value) {
+                push(view)
+                return true
+            }
+
+            if let append = user as? BuiltinInst, append.name == "array_append_all", append.operands.count == 2, append.operands[1] === value, !(append.operands[0] === value) {
+                return true
+            }
+
+            if let apply = user as? ApplyInst {
+                return lend(apply.callee, apply.arguments, value)
+            }
+
+            if let apply = user as? TryApplyInst {
+                return lend(apply.callee, apply.arguments, value)
+            }
+
+            return false
+        }
+
+        fn valueOnly(_ user: SilInstruction, _ value: SilValue) -> Bool {
+            if value.type is SliceType {
+                return sliceOnly(user, value)
+            }
+
+            if let read = user as? BuiltinInst, read.name == "array_count" || read.name == "array_get" || read.name == "array_get_borrowed", first(read, value) {
+                return true
+            }
+
+            // Viewed: a slice holds it, reading the count and the elements'
+            // address of a header, as a callee lent it does. A parameter's
+            // function views it borrowed: a slice it retained it would release.
+            if let view = user as? BuiltinInst, view.name == "slice_of_borrowed" || view.name == "array_slice_borrowed" || (view.name == "slice_of" || view.name == "array_slice") && !parameter, first(view, value) {
+                flow.sliced = true
+                flow.lent = true
+                push(view)
                 return true
             }
 
@@ -473,6 +577,11 @@ public struct StackHeaders {
 
             if let destroy = user as? DestroyValueInst, destroy.uncounted && !parameter {
                 flow.destroys.append(destroy)
+                return true
+            }
+
+            if let destroy = user as? DestroyValueInst, !parameter {
+                flow.countedDestroys.append(destroy)
                 return true
             }
 
@@ -526,7 +635,7 @@ public struct StackHeaders {
             let current = pending.removeLast()
             if let slot = current as? AllocStackInst {
                 // An unmanaged slot holds a borrow of it (a loop's, BorrowLets): read, never released.
-                flow.reads = !(slot.elementType is ArrayType) || !slotOnly(slot)
+                flow.reads = slot.elementType is SliceType ? !sliceSlotOnly(slot) : !(slot.elementType is ArrayType) || !slotOnly(slot)
                 continue
             }
 
@@ -545,6 +654,20 @@ public struct StackHeaders {
         if flow.reads || !StackHeaders.joins(arguments, flow) {
             flow.reads = true
             return flow
+        }
+
+        // A counted destroy: something else may hold it, unless all else that
+        // does is a slice, here, which holds it uncounted (PromoteToStack
+        // counts a slice's hold). Then it is the last, and uncounted.
+        if !flow.countedDestroys.isEmpty {
+            if !flow.sliced {
+                flow.reads = true
+                return flow
+            }
+
+            for destroy in flow.countedDestroys {
+                flow.destroys.append(destroy)
+            }
         }
 
         // A slot holds this array alone, and it is never stored over another, whose release would read that one's header.
@@ -907,6 +1030,16 @@ final class StackHeadersFlow {
     /// An array appended to in a loop: how many times is not known.
     var grows: Bool = false
 
+    /// An array viewed by a slice, and one written in place.
+    var sliced: Bool = false
+    var writes: Bool = false
+
+    /// The destroys of its slices and of the slots that hold them: nothing to release.
+    var sliceDestroys: SilInstruction[>..] = []
+
+    /// Its counted destroys: the last of it, where what else holds it is its slices.
+    var countedDestroys: SilInstruction[>..] = []
+
     /// The appends to a slot holding the array, none in a loop: how many
     /// elements past its own it may come to hold.
     var appends: Int = 0
@@ -994,6 +1127,12 @@ public final class HeaderlessArrays {
     /// each element, as the elements move to the heap when they outgrow the
     /// room they were made with (sable_frame_array_grow).
     public var grown: Set<BuiltinInst> = Set<BuiltinInst>()
+
+    /// The slices of such arrays (and of their slices), which hold them
+    /// uncounted: made with no retain, their destroys, and those of the
+    /// slots that hold them, nothing.
+    public var slices: Set<SilValue> = Set<SilValue>()
+    public var sliceDestroys: Set<SilInstruction> = Set<SilInstruction>()
 
     /// The values that are such an array, and the slots that hold one.
     public var holders: Dictionary<SilValue, BuiltinInst> = [:]

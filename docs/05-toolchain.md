@@ -75,7 +75,7 @@ for a name the package has no executable of, or for files named rather than
 a package). A package without executables builds nothing more.
 
 `sable test` runs tests in processes of their own, as many at once as there
-are processors (`-j`, or `--max-parallel`): a process for each, but one for
+are processors (`-j`): a process for each, but one for
 those that share a fixture (docs/06 §6.4) and for the cases of a suite's
 functions, up to 64 of them, one after another. A test that traps ends its process; those after it
 in the process are run in another. What `@test` may say of one:
@@ -228,7 +228,7 @@ the same in every process and job; if not, the run fails.
 `--markdown`, `--csv` and `--json` write the results; `--history <path>` adds
 a row for each to a tab-separated file: the date, the commit (with `+` for
 uncommitted changes), the benchmark, its median in milliseconds an operation,
-and its allocations, retains and releases. `--sil` and `--asm` print what the
+and its allocations, retains and releases. `--emit sil` and `--emit asm` print what the
 benchmarks were compiled to, each and its closures as functions of their own
 (what is inlined into them with them), in place of a run.
 

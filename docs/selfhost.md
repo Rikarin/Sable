@@ -1049,7 +1049,7 @@ files or the package a harness is built from) builds the `@bench`
 functions into a harness at the level asked (`-O2` by default), keeps a
 package's in `target/harness/<package>/bench` (`ResultCache`), and runs
 it; `--job`, `--compare <ref>` (`git archive`, read with
-Sable.IO.Archives' tar), `--history`'s stamp and `--sil`/`--asm`
+Sable.IO.Archives' tar), `--history`'s stamp and `--emit sil|asm`
 (`CodeGen/NativeAssembly.sb`) are the driver's. `sable fuzz`
 (`Driver/FuzzCommand.sb`, `CodeGen/FuzzBuild.sb`,
 `Syntax/TokenDictionary.sb`) builds the `@fuzz` targets as a library

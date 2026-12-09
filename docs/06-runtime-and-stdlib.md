@@ -3000,19 +3000,35 @@ the last change): `TZDIR`, then `/usr/share/zoneinfo` and the other places
 Unix systems keep them; `TimeZone.system()` is `TZ`'s zone, then
 `/etc/localtime`'s (by the id its link names), then `/etc/timezone`'s.
 Windows has no TZif database. Its own zones, in the registry, have
-Windows' names and at most one rule a year, not the IANA history; the
-IANA data it does carry is inside ICU (`icu.dll`, Windows 10 1903 on),
-reachable only through ICU's calendar API, one transition at a time —
-and that is a runtime layer of its own that could not be tested here.
-Embedding a database in the library would put a few hundred kilobytes
-in every program that uses a zone, and go stale with the compiler. So on
-Windows `find` reads `TZDIR`, then a `zoneinfo` directory beside the
-executable (a program that wants IANA zones ships one, as Python's
-`tzdata` and Go's `time/tzdata` do), and without either has UTC and fixed
-offsets only. `system()` is `TZ`'s zone, else the rule Windows' clocks
-keep this year (`GetDynamicTimeZoneInformation`), as a POSIX rule that is
-also its id, `<+01>-1<+02>-2,M3.5.0/2,M10.5.0/3`: the right offsets now,
-not the zone's history. ICU is where to go when that is not enough.
+Windows' names and at most one rule a year, not the IANA history; the IANA
+data it does carry is ICU's, which Windows (10 1703 on) keeps as a file of
+its own, `%SystemRoot%\Globalization\ICU\zoneinfo64.res`, an ICU resource
+bundle that Windows Update replaces when the database changes. The library
+reads that file itself, as it reads TZif files (`TimeZone+Icu.sb`: the
+bundle's tables, arrays, strings and integer vectors, each zone's changes,
+offsets and the SimpleTimeZone rule it keeps after them, made a POSIX rule
+with two more kinds of day, a weekday on or after a date and on or before
+it), rather than calling `icu.dll`, which would need a runtime call of its
+own for each of ICU's functions and could be tested only on Windows; a
+bundle written by the tests is read on every system through
+`ICU_TIMEZONE_FILES_DIR`, which ICU reads too. So on Windows `find` reads
+`TZDIR`, then a `zoneinfo` directory beside the executable, then ICU's
+data; it costs a program nothing, where embedding the database would put a
+few hundred kilobytes in every program that uses a zone and go stale with
+the compiler. ICU's data has the database's changes and rules but not its
+abbreviations, so a zone read from it names each offset by its number,
+`+01`, as the database does where it has no name; and it is the
+database's rearguard form, whose daylight saving time is never negative
+(Europe/Dublin's winter is standard time), as .NET has it. Against
+tzdata 2026f's TZif files, ICU's 2022g on Windows 11 agrees on every
+change of offset since 1970 of every zone but the eight that tzdata
+changed after 2022g (Bogota, Cancun, Merida, Casey, Tehran, Chisinau and
+two of their aliases) and on the whole history of 399 of the 593 zones;
+the rest differ before 1970, where Linux builds the database with its
+`backzone` file and ICU does not, or after 2022. `system()` is `TZ`'s
+zone, else the rule Windows' clocks keep this year
+(`GetDynamicTimeZoneInformation`), as a POSIX rule that is also its id,
+`<+01>-1<+02>-2,M3.5.0/2,M10.5.0/3`.
 
 **Windows' zone ids.** Windows names a zone by an id of its own ("Central
 Europe Standard Time"), one for each rule its registry keeps, which several

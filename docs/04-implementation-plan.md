@@ -1756,9 +1756,10 @@ than copying it out and back (words' remaining 400,000); the header of an
 array in the frame that is grown, sliced or lent to the runtime, which the
 runtime's operations on it read (one lent to a callee that only reads it,
 and an inline block in the frame, are made with no call; one sliced is in
-the frame and one grown a counted number of times grows there, §3.7); a copy of an upcast of an object made
-in the function (shapes' boxes); and devirtualising a speculative call by
-profile rather than by class shape.
+the frame and one grown a counted number of times grows there, §3.7); and a copy of an upcast of an object made
+in the function (shapes' boxes). Where a build is given a profile, a
+speculative call is devirtualised by the profile before the class shape
+(docs/05's profile-guided builds, #636).
 
 ### Vectorisation, as implemented
 

@@ -152,12 +152,124 @@ fn aProfileGuessIsTestedForAndCalledDirectly() {
     let (front, _) = require(sum.splitOnce("@"))
     let unused = ProfileData([
         sum: ProfileSite(10, [(function: "M.Square.area", count: 10)]),
-        each: ProfileSite(300, [(function: "M.scaled$closure0", count: 200)]),
+        each: ProfileSite(300, [(function: "M.scaled$closure0", count: 150)]),
         front + "@0000000000000000": ProfileSite(1000, [(function: "M.Square.area", count: 1000)]),
     ])
     let stale = UseProfile(unused)
     runPasses(lowered(shapes), SilPassManager.forLevel("2", stale))
     expect(stale.guessed == 0)
+}
+
+/// The key of the one indirect call in the function 'name' of 'source', as
+/// a build that counts the calls names it.
+fn siteKey(_ source: String, _ name: String) -> String {
+    let counted = lowered(source)
+    runPasses(counted, SilPassManager.forLevel("2", InstrumentProfile("unused")))
+    let keys = require(counted.profileSites).filter({ $0.hasPrefix("\(name)#0@") })
+    require(keys.count == 1, "the sites: \(keys)")
+    return keys[0]
+}
+
+/// The 'function_is' and 'class_is' tests the function makes, and the
+/// functions it calls directly.
+fn guards(_ function: SilFunction) -> (functionIs: Int, classIs: Int, calls: String[>..]) {
+    var functionIs = 0
+    var classIs = 0
+    var calls: String[>..] = []
+    for instruction in instructions(function) {
+        if let builtin = instruction as? BuiltinInst {
+            if builtin.name == "function_is" {
+                functionIs += 1
+            } else if builtin.name.hasPrefix("class_is:") {
+                classIs += 1
+            }
+        } else if let apply = instruction as? ApplyInst, let callee = apply.operands[0] as? FunctionRefInst {
+            calls.append(callee.function)
+        }
+    }
+
+    return (functionIs: functionIs, classIs: classIs, calls: calls)
+}
+
+/// A call whose class has many overrides, and so no guess from the class
+/// shape, is guessed at from the profile where one function, or two
+/// together, took most of its calls: the guess tested for and inlined, the
+/// vtable left for anything else (#636).
+@test
+fn aProfileGuessesTheDominantFunctionsWhateverTheClassShape() {
+    let sum = siteKey(shapes, "M.sum")
+    let unguessed = lowered(shapes)
+    runPasses(unguessed, SilPassManager.forLevel("2"))
+    let shaped = guards(require(unguessed.find("M.sum")))
+    require(shaped.functionIs == 0 && shaped.classIs == 0, "four overrides, no guess from the shape: \(shaped)")
+
+    // One dominant: tested for and inlined.
+    let one = lowered(shapes)
+    let dominant = UseProfile(ProfileData([sum: ProfileSite(1000, [(function: "M.Square.area", count: 700), (function: "M.Circle.area", count: 200), (function: "M.Dot.area", count: 100)])]))
+    runPasses(one, SilPassManager.forLevel("2", dominant))
+    expect(dominant.guessed == 1)
+    let guessedOne = guards(require(one.find("M.sum")))
+    expect(guessedOne.functionIs == 1 && guessedOne.classIs == 0, "\(guessedOne)")
+    expect(!guessedOne.calls.contains("M.Square.area"), "the guess is inlined: \(guessedOne.calls)")
+    expect(interpretedInt(one, "M.squares", [10]) == 40)
+    expect(interpretedInt(one, "M.mixed", [10]) == 35)
+
+    // Two that together are dominant: both tested for, the most reached first.
+    let two = lowered(shapes)
+    let pair = UseProfile(ProfileData([sum: ProfileSite(1000, [(function: "M.Circle.area", count: 400), (function: "M.Square.area", count: 500), (function: "M.Dot.area", count: 100)])]))
+    runPasses(two, SilPassManager.forLevel("2", pair))
+    expect(pair.guessed == 1)
+    let guessedTwo = guards(require(two.find("M.sum")))
+    expect(guessedTwo.functionIs == 2 && guessedTwo.classIs == 0, "\(guessedTwo)")
+    let tests = instructions(require(two.find("M.sum"))).compactMap({ ($0 as? BuiltinInst)?.name == "function_is" ? ($0.operands[1] as? FunctionRefInst)?.function : none })
+    expect(tests == ["M.Square.area", "M.Circle.area"], "\(tests)")
+    expect(interpretedInt(two, "M.squares", [10]) == 40)
+    expect(interpretedInt(two, "M.mixed", [10]) == 35)
+
+    // Four reached as often: two are not enough, so no guess.
+    let even = UseProfile(ProfileData([sum: ProfileSite(1000, [(function: "M.Shape.area", count: 250), (function: "M.Square.area", count: 250), (function: "M.Circle.area", count: 250), (function: "M.Dot.area", count: 250)])]))
+    runPasses(lowered(shapes), SilPassManager.forLevel("2", even))
+    expect(even.guessed == 0)
+}
+
+/// A call the profile guessed at is not guessed at again from the class
+/// shape; one it does not know is, as without a profile.
+@test
+fn theProfilesGuessComesBeforeTheClassShapes() {
+    let source = """
+        open class Animal { open fn weight() -> Int { return 0 } }
+        final class Bird: Animal { override fn weight() -> Int { return 1 } }
+        final class Dog: Animal { override fn weight() -> Int { return 20 } }
+        fn total(_ animals: Animal[>..]) -> Int {
+            var sum = 0
+            for animal in animals {
+                sum = sum + animal.weight()
+            }
+            return sum
+        }
+        fn flock(_ n: Int) -> Int {
+            var animals: Animal[>..] = []
+            for i in 0..<n {
+                if i % 4 == 0 {
+                    animals.append(Dog())
+                } else {
+                    animals.append(Bird())
+                }
+            }
+            return total(animals)
+        }
+        """
+    let total = siteKey(source, "M.total")
+    let unknown = lowered(source)
+    runPasses(unknown, SilPassManager.forLevel("2", UseProfile(ProfileData([:]))))
+    let shaped = guards(require(unknown.find("M.total")))
+    expect(shaped.functionIs == 0 && shaped.classIs == 2, "\(shaped)")
+
+    let known = lowered(source)
+    runPasses(known, SilPassManager.forLevel("2", UseProfile(ProfileData([total: ProfileSite(1000, [(function: "M.Bird.weight", count: 750), (function: "M.Dog.weight", count: 250)])]))))
+    let guessed = guards(require(known.find("M.total")))
+    expect(guessed.functionIs == 1 && guessed.classIs == 0, "\(guessed)")
+    expect(interpretedInt(known, "M.flock", [8]) == 46)
 }
 
 /// What a callee may write is summarised again each time the pass runs: a

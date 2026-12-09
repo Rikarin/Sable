@@ -249,11 +249,15 @@ function the call is about to reach: at each such site, the first four and
 how often each, and how often anything else. As it ends it writes them to
 `<output>.sableprof` (`--profile-generate=<path>` names another file; the
 variable `SABLE_PROFILE_FILE`, where set, wins), anew each run. `sable build
---profile-use <path> <file.sb>` then has each site whose most reached function
-took at least nine calls in ten, and 64 calls, test for that function and call
-it directly — where the inliner can take its body — and leave the call as it
-was for anything else; the test is of the function itself, so a wrong guess
-costs one comparison. A site is known by its function, its place among the
+--profile-use <path> <file.sb>` then has each site of at least 64 calls whose
+most reached function, or two most reached together, took at least six calls
+in ten test for each and call it directly — where the inliner can take its
+body — and leave the call as it was for anything else; the test is of the
+function itself, so a wrong guess costs one comparison, and one guess covers
+every class that inherits the function, however many overrides there are.
+A call the profile guessed at is not guessed at again from the class shape
+(docs/04's speculative devirtualisation), which is left the calls the
+profile does not know or knows no function dominant at. A site is known by its function, its place among the
 function's indirect calls and a fingerprint of the function's SIL as it is
 counted: a function changed since the profile was made, or built with other
 options (another level, `-g`, `--exclusivity`), has no sites the profile

@@ -1,0 +1,120 @@
+module Compiler.SIL
+
+// A parameter nothing uses, dropped (#640).
+
+import Sable.Collections
+
+/// Drops a parameter its function never uses (Swift's dead argument
+/// elimination): each call then passes nothing for it, and what a caller
+/// made only to pass it can go too.
+///
+/// A parameter is borrowed or trivial for this, never an owned one the
+/// callee must consume. It runs after the passes that keep ARC's traffic
+/// down, beside ExplodeArguments: before them, every parameter is still
+/// stored to the slot a debugger reads it from, and is used. The same
+/// functions as ExplodeArguments', whose every call is an 'apply', and none
+/// whose entry block is branched back to; over up to 'rounds' rounds, a
+/// caller that only passed its own parameter on to one dropped losing it in
+/// turn.
+public final class DropParameters: SilPass {
+    /// The most rounds made: each one may change the callers of what the last changed.
+    static let rounds: Int = 8
+
+    public init() { }
+
+    public var name: String => "drop-parameters"
+
+    public fn run(_ function: SilFunction) {
+        if let silModule = function.owningModule {
+            runModule(silModule)
+        }
+    }
+
+    public fn runModule(_ silModule: SilModule) {
+        if silModule.unit != none || silModule.isLibrary || silModule.entryPoint == none {
+            return
+        }
+
+        let named = ExplodeArguments.namedElsewhere(silModule)
+        for _ in 0..<DropParameters.rounds {
+            let references = ExplodeArguments.references(silModule)
+            var changed = false
+            for function in silModule.functions {
+                guard ExplodeArguments.candidate(function, named, references), !BorrowParameters.reentered(function), BorrowParameters.everyCallIsApply(references[function.name]!) else {
+                    continue
+                }
+
+                let dropped = DropParameters.unused(function)
+                if !dropped.isEmpty {
+                    DropParameters.drop(function, references[function.name]!, dropped)
+                    changed = true
+                }
+            }
+
+            if !changed {
+                break
+            }
+        }
+    }
+
+    /// The parameters nothing uses, none of them owned unless trivial.
+    static fn unused(_ function: SilFunction) -> Int[>..] {
+        let entry = function.entry
+        let uses = Uses(function)
+        var dropped: Int[>..] = []
+        for i in 0..<entry.arguments.count {
+            let parameter = entry.arguments[i]
+            if uses.of(parameter).isEmpty && (!function.type.isOwned(i) || parameter.type.isTrivial) {
+                dropped.append(i)
+            }
+        }
+
+        return dropped
+    }
+
+    /// The parameters gone from the function, its type and every call.
+    static fn drop(_ function: SilFunction, _ references: FunctionReferences, _ dropped: Int[>..]) {
+        let entry = function.entry
+        let type = function.type
+        let naming = function.parameterNames.count == entry.arguments.count
+        var parameters: SilType[>..] = []
+        var owned: Bool[>..] = []
+        var arguments: SilArgument[>..] = []
+        var names: String[>..] = []
+        for i in 0..<entry.arguments.count {
+            if dropped.contains(i) {
+                continue
+            }
+
+            parameters.append(type.parameters[i])
+            owned.append(type.isOwned(i))
+            arguments.append(entry.arguments[i])
+            if naming {
+                names.append(function.parameterNames[i])
+            }
+        }
+
+        entry.arguments = arguments
+        if naming {
+            function.parameterNames = names
+        }
+
+        let changed = FunctionType(parameters, type.result, thrown: type.thrown, owned: owned, isAsync: type.isAsync)
+        function.type = changed
+        for reference in references.references {
+            reference.retype(changed)
+        }
+
+        for found in references.calls {
+            let call = found!
+            var given: SilValue[>..] = [call.operands[0]]
+            for i in 0..<type.parameters.count {
+                if !dropped.contains(i) {
+                    given.append(call.operands[i + 1])
+                }
+            }
+
+            call.replaceOperands(given)
+        }
+    }
+}

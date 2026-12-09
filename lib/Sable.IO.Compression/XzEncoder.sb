@@ -42,10 +42,9 @@ public final class XzEncoder: Compressor {
     var sha256: Sha256
     var length: Int
 
-    /// How many bytes have been written, and where the block began in them;
-    /// what an output's count is less, in this call.
+    /// How many bytes have been written, and where the block began in them:
+    /// counted as they are, as the output is any writer.
     var written: Int
-    var shift: Int
     var blockStart: Int
     var headerSize: Int
     var hasBegun: Bool
@@ -124,7 +123,6 @@ public final class XzEncoder: Compressor {
         sha256 = Sha256()
         length = 0
         written = 0
-        shift = 0
         blockStart = 0
         headerSize = 0
         hasBegun = false
@@ -146,13 +144,12 @@ public final class XzEncoder: Compressor {
     /// Whether the stream is of blocks of 'blockSize'.
     var isBlocked: Bool => blockSize > 0
 
-    public fn compress(_ source: U8[:], into output: inout ByteBuffer) {
+    public fn compress<W: BufferWriter>(_ source: U8[:], into output: inout W) {
         precondition(!isFinished, "compressing after the end of the stream")
         if source.count == 0 {
             return
         }
 
-        shift = written - output.count
         if !hasBegun {
             self.begin(into: &output)
         }
@@ -163,7 +160,6 @@ public final class XzEncoder: Compressor {
                 self.compressBlocks(all: false, into: &output)
             }
 
-            written = output.count + shift
             return
         }
 
@@ -180,12 +176,11 @@ public final class XzEncoder: Compressor {
 
         length += source.count
         let core = self.core!
-        let writer = self.writer!
         var index = 0
         while index < source.count {
             var room = core.makeRoom()
             if room == 0 {
-                writer.write(until: core.filled - lzmaMaxMatch, into: &output)
+                self.writeChunks(until: core.filled - lzmaMaxMatch, into: &output)
                 room = core.makeRoom()
             }
 
@@ -200,10 +195,8 @@ public final class XzEncoder: Compressor {
         }
 
         if core.filled - core.position >= (1 << 21) + lzmaMaxMatch {
-            writer.write(until: core.filled - lzmaMaxMatch, into: &output)
+            self.writeChunks(until: core.filled - lzmaMaxMatch, into: &output)
         }
-
-        written = output.count + shift
     }
 
     /// The filters run over what is given, each on what the one before it
@@ -234,14 +227,23 @@ public final class XzEncoder: Compressor {
     }
 
     /// The stream's header: its magic, its flags and their CRC.
-    fn begin(into output: inout ByteBuffer) {
+    fn begin<W: BufferWriter>(into output: inout W) {
         hasBegun = true
         output.write(bytes: [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00, 0x00, U8(check.id)])
         output.write(bytes: Crc32.hash([0x00, U8(check.id)]).littleEndianBytes())
+        written += 12
+    }
+
+    /// The block's bytes up to 'stop' written as LZMA2's chunks, and counted.
+    fn writeChunks<W: BufferWriter>(until stop: Int, into output: inout W) {
+        let writer = self.writer!
+        let before = writer.written
+        writer.write(until: stop, into: &output)
+        written += writer.written - before
     }
 
     /// The block's header, and what encodes it.
-    fn beginBlock(into output: inout ByteBuffer) {
+    fn beginBlock<W: BufferWriter>(into output: inout W) {
         let core = LzmaEncoderCore(level: level, dictionary: dictionary, expected: expected)
         self.core = core
         writer = Lzma2Writer(core)
@@ -277,13 +279,14 @@ public final class XzEncoder: Compressor {
         let crc = Crc32.hash(bytes)
         bytes.append(contentsOf: crc.littleEndianBytes())
         headerSize = bytes.count
-        blockStart = output.count + shift
+        blockStart = written
         output.write(bytes: bytes)
+        written += bytes.count
     }
 
     /// The blocks of what is pending compressed, a thread each, and written
     /// in their order: all of them, or those that are full.
-    fn compressBlocks(all: Bool, into output: inout ByteBuffer) {
+    fn compressBlocks<W: BufferWriter>(all: Bool, into output: inout W) {
         var parts: U8[>..][>..] = []
         var at = 0
         while pending.count - at >= blockSize || all && at < pending.count {
@@ -312,6 +315,7 @@ public final class XzEncoder: Compressor {
 
         for (bytes, unpadded, length) in done {
             output.write(bytes: bytes)
+            written += bytes.count
             records.append((unpadded, length))
         }
     }
@@ -327,25 +331,20 @@ public final class XzEncoder: Compressor {
         return (output.takeBytes(), record.0, record.1)
     }
 
-    public fn flush(into output: inout ByteBuffer) {
+    public fn flush<W: BufferWriter>(into output: inout W) {
         precondition(!isFinished, "flushing after the end of the stream")
         if isBlocked {
-            shift = written - output.count
             self.compressBlocks(all: true, into: &output)
-            written = output.count + shift
             return
         }
 
         if let core = self.core {
-            shift = written - output.count
-            writer!.write(until: core.filled, into: &output)
-            written = output.count + shift
+            self.writeChunks(until: core.filled, into: &output)
         }
     }
 
-    public fn finish(into output: inout ByteBuffer) {
+    public fn finish<W: BufferWriter>(into output: inout W) {
         precondition(!isFinished, "the stream is finished already")
-        shift = written - output.count
         if !hasBegun {
             self.begin(into: &output)
         }
@@ -386,15 +385,17 @@ public final class XzEncoder: Compressor {
 
     /// The block ended, its padding and check after it: its sizes for the
     /// index, unpadded and of what it holds; none where there is no block.
-    fn endBlock(into output: inout ByteBuffer) -> (Int, Int)? {
+    fn endBlock<W: BufferWriter>(into output: inout W) -> (Int, Int)? {
         var records: (Int, Int)? = none
         if let core = self.core {
             self.runFilters(isEnding: true)
-            writer!.write(until: core.filled, into: &output)
+            self.writeChunks(until: core.filled, into: &output)
             output.writeU8(0)
-            let packed = output.count + shift - blockStart - headerSize
-            while (output.count + shift - blockStart) % 4 != 0 {
+            written += 1
+            let packed = written - blockStart - headerSize
+            while (written - blockStart) % 4 != 0 {
                 output.writeU8(0)
+                written += 1
             }
 
             match check {
@@ -403,6 +404,8 @@ public final class XzEncoder: Compressor {
                 case .Crc64  => { output.write(bytes: crc64.value.littleEndianBytes()) }
                 case .Sha256 => { output.write(bytes: sha256.finalize().bytes) }
             }
+
+            written += XzCheck.size(check.id)
 
             records = (headerSize + packed + XzCheck.size(check.id), length)
             self.core = none
@@ -414,7 +417,7 @@ public final class XzEncoder: Compressor {
 }
 
 /// A number as xz writes it, 7 bits a byte, the low first.
-fn xzWriteNumber(_ value: Int, into output: inout ByteBuffer) {
+fn xzWriteNumber<W: BufferWriter>(_ value: Int, into output: inout W) {
     var v = value
     while v >= 0x80 {
         output.writeU8(U8(v & 0x7F | 0x80))

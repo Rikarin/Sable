@@ -193,3 +193,78 @@ fn errorsAreEqualWhenTheySayTheSame() {
     expect(CompressionError.LimitExceeded != CompressionError.Truncated)
     expect(CompressionError.WindowTooLarge(bytes: 1) != .WindowTooLarge(bytes: 2))
 }
+
+/// A writer of the caller's own, not a ByteBuffer: each reservation a
+/// piece of its own, as a pipe's segments would be.
+struct Pieces: BufferWriter {
+    var pieces: U8[>..][>..] = []
+
+    mutating fn write(reserving count: Int, _ fill: (inout U8[>..], Int) -> Int) {
+        var piece = U8[>..](repeating: 0, count: count)
+        let used = fill(&piece, 0)
+        piece.removeLast(count - used)
+        pieces.append(piece)
+    }
+
+    fn joined() -> U8[>..] {
+        var all: U8[>..] = []
+        for piece in pieces {
+            all.append(contentsOf: piece)
+        }
+
+        return all
+    }
+}
+
+fn intoPieces<C: Compressor>(_ encoder: inout C, _ bytes: U8[>..]) -> U8[>..] {
+    var writer = Pieces()
+    encoder.compress(bytes[0..<bytes.count / 3], into: &writer)
+    encoder.flush(into: &writer)
+    encoder.compress(bytes[bytes.count / 3...], into: &writer)
+    encoder.finish(into: &writer)
+    return writer.joined()
+}
+
+fn intoBuffer<C: Compressor>(_ encoder: inout C, _ bytes: U8[>..]) -> U8[>..] {
+    var buffer = ByteBuffer(endian: .Big)
+    encoder.compress(bytes[0..<bytes.count / 3], into: &buffer)
+    encoder.flush(into: &buffer)
+    encoder.compress(bytes[bytes.count / 3...], into: &buffer)
+    encoder.finish(into: &buffer)
+    return buffer.takeBytes()
+}
+
+fn samePieces<C: Compressor>(_ type: C.Type, _ bytes: U8[>..]) -> Bool {
+    var intoWriter = C()
+    var intoByteBuffer = C()
+    return intoPieces(&intoWriter, bytes) == intoBuffer(&intoByteBuffer, bytes)
+}
+
+@test
+fn encodersWriteIntoAnyBufferWriterAsIntoAByteBuffer() throws {
+    // A big-endian buffer too: the encoders say the order of what they write.
+    let bytes = sample(11, 150_000)
+    expect(samePieces(DeflateEncoder.self, bytes))
+    expect(samePieces(ZlibEncoder.self, bytes))
+    expect(samePieces(GzipEncoder.self, bytes))
+    expect(samePieces(BrotliEncoder.self, bytes))
+    expect(samePieces(ZstdEncoder.self, bytes))
+    expect(samePieces(Lz4Encoder.self, bytes))
+    expect(samePieces(SnappyEncoder.self, bytes))
+    expect(samePieces(Bzip2Encoder.self, bytes))
+    expect(samePieces(XzEncoder.self, bytes))
+    expect(samePieces(LzmaEncoder.self, bytes))
+
+    var lz4 = Lz4Encoder()
+    expect(try Lz4.decompress(intoBuffer(&lz4, bytes)) == bytes)
+    var xz = XzEncoder()
+    expect(try Xz.decompress(intoPieces(&xz, bytes)) == bytes)
+    var lzma = LzmaEncoder()
+    expect(try Lzma.decompress(intoPieces(&lzma, bytes)) == bytes)
+    // Lzip's trailer says how long its member is, which the encoder counts
+    // as it writes; and xz's blocks are padded by what they come to.
+    var lzip = LzmaEncoder(format: .Lzip)
+    expect(try Lzma.decompress(intoPieces(&lzip, bytes), format: .Lzip) == bytes)
+    var blocks = XzEncoder(level: 1, check: .Sha256, blockSize: 40_000)
+    expect(try Xz.decompress(intoPieces(&blocks, bytes)) == bytes)
+}

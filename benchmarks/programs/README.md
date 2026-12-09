@@ -30,6 +30,9 @@ Per benchmark:
 
 - `binary-trees.c` — one `malloc` per node; each tree freed after `check`.
 - `nbody.c` — no allocation in the loop; the control.
+- `tree-rewrite.c` — one `malloc` per node; a node the program alone holds
+  is rewritten in place, as Sable's reuse makes its memory the new node's;
+  the tree freed at the end.
 - `shapes.c` — function-pointer witness tables and boxed values for
   `any Shape`; a vtable pointer in each `Animal`.
 - `sort.c` — the generic merge sort instantiated for `Int` and `String`, the

@@ -965,9 +965,17 @@ runtime destroys it as ever and makes the new object in its block
 allocation. A release just after the allocation, with only the new
 object's fields stored between — `p = Point(p.x + 1, p.y)` — is moved
 before it first. Classes with a deinit of their own are left alone. None of
-the programs above has such a pair (binary-trees' trees are made in one
-function and let go of in another); a loop that rebuilds one object 1000
-times allocates 8 objects rather than 1017 (`reuse-tests`).
+the programs above has such a pair: binary-trees' trees are made in `build`
+and let go of in `run`'s loop, so no release meets an allocation in its own
+frame, and its 14,723,792 allocations are 0.10.0's less 35, its peak memory
+16,104 KiB to 16,180. A loop that rebuilds one object 1000 times allocates
+8 objects rather than 1017 (`reuse-tests`). `programs/tree-rewrite`, a
+search tree of 65,536 keys bumped 20 times and inserted into 20,000 times,
+each round consuming the old tree, allocates 75,536 objects rather than
+0.10.0's 1,851,543, retains none rather than 2,213,149, and peaks at
+11,356 KiB rather than 14,140; its Rust port moves its boxes and changes
+them in place, its C port changes its nodes in place, and its .NET port
+makes each node anew.
 
 For the release to be the last, the object must reach the callee that
 rebuilds it alone. `tree = bump(tree)`, `bump` taking `consuming Node?`,

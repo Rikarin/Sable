@@ -950,6 +950,24 @@ of these was not measured (it was looked at on Windows, whose counters
 give cycles alone). The Benchmarks run of 47447861576 has n-body at 1.01×
 Rust and 0.99× C.
 
+An object that does escape may still give its memory to the next one
+(`ReuseMemory`, #637; Perceus's reuse, limited to a frame as Lorenzen and
+Leijen's "frame-limited reuse" is): a release followed in its block, with
+no call between, by an allocation of an object of the same size class is
+written `destroy_value [reuse]` (or `destroy_addr [reuse]`, of a slot) and
+`alloc_ref [reuse]`. Where the release turns out to be the last, of an
+object only its thread reaches and nothing holds weakly or unowned, the
+runtime destroys it as ever and makes the new object in its block
+(`sable_release_reuse`, `sable_alloc_reusing`); neither counts as an
+allocation. A release just after the allocation, with only the new
+object's fields stored between — `p = Point(p.x + 1, p.y)` — is moved
+before it first. Classes with a deinit of their own are left alone. None of
+the programs above has such a pair (binary-trees' trees are made in one
+function and let go of in another); a loop that rebuilds one object 1000
+times allocates 17 objects rather than 1017 (`reuse-tests`). Dropping a
+value at its last use, which Perceus does and which would pair a tree
+rewrite's nodes, is not done: Sable's values live to the end of their scope.
+
 ### 3.8 Exit criteria
 
 - [x] A benchmark suite exists and is tracked per-commit — `benchmarks/`

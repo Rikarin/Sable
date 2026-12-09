@@ -1,0 +1,374 @@
+module Compiler.SIL
+
+// Perceus's reuse (#637), limited to a block: a release that may free an
+// object, and an allocation after it of an object of the same size class,
+// are paired, so that the allocation is made in the memory the release
+// would have given back. Koka and Lean pair them the same way; Sable's
+// objects carry the local bit beside their count, as Lean's do.
+
+/// A release followed in its block by the allocation of an object of the
+/// same size class: 'destroy_value [reuse] %0' … 'alloc_ref [reuse] $C'.
+/// Where the release turns out to be the last one, of an object only this
+/// thread reaches and nothing holds weakly or unowned, the object is
+/// destroyed as ever — its fields released — and its memory kept for the
+/// allocation, which makes its object there: a free and a malloc fewer. Any
+/// other release is a release, and the allocation an allocation
+/// (memory.c's 'sable_release_reuse' and 'sable_alloc_reusing').
+///
+/// The memory is kept only from the release to the allocation, in one
+/// block, with no call between: no more is held, for no longer, than a
+/// frame already holds — the "frame-limited" reuse of Lorenzen and Leijen,
+/// which bounds peak memory. The two are paired as written: an
+/// 'alloc_ref [reuse]' is made in what the last 'destroy_value [reuse]'
+/// before it in its block kept.
+///
+/// A release after the allocation, with only the new object's fields
+/// stored between ('p = Point(p.x + 1, p.y)': the old object read, the
+/// new made, the old released as the new is stored over it), is moved
+/// before the allocation first: nothing between can see the difference,
+/// as nothing between reads memory, calls, or can trap. A slot's release
+/// ('destroy_addr', or the 'store [assign]' over it, which may find it
+/// empty) is so moved as a 'destroy_addr [reuse]', the store then an
+/// '[init]'.
+///
+/// Not paired: a class with a deinit of its own, which may observe the
+/// order or keep its object; one whose size only its metadata knows; an
+/// object made in the frame, or an async function's frame. The runtime
+/// checks the rest — the count, the sharing, the size class — as it
+/// releases.
+public final class ReuseMemory: SilPass {
+    public init() { }
+
+    public var name: String => "reuse-memory"
+
+    public fn run(_ function: SilFunction) {
+        for block in function.blocks {
+            // Paired already (the pass runs again after later passes).
+            if block.instructions.contains(where: { ReuseMemory.isPaired($0) }) {
+                continue
+            }
+
+            // The last release in the block that may give an allocation
+            // after it its memory, and the size class of what it releases.
+            var pending: (release: SilInstruction, sizeClass: Int)? = none
+            var i = 0
+            while i < block.instructions.count {
+                let instruction = block.instructions[i]
+                if let alloc = instruction as? AllocRefInst, ReuseMemory.isMadeOnTheHeap(alloc) {
+                    let wanted = ReuseMemory.sizeClass(alloc.classType)
+                    if wanted != 0 {
+                        if let before = pending, before.sizeClass == wanted {
+                            i += ReuseMemory.pair(before.release, alloc)
+                            pending = none
+                        } else if let release = ReuseMemory.releaseAfter(block, i, wanted) {
+                            let hoisted = ReuseMemory.hoist(block, release, i)
+                            i += hoisted.added
+                            _ = ReuseMemory.pair(hoisted.release, alloc)
+                            pending = none
+                        }
+                    }
+                } else if let sizeClass = ReuseMemory.releasedClass(instruction) {
+                    pending = (instruction, sizeClass)
+                } else if instruction is ApplyInst || instruction is PartialApplyInst {
+                    // Not held across a call, which may recurse.
+                    pending = none
+                }
+
+                i += 1
+            }
+        }
+    }
+
+    /// Whether the instruction is one half of a pair.
+    public static fn isPaired(_ instruction: SilInstruction) -> Bool {
+        if let destroy = instruction as? DestroyValueInst {
+            return destroy.reuse
+        }
+
+        if let destroy = instruction as? DestroyAddrInst {
+            return destroy.reuse
+        }
+
+        if let alloc = instruction as? AllocRefInst {
+            return alloc.reuse
+        }
+
+        return false
+    }
+
+    /// Whether the allocation is a block of the heap of a size known as
+    /// it is compiled: not in the frame, not an async function's frame,
+    /// not laid out at run time.
+    public static fn isMadeOnTheHeap(_ alloc: AllocRefInst) -> Bool {
+        let type = alloc.classType
+        return !alloc.onStack && !alloc.unassigned && !type.isCoroutineFrame && type.tailSlots.isEmpty && !type.isLaidOutAtRunTime && !SilType.mentionsOpaque(type)
+    }
+
+    /// The runtime's size class (memory.c's 'small_class') of an object of
+    /// the class, or 0: too large for one, or of a size only its metadata
+    /// knows.
+    public static fn sizeClass(_ type: ClassType) -> Int {
+        if type.isLaidOutAtRunTime || SilType.mentionsOpaque(type) {
+            return 0
+        }
+
+        let size = TypeLayout.object(type).size
+        if size <= 0 {
+            return 0
+        }
+
+        let sizes = [32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024]
+        for i in 0..<sizes.count {
+            if size <= sizes[i] {
+                return i + 1
+            }
+        }
+
+        return 0
+    }
+
+    /// The class of an object a release of a value of the type may free,
+    /// with no deinit of its own nor of a superclass's: a class reference,
+    /// or an optional one.
+    static fn releasedType(_ type: SilType) -> ClassType? {
+        var found: ClassType? = none
+        if let classType = type as? ClassType {
+            found = classType
+        } else if SilVerifier.isOptionalClass(type), let optional = type as? EnumType {
+            found = optional.cases[0].payload as? ClassType
+        }
+
+        guard let released = found, !released.isCoroutineFrame else {
+            return none
+        }
+
+        var at: ClassType? = released
+        while let each = at {
+            if each.deinitFunction != none || each.hasGenericDeinit {
+                return none
+            }
+
+            at = each.superclass
+        }
+
+        return released
+    }
+
+    /// The size class of what the instruction releases, where it is a
+    /// release that can be paired: a counted 'destroy_value' of a class
+    /// reference, or a 'destroy_addr' of a slot holding one or a 'store
+    /// [assign]' over it.
+    static fn releasedClass(_ instruction: SilInstruction) -> Int? {
+        var type: SilType? = none
+        if let destroy = instruction as? DestroyValueInst, !destroy.uncounted {
+            type = destroy.value.type
+        } else if let destroy = instruction as? DestroyAddrInst, !destroy.uncounted, let slot = ReuseMemory.ownedSlot(destroy.address), !ReuseMemory.isEmpty(slot, instruction) {
+            type = slot.elementType
+        } else if let store = instruction as? StoreInst, store.kind == .Assign, let slot = ReuseMemory.ownedSlot(store.address), !ReuseMemory.isEmpty(slot, instruction) {
+            type = slot.elementType
+        }
+
+        guard let released = type, let classType = ReuseMemory.releasedType(released) else {
+            return none
+        }
+
+        let sizeClass = ReuseMemory.sizeClass(classType)
+        return sizeClass == 0 ? none : sizeClass
+    }
+
+    /// The slot, where the address is one that owns what it holds.
+    static fn ownedSlot(_ address: SilValue) -> AllocStackInst? {
+        if let slot = address as? AllocStackInst, !slot.unmanaged {
+            return slot
+        }
+
+        return none
+    }
+
+    /// The first release after the allocation at 'at' of an object of the
+    /// size class, with nothing between but what makes the new object —
+    /// its fields' addresses, the stores into them, values put together —
+    /// none of which uses what is released: a 'destroy_value' of a value
+    /// made before the allocation, a 'destroy_addr' of a slot, or a
+    /// 'store [assign]' over one that holds a value. Releases between of
+    /// what runs no deinit (a string's) are passed over.
+    static fn releaseAfter(_ block: SilBlock, _ at: Int, _ wanted: Int) -> SilInstruction? {
+        let alloc = block.instructions[at]
+        let silModule = block.function.owningModule
+        var k = at + 1
+        while k < block.instructions.count {
+            let instruction = block.instructions[k]
+            var released: SilValue? = none
+            var type: SilType? = none
+            if let destroy = instruction as? DestroyValueInst {
+                if destroy.uncounted || ReuseMemory.madeAfter(destroy.value, block, at) {
+                    return none
+                }
+
+                released = destroy.value
+                type = destroy.value.type
+            } else if let destroy = instruction as? DestroyAddrInst {
+                guard !destroy.uncounted, let slot = ReuseMemory.ownedSlot(destroy.address) else {
+                    return none
+                }
+
+                // Of a slot that holds nothing: no release at all.
+                if ReuseMemory.isEmpty(slot, destroy) {
+                    k += 1
+                    continue
+                }
+
+                released = slot
+                type = slot.elementType
+            } else if let store = instruction as? StoreInst, store.kind == .Assign {
+                guard let slot = ReuseMemory.ownedSlot(store.address), !ReuseMemory.isEmpty(slot, store) else {
+                    return none
+                }
+
+                released = slot
+                type = slot.elementType
+            }
+
+            if let value = released, let releasedType = type {
+                guard let classType = ReuseMemory.releasedType(releasedType), ReuseMemory.sizeClass(classType) == wanted else {
+                    // A release that runs no code, of another: passed over.
+                    if !(instruction is StoreInst), let known = silModule, !known.mayRunDeinit(releasedType) {
+                        k += 1
+                        continue
+                    }
+
+                    return none
+                }
+
+                // Nothing between may use what is released: a value of a
+                // trivial type read from it is a copy.
+                for j in (at + 1)..<k {
+                    if block.instructions[j].operands.contains(where: { !$0.type.isTrivial && OwnUpcasts.dependsOn($0, value) }) {
+                        return none
+                    }
+                }
+
+                return instruction
+            }
+
+            if !ReuseMemory.makesTheObject(instruction, alloc) {
+                return none
+            }
+
+            k += 1
+        }
+
+        return none
+    }
+
+    /// Whether the slot is sure to hold nothing, or none, as the
+    /// instruction runs: what last used it in the block is its making, or
+    /// a store of none.
+    static fn isEmpty(_ slot: AllocStackInst, _ instruction: SilInstruction) -> Bool {
+        guard let block = instruction.block, let at = block.instructions.firstIndex(of: instruction) else {
+            return false
+        }
+
+        var j = at - 1
+        while j >= 0 {
+            let before = block.instructions[j]
+            if before == slot {
+                return true
+            }
+
+            if before.operands.contains(where: { $0 == slot }) {
+                if let store = before as? StoreInst, store.address == slot, let made = store.value as? EnumInst {
+                    return made.operands.isEmpty
+                }
+
+                return false
+            }
+
+            j -= 1
+        }
+
+        return false
+    }
+
+    /// Whether the value is defined in the block at or after 'at'.
+    static fn madeAfter(_ value: SilValue, _ block: SilBlock, _ at: Int) -> Bool {
+        guard let instruction = value as? SilInstruction, let owner = instruction.block, owner === block else {
+            return false
+        }
+
+        let index = block.instructions.firstIndex(of: instruction) ?? -1
+        return index >= at
+    }
+
+    /// Whether the instruction only makes the new object, or a value, with
+    /// no effect a release moved before it could change: the address of a
+    /// field of the new object, an initial store into one, a literal, a
+    /// value put together.
+    static fn makesTheObject(_ instruction: SilInstruction, _ alloc: SilInstruction) -> Bool {
+        if let field = instruction as? RefElementAddrInst {
+            return field.reference == alloc
+        }
+
+        if let store = instruction as? StoreInst {
+            guard store.kind == .Init, let field = store.address as? RefElementAddrInst else {
+                return false
+            }
+
+            return field.reference == alloc
+        }
+
+        return instruction is IntegerLiteralInst || instruction is FloatLiteralInst || instruction is StringLiteralInst || instruction is EnumInst
+            || instruction is StructInst || instruction is TupleInst || instruction is UpcastInst || instruction is OwnedUpcastInst
+    }
+
+    /// Moves the release, after the allocation at 'at', to just before it:
+    /// a slot's as a 'destroy_addr' of the slot, the store over it then an
+    /// initial one. The release, and the instructions added before 'at',
+    /// which the allocation moves past.
+    static fn hoist(_ block: SilBlock, _ release: SilInstruction, _ at: Int) -> (release: SilInstruction, added: Int) {
+        let index = block.instructions.firstIndex(of: release)!
+        _ = block.instructions.remove(at: index)
+        guard let store = release as? StoreInst else {
+            block.instructions.insert(release, at: at)
+            return (release, 1)
+        }
+
+        let initial = StoreInst(store.value, store.address, .Init)
+        initial.intoFresh = store.intoFresh
+        initial.block = block
+        initial.location = store.location
+        block.instructions.insert(initial, at: index)
+        let destroy = DestroyAddrInst(store.address)
+        destroy.block = block
+        destroy.location = store.location
+        block.instructions.insert(destroy, at: at)
+        return (destroy, 1)
+    }
+
+    /// Marks the release — a 'destroy_value' or a 'destroy_addr' — and the
+    /// allocation a pair; a 'store [assign]' made a 'destroy_addr' of the
+    /// slot and an initial store. The instructions it adds before the
+    /// allocation.
+    static fn pair(_ release: SilInstruction, _ alloc: AllocRefInst) -> Int {
+        alloc.reuse = true
+        if let destroy = release as? DestroyValueInst {
+            destroy.reuse = true
+        } else if let destroy = release as? DestroyAddrInst {
+            destroy.reuse = true
+        } else if let store = release as? StoreInst, let block = store.block, let index = block.instructions.firstIndex(of: store) {
+            let destroy = DestroyAddrInst(store.address)
+            destroy.block = block
+            destroy.location = store.location
+            destroy.reuse = true
+            let initial = StoreInst(store.value, store.address, .Init)
+            initial.intoFresh = store.intoFresh
+            initial.block = block
+            initial.location = store.location
+            block.instructions[index] = destroy
+            block.instructions.insert(initial, at: index + 1)
+            return 1
+        }
+
+        return 0
+    }
+}

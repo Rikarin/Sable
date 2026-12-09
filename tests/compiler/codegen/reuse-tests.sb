@@ -1,0 +1,227 @@
+// A release followed in its block by an allocation of the same size class
+// makes the new object in the old one's memory, where the release is its
+// last (ReuseMemory, #637): what the programs compute, and what they
+// allocate.
+//=== a-rebuilt-object-is-made-in-the-memory-of-the-one-it-replaces
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// 'p = Point(p.x + 1, p.y + i)': the old Point read, the new one made, the
+// old released as the new is stored over it. The release moves before the
+// allocation, and the new Point is made in the old one's memory.
+module Test
+class Point {
+    var x: Int
+    var y: Int
+    var name: String
+    init(_ x: Int, _ y: Int, _ name: String) {
+        self.x = x
+        self.y = y
+        self.name = name
+    }
+}
+
+fn rebuild(_ n: Int) -> Point {
+    var p = Point(0, 0, "start")
+    var i = 0
+    while i < n {
+        p = Point(p.x + 1, p.y + i, p.name)
+        i += 1
+    }
+    return p
+}
+
+fn again(_ p: consuming Point) -> Point {
+    let x = p.x
+    let name = p.name
+    return Point(x * 2, p.y, name)
+}
+
+@main
+fn main() {
+    let p = rebuild(1000)
+    print("\(p.x) \(p.y) \(p.name)")
+    var q = Point(1, 1, "q")
+    for _ in 0..<10 {
+        q = again(q)
+    }
+    print("\(q.x) \(q.y) \(q.name)")
+}
+//=== a-rebuilt-object-is-made-in-the-memory-of-the-one-it-replaces-counted
+//@ source: a-rebuilt-object-is-made-in-the-memory-of-the-one-it-replaces
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== a-rebuilt-object-is-made-in-the-memory-of-the-one-it-replaces-in-ir
+//@ source: a-rebuilt-object-is-made-in-the-memory-of-the-one-it-replaces
+//@ run: dump ir -O2 --function Test.rebuild --function Test.again
+//@ view: grep ^define|sable_release_reuse|sable_alloc\w*
+//=== an-object-held-elsewhere-is-released-and-a-new-one-allocated
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// Each old Point is kept in an array as well: its release is not its last,
+// so each new one is allocated.
+module Test
+class Point {
+    var x: Int
+    var y: Int
+    init(_ x: Int, _ y: Int) {
+        self.x = x
+        self.y = y
+    }
+}
+
+fn rebuild(_ n: Int, _ kept: inout Point[>..]) -> Point {
+    var p = Point(0, 0)
+    var i = 0
+    while i < n {
+        kept.append(p)
+        p = Point(p.x + 1, p.y + i)
+        i += 1
+    }
+    return p
+}
+
+@main
+fn main() {
+    var kept: Point[>..] = []
+    let p = rebuild(100, &kept)
+    var sum = 0
+    for k in kept {
+        sum += k.x + k.y
+    }
+    print("\(p.x) \(p.y) \(kept.count) \(sum)")
+}
+//=== an-object-held-elsewhere-is-released-and-a-new-one-allocated-counted
+//@ source: an-object-held-elsewhere-is-released-and-a-new-one-allocated
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== an-object-shared-with-another-thread-is-released-and-a-new-one-allocated
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_SHARED=1
+// A Point another thread has seen is shared, its count atomic: its last
+// release, here, gives its memory back as any shared object's does, and the
+// new Point is allocated.
+module Test
+
+import Sable.Concurrency
+
+@immutable
+class Point {
+    let x: Int
+    let y: Int
+    init(_ x: Int, _ y: Int) {
+        self.x = x
+        self.y = y
+    }
+}
+
+fn step(_ p: consuming Point) -> Point {
+    let x = p.x
+    return Point(x + 1, p.y)
+}
+
+@main
+fn main() {
+    var p = Point(1, 2)
+    let seen = p
+    let y = Thread.spawn { seen.y }.join()
+    p = step(p)
+    print("\(p.x) \(y)")
+}
+//=== a-weakly-held-object-is-released-and-its-reference-reads-none
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// An object a weak reference holds is released as any is: the reference
+// reads none after, and the new object is not where it was.
+module Test
+class Point {
+    var x: Int
+    init(_ x: Int) {
+        self.x = x
+    }
+}
+
+class Watcher {
+    weak var seen: Point? = none
+    init() { }
+}
+
+fn step(_ p: consuming Point) -> Point {
+    let x = p.x
+    return Point(x + 1)
+}
+
+@main
+fn main() {
+    var p = Point(1)
+    let w = Watcher()
+    w.seen = p
+    p = step(p)
+    print("\(p.x) \(w.seen == none)")
+}
+//=== a-long-list-released-for-its-memory-is-destroyed-whole
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// The release that keeps the head's memory destroys the rest of the list
+// as a last release does: past the release nesting, cell by cell from the
+// thread's list, with no stack overflow.
+module Test
+class Cell {
+    var value: Int
+    var next: Cell?
+    init(_ value: Int, _ next: Cell?) {
+        self.value = value
+        self.next = next
+    }
+}
+
+fn restart(_ list: consuming Cell) -> Cell {
+    let value = list.value
+    return Cell(value + 1, none)
+}
+
+@main
+fn main() {
+    var list = Cell(0, none)
+    for i in 1...5000 {
+        list = Cell(i, list)
+    }
+    list = restart(list)
+    print("\(list.value) \(list.next == none)")
+}
+//=== a-deinit-runs-in-order-and-its-object-is-not-reused
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A class with a deinit of its own is not paired: its deinit runs where the
+// release was, after the new object is made.
+module Test
+class Noisy {
+    var x: Int
+    init(_ x: Int) {
+        self.x = x
+        print("made \(x)")
+    }
+    deinit {
+        print("gone \(x)")
+    }
+}
+
+fn step(_ n: consuming Noisy) -> Noisy {
+    let x = n.x
+    return Noisy(x + 1)
+}
+
+@main
+fn main() {
+    var n = Noisy(1)
+    n = step(n)
+    n = step(n)
+    print("last \(n.x)")
+}

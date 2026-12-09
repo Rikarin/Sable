@@ -863,6 +863,83 @@ void sable_release_last(void *pointer) {
     release_nesting--;
 }
 
+// ---- Reuse ---------------------------------------------------------------
+
+// Compiled code's 'destroy_value [reuse]' (ReuseMemory, docs/04 §3.7): a
+// release followed in its block by the allocation of an object of 'size'
+// bytes. An object of the same size class that this is the last release of,
+// which only this thread reaches and nothing holds weakly or unowned, is
+// destroyed as its last release destroys it — the deinit, then the fields —
+// and its block is kept for that allocation rather than given back: the
+// memory, which the allocation makes the new object in
+// (sable_alloc_reusing). Any other is released as any is, and null is
+// kept. Neither the object's going nor the new one's making is counted an
+// allocation, so that the live count stays the difference of the two.
+void *sable_release_reuse(void *pointer, int64_t size) {
+    SableObject *object = pointer;
+    if (object == NULL) {
+        return NULL;
+    }
+
+    unsigned class = small_class(size);
+    uint32_t flags = object_flags(object);
+    SableThread *thread = this_thread_get();
+    // The class's bits alone: not shared, in the frame, held weakly or
+    // unowned, immortal or deinited.
+    if (class == 0 || flags != class << SABLE_CLASS_SHIFT || object->strong != 1 || thread == NULL
+        || release_nesting >= RELEASE_NESTING || object->type == &sable_lent_array_metadata) {
+        sable_release(object);
+        return NULL;
+    }
+
+    count_release();
+    if (object->type->destroy != NULL) {
+        release_nesting++;
+        object->type->destroy(object);
+        if (__builtin_expect(object->strong != 1, 0)) {
+            sable_trap("an object outlived its deinit");
+        }
+
+        if (__builtin_expect(release_nesting == 1 && release_deferred_count > 0, 0)) {
+            release_deferred_destroy();
+        }
+
+        release_nesting--;
+        // A deinit that let a weak or unowned reference to it be made: its
+        // end is a release's.
+        if (__builtin_expect(object_flags(object) != class << SABLE_CLASS_SHIFT, 0)) {
+            release_freed(object);
+            return NULL;
+        }
+    }
+
+    object->strong = 0;
+    if (__builtin_expect(tracking, 0)) {
+        track(object, false);
+    }
+
+    return object;
+}
+
+// Compiled code's 'alloc_ref [reuse]': the object made in the block
+// 'sable_release_reuse' kept, its count one and the rest whatever was there,
+// for the caller to clear; or, given null, a new one.
+void *sable_alloc_reusing(void *token, const SableMetadata *type, int64_t size) {
+    if (token == NULL) {
+        return alloc_object(type, size, false);
+    }
+
+    SableObject *object = token;
+    object->type = type;
+    object->strong = 1;
+    object->flags = small_class(size) << SABLE_CLASS_SHIFT;
+    if (__builtin_expect(tracking, 0)) {
+        track(object, true);
+    }
+
+    return object;
+}
+
 // ---- Raw memory ----------------------------------------------------------
 
 // RawPtr's and NativeMemory's (lib/Sable.Core/RawPtr.sb): room of any size

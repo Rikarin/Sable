@@ -818,7 +818,10 @@ so the caller owns the allocation; then `alloc_ref [stack]`,
 `inline_new_stack` and `array_literal_stack` put what does not escape in
 the frame. An empty array appended to or given room where it is kept is
 made there as a literal of no elements: its header in the frame, its
-elements on the heap once it grows past the room it was given. Made in a loop, it is promoted when it is gone before the loop
+elements on the heap once it grows past the room it was given. A number's
+text (`string_from_Int` and the like, an integer of up to 64 bits or an
+F64) is written into the frame as `string_from_frame_Int`: a string's header
+and 32 bytes, more than any of them needs. Made in a loop, it is promoted when it is gone before the loop
 comes round, however many blocks the body has: every value holding it is
 made where the allocation's block dominates (or made and gone in one
 block), and each local slot holding it is emptied of it on every path back

@@ -109,17 +109,96 @@ __attribute__((noinline)) static int capture_frames(void **frames, int capacity)
 static bool program_symbol(const void *at, const char **symbol, const void **start, const void **image);
 #endif
 
+#if defined(__APPLE__)
+// The start of the function of the Mach-O image 'header' that holds 'at',
+// from its LC_FUNCTION_STARTS: every function's start, as ULEB128 deltas
+// from the start of __TEXT, ascending, ending at a 0. NULL where the image
+// has none, or 'at' is before its first function. (The unwind tables
+// cannot say: the linker folds adjacent functions with the same unwind
+// encoding into one entry, which starts at the first of them.)
+static const void *function_start_in(const struct mach_header_64 *header, const char *at) {
+    // Not an image of the shared cache (MH_DYLIB_IN_CACHE), whose
+    // __LINKEDIT is the cache's: a system library's symbols are taken as
+    // the unwind tables say.
+    if (header == NULL || header->magic != MH_MAGIC_64 || (header->flags & 0x80000000u) != 0) {
+        return NULL;
+    }
+
+    const struct segment_command_64 *text = NULL, *linkedit = NULL;
+    const struct linkedit_data_command *starts = NULL;
+    const uint8_t *command = (const uint8_t *)(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        const struct load_command *load = (const struct load_command *)command;
+        if (load->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *segment = (const struct segment_command_64 *)load;
+            if (strncmp(segment->segname, "__TEXT", 16) == 0) {
+                text = segment;
+            } else if (strncmp(segment->segname, "__LINKEDIT", 16) == 0) {
+                linkedit = segment;
+            }
+        } else if (load->cmd == LC_FUNCTION_STARTS) {
+            starts = (const struct linkedit_data_command *)load;
+        }
+
+        command += load->cmdsize;
+    }
+
+    if (text == NULL || linkedit == NULL || starts == NULL || starts->datasize == 0
+        || starts->dataoff < linkedit->fileoff || starts->dataoff + starts->datasize > linkedit->fileoff + linkedit->filesize) {
+        return NULL;
+    }
+
+    uintptr_t slide = (uintptr_t)header - (uintptr_t)text->vmaddr;
+    const uint8_t *data = (const uint8_t *)(uintptr_t)(linkedit->vmaddr + slide + (starts->dataoff - linkedit->fileoff));
+    const uint8_t *end = data + starts->datasize;
+    uint64_t address = text->vmaddr, wanted = (uint64_t)((uintptr_t)at - slide), found = 0;
+    while (data < end) {
+        uint64_t delta = 0;
+        unsigned shift = 0;
+        while (data < end && shift < 64) {
+            uint8_t byte = *data++;
+            delta |= (uint64_t)(byte & 0x7f) << shift;
+            shift += 7;
+            if ((byte & 0x80) == 0) {
+                break;
+            }
+        }
+
+        if (delta == 0) {
+            break;
+        }
+
+        address += delta;
+        if (address > wanted) {
+            break;
+        }
+
+        found = address;
+    }
+
+    return found == 0 ? NULL : (const void *)(uintptr_t)(found + slide);
+}
+#endif
+
 // Whether the symbol dladdr gave is the function the address is in. It
 // gives the nearest symbol before the address, which for a function with
 // none of its own (an internal one, not exported, or its symbol stripped)
 // is another function's (#766). The symbol's size says, where the system
-// gives it (glibc's dladdr1); otherwise the unwind tables' function holding
-// the address must start at the symbol. Where neither can tell, it is not
-// taken.
+// gives it (glibc's dladdr1); on Apple's systems, the image's list of
+// function starts (function_start_in); otherwise the unwind tables'
+// function holding the address must start at the symbol. Where none can
+// tell, it is not taken.
 static bool symbol_holds(const char *at, const Dl_info *info) {
     if (info->dli_sname == NULL || info->dli_saddr == NULL) {
         return false;
     }
+
+#if defined(__APPLE__)
+    const void *start = function_start_in((const struct mach_header_64 *)info->dli_fbase, at);
+    if (start != NULL) {
+        return start == info->dli_saddr;
+    }
+#endif
 
 #if defined(__GLIBC__)
     Dl_info again;

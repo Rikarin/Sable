@@ -5,6 +5,13 @@ module Main
 // function of the module whose file it is in, on the lines it was written
 // on, so that an error in an example points where the example is. Which
 // blocks are examples is DocExampleBlocks's to say.
+//
+// An example's info string may say what it needs (#665), as a test's
+// '@test' does: 'os(macos, linux)' compiles it only for those systems, and
+// '!os(windows)' for all but those, the test being skipped elsewhere;
+// 'skip(if: <condition>, "<why>")' skips it where the condition holds as
+// the tests are listed ('```sable skip(if: TimeZone.identifiers().isEmpty,
+// "there is no time zone database")').
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -85,32 +92,142 @@ struct DocExamples {
                 break
             }
 
-            for (line, code) in DocExampleBlocks.within(lines, start, end) {
+            for (line, code, info) in DocExampleBlocks.examples(lines, start, end) {
                 let key = "\(moduleName)\n\(documented)"
                 let n = (counts[key] ?? 0) + 1
                 counts[key] = n
                 let name = "doc_\(documented)_\(n)"
 
                 // The '@test fn' line just above the code, which then starts
-                // on the line it was written on.
+                // on the line it was written on; an '#if' of the systems it
+                // is for above that, on its own line.
+                let (systems, skip) = DocExamples.needs(info)
+                let condition = systems.map { DocExamples.condition($0) }
                 let text = TextBuilder()
                 text.append(header)
                 var at = 1
-                while at < line - 1 {
+                let before = condition == none ? line - 1 : line - 2
+                while at < before {
                     text.append("\n")
                     at += 1
                 }
 
-                text.append(line > 2 ? "" : " ")
-                text.append("@test fn \(name)")
+                if let holds = condition {
+                    // On a line of its own: after the header's where the
+                    // code starts on the third line, which moves it one on.
+                    text.append(before <= 1 ? "\n#if \(holds)\n" : "#if \(holds)\n")
+                } else {
+                    text.append(line > 2 ? "" : " ")
+                }
+
+                text.append(skip.map { "@test(\($0)) fn \(name)" } ?? "@test fn \(name)")
                 text.append(DocExamples.awaits.isMatch(code) ? "() async {\n" : "() {\n")
                 text.append(code)
                 text.append("}\n")
+                if let (names, negated) = systems {
+                    // Elsewhere the test is there, and skipped.
+                    let listed = names.joined(separator: ", ")
+                    let why = negated ? "an example for every system but \(listed)" : "an example for \(listed) only"
+                    text.append("#else\n@test(skip: \"\(why)\") fn \(name)() {}\n#endif\n")
+                }
+
                 files.append(SourceFile(tree.path, ParsedFile.parse(text.build(), tree.options), packageName: tree.packageName, workspace: tree.workspace))
             }
         }
 
         return files
+    }
+
+    /// What an example's info string after 'sable' says it needs: the
+    /// systems it is for ('os(a, b)'), or is not for ('!os(a, b)'); and the
+    /// '@test' option that skips it ('skip(if: …)' or 'skip: "…"'), as
+    /// written. A string's parentheses are its own.
+    static fn needs(_ info: String) -> (systems: (String[>..], Bool)?, skip: String?) {
+        var systems: (String[>..], Bool)? = none
+        if let found = DocExamples.balanced(info, "os(") {
+            let negated = found.start > 0 && DocExamples.charAt(info, found.start - 1) == '!'
+            var names: String[>..] = []
+            for name in String(found.text.dropFirst(3).dropLast(1)).split(separator: ',') {
+                let trimmed = String(name).trimmed()
+                if !trimmed.isEmpty {
+                    names.append(trimmed)
+                }
+            }
+
+            systems = (names, negated)
+        }
+
+        return (systems: systems, skip: DocExamples.balanced(info, "skip").map { $0.text })
+    }
+
+    // The '#if' condition of the systems: any of them, or none of them.
+    static fn condition(_ systems: (String[>..], Bool)) -> String {
+        let (names, negated) = systems
+        var parts: String[>..] = []
+        for name in names {
+            parts.append(negated ? "!os(\(name))" : "os(\(name))")
+        }
+
+        return parts.joined(separator: negated ? " && " : " || ")
+    }
+
+    // The text from the first 'opening' (a word's start) to the parenthesis
+    // that closes it, and where it starts in characters; for 'skip', to the
+    // end of 'skip: "…"' too. Quoted text is passed over.
+    static fn balanced(_ info: String, _ opening: String) -> (text: String, start: Int)? {
+        let chars = info.toArray()
+        let wanted = opening.toArray()
+        var i = 0
+        while i + wanted.count <= chars.count {
+            var matches = true
+            for k in 0..<wanted.count {
+                if chars[i + k] != wanted[k] {
+                    matches = false
+                    break
+                }
+            }
+
+            let starts = i == 0 || chars[i - 1] == ' ' || chars[i - 1] == '!'
+            if matches && starts {
+                var depth = 0
+                var quoted = false
+                var j = i + wanted.count
+                if opening.hasSuffix("(") {
+                    depth = 1
+                }
+
+                var text = opening
+                while j < chars.count {
+                    let c = chars[j]
+                    text += "\(c)"
+                    if c == '"' {
+                        quoted = !quoted
+                        if !quoted && depth == 0 && opening == "skip" {
+                            return (text: text, start: i)
+                        }
+                    } else if !quoted && c == '(' {
+                        depth += 1
+                    } else if !quoted && c == ')' {
+                        depth -= 1
+                        if depth == 0 {
+                            return (text: text, start: i)
+                        }
+                    }
+
+                    j += 1
+                }
+
+                return none
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    static fn charAt(_ text: String, _ index: Int) -> Char {
+        return text.toArray()[index]
     }
 
     static var declaredName: Regex => try! Regex(#"\b(fn|struct|class|union|enum|protocol|actor|extension|var|let|const|init|operator)\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)"#)

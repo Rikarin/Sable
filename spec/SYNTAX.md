@@ -2716,4 +2716,14 @@ public fn add(_ a: Int, _ b: Int) throws(MathError) -> Int { }
 
 Doc comments are Markdown. `sable doc` emits HTML and a JSON symbol graph.
 Fenced `sable` blocks inside doc comments are extracted, compiled and executed
-as tests.
+as tests. The info string after `sable` may say what an example needs, as a
+test's `@test` does: `os(macos, linux)` compiles it only for those systems and
+`!os(windows)` for every other, the test being skipped elsewhere; `skip(if:
+condition, "why")` (or `skip: "why"`) skips it where the condition holds when
+the tests are listed. `ignore` makes the block no example at all.
+
+```sable
+/// ```sable skip(if: TimeZone.identifiers().isEmpty, "there is no time zone database")
+/// assert(try! TimeZone.find("Asia/Kolkata").id == "Asia/Kolkata")
+/// ```
+```

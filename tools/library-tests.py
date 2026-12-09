@@ -64,25 +64,13 @@ MODES = {
 # mode), the OS ('linux', 'macos', 'windows') when only that runner cannot
 # run it, the reason, and the tests left out (their whole names), or None
 # for the whole unit. Each says what would let it run. A test of tests/lib
-# skips itself where a runner lacks what it needs (skip(if:)); a doc
-# example cannot, so its unit names it here.
-TZ_EXAMPLES = [f"Sable.Time.doc_{name}" for name in [
-    "AmbiguousOffset_1", "Disambiguation_1", "LocalDateTime_1", "zoned_1", "find_1", "TimeZone_1",
-    "offsets_1", "previousTransition_1", "UtcDateTime_1", "ZonedDateTime_1", "ZoneTransition_1",
-    "startOfDay_1",
-]]
+# skips itself where a runner lacks what it needs (skip(if:)), and so does a
+# doc example, by its info string ('```sable !os(windows)', '```sable
+# skip(if: ...)', docs/05 §5.2): neither is named here.
 SKIPS = [
     # The C# TestRunnerTests.TheLibrarysOwnTestsPass took only the
     # directories of tests/lib with Sable files in them; this one has none.
     ("Sable.Generators:default", None, "no tests in tests/lib/Sable.Generators yet (its coverage thresholds say the same)", None),
-    # Examples of TimeZone.find, which 'try!' it: Windows has no IANA time
-    # zone database where the library looks (tests/lib's skip(if:
-    # !hasDatabase)). Until the examples can say so themselves.
-    ("Sable.Time:doc", "windows", "there is no time zone database", TZ_EXAMPLES),
-    # FileHandle.takeDescriptor is '#if !os(windows)' and so is its example's
-    # declaration, but not the example: the module's examples do not build
-    # on Windows. Until an example can be compiled for some systems only.
-    ("Sable.Interop:doc", "windows", "the FileHandle+OwnedFd.sb example calls takeDescriptor(), which is POSIX's alone", None),
 ]
 
 # tools/compiler-tests.py's shard plan and weighing, the same split.

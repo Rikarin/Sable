@@ -709,19 +709,17 @@ SABLE_SLOW void *sable_array_append_slot(SableArray **slot, const SableMetadata 
     return array->elements + array->count++ * type->element_size;
 }
 
-// A frame array with no runtime header (StackHeaders.findArrays: one
-// appended to in a loop), in 'slot', whose elements fill their room, grown by
-// the rule any append grows an array by. 'room' is where they start in the
-// frame, which is never freed. They move to a buffer of their own, which the
-// frame's header points to, or that buffer is resized. Where every object is
-// tracked (sable_heap_tracked, for the heap's snapshots) they move instead
-// to an array of the heap, the slot's from then on: one as any other, which
-// the snapshots see holding them and a release lets go of. Its header is the
-// frame's in layout, so what reads the frame's reads it.
-SABLE_SLOW void sable_frame_array_grow(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room) {
+// A frame array with no runtime header (StackHeaders.findArrays: one that
+// grows), in 'slot', given room for 'capacity' elements. 'room' is where they
+// start in the frame, which is never freed. They move to a buffer of their
+// own, which the frame's header points to, or that buffer is resized. Where
+// every object is tracked (sable_heap_tracked, for the heap's snapshots) they
+// move instead to an array of the heap, the slot's from then on: one as any
+// other, which the snapshots see holding them and a release lets go of. Its
+// header is the frame's in layout, so what reads the frame's reads it.
+static void frame_array_resize(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room, int64_t capacity) {
     SableArray *array = *slot;
     int64_t size = type->element_size;
-    int64_t capacity = array->capacity < 4 ? growth_least(size) : array->capacity * 2;
     if (array != frame) {
         array->elements = resize_elements(array, array->capacity * size, capacity * size);
         array->capacity = capacity;
@@ -752,6 +750,58 @@ SABLE_SLOW void sable_frame_array_grow(SableArray **slot, const SableMetadata *t
     }
 
     frame->capacity = capacity;
+}
+
+// Its elements filling its room, room for one more, by the rule any append
+// grows an array by.
+SABLE_SLOW void sable_frame_array_grow(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room) {
+    int64_t capacity = (*slot)->capacity;
+    frame_array_resize(slot, type, frame, room, capacity < 4 ? growth_least(type->element_size) : capacity * 2);
+}
+
+// Room for at least 'minimum' elements in all (sable_array_reserve).
+void sable_frame_array_reserve(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room, int64_t minimum) {
+    if (minimum > (*slot)->capacity) {
+        frame_array_resize(slot, type, frame, room, minimum);
+    }
+}
+
+// The first 'count' elements kept and the rest destroyed (sable_array_truncate),
+// of the array the slot holds, in the frame or moved to the heap: the only
+// reference to it either way.
+void sable_frame_array_truncate(SableArray *array, const SableMetadata *type, int64_t count) {
+    if (count < 0 || count > array->count) {
+        trap_here("array index out of range");
+    }
+
+    if (type->destroy_element != NULL) {
+        for (int64_t i = count; i < array->count; i++) {
+            element_destroy(type, array->elements + i * type->element_size);
+        }
+    }
+
+    array->count = count;
+}
+
+// A run of another array's elements added at the end, each copied, grown as
+// sable_array_append_all grows an array. The run is never its own: an array
+// that is sliced never grows (StackHeaders.findArrays).
+void sable_frame_array_append_all(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room, const SableArray *buffer, int64_t start, int64_t count) {
+    if (count == 0) {
+        return;
+    }
+
+    int64_t size = type->element_size;
+    SableArray *array = *slot;
+    if (array->count + count > array->capacity) {
+        int64_t wanted = array->capacity + array->capacity / 2;
+        wanted = wanted < array->count + count ? array->count + count : wanted;
+        frame_array_resize(slot, type, frame, room, wanted < 4 ? 4 : wanted);
+        array = *slot;
+    }
+
+    elements_copy(type, array->elements + array->count * size, buffer->elements + start * size, count);
+    array->count += count;
 }
 
 // The buffer such an array's elements moved to, freed as it is destroyed.

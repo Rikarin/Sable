@@ -470,6 +470,17 @@ extension Bindgen {
         // The enums, whose constants chained structs' 'sType' defaults are.
         let constants = TextBuilder()
         var constantTypes: [String: String] = [:]
+
+        // An enum declared before it is defined ('typedef enum Shade : NSInteger Shade;', the
+        // shape NS_ENUM is) is one: bound once, where it has its constants.
+        var defined = Set<String>()
+        for node in own {
+            if ClangJson.kind(node) == "EnumDecl", let name = context.enums[ClangJson.id(node)], ClangJson.objects(node, "inner").contains(where: { ClangJson.kind($0) == "EnumConstantDecl" }) {
+                _ = defined.insert(name)
+            }
+        }
+
+        var emitted = Set<String>()
         for node in own {
             if ClangJson.kind(node) != "EnumDecl" {
                 continue
@@ -491,21 +502,29 @@ extension Bindgen {
                 }
 
                 next = value &+ 1
-
-                // An unsigned int's value past CInt's is its bits as a CInt, as C keeps it.
-                let kept = value > 2147483647 && value <= 4294967295 ? ((value unchecked as I32) as Int) : value
-                values.append((Bindgen.nameOf(constant), kept))
+                values.append((Bindgen.nameOf(constant), value))
             }
 
             guard let name = context.enums[id] else {
                 for (constant, value) in values {
                     if bound.insert(constant) {
-                        constants.append("public let \(Bindgen.identifier(constant)): CInt = \(value)\n")
+                        constants.append("public let \(Bindgen.identifier(constant)): CInt = \(Bindgen.asCInt(value))\n")
                         constantTypes[constant] = "CInt"
                     }
                 }
 
                 continue
+            }
+
+            if (values.isEmpty && defined.contains(name)) || !emitted.insert(name) {
+                continue
+            }
+
+            // Its integer: the type it is fixed to ('enum Shade : NSInteger', a CLong), else C's int.
+            var raw = "CInt"
+            let fixed = ClangJson.get(node, "fixedUnderlyingType")
+            if let spelled = ClangJson.string(fixed, "desugaredQualType") ?? ClangJson.string(fixed, "qualType"), let mapped = Bindgen.mapSpelling(Bindgen.strip(spelled), context, unbindable, 0).sable, Bindgen.isInteger(mapped) {
+                raw = mapped
             }
 
             var caseNames: String[>..] = []
@@ -526,10 +545,10 @@ extension Bindgen {
 
             // C's enum may hold a value none of its constants is: a struct of the integer.
             body.append("\n/// C's enum '\(name)': its integer, which may be one of the constants here or another.\n")
-            body.append("public struct \(name): Equatable {\n    public var rawValue: CInt\n\n")
-            body.append("    public init(rawValue: CInt) {\n        self.rawValue = rawValue\n    }\n\n")
+            body.append("public struct \(name): Equatable {\n    public var rawValue: \(raw)\n\n")
+            body.append("    public init(rawValue: \(raw)) {\n        self.rawValue = rawValue\n    }\n\n")
             for (constant, value) in values {
-                body.append("    public static var \(Bindgen.identifier(constant)): \(name) => \(name)(rawValue: \(value))\n")
+                body.append("    public static var \(Bindgen.identifier(constant)): \(name) => \(name)(rawValue: \(raw == "CInt" ? Bindgen.asCInt(value) : value))\n")
             }
 
             body.append("\n    public operator == (lhs: \(name), rhs: \(name)) -> Bool => lhs.rawValue == rhs.rawValue\n}\n")

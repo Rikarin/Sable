@@ -16,6 +16,7 @@ import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.IO
 import Sable.Testing
 
 /// A workspace package's library is cut into as few units as hold the
@@ -287,4 +288,140 @@ fn eachFunctionHasItsOwnSectionWhereTheLinkerNeedsIt(_ triple: String, _ section
         expect(NativeBuild.compileFlags(targeted).contains("-fdata-sections") == sections)
         expect(NativeBuild.runtimeFlags(targeted, []).contains("-ffunction-sections") == sections)
     }
+}
+
+let shapesSource = """
+    module Shapes
+
+    /// A shape: its area, and a name.
+    public open class Shape {
+        public var label: String
+
+        public init(_ label: String) {
+            self.label = label
+            created = created + 1
+        }
+
+        public open fn area() -> Int {
+            return 0
+        }
+
+        public fn describe() -> String {
+            return "\\(label) of area \\(area())"
+        }
+    }
+
+    public class Circle: Shape {
+        public var radius: Int
+
+        public init(radius: Int) {
+            self.radius = radius
+            super.init("circle")
+        }
+
+        public override fn area() -> Int {
+            return scale(radius * radius * 3)
+        }
+    }
+
+    /// How many shapes have been made.
+    public var created = 0
+
+    fn scale(_ x: Int) -> Int {
+        return x
+    }
+
+    /// The largest of the values, or none.
+    public fn largest<T: Comparable>(_ xs: T[>..]) -> T? {
+        if xs.count == 0 {
+            return none
+        }
+        var best = xs[0]
+        for x in xs {
+            if x > best {
+                best = x
+            }
+        }
+        return best
+    }
+
+    public struct Point {
+        public var x: Int
+        public var y: Int
+
+        public var sum: Int { get { return x + y } }
+    }
+
+    #if feature(fancy)
+    public fn flourish() -> String {
+        return "~fancy~"
+    }
+    #else
+    public fn flourish() -> String {
+        return "plain"
+    }
+    #endif
+    """
+
+/// Each unit's interface is written as a binary '.sbi' file (its files'
+/// fingerprints, and their source with the bodies other units cannot see
+/// blanked) and read back; one cut short, corrupted or of another version
+/// is not read. The C# had a build write and read it; that the builds use
+/// it is tests/compiler/packages/incremental-tests.sb's.
+@test
+fn eachUnitsInterfaceIsWrittenAndReadBack() throws {
+    let file = "../shapes/src/lib.sb"
+    let tree = parsedFile(file, shapesSource)
+    let face = InterfaceFingerprint.of(tree, InterfaceFingerprint.concreteTypeNames([tree]))
+    let bytes = InterfaceFile("lib shapes-0.1.0", [], [(file: file, face: face)]).write()
+    try withTemporaryDirectory({ root in
+        let path = Path.join(root, "shapes.sbi")
+        try File.writeBytes(path, bytes)
+        let read = require(InterfaceFile.read(path, "lib shapes-0.1.0", [file]), "the file is not read back")
+        expect(InterfaceFile.read(path, "lib other-0.1.0", [file]) == none, "read as another unit's")
+        require(read.files.count == 1)
+        let shapes = read.files[0].face
+        expect(bytes[0] == 0x53 && bytes[1] == 0x42 && bytes[2] == 0x49, "no SBI")
+
+        // Its source: every line where it is, an ordinary body blanked.
+        expect(shapes.source.count == shapesSource.count, "\(shapes.source.count) characters for \(shapesSource.count)")
+        expect(shapes.source.filter({ $0 == '\n' }).count == shapesSource.filter({ $0 == '\n' }).count)
+        expect(shapes.source.hasPrefix("module Shapes\n"), shapes.source)
+        let scale = shapes.source.split("fn scale(_ x: Int) -> Int {", maxSplits: Int.max, omittingEmpty: false)
+        require(scale.count == 2, shapes.source)
+        expect(scale[1].trimmedStart().hasPrefix("}"), shapes.source)
+        expect(!shapes.source.contains("return x\n"), shapes.source)
+        // A generic body is lowered where it is used: it is interface.
+        expect(shapes.source.contains("if x > best {"), shapes.source)
+        // The dotted names it writes, from which what depends on what is
+        // found.
+        expect(shapes.references.contains("xs.count"), "\(shapes.references)")
+
+        // Each declaration's own fingerprint and what it mentions, and the
+        // names the file writes, by which other units depend on it.
+        expect(shapes.declarations.contains(where: { $0.name == "largest" && $0.mentions.contains("Comparable") }))
+        expect(shapes.declarations.contains(where: { $0.name == DeclarationPrint.everyone }))
+        expect(shapes.uses.contains("scale"), "\(shapes.uses)")
+        expect(shapes.fingerprint == face.fingerprint)
+        expect(shapes.references == face.references)
+        expect(shapes.uses == face.uses)
+
+        // One cut short, corrupted or of another version is not read.
+        var short: U8[>..] = []
+        for i in 0..<(bytes.count - 10) {
+            short.append(bytes[i])
+        }
+
+        var corrupted = bytes
+        corrupted[40] = corrupted[40] ^ 1
+        var otherVersion = bytes
+        otherVersion[3] = 99
+        otherVersion[4] = 0
+        otherVersion[5] = 0
+        otherVersion[6] = 0
+        for damaged in [short, corrupted, otherVersion] {
+            try File.writeBytes(path, damaged)
+            expect(InterfaceFile.read(path, "lib shapes-0.1.0", [file]) == none, "a damaged file is read")
+        }
+    })
 }

@@ -709,22 +709,49 @@ SABLE_SLOW void *sable_array_append_slot(SableArray **slot, const SableMetadata 
     return array->elements + array->count++ * type->element_size;
 }
 
-// A frame array with no header (StackHeaders.findArrays: one appended to in
-// a loop) whose elements fill the room it was made with: they move to a
-// buffer of their own, or that buffer grows, by the rule any append grows an
-// array by. 'room' is where they start in the frame, which is never freed.
-SABLE_SLOW void sable_frame_array_grow(SableArray *array, int64_t element_size, const char *room) {
-    int64_t old = array->capacity * element_size;
-    int64_t capacity = array->capacity < 4 ? growth_least(element_size) : array->capacity * 2;
-    if (array->elements == room) {
-        char *grown = buffer_alloc(capacity * element_size);
-        memcpy(grown, array->elements, (size_t)(array->count * element_size));
-        array->elements = grown;
-    } else {
-        array->elements = buffer_resize(array->elements, old, capacity * element_size);
+// A frame array with no runtime header (StackHeaders.findArrays: one
+// appended to in a loop), in 'slot', whose elements fill their room, grown by
+// the rule any append grows an array by. 'room' is where they start in the
+// frame, which is never freed. They move to a buffer of their own, which the
+// frame's header points to, or that buffer is resized. Where every object is
+// tracked (sable_heap_tracked, for the heap's snapshots) they move instead
+// to an array of the heap, the slot's from then on: one as any other, which
+// the snapshots see holding them and a release lets go of. Its header is the
+// frame's in layout, so what reads the frame's reads it.
+SABLE_SLOW void sable_frame_array_grow(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room) {
+    SableArray *array = *slot;
+    int64_t size = type->element_size;
+    int64_t capacity = array->capacity < 4 ? growth_least(size) : array->capacity * 2;
+    if (array != frame) {
+        array->elements = resize_elements(array, array->capacity * size, capacity * size);
+        array->capacity = capacity;
+        return;
     }
 
-    array->capacity = capacity;
+    if (sable_heap_tracked) {
+        SableArray *heap = sable_alloc(type, (int64_t)sizeof(SableArray));
+        heap->elements = buffer_alloc(capacity * size);
+        memcpy(heap->elements, frame->elements, (size_t)(frame->count * size));
+        heap->count = frame->count;
+        heap->capacity = capacity;
+        if (frame->elements != room) {
+            buffer_free(frame->elements, frame->capacity * size);
+            frame->elements = (char *)room;
+        }
+
+        *slot = heap;
+        return;
+    }
+
+    if (frame->elements == room) {
+        char *grown = buffer_alloc(capacity * size);
+        memcpy(grown, frame->elements, (size_t)(frame->count * size));
+        frame->elements = grown;
+    } else {
+        frame->elements = buffer_resize(frame->elements, frame->capacity * size, capacity * size);
+    }
+
+    frame->capacity = capacity;
 }
 
 // The buffer such an array's elements moved to, freed as it is destroyed.

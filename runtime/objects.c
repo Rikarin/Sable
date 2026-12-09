@@ -760,6 +760,11 @@ static bool tracking, checking_shared;
 // a plugin's types are, once one is loaded (plugins.c), and those made
 // while a watch of the heap is open.
 static bool tracking_all;
+// The same, read by compiled code: a frame array with no header that holds
+// counted elements (StackHeaders.findArrays) is given no room in the frame
+// then, so that its first append makes it an array of the heap, which the
+// heap's snapshots see holding them.
+bool sable_heap_tracked;
 // Whether the program is a tool whose own objects SABLE_CHECK_LEAKS and
 // SABLE_STATS do not ask about (sable_runtime_tool, leaks.c).
 static bool runtime_tool;

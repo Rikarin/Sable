@@ -65,6 +65,11 @@ public final class FunctionEmitter {
 
     var frameArraysMade: HeaderlessArrays? = none
 
+    /// The frame's block of each headerless array that grows, made where it
+    /// is first asked for: its growth and its destroy, which may come first
+    /// in the function's text, tell it from the heap's array it may become.
+    var frameBlocks: Dictionary<BuiltinInst, String> = [:]
+
     var soleBlockSlotsMade: Set<SilValue>? = none
 
     var soleBlocksMade: Set<SilInstruction>? = none
@@ -384,10 +389,41 @@ extension FunctionEmitter {
         return frameElement(literal, elements, index, check)
     }
 
+    /// The capacity a headerless array lent or grown is made with: what the
+    /// frame has room for. One that grows holding counted elements has none
+    /// past its own where every object is tracked (sable_heap_tracked, for
+    /// the heap's snapshots), so that its first append makes it an array of
+    /// the heap, which the snapshots see holding them.
+    fn frameRoom(_ literal: BuiltinInst) -> String {
+        let capacity = frameCapacity(literal)
+        if !frameArrays.grown.contains(literal) || (literal.type as! ArrayType).element.isTrivial || capacity == literal.operands.count {
+            return "\(capacity)"
+        }
+
+        let tracked = fresh()
+        let observed = fresh()
+        let room = fresh()
+        line("\(tracked) = load i8, ptr @sable_heap_tracked")
+        line("\(observed) = icmp ne i8 \(tracked), 0")
+        line("\(room) = select i1 \(observed), i64 \(literal.operands.count), i64 \(capacity)")
+        return room
+    }
+
+    /// The frame's block of a headerless array that grows: its header and its room.
+    fn frameBlock(_ literal: BuiltinInst) -> String {
+        if let made = frameBlocks[literal] {
+            return made
+        }
+
+        let made = scratch(lentArrayType(literal), align: LlvmEmitter.heapAlign)
+        frameBlocks[literal] = made
+        return made
+    }
+
     /// The elements of a headerless array released, each where it is.
-    /// 'emptied': one that grows, emptied to be appended to again, is made
-    /// as it was made, empty: its count 0, its elements in its room.
-    fn destroyFrameArray(_ literal: BuiltinInst, _ array: String, _ mayBeNull: Bool, emptied: Bool = false) {
+    /// 'emptied': the slot of one that grows, emptied to be appended to
+    /// again, which holds it again as it was made, empty: its count 0.
+    fn destroyFrameArray(_ literal: BuiltinInst, _ array: String, _ mayBeNull: Bool, emptied: String? = none) {
         let element = (literal.type as! ArrayType).element
         let grows = frameArrays.grown.contains(literal)
         if element.isTrivial && !grows {
@@ -401,6 +437,21 @@ extension FunctionEmitter {
             line("\(empty) = icmp eq ptr \(array), null")
             line("br i1 \(empty), label %\(done), label %\(release)")
             continueAt(release)
+        }
+
+        // Grown out of the frame: an array of the heap, released.
+        var gone: String? = none
+        if grows {
+            let moved = fresh()
+            let release = newLabel("arraymoved")
+            let inFrame = newLabel("arrayinframe")
+            gone = newLabel("arraygone")
+            line("\(moved) = icmp ne ptr \(array), \(frameBlock(literal))")
+            line("br i1 \(moved), label %\(release), label %\(inFrame)")
+            continueAt(release)
+            line("call void @sable_release(ptr \(array))")
+            line("br label %\(gone!)")
+            continueAt(inFrame)
         }
 
         let elements = frameElements(literal, array)
@@ -444,30 +495,38 @@ extension FunctionEmitter {
             }
         }
 
-        // Its elements moved out of the frame: their buffer freed.
+        // Its elements moved out of the frame to a buffer: the buffer freed.
         if grows {
             let room = fresh()
             let moved = fresh()
             let free = newLabel("arrayfree")
-            let freed = newLabel("arrayfreed")
             line("\(room) = getelementptr inbounds \(lentArrayType(literal)), ptr \(array), i32 0, i32 1")
             line("\(moved) = icmp ne ptr \(elements), \(room)")
-            line("br i1 \(moved), label %\(free), label %\(freed)")
+            line("br i1 \(moved), label %\(free), label %\(gone!)")
             continueAt(free)
             line("call void @sable_frame_array_free(ptr \(array), i64 \(LlvmEmitter.size(element)))")
-            line("br label %\(freed)")
-            continueAt(freed)
-            if emptied {
-                let countField = fresh()
-                let capacityField = fresh()
-                let elementsField = fresh()
-                line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 1")
-                line("store i64 0, ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
-                line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 2")
-                line("store i64 \(frameCapacity(literal)), ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)")
-                line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 3")
-                line("store ptr \(room), ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
-            }
+        }
+
+        if let gone = gone {
+            line("br label %\(gone)")
+            continueAt(gone)
+        }
+
+        // Emptied: the frame's again, as it was made, empty.
+        if let slot = emptied {
+            let frame = frameBlock(literal)
+            let room = fresh()
+            let countField = fresh()
+            let capacityField = fresh()
+            let elementsField = fresh()
+            line("\(room) = getelementptr inbounds \(lentArrayType(literal)), ptr \(frame), i32 0, i32 1")
+            line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(frame), i32 0, i32 1")
+            line("store i64 0, ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
+            line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(frame), i32 0, i32 2")
+            line("store i64 \(frameRoom(literal)), ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)")
+            line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(frame), i32 0, i32 3")
+            line("store ptr \(room), ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
+            line("store ptr \(frame), ptr \(slot), !tbaa \(LlvmEmitter.tbaaReference)")
         }
 
         if let done = done {

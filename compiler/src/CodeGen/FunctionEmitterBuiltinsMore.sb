@@ -542,7 +542,7 @@ extension FunctionEmitter {
             // of its header, what that function reads, and the
             // capacity, as the runtime's would be; nothing counted.
             if frameArrays.lent.contains(builtin) {
-                let lent = scratch(lentArrayType(builtin), align: LlvmEmitter.heapAlign)
+                let lent = frameArrays.grown.contains(builtin) ? frameBlock(builtin) : scratch(lentArrayType(builtin), align: LlvmEmitter.heapAlign)
                 let countField = fresh()
                 let capacityField = fresh()
                 let elementsField = fresh()
@@ -551,7 +551,7 @@ extension FunctionEmitter {
                 line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(lent), i32 0, i32 1")
                 line("store i64 \(operands.count), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
                 line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(lent), i32 0, i32 2")
-                line("store i64 \(frameCapacity(builtin)), ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)")
+                line("store i64 \(frameRoom(builtin)), ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)")
                 line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(lent), i32 0, i32 3")
                 line("store ptr \(memory), ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
                 names[builtin] = lent
@@ -586,8 +586,9 @@ extension FunctionEmitter {
         // Appended to where it is: the room for it was left when it was
         // made, one element for each append, none in a loop.
         if name == "array_append" {
-            // Appended to in a loop: where it is while there is room, its
-            // elements moved out of the frame, or grown there, when not.
+            // Appended to in a loop: where it is while there is room; when
+            // not, grown, the first time into an array of the heap that the
+            // slot then holds, whose header is the frame's in layout.
             if let growing = frameArray(builtin.operands[0]), frameArrays.grown.contains(growing) {
                 let element = (growing.type as! ArrayType).element
                 let array = fresh()
@@ -607,17 +608,21 @@ extension FunctionEmitter {
                 line("br i1 \(room), label %\(place), label %\(grow), !prof !{!\"branch_weights\", i32 10, i32 1}")
                 continueAt(grow)
                 let inFrame = fresh()
-                line("\(inFrame) = getelementptr inbounds \(lentArrayType(growing)), ptr \(array), i32 0, i32 1")
-                line("call void @sable_frame_array_grow(ptr \(array), i64 \(LlvmEmitter.size(element)), ptr \(inFrame))")
+                line("\(inFrame) = getelementptr inbounds \(lentArrayType(growing)), ptr \(frameBlock(growing)), i32 0, i32 1")
+                line("call void @sable_frame_array_grow(ptr \(operands[0]), ptr \(arrayMetadataOf(ArrayType(element))), ptr \(frameBlock(growing)), ptr \(inFrame))")
                 line("br label %\(place)")
                 continueAt(place)
-                let elements = frameElements(growing, array)
+                let held = fresh()
+                let heldCount = fresh()
+                line("\(held) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+                let elements = frameElements(growing, held)
                 let at = fresh()
                 line("\(at) = \(elementAt(element, elements, count))")
                 storeElement(element, operands[1], at)
                 let grown = fresh()
                 line("\(grown) = add nuw nsw i64 \(count), 1")
-                line("store i64 \(grown), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
+                line("\(heldCount) = getelementptr inbounds %SableArrayHeader, ptr \(held), i32 0, i32 1")
+                line("store i64 \(grown), ptr \(heldCount), !tbaa \(LlvmEmitter.tbaaHeader)")
                 return true
             }
 

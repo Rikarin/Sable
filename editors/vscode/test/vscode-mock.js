@@ -178,6 +178,20 @@ class Diagnostic {
 }
 const DiagnosticSeverity = { Error: 0, Warning: 1, Information: 2, Hint: 3 };
 
+class TreeItem {
+  constructor(label, collapsibleState = 0) {
+    this.label = label;
+    this.collapsibleState = collapsibleState;
+  }
+}
+const TreeItemCollapsibleState = { None: 0, Collapsed: 1, Expanded: 2 };
+
+class ThemeIcon {
+  constructor(id) {
+    this.id = id;
+  }
+}
+
 class Task {
   constructor(definition, scope, name, source, execution, problemMatchers) {
     Object.assign(this, { definition, scope, name, source, execution, problemMatchers });
@@ -271,6 +285,13 @@ function create(world = {}) {
     editorListeners: new EventEmitter(),
     statusItems: [],
     statusBarItems: [],
+    // Tree views' data providers, by view id; quick picks, as each was shown.
+    treeProviders: new Map(),
+    quickPicks: [],
+    // What was shown in an editor: each Uri.
+    shown: [],
+    // File system watchers: each has `fire(kind, uri)`, kind "change", "create" or "delete".
+    watchers: [],
     // The language client's trace, each time it is set.
     traces: [],
     // Diagnostic collections, by name: each a Map of a file's path to its diagnostics.
@@ -304,8 +325,9 @@ function create(world = {}) {
       };
     },
     async findFiles(glob, exclude) {
-      // Only the one glob the extension uses: every package manifest.
-      if (glob !== "**/{package.sb,sable.toml}" || !exclude.includes("target")) {
+      // Only the globs the extension uses: every package manifest, and with workspace.sb.
+      const names = { "**/{package.sb,sable.toml}": ["package.sb", "sable.toml"], "**/{package.sb,sable.toml,workspace.sb}": ["package.sb", "sable.toml", "workspace.sb"] }[glob];
+      if (!names || !exclude.includes("target")) {
         throw new Error(`the mock does not know the glob ${glob}`);
       }
 
@@ -317,7 +339,7 @@ function create(world = {}) {
             if (!["target", "vendor", "node_modules", ".git"].includes(entry.name)) {
               walk(full);
             }
-          } else if (entry.name === "package.sb" || entry.name === "sable.toml") {
+          } else if (names.includes(entry.name)) {
             found.push(Uri.file(full));
           }
         }
@@ -330,7 +352,19 @@ function create(world = {}) {
     onDidChangeTextDocument: recorded.changeListeners.event,
     textDocuments: world.documents ?? [],
     onDidChangeWorkspaceFolders: new EventEmitter().event,
-    createFileSystemWatcher: (glob) => ({ glob, dispose() {} }),
+    createFileSystemWatcher: (glob) => {
+      const events = { change: new EventEmitter(), create: new EventEmitter(), delete: new EventEmitter() };
+      const watcher = {
+        glob,
+        onDidChange: events.change.event,
+        onDidCreate: events.create.event,
+        onDidDelete: events.delete.event,
+        fire: (kind, uri) => events[kind].fire(uri),
+        dispose() {},
+      };
+      recorded.watchers.push(watcher);
+      return watcher;
+    },
     saveAll: async () => true,
     openTextDocument: async (options) => ({ uri: new Uri("untitled", "/explain"), ...options }),
   };
@@ -353,11 +387,50 @@ function create(world = {}) {
     showInformationMessage: message("info"),
     showWarningMessage: message("warning"),
     showErrorMessage: message("error"),
-    showInputBox: async () => undefined,
+    // What the user types: `world.input(options)`'s, or none, as when it is dismissed.
+    showInputBox: async (options) => world.input?.(options),
     // The user's choice: `world.pick(items, options)`'s, or none, as when it is dismissed.
     showQuickPick: async (items, options) => world.pick?.(await items, options),
-    showOpenDialog: async () => undefined,
-    showTextDocument: async () => undefined,
+    // The folder chosen: `world.openDialog(options)`'s, or none.
+    showOpenDialog: async (options) => world.openDialog?.(options),
+    // A quick pick a test drives: `world.quickPick(pick)` is called as it is shown,
+    // and may set `value` (`pick.type(text)`) and accept an item (`pick.accept(item)`).
+    createQuickPick: () => {
+      const changed = new EventEmitter();
+      const accepted = new EventEmitter();
+      const hidden = new EventEmitter();
+      const pick = {
+        items: [],
+        selectedItems: [],
+        value: "",
+        busy: false,
+        disposed: false,
+        onDidChangeValue: changed.event,
+        onDidAccept: accepted.event,
+        onDidHide: hidden.event,
+        show() {
+          setImmediate(() => world.quickPick?.(pick));
+        },
+        hide() {
+          hidden.fire();
+        },
+        dispose() {
+          pick.disposed = true;
+        },
+        type(text) {
+          pick.value = text;
+          return changed.fire(text);
+        },
+        accept(item) {
+          pick.selectedItems = [item];
+          return accepted.fire();
+        },
+      };
+      recorded.quickPicks.push(pick);
+      return pick;
+    },
+    registerTreeDataProvider: (id, provider) => (recorded.treeProviders.set(id, provider), new Disposable()),
+    showTextDocument: async (shown) => (recorded.shown.push(shown), undefined),
     withProgress: (_options, task) => task(),
   };
 
@@ -382,6 +455,9 @@ function create(world = {}) {
     StatementCoverage,
     BranchCoverage,
     Task,
+    TreeItem,
+    TreeItemCollapsibleState,
+    ThemeIcon,
     ProcessExecution,
     CustomExecution,
     Diagnostic,
@@ -526,7 +602,7 @@ function load(world) {
   };
 
   const modules = {};
-  for (const name of ["sable", "freshness", "targets", "client", "commands", "tasks", "coverage", "testing", "debug", "autoInsert", "build", "status", "logs", "extension"]) {
+  for (const name of ["sable", "freshness", "targets", "client", "commands", "tasks", "coverage", "testing", "debug", "autoInsert", "build", "status", "logs", "packages", "extension"]) {
     modules[name] = require(path.join(source, name));
   }
 

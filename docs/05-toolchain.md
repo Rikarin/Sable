@@ -24,9 +24,9 @@ sable doc [--open] [--json]        generate documentation + symbol graph
 sable add <pkg>[@<ver>] [--dev]    add a dependency, update the lock
 sable remove <pkg>
 sable update [pkg]                 re-resolve within semver bounds
-sable tree                         print the resolved dependency graph
+sable tree [--json] [--locked]     print the resolved dependency graph; with --json, for an editor
 sable publish [--dry-run]          publish to the registry
-sable search <query>               search the registry
+sable search <query> [--json]      search the registry
 sable login / logout               keep or forget a network registry's token
 sable owner [<pkg>] [--add|--remove <key>]  who may publish a package
 sable install <pkg>[@<ver>]        build a package's binaries into ~/.sable/bin

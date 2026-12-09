@@ -48,6 +48,24 @@ through `sable` too.
   (Terminal → Run Task → sable). What `build`, `check`, `test` and `bench` report is listed in
   Problems once: an error the language server lists already is not listed again, and a build's own
   (code generation, linking) is. `run`'s diagnostics are matched by `$sable`.
+- **The Sable Packages view** (in the Explorer, where the workspace has a package): each package
+  with its targets (the library, each binary, `tests/`, `benches/`), its library's modules and its
+  dependencies, each with the version `sable.lock` chose, what the manifest requires, and whether it
+  is a path, git or workspace package or a dev-dependency; a dependency expands into its own, as
+  `sable tree` shows them. It is what `sable tree --json` prints, read again as a manifest or
+  `sable.lock` changes.
+  - On a package or a target: **Build**, **Run**, **Debug**, **Test** and **Benchmark**, the tasks
+    above and the `sable` debug configuration (a binary target: that binary).
+  - On a package: **Open Manifest**, **Add Dependency…** (the registry searched as you type, by
+    `sable search`, or a package on disk; then its version requirement, the newest by default, and
+    whether it is a dev-dependency), **Update Dependencies** and **New Package…**.
+  - On a dependency: **Update**, **Remove**, **Open Manifest** and **Go to Source**.
+
+  Adding, removing and updating run `sable add`, `remove` and `update`, so the manifest and the lock
+  file are what the command line writes; their output goes to the **Sable** output, and an error to
+  a notification. A saved manifest that leaves `sable.lock` out of date is resolved again
+  (`sable.dependencies.resolveOnSave`), and the language server reads the new lock file; with the
+  setting off, the view says the lock file is out of date, and **Resolve Dependencies** resolves it.
 - **Debugging** with lldb: Sable's formatters are loaded, so a `String` shows its text, a list its
   elements, and a union its case.
 - **Snippets**, and highlighting for Sable code blocks in Markdown.
@@ -105,6 +123,7 @@ starts the debug adapter with the plugin imported.
 | `sable.inlayHints.roots` | `true` | What a reference a local holds, or a function returns, may refer into. |
 | `sable.lints.enable` | `true` | Report `sable check`'s lints as you type, at the package's `[lints]` levels. |
 | `sable.diagnostics.workspace` | `true` | Report the problems of every file in the workspace, not only of the open ones. |
+| `sable.dependencies.resolveOnSave` | `true` | Resolve the dependencies again when a saved manifest leaves `sable.lock` out of date. |
 | `sable.codeLens.enable` | `true` | Run and Debug above `main`. |
 | `sable.trace.server` | `off` | Log the language server's messages to the Sable output. |
 

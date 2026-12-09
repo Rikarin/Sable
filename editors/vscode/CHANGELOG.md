@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **The Sable Packages view**: each package's targets, modules and dependencies (`sable tree
+  --json`), with build, run, test, bench and debug on each; dependencies added (the registry
+  searched with `sable search --json`, or a package on disk), updated and removed through `sable`;
+  a manifest saved with its lock file out of date resolved again (`sable.dependencies.resolveOnSave`).
 - Diagnostics of the build, check, test and bench tasks are listed once: what the language server
   lists already is left out, and a build's own (code generation, linking) stays.
 - **Sable: Collect Logs**, one file to attach to an issue.

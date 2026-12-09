@@ -1,6 +1,6 @@
 // @ts-check
 // The Sable extension: the language server, commands, tasks, the Test
-// Explorer and debugging. Each lives in a module of its own.
+// Explorer, the Sable Packages view and debugging. Each lives in a module of its own.
 "use strict";
 
 const vscode = require("vscode");
@@ -13,6 +13,7 @@ const autoInsert = require("./autoInsert");
 const targets = require("./targets");
 const build = require("./build");
 const logs = require("./logs");
+const packages = require("./packages");
 
 /** @param {vscode.ExtensionContext} context */
 async function activate(context) {
@@ -24,6 +25,7 @@ async function activate(context) {
   targets.register(context);
   build.register(context);
   logs.register(context);
+  packages.register(context);
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration(async (event) => {

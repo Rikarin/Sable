@@ -262,11 +262,12 @@ function isPackage(manifest) {
 }
 
 /**
- * The package's name, from its manifest: what `sable build` calls its binary.
+ * The package's name as its manifest declares it, an organisation's
+ * (`org/name`) whole.
  * @param {string} root
  * @returns {string | undefined}
  */
-function packageName(root) {
+function declaredName(root) {
   const manifest = manifestIn(root);
   if (!manifest) {
     return undefined;
@@ -276,14 +277,23 @@ function packageName(root) {
     const text = fs.readFileSync(manifest, "utf8");
     if (path.basename(manifest) === "package.sb") {
       // `name: "..."` in the Package { } record.
-      return text.match(/Package\s*\{[\s\S]*?\bname\s*:\s*"([^"]+)"/)?.[1]?.split("/").pop();
+      return text.match(/Package\s*\{[\s\S]*?\bname\s*:\s*"([^"]+)"/)?.[1];
     }
 
     const table = text.split(/^\s*\[/m).find((section) => section.startsWith("package]"));
-    return table?.match(/^\s*name\s*=\s*"([^"]+)"/m)?.[1]?.split("/").pop();
+    return table?.match(/^\s*name\s*=\s*"([^"]+)"/m)?.[1];
   } catch {
     return undefined;
   }
 }
 
-module.exports = { binary, folderOf, channel, logged, run, stream, packageRoot, packageName, isPackage, manifestIn, MANIFEST_GLOB };
+/**
+ * The package's name, from its manifest: what `sable build` calls its binary.
+ * @param {string} root
+ * @returns {string | undefined}
+ */
+function packageName(root) {
+  return declaredName(root)?.split("/").pop();
+}
+
+module.exports = { binary, folderOf, channel, logged, run, stream, packageRoot, packageName, declaredName, isPackage, manifestIn, MANIFEST_GLOB };

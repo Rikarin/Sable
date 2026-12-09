@@ -11,6 +11,10 @@ final class DeflateCore {
     let part: Int
     let window: Block
 
+    /// What is kept before a part, to match: 32 KiB, or nothing where the
+    /// whole stream is one part (`whole`).
+    let history: Int
+
     /// Where the first byte is that may be matched, the first that is not
     /// compressed, and the end.
     var start: Int
@@ -20,9 +24,15 @@ final class DeflateCore {
     /// A place's address less the place.
     var base: Int
 
-    /// The hash tables, the chain, and the tokens of a block.
+    /// The hash tables, the chain, and the tokens of a block: the tables
+    /// of as many entries as their hashes' bits reach, the chain of as many
+    /// as there are places (or 32 Ki), the tokens of as many as a block may
+    /// have.
     let tables: Block
+    let heads3: Int
+    let chain: Int
     let tokens: Block
+    let tokenRoom: Int
     let blocks: DeflateBlocks
     let shift3: U32
     let shift4: U32
@@ -39,17 +49,24 @@ final class DeflateCore {
 
     static var tokenLimit: Int => 65536
 
-    /// For about so many bytes, if that is known.
-    init(format: DeflateFormat, level: Int, dictionary: U8[>..] = [], expecting count: Int = Int.max) {
+    /// For about so many bytes, if that is known; for exactly so many where
+    /// `whole`, which are then the whole stream, compressed as one part
+    /// (Deflate.compress's): no more may come.
+    init(format: DeflateFormat, level: Int, dictionary: U8[>..] = [], expecting count: Int = Int.max, whole: Bool = false) {
         precondition(level >= 0 && level <= 9, "a deflate level of \(level)")
         self.format = format
         self.level = level
         crc = Crc32()
         adler = Adler32()
         self.dictionary = dictionary
-        let small = count < 262144 - dictionary.count ? (count + dictionary.count < 4096 ? 4096 : count + dictionary.count + 64) : 262144
+        // A whole stream needs room for itself alone; one that comes in parts,
+        // 4 KiB at least.
+        let least = whole && dictionary.isEmpty ? 0 : 4096
+        let small = count < 262144 - dictionary.count ? (count + dictionary.count < least ? least : count + dictionary.count + 64) : 262144
         part = small
-        window = Block(count: 32768 + small + 64)
+        // A whole stream of one part has nothing before it to keep.
+        history = whole && dictionary.isEmpty && count <= small ? 0 : 32768
+        window = Block(count: history + small + 64)
         start = window.address
         next = start
         end = start
@@ -63,17 +80,26 @@ final class DeflateCore {
 
         shift4 = U32(32 - bits)
         shift3 = U32(32 - (bits < 15 ? bits : 15))
-        tables = Block(count: level == 0 ? 0 : (4 << 16) + (4 << 15) + 4 * DeflateMatches.chainEntries)
-        tokens = Block(count: level == 0 ? 0 : 4 * (DeflateCore.tokenLimit + 16) + 80)
+        let bits3 = bits < 15 ? bits : 15
+        heads3 = 4 << bits
+        chain = heads3 + (4 << bits3)
+        // A place's link is at its offset from the window's start, plus one,
+        // within 32 Ki: in a stream of one part, no more than there are.
+        let links = history == 0 && small + 66 < DeflateMatches.chainEntries ? small + 66 : DeflateMatches.chainEntries
+        tables = Block(count: level == 0 ? 0 : chain + 4 * links)
+        // A block has no more tokens than bytes; and at least 64 words, which
+        // leastLength counts in.
+        let most = history + small < DeflateCore.tokenLimit ? history + small : DeflateCore.tokenLimit
+        tokenRoom = most < 64 ? 64 : most
+        tokens = Block(count: level == 0 ? 0 : 4 * (tokenRoom + 16) + 80)
         blocks = DeflateBlocks()
-        target = Block(count: 32768 + small + 2048)
+        target = Block(count: history + small + 2048)
         writer = BitWriter(bits: 0, count: 0, position: target.address)
         parser = level == 9 ? DeflateBestParse(count: small) : none
         isFinished = false
         if level > 0 {
             unsafe {
-                fillBytes(tables.address, with: 0, 4 << bits)
-                fillBytes(tables.address + (4 << 16), with: 0, 4 << (bits < 15 ? bits : 15))
+                fillBytes(tables.address, with: 0, chain)
             }
         }
 
@@ -100,9 +126,9 @@ final class DeflateCore {
 
     fn matches() -> DeflateMatches {
         return DeflateMatches {
-            heads3: tables.address + (4 << 16),
+            heads3: tables.address + heads3,
             heads4: tables.address,
-            chain: tables.address + (4 << 16) + (4 << 15),
+            chain: tables.address + chain,
             base: base,
             start: start,
             shift3: shift3,
@@ -111,10 +137,11 @@ final class DeflateCore {
     }
 
     /// Where the window ends.
-    var limit: Int => window.address + 32768 + part
+    var limit: Int => window.address + history + part
 
     fn compress<W: BufferWriter>(_ source: U8[:], into output: inout W) {
         precondition(!isFinished, "compressing after the end of the stream")
+        precondition(history > 0 || end - window.address + source.count <= part, "more bytes than a whole stream of so many")
         var at = 0
         while at < source.count {
             if end == limit {
@@ -231,7 +258,7 @@ final class DeflateCore {
         let start = self.start
         let shift = shift4
         var token = tokens.address
-        let tokenEnd = token &+ 4 &* DeflateCore.tokenLimit
+        let tokenEnd = token &+ 4 &* tokenRoom
         var at = next
         let searchEnd = stop &- 4
         while at < searchEnd && token < tokenEnd {
@@ -316,8 +343,8 @@ final class DeflateCore {
         let symbols = deflateSymbols
         let least = self.leastLength(next, stop, depth: depth)
         let first = tokens.address
-        let tokenEnd = first &+ 4 &* DeflateCore.tokenLimit
-        var splitter = BlockSplitter(counts: first &+ 4 &* (DeflateCore.tokenLimit &+ 16))
+        let tokenEnd = first &+ 4 &* tokenRoom
+        var splitter = BlockSplitter(counts: first &+ 4 &* (tokenRoom &+ 16))
         var token = first
         var at = next
         let from = at
@@ -435,10 +462,10 @@ final class DeflateCore {
         let matches = self.matches()
         let insertEnd = end &- 4
         let least = self.leastLength(next, stop, depth: 64)
-        var splitter = BlockSplitter(counts: tokens.address &+ 4 &* (DeflateCore.tokenLimit &+ 16))
+        var splitter = BlockSplitter(counts: tokens.address &+ 4 &* (tokenRoom &+ 16))
         var at = next
         let from = at
-        let blockEnd = stop &- from < DeflateCore.tokenLimit ? stop : from &+ DeflateCore.tokenLimit
+        let blockEnd = stop &- from < tokenRoom ? stop : from &+ tokenRoom
         var counted = at
         parser.begin()
         while at < blockEnd {

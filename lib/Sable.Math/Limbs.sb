@@ -218,7 +218,9 @@ fn shiftLimbsRight(_ a: U64[:], _ bits: Int) -> U64[>..] {
 // ---- Multiplication ----------------------------------------------------------
 
 /// a * b, in a.count + b.count limbs, by whichever algorithm suits their
-/// lengths.
+/// lengths. Past the schoolbook's, in one run of limbs (`mulAt`): the
+/// product, the factors and all the scratch the products under it need,
+/// sized at once.
 fn mulLimbs(_ a: U64[:], _ b: U64[:]) -> U64[>..] {
     if a.count < b.count {
         return mulLimbs(b, a)
@@ -230,15 +232,18 @@ fn mulLimbs(_ a: U64[:], _ b: U64[:]) -> U64[>..] {
         return schoolbookMul(a, b)
     }
 
-    if 2 * m <= n {
-        return unbalancedMul(a, b)
+    if 2 * m > n && m >= TOOM3_THRESHOLD {
+        return toom3Mul(a, b)
     }
 
-    if m < TOOM3_THRESHOLD {
-        return karatsubaMul(a, b)
-    }
-
-    return toom3Mul(a, b)
+    var work: U64[>..] = []
+    work.reserveCapacity(2 * (n + m) + mulScratch(n, m))
+    work.append(repeating: 0, count: n + m)
+    work.append(contentsOf: a)
+    work.append(contentsOf: b)
+    work.append(repeating: 0, count: mulScratch(n, m))
+    mulAt(&work, 0, n + m, n, 2 * n + m, m, 2 * (n + m))
+    return work.slice(from: 0, to: n + m).toArray()
 }
 
 /// a * b, a limb of b at a time: O(n·m).
@@ -254,7 +259,7 @@ fn schoolbookMul(_ a: U64[:], _ b: U64[:]) -> U64[>..] {
             var i = 0
             var k = j
             while i < n {
-                let t = U128(a[i]) &* factor &+ U128(product[k]) &+ U128(carry)
+                let t = U128(a[i]) &* U128(factor) &+ U128(product[k]) &+ U128(carry)
                 product[k] = t unchecked as U64
                 carry = (t >> 64) unchecked as U64
                 i = i + 1
@@ -270,48 +275,201 @@ fn schoolbookMul(_ a: U64[:], _ b: U64[:]) -> U64[>..] {
     return product
 }
 
-/// a * b for a b at most half as long as a: a cut into pieces as long as b,
-/// each multiplied by it as an equal, and the products added in place.
-fn unbalancedMul(_ a: U64[:], _ b: U64[:]) -> U64[>..] {
-    let n = a.count
-    let m = b.count
-    var product = zeroLimbs(n + m)
-    var start = 0
-    while start < n {
-        let end = start + m < n ? start + m : n
-        let piece = mulLimbs(a.slice(from: start, to: end), b)
-        addInto(&product, start, piece)
-        start = end
+/// How many limbs of scratch `mulAt` needs for factors of n and m limbs: as
+/// it cuts them, so none is trimmed on the way down.
+fn mulScratch(_ n: Int, _ m: Int) -> Int {
+    if n < m {
+        return mulScratch(m, n)
     }
 
-    return product
+    if m < KARATSUBA_THRESHOLD {
+        return 0
+    }
+
+    if 2 * m <= n {
+        // A piece's product, and what that needs; the last piece may be
+        // shorter.
+        let last = n % m
+        let most = mulScratch(m, m)
+        let lastNeeds = last == 0 ? 0 : mulScratch(last, m)
+        return 2 * m + (most > lastNeeds ? most : lastNeeds)
+    }
+
+    if m < TOOM3_THRESHOLD {
+        // The two sums and their product, and what the largest of the three
+        // products needs.
+        let k = (n + 1) / 2
+        var most = mulScratch(k, k)
+        let high = mulScratch(n - k, m - k)
+        most = most > high ? most : high
+        let middle = mulScratch(k + 1, k + 1)
+        most = most > middle ? most : middle
+        return 4 * k + 4 + most
+    }
+
+    return 0
 }
 
-/// a * b, b more than half as long as a, by Karatsuba: with a and b cut in
-/// two at k limbs, three products of half the length rather than four.
-fn karatsubaMul(_ a: U64[:], _ b: U64[:]) -> U64[>..] {
-    let n = a.count
-    let m = b.count
+/// work[r..<r + n + m] = work[a..<a + n] · work[b..<b + m], the product apart
+/// from both factors and from the scratch, which is from s on and as long
+/// as mulScratch says.
+fn mulAt(_ work: inout U64[>..], _ r: Int, _ a: Int, _ n: Int, _ b: Int, _ m: Int, _ s: Int) {
+    if n < m {
+        mulAt(&work, r, b, m, a, n, s)
+        return
+    }
+
+    if m < KARATSUBA_THRESHOLD {
+        schoolbookAt(&work, r, a, n, b, m)
+        return
+    }
+
+    if 2 * m <= n {
+        unbalancedAt(&work, r, a, n, b, m, s)
+        return
+    }
+
+    if m < TOOM3_THRESHOLD {
+        karatsubaAt(&work, r, a, n, b, m, s)
+        return
+    }
+
+    let product = toom3Mul(work.slice(from: a, to: a + n), work.slice(from: b, to: b + m))
+    var i = 0
+    while i < n + m {
+        work[r + i] = product[i]
+        i = i + 1
+    }
+}
+
+/// mulAt's product a limb of b at a time.
+fn schoolbookAt(_ work: inout U64[>..], _ r: Int, _ a: Int, _ n: Int, _ b: Int, _ m: Int) {
+    var i = 0
+    while i < n + m {
+        work[r + i] = 0
+        i = i + 1
+    }
+
+    var j = 0
+    while j < m {
+        let factor = U128(work[b + j])
+        if factor != 0 {
+            var carry: U64 = 0
+            i = 0
+            var k = r + j
+            while i < n {
+                let t = U128(work[a + i]) &* factor &+ U128(work[k]) &+ U128(carry)
+                work[k] = t unchecked as U64
+                carry = (t >> 64) unchecked as U64
+                i = i + 1
+                k = k + 1
+            }
+
+            work[k] = carry
+        }
+
+        j = j + 1
+    }
+}
+
+/// mulAt's product for a b at most half as long as a: a cut into pieces as
+/// long as b, each multiplied by it as an equal into the scratch, and added
+/// in.
+fn unbalancedAt(_ work: inout U64[>..], _ r: Int, _ a: Int, _ n: Int, _ b: Int, _ m: Int, _ s: Int) {
+    var i = 0
+    while i < n + m {
+        work[r + i] = 0
+        i = i + 1
+    }
+
+    var start = 0
+    while start < n {
+        let count = n - start < m ? n - start : m
+        mulAt(&work, s, a + start, count, b, m, s + 2 * m)
+        addAt(&work, r + start, s, count + m)
+        start = start + count
+    }
+}
+
+/// mulAt's product for a b more than half as long as a, by Karatsuba: with
+/// a and b cut in two at k limbs, three products of half the length rather
+/// than four, the low and high ones made in the product's own limbs.
+fn karatsubaAt(_ work: inout U64[>..], _ r: Int, _ a: Int, _ n: Int, _ b: Int, _ m: Int, _ s: Int) {
     let k = (n + 1) / 2
-    let a0 = a.slice(from: 0, to: k)
-    let a1 = a.slice(from: k, to: n)
-    let b0 = b.slice(from: 0, to: k)
-    let b1 = b.slice(from: k, to: m)
-
-    let low = mulLimbs(trimmed(a0), trimmed(b0))
-    let high = mulLimbs(trimmed(a1), trimmed(b1))
-    let aSum = addLimbs(a0, a1)
-    let bSum = addLimbs(b0, b1)
+    let aSum = s
+    let bSum = s + k + 1
+    let middle = s + 2 * k + 2
+    let next = s + 4 * k + 4
+    mulAt(&work, r, a, k, b, k, next)
+    mulAt(&work, r + 2 * k, a + k, n - k, b + k, m - k, next)
+    sumAt(&work, aSum, a, k, a + k, n - k)
+    sumAt(&work, bSum, b, k, b + k, m - k)
     // (a0 + a1)(b0 + b1) - a0·b0 - a1·b1 = a0·b1 + a1·b0.
-    var middle = mulLimbs(trimmed(aSum), trimmed(bSum))
-    subtractFrom(&middle, 0, low)
-    subtractFrom(&middle, 0, high)
+    mulAt(&work, middle, aSum, k + 1, bSum, k + 1, next)
+    subtractAt(&work, middle, 2 * k + 2, r, 2 * k)
+    subtractAt(&work, middle, 2 * k + 2, r + 2 * k, n + m - 2 * k)
+    addAt(&work, r + k, middle, 2 * k + 2)
+}
 
-    var product = zeroLimbs(n + m)
-    addInto(&product, 0, low)
-    addInto(&product, 2 * k, high)
-    addInto(&product, k, middle)
-    return product
+/// work[r..<r + count + 1] = work[x..<x + count] + work[y..<y + yCount],
+/// yCount no more than count.
+fn sumAt(_ work: inout U64[>..], _ r: Int, _ x: Int, _ count: Int, _ y: Int, _ yCount: Int) {
+    var carry: U64 = 0
+    var i = 0
+    while i < count {
+        let t = U128(work[x + i]) &+ U128(i < yCount ? work[y + i] : 0) &+ U128(carry)
+        work[r + i] = t unchecked as U64
+        carry = (t >> 64) unchecked as U64
+        i = i + 1
+    }
+
+    work[r + count] = carry
+}
+
+/// Adds work[x..<x + count] into the limbs from r on, carrying as far as it
+/// goes; its zero limbs at the top are not added. The sum must fit.
+fn addAt(_ work: inout U64[>..], _ r: Int, _ x: Int, _ count: Int) {
+    var n = count
+    while n > 0 && work[x + n - 1] == 0 {
+        n = n - 1
+    }
+
+    var carry: U64 = 0
+    var i = 0
+    while i < n {
+        let t = U128(work[r + i]) &+ U128(work[x + i]) &+ U128(carry)
+        work[r + i] = t unchecked as U64
+        carry = (t >> 64) unchecked as U64
+        i = i + 1
+    }
+
+    var k = r + n
+    while carry != 0 {
+        let t = U128(work[k]) &+ U128(carry)
+        work[k] = t unchecked as U64
+        carry = (t >> 64) unchecked as U64
+        k = k + 1
+    }
+}
+
+/// Takes work[x..<x + xCount] from the count limbs from r on, borrowing as
+/// far as it goes. The difference must not be negative.
+fn subtractAt(_ work: inout U64[>..], _ r: Int, _ count: Int, _ x: Int, _ xCount: Int) {
+    var borrow: U64 = 0
+    var i = 0
+    while i < xCount {
+        let t = U128(work[r + i]) &- U128(work[x + i]) &- U128(borrow)
+        work[r + i] = t unchecked as U64
+        borrow = (t >> 127) unchecked as U64
+        i = i + 1
+    }
+
+    while borrow != 0 && i < count {
+        let t = U128(work[r + i]) &- U128(borrow)
+        work[r + i] = t unchecked as U64
+        borrow = (t >> 127) unchecked as U64
+        i = i + 1
+    }
 }
 
 /// a * b, b more than half as long as a, by Toom-3: with each cut in three

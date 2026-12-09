@@ -293,8 +293,18 @@ extension FunctionEmitter {
     /// The layout of a headerless array lent to a function: a header, of which that function reads the count and the elements' address, and the elements.
     fn lentArrayType(_ literal: BuiltinInst) -> String => "{ %SableArrayHeader, [\(frameCapacity(literal)) x \(LlvmEmitter.type((literal.type as! ArrayType).element))] }"
 
-    /// The elements a headerless array has room for: its own, and one for each append to it.
-    fn frameCapacity(_ literal: BuiltinInst) -> Int => literal.operands.count + (frameArrays.appended[literal] ?? 0)
+    /// The elements a headerless array has room for: its own, and one for
+    /// each append to it; for one that grows, as many more as
+    /// StackHeaders.grownRoom bytes hold, which a loop of a few appends
+    /// fills with no allocation.
+    fn frameCapacity(_ literal: BuiltinInst) -> Int {
+        if frameArrays.grown.contains(literal) {
+            let size = LlvmEmitter.size((literal.type as! ArrayType).element)
+            return literal.operands.count + (size > 0 ? StackHeaders.grownRoom / size : 0)
+        }
+
+        return literal.operands.count + (frameArrays.appended[literal] ?? 0)
+    }
 
     /// The layout of a headerless array appended to: its count, and its
     /// elements with room for as many more as it is appended to.
@@ -304,6 +314,15 @@ extension FunctionEmitter {
     /// it points: past its header, for one lent, or its count, for one
     /// appended to.
     fn frameElements(_ literal: BuiltinInst, _ array: String) -> String {
+        // One that grows: where its header says, in the frame or moved out.
+        if frameArrays.grown.contains(literal) {
+            let field = fresh()
+            let elements = fresh()
+            line("\(field) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 3")
+            line("\(elements) = load ptr, ptr \(field), !tbaa \(LlvmEmitter.tbaaHeader)")
+            return elements
+        }
+
         var layout: String
         if frameArrays.lent.contains(literal) {
             layout = lentArrayType(literal)
@@ -320,7 +339,7 @@ extension FunctionEmitter {
 
     /// The count of a headerless array: the literal's, or for one appended to, what it holds.
     fn frameCount(_ literal: BuiltinInst, _ array: String) -> String {
-        if frameArrays.appended[literal] == none {
+        if frameArrays.appended[literal] == none && !frameArrays.grown.contains(literal) {
             return "\(literal.operands.count)"
         }
 
@@ -361,9 +380,12 @@ extension FunctionEmitter {
     }
 
     /// The elements of a headerless array released, each where it is.
-    fn destroyFrameArray(_ literal: BuiltinInst, _ array: String, _ mayBeNull: Bool) {
+    /// 'emptied': one that grows, emptied to be appended to again, is made
+    /// as it was made, empty: its count 0, its elements in its room.
+    fn destroyFrameArray(_ literal: BuiltinInst, _ array: String, _ mayBeNull: Bool, emptied: Bool = false) {
         let element = (literal.type as! ArrayType).element
-        if element.isTrivial {
+        let grows = frameArrays.grown.contains(literal)
+        if element.isTrivial && !grows {
             return
         }
 
@@ -377,7 +399,9 @@ extension FunctionEmitter {
         }
 
         let elements = frameElements(literal, array)
-        if frameArrays.appended[literal] != none {
+        if element.isTrivial {
+            // Nothing to release, only a buffer to free.
+        } else if frameArrays.appended[literal] != none || grows {
             // As many as it holds: a loop over them.
             let count = frameCount(literal, array)
             let entry = currentLabel
@@ -412,6 +436,32 @@ extension FunctionEmitter {
                 line("\(at) = \(elementAt(element, elements, "\(i)"))")
                 line("\(value) = load \(LlvmEmitter.type(element)), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
                 own(false, element, value)
+            }
+        }
+
+        // Its elements moved out of the frame: their buffer freed.
+        if grows {
+            let room = fresh()
+            let moved = fresh()
+            let free = newLabel("arrayfree")
+            let freed = newLabel("arrayfreed")
+            line("\(room) = getelementptr inbounds \(lentArrayType(literal)), ptr \(array), i32 0, i32 1")
+            line("\(moved) = icmp ne ptr \(elements), \(room)")
+            line("br i1 \(moved), label %\(free), label %\(freed)")
+            continueAt(free)
+            line("call void @sable_frame_array_free(ptr \(array), i64 \(LlvmEmitter.size(element)))")
+            line("br label %\(freed)")
+            continueAt(freed)
+            if emptied {
+                let countField = fresh()
+                let capacityField = fresh()
+                let elementsField = fresh()
+                line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 1")
+                line("store i64 0, ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
+                line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 2")
+                line("store i64 \(frameCapacity(literal)), ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)")
+                line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 3")
+                line("store ptr \(room), ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
             }
         }
 

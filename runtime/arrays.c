@@ -697,6 +697,29 @@ SABLE_SLOW void *sable_array_append_slot(SableArray **slot, const SableMetadata 
     return array->elements + array->count++ * type->element_size;
 }
 
+// A frame array with no header (StackHeaders.findArrays: one appended to in
+// a loop) whose elements fill the room it was made with: they move to a
+// buffer of their own, or that buffer grows, by the rule any append grows an
+// array by. 'room' is where they start in the frame, which is never freed.
+SABLE_SLOW void sable_frame_array_grow(SableArray *array, int64_t element_size, const char *room) {
+    int64_t old = array->capacity * element_size;
+    int64_t capacity = array->capacity < 4 ? growth_least(element_size) : array->capacity * 2;
+    if (array->elements == room) {
+        char *grown = buffer_alloc(capacity * element_size);
+        memcpy(grown, array->elements, (size_t)(array->count * element_size));
+        array->elements = grown;
+    } else {
+        array->elements = buffer_resize(array->elements, old, capacity * element_size);
+    }
+
+    array->capacity = capacity;
+}
+
+// The buffer such an array's elements moved to, freed as it is destroyed.
+void sable_frame_array_free(SableArray *array, int64_t element_size) {
+    buffer_free(array->elements, array->capacity * element_size);
+}
+
 SABLE_SLOW void *sable_array_mutable_element(SableArray **slot, const SableMetadata *type, int64_t index) {
     if (*slot == NULL || index < 0 || index >= (*slot)->count) {
         trap_here("array index out of range");

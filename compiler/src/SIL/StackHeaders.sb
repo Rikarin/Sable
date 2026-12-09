@@ -322,18 +322,19 @@ public struct StackHeaders {
             }
 
             // Appended to: its count is run-time state, kept before its
-            // elements (in the header a callee reads, for one lent). One that
-            // would grow past what the frame gives it keeps the runtime's.
-            if flow.appends > StackHeaders.mostAppends {
-                continue
-            }
-
+            // elements (in the header a callee reads, for one lent). One
+            // appended to in a loop, or more times than the frame gives room
+            // for, grows: laid out as one lent, its elements' address in the
+            // header too, which a growth moves to the heap.
+            let grows = flow.grows || flow.appends > StackHeaders.mostAppends
             _ = result.arrays.insert(literal)
-            if flow.lent {
+            if flow.lent || grows {
                 _ = result.lent.insert(literal)
             }
 
-            if flow.appends > 0 {
+            if grows {
+                _ = result.grown.insert(literal)
+            } else if flow.appends > 0 {
                 result.appended[literal] = flow.appends
             }
 
@@ -351,6 +352,10 @@ public struct StackHeaders {
 
     /// The most appends a headerless array is given room for in the frame.
     static let mostAppends: Int = 16
+
+    /// The bytes a headerless array appended to in a loop has in the frame
+    /// for its appends before its elements move to the heap.
+    public static let grownRoom: Int = 128
 
     /// An array whose elements are held in registers: one that may be its elements alone.
     static fn inRegisters(_ type: SilType) -> Bool {
@@ -413,6 +418,10 @@ public struct StackHeaders {
                     // Appended to, outside any loop: counted, so that the
                     // array is given room for them and grows where it is.
                     flow.appends += 1
+                } else if let append = user as? BuiltinInst, append.name == "array_append", !parameter && first(append, slot) {
+                    // Appended to in a loop: it grows, its elements moved
+                    // out of the frame when they outgrow the room there.
+                    flow.grows = true
                 } else if let change = user as? BuiltinInst, change.name == "array_set" || change.name == "array_set_unique" || change.name == "array_element_addr" || change.name == "array_element_addr_unique" || change.name == "array_make_unique",
                     !parameter && first(change, slot) {
                     // Written or addressed in place: the only reference, its elements where they were made.
@@ -892,6 +901,9 @@ final class StackHeadersFlow {
     /// Its flags word may be looked at, to see whether it is shared (share_into).
     var looks: Bool = false
 
+    /// An array appended to in a loop: how many times is not known.
+    var grows: Bool = false
+
     /// The appends to a slot holding the array, none in a loop: how many
     /// elements past its own it may come to hold.
     var appends: Int = 0
@@ -973,6 +985,12 @@ public final class HeaderlessArrays {
     /// laid out as their count and room for their elements and as many
     /// more, the count read and written there.
     public var appended: Dictionary<BuiltinInst, Int> = [:]
+
+    /// Those appended to in a loop, or more often than the frame has room
+    /// for: laid out as those lent, the header's elements' address read for
+    /// each element, as the elements move to the heap when they outgrow the
+    /// room they were made with (sable_frame_array_grow).
+    public var grown: Set<BuiltinInst> = Set<BuiltinInst>()
 
     /// The values that are such an array, and the slots that hold one.
     public var holders: Dictionary<SilValue, BuiltinInst> = [:]

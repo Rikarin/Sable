@@ -3661,8 +3661,9 @@ across units (a unit assumes the worst, and the program is compiled whole
 when that rejects it); lowering units in parallel; packages built once
 for several binaries or members (the entry unit depends on every unit,
 and each binary's units are keyed by the program it is in); a `.dSYM` for
-separately compiled builds (lldb reads DWARF from the cached objects
-through the debug map; `sable clean` removes them); `sable test` and
+separately compiled builds (lldb reads DWARF through the debug map from
+the objects, which the link keeps in `.<program>.objects` beside the
+program; `sable clean` removes them); `sable test` and
 `sable bench` still compile whole.
 
 ### Source generators, as implemented

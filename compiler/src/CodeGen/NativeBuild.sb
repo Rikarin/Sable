@@ -460,18 +460,6 @@ public struct NativeBuild {
 
         leading.append(contentsOf: linkKind)
 
-        // Apple's linker deletes the object link-time optimisation makes,
-        // and dsymutil, run next, reads the debug information from it: keep
-        // it until the build is done.
-        if options.debugInfo && lto.count > 0 && target.family == .MacOS {
-            let kept = Path.join(directory, "lto")
-            if options.lto == .Thin {
-                _ = try? Directory.create(kept, recursive: true)
-            }
-
-            leading.append("-Wl,-object_path_lto," + kept)
-        }
-
         var inputs: String[>..] = []
         for name in names {
             inputs.append(Path.join(directory, name.object))
@@ -488,8 +476,21 @@ public struct NativeBuild {
 
         inputs.append(runtime.archive)
         let fixed = leading
-        let linked = NativeBuild.linkIn(inputs, outputPath, renames: NativeBuild.renamesInputs(options), { names, output, _ in
+        let keeps = NativeBuild.keepsInputs(options)
+        let linked = NativeBuild.linkIn(inputs, outputPath, keeps: keeps, { names, output, _ in
             var arguments = fixed
+            // Apple's linker deletes the object link-time optimisation
+            // makes, and the debug map names it for dsymutil, run next, to
+            // read the debug information from: kept with the other inputs.
+            if keeps && lto.count > 0 {
+                let kept = Path.join(NativeBuild.keptInputs(outputPath), "lto")
+                if options.lto == .Thin {
+                    _ = try? Directory.create(kept, recursive: true)
+                }
+
+                arguments.append("-Wl,-object_path_lto," + kept)
+            }
+
             arguments.append(contentsOf: names)
             arguments.append(contentsOf: ["-o", output])
             arguments.append(contentsOf: NativeBuild.linkFlags(options, target.family))
@@ -1972,11 +1973,18 @@ public struct NativeBuild {
     /// the paths it was given (a compilation's directory and file, a
     /// member's name, a module's) is then the same wherever the build is
     /// (#686).
-    static fn run(_ program: String, _ arguments: String[>..], in directory: String) -> (Int, String)? {
+    /// 'environment': variables it is given besides this process's.
+    static fn run(_ program: String, _ arguments: String[>..], in directory: String, environment: (String, String)[>..] = []) -> (Int, String)? {
         NativeBuild.logCommand(program, arguments, in: directory)
+        var command = Command(program).arguments(arguments).workingDirectory(directory)
+        for (name, value) in environment {
+            command = command.environment(name, value)
+        }
+
+        let started = command
         do {
             let done = try Thread.blockOn {
-                try await Command(program).arguments(arguments).workingDirectory(directory).output()
+                try await started.output()
             }
 
             return (done.status.code ?? -1, done.output + done.errors)
@@ -2000,12 +2008,21 @@ public struct NativeBuild {
     /// named by its file where it has no name of its own, so it keeps it.)
     static var renamedInputs: String[>..] => ["o", "obj", "a", "lib", "ll", "bc"]
 
-    /// Whether a link for 'options' may take its objects under other names
-    /// ('linkIn'): not a macOS one with debug information, which Apple's
-    /// linker leaves in the objects, named by their paths in the program's
-    /// debug map for dsymutil and lldb to read from them.
-    static fn renamesInputs(_ options: NativeOptions) -> Bool {
-        return !(options.debugInfo && options.targetOrHost.family == .MacOS)
+    /// Whether a link for 'options' keeps its inputs where the program
+    /// names them ('linkIn'): a macOS one with debug information, which
+    /// Apple's linker leaves in the objects, named by their paths in the
+    /// program's debug map for dsymutil and lldb to read from them.
+    static fn keepsInputs(_ options: NativeOptions) -> Bool {
+        return options.debugInfo && options.targetOrHost.family == .MacOS
+    }
+
+    /// Where a link that keeps its inputs ('keepsInputs') keeps them for
+    /// 'outputPath': '.<name>.objects' beside it. The program's debug map
+    /// names them there, at the same paths whichever compiler or cache
+    /// made them (#686).
+    static fn keptInputs(_ outputPath: String) -> String {
+        let output = NativeBuild.fullPath(outputPath)
+        return Path.join(Path.directory(output), ".\(Path.fileName(output)).objects")
     }
 
     /// 'path' as a link in 'directory' ('linkIn') is given it: from there
@@ -2029,11 +2046,15 @@ public struct NativeBuild {
     /// '.dSYM' beside it — is moved beside 'outputPath' once it succeeded:
     /// the program is written whole or not at all.
     ///
-    /// 'renames': false gives the link each input's own path
-    /// ('renamesInputs'). 'arguments' makes clang's arguments of the
-    /// inputs' names, the output's and the directory's ('relativeTo'). 'linked' is given the program where
-    /// it was linked, before it is moved. None when clang cannot be started.
-    static fn linkIn(_ inputs: String[>..], _ outputPath: String, renames: Bool, _ arguments: (String[>..], String, String) -> String[>..], linked: ((String) -> Void)? = none) -> (Int, String)? {
+    /// 'keeps' ('keepsInputs'): each input is put, under the same name, in
+    /// 'keptInputs' rather than in the directory, where it stays after the
+    /// link, and given by that path, which a macOS program's debug map
+    /// names; and the link runs with 'ZERO_AR_DATE', which writes no time
+    /// of the objects in the debug map. 'arguments' makes clang's
+    /// arguments of the inputs' names, the output's and the directory's
+    /// ('relativeTo'). 'linked' is given the program where it was linked,
+    /// before it is moved. None when clang cannot be started.
+    static fn linkIn(_ inputs: String[>..], _ outputPath: String, keeps: Bool, _ arguments: (String[>..], String, String) -> String[>..], linked: ((String) -> Void)? = none) -> (Int, String)? {
         let output = NativeBuild.fullPath(outputPath)
         let beside = Path.directory(output)
         // '-o dir/program' makes 'dir', as the program is moved into it.
@@ -2060,18 +2081,23 @@ public struct NativeBuild {
         }
 
         let root = "\(directory.path)"
+        let kept = NativeBuild.keptInputs(output)
+        if keeps {
+            _ = try? Directory.remove(kept, recursive: true)
+        }
+
         var names: String[>..] = []
         for (i, input) in inputs.enumerated() {
             let ext = Path.extension(input) ?? ""
-            if !renames || !NativeBuild.renamedInputs.contains(ext.lowercased()) {
+            if !NativeBuild.renamedInputs.contains(ext.lowercased()) {
                 names.append(NativeBuild.fullPath(input))
                 continue
             }
 
-            let name = "in/\(i).\(ext)"
+            let name = keeps ? Path.join(kept, "\(i).\(ext)") : "in/\(i).\(ext)"
             do {
-                try Directory.create(Path.join(root, "in"), recursive: true)
-                try NativeBuild.place(input, Path.join(root, name))
+                try Directory.create(keeps ? kept : Path.join(root, "in"), recursive: true)
+                try NativeBuild.place(input, keeps ? name : Path.join(root, name))
             } catch {
                 return (-1, "could not gather '\(input)' to link it: \(error)")
             }
@@ -2080,7 +2106,8 @@ public struct NativeBuild {
         }
 
         let name = Path.fileName(output)
-        guard let (exitCode, said) = NativeBuild.run(NativeBuild.compilerPath, arguments(names, name, root), in: root) else {
+        let environment: (String, String)[>..] = keeps ? [("ZERO_AR_DATE", "1")] : []
+        guard let (exitCode, said) = NativeBuild.run(NativeBuild.compilerPath, arguments(names, name, root), in: root, environment: environment) else {
             return none
         }
 

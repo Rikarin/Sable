@@ -1167,7 +1167,7 @@ against Microsoft's C runtime and the Windows SDK (#397). MinGW
 (`x86_64-w64-mingw32`) is not a target: the runtime's Win32 layer, the
 C runtime it links (`-fms-runtime-lib=dll`, the system's Universal C
 Runtime), a trap's backtrace from the PDB and the link's flags
-(`/STACK`, `/DEBUG`, `/OPT:REF`) are MSVC's, so a program cross-built is
+(`/STACK`, `/DEBUG`, `/OPT:REF`, `/OPT:NOICF`) are MSVC's, so a program cross-built is
 the one a build on Windows makes, and there is one Windows target to test.
 
 *The sysroot* is Microsoft's CRT and SDK laid out as clang's `/winsysroot`
@@ -1875,8 +1875,9 @@ program is linked with `-dead_strip`; on Linux and Windows every unit and
 the runtime are compiled with a section per function and datum
 (`-ffunction-sections -fdata-sections`) and linked with `--gc-sections` (but
 not a debug build, whose debug information GNU ld would leave at address 0) and
-`/OPT:REF` (not `/OPT:ICF`, which could fold two types' metadata or witness
-tables into one address); wasm-ld leaves out what nothing reaches unasked.
+`/OPT:REF /OPT:NOICF` (not ICF, which could fold two types' metadata or
+witness tables into one address, and two functions of the same code into
+one, and which `/OPT:REF` alone turns on); wasm-ld leaves out what nothing reaches unasked.
 What the units' constructors register (witness tables, describers, error
 erasers) stays, as `.init_array` and `.CRT$XCU` are roots, and so does the
 debugger's table of types (`llvm.used`, `SHF_GNU_RETAIN`). Linux programs

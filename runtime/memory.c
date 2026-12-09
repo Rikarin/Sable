@@ -696,6 +696,20 @@ void sable_object_unmade(void *pointer) {
     flags_set(pointer, SABLE_UNMADE);
 }
 
+// An object made in the frame whose fields were taken into one on the
+// heap, where it escaped on a path that does not return (#638): gone, with
+// neither its deinit nor its fields' releases, which are the new object's
+// now. Whatever else still refers to it is never used again.
+void sable_object_moved_out(void *pointer) {
+    SableObject *object = pointer;
+    if (object == NULL || !(object_flags(object) & SABLE_STACK) || object->type == &sable_frame_block_metadata) {
+        return;
+    }
+
+    object->strong = 0;
+    object_gone(object);
+}
+
 // The end of a deinited object there is more to than giving its block back.
 __attribute__((noinline)) static void release_rest(SableObject *object) {
     // Unowned references hold the memory, not the object, until they go;

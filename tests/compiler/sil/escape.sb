@@ -313,3 +313,100 @@ fn main() {
 //@ env: SABLE_PROMOTE_TRACE=1
 //@ view: grep not.promoted
 // SABLE_PROMOTE_TRACE names each allocation left on the heap and why.
+//=== cold-escape
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//@ check: clean
+// #638: an object that escapes only where no path returns is made in the
+// frame, and moved to the heap where it escapes.
+// - M.thrown's Note, thrown in an error only when n < 0, is '[stack]', and
+//   moved out before the error is made: the caught error's note is whole.
+// - M.trapped's, kept in a global just before a trap, is '[stack]' too,
+//   moved out before the optional that holds it is made.
+// - M.usedAfter's is not: it is read after it is kept, on the way to the
+//   trap, and a move would leave that read the frame's.
+// - M.returned's escapes where the function returns: on the heap.
+// thrown and trapped run on the path that returns; the error is caught.
+module M
+
+@immutable
+final class Note {
+    let code: Int
+    let text: String
+    init(_ code: Int, _ text: String) {
+        self.code = code
+        self.text = text
+    }
+    deinit {
+        print("free \(code)")
+    }
+}
+
+struct Failure: Error {
+    let note: Note
+}
+
+var kept: Note? = none
+
+@inline(never) fn thrown(_ n: Int) throws(Failure) -> Int {
+    let note = Note(n, "n = \(n)")
+    if n < 0 {
+        throw Failure(note: note)
+    }
+    return note.code * 2 + note.text.utf8.count
+}
+
+@inline(never) fn trapped(_ n: Int) -> Int {
+    let note = Note(n, "trapped")
+    if n > 1000 {
+        kept = note
+        fatalError("too big: \(n)")
+    }
+    return note.code + note.text.utf8.count
+}
+
+@inline(never) fn usedAfter(_ n: Int) -> Int {
+    let note = Note(n, "used after")
+    if n > 1000 {
+        kept = note
+        fatalError("too big: \(note.code)")
+    }
+    return note.code
+}
+
+@inline(never) fn returned(_ n: Int) -> Note {
+    let note = Note(n, "returned")
+    if n > 1000 {
+        fatalError("too big")
+    }
+    return note
+}
+
+fn main() {
+    var total = 0
+    for i in -1..<3 {
+        do {
+            total += try thrown(i)
+        } catch {
+            print("caught \(error.note.code) \(error.note.text)")
+        }
+        total += trapped(i) + usedAfter(i) + returned(i).code
+    }
+    print(total)
+}
+//=== cold-escape-sil
+//@ source: cold-escape
+//@ run: dump sil -O
+//@ view: grep ^sil @M\.|alloc_ref|"object_moved_out"
+//@ check: clean
+//=== cold-escape-counted
+//@ source: cold-escape
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== cold-escape-trace
+//@ source: cold-escape
+//@ run: dump sil -O
+//@ env: SABLE_PROMOTE_TRACE=1
+//@ view: grep not.promoted

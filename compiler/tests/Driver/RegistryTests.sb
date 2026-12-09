@@ -1,0 +1,204 @@
+module Main
+
+// The registry's archives, index and signatures (Driver/Packages/Registry.sb),
+// by its API on a registry in a directory of the test's own: the items of
+// v0.9.3's tests/Sable.CodeGen.Tests/RegistryTests.cs that hold no build.
+// Those that publish, resolve, lock, vendor and build through a package's
+// commands are tests/compiler/packages/registry-tests.sb's steps, each
+// with a home of its own. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.Collections
+import Sable.Crypto
+import Sable.IO
+import Sable.Testing
+
+/// What 'body' throws, as its message; "" when it throws nothing.
+fn registryErrorOf(_ body: () throws(PackageError) -> Void) -> String {
+    do {
+        try body()
+        return ""
+    } catch {
+        return error.message
+    }
+}
+
+/// A version of a package, unsigned, and its archive: one file.
+fn unsignedEntry(_ name: String, _ at: String, dependencies: IndexDependency[>..] = []) throws -> (entry: IndexEntry, archive: U8[>..]) {
+    let archive = try Registry.pack(["src/lib.sb": "module \(name)\n".utf8Bytes(), "sable.toml": "[package]\nname = \"\(name)\"\nversion = \"\(at)\"\n".utf8Bytes()])
+    let entry = IndexEntry(name: name, version: version(at), checksum: Registry.checksum(archive), dependencies: dependencies, features: [:], yanked: false)
+    return (entry: entry, archive: archive)
+}
+
+fn dependencyOn(_ name: String, _ requirement: String) -> IndexDependency =>
+    IndexDependency(name: name, requirement: requirement, kind: "normal", optional: false, defaultFeatures: true, features: [])
+
+/// A registry in a directory of its own, with one version of 'numbers'
+/// (depending on 'base' 1) published by 'key'.
+fn withPublishedRegistry(_ body: (Registry, EcdsaPrivateKey<P256>, IndexEntry) throws -> Void) throws {
+    try withTemporaryDirectory({ root in
+        let registry = Registry(Path.join(root, "registry"))
+        let key = EcdsaPrivateKey<P256>.generate()
+        let (unsigned, archive) = try unsignedEntry("numbers", "1.0.0", dependencies: [dependencyOn("base", "1")])
+        let published = try registry.publish(unsigned, archive, key)
+        try body(registry, key, published)
+    })
+}
+
+@test
+fn archivesAreDeterministic() throws {
+    let files: Dictionary<String, U8[>..]> = ["src/lib.sb": "module A\n".utf8Bytes(), "sable.toml": "[package]\n".utf8Bytes()]
+    var reversed: Dictionary<String, U8[>..]> = [:]
+    reversed["sable.toml"] = files["sable.toml"]
+    reversed["src/lib.sb"] = files["src/lib.sb"]
+    let first = try Registry.pack(files)
+    let second = try Registry.pack(reversed)
+    expect(first == second)
+    expect(Registry.checksum(first) == Registry.checksum(second))
+    var names: String[>..] = []
+    for (name, _) in try Registry.unpack(first) {
+        names.append(name)
+    }
+
+    names.sort(by: { a, b in InterfaceDump.ordinalLess(a, b) })
+    expect(names == ["sable.toml", "src/lib.sb"], "\(names)")
+}
+
+/// An index that names a key twice is damaged like any other: refused with
+/// a PackageError, not a trap from deep in the JSON reader. Found by the
+/// coverage-guided fuzzer.
+@test(arguments: ["{\"owners\":[\"a\"],\"owners\":[\"b\"],\"versions\":[]}", "{\"versions\":[{\"dependencies\":[],\"dependencies\":[]}]}"])
+fn anIndexWithAKeyTwiceIsDamaged(_ json: String) {
+    let refused = registryErrorOf({ () throws(PackageError) -> Void in
+        _ = try PackageIndex.parse("p", json)
+    })
+
+    expect(refused.contains("is damaged"), refused)
+}
+
+@test
+fn thePublishedIndexIsSignedAndDescribesThePackage() throws {
+    try withPublishedRegistry({ registry, key, _ in
+        let entry = require(try registry.entry("numbers", version("1.0.0")))
+        expect(entry.dependencies.count == 1 && entry.dependencies[0].name == "base" && entry.dependencies[0].requirement == "1")
+        expect(try registry.owners("numbers") == [Registry.publicKeyOf(key)])
+        expect(entry.publicKey == Registry.publicKeyOf(key))
+        try registry.verify(entry)
+    })
+
+    // The key a publisher signs with is made once, private to its owner.
+    try withTemporaryDirectory({ root in
+        let path = Path.join(root, "key.pem")
+        let made = try Registry.loadOrCreateKey(path)
+        expect(try File.read(path).contains("BEGIN PRIVATE KEY"))
+        expect(Registry.publicKeyOf(try Registry.loadOrCreateKey(path)) == Registry.publicKeyOf(made))
+    })
+}
+
+@test
+fn aPublishedVersionNeverChanges() throws {
+    try withPublishedRegistry({ registry, key, _ in
+        let (again, archive) = try unsignedEntry("numbers", "1.0.0")
+        let refused = registryErrorOf({ () throws(PackageError) -> Void in
+            _ = try registry.publish(again, archive, key)
+        })
+
+        expect(refused.contains("already published"), refused)
+    })
+}
+
+@test
+fn onlyTheOwnersKeyMayPublishOrYank() throws {
+    try withPublishedRegistry({ registry, _, _ in
+        let stranger = EcdsaPrivateKey<P256>.generate()
+        let (theirs, archive) = try unsignedEntry("numbers", "1.0.1")
+        let publishing = registryErrorOf({ () throws(PackageError) -> Void in
+            _ = try registry.publish(theirs, archive, stranger)
+        })
+
+        expect(publishing.contains("owned by another key"), publishing)
+        let yanking = registryErrorOf({ () throws(PackageError) -> Void in
+            try registry.yank("numbers", version("1.0.0"), stranger, true)
+        })
+
+        expect(yanking.contains("only its owner may yank it"), yanking)
+    })
+}
+
+/// Yanking marks the version, and its owner can take it back; the version
+/// stays published (what a lock file then does with it is
+/// registry-tests.sb's).
+@test
+fn aYankedVersionStaysPublishedMarked() throws {
+    try withPublishedRegistry({ registry, key, _ in
+        try registry.yank("numbers", version("1.0.0"), key, true)
+        expect(require(try registry.entry("numbers", version("1.0.0"))).yanked)
+        try registry.yank("numbers", version("1.0.0"), key, false)
+        expect(!require(try registry.entry("numbers", version("1.0.0"))).yanked)
+    })
+}
+
+@test
+fn searchFindsAPackageByItsKeywords() {
+    expect(Registry.searchRank("numbers", none, "bignum", ["maths", "bignum"]) == 2)
+    expect(Registry.searchRank("numbers", none, "bignum", []) == none)
+}
+
+@test
+fn aTamperedArchiveIsRefused() throws {
+    try withPublishedRegistry({ registry, _, entry in
+        let blob = registry.blobPath(entry.checksum)
+        var bytes = try File.readBytes(blob)
+        bytes[600] ^= 0x20
+        try File.writeBytes(blob, bytes)
+        let refused = registryErrorOf({ () throws(PackageError) -> Void in
+            _ = try registry.download(entry)
+        })
+
+        expect(refused.contains("does not match its checksum"), refused)
+    })
+}
+
+/// The index with its one version replaced.
+fn rewriteIndex(_ registry: Registry, _ name: String, _ change: (IndexEntry) -> IndexEntry) throws {
+    var index = require(try registry.index(name))
+    index.versions[0] = change(index.versions[0])
+    try File.write(registry.indexPath(name), index.write())
+}
+
+@test
+fn aTamperedIndexEntryFailsItsSignature() throws {
+    try withPublishedRegistry({ registry, _, _ in
+        try rewriteIndex(registry, "numbers", { was in
+            var evil = IndexEntry(name: was.name, version: was.version, checksum: was.checksum, dependencies: [dependencyOn("evil", "1")], features: was.features, yanked: was.yanked)
+            evil.publicKey = was.publicKey
+            evil.signature = was.signature
+            return evil
+        })
+
+        let entry = require(try registry.entry("numbers", version("1.0.0")))
+        expect(entry.dependencies.count == 1 && entry.dependencies[0].name == "evil")
+        let refused = registryErrorOf({ () throws(PackageError) -> Void in
+            try registry.verify(entry)
+        })
+
+        expect(refused.contains("does not verify"), refused)
+    })
+}
+
+/// Re-signed, consistently, by someone else: still not the owner's.
+@test
+fn anEntrySignedByAnotherKeyIsRefused() throws {
+    try withPublishedRegistry({ registry, _, _ in
+        let other = EcdsaPrivateKey<P256>.generate()
+        try rewriteIndex(registry, "numbers", { was in Registry.sign(was, other) })
+        let entry = require(try registry.entry("numbers", version("1.0.0")))
+        expect(entry.publicKey == Registry.publicKeyOf(other))
+        let refused = registryErrorOf({ () throws(PackageError) -> Void in
+            _ = try registry.download(entry)
+        })
+
+        expect(refused.contains("not signed by the package's owner"), refused)
+    })
+}

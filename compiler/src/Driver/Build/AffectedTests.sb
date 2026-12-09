@@ -29,6 +29,14 @@ enum AffectedKind {
 
     /// An executable of a package, which its tests may run.
     Executable
+
+    /// A package's generators: the files under its 'generators/' but
+    /// 'generators/tests/' (docs/08 §8.1).
+    Generators
+
+    /// A generator snapshot case: a directory under a package's
+    /// 'generators/tests/' (docs/08 §8.8), which its generators run over.
+    GeneratorCase
 }
 
 /// Patterns (FileGlob, which may start with '../') relative to a directory,
@@ -49,8 +57,10 @@ struct PathPatterns {
 /// (relative to the root with '/'), a directory every file under which is
 /// the unit's (a program's, a module's of a package of many) or none, what
 /// it declares, imports and names, whether it declares '@test' functions or
-/// '@suite's, whether its doc comments hold '```sable' examples, and the
-/// files it reads as it runs ('[tests.data]').
+/// '@suite's, whether its doc comments hold '```sable' examples, the
+/// files it reads as it runs ('[tests.data]'), and the attributes it writes
+/// (for a package's generators, those they answer to, and whether one of
+/// them runs for the package with no declaration for it).
 final class AffectedUnit {
     let name: String
     let packageName: String
@@ -61,6 +71,8 @@ final class AffectedUnit {
     let hasTests: Bool
     let hasExamples: Bool
     let data: PathPatterns
+    var attributes: Set<String> = Set<String>()
+    var always: Bool = false
 
     init(_ name: String, _ packageName: String, _ kind: AffectedKind, _ files: String[>..], _ directory: String?, _ facts: UnitFacts, _ hasTests: Bool, _ hasExamples: Bool, _ data: PathPatterns) {
         self.name = name
@@ -77,13 +89,17 @@ final class AffectedUnit {
 
 /// What the selection is made from: every unit of the packages; each
 /// package's global inputs (its manifest, the lock file, the toolchain's
-/// pin, and its '[tests] inputs'); and each package's directory, relative
-/// to the root, under which a changed file that maps to nothing is
-/// unmapped.
+/// pin, and its '[tests] inputs'); each package's directory, relative to
+/// the root, under which a changed file that maps to nothing is unmapped;
+/// the packages each package depends on directly, whose generators run
+/// over it; and the files each package's manifest gives its generators
+/// ('generatorInputs').
 struct AffectedScope {
     let units: AffectedUnit[>..]
     let inputs: PathPatterns[>..]
     let packages: String[>..]
+    var dependencies: Dictionary<String, String[>..]> = [:]
+    var generatorInputs: (packageName: String, patterns: PathPatterns)[>..] = []
 }
 
 /// A file changed since the base, the systems it is built for (none: every
@@ -112,12 +128,12 @@ struct AffectedSelection {
     let unmapped: String[>..]
     let everything: String?
 
-    /// The selected units that are tests to run: test modules and programs,
-    /// and library modules declaring tests; with 'doc', those with doc
-    /// examples too.
+    /// The selected units that are tests to run: test modules, programs
+    /// and generator snapshot cases, and library modules declaring tests;
+    /// with 'doc', those with doc examples too.
     fn tests(_ doc: Bool) -> AffectedEntry[>..] {
         return units.filter { e in
-            e.unit.kind == .Tests || e.unit.kind == .Program || (e.unit.kind == .Library && (e.unit.hasTests || (doc && e.unit.hasExamples)))
+            e.unit.kind == .Tests || e.unit.kind == .Program || e.unit.kind == .GeneratorCase || (e.unit.kind == .Library && (e.unit.hasTests || (doc && e.unit.hasExamples)))
         }
     }
 }
@@ -156,6 +172,30 @@ struct AffectedTests {
             }
         }
 
+        // A package's generators, which no unit imports, reach its snapshot
+        // cases and the units that use them; a file a package gives its
+        // generators reaches its units that use one.
+        var generatorUsers: Dictionary<String, Int[>..]> = [:]
+        for g in 0..<units.count {
+            if units[g].kind != .Generators {
+                continue
+            }
+
+            for i in 0..<units.count {
+                if AffectedTests.uses(scope, units[i], units[g]) {
+                    dependents[g].append(i)
+                    if units[i].kind != .GeneratorCase {
+                        var list = generatorUsers[units[i].packageName] ?? []
+                        if !list.contains(i) {
+                            list.append(i)
+                        }
+
+                        generatorUsers[units[i].packageName] = list
+                    }
+                }
+            }
+        }
+
         var byFile: Dictionary<String, Int[>..]> = [:]
         for i in 0..<units.count {
             for file in units[i].files {
@@ -174,7 +214,7 @@ struct AffectedTests {
 
         var unmapped: String[>..] = []
         for change in changes {
-            let (touched, why) = AffectedTests.touched(scope, change, byFile)
+            let (touched, why) = AffectedTests.touched(scope, change, byFile, generatorUsers)
             guard let reached = touched else {
                 return AffectedTests.select(scope, changes, why)
             }
@@ -265,8 +305,10 @@ struct AffectedTests {
 
     /// The units a changed file belongs to; none, with why when it is under
     /// a package, for a file nothing claims; none at all ('touched' none),
-    /// with why, when it could be any unit's.
-    static fn touched(_ scope: AffectedScope, _ change: AffectedChange, _ files: Dictionary<String, Int[>..]>) -> (touched: Int[>..]?, why: String?) {
+    /// with why, when it could be any unit's. 'generatorUsers' are, by
+    /// package, its units that use a generator, which a file its manifest
+    /// gives its generators reaches.
+    static fn touched(_ scope: AffectedScope, _ change: AffectedChange, _ files: Dictionary<String, Int[>..]>, _ generatorUsers: Dictionary<String, Int[>..]> = [:]) -> (touched: Int[>..]?, why: String?) {
         let all = scope.units
         let path = change.path
         var found = Set<Int>()
@@ -282,6 +324,20 @@ struct AffectedTests {
 
             if under || all[i].data.matches(path) {
                 found.insert(i)
+            }
+        }
+
+        for (packageName, patterns) in scope.generatorInputs {
+            if patterns.matches(path) {
+                for unit in generatorUsers[packageName] ?? [] {
+                    found.insert(unit)
+                }
+
+                // Read by a generator, though none is used yet: no unit's,
+                // and not unmapped.
+                if found.isEmpty {
+                    return (touched: [], why: none)
+                }
             }
         }
 
@@ -352,10 +408,39 @@ struct AffectedTests {
         return list
     }
 
+    /// Whether 'unit' sees 'other' by importing or naming its module. A
+    /// package's generators and their snapshot cases are compiled apart
+    /// from the package (docs/08 §8.5, §8.8): they see none of it, and
+    /// nothing sees them; 'uses' says what they reach.
     static fn sees(_ unit: AffectedUnit, _ other: AffectedUnit) -> Bool {
+        if unit.kind == .Generators || unit.kind == .GeneratorCase || other.kind == .Generators || other.kind == .GeneratorCase {
+            return false
+        }
+
         return other.kind == .Library
             || (other.kind == .Tests && unit.kind == .Tests && other.packageName == unit.packageName)
             || (other.kind == .Program && unit.kind == .Program && other.directory == unit.directory)
+    }
+
+    /// Whether a package's generators reach 'unit': a snapshot case of the
+    /// package, or a library module, test module or executable of the
+    /// package or of one depending on it directly (docs/08 §8.2) that
+    /// writes an attribute they answer to; every one of those, for a
+    /// generator that runs with no declaration for it.
+    static fn uses(_ scope: AffectedScope, _ unit: AffectedUnit, _ generators: AffectedUnit) -> Bool {
+        if unit.kind == .GeneratorCase {
+            return unit.packageName == generators.packageName
+        }
+
+        if unit.kind != .Library && unit.kind != .Tests && unit.kind != .Executable {
+            return false
+        }
+
+        if unit.packageName != generators.packageName && !(scope.dependencies[unit.packageName] ?? []).contains(generators.packageName) {
+            return false
+        }
+
+        return generators.always || unit.attributes.contains(where: { generators.attributes.contains($0) })
     }
 
     static fn under(_ path: String, _ directory: String) -> Bool => directory.isEmpty || path.hasPrefix(directory + "/")
@@ -393,9 +478,9 @@ struct AffectedTests {
 
     /// A unit's facts and what it holds, from its files' text: the modules
     /// declared and imported, the dotted names written (any of which may
-    /// start with a module's), and whether it declares tests or has doc
-    /// examples.
-    static fn read(_ trees: (tree: SourceFile, text: String)[>..], _ modules: String[>..]) -> (facts: UnitFacts, hasTests: Bool, hasExamples: Bool) {
+    /// start with a module's), whether it declares tests or has doc
+    /// examples, and the attributes it writes.
+    static fn read(_ trees: (tree: SourceFile, text: String)[>..], _ modules: String[>..]) -> (facts: UnitFacts, hasTests: Bool, hasExamples: Bool, attributes: Set<String>) {
         var declared = Set<String>()
         for moduleName in modules {
             declared.insert(moduleName)
@@ -406,6 +491,7 @@ struct AffectedTests {
         var references = Set<String>()
         var tests = false
         var examples = false
+        var attributes = Set<String>()
         for (tree, text) in trees {
             let (moduleName, imported, aliases) = UnitFacts.of(tree)
             if let name = moduleName {
@@ -432,8 +518,11 @@ struct AffectedTests {
             let identifier = SableKind.IdentifierToken.raw
             let dot = SableKind.DotToken.raw
             for i in 0..<tokens.count {
-                if tokens[i].kind == SableKind.AtToken.raw && i + 1 < tokens.count && (tokens[i + 1].text == "test" || tokens[i + 1].text == "suite") {
-                    tests = true
+                if tokens[i].kind == SableKind.AtToken.raw && i + 1 < tokens.count {
+                    attributes.insert(tokens[i + 1].text)
+                    if tokens[i + 1].text == "test" || tokens[i + 1].text == "suite" {
+                        tests = true
+                    }
                 }
 
                 // 'A.B.c': each name written with dots, whole.
@@ -454,7 +543,7 @@ struct AffectedTests {
             }
         }
 
-        return (facts: UnitFacts(modules: declared, imports: imports, references: references, aliased: aliased), hasTests: tests, hasExamples: examples)
+        return (facts: UnitFacts(modules: declared, imports: imports, references: references, aliased: aliased), hasTests: tests, hasExamples: examples, attributes: attributes)
     }
 
     /// The systems a file is built for, when the whole of it after its

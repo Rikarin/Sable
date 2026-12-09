@@ -8,10 +8,13 @@ import Sable.Collections
 import Sable.IO
 
 /// What one run of the selection builds: a package's harness, filtered, or a
-/// directory of files.
+/// directory of files; and for a package, the generator snapshot cases run
+/// (none: every one), and whether its harness is run after them.
 struct AffectedRun {
     let label: String
     let arguments: String[>..]
+    var generatorCases: Set<String>? = none
+    var harness: Bool = true
 }
 
 extension TestCommand {
@@ -285,7 +288,7 @@ extension TestCommand {
             TestCommand.say(TestOptions(events: events), "\(Platform.newline)\(run.label):\(Platform.newline)")
             var arguments = runner
             arguments.append(contentsOf: run.arguments)
-            let ran = TestCommand.run(arguments)
+            let ran = TestCommand.run(arguments, generatorCases: run.generatorCases, harness: run.harness)
             if ran > code {
                 code = ran
             }
@@ -295,8 +298,10 @@ extension TestCommand {
     }
 
     /// The runs that test the selection: each member's harness, filtered to
-    /// the files of its selected units; each program's directory; each
-    /// module of a package of many, by its directory. A harness whose units
+    /// the files of its selected units, with its generator snapshot cases
+    /// selected (alone, when no unit of the harness is); each program's
+    /// directory; each module of a package of many, by its directory. A
+    /// harness whose units
     /// are all selected runs with no file filter. Otherwise the filter names
     /// the selected files or, where shorter, excludes those not selected;
     /// where even that is past 'budget' characters, the harness runs every
@@ -308,6 +313,19 @@ extension TestCommand {
         for member in members {
             let own = tests.filter { $0.unit.packageName == member.name }
             let selected = own.filter { $0.unit.directory == none }.map { $0.unit }
+            var cases = Set<String>()
+            for entry in own {
+                if entry.unit.kind == .GeneratorCase, let caseDirectory = entry.unit.directory {
+                    cases.insert(Path.fileName(caseDirectory))
+                }
+            }
+
+            if selected.isEmpty && !cases.isEmpty {
+                var arguments: String[>..] = ["-p", member.name]
+                arguments.append(contentsOf: passed)
+                runs.append(AffectedRun(label: "\(member.name): \(cases.count) generator snapshot case\(cases.count == 1 ? "" : "s") selected", arguments: arguments, generatorCases: cases, harness: false))
+            }
+
             if !selected.isEmpty {
                 // A unit is known by its name within its package.
                 var chosen = Set<String>()
@@ -337,11 +355,11 @@ extension TestCommand {
                 arguments.append(contentsOf: ["-p", member.name])
                 arguments.append(contentsOf: TestCommand.affectedFilter(files, filter))
                 arguments.append(contentsOf: passed)
-                runs.append(AffectedRun(label: label, arguments: arguments))
+                runs.append(AffectedRun(label: label, arguments: arguments, generatorCases: cases))
             }
 
             for entry in own {
-                guard let unitDirectory = entry.unit.directory else {
+                guard let unitDirectory = entry.unit.directory, entry.unit.kind != .GeneratorCase else {
                     continue
                 }
 
@@ -407,6 +425,10 @@ extension TestCommand {
 
         if unit.kind == .Tests {
             return "test module"
+        }
+
+        if unit.kind == .GeneratorCase {
+            return "generator snapshot case"
         }
 
         if unit.hasTests && doc && unit.hasExamples {
@@ -498,7 +520,7 @@ extension TestCommand {
             json.startObject()
             json.string("name", unit.name)
             json.string("package", unit.packageName)
-            json.string("kind", unit.kind == .Program ? "program" : unit.kind == .Tests ? "tests" : "library")
+            json.string("kind", unit.kind == .Program ? "program" : unit.kind == .Tests ? "tests" : unit.kind == .GeneratorCase ? "generator" : "library")
             if let directory = unit.directory {
                 json.string("directory", directory)
             } else {

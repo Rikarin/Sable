@@ -1290,7 +1290,10 @@ at the base. With no merge base (a shallow checkout: CI fetches with
 - a test module: the files under `tests/` that declare it, all built into
   the package's harness;
 - a test program of its own, a directory `[tests] programs` names: built and
-  run apart (`sable test <directory>`), every file under it its own.
+  run apart (`sable test <directory>`), every file under it its own;
+- a package's generators, the files under its `generators/` but
+  `generators/tests/` (docs/08 §8.1), and each of their snapshot cases, a
+  directory under `generators/tests/` with every file under it (§8.8).
 
 A unit depends on those declaring a module it imports or names in full
 (`UnitGraph.direct`, as an incremental build finds them, §5.4), across a
@@ -1300,14 +1303,25 @@ not of `Nest`, whose names `Nest.B` does not see. A module nested in another
 so depends on it only as any module does, by importing it or naming
 something of it in full. Every library module is seen by every unit; a test
 module by the other test modules of its package; a program by nothing but
-itself. The units a change touches, and every unit that depends on one of
+itself.
+
+A package's generators are compiled apart from it (docs/08 §8.5), and are
+no unit's import: they reach their snapshot cases, and the library modules,
+test modules and executables, of the package and of those depending on it
+directly (§8.2), that write an attribute they answer to (`@json`, or a
+member's `@rename`), or every one of those when a package generator runs
+with no declaration for it (`always: true`). A file the manifest gives the
+generators (`generatorInputs`, §8.3) reaches the package's units that use a
+generator, and a file of a snapshot case reaches that case alone. The units a change touches, and every unit that depends on one of
 them, directly or through others, are affected, by the whole of what they
 depend on and not by its interface: a change to a body changes behaviour,
 and inlining and specialisation carry bodies from one unit into another.
 
-*What runs.* The test modules and programs affected, and the library modules
-affected that declare `@test`s; with `--doc`, the doc examples of the
-library modules affected too. A package's are run in its harness, under a
+*What runs.* The test modules, programs and generator snapshot cases
+affected, and the library modules affected that declare `@test`s; with
+`--doc`, the doc examples of the library modules affected too. A package's
+snapshot cases run first, as `sable test` runs them, those selected alone,
+and without its harness when nothing else of it is selected. A package's are run in its harness, under a
 `--filter` of their files' names (put together with one given); a program,
 or a module of a package of many, by its directory. Nothing else is built.
 A harness all of whose tests are selected runs with no filter of files;
@@ -1347,7 +1361,8 @@ what it reaches is selected on them alone.
 *Output.* With `--list`, the selection and, for each test, the changed file
 that reached it; with `--list --json`, one object for CI: `count`, the
 `platforms` the whole needs (`["all"]`, or the systems named), the `tests`
-(each `name`, `package`, `kind` — `tests`, `program` or `library` —
+(each `name`, `package`, `kind` — `tests`, `program`, `generator` (a
+snapshot case, named `generators/tests/<case>`) or `library` —
 `directory`, `reason` and `platforms`), the `changed` files, the `unmapped`
 ones, and `everything`, why every test was selected, or null. An empty
 selection succeeds and says so.

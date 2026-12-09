@@ -347,3 +347,151 @@ fn aBytesCountIsTheSameAtEveryLength() {
     assertEqual(same[1..<39998].count(of: 255), 39997)
     assertEqual(same.count(of: 0), 0)
 }
+
+// ---- Runs of elements, and the elements that are not one ----------------
+
+fn scalarFirstRun<T: Equatable>(_ xs: T[:], _ needle: T[:]) -> Int {
+    var i = 0
+    while i + needle.count <= xs.count {
+        if scalarPrefix(xs[i...], needle) == needle.count {
+            return i
+        }
+
+        i += 1
+    }
+
+    return -1
+}
+
+fn scalarFirstNot<T: Equatable>(_ xs: T[:], _ value: T) -> Int {
+    for i in 0..<xs.count {
+        if xs[i] != value {
+            return i
+        }
+    }
+
+    return -1
+}
+
+fn scalarLastNot<T: Equatable>(_ xs: T[:], _ value: T) -> Int {
+    var i = xs.count - 1
+    while i >= 0 && xs[i] == value {
+        i -= 1
+    }
+
+    return i
+}
+
+// A run of 'size' — 'wanted', then 'other's, then 'wanted' again — put at
+// each place in turn (every fifth, past 70), and the same run just past
+// the slice's end, which is never found in it: found where the loop finds
+// it, from more than one start. The runs that share their ends with it but
+// not their middle are bytesAreFoundInBlocksAndInTheTail's.
+fn runsAgree<T: SIMDScalar>(_ other: T, _ wanted: T) {
+    for size in [1, 2, 3, 5, 17] as Int[>..] {
+        var needle = T[>..](repeating: other, count: size)
+        needle[0] = wanted
+        needle[size - 1] = wanted
+        for start in 0..<2 {
+            for n in lengths(T.self) {
+                var all = T[>..](repeating: other, count: start + n + size)
+                all[start + n] = wanted
+                all[start + n + size - 1] = wanted
+                expect(all[start..<(start + n)].firstRange(of: needle) == none)
+                var at = 0
+                while at + size <= n {
+                    all[start + at] = wanted
+                    all[start + at + size - 1] = wanted
+                    let xs = all[start..<(start + n)]
+                    let first = scalarFirstRun(xs, needle)
+                    assertEqual(xs.firstRange(of: needle)?.lowerBound ?? -1, first)
+                    assertEqual(xs.contains(needle), first >= 0)
+                    all[start + at] = other
+                    all[start + at + size - 1] = other
+                    at += n <= 70 ? 1 : 5
+                }
+            }
+        }
+    }
+}
+
+fn unequalAgree<T: SIMDScalar>(_ other: T, _ wanted: T) {
+    for start in 0..<3 {
+        for n in lengths(T.self) {
+            var all = T[>..](repeating: other, count: start + n + 1)
+            all[start + n] = wanted
+            if start > 0 {
+                all[start - 1] = wanted
+            }
+
+            for at in 0...n {
+                if at < n {
+                    all[start + at] = wanted
+                }
+
+                let xs = all[start..<(start + n)]
+                assertEqual(xs.firstIndex(notOf: other) ?? -1, scalarFirstNot(xs, other))
+                assertEqual(xs.lastIndex(notOf: other) ?? -1, scalarLastNot(xs, other))
+                if at < n {
+                    all[start + at] = other
+                }
+            }
+        }
+    }
+}
+
+@test
+fn runsAreFoundAsTheLoopFindsThem() {
+    runsAgree(U8(3), U8(100))
+    runsAgree(U16(3), U16(0x4003))
+    runsAgree(I32(-1), I32(0xFFFF))
+    runsAgree(3, 0x1000_0000_0000_0003)
+    runsAgree(1.0, 1.25)
+}
+
+@test
+fn theFirstAndLastUnequalElementsAreFoundAsTheLoopsFindThem() {
+    unequalAgree(U8(0), U8(32))
+    unequalAgree(I16(-1), I16(0x00FF))
+    unequalAgree(F32(1.0), F32(1.25))
+    unequalAgree(U64(3), U64(0x1000_0000_0000_0003))
+}
+
+@test
+fn anEmptyRunIsAtTheStartAndAnyRunIsInNoEmptyArray() {
+    let bytes: U8[>..] = [1, 2, 3]
+    let empty: U8[>..] = []
+    expect(bytes.firstRange(of: empty) == 0..<0)
+    expect(empty.firstRange(of: empty) == 0..<0)
+    expect(bytes.contains(empty))
+    expect(empty.firstRange(of: bytes) == none)
+    expect(bytes.firstRange(of: [1, 2, 3, 4]) == none)
+    expect(empty.firstIndex(notOf: 0) == none)
+    expect(empty.lastIndex(notOf: 0) == none)
+}
+
+@test
+fn aNaNIsInNoRun() {
+    var xs = F64[>..](repeating: 0.0, count: 60)
+    xs[40] = F64.nan
+    xs[41] = 1.0
+    expect(xs.firstRange(of: [F64.nan, 1.0]) == none)
+    expect(xs.firstRange(of: [0.0, 0.0, 0.0]) == 0..<3)
+    expect(xs.firstRange(of: [-0.0, 1.0]) == none)
+    assertEqual(xs.firstIndex(notOf: 0.0) ?? -1, 40)
+}
+
+// Of few values, many candidates have the run's first and last elements
+// and not its middle.
+@test
+fn runsOfFewValuesAreFoundInBlocksAndInTheTail() {
+    let byte = Gen.number(in: U8(0)...U8(2))
+    forAll(byte.array(count: 0...300), byte.array(count: 1...6), cases: 2000) { (xs: U8[>..], needle: U8[>..]) in
+        expect((xs.firstRange(of: needle)?.lowerBound ?? -1) == scalarFirstRun(xs, needle))
+    }
+
+    let word = Gen.number(in: I32(0)...I32(2))
+    forAll(word.array(count: 0...100), word.array(count: 1...4), cases: 1000) { (xs: I32[>..], needle: I32[>..]) in
+        expect(xs.contains(needle) == (scalarFirstRun(xs, needle) >= 0))
+    }
+}

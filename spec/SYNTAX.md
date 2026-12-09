@@ -1468,6 +1468,22 @@ Any keyword may be used as a member name after `.`, because the name is
 resolved against the receiver's members rather than against the grammar:
 `super.init()`, `Type.self`, `File.open(p)`, `x.default`.
 
+### Functions named by their labels
+
+A function, method or initialiser named alone is a value where its type
+says which overload is meant (`let h: (Int) -> Thing = Thing.init`), or
+where it has only one. Its argument labels, each with its `:` and nothing
+after, name the overload without a type: `Thing.init(seed:)`,
+`move(from:to:)`, `join(_:with:)` (`_:` for a parameter with no label),
+`point.moved(by:)`. Every parameter is written, defaulted or not. No
+overload of those labels is S3007; a name that is no function's is S3020.
+
+```sable
+let make = Thing.init(seed:)             // (Int) -> Thing, of several inits
+let scale = shape.scaled(by:)            // the method, bound to shape
+print(join(_:with:)("a", "b"))
+```
+
 ### Key paths
 
 `\.address.city` is how to get from a value to a part of it, as a value: a

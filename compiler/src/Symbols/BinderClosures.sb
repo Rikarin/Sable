@@ -678,6 +678,84 @@ extension Binder {
     // Functions as values
     // -----------------------------------------------------------------------
 
+    /// 'X.init(seed:)', 'move(from:to:)', 'f(_:)': of the functions the name
+    /// gives, those whose parameters' labels are the ones written, one for
+    /// one ('_' for a parameter with none). Still a group, which the place
+    /// it is used in makes a value as it does a bare name's, or calls.
+    fn bindLabeledReference(_ syntax: LabeledReferenceExpressionSyntax) -> BoundExpression {
+        var written: String[>..] = []
+        for label in syntax.labels {
+            written.append(label.nameToken.text)
+        }
+
+        let named = bindExpression(syntax.expression)
+        if named is BoundError {
+            return named
+        }
+
+        let spelled = "(" + written.map({ "\($0):" }).joined() + ")"
+        guard let group = named as? BoundFunctionGroup else {
+            error(.ERR_NotAValue, syntax.node.span, "only a function or an initialiser is named by its labels, as in 'X.init(seed:)'; this is not one")
+            return BoundError(syntax.node, [named])
+        }
+
+        var fitting: FunctionSymbol[>..] = []
+        for candidate in group.candidates {
+            if Binder.hasLabels(candidate, written) {
+                fitting.append(candidate)
+            }
+        }
+
+        if fitting.isEmpty {
+            error(.ERR_NoMatchingOverload, syntax.node.span, "no '\(group.candidates[0].name)' takes the labels \(spelled)")
+            return BoundError(syntax.node, [group])
+        }
+
+        let chosen = BoundFunctionGroup(syntax.node, group.receiver, fitting)
+        chosen.substitution = group.substitution
+        chosen.isOptionalChain = group.isOptionalChain
+
+        // Called where it is named, 'join(_:with:)("a", "b")', it is the
+        // value called, whose arguments take no labels.
+        if Binder.isCalledHere(syntax.node) {
+            return materialize(chosen, none)
+        }
+
+        return chosen
+    }
+
+    /// Whether a node is what a call calls, in parentheses or not.
+    static fn isCalledHere(_ given: SyntaxNode) -> Bool {
+        var node = given
+        while let parent = Compilation.syntaxParent(node), let parenthesized = ParenthesizedExpressionSyntax.cast(parent), parenthesized.expression.node == node {
+            node = parent
+        }
+
+        guard let parent = Compilation.syntaxParent(node), let invocation = InvocationExpressionSyntax.cast(parent) else {
+            return false
+        }
+
+        return invocation.expression.node == node
+    }
+
+    /// Whether a function's parameters are labelled as written, one for one:
+    /// each its label, or its name where it has none of its own, '_' for
+    /// one that takes none.
+    static fn hasLabels(_ function: FunctionSymbol, _ written: String[>..]) -> Bool {
+        if function.parameters.count != written.count {
+            return false
+        }
+
+        for i in 0..<written.count {
+            let parameter = function.parameters[i]
+            if (parameter.label ?? parameter.name) != written[i] {
+                return false
+            }
+        }
+
+        return true
+    }
+
     /// Turns a named function into a value of function type.
     ///
     /// A bare name that resolves to functions is a group until something

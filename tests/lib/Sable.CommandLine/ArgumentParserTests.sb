@@ -480,3 +480,125 @@ fn theVersionMayHaveAShortName() {
 
         """)
 }
+
+// A package command's parser: a list in one value, an option whose value
+// may follow it or be left out, levels whose order matters, and a
+// trailing argument handed on whole.
+fn packages() -> ArgumentParser {
+    return ArgumentParser("pkg")
+        .flag("verbose", short: 'v')
+        .option("features", short: 'F', environment: "PKG_FEATURES", repeats: true, delimiters: ", ")
+        .option("bind", delimiters: ",")
+        .option("json", implicitValue: "-", takesFollowingValue: true)
+        .option("level", short: 'l', choices: ["1", "2"], implicitValue: "1", takesFollowingValue: true)
+        .option("allow", repeats: true)
+        .option("warn", repeats: true)
+        .flag("list")
+        .subcommand(ArgumentParser("build").argument("file", isRequired: false))
+        .subcommand(ArgumentParser("run").option("package", short: 'p').argument("name").argument("arguments", isRequired: false, trailing: true))
+}
+
+// The arguments parsed by packages(), as tool()'s are by shown().
+fn packaged(_ arguments: String[>..], environment: [String: String] = [:]) -> String {
+    do {
+        let parsed = try packages().parse(arguments, environment: environment)
+        var parts: String[>..] = [parsed.subcommand ?? ""]
+        for name in ["features", "bind", "json", "level", "package", "name", "file", "arguments"] {
+            if parsed.contains(name) {
+                parts.append("\(name)=\(parsed.values(name).joined(separator: "|"))")
+            }
+        }
+
+        for name in ["verbose", "list"] {
+            if parsed.flag(name) {
+                parts.append(name)
+            }
+        }
+
+        return parts.joined(separator: " ")
+    } catch {
+        return "error: " + error.description()
+    }
+}
+
+@test(arguments: [
+    (["build", "--features", "a,b"], "build features=a|b"),
+    (["build", "--features=a b", "-F", "c"], "build features=a|b|c"),
+    (["build", "-F", " a , ,b ", "-Fc,d"], "build features=a|b|c|d"),
+    (["build", "--features", ""], "build features="),
+    (["build", "--bind", "f, g", "--bind", "h"], "build bind=h"),
+    (["build", "--bind", "a b,c"], "build bind=a b|c"),
+])
+fn aListMayBeGivenInOneValue(_ arguments: String[>..], _ expected: String) {
+    expect(packaged(arguments) == expected)
+}
+
+@test
+fn aListFromTheEnvironmentIsSplitToo() {
+    expect(packaged(["build"], environment: ["PKG_FEATURES": "x,y"]) == "build features=x|y")
+    expect(packaged(["build", "-F", "z"], environment: ["PKG_FEATURES": "x,y"]) == "build features=z")
+}
+
+@test(arguments: [
+    (["build", "--json"], "build json=-"),
+    (["build", "--json", "--list"], "build json=- list"),
+    (["build", "--json", "-"], "build json=-"),
+    (["build", "--json", "out.json"], "build json=out.json"),
+    (["build", "--json=out.json", "a.sb"], "build json=out.json file=a.sb"),
+    (["build", "--json", "--", "a.sb"], "build json=- file=a.sb"),
+    (["build", "-l"], "build level=1"),
+    (["build", "-l", "2"], "build level=2"),
+    (["build", "-l2", "a.sb"], "build level=2 file=a.sb"),
+    (["build", "-l", "3"], "error: '3' is not a value of '--level': it is one of 1, 2"),
+])
+fn anOptionalValueMayFollowItsOption(_ arguments: String[>..], _ expected: String) {
+    expect(packaged(arguments) == expected)
+}
+
+@test(arguments: [
+    (["run", "fmt"], "run name=fmt"),
+    (["-v", "run", "-p", "app", "fmt", "--check", "-v", "-p", "x"], "run package=app name=fmt arguments=--check|-v|-p|x verbose"),
+    (["run", "fmt", "--", "a", "--"], "run name=fmt arguments=--|a|--"),
+    (["run", "fmt", "-5", "--help"], "run name=fmt arguments=-5|--help"),
+    (["run", "--", "fmt", "-v"], "run name=fmt arguments=-v"),
+    (["run"], "error: '<name>' is required"),
+])
+fn aTrailingArgumentTakesTheRestWhole(_ arguments: String[>..], _ expected: String) {
+    expect(packaged(arguments) == expected)
+}
+
+@test
+fn occurrencesAreInTheOrderGiven() throws {
+    let parsed = try packages().parse(["--allow", "a", "-v", "--warn", "a", "--allow", "b", "build", "--list", "-vF", "x,y"])
+    expect(parsed.occurrences(["allow", "warn"]).map { "\($0.name)=\($0.value ?? "")" } == ["allow=a", "warn=a", "allow=b"])
+    expect(parsed.occurrences(["verbose", "list"]).map { $0.name } == ["verbose", "list", "verbose"])
+    expect(parsed.occurrences(["features"]).map { $0.value ?? "" } == ["x", "y"])
+    expect(parsed.occurrences(["json"]).isEmpty)
+    let environment = try packages().parse(["build"], environment: ["PKG_FEATURES": "x"])
+    expect(environment.occurrences(["features"]).isEmpty && environment.values("features") == ["x"])
+}
+
+@test
+fn theNewKindsOfValueAreShown() {
+    let parser = ArgumentParser("pkg").option("features", short: 'F', delimiters: ",").option("json", implicitValue: "-", takesFollowingValue: true).argument("rest", isRequired: false, trailing: true)
+    expect(parser.help() == """
+        Usage: pkg [options] [<rest>...]
+
+        Arguments:
+          <rest>
+
+        Options:
+          -F, --features <features>[,...]
+              --json [<json>]
+          -h, --help                       Show this help
+
+        """)
+}
+
+@test
+fn everySwitchIsListedForCompletions() {
+    expect(tool().switches() == ["--output", "-o", "--level", "-l", "--include", "-I", "--offset", "--verbose", "-v", "--quiet", "-q", "--help", "-h", "--version"])
+    expect(driver().subcommands[0].switches() == ["--opt-level", "-O", "--help", "-h"])
+    let optimiser = ArgumentParser("cc").option("opt-level", short: 'O', choices: ["0", "s"], implicitValue: "2").option("mode", short: 'm', choices: ["a"])
+    expect(optimiser.switches() == ["--opt-level", "-O", "-O0", "-Os", "--mode", "-m", "--help", "-h"])
+}

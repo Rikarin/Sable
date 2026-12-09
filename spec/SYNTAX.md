@@ -872,7 +872,10 @@ Outside `@flags` no two cases share a value (S3142).
   two together, `[]` none of them; `|`, `&`, `^` and `~` combine values,
   `==` compares them, and `p.contains(.Write)` is true when every flag of the
   argument is set. Interpolated, a value is the name of the case it is
-  exactly, or else its integer. A `match` on one needs a `default`.
+  exactly, or else the names of the cases it is made of, least value first,
+  between ", " (`Read, Write`), with the integer its other bits are last
+  (`Read, 8`), or its integer when it has no case's bits. A `match` on one
+  needs a `default`.
 - `@derive(Equatable, Hashable, Comparable, Debug)` on an enum compares cases,
   orders them as they are declared, and describes one as `Direction.East`.
   A `@flags` enum derives `Equatable`, `Hashable` and `Debug` by the

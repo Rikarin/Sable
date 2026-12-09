@@ -358,8 +358,12 @@ extension FunctionLowering {
         return made
     }
 
-    /// A '@flags' enum's value as the name of the case it is exactly, or else
-    /// its integer.
+    /// A '@flags' enum's value as the name of the case it is exactly, or
+    /// else the names of the cases it is made of, between ", " in the order
+    /// of their values ("Read, Write"), with the integer its other bits are
+    /// last ("Read, 8"), or the integer alone when no case is in it (#594).
+    /// The cases are taken greatest value first, each whose bits are all
+    /// still left, as .NET's Enum.ToString takes them.
     fn flagsName(_ raw: SilValue, _ flags: NamedTypeSymbol, _ at: BoundNode) -> SilValue? {
         let compare = "cmp_eq_\(raw.type)"
         let digits = "string_from_\(raw.type)"
@@ -388,7 +392,114 @@ extension FunctionLowering {
             current = next
         }
 
-        branch(joined, [emit(BuiltinInst(digits, SilType.string, [raw]))])
+        branch(joined, [flagsNames(raw, flags)])
+        current = joined
+        return made
+    }
+
+    /// The names of the cases a '@flags' value is made of, and the integer
+    /// of its other bits: what 'flagsName' writes of a value no one case is.
+    fn flagsNames(_ raw: SilValue, _ flags: NamedTypeSymbol) -> SilValue {
+        let type = raw.type
+        let info = SilType.integerInfo(type) ?? (bits: 64, signed: true)
+
+        // The cases with bits, each value once, least first; compared as
+        // the raw type's bits, unsigned.
+        var cases: (name: String, value: I128)[>..] = []
+        for member in flags.originalDefinition.members {
+            guard let flag = member as? EnumCaseSymbol else {
+                continue
+            }
+
+            let value = FunctionLowering.truncated(I128(flag.rawValue), (bits: info.bits, signed: false))
+            if value != 0 && !cases.contains(where: { $0.value == value }) {
+                cases.append((name: flag.name, value: value))
+            }
+        }
+
+        cases.sort(by: { $0.value < $1.value })
+
+        // Greatest first: a case is taken when all its bits are still left,
+        // and they are no longer.
+        var rest = raw
+        var taken: SilValue[>..] = []
+        var i = cases.count - 1
+        while i >= 0 {
+            let bits = emit(IntegerLiteralInst(type, wide: FunctionLowering.truncated(cases[i].value, info)))
+            let masked = emit(BuiltinInst("and_\(type)", type, [rest, bits]))
+            let all = emit(BuiltinInst("cmp_eq_\(type)", SilType.bool, [masked, bits]))
+            let cleared = emit(BuiltinInst("and_\(type)", type, [rest, emit(BuiltinInst("not_\(type)", type, [bits]))]))
+            let yes = function.addBlock()
+            let no = function.addBlock()
+            let after = function.addBlock()
+            let left = after.addArgument(type)
+            let took = after.addArgument(SilType.bool)
+            jump(CondBranchInst(all, yes, [], no, []))
+            current = yes
+            branch(after, [cleared, emit(IntegerLiteralInst(SilType.bool, 1))])
+            current = no
+            branch(after, [rest, emit(IntegerLiteralInst(SilType.bool, 0))])
+            current = after
+            rest = left
+            taken.insert(took, at: 0)
+            i -= 1
+        }
+
+        // Least first, each taken name after ", " but the first.
+        var text: SilValue = emit(StringLiteralInst(""))
+        var started: SilValue = emit(IntegerLiteralInst(SilType.bool, 0))
+        for k in 0..<cases.count {
+            let append = function.addBlock()
+            let skip = function.addBlock()
+            let after = function.addBlock()
+            let nextText = after.addArgument(SilType.string)
+            let nextStarted = after.addArgument(SilType.bool)
+            jump(CondBranchInst(taken[k], append, [], skip, []))
+            current = append
+            branch(after, [appended(text, started, emit(StringLiteralInst(cases[k].name))), emit(IntegerLiteralInst(SilType.bool, 1))])
+            current = skip
+            branch(after, [text, started])
+            current = after
+            text = nextText
+            started = nextStarted
+        }
+
+        // The bits no case took, as a number: all of them, 0 included, when
+        // no case was taken.
+        let nothing = emit(BuiltinInst("not_Bool", SilType.bool, [started]))
+        let leftOver = emit(BuiltinInst("cmp_ne_\(type)", SilType.bool, [rest, emit(IntegerLiteralInst(type, 0))]))
+        let number = emit(BuiltinInst("or_Bool", SilType.bool, [nothing, leftOver]))
+        let write = function.addBlock()
+        let done = function.addBlock()
+        let finished = function.addBlock()
+        let result = finished.addArgument(SilType.string)
+        jump(CondBranchInst(number, write, [], done, []))
+        current = write
+        branch(finished, [appended(text, started, emit(BuiltinInst("string_from_\(type)", SilType.string, [rest])))])
+        current = done
+        branch(finished, [text])
+        current = finished
+        return result
+    }
+
+    /// A piece on the end of the text, after ", " when the text has one
+    /// already: both owned, and consumed.
+    fn appended(_ text: SilValue, _ started: SilValue, _ piece: SilValue) -> SilValue {
+        let separated = function.addBlock()
+        let first = function.addBlock()
+        let joined = function.addBlock()
+        let made = joined.addArgument(SilType.string)
+        jump(CondBranchInst(started, separated, [], first, []))
+        current = separated
+        let comma = emit(StringLiteralInst(", "))
+        let both = emit(BuiltinInst("string_concat_many", SilType.string, [text, comma, piece]))
+        _ = emit(DestroyValueInst(piece))
+        _ = emit(DestroyValueInst(comma))
+        _ = emit(DestroyValueInst(text))
+        branch(joined, [both])
+        current = first
+        _ = emit(DestroyValueInst(text))
+        branch(joined, [piece])
         current = joined
         return made
     }

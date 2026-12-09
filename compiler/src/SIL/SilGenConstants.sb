@@ -135,6 +135,14 @@ final class Evaluation {
     /// not what else is wanted with it.
     var inInitialiser: Bool = false
     var failed: Set<FieldSymbol> = Set<FieldSymbol>()
+
+    /// The constants whose values a library's symbols gave: nothing
+    /// computed them here, so code run here reads them as literals.
+    var given: Set<FieldSymbol> = Set<FieldSymbol>()
+
+    /// Those given that no literal says: code run here that reads one reads
+    /// its global, which only computing it sets.
+    var givenUnwritten: Set<FieldSymbol> = Set<FieldSymbol>()
     var demanded: Set<String> = Set<String>()
     var byName: Dictionary<String, FunctionSymbol> = [:]
     var compileErrors: (site: SyntaxNode, tree: SourceFile)[>..] = []
@@ -215,7 +223,24 @@ extension SilGen {
             // says which of its constants are computed.
             if compilation.isFromInterface(tree) {
                 for declared in compilation.interfaceDeclarations(tree) {
-                    if let field = declared as? FieldSymbol, field.isConstant && !field.isKnownLiteral, let syntax = ConstDeclarationSyntax.cast(field.declarations[0]) {
+                    guard let field = declared as? FieldSymbol, field.isConstant && !field.isKnownLiteral else {
+                        continue
+                    }
+
+                    // Its value as its symbols carry it: it is not computed
+                    // again, nor its file read.
+                    if let bytes = field.computedValue, let value = SilGen.decodeConstant(bytes) {
+                        evaluation.table.values[field] = value
+                        if let type = lower(field.type), SilGen.isLiteral(value, type) {
+                            _ = evaluation.given.insert(field)
+                        } else {
+                            _ = evaluation.givenUnwritten.insert(field)
+                        }
+
+                        continue
+                    }
+
+                    if let syntax = ConstDeclarationSyntax.cast(field.declarations[0]) {
                         constants.append((field: field, syntax: syntax, model: compilation.getSemanticModel(tree)))
                     }
                 }
@@ -525,6 +550,14 @@ extension SilGen {
         }
 
         if let evaluation = self.evaluation {
+            if evaluation.given.contains(field), let value = evaluation.table.values[field] {
+                return .Computed(value)
+            }
+
+            if evaluation.givenUnwritten.remove(field) {
+                _ = evaluation.table.values.remove(field)
+            }
+
             // A literal is its own value, which nothing need be run for: and
             // lowering what would run it lowers what else is wanted, code
             // that reads it too among it.
@@ -557,6 +590,10 @@ extension SilGen {
         }
 
         if let value = table.values[field] {
+            if writingGlobals && SilGen.isFixedLiteral(value, type) {
+                return .Computed(value)
+            }
+
             return SilGen.isLiteral(value, type) && (writingGlobals || SilGen.elementsIn(value) <= SilGen.mostElements) ? .Computed(value) : none
         }
 
@@ -565,6 +602,133 @@ extension SilGen {
         }
 
         return none
+    }
+
+    /// The values of the compilation's computed constants that lowering
+    /// can write, each as bytes, by LibrarySymbols.constantKey: what the
+    /// symbols of a library compiled in it carry. Empty when its constants
+    /// have not been computed.
+    public static fn constantValues(_ compilation: Compilation) -> Dictionary<String, U8[>..]> {
+        var values: Dictionary<String, U8[>..]> = [:]
+        guard let table = ConstantTables.tables.withLock({ tables in ConstantTables.find(&tables, compilation) }) else {
+            return values
+        }
+
+        for (field, value) in table.values {
+            if let key = LibrarySymbols.constantKey(compilation, field), let bytes = SilGen.encodeConstant(value) {
+                values[key] = bytes
+            }
+        }
+
+        return values
+    }
+
+    /// The value as bytes; none for one that holds what no literal says.
+    static fn encodeConstant(_ value: ComputedValue) -> U8[>..]? {
+        let output = BinaryOutput()
+        return SilGen.encode(value, output) ? output.bytes : none
+    }
+
+    static fn encode(_ value: ComputedValue, _ output: BinaryOutput) -> Bool {
+        match value {
+            case .Nothing => output.byte(0)
+            case .Text(let text) => {
+                output.byte(1)
+                output.string(text)
+            }
+            case .Flag(let flag) => {
+                output.byte(2)
+                output.bool(flag)
+            }
+            case .Scalar(let scalar) => {
+                output.byte(3)
+                output.compact(Int(scalar.codePoint))
+            }
+            case .Signed(let number) => {
+                output.byte(4)
+                output.long(I64(number))
+            }
+            case .Unsigned(let number) => {
+                output.byte(5)
+                output.long(I64.truncating(number))
+            }
+            case .Real(let number) => {
+                output.byte(6)
+                output.long(I64.truncating(number.bits))
+            }
+            case .Parts(let parts) => {
+                output.byte(7)
+                output.compact(parts.count)
+                for part in parts {
+                    if !SilGen.encode(part, output) {
+                        return false
+                    }
+                }
+            }
+            case .Elements(let elements) => {
+                output.byte(8)
+                output.compact(elements.count)
+                for element in elements {
+                    if !SilGen.encode(element, output) {
+                        return false
+                    }
+                }
+            }
+            case .Case(let index, let payload) => {
+                output.byte(9)
+                output.compact(index)
+                return SilGen.encode(payload, output)
+            }
+            case .Opaque => return false
+        }
+
+        return true
+    }
+
+    /// What encodeConstant wrote; none for bytes it did not.
+    static fn decodeConstant(_ bytes: U8[>..]) -> ComputedValue? {
+        let input = BinaryInput(bytes)
+        do {
+            let value = try SilGen.decode(input)
+            return input.atEnd ? value : none
+        } catch {
+            return none
+        }
+    }
+
+    static fn decode(_ input: BinaryInput) throws(SymbolsUnreadable) -> ComputedValue {
+        match try input.byte() {
+            case 0 => return .Nothing
+            case 1 => return .Text(try input.string())
+            case 2 => return .Flag(try input.bool())
+            case 3 => {
+                guard let scalar = Char.fromCodePoint(value: try input.compact()) else {
+                    throw SymbolsUnreadable("a constant's Char that is none")
+                }
+
+                return .Scalar(scalar)
+            }
+            case 4 => return .Signed(Int(try input.long()))
+            case 5 => return .Unsigned(U64.truncating(try input.long()))
+            case 6 => return .Real(F64.fromBits(U64.truncating(try input.long())))
+            case 7 => return .Parts(try SilGen.decodeAll(input))
+            case 8 => return .Elements(try SilGen.decodeAll(input))
+            case 9 => {
+                let index = try input.compact()
+                return .Case(index, try SilGen.decode(input))
+            }
+            default => throw SymbolsUnreadable("a constant's value of no kind")
+        }
+    }
+
+    static fn decodeAll(_ input: BinaryInput) throws(SymbolsUnreadable) -> ComputedValue[>..] {
+        let count = try input.compact()
+        var values: ComputedValue[>..] = []
+        for _ in 0..<count {
+            values.append(try SilGen.decode(input))
+        }
+
+        return values
     }
 
     static fn elementsIn(_ value: ComputedValue) -> Int {
@@ -597,7 +761,27 @@ extension SilGen {
             return false
         }
 
-        return SilGen.isLiteral(value, type)
+        return SilGen.isLiteral(value, type) || SilGen.isFixedLiteral(value, type)
+    }
+
+    /// Whether the field is a library's constant whose value lowering can
+    /// write: one set up with no syntax of its own, the same whether the
+    /// library is declared from its interface, whose file is not read, or
+    /// from its source.
+    fn isGivenConstant(_ field: FieldSymbol) -> Bool => (compilation.isTakenFromInterface(field) || SilGen.isStandardLibraryMember(field)) && isWrittenConstant(field)
+
+    /// Whether the value is a fixed array ('T[k]') of literals: what a
+    /// global's initial value is written as, though not where it is read,
+    /// where it would be made again at each read.
+    static fn isFixedLiteral(_ value: ComputedValue, _ type: SilType) -> Bool {
+        guard let fixed = type as? FixedArrayType, !fixed.isBounded, SilBuiltins.isConstantElement(fixed.element) else {
+            return false
+        }
+
+        match value {
+            case .Parts(let parts) => return parts.count == fixed.count && parts.allSatisfy({ SilGen.isLiteral($0, fixed.element) })
+            default                => return false
+        }
     }
 
     /// Whether lowering can write the value as a literal of the type.
@@ -702,6 +886,15 @@ extension FunctionLowering {
                     }
 
                     return emit(TupleInst(tuple, elements))
+                }
+
+                if let fixed = type as? FixedArrayType {
+                    var elements: SilValue[>..] = []
+                    for part in parts {
+                        elements.append(constantValue(part, fixed.element))
+                    }
+
+                    return emit(BuiltinInst("array_literal", fixed, elements))
                 }
             }
             case .Nothing => {

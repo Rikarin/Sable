@@ -72,7 +72,10 @@ extension SilGen {
                             firstUseGlobals.append((field: field, name: name, model: bodyModel(model, field.declarations[0])))
                         }
                     } else {
-                        globalFields.append((field: field, name: name, model: bodyModel(model, field.declarations[0])))
+                        // A library's constant whose value is written needs
+                        // no syntax of its own, nor its file read.
+                        let held = isGivenConstant(field) ? model : bodyModel(model, field.declarations[0])
+                        globalFields.append((field: field, name: name, model: held))
                     }
                 }
             }
@@ -237,7 +240,14 @@ extension SilGen {
             return false
         }
 
-        var at: Symbol? = field
+        return SilGen.isStandardLibraryMember(field)
+    }
+
+    /// Whether the symbol is declared in a module of the standard library,
+    /// found without its file: through what contains it, or, in an
+    /// extension, the module that declares it.
+    static fn isStandardLibraryMember(_ symbol: Symbol) -> Bool {
+        var at: Symbol? = symbol
         while let here = at {
             if let declared = here as? ExtensionSymbol, let declaring = declared.declaringModule {
                 return CoreLibrary.isStandardLibrary(declaring.name)
@@ -335,10 +345,24 @@ extension SilGen {
 
         let ordered = orderGlobals()
 
+        // Where the initialiser is said to be: the first global's
+        // declaration, or the entry point's for a library's constant whose
+        // value is written, whose file need not be read.
+        var syntax = initFor.declarations.first ?? compilation.syntaxTrees[0].root
+        if !isGivenConstant(globalFields[0].field) {
+            syntax = globalFields[0].field.declarations[0]
+        }
+
         // Lowered in the entry point's context: a function of no parameters.
         let unit = FunctionType([], SilType.unit)
         var statements: BoundStatement[>..] = []
         for global in ordered {
+            if isGivenConstant(global.field) {
+                let target = BoundFieldAccess(syntax, none, global.field)
+                statements.append(BoundExpressionStatement(syntax, BoundAssignment(syntax, target, target)))
+                continue
+            }
+
             if var initial = global.model.getFieldInitializer(global.field) {
                 let target = BoundFieldAccess(initial.syntax, none, global.field)
                 // A constant, computed already, reads as what it came to.
@@ -371,7 +395,6 @@ extension SilGen {
         }
 
         let source = textOf(globalFields[0].model.tree)
-        let syntax = globalFields[0].field.declarations[0]
         let initFunction = SilFunction(SilGen.globalsInit, unit)
         writingGlobals = true
         FunctionLowering(self, initFor, initFunction, source, TypeSubstitution.empty).lower(BoundBlock(syntax, [], statements))

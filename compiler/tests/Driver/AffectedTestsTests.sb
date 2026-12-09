@@ -1,0 +1,153 @@
+module Main
+
+// 'sable test --affected' (Driver/Build/AffectedTests.sb, AffectedScopes.sb,
+// Driver/TestCommandAffected.sb): paths relative to a package, and the
+// runs a selection is made into. The items of v0.9.3's
+// tests/Sable.CodeGen.Tests/AffectedTestsTests.cs that #690 lists; what is
+// selected is tests/compiler/packages/affected-tests.sb's. A repository of
+// the test's own is made with git, which a runner may lack. Run from the
+// repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.Collections
+import Sable.IO
+import Sable.Testing
+
+@test(arguments: [
+    ("lib", "tests/lib/A/x.sb", "../tests/lib/A/x.sb"),
+    ("lib", "lib/A/x.sb", "A/x.sb"),
+    ("", "lib/A/x.sb", "lib/A/x.sb"),
+    ("a/b", "a/c/d.sb", "../c/d.sb"),
+])
+fn pathsAreRelativeToAPackageWithSlashes(_ directory: String, _ path: String, _ expected: String) {
+    expect(AffectedTests.relative(directory, path) == expected, AffectedTests.relative(directory, path))
+}
+
+/// A test module of 'tested' that holds when 'condition' does.
+fn affectedTest(_ tested: String, _ condition: String) -> String =>
+    "module \(tested)Tests\n\nimport \(tested)\nimport Sable.Testing\n\n@test\nfn holds() {\n    expect(\(condition))\n}\n"
+
+/// git run in 'directory' as a test's own committer; whether it succeeded.
+fn affectedGit(_ directory: String, _ arguments: String[>..]) throws -> Bool {
+    var all: String[>..] = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath="]
+    all.append(contentsOf: arguments)
+    let (code, _, errors) = try GitSource.run(directory, all)
+    expect(code == 0, "git \(arguments.joined(separator: " ")): \(errors)")
+    return code == 0
+}
+
+/// Whether git can be run here.
+fn hasGit() -> Bool {
+    guard let (code, _, _) = try? GitSource.run(none, ["--version"]) else {
+        return false
+    }
+
+    return code == 0
+}
+
+/// A package 'app' of four library modules, each with a test module, in a
+/// repository whose branch 'main' holds them; its directory.
+fn affectedRepository(_ root: String) throws -> String {
+    let files: (path: String, text: String)[>..] = [
+        (path: "sable.toml", text: "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[tests]\ninputs = [\"ci/\"]\n\n[tests.data]\nParserTests = [\"tests/grammars/\"]\n"),
+        (path: "src/lexer.sb", text: "module Lexer\n\npublic fn lex() -> Int {\n    return 1\n}\n"),
+        (path: "src/parser.sb", text: "module Parser\n\nimport Lexer\n\npublic fn parse() -> Int {\n    return lex() + 1\n}\n"),
+        (path: "src/checker.sb", text: "module Checker\n\nimport Parser\n\npublic fn check() -> Int {\n    return parse() + 1\n}\n"),
+        (path: "src/format.sb", text: "module Format\n\npublic fn format() -> Int {\n    return 0\n}\n"),
+        (path: "tests/LexerTests.sb", text: affectedTest("Lexer", "lex() == 1")),
+        (path: "tests/ParserTests.sb", text: affectedTest("Parser", "parse() == 2")),
+        (path: "tests/CheckerTests.sb", text: affectedTest("Checker", "check() == 3")),
+        (path: "tests/FormatTests.sb", text: affectedTest("Format", "format() == 0")),
+        (path: "tests/grammars/simple.txt", text: "a b c\n"),
+        (path: "ci/build.sh", text: "sable test\n"),
+    ]
+    for file in files {
+        try writeUnder(root, "app/\(file.path)", file.text)
+    }
+
+    let app = Path.join(root, "app")
+    _ = try affectedGit(app, ["init", "-q", "-b", "main"])
+    _ = try affectedGit(app, ["add", "."])
+    _ = try affectedGit(app, ["commit", "-q", "-m", "base"])
+    return app
+}
+
+/// 'file' of the package with 'from' replaced by 'to'.
+fn affectedEdit(_ app: String, _ file: String, _ from: String, _ to: String) throws {
+    var parts: String[>..] = [app]
+    parts.append(contentsOf: file.split("/"))
+    let path = joinedPath(parts)
+    try File.write(path, (try File.read(path)).replacing(from, with: to))
+}
+
+/// What changed since 'main', selected.
+fn affectedSelection(_ app: String) throws -> AffectedSelection {
+    let workspace = try Workspace.load(app)
+    let root = require(try AffectedScopes.root(workspace.root), "no repository")
+    let (changes, problem) = try AffectedScopes.changes(root, "main")
+    return AffectedTests.select(AffectedScopes.of(root, workspace.root, workspace.members), changes ?? [], problem)
+}
+
+/// The runs a selection is made into, with '--seed 1' passed on.
+fn affectedRuns(_ app: String, _ selection: AffectedSelection, _ filter: String? = none, budget: Int = TestCommand.affectedFilterBudget) throws -> AffectedRun[>..] {
+    let workspace = try Workspace.load(app)
+    let root = require(try AffectedScopes.root(workspace.root), "no repository")
+    let every = AffectedTests.select(AffectedScopes.of(root, workspace.root, workspace.members), [], "every test")
+    return try TestCommand.affectedRuns(root, workspace.members, every.tests(false), selection.tests(false), false, filter, ["--seed", "1"], budget)
+}
+
+/// Every test of the harness reached by a change, though not as a global
+/// input: no filter either.
+@test
+fn everyHarnessUnitReachedRunsTheHarnessUnfiltered() throws {
+    try skip(if: !hasGit(), "no git to make a repository with")
+    try withTemporaryDirectory({ root in
+        let app = try affectedRepository(root)
+        try affectedEdit(app, "src/lexer.sb", "return 1", "return 2 - 1")
+        try affectedEdit(app, "src/format.sb", "return 0", "return 1 - 1")
+        let selection = try affectedSelection(app)
+        expect(selection.everything == none, selection.everything ?? "")
+        let runs = try affectedRuns(app, selection)
+        require(runs.count == 1, "\(runs.count) runs")
+        expect(!runs[0].arguments.contains("--filter"), "\(runs[0].arguments)")
+    })
+}
+
+/// Few selected: their files are named; most selected: those not are
+/// excluded, the shorter.
+@test
+fn theFilterIsTheShorterOfTheSelectedAndTheRest() throws {
+    try skip(if: !hasGit(), "no git to make a repository with")
+    try withTemporaryDirectory({ root in
+        let app = try affectedRepository(root)
+        try affectedEdit(app, "src/format.sb", "return 0", "return 1 - 1")
+        var runs = try affectedRuns(app, try affectedSelection(app))
+        require(runs.count == 1, "\(runs.count) runs")
+        let few: String[>..] = ["-p", "app", "--filter", "file:\"tests/FormatTests.sb*\"", "--seed", "1"]
+        expect(runs[0].arguments == few, "\(runs[0].arguments)")
+
+        try affectedEdit(app, "src/format.sb", "return 1 - 1", "return 0")
+        try affectedEdit(app, "src/lexer.sb", "return 1", "return 2 - 1")
+        runs = try affectedRuns(app, try affectedSelection(app), "tag:fast")
+        require(runs.count == 1, "\(runs.count) runs")
+        let most: String[>..] = ["-p", "app", "--filter", "(tag:fast) & (!(file:\"tests/FormatTests.sb*\"))", "--seed", "1"]
+        expect(runs[0].arguments == most, "\(runs[0].arguments)")
+    })
+}
+
+/// A filter past the budget gives way to the whole harness: more than
+/// selected, never a command line too long.
+@test
+fn aFilterTooLongRunsTheWholeHarness() throws {
+    try skip(if: !hasGit(), "no git to make a repository with")
+    try withTemporaryDirectory({ root in
+        let app = try affectedRepository(root)
+        try affectedEdit(app, "src/lexer.sb", "return 1", "return 2 - 1")
+        let runs = try affectedRuns(app, try affectedSelection(app), budget: 10)
+        require(runs.count == 1, "\(runs.count) runs")
+        let whole: String[>..] = ["-p", "app", "--seed", "1"]
+        expect(runs[0].arguments == whole, "\(runs[0].arguments)")
+        expect(runs[0].label.contains("every test run"), runs[0].label)
+    })
+}

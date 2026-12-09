@@ -2271,3 +2271,82 @@ fn main() {
 //@ source: a-load-read-on-the-way-to-a-failed-precondition-is-borrowed
 //@ run: dump sil -O --function Test.dropLast
 //@ view: grep ^sil @|load \[copy\]|destroy_value %8|end_borrow %8|unreachable
+//=== an-inlined-functions-parameter-from-an-objects-array-is-read-where-the-array-holds-it
+// padding(tree.styles[i]) with 'padding' inlined and reading its parameter
+// across a call and a branch (#661): the element is read in the array, not
+// copied whole. Where the inlined body writes the array before its last
+// read, the parameter keeps its copy.
+module Test
+struct Length {
+    var value: F32 = 0
+    var unit: U8 = 0
+}
+
+// 424 bytes of plain data.
+struct Style {
+    var paddings: Length[9] = [Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length()]
+    var other: Length[44] = [
+        Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(),
+        Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(),
+        Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(),
+        Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(),
+    ]
+    var written: U16 = 0
+}
+
+final class Tree {
+    var styles: Style[>..] = []
+}
+
+@inline(never)
+fn slotOf(_ written: U16) -> Int {
+    return written == 0 ? -1 : 8
+}
+
+@inline(always)
+fn padding(_ style: Style) -> F32 {
+    let at = slotOf(style.written)
+    return at < 0 ? 0 : style.paddings[at].value
+}
+
+@inline(always)
+fn paddingThenClear(_ style: Style, _ tree: Tree, _ i: Int) -> F32 {
+    let at = slotOf(style.written)
+    tree.styles[i].paddings[8].value = 0
+    return at < 0 ? 0 : style.paddings[at].value
+}
+
+struct Pass {
+    let tree: Tree
+
+    // Read in the array: no copy of the Style.
+    @inline(never)
+    fn twoReads(_ i: Int) -> F32 {
+        return padding(tree.styles[i])
+    }
+
+    // The array written before the last read: the parameter is a copy.
+    @inline(never)
+    fn cleared(_ i: Int) -> F32 {
+        return paddingThenClear(tree.styles[i], tree, i)
+    }
+}
+
+fn main() {
+    let tree = Tree()
+    tree.styles.append(Style())
+    var style = Style()
+    style.written = 1
+    style.paddings[8].value = 7
+    tree.styles.append(style)
+    let pass = Pass(tree: tree)
+    print("\(pass.twoReads(0)) \(pass.twoReads(1)) \(pass.cleared(1)) \(pass.twoReads(1))")
+}
+//=== an-inlined-functions-parameter-from-an-objects-array-is-read-where-the-array-holds-it-in-optimised-sil
+//@ source: an-inlined-functions-parameter-from-an-objects-array-is-read-where-the-array-holds-it
+//@ run: dump sil -O --function Test.Pass.twoReads --function Test.Pass.cleared
+//@ view: grep ^sil @|"array_get|destroy_value|end_borrow
+//=== an-inlined-functions-parameter-from-an-objects-array-is-read-where-the-array-holds-it-in-optimised-ir
+//@ source: an-inlined-functions-parameter-from-an-objects-array-is-read-where-the-array-holds-it
+//@ run: dump ir -O --function Test.Pass.twoReads
+//@ view: grep ^define|llvm\.memmove|llvm\.memcpy

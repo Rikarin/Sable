@@ -138,6 +138,10 @@ public struct NativeSplit {
     /// this stays whole.
     static let partBytes: Int = 1_000_000
 
+    /// The most bytes of IR of a function copied into each part that calls
+    /// it, as one always inlined is.
+    static let smallBytes: Int = 512
+
     /// The most parts a module is split into.
     static let mostParts: Int = 16
 
@@ -200,13 +204,17 @@ public struct NativeSplit {
             }
         }
 
-        // A group stops growing at half a part, so that the parts stay even
-        // (10-chat's clang took longer with groups unbounded).
+        // A group stops growing at a part's share of the module, so that the
+        // parts stay even (10-chat's clang took longer with groups
+        // unbounded); half of one kept png-decode's 'unfilter' from the
+        // group of its one caller.
         var group = Int[>..](repeating: -1, count: pieces.count)
         var grown = Int[>..](repeating: 0, count: pieces.count)
+        var total = 0
         for k in 0..<pieces.count {
             group[k] = k
             grown[k] = pieces[k].end - pieces[k].start
+            total += pieces[k].end - pieces[k].start + 1
         }
 
         for k in 0..<pieces.count {
@@ -214,7 +222,7 @@ public struct NativeSplit {
                 && !NativeSplit.contains(bytes, pieces[k].start, NativeSplit.lineEnd(bytes, pieces[k].start), " noinline") {
                 let a = NativeSplit.groupOf(&group, k)
                 let b = NativeSplit.groupOf(&group, referrer[k])
-                if a != b && grown[a] + grown[b] <= NativeSplit.partBytes / 2 {
+                if a != b && grown[a] + grown[b] <= total / parts {
                     group[a] = b
                     grown[b] += grown[a]
                 }
@@ -227,9 +235,7 @@ public struct NativeSplit {
         var load = Int[>..](repeating: 0, count: parts)
         var size = Int[>..](repeating: 0, count: pieces.count)
         var leaders: Int[>..] = []
-        var total = 0
         for k in 0..<pieces.count {
-            total += pieces[k].end - pieces[k].start + 1
             if pieces[k].entity == .First {
                 owner[k] = 0
                 load[0] += pieces[k].end - pieces[k].start
@@ -266,10 +272,25 @@ public struct NativeSplit {
             }
         }
 
+        // What another part uses: a definition only its own part uses stays
+        // internal, so that its part inlines it as the whole module did (an
+        // internal function called once is inlined whatever its size:
+        // png-decode's 'unfilter', hidden, was not, and its loops were not
+        // vectorised).
+        var exported = Bool[>..](repeating: false, count: pieces.count)
+        for k in 0..<pieces.count {
+            let placed = pieces[k].entity == .Function || pieces[k].entity == .First
+            for r in refers[k] {
+                if !placed || owner[k] != owner[r] {
+                    exported[r] = true
+                }
+            }
+        }
+
         var made: String[>..] = []
         for p in 0..<parts {
             let heading = p < headings.count ? headings[p] : ""
-            made.append(NativeSplit.part(ir, pieces, refers, owner, p, heading, total / parts))
+            made.append(NativeSplit.part(ir, pieces, refers, owner, exported, p, heading, total / parts))
         }
 
         return made
@@ -288,8 +309,9 @@ public struct NativeSplit {
     }
 
     /// Part 'p': every entity it has, in the order of the module, and a
-    /// declaration of each it uses that another part defines.
-    static fn part(_ ir: String, _ pieces: IrPiece[>..], _ refers: Int[>..][>..], _ owner: Int[>..], _ p: Int, _ heading: String, _ expected: Int) -> String {
+    /// declaration of each it uses that another part defines. What another
+    /// part uses ('exported') is made hidden, the rest left as it is.
+    static fn part(_ ir: String, _ pieces: IrPiece[>..], _ refers: Int[>..][>..], _ owner: Int[>..], _ exported: Bool[>..], _ p: Int, _ heading: String, _ expected: Int) -> String {
         var present = Bool[>..](repeating: false, count: pieces.count)
         var declared = Bool[>..](repeating: false, count: pieces.count)
         var work: Int[>..] = []
@@ -322,7 +344,7 @@ public struct NativeSplit {
             text.append(utf8: heading, from: 0, to: heading.utf8Count)
             for k in 0..<pieces.count {
                 let piece = pieces[k]
-                if piece.entity == .Shared || present[k] && piece.entity == .Copied {
+                if piece.entity == .Shared || present[k] && (piece.entity == .Copied || !exported[k]) {
                     text.append(utf8: ir, from: piece.start, to: piece.end)
                 } else if present[k] {
                     NativeSplit.writeHidden(&text, ir, bytes, piece)
@@ -399,7 +421,11 @@ public struct NativeSplit {
                 let nameStart = at < 0 ? end : NativeSplit.nameStart(bytes, at)
                 let nameEnd = at < 0 ? end : NativeSplit.nameEnd(bytes, nameStart, end)
                 let local = NativeSplit.hasAt(bytes, i, "define internal ") || NativeSplit.hasAt(bytes, i, "define private ")
-                let inlined = local && NativeSplit.contains(bytes, i, end, " alwaysinline")
+                // A small one too: the whole module inlined it wherever it was
+                // called, which a part that only declares it cannot (a slice's
+                // release, called in png-decode's loops, kept them from being
+                // vectorised).
+                let inlined = local && (NativeSplit.contains(bytes, i, end, " alwaysinline") || last - i <= NativeSplit.smallBytes && !NativeSplit.contains(bytes, i, end, " noinline"))
                 let copied = inlined || NativeSplit.linksOnce(bytes, i)
                 pieces.append(IrPiece(start: i, end: last, entity: copied ? .Copied : .Function, nameStart: nameStart, nameEnd: nameEnd, rest: i, isFunction: true))
                 i = last + 1

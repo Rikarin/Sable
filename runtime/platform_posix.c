@@ -4,11 +4,10 @@
 
 #include <dirent.h>
 #include <dlfcn.h>
-#if defined(__ANDROID__)
-#include <unwind.h>
-#else
+#if !defined(__ANDROID__)
 #include <execinfo.h>
 #endif
+#include <unwind.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -110,22 +109,52 @@ __attribute__((noinline)) static int capture_frames(void **frames, int capacity)
 static bool program_symbol(const void *at, const char **symbol, const void **start, const void **image);
 #endif
 
+// Whether the symbol dladdr gave is the function the address is in. It
+// gives the nearest symbol before the address, which for a function with
+// none of its own (an internal one, not exported, or its symbol stripped)
+// is another function's (#766). The symbol's size says, where the system
+// gives it (glibc's dladdr1); otherwise the unwind tables' function holding
+// the address must start at the symbol. Where neither can tell, it is not
+// taken.
+static bool symbol_holds(const char *at, const Dl_info *info) {
+    if (info->dli_sname == NULL || info->dli_saddr == NULL) {
+        return false;
+    }
+
+#if defined(__GLIBC__)
+    Dl_info again;
+    const ElfW(Sym) *entry = NULL;
+    if (dladdr1(at, &again, (void **)&entry, RTLD_DL_SYMENT) != 0 && entry != NULL && entry->st_size > 0 && again.dli_saddr == info->dli_saddr) {
+        return (uintptr_t)at - (uintptr_t)info->dli_saddr < (uintptr_t)entry->st_size;
+    }
+#endif
+
+    return _Unwind_FindEnclosingFunction((void *)at) == info->dli_saddr;
+}
+
 // A frame as 'sable.Module.function at file:line:column' where the line
 // table places it (a debug build's), 'sable.Module.function + offset' where
-// only the symbol is known, its address otherwise. The return address is
-// looked up one byte back: after a call that never returns, it is past the
-// end of the caller, inside whatever comes next; one byte back is in the
-// call, whose line is the one that made it.
+// only the symbol is known, and otherwise the file of the image it is in
+// and its offset there ('program + 0x1a2b'), which a symbolizer turns into
+// a function, or its address. A symbol is taken only where it is the
+// function's (symbol_holds). The return address is looked up one byte
+// back: after a call that never returns, it is past the end of the caller,
+// inside whatever comes next; one byte back is in the call, whose line is
+// the one that made it.
 static void name_frame(void *frame, char *text, size_t size) {
     const char *at = (const char *)frame - 1;
     Dl_info info;
     char place[300];
     const char *symbol = NULL;
     const void *start = NULL, *image = NULL;
+    const char *file = NULL;
     if (dladdr(at, &info) != 0) {
-        symbol = info.dli_sname;
-        start = info.dli_saddr;
         image = info.dli_fbase;
+        file = info.dli_fname;
+        if (symbol_holds(at, &info)) {
+            symbol = info.dli_sname;
+            start = info.dli_saddr;
+        }
     }
 
 #if defined(__linux__)
@@ -137,8 +166,8 @@ static void name_frame(void *frame, char *text, size_t size) {
 #endif
 
     // A program whose local symbols are stripped (#300) has none of its own
-    // functions': dladdr gives the nearest left before it, or none. The
-    // debug information names the function.
+    // functions': dladdr's nearest left before it is not taken
+    // (symbol_holds). The debug information names the function.
     const char *function = NULL;
     const void *function_start = NULL;
     if ((symbol == NULL || strncmp(symbol, "sable", 5) != 0) && frame_function(at, image, &function, &function_start)
@@ -155,6 +184,9 @@ static void name_frame(void *frame, char *text, size_t size) {
         } else {
             snprintf(text, size, "%s + %ld", symbol, (long)(at + 1 - (const char *)start));
         }
+    } else if (file != NULL && file[0] != '\0' && image != NULL) {
+        const char *base = strrchr(file, '/');
+        snprintf(text, size, "%s + 0x%lx", base != NULL ? base + 1 : file, (unsigned long)((const char *)frame - (const char *)image));
     } else {
         snprintf(text, size, "%p", frame);
     }

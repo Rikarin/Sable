@@ -111,12 +111,62 @@ __attribute__((noinline)) static int capture_frames(void **frames, int capacity)
     return (int)CaptureStackBackTrace(1, (DWORD)capacity, frames, NULL);
 }
 
+// Whether the symbol SymFromAddr gave is the function the address is in.
+// It gives the nearest symbol before the address, which for a function with
+// none of its own is another function's (#766): an optimised build's PDB
+// has a public symbol only for what is external, and none for the program's
+// internal functions. A symbol of the debug information has its size; a
+// public one has none, and is the function's only where the unwind table's
+// function holding the address starts at it. A function with no unwind
+// information (one that calls nothing and keeps nothing on the stack) cannot
+// be told from the function before it, so is named by none.
+static bool symbol_holds(const SYMBOL_INFO *symbol, const char *at) {
+    DWORD64 address = (DWORD64)(uintptr_t)at;
+    if (symbol->Size > 0) {
+        return address >= symbol->Address && address - symbol->Address < symbol->Size;
+    }
+
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_ARM64) || defined(__aarch64__)
+    DWORD64 base = 0;
+    PRUNTIME_FUNCTION entry = RtlLookupFunctionEntry(address, &base, NULL);
+    return entry != NULL && base + entry->BeginAddress == symbol->Address;
+#else
+    return true;
+#endif
+}
+
+// A frame no symbol names: the file of the image it is in and its offset
+// there ('program.exe + 0x1a2b'), which a debugger or a symbolizer given the
+// image's PDB turns into a function; its address where no image holds it.
+static void name_frame_unnamed(void *frame, char *text, size_t size) {
+    HMODULE module = NULL;
+    char path[MAX_PATH];
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)frame, &module)
+        && module != NULL) {
+        DWORD length = GetModuleFileNameA(module, path, MAX_PATH);
+        if (length > 0 && length < MAX_PATH) {
+            const char *file = path;
+            for (const char *c = path; *c != '\0'; c++) {
+                if (*c == '\\' || *c == '/') {
+                    file = c + 1;
+                }
+            }
+
+            snprintf(text, size, "%s + 0x%llx", file, (unsigned long long)((const char *)frame - (const char *)module));
+            return;
+        }
+    }
+
+    snprintf(text, size, "%p", frame);
+}
+
 // A frame as 'sable.Module.function at file:line' where the PDB has its
 // line (a debug build's, described in CodeView), 'sable.Module.function +
-// offset' where it has only the symbol, and its address otherwise, named
-// from the program's PDB, which the link always writes. The return address
-// is looked up one byte back, as on POSIX. DbgHelp is not safe to call
-// from two threads at once, so the lookups take turns.
+// offset' where it has only the symbol, and its image and offset otherwise
+// (name_frame_unnamed), named from the program's PDB, which the link always
+// writes. A symbol is taken only where it is the function's (symbol_holds).
+// The return address is looked up one byte back, as on POSIX. DbgHelp is
+// not safe to call from two threads at once, so the lookups take turns.
 static void name_frame(void *frame, char *text, size_t size) {
     static bool started, symbols;
     static SRWLOCK lock = SRWLOCK_INIT;
@@ -165,7 +215,7 @@ static void name_frame(void *frame, char *text, size_t size) {
     memset(&line, 0, sizeof line);
     line.SizeOfStruct = sizeof line;
     DWORD displacement = 0;
-    if (symbols && SymFromAddr(process, (DWORD64)(uintptr_t)at, &offset, &symbol.info)) {
+    if (symbols && SymFromAddr(process, (DWORD64)(uintptr_t)at, &offset, &symbol.info) && symbol_holds(&symbol.info, at)) {
         char demangled[300];
         const char *name = symbol_demangle(symbol.info.Name, demangled, sizeof demangled);
         if (SymGetLineFromAddr64(process, (DWORD64)(uintptr_t)at, &displacement, &line) && line.FileName != NULL && line.LineNumber != 0) {
@@ -185,7 +235,7 @@ static void name_frame(void *frame, char *text, size_t size) {
             snprintf(text, size, "%s + %lld", name, (long long)offset + 1);
         }
     } else {
-        snprintf(text, size, "%p", frame);
+        name_frame_unnamed(frame, text, size);
     }
 
     ReleaseSRWLockExclusive(&lock);

@@ -222,8 +222,9 @@ thread and of the processes waited for, in place of the clock's.
 them. `--compare <git ref>` builds the benchmarks as they were at a commit
 (`git archive`, so nothing of the working tree is touched) with this compiler,
 and `--job <name>=<words>` builds or runs them another way: a level,
-`--exclusivity=...`, `SABLE_WORKERS=1`, `ref=...`,
-or `sable=<path>` for another compiler. Jobs are run in turn, launch by launch
+`--exclusivity=...`, `--profile-use=<file>` (the guesses a profile makes,
+below), `SABLE_WORKERS=1`, `ref=...`, or `sable=<path>` for another compiler;
+`--profile-use <file>` alone builds them all so. Jobs are run in turn, launch by launch
 (three of each), so that what the machine does is done to all of them, and
 each is compared with the first. The test is **Mann-Whitney's**, on all the
 samples, rather than Welch's t: a benchmark's samples have a floor and a tail
@@ -263,7 +264,8 @@ counted: a function changed since the profile was made, or built with other
 options (another level, `-g`, `--exclusivity`), has no sites the profile
 names, and is built as without one, so a stale profile is ignored, never
 wrong. Both need an optimised build of a file; a package's build takes
-neither yet. (`compiler/src/SIL/CallProfile.sb`, and the runtime's
+neither yet. `sable bench --profile-use` builds the benchmarks with a
+profile's guesses, made by a run of the program's `main`. (`compiler/src/SIL/CallProfile.sb`, and the runtime's
 `profile.c`.)
 
 `sable fuzz` fuzzes a `@fuzz` function — one that takes the fuzzer's bytes,

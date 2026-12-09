@@ -979,7 +979,46 @@ extension FunctionEmitter {
                 line("br i1 \(lengths), label %\(bytes), label %\(decided)")
                 continueAt(bytes)
                 let called = fresh()
-                line("\(called) = call zeroext i1 @sable_string_equal(ptr \(operands[0]), ptr \(operands[1]))")
+                let literal = builtin.operands.first(where: { $0 is StringLiteralInst }) as? StringLiteralInst
+                let count = literal?.value.utf8Count ?? 0
+                if count >= 1 && count <= 16 {
+                    // A literal of at most 16 bytes, which the other has as
+                    // many of: compared in at most two loads of each, the
+                    // second overlapping the first where the count is no
+                    // power of two, and no call. The literal's loads fold.
+                    let width = count >= 8 ? 8 : count >= 4 ? 4 : count >= 2 ? 2 : 1
+                    var offsets: Int[>..] = [0]
+                    if count != width {
+                        offsets.append(count - width)
+                    }
+
+                    var halves: String[>..] = []
+                    for offset in offsets {
+                        var loaded: String[>..] = []
+                        for operand in operands {
+                            let base = fresh()
+                            let at = fresh()
+                            let value = fresh()
+                            line("\(base) = getelementptr inbounds %SableStringHeader, ptr \(operand), i64 1")
+                            line("\(at) = getelementptr inbounds i8, ptr \(base), i64 \(offset)")
+                            line("\(value) = load i\(width * 8), ptr \(at), align 1")
+                            loaded.append(value)
+                        }
+
+                        let half = fresh()
+                        line("\(half) = icmp eq i\(width * 8) \(loaded[0]), \(loaded[1])")
+                        halves.append(half)
+                    }
+
+                    if halves.count == 1 {
+                        line("\(called) = and i1 \(halves[0]), true")
+                    } else {
+                        line("\(called) = and i1 \(halves[0]), \(halves[1])")
+                    }
+                } else {
+                    line("\(called) = call zeroext i1 @sable_string_equal(ptr \(operands[0]), ptr \(operands[1]))")
+                }
+
                 line("br label %\(decided)")
                 continueAt(decided)
                 line("\(equal) = phi i1 [ true, %\(start) ], [ false, %\(measure) ], [ \(called), %\(bytes) ]")

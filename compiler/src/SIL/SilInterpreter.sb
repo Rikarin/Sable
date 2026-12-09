@@ -131,6 +131,22 @@ public final class SilInterpreter {
     let depthLimit: Int
     var steps: Int = 0
 
+    /// Where the stack of the thread 'run' runs on began, near enough: the
+    /// address of a local of its first frame; 0 before it runs. A call that
+    /// finds less than 'stackReserve' of the stack left traps as one past
+    /// the depth limit does, whatever the depth: the limit counts calls,
+    /// while the stack is what runs out (#685).
+    var stackStart: Int = 0
+
+    /// The stack of the thread the interpreter runs on.
+    static let stackSize: Int = 512 * 1024 * 1024
+
+    /// What a call must find left of the stack: room for what it does
+    /// besides calling, such as a builtin, a release of a long chain of
+    /// objects or the trap's report. A SIL call of a release build takes
+    /// under 5 KB of it (100,000 nested fit), a debug build's more.
+    static let stackReserve: Int = 64 * 1024 * 1024
+
     var literals: Dictionary<StringLiteralInst, HeapString> = [:]
 
     public init(_ silModule: SilModule, _ stepLimit: Int = 10_000_000, _ depthLimit: Int = 2_000) {
@@ -1782,9 +1798,9 @@ extension SilInterpreter {
     /// result is released, so that 'liveObjects' counts only what the
     /// program leaked.
     ///
-    /// The C# runs it on a thread of its own, with a stack of 512 MB, for a
-    /// deep program; the depth limit, not the stack, is what stops a runaway
-    /// recursion.
+    /// It runs on a thread of its own, with a stack of 'stackSize' bytes,
+    /// for a deep program; the depth limit, or the stack's end in sight,
+    /// stops a runaway recursion with a trap.
     public fn run(_ function: String, _ arguments: AnyValue[>..] = []) throws(SilTrap) -> AnyValue {
         guard let target = silModule.find(function) else {
             fatalError("no function @\(function)")
@@ -1792,20 +1808,26 @@ extension SilInterpreter {
 
         // Each SIL call is a native call here, and a deep program (a parser
         // given 500 nested arrays) needs more stack than a thread is given
-        // by default. The depth limit, not the stack, is what stops a
-        // runaway recursion. The interpreter is the thread's alone while it
-        // runs: this one waits for it (unsafe: what it captures is not
+        // by default. What a SIL call takes of it depends on the build and
+        // the instructions, so the stack left is what each call checks
+        // (SilInterpreter.call). The interpreter is the thread's alone while
+        // it runs: this one waits for it (unsafe: what it captures is not
         // Sendable).
         var result: AnyValue = none
         var failure: SilTrap? = none
         unsafe {
             _ = Thread.scope { scope in
-                scope.spawn(stackSize: 512 * 1024 * 1024) {
+                scope.spawn(stackSize: SilInterpreter.stackSize) {
+                    self.stackStart = SilInterpreter.stackAddress()
                     do {
                         result = try self.runHere(target, arguments)
                     } catch {
                         failure = error
                     }
+
+                    // A call made after, on another thread, is not measured
+                    // against this one's stack.
+                    self.stackStart = 0
                 }
             }
         }
@@ -1888,8 +1910,18 @@ extension SilInterpreter {
         }
     }
 
+    /// Where the caller's stack is now: the address of a local of its frame.
+    static fn stackAddress() -> Int {
+        var marker = 0
+        return Memory.withPointer(to: &marker) { place in place.address }
+    }
+
     fn call(_ function: SilFunction, _ arguments: AnyValue[>..], _ depth: Int) throws(SilTrap) -> AnyValue {
-        if depth > depthLimit {
+        // A stack grows down on every target the compiler runs on; the
+        // distance is taken either way all the same.
+        let distance = stackStart == 0 ? 0 : stackStart - SilInterpreter.stackAddress()
+        let used = distance < 0 ? -distance : distance
+        if depth > depthLimit || used > SilInterpreter.stackSize - SilInterpreter.stackReserve {
             throw SilTrap("stack overflow: calls nested too deeply", located: false)
         }
 

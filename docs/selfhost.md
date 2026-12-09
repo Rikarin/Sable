@@ -1789,7 +1789,7 @@ them (45%), emit 29 s and clang 139 s.
 
 1. **The SIL passes, 34–38% of the build, on one thread.** Every unit is
    lowered, verified, optimised and emitted in turn in one loop
-   (compiler/src/Driver/Build/IncrementalBuild.sb:1272, `lower` at :1284):
+   (compiler/src/Driver/Build/IncrementalBuild.sb:1218, `lower` at :1230):
    sil + verify + passes + emit are 404–413 s on one core while 23 more wait.
    Within them Simplify is the heaviest pass, and in an `-Os` library unit
    nearly half: its loop (compiler/src/SIL/Simplify.sb:55–68) runs all
@@ -1802,16 +1802,41 @@ them (45%), emit 29 s and clang 139 s.
    only the rewrites the last change can enable, and skips a function no
    pass has changed since its last run.
 2. **clang on the units, 26–27%, never overlapping the compiler.** The
-   standard library's unit is compiled to its archive inside the lowering
-   loop, before the next unit starts (IncrementalBuild.sb:1342), and the
-   workspace's units only after all of them are lowered
-   (IncrementalBuild.sb:1355), in lock-step batches of `-j` that wait for
-   the slowest of each (`compileAll`, IncrementalBuild.sb:786–812). *Idea:*
-   hand each unit's IR to a pool of `-j` clang workers as soon as it is
-   emitted, so that clang's 200 s run under the lowering of the next units
-   (over 400 s): the build would wait only for the last unit's clang, and each
-   unit's IR text would be freed as soon as its clang is done rather than
-   held until the end.
+   standard library's unit was compiled to its archive inside the lowering
+   loop, before the next unit started, and the workspace's units only after
+   all of them were lowered, in lock-step batches of `-j` that waited for
+   the slowest of each. *Done:* each unit's IR goes to clang as soon as it
+   is emitted, on a thread of its own, at most `-j` at once (`ClangPool`,
+   compiler/src/Driver/Build/ClangPool.sb), while the next unit is lowered;
+   the build waits only for the clangs still running when the last unit is
+   emitted, and each unit's IR is freed once its clang is done. What each
+   gave is read in the order the units were handed over, and the link's
+   inputs are in the units' order, so the program is the same bytes (a
+   build of `compiler/` by the builder before and after the change, in two
+   places, gave the same `sable.exe` and PDB). `clang (units, summed)` is
+   now the time the clangs took on their threads, beside the other phases,
+   and `clang (units, waited for)` the time the build stood waiting for
+   them. With no pool of workers (`SABLE_WORKERS=0`) a library unit's
+   clang and archive are run in turn on the build's thread, since the
+   archiver is run in a task that only that thread could run.
+
+   Measured as above (`-j 2`, cold, an empty `SABLE_HOME`), the build
+   before and after the change run at once, each in a copy of the
+   repository, twice; the second pair ran with the machine at 100%:
+
+   | Builder | wall | own CPU | tree CPU | own peak | peak commit |
+   |---|---:|---:|---:|---:|---:|
+   | before, run 1 | 695 s | 357 s | 1,144 s | 2,627 MB | 7,272 MB |
+   | after, run 1 | 499 s | 353 s | 1,072 s | 3,664 MB | 7,358 MB |
+   | before, run 2 | 1,389 s | 476 s | 1,301 s | 2,851 MB | 7,232 MB |
+   | after, run 2 | 1,134 s | 461 s | 1,303 s | 2,853 MB | 7,012 MB |
+
+   The build waited 15 s (run 1) and 21 s (run 2) for the units' clangs,
+   where it waited 199 s and 293 s before. The compiler's own peak moves
+   by a gigabyte between runs of the same build (the table above); a clang
+   running while the next unit is lowered holds up to three copies of its
+   unit's IR (as given, for the target, as written), which the build did
+   not hold beside a unit's lowering before.
 3. **The ThinLTO link, 14–19%.** lld-link runs the LTO backend over every
    unit's bitcode, `-O3` again, in one process
    (compiler/src/CodeGen/NativeObjects.sb:178, its cache at :192 helps only
@@ -1825,7 +1850,7 @@ them (45%), emit 29 s and clang 139 s.
    `/opt:lldltojobs`; the tree's processor time suggests about four on
    average, from what clang's two at a time leave).
 
-Smaller: the pre-pass verifier (IncrementalBuild.sb:1716) is 12 s of a
+Smaller: the pre-pass verifier (IncrementalBuild.sb:1648) is 12 s of a
 release build, which the verifier after the passes would also catch,
 naming no pass; and the generators take 17–22 s of a cold build and 1–2 s
 of a warm one that keeps their files.

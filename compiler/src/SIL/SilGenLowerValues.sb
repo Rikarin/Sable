@@ -226,6 +226,111 @@ extension FunctionLowering {
         return isA
     }
 
+    /// 'n as? Status': the case an integer is, or none where no case is it,
+    /// the integer compared in its own type with each case's value it can
+    /// hold. A '@flags' enum's value is the integer itself when each of its
+    /// bits is a case's, and none otherwise.
+    fn caseOfInteger(_ conversion: BoundConversion, _ to: NamedTypeSymbol) -> SilValue? {
+        guard let value = expression(conversion.operand), let wrapped = lowerType(conversion.type) as? EnumType, let toRaw = lowerType(generator.compilation.enumRawType(to)),
+            let from = SilType.integerInfo(value.type), let raw = SilType.integerInfo(toRaw) else {
+            return missing(conversion, "'as?' from '\(conversion.operand.type.toDisplayString())' to '\(to.name)'")
+        }
+
+        let compare = "cmp_eq_\(value.type)"
+        var cases: EnumCaseSymbol[>..] = []
+        var mask: I128 = 0
+        for member in to.originalDefinition.members {
+            if let enumCase = member as? EnumCaseSymbol {
+                cases.append(enumCase)
+                mask = mask | FunctionLowering.caseValue(enumCase, raw)
+            }
+        }
+
+        let joined = function.addBlock()
+        let made = joined.addArgument(wrapped)
+        if to.isFlags {
+            // Each bit a case's: the value and'd with the bits no case has is
+            // 0, in the integer's own type; and a value of the raw type.
+            let outside = FunctionLowering.truncated(~mask, from)
+            let stray = emit(BuiltinInst("and_\(value.type)", value.type, [value, emit(IntegerLiteralInst(value.type, wide: outside))]))
+            var fits = emit(BuiltinInst(compare, SilType.bool, [stray, emit(IntegerLiteralInst(value.type, 0))]))
+            if from.signed {
+                let positive = emit(BuiltinInst("cmp_ge_\(value.type)", SilType.bool, [value, emit(IntegerLiteralInst(value.type, 0))]))
+                fits = emit(BuiltinInst("and_Bool", SilType.bool, [fits, positive]))
+            }
+
+            let found = function.addBlock()
+            let stays = function.addBlock()
+            jump(CondBranchInst(fits, found, [], stays, []))
+            current = found
+            let converted = value.type == toRaw ? value : emit(BuiltinInst("wrap_\(value.type)_\(toRaw)", toRaw, [value]))
+            branch(joined, [emit(EnumInst(wrapped, wrapped.caseIndex("Some"), converted))])
+            current = stays
+            branch(joined, [emit(EnumInst(wrapped, wrapped.caseIndex("None"), none))])
+            current = joined
+            return made
+        }
+
+        guard let enumType = FunctionLowering.optionalOf(wrapped)?.payload as? EnumType else {
+            return missing(conversion, "'as?' to '\(to.name)'")
+        }
+
+        for enumCase in cases {
+            let wanted = FunctionLowering.caseValue(enumCase, raw)
+            if !FunctionLowering.holds(from, wanted) {
+                continue
+            }
+
+            let found = function.addBlock()
+            let next = function.addBlock()
+            let same = emit(BuiltinInst(compare, SilType.bool, [value, emit(IntegerLiteralInst(value.type, wide: wanted))]))
+            jump(CondBranchInst(same, found, [], next, []))
+            current = found
+            branch(joined, [emit(EnumInst(wrapped, wrapped.caseIndex("Some"), emit(EnumInst(enumType, enumType.caseIndex(enumCase.name), none))))])
+            current = next
+        }
+
+        branch(joined, [emit(EnumInst(wrapped, wrapped.caseIndex("None"), none))])
+        current = joined
+        return made
+    }
+
+    /// The integer a case is, read as its raw type's: a U64 case past I64's
+    /// greatest is that, not negative.
+    static fn caseValue(_ enumCase: EnumCaseSymbol, _ raw: (bits: Int, signed: Bool)) -> I128 {
+        return FunctionLowering.truncated(I128(enumCase.rawValue), raw)
+    }
+
+    /// The integer a type of so many bits keeps of a wider one: its low
+    /// bits, read as that type's.
+    static fn truncated(_ value: I128, _ type: (bits: Int, signed: Bool)) -> I128 {
+        if type.bits >= 128 {
+            return value
+        }
+
+        let modulus = I128(1) << I128(type.bits)
+        var low = value & (modulus - 1)
+        if type.signed && low >= modulus >> 1 {
+            low = low - modulus
+        }
+
+        return low
+    }
+
+    /// Whether an integer type holds a value.
+    static fn holds(_ type: (bits: Int, signed: Bool), _ value: I128) -> Bool {
+        if type.bits >= 128 {
+            return type.signed || value >= 0
+        }
+
+        let modulus = I128(1) << I128(type.bits)
+        if type.signed {
+            return value >= -(modulus >> 1) && value < modulus >> 1
+        }
+
+        return value >= 0 && value < modulus
+    }
+
     fn numericConversion(_ conversion: BoundConversion) -> SilValue? {
         guard var value = expression(conversion.operand), let target = lowerType(conversion.type) else {
             return none

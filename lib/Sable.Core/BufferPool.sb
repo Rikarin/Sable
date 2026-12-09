@@ -170,15 +170,15 @@ public final class BufferPool {
         }
     }
 
-    // The bucket whose buffers have room for 'count' bytes.
+    // The bucket whose buffers have room for 'count' bytes: that of the
+    // smallest power of two from 256 that is at least 'count'.
     static fn bucket(forAtLeast count: Int) -> Int {
-        var index = 0
-        while BufferPool.smallest << index < count {
-            index += 1
-        }
-
-        return index
+        return count <= BufferPool.smallest ? 0 : 56 - (count - 1).leadingZeroCount
     }
+
+    // The bucket of a buffer with room for 'room' bytes, at least 256: that
+    // of the largest power of two the room covers.
+    static fn bucket(holding room: Int) -> Int => 55 - room.leadingZeroCount
 }
 
 extension BufferPool {
@@ -197,7 +197,7 @@ extension BufferPool {
     public static var shared: SharedBufferPool => SharedBufferPool()
 }
 
-/// The running thread's own BufferPool, which `BufferPool.shared` gives: a
+/// The running thread's own pool, which `BufferPool.shared` gives: a
 /// handle that holds nothing, so it may be kept and handed to any task.
 public struct SharedBufferPool: Sendable {
     /// A handle on the running thread's pool.
@@ -206,20 +206,31 @@ public struct SharedBufferPool: Sendable {
     /// An empty buffer with room for at least 'minimumCapacity' bytes, from
     /// the running thread's pool or new.
     public fn rent(minimumCapacity: Int) -> U8[>..] {
-        return threadBufferPool().rent(minimumCapacity: minimumCapacity)
+        precondition(minimumCapacity >= 0, "cannot rent \(minimumCapacity) bytes")
+        let index = BufferPool.bucket(forAtLeast: minimumCapacity)
+        if index < ThreadBufferPool.sizes, let kept = ThreadBufferPool.running().take(index) {
+            return kept
+        }
+
+        var fresh: U8[>..] = []
+        fresh.reserveCapacity(index < ThreadBufferPool.sizes ? BufferPool.smallest << index : minimumCapacity)
+        return fresh
     }
 
     /// The buffer kept by the running thread's pool for a later rent.
     public fn giveBack(_ buffer: consuming U8[>..]) {
-        threadBufferPool().giveBack(move buffer)
+        let room = buffer.capacity
+        if room >= BufferPool.smallest && room <= ThreadBufferPool.largest {
+            ThreadBufferPool.running().keep(move buffer, BufferPool.bucket(holding: room))
+        }
     }
 
     /// How many buffers the running thread's pool holds.
-    public var count: Int => threadBufferPool().count
+    public var count: Int => ThreadBufferPool.running().count
 
     /// Every buffer the running thread's pool holds let go.
     public fn trim() {
-        threadBufferPool().trim()
+        ThreadBufferPool.running().trim()
     }
 }
 
@@ -228,29 +239,127 @@ public struct SharedBufferPool: Sendable {
 @inline(always)
 fn bufferPoolKey() -> Int => 1 << 32 | 1
 
-/// The running thread's shared pool, made the first time it is asked for.
-/// It is in raw memory, so what it holds is shared; a buffer rented from it
-/// is unmarked as it is taken out, and written as a fresh one is (#749).
-@inline(always)
-fn threadBufferPool() -> BufferPool {
-    let found = Runtime.threadLocalFind(bufferPoolKey())
-    unsafe {
-        return RawPtr<BufferPool>(address: found != 0 ? found : madeThreadBufferPool()).load()
-    }
-}
+/// A thread's shared pool, in raw memory of its own, made the first time
+/// the thread asks for it: for each size of buffer, from 256 bytes to
+/// 1 MiB, how many it keeps, and up to 8 of them. A buffer is moved in and
+/// out of its place, so that nothing is retained: a BufferPool, an object,
+/// kept here would be shared, and retained atomically at each rent and
+/// give-back, its arrays of buffers changed through the runtime. What is
+/// given back is shared as it is stored, and unmarked as it is rented while
+/// the renter alone holds it (#749).
+struct ThreadBufferPool {
+    let counts: RawPtr<Int>
+    let buffers: RawPtr<U8[>..]>
 
-@inline(never)
-fn madeThreadBufferPool() -> Int {
-    unsafe {
-        let place = RawPtr<BufferPool>.allocate(count: 1)
-        place.initialize(to: BufferPool(maximumPerSize: 8, maximumCapacity: 1 << 20))
-        Runtime.setThreadLocal(bufferPoolKey(), place.address) {
-            unsafe {
-                place.deinitialize()
-                place.deallocate()
+    static var sizes: Int => 13
+    static var perSize: Int => 8
+    static var largest: Int => BufferPool.smallest << (ThreadBufferPool.sizes - 1)
+
+    init(_ address: Int) {
+        counts = RawPtr<Int>(address: address)
+        buffers = RawPtr<U8[>..]>(address: address + ThreadBufferPool.sizes * 8)
+    }
+
+    /// The running thread's.
+    @inline(always)
+    static fn running() -> ThreadBufferPool {
+        let found = Runtime.threadLocalFind(bufferPoolKey())
+        return ThreadBufferPool(found != 0 ? found : ThreadBufferPool.made())
+    }
+
+    @inline(never)
+    static fn made() -> Int {
+        unsafe {
+            let room = NativeMemory.allocate(byteCount: ThreadBufferPool.sizes * (1 + ThreadBufferPool.perSize) * 8, alignment: 8, zeroed: true)
+            let address = room.address
+            Runtime.setThreadLocal(bufferPoolKey(), address) {
+                ThreadBufferPool(address).trim()
+                unsafe {
+                    NativeMemory.deallocate(room)
+                }
+            }
+
+            return address
+        }
+    }
+
+    /// A buffer of size 'index' no one else holds, emptied: the last given
+    /// back first. One still held elsewhere is passed over, as emptying it
+    /// would copy it.
+    fn take(_ index: Int) -> U8[>..]? {
+        let first = index * ThreadBufferPool.perSize
+        unsafe {
+            let count = counts.load(at: index)
+            var at = count - 1
+            while at >= 0 {
+                var kept = buffers.move(at: first + at)
+                if kept.isUniquelyReferenced() {
+                    if at != count - 1 {
+                        buffers.initialize(to: buffers.move(at: first + count - 1), at: first + at)
+                    }
+
+                    counts.store(count - 1, at: index)
+                    Runtime.unshare(&kept)
+                    kept.removeAll(keepingCapacity: true)
+                    return kept
+                }
+
+                buffers.initialize(to: move kept, at: first + at)
+                at -= 1
             }
         }
 
-        return place.address
+        return none
+    }
+
+    /// The buffer kept among those of size 'index', its room intact; let go
+    /// when 8 are kept that no one else holds, or in place of one held
+    /// elsewhere, which may never be rented again.
+    fn keep(_ buffer: consuming U8[>..], _ index: Int) {
+        let first = index * ThreadBufferPool.perSize
+        unsafe {
+            let count = counts.load(at: index)
+            if count < ThreadBufferPool.perSize {
+                buffers.initialize(to: move buffer, at: first + count)
+                counts.store(count + 1, at: index)
+                return
+            }
+
+            var at = 0
+            while at < count {
+                var held = buffers.move(at: first + at)
+                if !held.isUniquelyReferenced() {
+                    buffers.initialize(to: move buffer, at: first + at)
+                    return
+                }
+
+                buffers.initialize(to: move held, at: first + at)
+                at += 1
+            }
+        }
+    }
+
+    /// How many buffers it keeps.
+    var count: Int {
+        get {
+            var total = 0
+            for index in 0..<ThreadBufferPool.sizes {
+                unsafe {
+                    total += counts.load(at: index)
+                }
+            }
+
+            return total
+        }
+    }
+
+    /// Every buffer let go.
+    fn trim() {
+        for index in 0..<ThreadBufferPool.sizes {
+            unsafe {
+                buffers.advanced(by: index * ThreadBufferPool.perSize).deinitialize(count: counts.load(at: index))
+                counts.store(0, at: index)
+            }
+        }
     }
 }

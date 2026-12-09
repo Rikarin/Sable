@@ -839,13 +839,16 @@ extension FunctionLowering {
         return result
     }
 
-    /// 'a.next?.v = 9': when there is a next, its v is stored, and the value
-    /// evaluated only then; when there is none, nothing is. An object is
+    /// 'a.next?.v = 9', 'a?.inner.x -= 1', 'xs?[i] *= 2': when the chain
+    /// has a value, the place it reaches is stored to, and the value — the
+    /// indices on the way, and for a compound assignment the place read —
+    /// evaluated only then; when it has none, nothing is. An object is
     /// written where it is; so is a value, in the optional's payload
-    /// ('enum_payload_addr'), with no copy taken out of it. Used as a value,
-    /// it is what was stored, wrapped, or none when nothing was — or, where
-    /// the chain flattens, what was stored.
-    fn chainedAssignment(_ assignment: BoundAssignment, _ target: BoundFieldAccess, _ chainedFrom: BoundExpression, asValue: Bool = false) -> SilValue? {
+    /// ('enum_payload_addr'), with no copy taken out of it. A chain further
+    /// on, 'a?.next?.v', is the store of the place reached, in turn. Used as
+    /// a value, it is what was stored, wrapped, or none when nothing was —
+    /// or, where the chain flattens, what was stored.
+    fn chainedAssignment(_ assignment: BoundAssignment, _ root: BoundExpression, asValue: Bool = false) -> SilValue? {
         var resultType: EnumType? = none
         if asValue {
             guard let lowered = lowerType(assignment.type) as? EnumType else {
@@ -855,20 +858,19 @@ extension FunctionLowering {
             resultType = lowered
         }
 
-        let flattens = target.flattensChain
-        let unwrappedType = (sub(chainedFrom.type) as! OptionalTypeSymbol).underlyingType
-        let writesBack = !unwrappedType.isReferenceType
+        let unwrappedType = (sub(root.type) as! OptionalTypeSymbol).underlyingType
+        let writesBack = !unwrappedType.isReferenceType && !reachesObject(assignment.target, root)
 
         var borrows: SilValue[>..] = []
         var place: SilValue? = none
         var loaded: SilValue? = none
         if writesBack {
-            place = address(chainedFrom, &borrows)
+            place = address(root, &borrows)
             if let at = place {
                 loaded = emit(LoadInst(at))
             }
         } else {
-            loaded = expression(chainedFrom)
+            loaded = expression(root)
         }
 
         guard let value = loaded, let optional = value.type as? EnumType else {
@@ -892,24 +894,43 @@ extension FunctionLowering {
         if writesBack {
             // A value is changed where it is, in the optional's payload.
             destroy(value)
-            through = BoundPayloadPlace(chainedFrom.syntax, unwrappedType, place!, someCase)
+            through = BoundPayloadPlace(root.syntax, unwrappedType, place!, someCase)
         } else {
             let temporary = LocalSymbol("$chained", core.unit, none, true)
             slots[temporary] = newSlot(payload.type, "$chained")
             bindLocal(temporary, payload, assignment.syntax, declaration: true)
             destroy(value)
-            through = BoundLocalAccess(chainedFrom.syntax, temporary, narrowed: unwrappedType)
+            through = BoundLocalAccess(root.syntax, temporary, narrowed: unwrappedType)
         }
 
-        let store = BoundAssignment(assignment.syntax, BoundFieldAccess(target.syntax, through, target.field, type: assignment.value.type), assignment.value)
-        guard let stored = resultType == none ? self.assignment(store) : assignmentValue(store) else {
+        guard let reached = FunctionLowering.unchained(assignment.target, root, through) else {
+            return missing(assignment, "this store through '?.'")
+        }
+
+        // A compound assignment reads the place it stores to — the one a
+        // chain further on reaches, once it has a value, in turn.
+        let outer = standIns
+        let further = Binder.chainRoot(reached, core.optional) != none
+        if let read = assignment.chainedRead, !further {
+            var given = standIns ?? [:]
+            given[read] = reached
+            standIns = given
+        }
+
+        let store = BoundAssignment(assignment.syntax, reached, assignment.value, chainedRead: further ? assignment.chainedRead : none)
+        let stored = resultType == none ? self.assignment(store) : assignmentValue(store)
+        standIns = outer
+        guard let made = stored else {
             return none
         }
 
         if let wrapped = resultType {
-            branch(after, [flattens ? owned(stored) : emit(EnumInst(wrapped, wrapped.caseIndex("Some"), owned(stored)))])
+            // What the chain flattens into, or a chain further on, gives
+            // the optional already.
+            let flattens = sub(reached.type).equals(sub(assignment.type))
+            branch(after, [flattens ? owned(made) : emit(EnumInst(wrapped, wrapped.caseIndex("Some"), owned(made)))])
         } else {
-            destroy(stored)
+            destroy(made)
             branch(after)
         }
 
@@ -928,6 +949,108 @@ extension FunctionLowering {
         }
 
         return UnitValue.instance
+    }
+
+    /// Whether a place reached through a chain from 'root' is in an object
+    /// on the way: what is stored is then written there, and the optional
+    /// need not be written back.
+    fn reachesObject(_ place: BoundExpression, _ root: BoundExpression) -> Bool {
+        var at = place
+        while at !== root {
+            var receiver: BoundExpression
+            if let conversion = at as? BoundConversion, conversion.conversionKind == .OptionalWrap || conversion.conversionKind == .Explicit {
+                at = conversion.operand
+                continue
+            } else if let index = at as? BoundIndexAccess {
+                receiver = index.receiver
+            } else if let field = at as? BoundFieldAccess, let fieldReceiver = field.receiver {
+                receiver = fieldReceiver
+            } else {
+                return false
+            }
+
+            if receiver !== root {
+                var holder = sub(receiver.type)
+                if let chained = holder as? OptionalTypeSymbol {
+                    holder = chained.underlyingType
+                }
+
+                if holder.isReferenceType {
+                    return true
+                }
+            }
+
+            at = receiver
+        }
+
+        return false
+    }
+
+    /// A place reached through a chain, with the chain's first optional,
+    /// 'root', replaced by what it holds: 'x?.a.b' as 'h.a.b' and 'x?[i]'
+    /// as 'h[i]' for an 'h' that 'x' holds. A link further on that is a
+    /// chain of its own ('x?.a?.b', where 'a' is optional) stays one. None
+    /// for a place of another shape.
+    static fn unchained(_ place: BoundExpression, _ root: BoundExpression, _ through: BoundExpression) -> BoundExpression? {
+        if place === root {
+            return through
+        }
+
+        fn indexed(_ index: BoundIndexAccess, _ receiver: BoundExpression) -> BoundIndexAccess {
+            let made = BoundIndexAccess(index.syntax, index.type, receiver, index.indices)
+            made.subscriptFunction = index.subscriptFunction
+            made.substitution = index.substitution
+            return made
+        }
+
+        if let wrap = place as? BoundConversion, wrap.conversionKind == .OptionalWrap, let index = wrap.operand as? BoundIndexAccess, let inner = Binder.chainedIndexReceiver(index) {
+            guard let receiver = FunctionLowering.unchained(inner, root, through) else {
+                return none
+            }
+
+            if receiver.type is OptionalTypeSymbol {
+                return BoundConversion(wrap.syntax, wrap.type, indexed(index, BoundConversion(index.receiver.syntax, index.receiver.type, receiver, .Explicit)), .OptionalWrap)
+            }
+
+            return indexed(index, receiver)
+        }
+
+        if let index = place as? BoundIndexAccess {
+            if let inner = Binder.chainedIndexReceiver(index) {
+                guard let receiver = FunctionLowering.unchained(inner, root, through) else {
+                    return none
+                }
+
+                return indexed(index, receiver.type is OptionalTypeSymbol ? BoundConversion(index.receiver.syntax, index.receiver.type, receiver, .Explicit) : receiver)
+            }
+
+            guard let receiver = FunctionLowering.unchained(index.receiver, root, through) else {
+                return none
+            }
+
+            return indexed(index, receiver)
+        }
+
+        if let field = place as? BoundFieldAccess, let original = field.receiver {
+            guard let receiver = FunctionLowering.unchained(original, root, through) else {
+                return none
+            }
+
+            // The optional the chain made of the field's value is gone with
+            // the chain; a field optional of its own stays so.
+            var type = field.type
+            let unwrappedHere = original.type is OptionalTypeSymbol && !(receiver.type is OptionalTypeSymbol)
+            if unwrappedHere && !field.flattensChain, let chained = type as? OptionalTypeSymbol {
+                type = chained.underlyingType
+            }
+
+            let made = BoundFieldAccess(field.syntax, receiver, field.field, type: type)
+            made.substitution = field.substitution
+            made.flattensChain = field.flattensChain && !unwrappedHere
+            return made
+        }
+
+        return none
     }
 
     /// 'a ?? b': a's value when there is one; b, evaluated only then, when

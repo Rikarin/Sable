@@ -53,17 +53,12 @@ extension Binder {
 
         let target = bindStorePlace(syntax.left, isPlain)
 
-        // 'a.next?.v = 9' stores a 'v' when there is a next, and nothing
-        // when there is not: the value is the field's own type, not the
-        // chain's optional one.
-        let throughChain = Binder.isThroughChain(target, syntax.left)
-        let stored = Binder.storedType(target, throughChain)
+        // 'a.next?.v = 9', 'a?.inner.x -= 1', 'xs?[i] *= 2': stored when
+        // the chain has a value, and nothing is when it does not; the value
+        // is the place's own type, not the chain's optional one.
+        let chainRoot = Binder.chainRoot(target, core.optional)
+        let stored = Binder.storedType(target, core.optional)
         let value = bindExpression(syntax.right, expectedType: stored)
-
-        if throughChain && !isPlain {
-            error(.ERR_NotAssignable, syntax.operatorToken.span, "'\(syntax.operatorToken.text)' through '?.' is not supported; unwrap with 'if let' first")
-            return BoundError(node, [target, value])
-        }
 
         if !checkStore(target, syntax.left, none) {
             return BoundError(node, [target, value])
@@ -74,6 +69,15 @@ extension Binder {
             // The operator's result need not be the target's type: 'x ??= 5'
             // on an Int? computes 'x ?? 5', an Int, which is stored as an Int?.
             if let kind = Binder.compoundOperatorKind(syntax.operatorToken.kind) {
+                // Through a chain, the operator reads the place the chain
+                // reaches, once it has; lowering stands the place in for
+                // 'reached' there.
+                if chainRoot != none {
+                    let reached = BoundConversion(syntax.left.node, stored, target, .Explicit)
+                    let combined = bindBinaryOperator(node, kind, reached, value, syntax.operatorToken)
+                    return BoundAssignment(node, target, convert(combined, stored, node), chainedRead: reached)
+                }
+
                 let combined = bindBinaryOperator(node, kind, target, value, syntax.operatorToken)
                 return BoundAssignment(node, target, convert(combined, target.type, node))
             }
@@ -127,21 +131,11 @@ extension Binder {
         return target
     }
 
-    /// A store to a field reached through '?.'.
-    static fn isThroughChain(_ target: BoundExpression, _ left: ExpressionSyntax) -> Bool {
-        if let chainTarget = target as? BoundFieldAccess, let chainReceiver = chainTarget.receiver, chainReceiver.type is OptionalTypeSymbol {
-            if let member = MemberAccessExpressionSyntax.cast(left.node), member.operatorToken.kind == SableKind.QuestionDotToken.raw {
-                return true
-            }
-        }
-
-        return false
-    }
-
-    /// The type a place is given: a field's own through '?.'.
-    static fn storedType(_ target: BoundExpression, _ throughChain: Bool) -> TypeSymbol {
-        if throughChain, let chained = target as? BoundFieldAccess, !chained.flattensChain, let reached = target.type as? OptionalTypeSymbol {
-            return reached.underlyingType
+    /// The type a place is given: through an optional chain, the type of
+    /// the place the chain reaches, once it has a value.
+    static fn storedType(_ target: BoundExpression, _ optional: NamedTypeSymbol) -> TypeSymbol {
+        if Binder.chainRoot(target, optional) != none {
+            return Binder.chainedPlaceType(target, optional)
         }
 
         return target.type
@@ -158,7 +152,12 @@ extension Binder {
             return false
         }
 
-        if !target.hasError && !Binder.isAssignableThroughChain(target) && !initialisesLetField(target) {
+        var assignable = target.isAssignable
+        if let root = Binder.chainRoot(target, core.optional) {
+            assignable = Binder.isWritableThroughChain(target, root, core.optional)
+        }
+
+        if !target.hasError && !assignable && !initialisesLetField(target) {
             if let later = target as? BoundLocalAccess, later.local.isAssignedLater {
                 // Once on each path, in its own body: definite assignment
                 // reports a second, and a compound one, which reads it first.
@@ -272,7 +271,7 @@ extension Binder {
             } else {
                 let target = bindStorePlace(element.expression, true)
                 targets.append((place: element.expression.node, target: target))
-                types.append(Binder.storedType(target, Binder.isThroughChain(target, element.expression)))
+                types.append(Binder.storedType(target, core.optional))
             }
         }
 
@@ -328,7 +327,7 @@ extension Binder {
 
         let local = LocalSymbol("$\(at)", containingSymbol, none, false)
         local.typeResolver = { type }
-        let stored = Binder.storedType(target, Binder.isThroughChain(target, written))
+        let stored = Binder.storedType(target, core.optional)
         let converted = convert(BoundLocalAccess(node, local), stored, node)
         checkStoredReference(target, converted, node)
         failed = failed || converted.hasError || target.hasError
@@ -408,19 +407,109 @@ extension Binder {
         return none
     }
 
-    /// Assignable as a place is, or (reached through '?.') a mutable field
-    /// of an object, which is written where it is, or of a value in a place
-    /// the optional can be written back to.
-    static fn isAssignableThroughChain(_ target: BoundExpression) -> Bool {
-        if target.isAssignable {
-            return true
+    /// The receiver of 'x?[i]' when an index is reached through '?[...]':
+    /// the optional 'x', which the binder unwraps to index it.
+    public static fn chainedIndexReceiver(_ index: BoundIndexAccess) -> BoundExpression? {
+        guard let unwrapped = index.receiver as? BoundConversion, unwrapped.conversionKind == .Explicit, unwrapped.operand.type is OptionalTypeSymbol,
+            let written = ElementAccessExpressionSyntax.cast(index.syntax), written.questionToken != none else {
+            return none
         }
 
-        guard let access = target as? BoundFieldAccess, access.field.isMutable, !access.field.isStatic, let receiver = access.receiver, let optional = receiver.type as? OptionalTypeSymbol else {
-            return false
+        return unwrapped.operand
+    }
+
+    /// The optional a place is reached from through '?.' or '?[...]', the
+    /// first of its chain: 'x' of 'x?.a.b', of 'x?[i]' and of 'x?.a?.b'.
+    /// None for a place reached through no chain.
+    public static fn chainRoot(_ place: BoundExpression, _ optional: NamedTypeSymbol) -> BoundExpression? {
+        var at = place
+        var found: BoundExpression? = none
+        while true {
+            if let wrap = at as? BoundConversion, wrap.conversionKind == .OptionalWrap, let index = wrap.operand as? BoundIndexAccess, let receiver = Binder.chainedIndexReceiver(index) {
+                found = receiver
+                at = receiver
+                continue
+            }
+
+            if let index = at as? BoundIndexAccess {
+                if let receiver = Binder.chainedIndexReceiver(index) {
+                    found = receiver
+                    at = receiver
+                } else {
+                    at = index.receiver
+                }
+
+                continue
+            }
+
+            if let field = at as? BoundFieldAccess, !field.field.isStatic, let receiver = field.receiver {
+                // An optional's own members are reached with '.', not through it.
+                let own = (field.field.containingSymbol as? NamedTypeSymbol)?.originalDefinition === optional
+                if receiver.type is OptionalTypeSymbol && !own {
+                    found = receiver
+                }
+
+                at = receiver
+                continue
+            }
+
+            return found
+        }
+    }
+
+    /// What a place reached through a chain holds once the chain has a
+    /// value: 'Int' of 'x?.count', whose chain makes it 'Int?'; an optional
+    /// field's own type where the chain flattens into it.
+    static fn chainedPlaceType(_ place: BoundExpression, _ optional: NamedTypeSymbol) -> TypeSymbol {
+        if let wrap = place as? BoundConversion, wrap.conversionKind == .OptionalWrap, let index = wrap.operand as? BoundIndexAccess, Binder.chainedIndexReceiver(index) != none {
+            return index.type
         }
 
-        return (!access.field.isComputed || access.field.hasSetter) && (optional.underlyingType.isReferenceType || receiver.isAssignable)
+        if let field = place as? BoundFieldAccess, let receiver = field.receiver, receiver.type is OptionalTypeSymbol, !field.flattensChain,
+            (field.field.containingSymbol as? NamedTypeSymbol)?.originalDefinition !== optional, let reached = field.type as? OptionalTypeSymbol {
+            return reached.underlyingType
+        }
+
+        return place.type
+    }
+
+    /// Whether a place reached through a chain from 'root' can be written,
+    /// once the chain has a value: each link a field or an element that can
+    /// be, of an object, which is written where it is, or of a value in a
+    /// place that can be written back — at the root, the optional itself.
+    static fn isWritableThroughChain(_ place: BoundExpression, _ root: BoundExpression, _ optional: NamedTypeSymbol) -> Bool {
+        if place === root {
+            return root.isAssignable
+        }
+
+        if let wrap = place as? BoundConversion, wrap.conversionKind == .OptionalWrap || wrap.conversionKind == .Explicit {
+            return Binder.isWritableThroughChain(wrap.operand, root, optional)
+        }
+
+        var receiver: BoundExpression
+        if let index = place as? BoundIndexAccess {
+            if let function = index.subscriptFunction, !function.hasSetter {
+                return false
+            }
+
+            receiver = index.receiver
+        } else if let field = place as? BoundFieldAccess, let fieldReceiver = field.receiver {
+            if !field.field.isMutable || field.field.isStatic || field.field.isComputed && !field.field.hasSetter {
+                return false
+            }
+
+            receiver = fieldReceiver
+        } else {
+            return place.isAssignable
+        }
+
+        // What the link is of, once the chain has a value.
+        var holder = receiver.type
+        if let chained = holder as? OptionalTypeSymbol {
+            holder = chained.underlyingType
+        }
+
+        return holder.isReferenceType || Binder.isWritableThroughChain(receiver, root, optional)
     }
 
     static fn compoundOperatorKind(_ kind: U16) -> BinaryOperatorKind? {

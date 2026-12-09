@@ -1721,6 +1721,22 @@ closure?()
 value!                    // force-unwrap; traps on None
 ```
 
+A chain is a place too. `c?.count = 1`, `c?.count += 1`, `box?.point.x -= 2`
+and `xs?[i] *= 3` (any assignment operator) store when the chain has a value
+and do nothing when it has none: the right side, the indices on the way and,
+for a compound operator, the read of the place are evaluated only when it
+has. An object reached is written where it is; a value is written in the
+optional's payload, so an optional struct variable keeps the change (it must
+be a `var`). Used as a value, the assignment is what was stored, wrapped:
+none when nothing was.
+
+```sable
+weak var owner: Counter?
+owner?.count += 1          // nothing when the owner is gone
+var p: Point? = Point { x: 1, y: 2 }
+p?.x *= 10                 // p is Point { x: 10, y: 2 }
+```
+
 ### Casts and tests
 
 ```sable

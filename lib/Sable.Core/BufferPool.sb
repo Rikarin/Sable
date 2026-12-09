@@ -13,8 +13,8 @@ module Sable.Core
 /// passes over it, as it would have to copy it. Room comes in powers of
 /// two from 256 bytes; a buffer bigger than the largest kept is let go.
 ///
-/// A pool is a class, and not Sendable: each task keeps its own, or reaches
-/// a shared one through an actor.
+/// A pool is a class, and not Sendable: each task keeps its own, or uses
+/// `BufferPool.shared`, every thread's own pool, which any task may use.
 ///
 /// ```sable
 /// let pool = BufferPool()
@@ -173,5 +173,80 @@ public final class BufferPool {
         }
 
         return index
+    }
+}
+
+extension BufferPool {
+    /// The pool every thread has of its own, for code that keeps none:
+    /// .NET's `ArrayPool<byte>.Shared`. Each rent and give-back is of the
+    /// running thread's pool, so no lock is taken; a buffer rented on one
+    /// thread may be given back on another, to that one's. Each keeps up
+    /// to 8 buffers of each size, none over 1 MiB.
+    ///
+    /// ```sable
+    /// var bytes = BufferPool.shared.rent(minimumCapacity: 4096)
+    /// bytes.append(contentsOf: [1, 2, 3])
+    /// BufferPool.shared.giveBack(move bytes)
+    /// assert(BufferPool.shared.rent(minimumCapacity: 4096).isEmpty)
+    /// ```
+    public static var shared: SharedBufferPool => SharedBufferPool()
+}
+
+/// The running thread's own BufferPool, which `BufferPool.shared` gives: a
+/// handle that holds nothing, so it may be kept and handed to any task.
+public struct SharedBufferPool: Sendable {
+    /// A handle on the running thread's pool.
+    public init() { }
+
+    /// An empty buffer with room for at least 'minimumCapacity' bytes, from
+    /// the running thread's pool or new.
+    public fn rent(minimumCapacity: Int) -> U8[>..] {
+        return threadBufferPool().rent(minimumCapacity: minimumCapacity)
+    }
+
+    /// The buffer kept by the running thread's pool for a later rent.
+    public fn giveBack(_ buffer: consuming U8[>..]) {
+        threadBufferPool().giveBack(move buffer)
+    }
+
+    /// How many buffers the running thread's pool holds.
+    public var count: Int => threadBufferPool().count
+
+    /// Every buffer the running thread's pool holds let go.
+    public fn trim() {
+        threadBufferPool().trim()
+    }
+}
+
+/// The key of each thread's shared pool: place 1, which the runtime keeps
+/// for it (runtime/parallel.c), at generation 1, as threadRandomKey's.
+@inline(always)
+fn bufferPoolKey() -> Int => 1 << 32 | 1
+
+/// The running thread's shared pool, made the first time it is asked for.
+/// It is in raw memory, so what it holds is shared, and a buffer rented
+/// from it stays so: appending to one goes through the runtime until a
+/// buffer can be unshared as it is rented (#749).
+@inline(always)
+fn threadBufferPool() -> BufferPool {
+    let found = Runtime.threadLocalFind(bufferPoolKey())
+    unsafe {
+        return RawPtr<BufferPool>(address: found != 0 ? found : madeThreadBufferPool()).load()
+    }
+}
+
+@inline(never)
+fn madeThreadBufferPool() -> Int {
+    unsafe {
+        let place = RawPtr<BufferPool>.allocate(count: 1)
+        place.initialize(to: BufferPool(maximumPerSize: 8, maximumCapacity: 1 << 20))
+        Runtime.setThreadLocal(bufferPoolKey(), place.address) {
+            unsafe {
+                place.deinitialize()
+                place.deallocate()
+            }
+        }
+
+        return place.address
     }
 }

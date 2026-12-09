@@ -22,8 +22,9 @@ typedef struct ThreadLocalValue {
 // given: Sable.Core names each by a key of generation 1, written as a
 // constant, so that no global of its holds a key (a global's initial value
 // is set as every program starts, and read from the library's source).
-// Place 0: the thread's random state (ThreadRandomNumberGenerator.sb).
-#define LOCALS_KEPT 1
+// Place 0: the thread's random state (ThreadRandomNumberGenerator.sb); 1:
+// its shared byte pool (BufferPool.sb).
+#define LOCALS_KEPT 2
 
 static SpinLock local_lock;
 static int32_t *local_free, *local_generations; // places free; how many had each

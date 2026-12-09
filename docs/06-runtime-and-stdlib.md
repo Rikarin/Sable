@@ -1827,6 +1827,46 @@ for code inside a module; anywhere else the result's type is a metatype
 argument. Where `parse()`'s result is not annotated, `text.parse<Int>()`
 names it.
 
+### Errors, progress, events and randomness
+
+What Sable.Core has, and has decided not to have, of .NET's `System`
+beside the collections (#598):
+
+- **Several errors as one:** `AggregateError`, whose `errors` are every
+  one and whose `source` is the first; `flattened()` takes the groups in
+  it apart. The parallel loops and task groups still throw their first
+  error: they are typed (`throws(E)`), and an AggregateError of them would
+  make every caller's error `any Error`. Work that goes on past failures
+  gathers them and throws one AggregateError itself.
+- **Progress:** `Progress<T>`, a closure behind `report(_:)`, run on the
+  thread that reports. There is no synchronisation context for it to post
+  to, as .NET's has: the closure hands the value on where it must.
+- **Ignore-case comparers:** `Comparator<String>.ignoringCase()` and
+  `Hashing<String>.ignoringCase()` (Sable.Collections), both by
+  `compare(_:options: .IgnoringCase)`'s simple case folding. The hash
+  folds as it goes and allocates nothing for a key.
+- **The default random source:** `ThreadRandomNumberGenerator`, each
+  thread's xoshiro256** (.NET's `Random.Shared`'s algorithm), seeded from
+  the system the first time the thread draws: every `random` function
+  given no generator draws from it, with no system call and no lock.
+  `SystemRandomNumberGenerator` stays what secrets come from, and the
+  library's own secrets ask it by name (UUID, temporary file names).
+  `randomElements(count:)` is .NET's `GetItems`.
+- **Decided: no synchronous event type.** .NET's `event` is multicast
+  delegates in the language; Sable's equal is a closure, and a list of
+  them is an array. The library's few lists of listeners
+  (`CancellationToken.register`, `Events.addListener`, the host's
+  `onStopped`) each need what a general type would not give them — a
+  lock, a registration that removes itself, an order across tasks — and
+  UI (#359) has reactive state of its own, not events. A type is added
+  when a second user needs the same list as another.
+- **Decided: errors capture no backtrace.** A throw is a return (§6.6):
+  nothing walks the stack, and capturing one at every throw would cost
+  every error, caught or not, what .NET pays only because its throw
+  unwinds anyway. An error that wants its place stores a `Backtrace`
+  (Sable.Diagnostics) it captures where it is made; a panic and an error
+  that leaves `main` print one with `SABLE_BACKTRACE` set.
+
 ### Benchmarks
 
 A benchmark (`@bench`, docs/05 §5.1) takes a `Bencher` and gives its `iterate`

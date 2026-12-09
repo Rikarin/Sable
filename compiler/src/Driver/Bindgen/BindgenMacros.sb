@@ -50,6 +50,93 @@ extension Bindgen {
         return macros
     }
 
+    /// The macros clang has defined once it has read the unit: one in an
+    /// '#if' not taken, or '#undef'ined after, is none; of a name the text
+    /// defines more than once, the definition clang has (the first where
+    /// none is the same). All of them where clang cannot say.
+    static fn active(_ macros: Macro[>..], _ unit: String, _ arguments: String[>..]) -> Macro[>..] {
+        guard let defined = Bindgen.definedMacros(unit, arguments) else {
+            return macros
+        }
+
+        var kept: Macro[>..] = []
+        var placed: [String: Int] = [:]
+        for macro in macros {
+            guard let body = defined[macro.name] else {
+                continue
+            }
+
+            if let at = placed[macro.name] {
+                if Bindgen.spaced(kept[at].body) != body && Bindgen.spaced(macro.body) == body {
+                    kept[at] = macro
+                }
+
+                continue
+            }
+
+            placed[macro.name] = kept.count
+            kept.append(macro)
+        }
+
+        return kept
+    }
+
+    /// What clang's '-E -dM' says of the unit: each object-like macro's
+    /// body, as 'spaced' writes it; none where clang cannot say.
+    static fn definedMacros(_ unit: String, _ arguments: String[>..]) -> [String: String]? {
+        var all: String[>..] = ["-E", "-dM"]
+        all.append(contentsOf: arguments)
+        all.append(unit)
+        guard let (output, _, status) = try? Bindgen.clang(all), status == 0 else {
+            return none
+        }
+
+        var defined: [String: String] = [:]
+        for line in output.split(separator: '\n') {
+            let text = "\(line)".trimmedEnd()
+            if !text.hasPrefix("#define ") {
+                continue
+            }
+
+            let rest = text.slice(from: 8, to: text.utf8Count)
+            let bytes = rest.utf8Bytes()
+            var end = 0
+            while end < bytes.count && Bindgen.isWord(bytes[end]) {
+                end += 1
+            }
+
+            // A function-like macro is no constant.
+            if end < bytes.count && bytes[end] == 0x28 {
+                continue
+            }
+
+            defined[rest.slice(from: 0, to: end)] = Bindgen.spaced(rest.slice(from: end, to: bytes.count))
+        }
+
+        return defined
+    }
+
+    /// The text with each run of spaces and tabs one space, and none at its ends.
+    static fn spaced(_ text: String) -> String {
+        let builder = TextBuilder()
+        var space = false
+        for c in text.trimmed() {
+            if c == ' ' || c == '\t' {
+                space = true
+                continue
+            }
+
+            if space {
+                builder.append(" ")
+                space = false
+            }
+
+            builder.append(c)
+        }
+
+        return builder.build()
+    }
+
     /// C's text without its comments, those in a string or a character left as they are.
     static fn withoutComments(_ text: String) -> String {
         let bytes = text.utf8Bytes()

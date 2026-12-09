@@ -1568,7 +1568,7 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     Thread (spawn, scope, park, blockOn), JoinHandle,
                     ThreadLocal, TaskLocal, parallelFor parallelInvoke
                     parallelForEach, an array's and a range's parallel,
-                    parallelModify parallelSort (§6.7),
+                    parallelModify parallelSplit parallelSort (§6.7),
                     ConcurrentDictionary (sharded)
                     ConcurrentQueue (lock-free) ConcurrentStack,
                     CancellationTokenSource/CancellationToken (handlers,
@@ -5166,7 +5166,13 @@ closure runs and a panic in it is reported as not caught.
   `array.parallelModify`, `parallelModifyChunks(of:)` and `parallelSort` change
   the elements where they are, with no copy of an array that is no one else's;
   a chunk is a class whose every access is checked, and which is empty once
-  its body returns. `parallelForEach` is the loop of an async body, with so
+  its body returns. `parallelSplit(at:)`, of an array, a chunk, or two of
+  each at their own places, is Rust's `split_at_mut` and `rayon::join`: the
+  two halves, uneven and decided as the program runs, changed in two tasks
+  and split again, for a recursive build (a BVH's) that writes disjoint
+  ranges of the same arrays without copying them; with `SABLE_CHECK_SHARED`
+  set, two chunks of one array whose halves overlap across the tasks stop
+  the program (#641). `parallelForEach` is the loop of an async body, with so
   many children of a task group at once.
 - **The interpreter** has one thread: a spawned one runs to its end as it is
   spawned, and a wait that another thread would have to end is a trap.

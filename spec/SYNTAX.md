@@ -881,6 +881,11 @@ Outside `@flags` no two cases share a value (S3142).
   A `@flags` enum derives `Equatable`, `Hashable` and `Debug` by the
   integer its value is, described as the case it is exactly,
   `Permissions.Read`, or else as `Permissions(3)`; it is never ordered.
+- `@derive(CaseIterable)` lists an enum's cases: `Direction.cases()` is every
+  case, in declaration order, a `@flags` enum's too. `@derive(Parsable)` reads
+  a case back from its name, `try Direction.parse("East")`, and a `@flags`
+  value from what interpolation writes of it, `"Read, Write"` or `"Read, 8"`
+  (a piece may be a number), throwing `ParseError` for anything else.
 
 `enum` is a distinct declaration from `union` deliberately: an enum is a named
 integer, a union is a tagged sum. Conflating them (as Rust and Swift do) makes

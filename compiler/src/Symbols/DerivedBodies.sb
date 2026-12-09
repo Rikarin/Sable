@@ -95,6 +95,18 @@ final class DerivedBodies {
             return BoundBlock(at, [], callable(member, type, selfType))
         }
 
+        if member == .Cases {
+            return BoundBlock(at, [], [BoundReturn(at, BoundArray(at, function.returnType, caseValues(type, selfType)))])
+        }
+
+        if member == .Parse {
+            guard let made = parse(type, selfType) else {
+                return none
+            }
+
+            return BoundBlock(at, [], made)
+        }
+
         if member == .Arbitrary {
             guard let made = arbitrary(type, selfType) else {
                 return none
@@ -390,6 +402,69 @@ final class DerivedBodies {
         }
 
         return byCase(BoundSelfAccess(at, selfType), core.string, { i in self.literal("\(type.name).\(cases[i].name)") })
+    }
+
+    /// Each case of an enum, in declaration order, as a value.
+    fn caseValues(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundExpression[>..] {
+        var values: BoundExpression[>..] = []
+        for c in DerivedBodies.enumCases(type) {
+            values.append(BoundLiteral(at, selfType, LiteralValue.Token(SyntaxValue.Text(c.name))))
+        }
+
+        return values
+    }
+
+    /// 'static parse(_ text:)': the text as a String, then the case whose
+    /// name it is ('ParseError.caseIndex'), or a '@flags' enum's bits
+    /// ('ParseError.flagsValue') as its raw type and the value they are.
+    fn parse(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundStatement[>..]? {
+        guard let stringProtocol = compilation.coreProtocol("StringProtocol"), let parseError = compilation.getModule("Sable.Core")?.type(named: "ParseError") else {
+            return none
+        }
+
+        let parameter = function.parameters[0]
+        let given = BoundParameterAccess(at, parameter, narrowed: function.typeParameters[0])
+        let toString = DerivedBodies.memberOf(stringProtocol, "toString")
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        map[stringProtocol.selfTypeParameter!] = given.type
+        let substitution = TypeSubstitution(map)
+        let asString = BoundCall(at, given, toString, [], type: core.string)
+        asString.substitution = substitution
+
+        let cases = DerivedBodies.enumCases(type)
+        var names: BoundExpression[>..] = []
+        for c in cases {
+            names.append(literal(c.name))
+        }
+
+        let nameList = BoundArray(at, ArrayTypeSymbol(core.string, .Fixed), names)
+        fn helper(_ name: String, _ arguments: BoundExpression[>..]) -> BoundExpression {
+            let called = DerivedBodies.memberOf(parseError, name)
+            let made = BoundCall(at, BoundTypeExpression(at, parseError), called, arguments, type: called.returnType)
+            return BoundTry(at, called.returnType, made, .Propagate, none)
+        }
+
+        if type.isFlags {
+            var values: BoundExpression[>..] = []
+            for c in cases {
+                values.append(BoundLiteral(at, core.i64, LiteralValue.Int64(Int(c.rawValue))))
+            }
+
+            let bits = helper("flagsValue", [asString, nameList, BoundArray(at, ArrayTypeSymbol(core.i64, .Fixed), values)])
+            let rawType = compilation.enumRawType(type)
+            let raw = BoundConversion(at, rawType, bits, .Explicit)
+            raw.isUnchecked = true
+            return [BoundReturn(at, BoundConversion(at, selfType, raw, .Explicit))]
+        }
+
+        var arms: BoundMatchArm[>..] = []
+        for i in 0..<cases.count {
+            let pattern = i + 1 == cases.count ? none : BoundLiteralPattern(at, core.int, LiteralValue.Int64(i), false)
+            let value = BoundLiteral(at, selfType, LiteralValue.Token(SyntaxValue.Text(cases[i].name)))
+            arms.append(BoundMatchArm(at, pattern == none ? [] : [pattern!], none, BoundBlock(at, [], [BoundReturn(at, value)])))
+        }
+
+        return [statement(BoundMatch(at, core.void, helper("caseIndex", [asString, nameList]), arms))]
     }
 
     /// A '@flags' enum's value as the integer it is: 'value as U32'.

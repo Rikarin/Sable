@@ -1883,6 +1883,116 @@ job object); the time before the build's clock starts (loading the
 workspace) and after it stops, which the warm builds' wall time, 2–3 times
 their `Finished` time, suggests is not nothing on a loaded machine.
 
+### Where `sable check` of `compiler/` spends its time (#706)
+
+`sable check --timings` writes the table `sable build --timings` does, for
+each target the check reads (PackageCheck.sb, PipelineCheck.sb): `generate`
+(the package's generators), `read` (its files), `library source`, `parse`,
+`bind: declare`, `library checked` (whether the library's bodies need
+binding, LibraryCheck), `bind: signatures`, `bind: bodies`, `sil checks`
+(SilGen.check: lowering for the moves, accesses and roots), `constants`,
+`warnings`, `lints` (and each lint as `lint: <name>`), `result cache` and
+`output`. The checks each body is given are timed apart from binding it,
+through Compilation.phaseSink: `bind: flow` (the control-flow graph and
+unreachable code), `bind: definite assignment`, `bind: escapes` (the
+escape, scope and cycle checks) and `bind: exits` (the reachability that
+binding an `if`, a `guard`, a `match` and a closure asks);
+`bind: bodies` is what is left of binding.
+
+Measured on Windows (24 cores, 32 GB, at 86% load from other agents' builds
+and tests, 4 GB free), 9 Dec 2026: the release port of 0391f861 + 39 with
+`--timings` added ("before") and with the fixes below ("after"), `sable
+check --timings` in a copy of `compiler/` at 9158273b (385 files, 9.6 MB)
+with `SABLE_LIBRARY_SOURCE` its copy of the repository, `target/check`
+removed before each run (else the result cache answers). "Cold" is an
+empty `SABLE_HOME`, "warm" the same `SABLE_HOME` just after. Each was run
+twice, interleaved; seconds of processor time, run 1 / run 2:
+
+| Phase | before, cold | after, cold | before, warm | after, warm |
+|---|---:|---:|---:|---:|
+| generate | 31.1 / 20.7 | 23.0 / 19.8 | 1.3 / 1.3 | 1.4 / 1.4 |
+| read | 2.7 / 2.7 | 2.8 / 2.8 | 2.7 / 2.5 | 3.0 / 2.5 |
+| parse | 0.0 / 0.0 | 0.0 / 0.0 | 3.0 / 1.3 | 2.9 / 3.0 |
+| bind: declare | 3.8 / 2.9 | 3.2 / 2.9 | 3.5 / 2.8 | 3.5 / 2.6 |
+| library checked | 0.8 / 0.8 | 1.1 / 1.0 | 0.7 / 0.8 | 0.8 / 0.7 |
+| bind: signatures | 1.2 / 1.1 | 1.2 / 1.1 | 1.1 / 1.1 | 1.0 / 1.0 |
+| bind: flow, definite assignment, escapes, exits | 2.6 / 2.8 | 2.2 / 2.5 | 2.6 / 2.5 | 2.5 / 2.3 |
+| bind: bodies | 29.1 / 29.3 | 25.0 / 24.1 | 27.8 / 28.9 | 25.3 / 21.3 |
+| sil checks | 62.3 / 65.1 | 51.1 / 51.1 | 62.0 / 64.6 | 53.0 / 41.6 |
+| lints | 33.1 / 36.7 | 5.7 / 5.9 | 33.7 / 35.7 | 6.7 / 5.4 |
+| constants, warnings, output, resolve, cache | < 0.1 | < 0.1 | < 0.1 | < 0.1 |
+| **the process** (wall) | 172 / 166 (194 / 205) | 120 / 115 (124 / 134) | 143 / 145 (163 / 162) | 104 / 84 (138 / 83) |
+
+The diagnostics of every run, and of `sable check lib`, were byte for byte
+those of the release port without `--timings` (47 warnings in `compiler/`,
+none in `lib`). A cold check differs from a warm one in `generate` alone:
+it compiles the generators the package can see, which a warm one finds in
+`SABLE_HOME`; `parse` is the library's files, parsed in parallel (its
+processor time is more than its wall time), which in a cold check the
+generators have already parsed.
+
+Threads: but for `parse`, every phase took as much processor time as wall
+time, less where the machine made it wait: a check binds and lowers on one
+thread, as the C#'s did (its GetAllDiagnosticsByFile was serial too).
+
+Where the time went before, by a sampling profile of a warm check (the
+Visual Studio collector, `VSDiagnostics start /attach`, 1 kHz, no
+elevation needed, on a `release(debug: true)` build of the same source,
+symbolised with `llvm-symbolizer` against its PDB; 153,000 samples):
+
+1. **The `unused_import` lint, 20%.** `UnusedImportLint.namesFrom` walked
+   every member of every type of every module, asking each for the file
+   scope of its declaration (a walk to the root of its tree,
+   Compilation.treeOf), once for each import of each file. The names a
+   module gives are now worked out once per run of the lints
+   (`ImportNames`): the lints went from 33–37 s to 5–7 s.
+2. **Walking every node of every file, 8%.** `SilGen.declarations`, with
+   no unit's gathered declarations, walked a file's nodes each time it was
+   asked: twice in `lowerAll`, once each for the builtins and the globals,
+   and as often again in the constants' generator. A file is now walked
+   once, its declarations kept and shared with the constants' generator
+   (`DeclarationWalks`).
+3. **`Conversions.supertypes`, 3%.** It compared each type it reached with
+   every type visited (`NamedTypeSymbol.equals`); it now compares it only
+   with those of its definition.
+
+What is left is the work itself, spread thin: lowering and its checks
+(the root checker 8% of the samples, the move checker, `FunctionLowering`),
+binding (overload resolution, member lookup), deallocation
+(`sable_release_last`, 7%), and smaller walks of every node
+(`checkAttributes` in declaring, the declaration statements and test
+functions each file's model looks for, `reachesIntoLibrary`), each 1–2%.
+`FunctionLowering.locate` finds a node's file by walking to its root for
+each statement and call (Compilation.treeOf, 1%); `Generators.yields` walks
+each body twice, once for its own binding and once for the calls to it
+(1%).
+
+So a check of `compiler/` takes about two thirds of the processor time it
+did cold, and three fifths warm. Against the C#'s 56 s (#666's table, the
+C# now deleted, so not measured again here): at the 0.69 of the cold
+runs, #666's 82 s would be about 57 s, which is an estimate, from a machine
+under a different load, not a measurement.
+
+What would make it faster still, and was not done:
+
+- **Binding files' bodies on `-j` threads.** The binder's state is not
+  safe to share: the compilation's tables (`semanticModels`,
+  `symbolsBySyntax`, the derived and inherited bodies, the generators'
+  tables, `equivalences`) are plain dictionaries filled as bodies bind;
+  binding writes into the symbols it reads (`isGeneratorKnown`,
+  `hiddenResultType`, a function's thrown type, a type's members by name)
+  and binds signatures lazily (TypeBinder); and lowering asks the semantic
+  models for bodies it has not bound. It would need those made eager before
+  the bodies (signatures, members, derived and inherited bodies), the rest
+  locked or kept per thread, and each file's diagnostics gathered in the
+  files' order, as now. Lowering for the checks has the same obstacle in
+  SilGen's tables.
+- **The generators of a cold check** (20–31 s): compiled anew in each
+  `SABLE_HOME`, as a build's are.
+
+Not measured: Linux and macOS; a quiet machine (the runs moved by 20–40%
+between one another); the C# compiler, deleted.
+
 ## What the C# compiler uses from .NET
 
 From reading `src/` (bin/ and obj/ left out), not from running it; counts

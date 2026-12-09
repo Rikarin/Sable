@@ -760,9 +760,101 @@ extension Binder {
         }
 
         checkUnsafeUse(function, group.syntax, "take it as a value")
+        if let called = typeMemberOfProtocol(group, function, substitution, expected) {
+            return called
+        }
+
         let reference = BoundFunctionReference(group.syntax, Binder.apply(function.functionType, substitution), group.receiver, function)
         reference.substitution = substitution
         return reference
+    }
+
+    /// 'T.make' or 'T.init' as a value, of a protocol's static member or
+    /// initialiser named through what Self stands for: which function it
+    /// is, the conforming type's own, is known only where T is, as for a
+    /// call. A closure that calls it, as '{ T.make($0) }' would, so that
+    /// the call finds it as any call does: the specialised type's member,
+    /// or its witness from T's table where the code is compiled once
+    /// (#717). Of the type wanted, where one is, converting what it takes
+    /// and gives as 'convertFunction' would, with no second closure. None
+    /// for any other function.
+    fn typeMemberOfProtocol(_ group: BoundFunctionGroup, _ function: FunctionSymbol, _ substitution: TypeSubstitution, _ expected: TypeSymbol?) -> BoundExpression? {
+        var owner = function.containingSymbol as? NamedTypeSymbol
+        if let extended = function.containingSymbol as? ExtensionSymbol {
+            owner = extended.extendedType
+        }
+
+        guard let protocolType = owner?.originalDefinition, protocolType.typeKind == .Protocol, let protocolSelf = protocolType.selfTypeParameter,
+            function.isStatic || function.functionKind == .Initializer else {
+            return none
+        }
+
+        var receiver = group.receiver
+        if receiver != none && !(receiver is BoundTypeExpression) {
+            return none
+        }
+
+        if receiver == none && function.functionKind == .Initializer {
+            receiver = BoundTypeExpression(group.syntax, substitution.lookup(protocolSelf) ?? protocolSelf)
+        }
+
+        let from = Binder.apply(function.functionType, substitution)
+        var to = from
+        var converts = false
+        if let wanted = Binder.expand(expected) as? FunctionTypeSymbol, wanted.parameterTypes.count == from.parameterTypes.count, !mentionsOpen(wanted),
+            conversions.classify(from, wanted, false) != none {
+            to = wanted
+            converts = true
+        }
+
+        // What converts inside is the closure's own, recorded against this
+        // syntax as it is converted: what the model keeps for it is the
+        // closure.
+        let syntax = group.syntax
+        let recorded = bound[syntax]
+        let symbol = FunctionSymbol("", containingSymbol, syntax, .Private, .Ordinary)
+        symbol.isAsync = to.isAsync
+        let thrown = to.thrownType
+        symbol.thrownTypeResolver = { thrown }
+        let returned = to.returnType
+        symbol.returnTypeResolver = { returned }
+
+        let outer = containingSymbol
+        containingSymbol = symbol
+        defer {
+            containingSymbol = outer
+        }
+
+        var parameters: ParameterSymbol[>..] = []
+        var arguments: BoundExpression[>..] = []
+        for i in 0..<to.parameterTypes.count {
+            let parameter = ParameterSymbol("$\(i)", none, symbol, none, i)
+            parameter.modifier = to.isInOut(i) ? .InOut : .None
+            parameter.isEscaping = to.isEscaping(i)
+            let parameterType = to.parameterTypes[i]
+            parameter.typeResolver = { parameterType }
+            parameters.append(parameter)
+            let given = BoundParameterAccess(syntax, parameter)
+            arguments.append(converts ? convert(given, from.parameterTypes[i], syntax) : given)
+        }
+
+        symbol.parameters = parameters
+        let call = BoundCall(syntax, receiver, function, arguments, type: from.returnType)
+        call.substitution = substitution
+        var statements: BoundStatement[>..] = []
+        if to.returnType.equals(core.void) {
+            statements.append(BoundExpressionStatement(syntax, call))
+        } else {
+            statements.append(BoundReturn(syntax, converts ? convert(call, to.returnType, syntax) : call))
+        }
+
+        if let previous = recorded {
+            bound[syntax] = previous
+        } else {
+            _ = bound.remove(syntax)
+        }
+
+        return BoundClosure(syntax, to, symbol, [], BoundBlock(syntax, [], statements))
     }
 
     /// A function value where a function type it is a subtype of is wanted

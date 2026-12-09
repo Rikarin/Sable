@@ -1,0 +1,79 @@
+module Main
+
+// Programs built for iOS and Android (docs/04 §2.3, CodeGen/NativeBuild.sb,
+// CodeGen/DeviceRun.sb): how each builds and links, what its sysroot
+// brings, and what an app says of itself. The items of v0.9.3's
+// tests/Sable.CodeGen.Tests/MobileTests.cs that #690 lists; its runs on a
+// simulator or a device are not ported. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Sable.IO
+import Sable.Testing
+
+let iosSimulator: NativeTarget = NativeTarget.of("arm64-apple-ios-simulator")
+let androidPhone: NativeTarget = NativeTarget.of("aarch64-linux-android")
+
+/// iOS links as macOS does (Apple's linker, frame pointers), Android as
+/// Linux does (lld, unwind tables, sections).
+@test
+fn eachBuildsAsItsFamilyDoes() {
+    expect(iosSimulator.irFlags.contains("-fno-global-isel"), "\(iosSimulator.irFlags)")
+    expect(NativeBuild.platformAttributesFor(iosSimulator) == NativeBuild.platformAttributesFor(NativeTarget.of("arm64-apple-darwin")))
+    expect(NativeBuild.platformAttributesFor(androidPhone) == "uwtable")
+    let sections: String[>..] = ["-ffunction-sections", "-fdata-sections"]
+    expect(NativeBuild.sectionFlags(androidPhone) == sections)
+    expect(NativeBuild.linkFlags(NativeOptions.of(true, false), .IOS).contains("-Wl,-dead_strip"))
+    expect(NativeBuild.linkFlags(NativeOptions.of(true, false), .Android).contains("-Wl,--gc-sections"))
+    expect(NativeBuild.libraryFileName("counter", .Dynamic, iosSimulator) == "libcounter.dylib")
+    expect(NativeBuild.libraryFileName("counter", .Dynamic, androidPhone) == "libcounter.so")
+}
+
+/// iOS's SDK is given with '-isysroot'; an NDK's sysroot brings its
+/// toolchain: the clang resource directory, and its lld for the link.
+@test
+fn aSysrootBringsWhatItsPlatformLinksWith() throws {
+    try withTemporaryDirectory({ root in
+        let sdk = Path.join(root, "sdk")
+        try Directory.create(sdk)
+        var ios = NativeOptions.of(true, false)
+        ios.target = iosSimulator
+        ios.sysroot = sdk
+        let isysroot: String[>..] = ["-isysroot", NativeBuild.fullPath(sdk)]
+        expect(NativeBuild.sysrootFlags(ios) == isysroot, "\(NativeBuild.sysrootFlags(ios))")
+
+        let ndk = NativeBuild.fullPath(Path.join(root, "ndk"))
+        let sysroot = Path.join(ndk, "sysroot")
+        try Directory.create(sysroot, recursive: true)
+        try Directory.create(Path.join(ndk, "bin"))
+        let resources = Path.join(Path.join(Path.join(ndk, "lib"), "clang"), "21")
+        try Directory.create(resources, recursive: true)
+        #if os(windows)
+        let lld = Path.join(Path.join(ndk, "bin"), "ld.lld.exe")
+        #else
+        let lld = Path.join(Path.join(ndk, "bin"), "ld.lld")
+        #endif
+        try File.write(lld, "")
+        var options = NativeOptions.of(true, false)
+        options.target = androidPhone
+        options.sysroot = sysroot
+        let flags: String[>..] = ["--sysroot=" + sysroot, "-resource-dir=" + resources]
+        expect(NativeBuild.sysrootFlags(options) == flags, "\(NativeBuild.sysrootFlags(options))")
+        let link: String[>..] = ["-fuse-ld=lld", "--ld-path=" + lld]
+        expect(NativeBuild.crossLinkFlags(androidPhone, options) == link, "\(NativeBuild.crossLinkFlags(androidPhone, options))")
+    })
+}
+
+@test
+fn anAppSaysWhatItIsAndWhereItRuns() {
+    expect(DeviceRun.bundleIdentifier("/tmp/my_tool") == "dev.sable.my-tool", DeviceRun.bundleIdentifier("/tmp/my_tool"))
+    let plist = DeviceRun.infoPlist("tool", "dev.sable.tool", iosSimulator)
+    expect(plist.contains("<key>CFBundleExecutable</key>\n\t<string>tool</string>"), plist)
+    expect(plist.contains("<key>MinimumOSVersion</key>\n\t<string>17.0</string>"), plist)
+    expect(plist.contains("<string>iPhoneSimulator</string>"), plist)
+    expect(DeviceRun.infoPlist("tool", "dev.sable.tool", NativeTarget.of("aarch64-apple-ios")).contains("<string>iPhoneOS</string>"))
+    expect(DeviceRun.shellQuote("it's") == "'it'\\''s'")
+    expect(DeviceRun.androidAbi(androidPhone) == "arm64-v8a")
+    expect(DeviceRun.androidAbi(NativeTarget.of("x86_64-linux-android")) == "x86_64")
+}

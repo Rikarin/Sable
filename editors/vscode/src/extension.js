@@ -9,6 +9,7 @@ const commands = require("./commands");
 const tasks = require("./tasks");
 const testing = require("./testing");
 const debug = require("./debug");
+const targets = require("./targets");
 
 /** @param {vscode.ExtensionContext} context */
 async function activate(context) {
@@ -16,6 +17,7 @@ async function activate(context) {
   tasks.register(context);
   testing.register(context);
   debug.register(context);
+  targets.register(context);
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration(async (event) => {

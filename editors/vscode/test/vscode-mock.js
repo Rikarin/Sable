@@ -69,6 +69,12 @@ class Range {
   }
 }
 
+class SnippetString {
+  constructor(value) {
+    this.value = value;
+  }
+}
+
 class Location {
   constructor(uri, range) {
     this.uri = uri;
@@ -247,6 +253,11 @@ function create(world = {}) {
     clients: [],
     configurationListeners: new EventEmitter(),
     saveListeners: new EventEmitter(),
+    changeListeners: new EventEmitter(),
+    editorListeners: new EventEmitter(),
+    statusItems: [],
+    // What the language client sent the server: requests and notifications.
+    sent: [],
   };
 
   const folders = (world.folders ?? []).map((folder, index) => ({ uri: Uri.file(folder), name: path.basename(folder), index }));
@@ -297,6 +308,7 @@ function create(world = {}) {
     },
     onDidChangeConfiguration: recorded.configurationListeners.event,
     onDidSaveTextDocument: recorded.saveListeners.event,
+    onDidChangeTextDocument: recorded.changeListeners.event,
     onDidChangeWorkspaceFolders: new EventEmitter().event,
     createFileSystemWatcher: (glob) => ({ glob, dispose() {} }),
     saveAll: async () => true,
@@ -310,14 +322,16 @@ function create(world = {}) {
   };
 
   const window = {
-    activeTextEditor: undefined,
+    activeTextEditor: world.editor,
+    onDidChangeActiveTextEditor: recorded.editorListeners.event,
     createOutputChannel: (name) => ({ name, text: "", append(t) { this.text += t; }, appendLine(t) { this.text += `${t}\n`; }, show() {}, dispose() {} }),
     createStatusBarItem: (id) => ({ id, show() { this.visible = true; }, dispose() {} }),
     showInformationMessage: message("info"),
     showWarningMessage: message("warning"),
     showErrorMessage: message("error"),
     showInputBox: async () => undefined,
-    showQuickPick: async () => undefined,
+    // The user's choice: `world.pick(items, options)`'s, or none, as when it is dismissed.
+    showQuickPick: async (items, options) => world.pick?.(await items, options),
     showOpenDialog: async () => undefined,
     showTextDocument: async () => undefined,
     withProgress: (_options, task) => task(),
@@ -330,6 +344,7 @@ function create(world = {}) {
     Position,
     Range,
     Location,
+    SnippetString,
     CodeLens,
     CodeAction,
     CodeActionKind,
@@ -365,6 +380,11 @@ function create(world = {}) {
     languages: {
       registerCodeLensProvider: (selector, provider) => (recorded.codeLensProviders.push({ selector, provider }), new Disposable()),
       registerCodeActionsProvider: (selector, provider, metadata) => (recorded.codeActionProviders.push({ selector, provider, metadata }), new Disposable()),
+      createLanguageStatusItem: (id, selector) => {
+        const item = { id, selector, dispose() {} };
+        recorded.statusItems.push(item);
+        return item;
+      },
     },
     tasks: {
       registerTaskProvider: (type, provider) => (recorded.taskProviders.set(type, provider), new Disposable()),
@@ -419,6 +439,16 @@ function create(world = {}) {
         return this.running;
       }
 
+      // The server's answer: `world.answers[method](params)`'s, or null.
+      async sendRequest(method, params) {
+        recorded.sent.push({ method, params });
+        return world.answers?.[method]?.(params) ?? null;
+      }
+
+      async sendNotification(method, params) {
+        recorded.sent.push({ method, params });
+      }
+
       async stop() {
         this.running = false;
         this.stateListeners.forEach((l) => l({ oldState: 2, newState: 1 }));
@@ -458,7 +488,7 @@ function load(world) {
   };
 
   const modules = {};
-  for (const name of ["sable", "freshness", "client", "commands", "tasks", "coverage", "testing", "debug", "extension"]) {
+  for (const name of ["sable", "freshness", "targets", "client", "commands", "tasks", "coverage", "testing", "debug", "extension"]) {
     modules[name] = require(path.join(source, name));
   }
 
@@ -466,9 +496,17 @@ function load(world) {
 }
 
 /** A context as VS Code passes `activate`. */
-function context(storage) {
+function context(storage, state = {}) {
   return {
     subscriptions: [],
+    // The workspace's state, kept in `state`, which a test may give again
+    // as the next session's.
+    workspaceState: {
+      get: (name, fallback) => (name in state ? state[name] : fallback),
+      update: async (name, value) => {
+        state[name] = value;
+      },
+    },
     globalStorageUri: Uri.file(path.join(storage, "global")),
     storageUri: Uri.file(path.join(storage, "workspace")),
     extensionUri: Uri.file(path.join(__dirname, "..")),

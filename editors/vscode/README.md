@@ -11,6 +11,11 @@ through `sable` too.
 - **Completion, hover, signature help, go to definition, find references, rename** and the
   **outline**, across the workspace.
 - **Inlay hints** for inferred types, and for the roots the compiler infers.
+- **`#if` branches**: the ones not taken are dimmed. The `{}` item in the status bar shows the
+  system, architecture and conditions the file's package is analysed for; click it (or run
+  **Sable: Choose What the Package Is Analysed For…**) to pick others, such as Windows from a Mac,
+  and the dimmed and live branches swap, with the other branch's diagnostics. Each package keeps
+  its own choice in the workspace's state.
 - **Formatting** (`Format Document`, or format on save): `sable fmt`'s one style. A file with a
   syntax error is left alone.
 - **Run and Debug** above a program's `main`, and in the editor title; `Cmd/Ctrl+F5` runs.

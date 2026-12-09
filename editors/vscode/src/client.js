@@ -7,6 +7,7 @@ const vscode = require("vscode");
 const { LanguageClient, TransportKind, State } = require("vscode-languageclient/node");
 const sable = require("./sable");
 const freshness = require("./freshness");
+const targets = require("./targets");
 
 /** @type {LanguageClient | undefined} */
 let client;
@@ -38,7 +39,7 @@ async function start(context) {
       ],
       // What the server starts with; a change is sent as the "sable"
       // section of workspace/didChangeConfiguration, which it reads the same.
-      initializationOptions: serverSettings(),
+      initializationOptions: serverSettings(context),
       synchronize: {
         // Sources, and what decides how they are compiled: a manifest
         // (package.sb, or sable.toml) or the lock file changing makes the
@@ -60,6 +61,8 @@ async function start(context) {
         break;
       case State.Running:
         showStatus("$(check) Sable", `The language server is running: ${command} lsp`, "sable.showOutput");
+        // The client is not running yet as the state changes.
+        setImmediate(() => targets.show());
         break;
       case State.Stopped:
         showStatus("$(error) Sable", "The language server stopped. Click to restart it.", "sable.restartServer");
@@ -87,13 +90,19 @@ async function start(context) {
   }
 }
 
-/** The settings the server takes: inlay hints and lints, on or off. */
-function serverSettings() {
+/**
+ * The settings the server takes: inlay hints and lints, on or off; and what
+ * each package is analysed for, kept in the workspace's state, so that a
+ * choice outlives the server.
+ * @param {vscode.ExtensionContext} context
+ */
+function serverSettings(context) {
   const configuration = vscode.workspace.getConfiguration("sable");
   return {
     inlayHints: { enable: configuration.get("inlayHints.enable", true) },
     lints: { enable: configuration.get("lints.enable", true) },
     diagnostics: { workspace: configuration.get("diagnostics.workspace", true) },
+    targets: targets.stored(context),
   };
 }
 
@@ -140,4 +149,9 @@ function whenChecked() {
   return checked;
 }
 
-module.exports = { start, stop, restart, serverSettings, whenChecked };
+/** The language client while the server runs. */
+function running() {
+  return client?.isRunning() ? client : undefined;
+}
+
+module.exports = { start, stop, restart, serverSettings, whenChecked, running };

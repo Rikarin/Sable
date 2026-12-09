@@ -23,36 +23,40 @@ import Sable.Serialize
 import Sable.Syntax
 import Sable.Text
 
-/// The library's trees, parsed once for the life of the server, by module:
-/// what the C# embeds and parses once. The loop and the threads that build
-/// analyses ask for them.
+/// The library's trees, parsed once for the life of the server, by module
+/// and by the system and architecture they are parsed for (#698): what the
+/// C# embeds and parses once. The loop and the threads that build analyses
+/// ask for them.
 struct LspLibrary {
     static let modules: Mutex<Dictionary<String, SourceFile[>..]>> = Mutex([:])
 
-    static fn module(_ name: String) -> SourceFile[>..] {
+    /// What the library is parsed with for a program parsed with the
+    /// options given: their system and architecture, nothing defined.
+    static fn machineOf(_ options: Compiler.Syntax.ParseOptions) -> Compiler.Syntax.ParseOptions => Compiler.Syntax.ParseOptions(targetOs: options.targetOs, targetArch: options.targetArch)
+
+    static fn module(_ name: String, _ machine: Compiler.Syntax.ParseOptions = LspWorkspace.options) -> SourceFile[>..] {
+        let key = "\(machine.targetOs) \(machine.targetArch) \(name)"
         return LspLibrary.modules.withLock({ modules in
-            if let known = modules[name] {
+            if let known = modules[key] {
                 return known
             }
 
-            let files = Library.module(name, LspWorkspace.options)
-            modules[name] = files
+            let files = Library.module(name, LspLibrary.machineOf(machine))
+            modules[key] = files
             return files
         })
     }
 
-    static let coreKnown: OnceCell<SourceFile[>..]> = OnceCell()
-
-    static var core: SourceFile[>..] => LspLibrary.coreKnown.getOrInit { LspLibrary.module(CoreLibrary.moduleName) }
+    static fn core(_ machine: Compiler.Syntax.ParseOptions = LspWorkspace.options) -> SourceFile[>..] => LspLibrary.module(CoreLibrary.moduleName, machine)
 
     /// Whether a tree is one of the embedded Sable.Core's (CoreLibrary.Contains).
-    static fn isCore(_ tree: SourceFile) -> Bool => LspLibrary.core.contains(where: { $0 === tree })
+    static fn isCore(_ tree: SourceFile) -> Bool => LspLibrary.core(tree.options).contains(where: { $0 === tree })
 
     /// The library's trees a program needs, transitively, Sable.Core's not
     /// among them (Library.For): a file of the library the program has of
     /// its own stands in for the embedded file of its name.
-    static fn forProgram(_ program: SourceFile[>..]) -> SourceFile[>..] {
-        let brought = CoreLibrary.brought(program, { LspLibrary.module($0) })
+    static fn forProgram(_ program: SourceFile[>..], _ machine: Compiler.Syntax.ParseOptions = LspWorkspace.options) -> SourceFile[>..] {
+        let brought = CoreLibrary.brought(program, { LspLibrary.module($0, machine) })
         var needed: SourceFile[>..] = []
         var seen = Set<String>([CoreLibrary.moduleName])
         var pending: String[>..] = []
@@ -73,7 +77,7 @@ struct LspLibrary {
             }
 
             seen.insert(name)
-            for file in LspLibrary.module(name) {
+            for file in LspLibrary.module(name, machine) {
                 if CoreLibrary.isBrought(file, brought) {
                     continue
                 }
@@ -176,7 +180,7 @@ final class Analysis {
     /// library they import — and binds every signature.
     static fn build(
         _ snapshot: LspSnapshot, _ key: String, _ given: SourceFile[>..], _ generate: ((SourceFile[>..], SourceFile[>..]) -> GeneratedTrees)?,
-        _ lints: LintConfiguration
+        _ lints: LintConfiguration, _ machine: Compiler.Syntax.ParseOptions = LspWorkspace.options
     ) -> Analysis {
         var trees: SourceFile[>..] = []
         for (_, document) in snapshot.documents {
@@ -218,7 +222,7 @@ final class Analysis {
         var neededBy: SourceFile[>..][>..] = []
         var embedded: SourceFile[>..] = []
         for tree in own {
-            let needed = LspLibrary.forProgram([tree])
+            let needed = LspLibrary.forProgram([tree], machine)
             neededBy.append(needed)
             for file in needed {
                 if !embedded.contains(where: { $0 === file }) {
@@ -227,7 +231,7 @@ final class Analysis {
             }
         }
 
-        for file in LspLibrary.core {
+        for file in LspLibrary.core(machine) {
             if !embedded.contains(where: { $0 === file }) {
                 embedded.append(file)
             }
@@ -255,14 +259,14 @@ final class Analysis {
         // file of its name (Compilation.cs).
         var files = own
         files.append(contentsOf: library)
-        let coreBrought = CoreLibrary.brought(files.filter({ !LspLibrary.isCore($0) }), { $0 == CoreLibrary.moduleName ? LspLibrary.core : [] })
-        for tree in LspLibrary.core {
+        let coreBrought = CoreLibrary.brought(files.filter({ !LspLibrary.isCore($0) }), { $0 == CoreLibrary.moduleName ? LspLibrary.core(machine) : [] })
+        for tree in LspLibrary.core(machine) {
             if !CoreLibrary.isBrought(tree, coreBrought) {
                 files.append(tree)
             }
         }
 
-        let compilation = Compilation(files, LspWorkspace.options)
+        let compilation = Compilation(files, LspLibrary.machineOf(machine))
         let analysis = Analysis(snapshot, key, compilation)
         analysis.lintConfiguration = lints
         analysis.generated = generate != none
@@ -275,7 +279,7 @@ final class Analysis {
             analysis.library.append(tree)
         }
 
-        for tree in LspLibrary.core {
+        for tree in LspLibrary.core(machine) {
             analysis.library.append(tree)
         }
 
@@ -648,6 +652,9 @@ struct AnalysisInput {
     let dependencies: SourceFile[>..]
     let generate: ((SourceFile[>..], SourceFile[>..]) -> GeneratedTrees)?
     let lints: LintConfiguration
+
+    /// The system and architecture the package is analysed for.
+    let machine: Compiler.Syntax.ParseOptions
 }
 
 /// An analysis being built on a thread of its own (the C#'s Task.Run in

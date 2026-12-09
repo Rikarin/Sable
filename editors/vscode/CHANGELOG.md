@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Branches of `#if` that are not taken are dimmed (the `excludedCode` semantic token), and a
+  language status item chooses the system, architecture and conditions each package is analysed
+  for (`sable.chooseTarget`), kept in the workspace's state.
 - The Test Explorer shows tests under their suites, with their tags (`@sable:slow` filters) and why
   one is skipped; follows a run as it goes (`sable test --json -`); and marks a failure where its
   expectation is.

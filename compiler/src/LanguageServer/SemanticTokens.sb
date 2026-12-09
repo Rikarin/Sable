@@ -2,7 +2,8 @@ module Main
 
 // src/Sable.LanguageServer/SemanticTokens.cs: 'textDocument/semanticTokens',
 // each name classified by what it names — a type, a parameter, a field, a
-// method — which the grammar alone cannot tell.
+// method — which the grammar alone cannot tell; and the branches of '#if'
+// not taken, as 'excludedCode', which the editor dims (#698).
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -16,8 +17,11 @@ extension LanguageServer {
     /// The token types, by index, as the legend tells the client.
     static var tokenTypes: String[>..] => [
         "namespace", "type", "struct", "class", "enum", "interface", "typeParameter",
-        "parameter", "variable", "property", "enumMember", "function", "method",
+        "parameter", "variable", "property", "enumMember", "function", "method", "excludedCode",
     ]
+
+    /// The type of a branch of '#if' not taken (Roslyn's name for it).
+    static var excludedCode: Int => 13
 
     /// The token modifiers, by bit, as the legend tells the client.
     static var tokenModifiers: String[>..] => ["declaration", "readonly", "static", "defaultLibrary"]
@@ -42,11 +46,19 @@ extension LanguageServer {
         let start = range != none ? document.lines.offsetOf(range!.start) : 0
         let end = range != none ? document.lines.offsetOf(range!.end) : document.file.length
 
-        var data: JsonValue[>..] = []
-        var line = 0
-        var character = 0
+        var tokens = SemanticTokenData()
         let model = analysis.model(document.file)
         for token in document.file.root.descendantTokens() {
+            if token.fullSpan.end < start || token.fullSpan.start > end {
+                continue
+            }
+
+            for trivia in token.leadingTrivia {
+                if trivia.kind == SableKind.DisabledTextTrivia.raw && trivia.span.end > start && trivia.span.start < end {
+                    tokens.exclude(trivia.span, document.lines)
+                }
+            }
+
             if token.span.end < start || token.span.start > end || token.span.length == 0 {
                 continue
             }
@@ -62,20 +74,10 @@ extension LanguageServer {
                 continue
             }
 
-            // Each token is placed relative to the one before it.
-            let position = document.lines.positionOf(token.span.start)
-            let deltaLine = position.line - line
-            let deltaCharacter = deltaLine == 0 ? position.character - character : position.character
-            data.append(integer(deltaLine))
-            data.append(integer(deltaCharacter))
-            data.append(integer(token.span.length))
-            data.append(integer(type))
-            data.append(integer(modifiers))
-            line = position.line
-            character = position.character
+            tokens.add(document.lines.positionOf(token.span.start), token.span.length, type, modifiers)
         }
 
-        return object([member("data", array(data))])
+        return object([member("data", array(tokens.data))])
     }
 
     /// A symbol's token type and modifiers, where the token is a use of it
@@ -132,5 +134,44 @@ extension LanguageServer {
         }
 
         return (type: type, modifiers: modifiers)
+    }
+}
+
+/// The tokens of 'textDocument/semanticTokens', in order, as LSP packs them:
+/// each placed relative to the one before it.
+struct SemanticTokenData {
+    var data: JsonValue[>..] = []
+    var line: Int = 0
+    var character: Int = 0
+
+    init() { }
+
+    mutating fn add(_ position: LspPosition, _ length: Int, _ type: Int, _ modifiers: Int) {
+        let deltaLine = position.line - line
+        let deltaCharacter = deltaLine == 0 ? position.character - character : position.character
+        data.append(integer(deltaLine))
+        data.append(integer(deltaCharacter))
+        data.append(integer(length))
+        data.append(integer(type))
+        data.append(integer(modifiers))
+        line = position.line
+        character = position.character
+    }
+
+    /// A branch of '#if' not taken, a line at a time (a client need not
+    /// take a token over several lines), without its line break.
+    mutating fn exclude(_ span: TextSpan, _ lines: LineIndex) {
+        let first = lines.positionOf(span.start)
+        let last = lines.positionOf(span.end)
+        var at = first.line
+        while at <= last.line {
+            let from = at == first.line ? first.character : 0
+            let to = at == last.line ? last.character : lines.positionOf(lines.lineEnd(at)).character
+            if to > from {
+                add(LspPosition(at, from), to - from, LanguageServer.excludedCode, 0)
+            }
+
+            at += 1
+        }
     }
 }

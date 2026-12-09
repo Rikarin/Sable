@@ -1,0 +1,239 @@
+module Main
+
+// What the editor has each package analysed for (#698): the system, the
+// architecture and the '#if' conditions in place of the machine the server
+// runs on. The editor keeps the choice, and gives it as the 'targets'
+// setting; 'sable/target' says what a file is analysed for and which
+// conditions its package's '#if's test, for the editor to offer.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Serialize
+import Sable.Syntax
+
+/// What the editor has a package analysed for, in place of the machine the
+/// server runs on (#698): the system, the architecture, the '#if' symbols
+/// defined and the features on, each where it is given. A branch of '#if'
+/// these do not take is disabled text, dimmed in the editor.
+struct AnalysisTarget {
+    var os: String? = none
+    var arch: String? = none
+    var symbols: String[>..]? = none
+    var features: String[>..]? = none
+
+    init() { }
+
+    /// The options given, with what this says in place of theirs.
+    fn applied(to given: Compiler.Syntax.ParseOptions) -> Compiler.Syntax.ParseOptions {
+        var options = given
+        if let os = self.os {
+            options.targetOs = os
+        }
+
+        if let arch = self.arch {
+            options.targetArch = arch
+        }
+
+        if let symbols = self.symbols {
+            options.symbols = Set<String>(symbols)
+        }
+
+        if let features = self.features {
+            options.features = Set<String>(features)
+        }
+
+        return options
+    }
+
+    /// '{ "os": "windows", "arch": "x86_64", "symbols": ["TRACE"], "features": [] }',
+    /// each member left out for the default.
+    static fn read(_ value: JsonValue) -> AnalysisTarget {
+        var target = AnalysisTarget()
+        target.os = Lsp.string(value, "os")
+        target.arch = Lsp.string(value, "arch")
+        if Lsp.get(value, "symbols") != none {
+            target.symbols = AnalysisTarget.names(Lsp.get(value, "symbols"))
+        }
+
+        if Lsp.get(value, "features") != none {
+            target.features = AnalysisTarget.names(Lsp.get(value, "features"))
+        }
+
+        return target
+    }
+
+    static fn names(_ value: JsonValue?) -> String[>..] {
+        var names: String[>..] = []
+        for item in Lsp.items(value) {
+            if let name = asText(item), !name.isEmpty, !names.contains(name) {
+                names.append(name)
+            }
+        }
+
+        return names
+    }
+
+    /// The editor's targets, by the package they are for: '""' for the
+    /// files in no package, a package's directory, as a file URI, for its
+    /// files. Kept by the full path of the directory.
+    static fn readAll(_ value: JsonValue?) -> Dictionary<String, AnalysisTarget> {
+        var targets: Dictionary<String, AnalysisTarget> = [:]
+        guard let known = value else {
+            return targets
+        }
+
+        for each in membersOf(known) {
+            if !Lsp.isObject(each.value) {
+                continue
+            }
+
+            targets[AnalysisTarget.keyOf(each.key)] = AnalysisTarget.read(each.value)
+        }
+
+        return targets
+    }
+
+    /// What a target is kept by: '""' for the loose files, the full path
+    /// of a package's directory, without a separator at its end.
+    static fn keyOf(_ directory: String) -> String {
+        if directory.isEmpty {
+            return ProjectLayout.loose
+        }
+
+        let path = LspWorkspace.pathOf(directory) ?? directory
+        return LspWorkspace.trimmedSeparator(LspWorkspace.fullPath(path))
+    }
+}
+
+extension LanguageServer {
+    /// 'sable/target': what a file is analysed for — the key of its
+    /// package in the 'targets' setting (its directory's URI, '""' for the
+    /// files in no package), the system, the architecture, the symbols
+    /// defined and the features on — and the conditions the '#if's of its
+    /// package's files test, for the editor to offer.
+    fn targetOf(_ snapshot: LspSnapshot, _ parameters: JsonValue?) -> JsonValue {
+        let path = LspWorkspace.pathOf(Lsp.string(Lsp.get(parameters, "textDocument"), "uri") ?? "")
+        let layout = snapshot.layout
+        let options = layout.optionsFor(path)
+        let key = layout.keyOf(path)
+        var symbols: String[>..] = []
+        var features: String[>..] = []
+        for document in snapshot.byUri {
+            if snapshot.keyOf(document) == key {
+                LanguageServer.conditionsOf(document.file.root, &symbols, &features)
+            }
+        }
+
+        var directory = text("")
+        var name = null()
+        if let project = layout.projectOf(path) {
+            directory = text(LspWorkspace.uriOf(project.directory))
+            name = text(project.name)
+        }
+
+        return object([
+            member("package", directory),
+            member("name", name),
+            member("os", text(options.targetOs)),
+            member("arch", text(options.targetArch)),
+            member("symbols", LanguageServer.sortedNames(options.symbols)),
+            member("features", LanguageServer.sortedNames(options.features)),
+            member("conditions", object([
+                member("symbols", LanguageServer.sortedNames(Set<String>(symbols))),
+                member("features", LanguageServer.sortedNames(Set<String>(features))),
+            ])),
+        ])
+    }
+
+    static fn sortedNames(_ names: Set<String>) -> JsonValue {
+        var all: String[>..] = []
+        for name in names {
+            all.append(name)
+        }
+
+        all.sort(by: { compareText($0, $1) < 0 })
+        return array(all.map({ text($0) }))
+    }
+
+    /// The symbols and the features the '#if' and '#elseif' lines of a tree
+    /// test: 'A && !feature(b)' tests A and b. 'os(...)' and 'arch(...)' are
+    /// the target's own.
+    static fn conditionsOf(_ root: SyntaxNode, _ symbols: inout String[>..], _ features: inout String[>..]) {
+        for trivia in root.descendantTrivia() {
+            if trivia.kind != SableKind.DirectiveTrivia.raw {
+                continue
+            }
+
+            let line = trivia.text.trimmed()
+            var condition = ""
+            if line.hasPrefix("#elseif") {
+                condition = line.slice(from: 7, to: line.count)
+            } else if line.hasPrefix("#if") {
+                condition = line.slice(from: 3, to: line.count)
+            } else {
+                continue
+            }
+
+            let words = LanguageServer.wordsOf(condition)
+            var i = 0
+            while i < words.count {
+                let (word, called) = words[i]
+                if called {
+                    if word == "feature" && i + 1 < words.count && !features.contains(words[i + 1].word) {
+                        features.append(words[i + 1].word)
+                    }
+
+                    // The call's argument is no symbol.
+                    i += 2
+                    continue
+                }
+
+                if word != "true" && word != "false" && !symbols.contains(word) {
+                    symbols.append(word)
+                }
+
+                i += 1
+            }
+        }
+    }
+
+    /// The names of a condition, in order, each with whether it is
+    /// called; a comment after it is not read.
+    static fn wordsOf(_ condition: String) -> (word: String, called: Bool)[>..] {
+        let bytes = condition.utf8Bytes()
+        var words: (word: String, called: Bool)[>..] = []
+        var i = 0
+        while i < bytes.count {
+            let b = bytes[i]
+            if b == 0x2F && i + 1 < bytes.count && (bytes[i + 1] == 0x2F || bytes[i + 1] == 0x2A) {
+                break
+            }
+
+            let isStart = (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x5F
+            if !isStart {
+                i += 1
+                continue
+            }
+
+            var word: U8[>..] = []
+            while i < bytes.count {
+                let c = bytes[i]
+                if !((c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x5F) {
+                    break
+                }
+
+                word.append(c)
+                i += 1
+            }
+
+            var next = i
+            while next < bytes.count && (bytes[next] == 0x20 || bytes[next] == 0x09) {
+                next += 1
+            }
+
+            words.append((word: String.fromUtf8Lossy(word), called: next < bytes.count && bytes[next] == 0x28))
+        }
+
+        return words
+    }
+}

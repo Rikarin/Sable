@@ -97,11 +97,21 @@ final class ProjectLayout {
     let projects: LanguageProject[>..]
     var entries: (root: String, project: LanguageProject, options: ParseOptions)[>..] = []
 
-    init(_ projects: LanguageProject[>..]) {
+    /// What the editor has each package analysed for (AnalysisTarget.keyOf).
+    let targets: Dictionary<String, AnalysisTarget>
+
+    /// What a file in no package is parsed with.
+    let looseOptions: ParseOptions
+
+    init(_ projects: LanguageProject[>..], _ targets: Dictionary<String, AnalysisTarget> = [:]) {
         self.projects = projects
+        self.targets = targets
+        looseOptions = targets[ProjectLayout.loose]?.applied(to: LspWorkspace.options) ?? LspWorkspace.options
         for project in projects {
-            let root = LspWorkspace.trimmedSeparator(LspWorkspace.fullPath(project.directory)) + LspWorkspace.separator
-            entries.append((root: root, project: project, options: ProjectLayout.optionsWith(project.features, project.generatorAttributes, project.generatorMemberAttributes)))
+            let directory = LspWorkspace.trimmedSeparator(LspWorkspace.fullPath(project.directory))
+            let target = targets[directory] ?? AnalysisTarget()
+            let options = target.applied(to: ProjectLayout.optionsWith(project.features, project.generatorAttributes, project.generatorMemberAttributes))
+            entries.append((root: directory + LspWorkspace.separator, project: project, options: options))
         }
 
         // The deepest first, the order of those as deep kept (LINQ's OrderByDescending).
@@ -133,10 +143,11 @@ final class ProjectLayout {
     /// Which compilation a file is in: its package's directory, or 'loose'.
     fn keyOf(_ path: String?) -> String => projectOf(path)?.directory ?? ProjectLayout.loose
 
-    /// What a file is parsed with: its package's features.
+    /// What a file is parsed with: its package's features, for the target
+    /// the editor has it analysed for.
     fn optionsFor(_ path: String?) -> ParseOptions {
         guard let given = path, !entries.isEmpty else {
-            return LspWorkspace.options
+            return looseOptions
         }
 
         let full = LspWorkspace.fullPath(given)
@@ -146,17 +157,32 @@ final class ProjectLayout {
             }
         }
 
-        return LspWorkspace.options
+        return looseOptions
     }
 
-    /// What a package's file is parsed with: its features, and the
-    /// attributes its generators take (docs/08).
-    static fn optionsWith(_ features: String[>..], _ generatorAttributes: String[>..], _ generatorMemberAttributes: String[>..]) -> ParseOptions {
-        if features.isEmpty && generatorAttributes.isEmpty && generatorMemberAttributes.isEmpty {
-            return LspWorkspace.options
+    /// What a compilation's files are parsed with ('ProjectLayout.loose'
+    /// for the files in no package).
+    fn optionsOf(key: String) -> ParseOptions {
+        for entry in entries {
+            if entry.project.directory == key {
+                return entry.options
+            }
         }
 
-        var options = LspWorkspace.options
+        return looseOptions
+    }
+
+    /// The same packages, analysed for these targets.
+    fn with(targets: Dictionary<String, AnalysisTarget>) -> ProjectLayout => ProjectLayout(projects, targets)
+
+    /// What a package's file is parsed with: its features, and the
+    /// attributes its generators take (docs/08), for the machine given.
+    static fn optionsWith(_ features: String[>..], _ generatorAttributes: String[>..], _ generatorMemberAttributes: String[>..], _ base: ParseOptions = LspWorkspace.options) -> ParseOptions {
+        if features.isEmpty && generatorAttributes.isEmpty && generatorMemberAttributes.isEmpty {
+            return base
+        }
+
+        var options = base
         options.features = Set<String>(features)
         options.generatorAttributes = Set<String>(generatorAttributes)
         options.generatorMemberAttributes = Set<String>(generatorMemberAttributes)
@@ -165,8 +191,9 @@ final class ProjectLayout {
 
     /// Whether two parses of a file would give the same tree, and the same
     /// compilation of it.
-    static fn sameFeatures(_ a: ParseOptions, _ b: ParseOptions) -> Bool {
-        return ProjectLayout.sameSet(a.features, b.features) && ProjectLayout.sameSet(a.generatorAttributes, b.generatorAttributes)
+    static fn sameOptions(_ a: ParseOptions, _ b: ParseOptions) -> Bool {
+        return a.targetOs == b.targetOs && a.targetArch == b.targetArch && ProjectLayout.sameSet(a.symbols, b.symbols)
+            && ProjectLayout.sameSet(a.features, b.features) && ProjectLayout.sameSet(a.generatorAttributes, b.generatorAttributes)
             && ProjectLayout.sameSet(a.generatorMemberAttributes, b.generatorMemberAttributes)
     }
 
@@ -198,11 +225,14 @@ final class DependencyTrees {
     /// so its declarations are the document's; any other is the file's text
     /// parsed here.
     fn of(_ project: LanguageProject, _ snapshot: LspSnapshot, _ log: (String) -> Void) -> SourceFile[>..] {
+        // Built for the system and architecture the package is analysed for.
+        let target = snapshot.layout.optionsOf(key: project.directory)
+        let machine = ParseOptions(targetOs: target.targetOs, targetArch: target.targetArch)
         var found: SourceFile[>..] = []
         for file in project.dependencies {
-            let options = ProjectLayout.optionsWith(file.features, file.generatorAttributes, file.generatorMemberAttributes)
+            let options = ProjectLayout.optionsWith(file.features, file.generatorAttributes, file.generatorMemberAttributes, machine)
             let document = snapshot.documents[LspWorkspace.fullPath(file.path)]
-            if let known = document, ProjectLayout.sameFeatures(known.file.options, options) {
+            if let known = document, ProjectLayout.sameOptions(known.file.options, options) {
                 found.append(known.file)
                 continue
             }
@@ -221,7 +251,7 @@ final class DependencyTrees {
 
             var features = file.features
             features.sort(by: { compareText($0, $1) < 0 })
-            let key = "\(file.path)\n\(features.joined(separator: ","));\(file.generatorAttributes.joined(separator: ","));\(file.generatorMemberAttributes.joined(separator: ","))"
+            let key = "\(file.path)\n\(machine.targetOs) \(machine.targetArch)\n\(features.joined(separator: ","));\(file.generatorAttributes.joined(separator: ","));\(file.generatorMemberAttributes.joined(separator: ","))"
             if let kept = trees[key], kept.parsed.text == text {
                 found.append(kept)
                 continue

@@ -138,7 +138,7 @@ test("the language server is started as 'sable lsp' with the editor's settings",
   const client = recorded.clients[0];
   assert.equal(client.serverOptions.run.command, "/opt/sable/bin/sable");
   assert.deepEqual(client.serverOptions.run.args, ["lsp"]);
-  assert.deepEqual(client.clientOptions.initializationOptions, { inlayHints: { enable: true }, lints: { enable: true }, diagnostics: { workspace: true } });
+  assert.deepEqual(client.clientOptions.initializationOptions, { inlayHints: { enable: true }, lints: { enable: true }, diagnostics: { workspace: true }, targets: {} });
   assert.equal(client.clientOptions.synchronize.configurationSection, "sable");
   assert.ok(client.isRunning());
 });
@@ -146,7 +146,7 @@ test("the language server is started as 'sable lsp' with the editor's settings",
 test("inlay hints and lints can be turned off, and the server turned off", async () => {
   const off = load({ folders: [tree({})], settings: { "sable.inlayHints.enable": false, "sable.lints.enable": false, "sable.diagnostics.workspace": false } });
   await off.modules.extension.activate(context(os.tmpdir()));
-  assert.deepEqual(off.recorded.clients[0].clientOptions.initializationOptions, { inlayHints: { enable: false }, lints: { enable: false }, diagnostics: { workspace: false } });
+  assert.deepEqual(off.recorded.clients[0].clientOptions.initializationOptions, { inlayHints: { enable: false }, lints: { enable: false }, diagnostics: { workspace: false }, targets: {} });
 
   const none = load({ folders: [tree({})], settings: { "sable.server.enable": false } });
   await none.modules.extension.activate(context(os.tmpdir()));
@@ -160,6 +160,68 @@ test("changing the binary offers a restart; changing a server setting does not",
   assert.equal(recorded.messages.length, 0);
   await recorded.configurationListeners.fire({ affectsConfiguration: (s) => s === "sable.path" });
   assert.match(recorded.messages[0].text, /restart the language server/);
+});
+
+/** An editor of a document. */
+function editor(file, text, version = 1) {
+  return {
+    document: { ...document(file, text), version },
+    inserted: [],
+    async insertSnippet(snippet, range, options) {
+      this.inserted.push({ snippet: snippet.value, range, options });
+      return true;
+    },
+  };
+}
+
+test("the target a package is analysed for is chosen, kept in the workspace's state, and given to the next server", async () => {
+  const analysed = {
+    package: "file:///w/app",
+    name: "app",
+    os: "macos",
+    arch: "arm64",
+    symbols: [],
+    features: ["default"],
+    conditions: { symbols: ["TRACING"], features: ["quiet"] },
+  };
+  const state = {};
+  const picks = [];
+  const { modules, recorded } = load({
+    folders: [tree({})],
+    editor: editor(path.join(os.tmpdir(), "main.sb"), MAIN),
+    answers: { "sable/target": () => analysed },
+    pick: (items, options) => {
+      picks.push(options.title);
+      if (options.canPickMany) {
+        return items.filter((i) => i.label === "TRACING");
+      }
+
+      return items.find((i) => i.label === (picks.length === 1 ? "windows" : "x86_64"));
+    },
+  });
+  await modules.extension.activate(context(os.tmpdir(), state));
+  assert.deepEqual(recorded.statusItems.map((i) => [i.id, i.selector]), [["sable.target", { language: "sable" }]]);
+
+  await recorded.commands.get("sable.chooseTarget")();
+  assert.equal(picks.length, 3);
+  const chosen = { "file:///w/app": { os: "windows", arch: "x86_64", symbols: ["TRACING"], features: [] } };
+  assert.deepEqual(state["sable.targets"], chosen);
+  const told = recorded.sent.find((s) => s.method === "workspace/didChangeConfiguration");
+  assert.deepEqual(told.params, { settings: { sable: { targets: chosen } } });
+  assert.equal(recorded.statusItems[0].text, "macos arm64 · feature(default)");
+  assert.equal(recorded.statusItems[0].detail, "package app");
+
+  // The next session's server starts with it.
+  const next = load({ folders: [tree({})] });
+  await next.modules.extension.activate(context(os.tmpdir(), state));
+  assert.deepEqual(next.recorded.clients[0].clientOptions.initializationOptions.targets, chosen);
+});
+
+test("the excluded-code token type is declared, dimmed as a comment", () => {
+  const type = manifest.contributes.semanticTokenTypes.find((t) => t.id === "excludedCode");
+  assert.equal(type?.superType, "comment");
+  const scopes = manifest.contributes.semanticTokenScopes.find((s) => s.language === "sable");
+  assert.match(scopes.scopes.excludedCode[0], /^comment\./);
 });
 
 test("in a workspace of several folders, each folder's sable.path is its own", () => {

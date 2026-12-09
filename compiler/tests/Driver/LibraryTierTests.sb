@@ -1,0 +1,205 @@
+module Main
+
+// The standard library's tiers (docs/06 §6.4): every module of lib/ is core
+// or an extension, as lib/package.sb lists it, and no core module imports an
+// extension one, directly or through another (S3239 where the import is
+// written; tests/compiler/cli/library-tiers.sb). LibraryTierTests of
+// v0.9.3's tests/Sable.CodeGen.Tests, test for test (#691). Run from the
+// repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+import Sable.Testing
+
+/// What the tier tests share.
+struct TierTesting {
+    static fn isExtension(_ name: String) -> Bool => LibraryTiers.tierOf(name) == .Extension
+
+    /// The names of lib/'s directories that hold a .sb file: build output
+    /// (lib/target, ignored by git) is none.
+    static fn directories() -> Set<String> {
+        var found = Set<String>()
+        do {
+            for name in try Directory.list("lib") {
+                let path = "lib/" + name
+                if !Directory.exists(path) {
+                    continue
+                }
+
+                if try Directory.list(path).contains(where: { $0.hasSuffix(".sb") }) {
+                    found.insert(name)
+                }
+            }
+        } catch {
+            fail("cannot list lib/: run from the repository's root")
+        }
+
+        return found
+    }
+
+    /// The public types (and aliases) a module declares at the top level of
+    /// its files in lib/, by name.
+    static fn publicTypes(_ moduleName: String) -> Set<String> {
+        var names = Set<String>()
+        do {
+            for file in try Directory.list("lib/" + moduleName) {
+                if !file.hasSuffix(".sb") {
+                    continue
+                }
+
+                let parsed = ParsedFile.parse(try File.read("lib/\(moduleName)/\(file)"), ParseOptions.host)
+                guard let unit = CompilationUnitSyntax.cast(SyntaxNode(parsed.root)) else {
+                    continue
+                }
+
+                for member in unit.members {
+                    if let (modifiers, identifier) = TierTesting.typeParts(member), modifiers.contains(where: { $0.kind == SableKind.PublicKeyword.raw }) {
+                        names.insert(identifier.text)
+                    }
+                }
+            }
+        } catch {
+            fail("cannot read lib/\(moduleName)")
+        }
+
+        return names
+    }
+
+    /// A type declaration's (or an alias's) modifiers and name.
+    static fn typeParts(_ member: SyntaxNode) -> (SyntaxTokenList, SyntaxToken)? {
+        if let aliased = AliasDeclarationSyntax.cast(member) {
+            return (aliased.modifiers, aliased.identifier)
+        }
+
+        if let parts = GeneratorRequests.typeParts(member) {
+            return (parts.modifiers, parts.identifier)
+        }
+
+        return none
+    }
+}
+
+@test
+fn everyModuleOfTheLibraryHasATierAndEveryListedOneIsThere() {
+    var listed = Set<String>()
+    for (name, _) in LibraryTiers.modules {
+        listed.insert(name)
+    }
+
+    var modules = Set<String>()
+    for name in Library.moduleNames() {
+        modules.insert(name)
+    }
+
+    for name in modules {
+        expect(listed.contains(name), "lib/package.sb gives no tier to \(name)")
+    }
+
+    for name in listed {
+        expect(modules.contains(name), "lib/package.sb lists \(name), which lib/ does not have")
+    }
+
+    let directories = TierTesting.directories()
+    for name in directories {
+        expect(listed.contains(name), "lib/ has \(name), which lib/package.sb does not list")
+    }
+
+    for name in listed {
+        expect(directories.contains(name), "lib/package.sb lists \(name), which is no directory of lib/ with a file")
+    }
+}
+
+@test
+fn noCoreModuleImportsAnExtensionOneThroughAnyOther() {
+    var broken: String[>..] = []
+    for (name, tier) in LibraryTiers.modules {
+        if tier != .Core {
+            continue
+        }
+
+        if let chain = Library.importChain(name, ParseOptions.host, { TierTesting.isExtension($0) }) {
+            broken.append(chain.joined(separator: " → "))
+        }
+    }
+
+    expect(broken.isEmpty, "a core module imports an extension:\n\(broken.joined(separator: "\n"))")
+}
+
+/// No module of the library declares a public type of the name of a public
+/// type of Sable.Core: where it is imported, the module's type would hide
+/// the core's (#379's TextWriter, #383's Attribute).
+@test
+fn noModuleNamesATypeAsSableCoreDoes() {
+    let core = TierTesting.publicTypes(CoreLibrary.moduleName)
+    expect(core.contains("Attribute"))
+    var clashes: String[>..] = []
+    for name in Library.moduleNames() {
+        if name == CoreLibrary.moduleName {
+            continue
+        }
+
+        for type in TierTesting.publicTypes(name) {
+            if core.contains(type) {
+                clashes.append("\(name).\(type)")
+            }
+        }
+    }
+
+    clashes.sort(by: { compareText($0, $1) < 0 })
+    expect(clashes.isEmpty, "these hide Sable.Core's types of their names: \(clashes.joined(separator: ", "))")
+}
+
+@test
+fn aChainNamesEveryModuleOnTheWay() {
+    expect(Library.importChain("Sable.Hosting", ParseOptions.host, { $0 == "Sable.Configuration" }) == ["Sable.Hosting", "Sable.Configuration"])
+    expect(Library.importChain("Sable.Net.Tls", ParseOptions.host, { $0 == "Sable.Serialize.Asn1" }) == ["Sable.Net.Tls", "Sable.Crypto", "Sable.Serialize.Asn1"])
+    expect(Library.importChain("Sable.Text", ParseOptions.host, { TierTesting.isExtension($0) }) == none)
+}
+
+/// The compiler's reading of the list, and the manifest evaluated as a
+/// package's is, agree.
+@test
+fn theManifestEvaluatedListsTheSameTiers() throws(PackageError) {
+    let manifest = try ManifestFiles.load("lib")
+    expect(manifest.warnings.isEmpty, "lib/package.sb warns: \(manifest.warnings.map({ $0.message }).joined(separator: "; "))")
+    var read: String[>..] = []
+    for (name, tier) in LibraryTiers.modules {
+        read.append("\(name) " + (tier == .Core ? "core" : "extension"))
+    }
+
+    expect(read == manifest.modules.map({ "\($0.name) \($0.tier)" }))
+}
+
+/// The list as lib/package.sb must write it: a literal of '.core("A")' and
+/// '.extension("B")', each named once. Written another way, reading it is
+/// a fatal error that says how.
+@test(arguments: [
+    ("modules: [.core(\"A\"), .core(\"A\")]", "'A' is listed twice"),
+    ("modules: [.core(name)]", "is not `.core(\"name\")`"),
+    ("modules: all", "a literal list"),
+    ("publish: false", "a literal list"),
+])
+fn theListIsWrittenAsALiteral(_ field: String, _ error: String) {
+    _ = expectPanic(error) {
+        _ = LibraryTiers.read(TierTesting.manifest(field), "package.sb")
+    }
+}
+
+@test
+fn aListWrittenAsALiteralIsRead() {
+    let read = LibraryTiers.read(TierTesting.manifest("modules: [.core(\"A\"), .extension(\"B\")]"), "package.sb")
+    expect(read.count == 2)
+    if read.count == 2 {
+        expect(read[0].0 == "A" && read[0].1 == .Core)
+        expect(read[1].0 == "B" && read[1].1 == .Extension)
+    }
+}
+
+extension TierTesting {
+    static fn manifest(_ field: String) -> String => "import Sable.Build\n\nlet manifest = Package {\n    name: \"p\",\n    version: \"0.1.0\",\n    \(field),\n}\n"
+}

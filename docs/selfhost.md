@@ -1624,6 +1624,17 @@ To be done after the deletion, each in its issue:
    second build's `-v` output; `LibraryTierTests` as `sable check lib`
    (S3239). And `sable dump reparse` (the port's own, which the C# lacks)
    over tests/corpus in place of the C#'s incremental-reparse tests.
+   Done in #691: `tests/compiler/cli/library-interface.sb` (`dump sil`
+   with `SABLE_LIBRARY_SYMBOLS=interface`, and the runner's `agree-env:`
+   for `source`), `library-tiers.sb` (S3239 of a core module's import),
+   `tests/compiler/syntax/reparse.sb`; what only the API tells (the
+   symbols made, a compilation against them, damaged symbols, the
+   headers, the tiers' list and import chains, the named incremental
+   edits) as `compiler/tests/Driver/LibrarySymbolsTests.sb` and
+   `LibraryTierTests.sb`, `compiler/tests/Symbols/LibrarySourceTests.sb`
+   and `compiler/tests/Syntax/IncrementalTests.sb`. The warm build's
+   guard was already `build-cache-tests.sb`'s
+   `a-warm-build-parses-no-file-of-the-standard-library`.
 4. **Port the fuzzers as `@fuzz` targets** of the compiler (the mutator,
    the parser's round trip, the resolver), run by `sable fuzz` from
    fuzz.yml: with item 1's file mode, `sable fuzz compiler/src

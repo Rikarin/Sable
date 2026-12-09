@@ -1,0 +1,116 @@
+module Compiler.Symbols
+
+// The standard library's source is parsed only where a build needs it
+// (docs/05 §5.4): the modules a program imports are found from the files'
+// headers, read without parsing them (SourceHeader.scan, SourceFile's
+// deferred parse). LibrarySourceTests of v0.9.3's tests/Sable.CodeGen.Tests,
+// test for test (#691). Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+import Sable.Testing
+
+/// What the header tests share.
+struct HeaderTesting {
+    /// The .sb files of a module's directory in lib/ and under it, but its
+    /// generators', which are programs of their own.
+    static fn files(_ directory: String, _ found: inout String[>..]) {
+        do {
+            for name in try Directory.list(directory) {
+                let path = directory + "/" + name
+                if Directory.exists(path) {
+                    if name != "generators" && name != "target" {
+                        HeaderTesting.files(path, &found)
+                    }
+                } else if name.hasSuffix(".sb") {
+                    found.append(path)
+                }
+            }
+        } catch {
+            fail("cannot list \(directory): run from the repository's root")
+        }
+    }
+
+    static fn joined(_ names: String[>..]) -> String => names.joined(separator: ",")
+}
+
+/// Every file of the library's modules says, scanned, what parsing it says,
+/// and is in the directory of its module's name.
+@test
+fn everyFilesHeaderIsWhatParsingItSays() throws(IoError) {
+    var checked = 0
+    for moduleName in try Directory.list("lib") {
+        if !Directory.exists("lib/" + moduleName) || moduleName == "target" {
+            continue
+        }
+
+        var paths: String[>..] = []
+        HeaderTesting.files("lib/" + moduleName, &paths)
+        for path in paths {
+            let text = try File.read(path)
+            let parsed = SourceHeader.of(SyntaxNode(ParsedFile.parse(text, ParseOptions.host).root))
+            guard let scanned = SourceHeader.scan(text) else {
+                fail("\(path): its header is not plain enough to scan")
+                continue
+            }
+
+            expect(scanned.moduleName == parsed.moduleName, "\(path): scanned, module \(scanned.moduleName ?? "none"); parsed, \(parsed.moduleName ?? "none")")
+            expect(scanned.imports == parsed.imports, "\(path): scanned, imports \(HeaderTesting.joined(scanned.imports)); parsed, \(HeaderTesting.joined(parsed.imports))")
+            // A module's files are in the directory of its name.
+            expect(path.hasPrefix("lib/\(scanned.moduleName ?? "")/"), "\(path) declares module \(scanned.moduleName ?? "none")")
+            checked += 1
+        }
+    }
+
+    expect(checked > 1000, "only \(checked) files of lib/ were read")
+}
+
+/// A header is scanned only where the lines before the first declaration
+/// plainly say it; elsewhere the file is parsed for it. Scanned or parsed,
+/// a file's header is what it says. ('-' is none.)
+@test(arguments: [
+    ("module A.B\n\n// why\nimport C // trailing\nimport D.E\n\nfn main() {}\n", "A.B", "C,D.E"),
+    ("module A\n", "A", ""),
+    ("", "-", ""),
+    ("module A\n/* a comment */\nimport B\n", "-", "-"),
+    ("module A\n#if DEBUG\nimport B\n#endif\n", "-", "-"),
+    ("module A\nimport B\n#if DEBUG\nfn f() { }\n#endif\n", "A", "B"),
+    ("module A\nimport B as C\n", "-", "-"),
+    ("module A\nimport B.{ X }\n", "-", "-"),
+    ("module A; import B\n", "-", "-"),
+    ("fn main() {}\n", "-", "-"),
+])
+fn aHeaderIsScannedOnlyWhereItIsPlain(_ text: String, _ moduleName: String, _ imports: String) {
+    let header = SourceHeader.scan(text)
+    if imports == "-" {
+        expect(header == none, "scanned, though it is not plain")
+    } else if let scanned = header {
+        expect((scanned.moduleName ?? "-") == moduleName)
+        expect(HeaderTesting.joined(scanned.imports) == imports)
+    } else {
+        fail("not scanned, though it is plain")
+    }
+
+    let parsed = SourceHeader.of(SyntaxNode(ParsedFile.parse(text, ParseOptions.host).root))
+    let deferred = SourceFile(deferred: "a.sb", text, ParseOptions.host)
+    let read = deferred.header
+    expect(read.moduleName == parsed.moduleName)
+    expect(read.imports == parsed.imports)
+    expect(deferred.isParsed == (header == none), "parsed for its header only where it could not be scanned")
+}
+
+@test
+fn aDeferredTreeIsTheParsedOne() {
+    let text = "module A\n\nfn f( {\n"
+    let parsed = ParsedFile.parse(text, ParseOptions.host)
+    let deferred = SourceFile(deferred: "a.sb", text, ParseOptions.host)
+    expect(!deferred.isParsed)
+    expect(SyntaxDump.tree(deferred.parsed.root, deferred.parsed.diagnostics) == SyntaxDump.tree(parsed.root, parsed.diagnostics))
+    expect(deferred.isParsed)
+    expect(deferred.parsed.root.fullText == text)
+    expect(deferred.parsed === deferred.parsed)
+}

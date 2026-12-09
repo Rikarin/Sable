@@ -64,7 +64,7 @@ DEFAULT_PATHS = ["tests/compiler"]
 CASE_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 DIRECTIVE = re.compile(r"^\s*//@\s*([a-z-]+)\s*(?::\s*(.*?))?\s*$")
 CLAIM = re.compile(r"//!\s*([A-Z]\d{4})(?:\s+([^/\n]*))?")
-KNOWN = {"no-final-newline", "run", "agree", "view", "check", "stdin", "env", "files", "cuts", "batch", "skip", "requires", "timeout", "source",
+KNOWN = {"no-final-newline", "run", "agree", "agree-env", "view", "check", "stdin", "env", "files", "cuts", "batch", "skip", "requires", "timeout", "source",
          "nightly", "stderr", "no-file", "steps"}
 WEIGHTS = os.path.join(ROOT, "tools", "ci", "compiler-test-weights.txt")
 RECORDED = re.compile(r"^\s*(\d+(?:\.\d*)?)s?\s+(\S+)\s*$")
@@ -102,7 +102,7 @@ def read_directives(lines, start, into):
         key, value = match.group(1), match.group(2) or ""
         if key not in KNOWN:
             raise BadTest(f"line {i + 1}: unknown directive '{key}'")
-        if key in ("check", "env", "requires"):
+        if key in ("check", "env", "agree-env", "requires"):
             into[key] = into.get(key, []) + value.split()
         else:
             into[key] = value
@@ -165,9 +165,10 @@ def read_test(test):
             if "run" in given and "agree" not in given:
                 # The file's 'agree:' is for the cases that run its 'run:'.
                 own.pop("agree", None)
+                own.pop("agree-env", None)
             if "steps" in given:
                 # A script of its own: the file's command is not its.
-                for key in ("run", "agree", "batch", "check", "stdin"):
+                for key in ("run", "agree", "agree-env", "batch", "check", "stdin"):
                     own.pop(key, None)
             for key, value in given.items():
                 own[key] = own.get(key, []) + value if isinstance(value, list) else value
@@ -310,9 +311,11 @@ def run_unit(unit, sable, keep):
         # The same output from a second command (the interpreter, for a
         # program 'run' builds natively): each run on its own copy of the case.
         def alike(case, run):
-            own = {k: v for k, v in case.directives.items() if k != "agree"}
+            own = {k: v for k, v in case.directives.items() if k not in ("agree", "agree-env")}
             if run is not None:
                 own["run"] = run
+                # 'agree-env:' after 'env:', so that it wins.
+                own["env"] = own.get("env", []) + case.directives.get("agree-env", [])
             return Case(case.test, case.name, own, case.files, case.text, case.repository_file)
         results = run_unit([alike(c, None) for c in unit], sable, keep)
         others = run_unit([alike(c, d["agree"]) for c in unit], sable, keep)
@@ -320,6 +323,9 @@ def run_unit(unit, sable, keep):
             problems = [p for p in (result.failure, other.failure and f"'{d['agree']}': {other.failure}") if p]
             if result.actual != other.actual:
                 problems.append(f"'{d['agree']}' gives other output:\n" + diff(result.actual or "", other.actual or ""))
+            elif d.get("view", "").split()[:1] == ["none"] and result.stdout != other.stdout:
+                # Nothing is kept to compare with: the two say the same, whole.
+                problems.append(f"'{d['agree']}' says other things:\n" + diff(result.stdout or "", other.stdout or ""))
             result.failure = "\n".join(problems) or None
         return results
 
@@ -1225,7 +1231,8 @@ def evaluate(case, out, err, status, main, main_text, context):
     else:
         err = stderr_kept(case, err)
         actual = shown(case, d.get("view", "stdout"), out, err, status, context.place())
-    return Result(case, failure="\n".join(failures) or None, actual=actual)
+    # What the command said, whole: with 'view: none', what 'agree:' compares.
+    return Result(case, failure="\n".join(failures) or None, actual=actual, stdout=out + err + f"//--- exit {status}\n")
 
 
 def terminated(text):
@@ -1239,7 +1246,7 @@ def read_text(path):
 
 class Result:
     def __init__(self, case, failure=None, actual=None, skipped=None, stdout=None):
-        self.case, self.failure, self.actual, self.skipped = case, failure, actual, skipped
+        self.case, self.failure, self.actual, self.skipped, self.stdout = case, failure, actual, skipped, stdout
 
 
 # ---------------------------------------------------------------------------

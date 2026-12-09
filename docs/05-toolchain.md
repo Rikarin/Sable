@@ -1705,10 +1705,10 @@ build of a single file and a fallback to compiling whole; `sable check`,
 hovers and navigation read the library's files all the time. A library with
 something the symbols do not hold — a generator function (one that
 `yield`s), a lazy or observed property, a `comptime` block, a hidden `some`,
-an attribute of its own — has none; `LibrarySymbolsTests` fails when the
-standard library gains one. What a source generator wrote is not among
-these: it is source like any other, and its declarations are in the symbols
-of the library it was written for.
+an attribute of its own — has none; `LibrarySymbolsTests`
+(`compiler/tests/Driver`) fails when the standard library gains one. What a
+source generator wrote is not among these: it is source like any other, and
+its declarations are in the symbols of the library it was written for.
 
 **A dependency's declarations from its interface** (#471). A registry, git
 or path dependency's entry has its symbols too, `<package>.symbols` beside its
@@ -1730,9 +1730,10 @@ second project using it parses none of them
 (`BuildCacheTests.AWarmBuildParsesNoFileOfAKeptDependency`).
 `SABLE_LIBRARY_SYMBOLS=source` turns them off, and `=interface` gives them to
 every compilation, made in the process: what the tests hold the two to each
-other with. `LibrarySymbolsTests` compares the diagnostics, SIL, layouts and
-external functions of the examples and the corpus both ways, and binds every
-body of the whole library against its own symbols.
+other with. `tests/compiler/cli/library-interface.sb` compares what `sable
+dump sil` writes of the examples, the corpus and smaller programs both ways,
+and `LibrarySymbolsTests` binds every body of the whole library against its
+own symbols.
 
 Measured on a package of the three-line program (`print("hi \(name) \(1 + 2)")`),
 warm cache, its `target/` removed before each build, `sable` built Release on an

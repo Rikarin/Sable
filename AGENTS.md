@@ -20,8 +20,8 @@ is what to hold to while changing things.
   (and in other modules); extend it rather than add a rival.
 - **Every library module is core or an extension,** listed in
   `lib/package.sb` (docs/06 §6.4). A core module never imports an extension,
-  even through another (S3239, which `sable check lib` reports); a new
-  module gets a tier.
+  even through another (S3239, `tests/compiler/cli/library-tiers.sb`,
+  `compiler/tests/Driver/LibraryTierTests.sb`); a new module gets a tier.
 - **Every build specialises generics;** a generic function is compiled
   once only where a call opens a `Type` or recurses polymorphically
   (docs/06 §6.2). There is no switch to compile all of them once (#651).
@@ -110,10 +110,11 @@ tools/stdlib-coverage.sh Sable.Core
 New library code must stay usable from the library's interface
 (docs/05 §5.4): a generator, `lazy`, `comptime`, inline layout, hidden `some`
 or an attribute of its own in `lib/` makes the whole library fall back to
-source. The C# compiler's `LibrarySymbolsTests`, `LibrarySourceTests` and
-`BuildCacheTests.AWarmBuildParsesNoFileOfTheStandardLibrary` caught it;
-their successors, `tests/compiler` cases, are #691: until they land, check
-a build with `-v` parses no file of the library.
+source. `compiler/tests/Driver/LibrarySymbolsTests.sb` and
+`compiler/tests/Symbols/LibrarySourceTests.sb` (`sable test compiler/src
+compiler/tests`), `tests/compiler/cli/library-interface.sb` and the case
+`a-warm-build-parses-no-file-of-the-standard-library` of
+`tests/compiler/packages/build-cache-tests.sb` catch it.
 
 ## Platforms
 

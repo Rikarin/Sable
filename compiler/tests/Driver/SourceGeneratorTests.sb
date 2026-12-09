@@ -1,0 +1,485 @@
+module Main
+
+// Source generators (docs/08; Driver/SourceGenerators.sb) by their API:
+// what a generator is given — declarations, resolved types, attributes,
+// a package's every declaration and its inputs — where what it writes
+// goes, where its messages point, and the cache of its runs. The items of
+// v0.9.3's tests/Sable.CodeGen.Tests/SourceGeneratorTests.cs that #690
+// lists; what a package build shows of generators is
+// tests/compiler/packages/generator-tests.sb's. Run from the repository's
+// root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Testing
+
+/// A generator that writes what it was given into the file it writes, as
+/// a comment.
+let echoGenerator = #"""
+    module Echo
+
+    import Sable.Generators
+    import Sable.Text
+
+    @generator("echo")
+    fn echo(_ d: Declaration, into output: inout Output) {
+        let t = TextBuilder()
+        t.appendLine("// \(d.keyword) \(d.name) in \(d.moduleName) public=\(d.isPublic) from \(d.file)")
+        t.appendLine("// parameters [\(d.typeParameters.joined(separator: ","))]")
+        t.appendLine("// conformances [\(d.conformances.joined(separator: ","))]")
+        t.appendLine("// imports \(d.imports.joined(separator: ","))")
+        output.add(file: "\(d.name).echo.sb", t.build())
+    }
+    """#
+
+/// A generator that gives each field of a struct a describing method.
+let describeGenerator = #"""
+    module Describe
+
+    import Sable.Generators
+    import Sable.Text
+
+    @generator("describe", members: ["hidden"])
+    fn describe(_ declaration: Declaration, into output: inout Output) {
+        let text = TextBuilder()
+        let label = declaration.trigger.string(named: "label") ?? declaration.name
+        text.appendLine("extension \(declaration.typeName) {")
+        text.appendLine("    fn describe() -> String {")
+        var parts: String[>..] = []
+        for field in declaration.fields {
+            if field.attribute(named: "hidden") == none {
+                parts.append("\(field.name): \\(self.\(field.name))")
+            }
+        }
+        let all = parts.joined(separator: ", ")
+        text.appendLine("        return \"\(label) { \(all) }\"")
+        text.appendLine("    }")
+        text.appendLine("}")
+        output.add(file: "\(declaration.name).describe.sb", text.build())
+    }
+    """#
+
+/// A generator that writes what it was given about types as comments.
+let typesGenerator = #"""
+    module Types
+
+    import Sable.Generators
+    import Sable.Text
+
+    fn shape(_ t: TypeRef) -> String {
+        var arguments: String[>..] = []
+        for a in t.arguments {
+            arguments.append(shape(a))
+        }
+        var text = "\(t.kind):\(t.name)"
+        if !t.moduleName.isEmpty {
+            text = text + "@" + t.moduleName
+        }
+        if !arguments.isEmpty {
+            text = text + "<" + arguments.joined(separator: ",") + ">"
+        }
+        return text
+    }
+
+    @generator("types")
+    fn types(_ d: Declaration, into output: inout Output) {
+        let t = TextBuilder()
+        t.appendLine("// \(d.keyword) \(d.qualifiedName) all=[\(d.allConformances.joined(separator: ","))] super=\(d.superclass ?? "-")")
+        for f in d.fields {
+            t.appendLine("// field \(f.name) \(shape(f.resolved)) json=\(f.resolved.has(attribute: "types")) eq=\(f.resolved.conforms(to: "Equatable"))")
+        }
+        for c in d.cases {
+            for p in c.payload {
+                t.appendLine("// payload \(c.name).\(p.name) \(shape(p.resolved))")
+            }
+        }
+        for p in d.parameters {
+            t.appendLine("// parameter \(p.label)/\(p.name) \(shape(p.resolved)) default=\(p.hasDefault)")
+        }
+        if let r = d.returned {
+            t.appendLine("// returns \(d.returnType) \(shape(r)) async=\(d.isAsync) throws=\(d.isThrowing)")
+        }
+        let file = (d.qualifiedName.split(".")).joined(separator: "_")
+        output.add(file: "\(file).types.sb", t.build())
+    }
+    """#
+
+/// A package generator over every '@route', and one that always runs and
+/// reads the package's inputs.
+let routesGenerator = #"""
+    module Routes
+
+    import Sable.Generators
+    import Sable.Text
+
+    @generator("route", members: ["param"])
+    fn routes(_ pkg: Package, into output: inout Output) {
+        let t = TextBuilder()
+        t.appendLine("public fn allRoutes() -> String[>..] {")
+        t.appendLine("    var routes: String[>..] = []")
+        for d in pkg.declarations {
+            let path = d.trigger.string(named: "path") ?? "/"
+            t.appendLine("    routes.append(\"\(path) -> \(d.qualifiedName)\")")
+            if d.keyword != "fn" {
+                output.warning("a route is usually a function", at: d.location)
+            }
+        }
+        t.appendLine("    return routes")
+        t.appendLine("}")
+        output.add(file: "Routes.sb", t.build())
+    }
+
+    @generator("schema", always: true)
+    fn schema(_ pkg: Package, into output: inout Output) {
+        let t = TextBuilder()
+        t.appendLine("// package \(pkg.name), \(pkg.declarations.count) declaration(s)")
+        for input in pkg.inputs {
+            t.appendLine("public fn schema_\((input.path.split("/")).joined(separator: "_"))() -> String => \"\(input.text.trimmedEnd())\"")
+        }
+        output.add(file: "Schema.sb", t.build(), inModule: pkg.inputs.isEmpty ? "" : "App.Data")
+    }
+    """#
+
+fn generatorSet(_ name: String, _ text: String) -> GeneratorSet => GeneratorSet.fromSources("gen", [(name: name, text: text)])
+
+/// The options of a package that can see the set's generators.
+fn optionsSeeing(_ generators: GeneratorSet) -> ParseOptions {
+    var options = programOptions()
+    let attributes = generators.attributes
+    options.generatorAttributes = Set<String>(attributes.types)
+    options.generatorMemberAttributes = Set<String>(attributes.members)
+    return options
+}
+
+/// The generators run over the sources, each 'src/file<i>.sb' of package app.
+fn generatedFrom(_ generators: GeneratorSet, _ sources: String[>..]) -> GenerationResult {
+    var trees: SourceFile[>..] = []
+    for i in 0..<sources.count {
+        trees.append(parsedFile("src/file\(i).sb", sources[i]))
+    }
+
+    return SourceGenerators.run(GenerationInput("app", [generators], trees))
+}
+
+fn generatorMessages(_ result: GenerationResult) -> String[>..] =>
+    result.diagnostics.map({ (placed: PlacedDiagnostic) -> String in "\(placed.diagnostic.id) \(placed.diagnostic.message)" })
+
+/// A file's comments, but the line that says who wrote it.
+fn generatedComments(_ file: GeneratedFile) -> String {
+    var lines: String[>..] = []
+    for line in file.text.split("\n") where line.hasPrefix("// ") && !line.hasPrefix("// Written") {
+        lines.append(String(line))
+    }
+
+    return lines.joined(separator: "\n")
+}
+
+fn generatedFile(_ result: GenerationResult, named name: String) -> GeneratedFile? => result.files.first(where: { $0.fileName == name })
+
+fn commentsOf(_ result: GenerationResult, _ name: String) -> String {
+    guard let file = generatedFile(result, named: name) else {
+        fail("no \(name) among \(result.files.map({ (f: GeneratedFile) -> String in f.fileName }))")
+        return ""
+    }
+
+    return generatedComments(file)
+}
+
+/// The trees and what the generators wrote for them compiled with the
+/// library and App.main run in the interpreter: what it printed.
+fn programOutput(_ trees: SourceFile[>..], _ result: GenerationResult, _ options: ParseOptions) -> String {
+    var program = trees
+    for file in result.files {
+        program.append(SourceFile(file.fileName, ParsedFile.parse(file.text, options)))
+    }
+
+    let compilation = compiledWithLibrary(program)
+    let errors = programErrors(compilation, program)
+    if !errors.isEmpty {
+        fail(errors.joined(separator: "\n"))
+        return "(does not compile)"
+    }
+
+    let (silModule, _) = SilGen.lower(compilation)
+    let interpreter = SilInterpreter(silModule)
+    do {
+        _ = try interpreter.run("App.main")
+    } catch {
+        fail(error.report)
+    }
+
+    return interpreter.output.build()
+}
+
+@test
+fn aGeneratedFileIsInTheDeclarationsModuleWithItsImports() {
+    let result = generatedFrom(generatorSet("generators/echo.sb", echoGenerator), ["""
+        module App.Model
+
+        import Sable.Text
+        import Sable.Collections
+
+        @echo
+        struct User { }
+        """])
+    require(result.files.count == 1, "\(generatorMessages(result))")
+    let file = result.files[0]
+    expect(file.generator == "echo")
+    expect(file.fileName == "User.echo.sb")
+    expect(file.text.hasPrefix("// Written by the generator 'echo' for 'User' in src/file0.sb."), file.text)
+    expect(file.text.contains("\nmodule App.Model\nimport Sable.Text\nimport Sable.Collections\n\n// struct User"), file.text)
+}
+
+@test
+fn aRunIsCachedByTheDeclaration() {
+    // A program of its own, so that no other test's runs are in its cache.
+    let generators = generatorSet("generators/describe.sb", describeGenerator + "\n// cache test\n")
+    let before = "module App\n\n@describe\nstruct A { var a: Int }\n\n@describe\nstruct B { var b: Int }\n\nfn unrelated() -> Int { return 1 }\n"
+    let first = generatedFrom(generators, [before])
+    require(first.files.count == 2, "\(generatorMessages(first))")
+
+    let runs = SourceGenerators.executions.load()
+    let same = generatedFrom(generators, [before.replacing("return 1", with: "return 2")])
+    expect(SourceGenerators.executions.load() == runs)
+    expect(same.files.map({ (f: GeneratedFile) -> String in f.text }) == first.files.map({ (f: GeneratedFile) -> String in f.text }))
+
+    let changed = generatedFrom(generators, [before.replacing("var b: Int", with: "var b: Int, var c: Int")])
+    expect(SourceGenerators.executions.load() > runs)
+    require(changed.files.count == 2)
+    expect(changed.files[1].text.contains(#"c: \(self.c)"#), changed.files[1].text)
+}
+
+/// The editor reads a generator from disk, then parses it again when it is
+/// opened: the second set's text is the first's, so its program comes from
+/// the cache, and the error must be on the second's tree.
+@test
+fn aProgramCompiledBeforeIsReportedOnTheTreesThatAskAgain() {
+    let text = "module Local\n\nimport Sable.Generators\n\n@generator(\"local\")\nfn local(_ d: Declaration, into output: inout Output) {\n    print(d.name)\n}\n// trees test\n"
+    let first = parsedFile("generators/local.sb", text)
+    let once = SourceGenerators.check(GeneratorSet.fromTrees("app", [first]))
+    expect(once.contains(where: { $0.tree === first && $0.diagnostic.code == .ERR_GeneratorRule }), "\(once.count)")
+
+    let second = parsedFile("generators/local.sb", text)
+    let again = SourceGenerators.check(GeneratorSet.fromTrees("app", [second]))
+    expect(again.contains(where: { $0.diagnostic.code == .ERR_GeneratorRule }))
+    expect(again.allSatisfy({ $0.tree === second }))
+}
+
+@test
+fn aMessageCanPointAtAFieldACaseOrAParameter() {
+    let generators = generatorSet("generators/v.sb", #"""
+        module V
+
+        import Sable.Generators
+
+        @generator("checked")
+        fn check(_ d: Declaration, into output: inout Output) {
+            for field in d.fields {
+                if field.type == "Int" {
+                    output.error("'\(field.name)' cannot be an Int", at: field.location)
+                }
+            }
+            for c in d.cases {
+                output.warning("case \(c.name)", at: c.location)
+            }
+            for p in d.parameters {
+                output.warning("parameter \(p.name)", at: p.location)
+            }
+            output.warning("about \(d.name)", at: d.location)
+        }
+        """#)
+    let result = generatedFrom(generators, ["""
+        module App
+
+        @checked
+        struct S {
+            var ok: String
+            var bad: Int
+        }
+
+        @checked
+        union U { A, B(Int) }
+
+        @checked
+        fn f(x: Int, _ y: String) { }
+        """])
+    let placed = result.diagnostics.map({ (d: PlacedDiagnostic) -> String in "\(d.diagnostic.id) \(spanned(d.tree.text, d.diagnostic.span)): \(d.diagnostic.message)" })
+    expect(placed == [
+        "S3232 bad: checked: 'bad' cannot be an Int",
+        "S3233 S: checked: about S",
+        "S3233 A: checked: case A",
+        "S3233 B: checked: case B",
+        "S3233 U: checked: about U",
+        "S3233 x: checked: parameter x",
+        "S3233 y: checked: parameter y",
+        "S3233 f: checked: about f",
+    ], placed.joined(separator: "\n"))
+}
+
+// ---- Resolved types -----------------------------------------------------------
+
+@test
+fn typesAreGivenResolved() {
+    let result = generatedFrom(generatorSet("generators/types.sb", typesGenerator), ["""
+        module App
+
+        protocol Named { fn name() -> String }
+
+        @types
+        struct Point: Equatable {
+            var x: Int
+            var y: Int
+        }
+
+        class Base { }
+
+        @types
+        final class Shape: Base {
+            var points: Point[>..] = []
+            var label: String?
+            var tags: [String: Int] = [:]
+            var pair: (Int, Bool) = (0, false)
+        }
+
+        extension Shape: Named {
+            fn name() -> String => "shape"
+        }
+
+        @types
+        union Event {
+            Moved(by: Point),
+            Renamed(String)
+        }
+
+        @types
+        fn scale(_ point: Point, by factor: Int = 2) throws -> Point? {
+            return none
+        }
+        """])
+    require(!result.hasErrors, generatorMessages(result).joined(separator: "\n"))
+    let point = commentsOf(result, "Point.types.sb")
+    expect(point.split("\n")[0].contains("Equatable"), point)
+    expect(point.contains("// field x struct:Int@Sable.Core json=false eq=true\n// field y struct:Int@Sable.Core json=false eq=true"), point)
+    let shape = commentsOf(result, "Shape.types.sb")
+    expect(shape.contains("// class Shape all=["), shape)
+    expect(shape.split("\n")[0].contains("Named"), shape)
+    expect(shape.contains("super=Base"), shape)
+    expect(shape.contains("// field points array:Array<struct:Point@App> json=false eq="), shape)
+    expect(shape.contains("// field label optional:Optional<struct:String@Sable.Core>"), shape)
+    expect(shape.contains("// field tags dictionary:Dictionary@Sable.Core<struct:String@Sable.Core,struct:Int@Sable.Core>"), shape)
+    expect(shape.contains("// field pair tuple:<struct:Int@Sable.Core,struct:Bool@Sable.Core>"), shape)
+    let event = commentsOf(result, "Event.types.sb")
+    expect(event.contains("// payload Moved.by struct:Point@App"), event)
+    expect(event.contains("// payload Renamed. struct:String@Sable.Core"), event)
+    expect(commentsOf(result, "scale.types.sb") == """
+        // fn scale all=[] super=-
+        // parameter /point struct:Point@App default=false
+        // parameter by/factor struct:Int@Sable.Core default=true
+        // returns Point? optional:Optional<struct:Point@App> async=false throws=true
+        """, commentsOf(result, "scale.types.sb"))
+}
+
+@test
+fn aFieldsTypeShowsItsOwnAttributes() {
+    let result = generatedFrom(generatorSet("generators/types.sb", typesGenerator), ["""
+        module App
+
+        @types
+        struct Inner { var a: Int }
+
+        @types
+        struct Outer { var inner: Inner }
+        """])
+    let outer = commentsOf(result, "Outer.types.sb")
+    expect(outer.contains("// field inner struct:Inner@App json=true"), outer)
+}
+
+@test
+fn nestedTypesFunctionsAndMethodsAreGiven() {
+    let result = generatedFrom(generatorSet("generators/types.sb", typesGenerator), ["""
+        module App
+
+        struct Outer {
+            @types
+            struct Inner { var a: Int }
+
+            @types
+            static fn make() -> Outer { return Outer() }
+        }
+
+        extension Outer {
+            @types
+            fn describe(verbose: Bool) -> String { return "" }
+        }
+
+        @types
+        fn top() { }
+        """])
+    require(!result.hasErrors, generatorMessages(result).joined(separator: "\n"))
+    let names = result.files.map({ (f: GeneratedFile) -> String in f.fileName })
+    require(names == ["Outer_Inner.types.sb", "Outer_make.types.sb", "Outer_describe.types.sb", "top.types.sb"], "\(names)")
+    expect(generatedComments(result.files[0]).contains("// struct Outer.Inner"))
+    expect(generatedComments(result.files[1]).contains("// fn Outer.make"))
+    expect(generatedComments(result.files[2]).contains("// parameter verbose/verbose struct:Bool@Sable.Core default=false"))
+    expect(!generatedComments(result.files[3]).contains("returns"))
+}
+
+// ---- Package generators ---------------------------------------------------------
+
+@test
+fn aPackageGeneratorIsGivenEveryDeclarationAtOnce() {
+    let generators = generatorSet("generators/routes.sb", routesGenerator)
+    let options = optionsSeeing(generators)
+    let first = SourceFile("src/main.sb", ParsedFile.parse("module App\n\n@route(path: \"/users\")\nfn users() { }\n\nfn main() {\n    for r in allRoutes() {\n        print(r)\n    }\n}\n", options))
+    let second = SourceFile("src/health.sb", ParsedFile.parse("module App\n\n@route(path: \"/health\")\nstruct Health { }\n", options))
+    let result = SourceGenerators.run(GenerationInput("app", [generators], [first, second]))
+    expect(generatorMessages(result) == ["S3233 route: a route is usually a function"], "\(generatorMessages(result))")
+    if result.diagnostics.count == 1 {
+        expect(spanned(result.diagnostics[0].tree.text, result.diagnostics[0].diagnostic.span) == "Health")
+    }
+
+    var names = result.files.map({ (f: GeneratedFile) -> String in f.fileName })
+    names.sort()
+    expect(names == ["Routes.sb", "Schema.sb"], "\(names)")
+    expect(generatedFile(result, named: "Routes.sb")?.text.contains("// Written by the generator 'route' for 2 declaration(s).") == true)
+    expect(programOutput([first, second], result, options) == "/users -> users\n/health -> Health\n")
+}
+
+@test
+fn anAlwaysGeneratorRunsWithNoDeclarationAndIsGivenTheInputs() {
+    let generators = generatorSet("generators/routes.sb", routesGenerator)
+    let lib = parsedFile("src/lib.sb", "module App\n\npublic fn nothing() { }\n")
+    let data = parsedFile("src/data.sb", "module App.Data\n")
+    let alone = SourceGenerators.run(GenerationInput("app", [generators], [lib, data]))
+    require(alone.files.count == 1, "\(generatorMessages(alone))")
+    let file = alone.files[0]
+    expect(file.fileName == "Schema.sb")
+    expect(file.origin === lib)
+    expect(file.text.contains("module App\n"), file.text)
+    expect(file.text.contains("// package app, 0 declaration(s)"), file.text)
+
+    fn given(_ inputs: GeneratorInputFile[>..]) -> GenerationResult {
+        var input = GenerationInput("app", [generators], [lib, data])
+        input.inputs = inputs
+        return SourceGenerators.run(input)
+    }
+
+    let both: GeneratorInputFile[>..] = [GeneratorInputFile(path: "schemas/user", text: "name\n"), GeneratorInputFile(path: "schemas/item", text: "id\n")]
+    let withInputs = given(both)
+    require(withInputs.files.count == 1, "\(generatorMessages(withInputs))")
+    let schema = withInputs.files[0].text
+    expect(schema.contains("module App.Data\n"), schema)
+    expect(schema.contains("public fn schema_schemas_user() -> String => \"name\""), schema)
+    expect(schema.contains("public fn schema_schemas_item() -> String => \"id\""), schema)
+
+    // A change to an input is a change to the run's input.
+    let runs = SourceGenerators.executions.load()
+    _ = given(both)
+    expect(SourceGenerators.executions.load() == runs)
+    _ = given([GeneratorInputFile(path: "schemas/user", text: "email\n")])
+    expect(SourceGenerators.executions.load() == runs + 1)
+}

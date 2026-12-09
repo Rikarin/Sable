@@ -2427,6 +2427,9 @@ call on; one running finishes in its old body.
   the program's slots (`sable_hot_apply`, runtime/plugins.c). Its types'
   records are its own, known by name as any image's are. A patch is never
   unloaded, as a frame may be in it.
+- *Its IR can be read.* `--emit llvm-ir` with `--hot`, or beside
+  `--emit plugin` or `--emit patch`, prints the file's unit as that build
+  emits it, and builds nothing (#726).
 - *Bodies only.* A patch carries the manifest of the program's files —
   their interfaces, the declarations' shapes — and one that differs (a
   signature, a type's fields, a new global) is refused, `PluginError.Incompatible`:

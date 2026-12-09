@@ -66,6 +66,11 @@ struct BuildOptions {
     /// package's build says it (BuildTimings); none when not asked for.
     var timings: BuildTimings? = none
 
+    /// '--emit llvm-ir' beside the build it is of: the IR of a program
+    /// built for hot reload ('--hot'), of a plugin or of a patch ('--emit
+    /// plugin|patch'), printed rather than built (#726).
+    var printsIr: Bool = false
+
     var optimise: Bool => optLevel != "0"
 
     /// What clang is asked for.
@@ -110,11 +115,30 @@ struct BuildCommand {
             return none
         }
 
-        let emit = parsed.flag("vectorize-report") ? "vectorize-report" : parsed.value("emit")
-        if let emitted = emit {
-            if emitted != "sil" && emitted != "llvm-ir" && emitted != "obj" && emitted != "vectorize-report" && emitted != "staticlib" && emitted != "dylib" && emitted != "plugin" && emitted != "patch" {
+        // '--emit' once, or '--emit llvm-ir' beside '--emit plugin|patch':
+        // the IR of that build.
+        var kinds: String[>..] = []
+        var printsIr = false
+        for emitted in parsed.values("emit") {
+            if emitted != "sil" && emitted != "llvm-ir" && emitted != "obj" && emitted != "staticlib" && emitted != "dylib" && emitted != "plugin" && emitted != "patch" {
                 return none
             }
+
+            if emitted == "llvm-ir" {
+                printsIr = true
+            } else if !kinds.contains(emitted) {
+                kinds.append(emitted)
+            }
+        }
+
+        if kinds.count > 1 || printsIr && kinds.count == 1 && kinds[0] != "plugin" && kinds[0] != "patch" {
+            return none
+        }
+
+        var emit: String? = kinds.isEmpty ? (printsIr ? "llvm-ir" : none) : kinds[0]
+        if parsed.flag("vectorize-report") {
+            emit = "vectorize-report"
+            printsIr = false
         }
 
         var target: NativeTarget? = none
@@ -170,6 +194,7 @@ struct BuildCommand {
         options.pluginHost = parsed.flag("plugin-host")
         options.hot = parsed.flag("hot")
         options.timings = parsed.flag("timings") ? BuildTimings() : none
+        options.printsIr = printsIr
         return options
     }
 
@@ -465,6 +490,7 @@ struct BuildCommand {
         settings.pluginManifest = options.emit == "plugin" || options.emit == "patch" ? manifest : none
         settings.hotManifest = options.hot ? manifest : none
         settings.hotPatch = options.emit == "patch"
+        settings.printsIr = options.printsIr
         if settings.library != none {
             native.positionIndependent = true
         }
@@ -514,6 +540,22 @@ struct BuildCommand {
         if !outcome.succeeded {
             BuildCommand.report(outcome.errors)
             return 1
+        }
+
+        // The file's unit's IR, as clang would be given it (#726).
+        if let ir = outcome.ir {
+            let text = NativeBuild.withTargetHeader(ir, target)
+            if let path = options.output {
+                if (try? File.write(path, text)) == none {
+                    BuildCommand.fail("sable: cannot write '\(path)'")
+                    return 1
+                }
+
+                return -1
+            }
+
+            Lines.write(text)
+            return -1
         }
 
         // The file's object goes with the temporary cache.

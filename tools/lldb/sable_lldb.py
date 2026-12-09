@@ -456,7 +456,7 @@ def _substitute(text, arguments):
 
 # What a type's name ends in that says what kind of thing it is: a PDB names
 # a value's type by it, where DWARF has the typedef over it, the Sable name.
-KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|closure|existential|inline|generic)$")
+KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|some|closure|existential|inline|generic)$")
 
 
 def _sable_name(name):
@@ -1043,7 +1043,9 @@ class ObjectProvider(object):
         # An optional of its class is its reference too: from a PDB a type
         # of its own, 'C?$ref', whose $object is the class's. Typed again,
         # it would lose the expression path its depth is counted in.
-        if _canonical_name(self.valobj) not in (dynamic + "$ref", dynamic + "?$ref"):
+        known = _find_type(self.valobj.GetTarget(), dynamic)
+        own = known.GetCanonicalType().GetName() if known is not None else dynamic + "$ref"
+        if _canonical_name(self.valobj) not in (own, own[:-len("$ref")] + "?$ref"):
             # Its own class's; one made at run time, as its metadata has it.
             known = _reference_of_type(self.valobj, self.valobj.GetName(), address)
             made = known is None
@@ -1073,6 +1075,8 @@ class ObjectProvider(object):
 
     def get_child_index(self, name):
         for i, child in enumerate(self.children):
+        # Its class's reference is named by the class's symbol in DWARF
+        # ('Box$of$Int$ref'), as Sable writes it from a PDB ('Box<Int>$ref').
             if child.GetName() == name:
                 return i
         return -1
@@ -1375,7 +1379,7 @@ class ClosureProvider(object):
                     if (child.GetName() or "").startswith("$"):
                         continue
                     # One captured by reference lives in a box: shown is what it holds.
-                    if _canonical_name(child).startswith("Box$of$") and _object_address(child) != 0:
+                    if _canonical_name(child).startswith(("Box$of$", "Box<")) and _object_address(child) != 0:
                         child = _object_body(child).GetChildMemberWithName("value").Clone(child.GetName())
                     self.children.append(child)
         return False
@@ -1740,6 +1744,37 @@ def _register(debugger, module):
         ("\\$list$", "list_summary", "-e"),
         (DICTIONARY, "dictionary_summary", "-e"),
         ("\\$slice$", "slice_summary", "-e"),
+def some_summary(valobj, internal_dict):
+    """An optional String from a PDB, 'String?$some': none, or the string."""
+    held = _raw(valobj).GetChildMemberWithName("$some")
+    return "none" if held.GetValueAsUnsigned(0) == 0 else string_summary(held, internal_dict)
+
+
+class SomeProvider(object):
+    """An optional String from a PDB: named 'String?', with no children of its own."""
+
+    def __init__(self, valobj, internal_dict):
+        self.valobj = valobj
+
+    def get_type_name(self):
+        return _type_name(self.valobj)
+
+    def update(self):
+        return False
+
+    def has_children(self):
+        return False
+
+    def num_children(self, max_children=None):
+        return 0
+
+    def get_child_index(self, name):
+        return -1
+
+    def get_child_at_index(self, index):
+        return None
+
+
         ("\\$bounded$", "bounded_summary", "-e"),
         ("\\$inline_(bounded[0-9]+|grow)$", "inline_array_summary", "-e"),
         ("\\$union$", "union_summary", ""),
@@ -1777,6 +1812,7 @@ def _register(debugger, module):
         run('type format add -w %s -f decimal "signed char"' % CATEGORY)
         run('type format add -w %s -f unsigned "unsigned char"' % CATEGORY)
         # A Char is C's char32_t there, which lldb shows as U+0078 U'x'.
+        ("\\$some$", "some_summary", ""),
         run('type summary add -w %s -p -r -v -x "^char32_t$" -F %s.char_summary' % (CATEGORY, module))
     for regex, function, flags in summaries:
         run('type summary add -w %s -p -r %s -x "%s" -F %s.%s' % (CATEGORY, flags, regex, module, function))
@@ -1791,6 +1827,7 @@ def _register(debugger, module):
         shown = debugger.GetInternalVariableValue("frame-format", debugger.GetInstanceName())
         text = shown.GetStringAtIndex(0) if shown is not None and shown.GetSize() > 0 else ""
         text = text[1:-1] if len(text) > 1 and text.startswith('"') and text.endswith('"') else text
+        ("\\$some$", "SomeProvider"),
         if "${function.name-with-args}" in text:
             text = text.replace("${function.name-with-args}", "${script.frame:%s.frame_name}" % module)
             debugger.SetInternalVariable("frame-format", text, debugger.GetInstanceName())

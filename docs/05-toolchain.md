@@ -1265,9 +1265,13 @@ its memory, gives the page where they are, and asks for the next frame.
 run the module under Node (`NODE`, or on the path), which stands in for
 the page: `run.mjs`, carried beside the loader, loads it with the loader,
 gives it the arguments and `--env` variables, and exits with what `main`
-returns; the harness runs its tests in the one process, as for WASI. A
-JavaScript function no page is there to give stops the program when it is
-called, naming it. In CI the selfhost-browser job installs Node and runs
+returns; the harness runs its tests in the one process, as for WASI. The
+page's imports are what `sable test --imports <module.mjs>` gives (#619):
+each module's default export is what `load` takes as `imports` (an object
+of modules of functions, or a function given the program that returns
+one), a later module's function standing over an earlier one's. A
+JavaScript function none gives stops the program when it is called,
+naming it. In CI the selfhost-browser job installs Node and runs
 `tests/compiler/cli/browser-tests.sb` — the example built, and called back
 a frame at a time from a stand-in for `requestAnimationFrame`, the pixels
 read where the program says they are — and the WASI job Sable.Math's

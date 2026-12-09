@@ -413,8 +413,9 @@ def run_unit(unit, sable, keep):
         paths = [path for _, path, _ in inputs]
         sections = split_sections(out, paths) if len(unit) > 1 else [out]
         context = Context(sable, arguments, cwd, env, stdin)
+        context.directory = directory
         checks = d.get("check", [])
-        if d.get("view", "").split()[:1] == ["file"] or ("stdin" not in d and {"fixpoint", "same-tree"} & set(checks)):
+        if d.get("view", "").split() == ["file"] or ("stdin" not in d and {"fixpoint", "same-tree"} & set(checks)):
             # The output is each file as the command left it ('sable fmt'):
             # the checks run once for the whole batch too.
             context.after = {path: read_text(os.path.join(cwd, path)) for path in paths}
@@ -494,26 +495,66 @@ def run_steps(case, sable, directory):
     d = case.directives
     source = d["steps"].strip()
     files = case.files if source else case.files[1:]
+    script = dict(case.files).get(source) if source else case.files[0][1]
+    if script is None:
+        raise BadTest(f"{case.name}: 'steps: {source}' names no file of the case")
+    lines = [line.strip() for line in script.splitlines()]
+    lines = [line for line in lines if line and not line.startswith("//")]
+    lacking = unsendable(lines)
+    if lacking:
+        return Result(case, skipped=lacking)
     for path, text in files:
         full = os.path.join(directory, *path.split("/"))
         os.makedirs(os.path.dirname(full), exist_ok=True)
         with open(full, "w", encoding="utf-8", newline="") as f:
             f.write(text)
-    script = dict(case.files).get(source) if source else case.files[0][1]
-    if script is None:
-        raise BadTest(f"{case.name}: 'steps: {source}' names no file of the case")
     slash = directory.replace("\\", "/")
     main = case.files[0][0] if source else None
+    # What a 'wait' took of a line: '{name}' for each named group of its pattern.
+    taken = {}
+    running = {}  # the programs started in the background, by name
+    pids = {}  # their process ids, kept once they end: '{<name>.pid}'
 
     def substitute(text):
         if main is not None:
             text = text.replace("{file}", main)
+        for key, value in taken.items():
+            text = text.replace("{" + key + "}", value)
+        for key, pid in pids.items():
+            text = text.replace("{" + key + ".pid}", str(pid))
+        text = text.replace("{python}", sys.executable.replace(chr(92), "/"))
         return text.replace("{case}", slash).replace("{root}", ROOT.replace("\\", "/")).replace("{sable}", sable[0].replace("\\", "/"))
 
     def path(relative):
         given = substitute(relative)
         # '{root}/...' is the repository's; anything else the case's.
         return os.path.normpath(given) if os.path.isabs(given) else os.path.join(directory, *given.split("/"))
+
+    def here(relative):
+        # A path as a view gives it: from the current directory.
+        given = substitute(relative)
+        return os.path.normpath(given) if os.path.isabs(given) else os.path.join(cwd, *given.split("/"))
+
+    def program_of(word, rest):
+        arguments = [substitute(a) for a in shlex.split(rest)]
+        if word == "sable":
+            return sable + arguments
+        if not arguments:
+            raise BadTest(f"{case.name}: '$' names no program")
+        found = arguments[0]
+        if os.path.isabs(found):
+            pass
+        elif "/" in found or found.startswith("."):
+            found = os.path.join(cwd, *found.split("/"))
+            if os.name == "nt" and not os.path.exists(found) and os.path.exists(found + ".exe"):
+                found += ".exe"
+        else:
+            found = shutil.which(found) or found
+        return [found] + arguments[1:]
+
+    def command_and_view(rest):
+        bar = outside_quotes(rest, " | ")
+        return (rest[:bar], rest[bar + 3:].strip()) if bar >= 0 else (rest, d.get("view", "stdout"))
 
     env = dict(os.environ)
     env["NO_COLOR"] = "1"
@@ -524,78 +565,324 @@ def run_steps(case, sable, directory):
     timeout = float(d.get("timeout") or 300)
     deadline = time.monotonic() + timeout
     out = []
-    for line in script.splitlines():
-        text = line.strip()
-        if not text or text.startswith("//"):
-            continue
-        word, _, rest = text.partition(" ")
-        rest = rest.strip()
-        if word == "cd":
-            cwd = path(rest)
-            if not os.path.isdir(cwd):
-                raise BadTest(f"{case.name}: 'cd {rest}': no such directory of the case")
-        elif word == "env":
-            for pair in shlex.split(rest):
-                key, _, value = pair.partition("=")
-                env[key] = substitute(value)
-        elif word == "write":
-            name, _, content = rest.partition(" ")
-            os.makedirs(os.path.dirname(path(name)), exist_ok=True)
-            with open(path(name), "w", encoding="utf-8", newline="") as f:
-                f.write(substitute(json.loads(content)))
-        elif word == "delete":
-            target = path(rest)
-            if os.path.isdir(target):
-                # A repository's objects are read-only on Windows.
-                def writable(function, name, _):
-                    os.chmod(name, 0o700)
-                    function(name)
-                shutil.rmtree(target, onerror=writable)
-            else:
-                os.remove(target)
-        elif word == "copy":
-            source_path, target = (path(p) for p in shlex.split(rest))
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            if os.path.isdir(source_path):
-                shutil.copytree(source_path, target, dirs_exist_ok=True)
-            else:
-                shutil.copyfile(source_path, target)
-        elif word in ("sable", "$"):
-            bar = outside_quotes(rest, " | ")
-            command, view = (rest[:bar], rest[bar + 3:].strip()) if bar >= 0 else (rest, d.get("view", "stdout"))
-            arguments = [substitute(a) for a in shlex.split(command)]
-            if word == "sable":
-                program = sable + arguments
-            else:
-                if not arguments:
-                    raise BadTest(f"{case.name}: '$' names no program")
-                found = arguments[0]
-                if "/" in found or found.startswith("."):
-                    found = os.path.join(cwd, *found.split("/"))
-                    if os.name == "nt" and not os.path.exists(found) and os.path.exists(found + ".exe"):
-                        found += ".exe"
+
+    def said():
+        # What a 'wait' took ('{url}', '{token}') is written so wherever it
+        # was said, the longest first: a port or a token is the run's own.
+        text = "".join(out)
+        for key, value in sorted(taken.items(), key=lambda kv: -len(kv[1])):
+            if value:
+                text = text.replace(value, "{" + key + "}")
+        return text
+
+    def named(rest):
+        name, _, more = rest.partition(" ")
+        if name not in running:
+            raise BadTest(f"{case.name}: no program '{name}' was started")
+        return running[name], more.strip()
+
+    try:
+        for text in lines:
+            word, _, rest = text.partition(" ")
+            rest = rest.strip()
+            if word == "cd":
+                cwd = path(rest)
+                if not os.path.isdir(cwd):
+                    raise BadTest(f"{case.name}: 'cd {rest}': no such directory of the case")
+            elif word == "env":
+                for pair in shlex.split(rest):
+                    key, _, value = pair.partition("=")
+                    env[key] = substitute(value)
+            elif word == "write":
+                if rest[:1] in ("'", '"'):
+                    # A quoted path, which may hold spaces.
+                    close = rest.find(rest[0], 1)
+                    name, content = rest[1:close], rest[close + 1:].strip()
                 else:
-                    found = shutil.which(found) or found
-                program = [found] + arguments[1:]
-            left = deadline - time.monotonic()
-            try:
-                completed = subprocess.run(program, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                           timeout=max(left, 1))
-            except subprocess.TimeoutExpired:
-                return Result(case, failure=f"timed out after {timeout:g}s in '{text}'")
-            except OSError as e:
-                return Result(case, failure=f"'{text}': {e}")
-            stdout = cleaned(completed.stdout.decode("utf-8", errors="replace"), directory)
-            stderr = cleaned(completed.stderr.decode("utf-8", errors="replace"), directory)
-            out.append(f"//--- {text}\n")
-            if view == "-":
-                if completed.returncode != 0:
-                    out.append(f"//--- exit {completed.returncode}\n")
+                    name, _, content = rest.partition(" ")
+                os.makedirs(os.path.dirname(path(name)), exist_ok=True)
+                with open(path(name), "w", encoding="utf-8", newline="") as f:
+                    f.write(substitute(json.loads(content)))
+            elif word == "delete":
+                target = path(rest)
+                if os.path.isdir(target):
+                    # A repository's objects are read-only on Windows.
+                    def writable(function, name, _):
+                        os.chmod(name, 0o700)
+                        function(name)
+                    shutil.rmtree(target, onerror=writable)
+                else:
+                    os.remove(target)
+            elif word == "copy":
+                source_path, target = (path(p) for p in shlex.split(rest))
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                if os.path.isdir(source_path):
+                    shutil.copytree(source_path, target, dirs_exist_ok=True)
+                else:
+                    shutil.copyfile(source_path, target)
+            elif word in ("file", "files"):
+                # Files a command left, as the view of that name shows them,
+                # then through the view after '|' if one is given.
+                bar = outside_quotes(rest, " | ")
+                listed, view = (rest[:bar], rest[bar + 3:].strip()) if bar >= 0 else (rest, "stdout")
+                out.append(f"//--- {text}\n")
+                out.append(shown(case, view, files_shown(case, word, shlex.split(listed), (here, directory)), "", 0, (here, directory)))
+            elif word in ("sable", "$"):
+                command, view = command_and_view(rest)
+                program = program_of(word, command)
+                left = deadline - time.monotonic()
+                try:
+                    completed = subprocess.run(program, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                               timeout=max(left, 1))
+                except subprocess.TimeoutExpired:
+                    return Result(case, failure=f"timed out after {timeout:g}s in '{text}'")
+                except OSError as e:
+                    return Result(case, failure=f"'{text}': {e}")
+                stdout = cleaned(completed.stdout.decode("utf-8", errors="replace"), directory)
+                stderr = cleaned(completed.stderr.decode("utf-8", errors="replace"), directory)
+                out.append(f"//--- {text}\n")
+                if view == "-":
+                    if completed.returncode != 0:
+                        out.append(f"//--- exit {completed.returncode}\n")
+                else:
+                    out.append(shown(case, view, stdout, stderr, completed.returncode, (here, directory)))
+            elif word == "start":
+                # A program in the background, named for the steps that drive it.
+                name, _, more = rest.partition(" ")
+                kind, _, command = more.strip().partition(" ")
+                if not CASE_NAME.match(name) or kind not in ("sable", "$"):
+                    raise BadTest(f"{case.name}: 'start <name> sable ...' or 'start <name> $ <program> ...', not '{text}'")
+                if name in running:
+                    raise BadTest(f"{case.name}: '{name}' is started already")
+                command, view = command_and_view(command.strip())
+                try:
+                    running[name] = Background(program_of(kind, command), cwd, env, view)
+                    pids[name] = running[name].process.pid
+                except OSError as e:
+                    return Result(case, failure=f"'{text}': {e}")
+            elif word == "send":
+                program, content = named(rest)
+                problem = program.send(substitute(json.loads(content)))
+                if problem:
+                    return Result(case, failure=f"'{text}': {problem}")
+            elif word == "signal":
+                program, signal_name = named(rest)
+                problem = program.signal(signal_name)
+                if problem:
+                    return Result(case, failure=f"'{text}': {problem}")
+            elif word == "wait":
+                program, expression = named(rest)
+                try:
+                    pattern = re.compile(expression)
+                except re.error as e:
+                    raise BadTest(f"{case.name}: '{text}': {e}")
+                line, match = program.wait(pattern, min(deadline, time.monotonic() + BACKGROUND_PATIENCE))
+                out.append(f"//--- {text}\n")
+                if match is None:
+                    return Result(case, failure=f"'{text}': {line}", actual=said())
+                # Each named group's text is '{name}' in the line and in the steps after it.
+                masked, at = [], 0
+                for key, value in sorted(match.groupdict().items(), key=lambda kv: match.start(kv[0])):
+                    if value is None:
+                        continue
+                    taken[key] = value
+                    masked.append(line[at:match.start(key)] + "{" + key + "}")
+                    at = match.end(key)
+                out.append(cleaned("".join(masked) + line[at:], directory) + "\n")
+            elif word in ("end", "kill"):
+                program, more = named(rest)
+                if more:
+                    raise BadTest(f"{case.name}: '{word} <name>' takes nothing more")
+                del running[rest]
+                if word == "kill":
+                    program.kill()
+                    continue
+                stdout, stderr, status = program.end(deadline)
+                out.append(f"//--- {text}\n")
+                if status is None:
+                    return Result(case, failure=f"'{text}': it did not end within {timeout:g}s", actual=said())
+                stdout, stderr = cleaned(stdout, directory), cleaned(stderr, directory)
+                out.append(shown(case, program.view, stdout, stderr, status, (here, directory)) if program.view != "-"
+                           else f"//--- exit {status}\n" if status != 0 else "")
             else:
-                out.append(shown(case, view, stdout, stderr, completed.returncode))
+                raise BadTest(f"{case.name}: unknown step '{text}'")
+        if running:
+            return Result(case, failure=f"still running when the steps ended: {', '.join(running)} (end or kill each)", actual=said())
+        return Result(case, actual=said())
+    finally:
+        for program in running.values():
+            program.kill()
+
+
+BACKGROUND_PATIENCE = 60  # seconds a 'wait' waits for its line
+SIGNALS = ("HUP", "INT", "QUIT", "KILL", "USR1", "USR2", "TERM")
+# What a console can be told on Windows: Ctrl+C an interrupt, Ctrl+Break the
+# runtime's quit (runtime/platform_process_win32.c).
+WINDOWS_EVENTS = {"INT": 0, "QUIT": 1}
+
+
+def unsendable(lines):
+    """Why the steps cannot run here, or None: a signal with no meaning on
+    this system (on Windows, all but INT and QUIT, which are Ctrl+C and
+    Ctrl+Break)."""
+    for line in lines:
+        word, _, rest = line.partition(" ")
+        if word != "signal":
+            continue
+        name = rest.split()[-1] if rest.split() else ""
+        if name not in SIGNALS:
+            raise BadTest(f"'{line}': a signal is one of {', '.join(SIGNALS)}")
+        if os.name == "nt" and name not in WINDOWS_EVENTS:
+            return f"signal {name} has no meaning on Windows"
+    return None
+
+
+# Sends a console's Ctrl+C or Ctrl+Break to the programs of the console of
+# the process given: attached to that console alone, it raises the event
+# for every program on it but itself.
+WINDOWS_SENDER = """
+import ctypes, sys
+kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel.FreeConsole()
+if not kernel.AttachConsole(int(sys.argv[1])):
+    sys.exit(f"cannot attach to its console: error {ctypes.get_last_error()}")
+# Deaf to the event itself, Ctrl+Break as well as Ctrl+C.
+deaf = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)(lambda event: 1)
+kernel.SetConsoleCtrlHandler(deaf, True)
+if not kernel.GenerateConsoleCtrlEvent(int(sys.argv[2]), 0):
+    sys.exit(f"cannot raise the event: error {ctypes.get_last_error()}")
+"""
+
+
+class Background:
+    """A program a case's steps started in the background: its standard
+    input open for 'send', each line of its standard output and error kept
+    as it comes, for 'wait' to take and 'end' to show what is left. On POSIX
+    it is a session of its own, so that a signal goes to it alone; on
+    Windows it has a console of its own (hidden), so that a console's event
+    goes to it and what it starts, not to the runner."""
+
+    def __init__(self, program, cwd, env, view):
+        import threading
+        self.view = view
+        options = {}
+        if os.name == "nt":
+            startup = subprocess.STARTUPINFO()
+            startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startup.wShowWindow = 0
+            options = {"creationflags": subprocess.CREATE_NEW_CONSOLE, "startupinfo": startup}
+            # A process inherits whether it ignores Ctrl+C, and the runner
+            # may have been started ignoring it (a shell's background job):
+            # the program is to be told.
+            import ctypes
+            ctypes.WinDLL("kernel32").SetConsoleCtrlHandler(None, False)
         else:
-            raise BadTest(f"{case.name}: unknown step '{text}'")
-    return Result(case, actual="".join(out))
+            options = {"start_new_session": True}
+        self.process = subprocess.Popen(program, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+        self.lines = {"stdout": [], "stderr": []}  # [text, taken]
+        self.open = {"stdout": True, "stderr": True}
+        self.changed = threading.Condition()
+        self.readers = [threading.Thread(target=self.read, args=(stream, name), daemon=True)
+                        for stream, name in ((self.process.stdout, "stdout"), (self.process.stderr, "stderr"))]
+        for reader in self.readers:
+            reader.start()
+
+    def read(self, stream, name):
+        for raw in iter(stream.readline, b""):
+            with self.changed:
+                self.lines[name].append([raw.decode("utf-8", errors="replace"), False])
+                self.changed.notify_all()
+        with self.changed:
+            self.open[name] = False
+            self.changed.notify_all()
+
+    def send(self, text):
+        try:
+            self.process.stdin.write(text.encode("utf-8"))
+            self.process.stdin.flush()
+        except OSError as e:
+            return f"its standard input is closed ({e})"
+        return None
+
+    def signal(self, name):
+        if os.name != "nt":
+            import signal as signals
+            try:
+                os.kill(self.process.pid, getattr(signals, "SIG" + name))
+            except OSError as e:
+                return str(e)
+            return None
+        sent = subprocess.run([sys.executable, "-I", "-c", WINDOWS_SENDER, str(self.process.pid), str(WINDOWS_EVENTS[name])],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
+        if sent.returncode != 0:
+            return sent.stdout.decode("utf-8", errors="replace").strip() or f"the sender exited {sent.returncode}"
+        return None
+
+    def wait(self, pattern, until):
+        """The first line of its output not taken yet that the pattern
+        matches (standard output's before standard error's), taken, and the
+        match; or why there is none: it ended, or wrote none in time."""
+        with self.changed:
+            while True:
+                for name in ("stdout", "stderr"):
+                    for line in self.lines[name]:
+                        if not line[1]:
+                            text = line[0].rstrip("\r\n")
+                            match = pattern.search(text)
+                            if match:
+                                line[1] = True
+                                return text, match
+                if not any(self.open.values()):
+                    return "it ended without such a line, having written:\n" + self.left(), None
+                left = until - time.monotonic()
+                if left <= 0:
+                    return f"no such line within {BACKGROUND_PATIENCE}s; it has written:\n" + self.left(), None
+                self.changed.wait(left)
+
+    def left(self, name=None):
+        """What it wrote that no 'wait' took: of one stream, or of both."""
+        if name is None:
+            return self.left("stdout") + self.left("stderr")
+        return "".join(text for text, taken in self.lines[name] if not taken)
+
+    def end(self, deadline):
+        """Its standard input closed and its end waited for: what it wrote
+        that no 'wait' took, and its exit status (None if it did not end)."""
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass
+        try:
+            status = self.process.wait(timeout=max(deadline - time.monotonic(), 1))
+        except subprocess.TimeoutExpired:
+            self.kill()
+            return self.left("stdout"), self.left("stderr"), None
+        for reader in self.readers:
+            reader.join(max(deadline - time.monotonic(), 1))
+        with self.changed:
+            return self.left("stdout"), self.left("stderr"), status
+
+    def kill(self):
+        if self.process.poll() is None:
+            if os.name == "nt":
+                # What it started too: its console's programs.
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.process.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                try:
+                    os.killpg(self.process.pid, 9)
+                except OSError:
+                    pass
+            if self.process.poll() is None:
+                self.process.kill()
+        try:
+            self.process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            pass
+        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
 
 
 def grepped(case, argument, text):
@@ -617,17 +904,76 @@ def grepped(case, argument, text):
     return "".join(line + "\n" for line in text.split("\n") if line and pattern.search(line))
 
 
-def shown(case, view, out, err, status):
+def counted(case, argument, text):
+    """`grep -c <regex>`: how many lines of the text the regular expression matches."""
+    expression = argument.strip()[2:].strip()
+    try:
+        pattern = re.compile(expression)
+    except re.error as e:
+        raise BadTest(f"{case.name}: 'grep {argument}': {e}")
+    count = sum(1 for line in text.split("\n") if line and pattern.search(line))
+    return f"{count}\n"
+
+
+def files_shown(case, name, arguments, place):
+    """`file <path>...`: each file as the command left it, its text as a
+    command's output is written (`{case}`, `{root}`, `\n`), headed
+    `=== <path>` when there are several; `files <dir> [<glob>...]`: the
+    files under the directory, a line each by its path from there, with `/`,
+    in ordinal order (those a glob matches, when given). The paths are the
+    command's directory's ('{root}/...' the repository's); one that is not
+    there is said to be absent."""
+    if place is None:
+        raise BadTest(f"{case.name}: 'view: {name} <path>' needs a command run in a directory")
+    resolve, directory = place
+    if name == "files":
+        if not arguments:
+            raise BadTest(f"{case.name}: 'files' needs a directory: 'files .', 'files target/generated'")
+        top = resolve(arguments[0])
+        if not os.path.isdir(top):
+            return f"{arguments[0]}: no such directory\n"
+        found = []
+        for parent, directories, names in os.walk(top):
+            directories.sort()
+            for each in names:
+                relative = os.path.relpath(os.path.join(parent, each), top).replace("\\", "/")
+                if len(arguments) == 1 or any(fnmatch.fnmatchcase(relative, g) for g in arguments[1:]):
+                    found.append(relative)
+        return "".join(path + "\n" for path in sorted(found))
+    if not arguments:
+        raise BadTest(f"{case.name}: 'file' needs a path: 'file sable.toml'")
+    pieces = []
+    for given in arguments:
+        full = resolve(given)
+        if os.path.isdir(full):
+            text = f"{given}: a directory, not a file\n"
+        elif not os.path.exists(full):
+            text = f"{given}: no such file\n"
+        else:
+            with open(full, "rb") as f:
+                text = cleaned(f.read().decode("utf-8", errors="replace"), directory)
+        pieces.append((f"=== {given}\n" if len(arguments) > 1 else "") + (terminated(text) if len(arguments) > 1 else text))
+    return "".join(pieces)
+
+
+def shown(case, view, out, err, status, place=None):
     """The output compared: standard output through the view, then standard
     error and the exit status where they are not empty or 0. `grep`'s view
-    takes the lines of both that match; `grep -o`'s, the matches in standard
-    output alone."""
+    takes the lines of both that match (`grep -c`, their count); `grep -o`'s,
+    the matches in standard output alone. `file <path>...` and `files <dir>`
+    show files of `place`: a function that gives a path's full path, and the
+    case's directory, which is written `{case}`."""
     name, _, argument = view.strip().partition(" ")
-    if name == "grep" and not (argument.strip() == "-o" or argument.strip().startswith("-o ")):
+    if name == "grep" and (argument.strip() == "-c" or argument.strip().startswith("-c ")):
+        actual = counted(case, argument, out + err)
+        err = ""
+    elif name == "grep" and not (argument.strip() == "-o" or argument.strip().startswith("-o ")):
         actual = grepped(case, argument, out + err)
         err = ""
     elif name == "grep":
         actual = grepped(case, argument, out)
+    elif name in ("file", "files") and (argument.strip() or name == "files"):
+        actual = files_shown(case, name, shlex.split(argument), place)
     elif name in VIEWS:
         actual = VIEWS[name](out, argument.split())
     else:
@@ -784,6 +1130,16 @@ class Context:
         # With 'view: file': each file after the command, after a second
         # run, and its trees before and after ('dump tree'), by path.
         self.after, self.again, self.trees, self.path = None, None, None, None
+        # The case's directory, written '{case}' in a file shown ('view: file <path>').
+        self.directory = None
+
+    def place(self):
+        """Where 'view: file <path>' and 'files <dir>' find their paths: the
+        command's directory, and the case's to write '{case}'."""
+        def resolve(given):
+            given = given.replace("{case}", self.directory or self.cwd).replace("{root}", ROOT)
+            return os.path.normpath(given) if os.path.isabs(given) else os.path.join(self.cwd, *given.split("/"))
+        return resolve, self.directory or self.cwd
 
 
 def evaluate(case, out, err, status, main, main_text, context):
@@ -816,7 +1172,7 @@ def evaluate(case, out, err, status, main, main_text, context):
             if how != "none" and not how.startswith("grep "):
                 raise BadTest(f"{case.name}: stderr is 'none' or 'grep [-o] <regex>'")
             err = "" if how == "none" else grepped(case, how[len("grep "):], err)
-        actual = shown(case, d.get("view", "stdout"), out, err, status)
+        actual = shown(case, d.get("view", "stdout"), out, err, status, context.place())
     return Result(case, failure="\n".join(failures) or None, actual=actual)
 
 

@@ -208,6 +208,19 @@ Views:
   llvm-ir` or `dump sil`, whether the instruction a case is about is there,
   without the registers around it. Standard error is shown apart, as
   `stderr:` says.
+- `grep -c <regex>`: how many lines of standard output and standard error
+  the regular expression matches, a number: for a check that a thing is
+  there once (`view: grep -c atomicrmw` over `dump ir --after-llvm`), or
+  that lines whose order is not the program's are all there.
+- `file <path>...`: the text of files a command wrote, from the case's
+  directory (`{case}` and `{root}` substituted), each headed `=== <path>`
+  when there are several; `<path>: no such file` for one that is not there.
+  The command's own output is not shown. (`file` alone is the case's main
+  file, above.)
+- `files <dir> [<glob>...]`: the files under a directory, a line each, their
+  paths from it with `/`, sorted; only those a glob matches when globs are
+  given; `<dir>: no such directory` when it is not there (a directory a
+  command removed, or never made).
 - `none`: nothing is compared; the checks are the test.
 - `claims`: the `//!` claims of the case's files are compared with the
   diagnostics it reported (below).
@@ -298,13 +311,50 @@ a comment):
 | `write <path> "<text>"` | a file of the case's directory written (the text as JSON writes a string, `{case}` and `{root}` substituted in it) |
 | `copy <from> <to>` | a file (or a directory, with what is in it) copied in the case's directory: a second version of a file, kept as a file of the case (`//--- edits/main.sb`), or one of the repository's (`{root}/...`) |
 | `delete <path>` | a file or a directory of the case's deleted |
+| `file <path>... [\| <view>]` | files as the `file` view shows them, from the current directory, then through the view if one is given (`file sable.lock \| grep name`) |
+| `files <dir> [<glob>...] [\| <view>]` | the files under a directory, as the `files` view shows them |
+| `start <name> sable\|$ ... [\| <view>]` | a program started in the background, named for the steps that drive it; nothing is shown. Its output is read as it comes, a line at a time |
+| `send <name> "<text>"` | text written to its standard input (as JSON writes a string: `"quit
+"`) |
+| `signal <name> <SIG>` | a signal sent to it: `HUP`, `INT`, `QUIT`, `KILL`, `USR1`, `USR2` or `TERM` (below, for Windows) |
+| `wait <name> <regex>` | waits for a line of its output (standard output, then standard error) that the regular expression matches, then shows that line, which no later `wait` or `end` shows again; the lines it passed over stay for them. A named group (`(?P<url>http://\S+)`) is shown as `{url}`, and `{url}` in the following lines is its text. It waits 60 seconds at most, within the case's `timeout:`, and the case fails with the output so far if the line does not come |
+| `end <name>` | its standard input closed, then waits for it to end and shows what it printed that no `wait` took, through the start's view, and its exit status |
+| `kill <name>` | it ends at once (its process tree, on Windows); nothing is shown |
 
-`{case}`, `{root}`, `{sable}` and (when the script is a file of the case) `{file}` are
-substituted in each line. A command's standard input is empty. The output compared is each command's: a line
+`{case}`, `{root}`, `{sable}`, `{python}` (the Python running the tests, for
+a step the commands lack: `$ {python} -I -c "..."`, `$ {python} -I check.py`),
+`{<name>.pid}` (a started program's process id, also once it has ended), what a `wait` named, and
+(when the script is a file of the case) `{file}` are substituted in each
+line. A path of `write` with a space in it is quoted (`write "My Lib/x" ""`). A command's standard input is empty. The output compared is each command's: a line
 `//--- <the step's line>`, then its output through its view, then its
 standard error and exit status as a case's are written. The commands share
 the case's `timeout:`. A case of `steps` has no `run:`, `agree:`, `check:`,
-`batch:`, `stdin` or `files:`.
+`batch:`, `stdin` or `files:`. What a `wait` named is written as `{name}`
+wherever the output says it (a port the system chose, a token): it is the
+run's own.
+
+Nothing waits for a time: a step that needs a program to be ready waits for
+the line it prints when it is. A program still running when the steps end
+fails the case (each is ended or killed, and killed anyway). On Windows a
+program is started in a console of its own, hidden, so that it can be sent
+Ctrl+C (`INT`) and Ctrl+Break (`QUIT`, which the runtime takes as SIGQUIT);
+a case that sends any other signal is skipped there, as the signal means
+nothing to a Windows program (`requires:` says nothing of it: the runner
+sees the steps).
+
+```sable
+//=== a-hangup-reloads-it
+//@ steps
+sable build worker.sb -o worker | -
+start worker $ ./worker
+wait worker ^started$
+signal worker HUP
+wait worker ^reloaded$
+signal worker TERM
+end worker
+//--- worker.sb
+...
+```
 
 ```sable
 //=== an-edit-recompiles-one-unit

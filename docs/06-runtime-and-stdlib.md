@@ -3026,9 +3026,11 @@ changed after 2022g (Bogota, Cancun, Merida, Casey, Tehran, Chisinau and
 two of their aliases) and on the whole history of 399 of the 593 zones;
 the rest differ before 1970, where Linux builds the database with its
 `backzone` file and ICU does not, or after 2022. `system()` is `TZ`'s
-zone, else the rule Windows' clocks keep this year
-(`GetDynamicTimeZoneInformation`), as a POSIX rule that is also its id,
-`<+01>-1<+02>-2,M3.5.0/2,M10.5.0/3`.
+zone, else the IANA zone of the Windows id it is set to
+(`GetDynamicTimeZoneInformation`'s key name, by CLDR's table below, in
+the user's "Country or region"), else, where there is no data or its
+clocks keep standard time all year, the rule they keep this year, as a
+POSIX rule that is also its id, `<+01>-1<+02>-2,M3.5.0/2,M10.5.0/3`.
 
 **Windows' zone ids.** Windows names a zone by an id of its own ("Central
 Europe Standard Time"), one for each rule its registry keeps, which several

@@ -570,6 +570,14 @@ static char *user_locale(void);
 // than as a TZif file: Windows's, "<+01>-1<+02>,M3.5.0/2,M10.5.0/3". NULL
 // elsewhere, where /etc/localtime says.
 static char *system_time_zone(void);
+// The Windows id of the zone the system is set to ("Central Europe Standard
+// Time"), where its clocks follow the zone's daylight saving time; NULL
+// elsewhere, and where they are kept to standard time all year.
+static char *system_time_zone_id(void);
+// The region the user is in, apart from the locale, as ISO 3166 writes it
+// ("CZ"): Windows's "Country or region". NULL elsewhere, or where it is
+// not set.
+static char *user_region(void);
 static int64_t page_size(void);
 // The machine's physical memory in bytes; 0 when it is not known.
 static int64_t physical_memory(void);

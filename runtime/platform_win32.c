@@ -2421,6 +2421,33 @@ static char *system_time_zone(void) {
     return strdup(rule);
 }
 
+static char *system_time_zone_id(void) {
+    DYNAMIC_TIME_ZONE_INFORMATION zone;
+    if (GetDynamicTimeZoneInformation(&zone) == TIME_ZONE_ID_INVALID || zone.TimeZoneKeyName[0] == 0) {
+        return NULL;
+    }
+
+    // Kept to standard time all year: the zone's rules are not the clocks'.
+    if (zone.DynamicDaylightTimeDisabled && zone.DaylightDate.wMonth != 0) {
+        return NULL;
+    }
+
+    return from_wide(zone.TimeZoneKeyName);
+}
+
+typedef int(WINAPI *GetUserDefaultGeoNameCall)(LPWSTR, int);
+
+static char *user_region(void) {
+    // Windows 10 1709 on.
+    GetUserDefaultGeoNameCall call = (GetUserDefaultGeoNameCall)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetUserDefaultGeoName");
+    wchar_t name[16];
+    if (call == NULL || call(name, 16) <= 1) {
+        return NULL;
+    }
+
+    return from_wide(name);
+}
+
 static char *home_directory(void) {
     return environment_variable("USERPROFILE");
 }

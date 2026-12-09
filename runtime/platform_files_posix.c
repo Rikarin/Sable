@@ -415,6 +415,14 @@ static char *system_time_zone(void) {
     return NULL;
 }
 
+static char *system_time_zone_id(void) {
+    return NULL;
+}
+
+static char *user_region(void) {
+    return NULL;
+}
+
 static int64_t page_size(void) {
 #if defined(__wasi__)
     return 65536;

@@ -16,7 +16,9 @@ $SABLE_HOME\toolchains\<version> (SABLE_HOME is %USERPROFILE%\.sable by
 default), beside any installed before it, which is where `sable toolchain`
 keeps them. It is then made the default with the installed sable's own
 `sable toolchain default <version>`: $SABLE_HOME\bin\sable.cmd runs the
-toolchain $SABLE_HOME\default-toolchain names. A workspace that pins another
+toolchain $SABLE_HOME\default-toolchain names, and $SABLE_HOME\bin\sable,
+the same in sh, is what Git Bash, MSYS2 and Cygwin run as `sable` (they run
+no .cmd by its bare name). A workspace that pins another
 installed version (`sable toolchain pin`) is still built with that one. The
 download is checked against the release's SHA256SUMS.
 
@@ -190,6 +192,31 @@ param(
                 Pop-Location
                 $env:SABLE_HOME = $previousHome
                 $env:SABLE_TOOLCHAIN_ACTIVE = $previousActive
+            }
+
+            # bin\sable beside bin\sable.cmd, for Git Bash (a GitHub Actions
+            # job's `shell: bash` among them, #654): `sable toolchain default`
+            # writes it from the release after 0.10.0 on, and this writes the
+            # same for one before, which writes only the .cmd. The text is
+            # Toolchains.posixShim's (compiler/src/Driver/Toolchains.sb).
+            $posix = Join-Path (Join-Path $sableHome "bin") "sable"
+            if (-not (Test-Path -LiteralPath $posix)) {
+                $shim = @(
+                    '#!/bin/sh',
+                    "# Runs the default Sable toolchain, which ../default-toolchain names: 'sable toolchain default <version>' sets it.",
+                    'here=$(dirname "$0")',
+                    'version=$(tr -d ''\r\n'' <"$here/../default-toolchain" 2>/dev/null)',
+                    'if [ -z "$version" ]; then',
+                    '    echo "error: there is no default toolchain: ''sable toolchain default <version>'' sets one" >&2',
+                    '    exit 1',
+                    'fi',
+                    'if [ ! -f "$here/../toolchains/$version/sable.exe" ]; then',
+                    '    echo "error: the default toolchain $version is not installed" >&2',
+                    '    exit 1',
+                    'fi',
+                    'exec "$here/../toolchains/$version/sable.exe" "$@"'
+                )
+                [System.IO.File]::WriteAllText($posix, (($shim -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding $false))
             }
         }
     } finally {

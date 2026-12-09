@@ -19,7 +19,7 @@ Options:
     --filter <text>   only the cases whose name ('<file>::<case>') contains
                       the text; repeatable, any of them
     --bless           write what ran as the expected output, rather than
-                      comparing with it
+                      comparing with it; a case that fails keeps its own
     --keep            keep each case's directory (printed) for a look
     -v, --verbose     name each case as it passes
     --times           say how long each test file's runs took, the
@@ -2090,15 +2090,24 @@ def diff(expected, actual):
 
 # ---------------------------------------------------------------------------
 
+def relative_to_root(path):
+    """The path from the repository's root, or the path itself where it is on
+    another drive (Windows), which no relative path reaches."""
+    try:
+        return os.path.relpath(path, ROOT)
+    except ValueError:
+        return os.path.abspath(path)
+
+
 def test_files(paths):
     found = []
     for path in paths:
         full = os.path.join(ROOT, path)
         if os.path.isdir(full):
             for directory, _, names in os.walk(full):
-                found.extend(os.path.relpath(os.path.join(directory, n), ROOT) for n in names if n.endswith(".sb"))
+                found.extend(relative_to_root(os.path.join(directory, n)) for n in names if n.endswith(".sb"))
         elif os.path.isfile(full):
-            found.append(os.path.relpath(full, ROOT))
+            found.append(relative_to_root(full))
         else:
             raise BadTest(f"no such test file or directory: {path}")
     return sorted({f.replace("\\", "/") for f in found})
@@ -2279,7 +2288,11 @@ def main(argv):
                     print(f"skip {case.id}: {result.skipped}")
                 continue
             problems = [result.failure] if result.failure else []
-            if result.actual is not None:
+            if bless and result.failure:
+                # What a failing run printed is not what the case expects:
+                # its section, if it has one, is kept as it was.
+                problems.append("its expected output is kept as it was" if key in expected else "it has no expected output, and none is written")
+            elif result.actual is not None:
                 if bless:
                     if updated.get(key) != result.actual:
                         blessed += 1

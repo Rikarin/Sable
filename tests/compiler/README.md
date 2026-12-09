@@ -80,7 +80,10 @@ let x = a ?? b ?? c
 Its expected output is the sibling `.out` file (`expressions.sb`,
 `expressions.out`): what the command printed, through the view.
 `--bless` writes it; read the diff before committing it, since it is what
-the compiler is held to from then on.
+the compiler is held to from then on. A case that fails as it is blessed
+(it timed out, a step failed, `check: clean` found an error) keeps the
+section it had, and the run says so: what a failing run printed is not
+written.
 
 ### Cases
 

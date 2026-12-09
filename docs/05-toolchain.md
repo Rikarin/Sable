@@ -2352,7 +2352,10 @@ the unit's `.sbi`, format 4), `InterfaceFingerprint.Interface` writes:
   that may matter to a unit that never writes its name — an operator, a
   global or constant (whose initial value the entry unit runs), `fn
   Type.method`, anything not recognised — is named `*`;
-- the file's *uses*: every identifier it writes, bodies included.
+- the file's *uses*: every name it writes, bodies included — an
+  identifier, or a keyword, which names a declaration too (`struct get`,
+  `fn region` called as `Words.region()`); a name a part of the interface
+  mentions is counted the same way.
 
 *The key.* `IncrementalBuild.DependencyKey` takes, for unit *u* and each
 unit *d* it depends on (`UnitGraph`, as before):

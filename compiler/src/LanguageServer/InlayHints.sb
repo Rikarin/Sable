@@ -130,6 +130,26 @@ final class RootSummaries {
     }
 }
 
+/// What lowering for the checks knows of a compilation's library files —
+/// the standard library's and the dependencies' (the C#'s LibraryKnowledge):
+/// 'skipped', once they are known to check cleanly, says which files to
+/// leave alone; 'passed' records that they were checked whole with nothing
+/// found.
+struct LibraryKnowledge {
+    let skipped: ((SourceFile) -> Bool)?
+    let passed: () -> Void
+
+    /// What LibraryCheck knows of the compilation's files besides 'own':
+    /// the knowledge the server lowers with.
+    static fn of(_ compilation: Compilation, _ own: SourceFile[>..]) -> LibraryKnowledge? {
+        guard let check = LibraryCheck.checkFor(compilation, own) else {
+            return none
+        }
+
+        return LibraryKnowledge(skipped: check.skipped, passed: { check.passed() })
+    }
+}
+
 /// What lowering a package for its checks found (RootSummaries), as the
 /// thread that lowered it hands it back: Sendable.
 struct LoweredChecks {
@@ -164,14 +184,19 @@ struct LoweredChecks {
     /// program with type errors is lowered only for 'roots'. 'own' are the
     /// package's own trees among 'trees'. A lowering that panics has
     /// nothing to show, and says so in the log.
-    static fn compute(_ trees: SourceFile[>..], _ own: SourceFile[>..], _ generation: Int, _ key: String, roots: Bool) -> LoweredChecks {
+    /// 'libraryCheck': what is known of the library files, asked with the
+    /// compilation and 'own'.
+    static fn compute(
+        _ trees: SourceFile[>..], _ own: SourceFile[>..], _ generation: Int, _ key: String, roots: Bool,
+        libraryCheck: (Compilation, SourceFile[>..]) -> LibraryKnowledge? = LibraryKnowledge.of
+    ) -> LoweredChecks {
         let started = Runtime.monotonicNanoseconds()
         let name = key.isEmpty ? "the loose files" : key
         var found = LoweredChecks(generation, key)
         var known = false
         do {
             try Task.catchingPanic({ () -> Void in
-                found = LoweredChecks.lower(trees, own, generation, key, roots: roots, &known)
+                found = LoweredChecks.lower(trees, own, generation, key, roots: roots, &known, libraryCheck: libraryCheck)
             })
         } catch {
             found = LoweredChecks(generation, key)
@@ -183,7 +208,10 @@ struct LoweredChecks {
         return found
     }
 
-    static fn lower(_ trees: SourceFile[>..], _ own: SourceFile[>..], _ generation: Int, _ key: String, roots: Bool, _ knownClean: inout Bool) -> LoweredChecks {
+    static fn lower(
+        _ trees: SourceFile[>..], _ own: SourceFile[>..], _ generation: Int, _ key: String, roots: Bool, _ knownClean: inout Bool,
+        libraryCheck: (Compilation, SourceFile[>..]) -> LibraryKnowledge? = LibraryKnowledge.of
+    ) -> LoweredChecks {
         var summaries = LoweredChecks(generation, key)
         // For the system and architecture the trees were parsed for (#698).
         let compilation = Compilation(trees, LspLibrary.machineOf(trees.isEmpty ? LspWorkspace.options : trees[0].options))
@@ -192,7 +220,7 @@ struct LoweredChecks {
         // known to check cleanly with a program like this one — the
         // dependencies' by their text — are lowered only where the program
         // reaches, and their bodies are not checked again.
-        let library = LibraryCheck.checkFor(compilation, own)
+        let library = libraryCheck(compilation, own)
         let clean = library?.skipped
         knownClean = clean != none
 
@@ -243,7 +271,9 @@ struct LoweredChecks {
             // Checked and lowered whole, with nothing to say: what the next
             // compilation — this server's, a build's — need not learn again.
             if clean == none && lowering.isEmpty {
-                library?.passed()
+                if let known = library {
+                    known.passed()
+                }
             }
         } else if roots {
             // A program the lowering cannot take yet has no summaries to

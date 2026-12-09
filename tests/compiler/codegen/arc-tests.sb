@@ -2355,3 +2355,67 @@ fn main() {
 //@ source: an-inlined-functions-parameter-from-an-objects-array-is-read-where-the-array-holds-it
 //@ run: dump ir -O --function Test.Pass.twoReads
 //@ view: grep ^define|llvm\.memmove|llvm\.memcpy
+//=== an-owned-parameter-only-read-is-borrowed
+// A 'consuming' parameter, an initialiser's argument, only read (#640):
+// borrowed, so the caller passes what it holds with no copy and the
+// callee releases nothing. One the callee stores stays owned.
+module Test
+
+final class Node {
+    var value: Int
+    init(_ value: Int) { self.value = value }
+    deinit { print("bye \(value)") }
+}
+
+struct Box {
+    var size: Int
+    // An initialiser's argument it only reads: borrowed.
+    @inline(never)
+    init(from node: Node) {
+        size = node.value * 2
+    }
+}
+
+struct Keeper {
+    var node: Node
+    // One it stores: still owned.
+    @inline(never)
+    init(keeping node: Node) {
+        self.node = node
+    }
+}
+
+// A consuming parameter only read: borrowed, the caller's copy gone.
+@inline(never)
+fn measure(_ node: consuming Node) -> Int {
+    return node.value + 1
+}
+
+// Takes what it is given and only looks at it: borrowed.
+@inline(never)
+fn sink(_ node: consuming Node) { }
+
+// Hands its node to sink, then prints: both borrow it now, and the node
+// goes after the print, when dropFirst returns, as unoptimised.
+@inline(never)
+fn dropFirst(_ node: consuming Node) -> Int {
+    let v = node.value
+    sink(node)
+    print("after drop")
+    return v
+}
+
+fn main() {
+    let n = Node(3)
+    print(measure(n))
+    print(Box(from: n).size)
+    print(measure(Node(7)))
+    print(dropFirst(Node(8)))
+    let k = Keeper(keeping: Node(9))
+    print(k.node.value)
+    print(n.value)
+}
+//=== an-owned-parameter-only-read-is-borrowed-in-optimised-sil
+//@ source: an-owned-parameter-only-read-is-borrowed
+//@ run: dump sil -O --function Test.measure --function Test.Box.init --function Test.Keeper.init --function Test.main
+//@ view: grep ^sil @|copy_value|load \[copy\]|destroy_value

@@ -4391,10 +4391,15 @@ by limbs: no table is indexed by a secret anywhere.
   one. DER is read by its own rules alone. Encrypted PKCS #8 is not read, nor
   curves by their parameters, nor RSA keys of more than two primes or without
   them.
-- **Randomness** is one source, `random_bytes` of the platform layer, for
+- **Randomness** is one source, `sable_random_fill` of the runtime, for
   `SecureRandom`, `SystemRandomNumberGenerator` and UUIDs: arc4random_buf on
-  Apple's systems, getrandom on Linux (again on EINTR), BCryptGenRandom, or
-  WASI's random_get. When it fails the program traps.
+  Apple's systems, BCryptGenRandom, WASI's random_get, and on Linux a
+  generator of each thread's in the process, as OpenSSL's is for .NET
+  (#598): AES-256 in counter mode, its key and counter from getrandom,
+  a new key taken from the stream after each request, seeded again after
+  each mebibyte and in a child after a fork (pthread_atfork, and a page
+  MADV_WIPEONFORK wipes). Without AES in the processor, getrandom each time
+  (again on EINTR). When the system's source fails the program traps.
 - **Verifying** a code (`isValid` of `Hmac` and the KMACs) takes the bytes,
   what was given to `update` so far, or a reader's bytes to its end, where
   the task may suspend; `.NET`'s `...AndReset` is a copy kept of the value.

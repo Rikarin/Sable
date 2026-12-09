@@ -1150,3 +1150,144 @@ bool sable_cipher(int64_t kind, void *key, uint8_t *work, const uint8_t *ad, int
 bool sable_crypto_cipher(int64_t kind, void *key, uint8_t *work, const SableArray *ad, int64_t ad_start, int64_t ad_count, const SableArray *in, int64_t in_start, int64_t count, uint8_t *out) {
     return sable_cipher(kind, key, work, slice_bytes(ad, ad_start), ad_count, in_start < 0 ? out : slice_bytes(in, in_start), out, count);
 }
+
+// ---- The system's random bytes, in the process ----------------------------------------
+//
+// On Linux the kernel's getrandom gives a few hundred megabytes a second,
+// each call a system call, where .NET draws from OpenSSL's generator in the
+// process (AES-256 in counter mode, seeded by the kernel), as macOS's
+// arc4random and Windows' BCryptGenRandom are generators in the process. So
+// here, with AES in the processor, each thread has such a generator of its
+// own (#598): a key and a counter from the kernel, the stream of them, and
+// after each request a new key taken from the stream before anything else is
+// given ("fast key erasure", as OpenBSD's arc4random and Linux's vDSO
+// getrandom), so that what was given cannot be made again from what is left.
+// It is seeded by the kernel again after each mebibyte, and after a fork:
+// the count of forks moves on in a child, by pthread_atfork and where a page
+// the kernel wipes in a child (MADV_WIPEONFORK) is found wiped, so that a
+// child never gives its parent's bytes. Elsewhere, and without AES, false:
+// random.c asks the system each time.
+
+#if defined(__linux__) && (defined(SABLE_CRYPTO_ARM64) || defined(SABLE_CRYPTO_X64))
+
+enum { RANDOM_BUFFER = 512, RANDOM_RESEED = 1 << 20 };
+
+typedef struct RandomStream {
+    AesKey key;
+    uint8_t counter[16];
+    uint8_t buffer[RANDOM_BUFFER];
+    size_t left;            // the buffer's last 'left' bytes are not given yet
+    uint64_t forks;         // the count of forks it was seeded in; 0 never seeded
+    uint64_t given;         // bytes given since it was seeded
+} RandomStream;
+
+static _Thread_local RandomStream random_stream;
+
+// How many forks led to this process, as far as it knows: never 0. A fork
+// moves it on in the child twice over: by the fork handler, and when the
+// child finds the marker page wiped (a fork by a raw system call runs no
+// handler). The child's count then differs from the one the forking
+// thread's stream, which the child has a copy of, was seeded in.
+static uint64_t random_forks = 1;
+static uint64_t *random_marker;
+static pthread_once_t random_marker_once = PTHREAD_ONCE_INIT;
+
+static void random_forked(void) {
+    __atomic_fetch_add(&random_forks, 1, __ATOMIC_SEQ_CST);
+}
+
+static void random_marker_setup(void) {
+    void *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page != MAP_FAILED) {
+#if defined(MADV_WIPEONFORK)
+        if (madvise(page, 4096, MADV_WIPEONFORK) == 0) {
+            random_marker = page;
+            __atomic_store_n(random_marker, 1, __ATOMIC_SEQ_CST);
+        } else {
+            munmap(page, 4096);
+        }
+#else
+        munmap(page, 4096);
+#endif
+    }
+
+    pthread_atfork(NULL, NULL, random_forked);
+}
+
+static uint64_t random_forks_now(void) {
+    pthread_once(&random_marker_once, random_marker_setup);
+    if (random_marker != NULL && __atomic_load_n(random_marker, __ATOMIC_SEQ_CST) == 0) {
+        uint64_t zero = 0;
+        if (__atomic_compare_exchange_n(random_marker, &zero, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            __atomic_fetch_add(&random_forks, 1, __ATOMIC_SEQ_CST);
+        }
+    }
+
+    return __atomic_load_n(&random_forks, __ATOMIC_SEQ_CST);
+}
+
+// The stream's next bytes into 'out', and then its new key, from the stream.
+static void random_stream_out(RandomStream *stream, uint8_t *out, size_t count) {
+    memset(out, 0, count);
+    aes_ctr(&stream->key, stream->counter, out, out, (int64_t)count);
+    uint8_t key[32] = {0};
+    aes_ctr(&stream->key, stream->counter, key, key, sizeof key);
+    aes_key(&stream->key, key, sizeof key, false);
+    sable_secure_zero(key, sizeof key);
+}
+
+static bool random_stream_fill(void *bytes, size_t count) {
+    if (!(crypto_available() & CRYPTO_AES)) {
+        return false;
+    }
+
+    RandomStream *stream = &random_stream;
+    uint64_t forks = random_forks_now();
+    if (stream->forks != forks || stream->given >= RANDOM_RESEED) {
+        uint8_t seed[48];
+        if (!random_bytes(seed, sizeof seed)) {
+            return false;
+        }
+
+        aes_key(&stream->key, seed, 32, false);
+        memcpy(stream->counter, seed + 32, 16);
+        sable_secure_zero(seed, sizeof seed);
+        sable_secure_zero(stream->buffer, sizeof stream->buffer);
+        stream->left = 0;
+        stream->forks = forks;
+        stream->given = 0;
+    }
+
+    stream->given += count;
+    uint8_t *out = bytes;
+    if (count > RANDOM_BUFFER / 2) {
+        random_stream_out(stream, out, count);
+        return true;
+    }
+
+    while (count > 0) {
+        if (stream->left == 0) {
+            random_stream_out(stream, stream->buffer, RANDOM_BUFFER);
+            stream->left = RANDOM_BUFFER;
+        }
+
+        size_t taken = count < stream->left ? count : stream->left;
+        uint8_t *from = stream->buffer + RANDOM_BUFFER - stream->left;
+        memcpy(out, from, taken);
+        sable_secure_zero(from, (int64_t)taken);
+        stream->left -= taken;
+        out += taken;
+        count -= taken;
+    }
+
+    return true;
+}
+
+#else
+
+static bool random_stream_fill(void *bytes, size_t count) {
+    (void)bytes, (void)count;
+    return false;
+}
+
+#endif

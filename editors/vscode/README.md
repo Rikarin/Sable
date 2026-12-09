@@ -10,6 +10,15 @@ through `sable` too.
   quick fix, **Explain S####**, that opens the code's page from `sable explain`.
 - **Completion, hover, signature help, go to definition, find references, rename** and the
   **outline**, across the workspace.
+- **Quick fixes** for the compiler's errors and the lints: `try` where a call can throw, a
+  `match`'s missing cases, stubs of what a protocol requires, the import of a name not found, a
+  parameter's label, an unused name or import; and **Fix everything that has a fix**.
+- **Refactorings** at the cursor or the selection: **Add the explicit type** of a `let` or `var`,
+  **Extract to a local**, **Inline** a `let` read once, and **Extract to a function** (what the
+  statements read becomes parameters, `inout` where they change it, and what they declare and the
+  code after reads comes back). **Organize imports** sorts the imports and drops the unused ones;
+  to run it on save, add `"source.organizeImports": "explicit"` to `editor.codeActionsOnSave`.
+  Each edit is formatted when the file was.
 - **Inlay hints** for inferred types, and for the roots the compiler infers.
 - **Doc comments**: typing `///` above a function, an initializer, a subscript or a type that has no
   doc comment yet inserts a skeleton, with the cursor on the summary: a `- parameter` line for each

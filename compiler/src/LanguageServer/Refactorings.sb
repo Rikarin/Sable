@@ -1,0 +1,1139 @@
+module Main
+
+// The refactorings 'textDocument/codeAction' offers at a selection, beside
+// the quick fixes (#697): an explicit type for a local, the imports sorted
+// with the unused ones gone, an expression pulled out into a local, a local
+// used once put back in its place, and statements pulled out into a
+// function. Each is worked out from the tree and the member's binding; its
+// edit is the file re-formatted when the file was formatted before, so the
+// result is what 'sable fmt' would leave. A client that resolves code
+// actions gets them without the edit, and 'codeAction/resolve' works it out
+// when one is chosen.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+/// A refactoring that applies at a selection: its title, its kind, and its
+/// changes in the document's offsets, in order and apart, before the
+/// formatter has seen them.
+struct Refactoring {
+    let title: String
+    let kind: String
+    let changes: TextChange[>..]
+}
+
+extension LanguageServer {
+    /// The refactorings at a selection, as code actions: each with its edit,
+    /// or, for a client that resolves code actions, with what
+    /// 'codeAction/resolve' needs to find it again.
+    fn refactoringActions(_ snapshot: LspSnapshot, _ document: LspDocument, _ selection: TextSpan, _ wanted: (String) -> Bool) throws(LspError) -> JsonValue[>..] {
+        let kinds = ["refactor.extract.variable", "refactor.extract.function", "refactor.inline", "refactor.rewrite", "source.organizeImports"]
+        if !kinds.contains(where: { wanted($0) }) || LanguageServer.hasSyntaxErrors(document) {
+            return []
+        }
+
+        let analysis = try analysisOf(snapshot, document)
+        guard let known = analysis.snapshot.find(document.uri), known.file === document.file else {
+            return []
+        }
+
+        var actions: JsonValue[>..] = []
+        for refactoring in LanguageServer.refactorings(analysis, document, selection) {
+            if !wanted(refactoring.kind) {
+                continue
+            }
+
+            if resolveActions {
+                actions.append(object([
+                    member("title", text(refactoring.title)),
+                    member("kind", text(refactoring.kind)),
+                    member("data", object([member("uri", text(document.uri)), member("range", Lsp.range(document.lines.rangeOf(selection)))])),
+                ]))
+            } else {
+                actions.append(LanguageServer.refactoringAction(document, refactoring))
+            }
+        }
+
+        return actions
+    }
+
+    /// 'codeAction/resolve': the edit of a refactoring offered without one,
+    /// worked out again at the selection it was offered at. One that no
+    /// longer applies comes back as it was, with no edit.
+    fn resolveCodeAction(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        guard let action = parameters else {
+            throw LspError(LspError.invalidParams, "a code action to resolve is needed")
+        }
+
+        let data = Lsp.get(action, "data")
+        guard let uri = Lsp.string(data, "uri"), let title = Lsp.string(action, "title"), let document = snapshot.find(uri), !LanguageServer.hasSyntaxErrors(document) else {
+            return action
+        }
+
+        let analysis = try analysisOf(snapshot, document)
+        guard let known = analysis.snapshot.find(document.uri), known.file === document.file else {
+            return action
+        }
+
+        let range = Lsp.readRange(Lsp.get(data, "range"))
+        let selection = TextSpan(from: document.lines.offsetOf(range.start), to: document.lines.offsetOf(range.end))
+        for refactoring in LanguageServer.refactorings(analysis, document, selection) {
+            if refactoring.title == title {
+                return LanguageServer.refactoringAction(document, refactoring)
+            }
+        }
+
+        return action
+    }
+
+    static fn refactoringAction(_ document: LspDocument, _ refactoring: Refactoring) -> JsonValue {
+        return object([
+            member("title", text(refactoring.title)),
+            member("kind", text(refactoring.kind)),
+            member("edit", object([member("changes", object([member(document.uri, array(LanguageServer.refactoredEdits(document, refactoring.changes)))]))])),
+        ])
+    }
+
+    /// A refactoring's edits: in a file 'sable fmt' leaves as it is, the
+    /// changed text formatted, so the result is formatted too; in any other,
+    /// the changes as they are, so that nothing else in the file moves.
+    static fn refactoredEdits(_ document: LspDocument, _ changes: TextChange[>..]) -> JsonValue[>..] {
+        let source = document.text
+        let options = document.file.parsed.options
+        if SyntaxFormatter.format(document.file.root) == source {
+            let changed = ParsedFile.parse(TextChange.apply(changes, to: source), options)
+            if !changed.diagnostics.contains(where: { $0.severity == .Error }) {
+                return LanguageServer.formatEdits(source, SyntaxFormatter.format(SyntaxNode(changed.root)))
+            }
+        }
+
+        return changes.map({ LanguageServer.textEdit(document, $0.span, $0.newText) })
+    }
+
+    /// Every refactoring that applies at a selection.
+    static fn refactorings(_ analysis: Analysis, _ document: LspDocument, _ selection: TextSpan) -> Refactoring[>..] {
+        var found: Refactoring[>..] = []
+        if let organized = LanguageServer.organizeImports(analysis, document) {
+            found.append(organized)
+        }
+
+        guard let member = LanguageServer.memberAround(document.file.root, selection) else {
+            return found
+        }
+
+        let model = analysis.model(document.file).getMemberModel(member)
+        if let typed = LanguageServer.explicitType(model, document, selection) {
+            found.append(typed)
+        }
+
+        if let extracted = LanguageServer.extractLocal(model, document, member, selection) {
+            found.append(extracted)
+        }
+
+        if let inlined = LanguageServer.inlineLocal(model, document, member, selection) {
+            found.append(inlined)
+        }
+
+        if let function = LanguageServer.extractFunction(model, document, member, selection) {
+            found.append(function)
+        }
+
+        return found
+    }
+
+    /// The innermost member with a body around a selection.
+    static fn memberAround(_ root: SyntaxNode, _ selection: TextSpan) -> SyntaxNode? {
+        var found: SyntaxNode? = none
+        for each in Analysis.membersOf(root) {
+            if each.span.contains(selection) {
+                if let known = found, known.span.length <= each.span.length {
+                    continue
+                }
+
+                found = each
+            }
+        }
+
+        return found
+    }
+
+    // -----------------------------------------------------------------------
+    // Add an explicit type
+
+    /// "Add an explicit type": the type the inlay hint shows, written after
+    /// the name of a 'let' or 'var' without one, with the cursor on its
+    /// declaration before the '='.
+    static fn explicitType(_ model: SemanticModel, _ document: LspDocument, _ selection: TextSpan) -> Refactoring? {
+        guard let statement = LanguageServer.localDeclarationAt(document, selection.start), statement.asyncKeyword == none, statement.declarator.typeAnnotation == none,
+            let binding = BindingPatternSyntax.cast(statement.declarator.pattern.node), let bound = model.getBoundNode(statement.node) as? BoundLocalDeclaration else {
+            return none
+        }
+
+        guard !bound.local.type.isError, let shown = LanguageServer.writtenType(bound.local.type) else {
+            return none
+        }
+
+        return Refactoring(title: "Add the explicit type '\(shown)'", kind: "refactor.rewrite", changes: [TextChange(TextSpan(start: binding.identifier.span.end, length: 0), ": " + shown)])
+    }
+
+    /// A type as it can be written in a declaration, or none for one that
+    /// cannot: an opaque type, or one with an error in it.
+    static fn writtenType(_ type: TypeSymbol) -> String? {
+        if type.isError {
+            return none
+        }
+
+        let shown = SymbolDisplay.type(type)
+        if shown.isEmpty || shown.contains("some ") || shown.contains("<error>") || shown.contains("{") {
+            return none
+        }
+
+        return shown
+    }
+
+    /// The local declaration a position is on, before its '=': where the
+    /// cursor is when the declaration, not its value, is meant.
+    static fn localDeclarationAt(_ document: LspDocument, _ offset: Int) -> LocalDeclarationStatementSyntax? {
+        guard let token = SemanticModel.findToken(document.file.root, offset) else {
+            return none
+        }
+
+        var at = token.parent
+        while let node = at {
+            if let statement = LocalDeclarationStatementSyntax.cast(node) {
+                if let initializer = statement.declarator.initializer, offset >= initializer.node.span.start {
+                    return none
+                }
+
+                return statement
+            }
+
+            if ExpressionSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none || BlockSyntax.cast(node) != none {
+                return none
+            }
+
+            at = node.parent
+        }
+
+        return none
+    }
+
+    // -----------------------------------------------------------------------
+    // Organize imports
+
+    /// "Organize imports": the file's imports sorted by name, each once,
+    /// without those the unused_import lint reports. Only for imports on
+    /// lines of their own, with nothing but blank lines between them, so
+    /// that no comment is lost; the blank lines go.
+    static fn organizeImports(_ analysis: Analysis, _ document: LspDocument) -> Refactoring? {
+        guard let unit = CompilationUnitSyntax.cast(document.file.root), unit.imports.count > 0 else {
+            return none
+        }
+
+        let source = document.text
+        let bytes = source.utf8Bytes()
+        var unused = Set<Int>()
+        for diagnostic in analysis.lintsOf(document.file) {
+            if diagnostic.id == "S3302" {
+                unused.insert(diagnostic.span.start)
+            }
+        }
+
+        var kept: (name: String, line: String)[>..] = []
+        var previousEnd = -1
+        for importing in unit.imports {
+            let span = importing.node.span
+            if !LanguageServer.startsLine(bytes, span.start) || !LanguageServer.endsLine(bytes, span.end) {
+                return none
+            }
+
+            if previousEnd >= 0 && !LanguageServer.isBlank(bytes, previousEnd, span.start) {
+                return none
+            }
+
+            previousEnd = span.end
+            let line = span.of(source)
+            if unused.contains(span.start) || kept.contains(where: { $0.line == line }) {
+                continue
+            }
+
+            kept.append((name: importing.name.node.text.trimmed(), line: line))
+        }
+
+        kept.sort(by: { a, b in
+            let byName = compareText(a.name, b.name)
+            return byName < 0 || (byName == 0 && compareText(a.line, b.line) < 0)
+        })
+
+        let first = unit.imports[0].node.span.start
+        let start = LanguageServer.lineStartOf(bytes, first)
+        let end = LanguageServer.lineEndOf(bytes, previousEnd)
+        let indent = TextSpan(from: start, to: first).of(source)
+        var replaced = TextSpan(from: start, to: end)
+        var written = kept.map({ indent + $0.line }).joined(separator: "\n")
+        if kept.isEmpty {
+            // The lines go, with one of the blank lines around them.
+            var after = end < bytes.count ? end + 1 : end
+            if after < bytes.count && bytes[after] == 0x0A && start >= 2 && bytes[start - 1] == 0x0A && bytes[start - 2] == 0x0A {
+                after += 1
+            }
+
+            replaced = TextSpan(from: start, to: after)
+            written = ""
+        }
+
+        if replaced.of(source) == written {
+            return none
+        }
+
+        return Refactoring(title: "Organize imports", kind: "source.organizeImports", changes: [TextChange(replaced, written)])
+    }
+
+    // -----------------------------------------------------------------------
+    // Extract to a local
+
+    /// "Extract to a local": the selected expression, evaluated into a
+    /// 'let' before the statement it is in, and the local in its place.
+    /// Not where that would change when it is evaluated, or whether: inside
+    /// a closure, a loop's condition, a branch of '?:', the right of '&&',
+    /// '||' or '??', a match arm, an 'else if', or an argument of an
+    /// optional call; nor under 'try' or 'await' when it calls anything.
+    static fn extractLocal(_ model: SemanticModel, _ document: LspDocument, _ member: SyntaxNode, _ selection: TextSpan) -> Refactoring? {
+        let source = document.text
+        let bytes = source.utf8Bytes()
+        let wanted = LanguageServer.trimmedSpan(bytes, selection)
+        guard !wanted.isEmpty, let chosen = LanguageServer.expressionAt(document.file.root, wanted) else {
+            return none
+        }
+
+        guard let bound = model.getBoundNode(chosen) as? BoundExpression, !bound.type.isError else {
+            return none
+        }
+
+        let shown = SymbolDisplay.type(bound.type)
+        if shown == "Void" || shown == "Never" || shown == "()" {
+            return none
+        }
+
+        // What the expression is to its parent.
+        guard let parent = chosen.parent else {
+            return none
+        }
+
+        if let assignment = AssignmentExpressionSyntax.cast(parent), assignment.left.node == chosen {
+            return none
+        }
+
+        if let unary = PrefixUnaryExpressionSyntax.cast(parent), unary.operatorToken.kind == SableKind.AmpersandToken.raw {
+            return none
+        }
+
+        if let invocation = InvocationExpressionSyntax.cast(parent), invocation.expression.node == chosen {
+            return none
+        }
+
+        if let statement = ExpressionStatementSyntax.cast(parent), statement.expression.node == chosen {
+            return none
+        }
+
+        if let argument = ArgumentSyntax.cast(parent), argument.modifierToken != none {
+            return none
+        }
+
+        // A value read through for a member could be one changed through it.
+        let isReceiver = (MemberAccessExpressionSyntax.cast(parent).map { $0.expression.node == chosen } ?? false) || (ElementAccessExpressionSyntax.cast(parent).map { $0.expression.node == chosen } ?? false)
+        if isReceiver && InvocationExpressionSyntax.cast(chosen) == none && !bound.type.isReferenceType {
+            return none
+        }
+
+        guard let (statement, container) = LanguageServer.statementAround(chosen, LanguageServer.callsAnything(chosen)) else {
+            return none
+        }
+
+        if let closure = BraceClosureExpressionSyntax.cast(container), closure.statements.count == 1, ExpressionStatementSyntax.cast(statement) != none {
+            return none
+        }
+
+        if !LanguageServer.startsLine(bytes, statement.span.start) {
+            return none
+        }
+
+        var annotation = ""
+        let unconverted = (LanguageServer.unconverted(bound) as? BoundExpression)?.type ?? bound.type
+        if SymbolDisplay.type(unconverted) != shown || LanguageServer.takesItsTypeFromContext(chosen) {
+            guard let written = LanguageServer.writtenType(bound.type) else {
+                return none
+            }
+
+            annotation = ": " + written
+        }
+
+        let name = LanguageServer.freshName("value", member)
+        let lineStart = LanguageServer.lineStartOf(bytes, statement.span.start)
+        let indent = TextSpan(from: lineStart, to: statement.span.start).of(source)
+        return Refactoring(title: "Extract to a local", kind: "refactor.extract.variable", changes: [
+            TextChange(TextSpan(start: lineStart, length: 0), indent + "let " + name + annotation + " = " + chosen.span.of(source) + "\n"),
+            TextChange(chosen.span, name),
+        ])
+    }
+
+    /// The outermost expression whose text is exactly a span.
+    static fn expressionAt(_ root: SyntaxNode, _ span: TextSpan) -> SyntaxNode? {
+        var found: SyntaxNode? = none
+        var at = root.node(covering: span)
+        while let node = at, node.span == span {
+            if ExpressionSyntax.cast(node) != none {
+                found = node
+            }
+
+            at = node.parent
+        }
+
+        return found
+    }
+
+    /// An expression whose type the place it is in decides: a literal, an
+    /// implicit member, a closure, an array.
+    static fn takesItsTypeFromContext(_ node: SyntaxNode) -> Bool {
+        return LiteralExpressionSyntax.cast(node) != none || ImplicitMemberAccessExpressionSyntax.cast(node) != none || ClosureExpressionSyntax.cast(node) != none
+            || BraceClosureExpressionSyntax.cast(node) != none || ArrayExpressionSyntax.cast(node) != none
+    }
+
+    /// Whether an expression calls a function, or a subscript, or waits.
+    static fn callsAnything(_ node: SyntaxNode) -> Bool {
+        for each in node.descendantNodesAndSelf() {
+            if InvocationExpressionSyntax.cast(each) != none || ElementAccessExpressionSyntax.cast(each) != none {
+                return true
+            }
+
+            if let unary = PrefixUnaryExpressionSyntax.cast(each), unary.operatorToken.kind == SableKind.AwaitKeyword.raw {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The statement an expression is in and the node whose statements it
+    /// is one of, when the expression is evaluated exactly once each time
+    /// the statement is, before anything after it in the statement that
+    /// could tell; none if not.
+    static fn statementAround(_ expression: SyntaxNode, _ calls: Bool) -> (statement: SyntaxNode, container: SyntaxNode)? {
+        var child = expression
+        var at = expression.parent
+        while let node = at {
+            if node.isList {
+                if let owner = node.parent, StatementSyntax.cast(child) != none,
+                    BlockSyntax.cast(owner) != none || BraceClosureExpressionSyntax.cast(owner) != none || SwitchCaseSyntax.cast(owner) != none || MatchCaseBlockSyntax.cast(owner) != none {
+                    return (statement: child, container: owner)
+                }
+
+                at = node.parent
+                continue
+            }
+
+            if ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none || ElseClauseSyntax.cast(node) != none || MatchArmSyntax.cast(node) != none {
+                return none
+            }
+
+            if WhileStatementSyntax.cast(node) != none || RepeatStatementSyntax.cast(node) != none || PatternSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none {
+                return none
+            }
+
+            if let conditional = ConditionalExpressionSyntax.cast(node), conditional.condition.node != child {
+                return none
+            }
+
+            if let binary = BinaryExpressionSyntax.cast(node), binary.right.node == child {
+                let kind = binary.operatorToken.kind
+                if kind == SableKind.AmpersandAmpersandToken.raw || kind == SableKind.PipePipeToken.raw || kind == SableKind.QuestionQuestionToken.raw {
+                    return none
+                }
+            }
+
+            if let invocation = InvocationExpressionSyntax.cast(node), invocation.expression.node != child, LanguageServer.isOptionalChain(invocation.expression.node, invocation.questionToken) {
+                return none
+            }
+
+            if let access = ElementAccessExpressionSyntax.cast(node), access.expression.node != child, LanguageServer.isOptionalChain(access.expression.node, access.questionToken) {
+                return none
+            }
+
+            if let attempt = TryExpressionSyntax.cast(node) {
+                if attempt.expression.node != child || calls {
+                    return none
+                }
+            }
+
+            if let unary = PrefixUnaryExpressionSyntax.cast(node), unary.operatorToken.kind == SableKind.AwaitKeyword.raw, calls {
+                return none
+            }
+
+            if let statement = IfStatementSyntax.cast(node), statement.conditions.count > 0, statement.conditions[0].node != child {
+                return none
+            }
+
+            if let statement = GuardStatementSyntax.cast(node), statement.conditions.count > 0, statement.conditions[0].node != child {
+                return none
+            }
+
+            if let loop = ForStatementSyntax.cast(node), loop.sequence.node != child {
+                return none
+            }
+
+            child = node
+            at = node.parent
+        }
+
+        return none
+    }
+
+    /// Whether a call's callee goes through '?.' or the call is 'f?()':
+    /// its arguments are evaluated only when what is before is there.
+    static fn isOptionalChain(_ callee: SyntaxNode, _ question: SyntaxToken?) -> Bool {
+        if question != none {
+            return true
+        }
+
+        return callee.descendantTokens().contains(where: { $0.kind == SableKind.QuestionDotToken.raw || $0.kind == SableKind.QuestionToken.raw })
+    }
+
+    /// A name for a new declaration in a member, not one any of its names
+    /// already is: 'value', 'value2', 'value3'….
+    static fn freshName(_ base: String, _ scope: SyntaxNode) -> String {
+        var taken = Set<String>()
+        for token in scope.descendantTokens() {
+            if token.kind == SableKind.IdentifierToken.raw {
+                taken.insert(token.text)
+            }
+        }
+
+        var name = base
+        var suffix = 2
+        while taken.contains(name) {
+            name = base + "\(suffix)"
+            suffix += 1
+        }
+
+        return name
+    }
+
+    // -----------------------------------------------------------------------
+    // Inline a local
+
+    /// "Inline": a 'let' read once, its value written where it is read and
+    /// its declaration gone. Only where that evaluates the value as often
+    /// and, as far as anyone could tell, when it was: not into a loop or a
+    /// closure; and a value that calls anything or reads what can change
+    /// only into the statement right after, before any other call there.
+    static fn inlineLocal(_ model: SemanticModel, _ document: LspDocument, _ member: SyntaxNode, _ selection: TextSpan) -> Refactoring? {
+        let source = document.text
+        let bytes = source.utf8Bytes()
+        guard let statement = LanguageServer.localDeclarationAt(document, selection.start), statement.asyncKeyword == none, statement.usingKeyword == none,
+            statement.letOrVarKeyword.kind == SableKind.LetKeyword.raw, statement.declarator.typeAnnotation == none, let binding = BindingPatternSyntax.cast(statement.declarator.pattern.node),
+            let initializer = statement.declarator.initializer, let bound = model.getBoundNode(statement.node) as? BoundLocalDeclaration else {
+            return none
+        }
+
+        let value = initializer.value.node
+        for each in value.descendantNodesAndSelf() {
+            if TryExpressionSyntax.cast(each) != none {
+                return none
+            }
+
+            if let unary = PrefixUnaryExpressionSyntax.cast(each), unary.operatorToken.kind == SableKind.AwaitKeyword.raw {
+                return none
+            }
+        }
+
+        guard let owner = LanguageServer.statementOwner(statement.node), LanguageServer.startsLine(bytes, statement.node.span.start), LanguageServer.endsLine(bytes, statement.node.span.end) else {
+            return none
+        }
+
+        let local = bound.local
+        var uses: SyntaxToken[>..] = []
+        for token in member.descendantTokens() {
+            if token.kind != SableKind.IdentifierToken.raw || token.text != local.name || token.span.start == binding.identifier.span.start {
+                continue
+            }
+
+            if let named = model.getSymbolOfToken(token) as? LocalSymbol, named === local {
+                uses.append(token)
+            }
+        }
+
+        guard uses.count == 1, let use = uses.first, use.span.start > statement.node.span.end, let useNode = use.parent else {
+            return none
+        }
+
+        // From the use out to the statements the declaration is one of.
+        var child = useNode
+        var at = useNode.parent
+        var useStatement: SyntaxNode? = none
+        while let node = at {
+            if node.isList && node.parent == owner {
+                useStatement = child
+                break
+            }
+
+            if ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none || WhileStatementSyntax.cast(node) != none || RepeatStatementSyntax.cast(node) != none
+                || DeferStatementSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none {
+                return none
+            }
+
+            if let loop = ForStatementSyntax.cast(node), loop.sequence.node != child {
+                return none
+            }
+
+            if !node.isList {
+                child = node
+            }
+
+            at = node.parent
+        }
+
+        guard let reading = useStatement else {
+            return none
+        }
+
+        if !LanguageServer.isSteady(model, value) {
+            // Right after, and before any other call of that statement.
+            guard let next = LanguageServer.statementAfter(statement.node, owner), next == reading else {
+                return none
+            }
+
+            for each in reading.descendantNodesAndSelf() {
+                if (InvocationExpressionSyntax.cast(each) != none || ElementAccessExpressionSyntax.cast(each) != none) && each.span.end <= use.span.start {
+                    return none
+                }
+            }
+        }
+
+        var written = value.span.of(source)
+        if !LanguageServer.isPrimary(value) && !LanguageServer.isDelimited(useNode) {
+            written = "(" + written + ")"
+        }
+
+        let lineStart = LanguageServer.lineStartOf(bytes, statement.node.span.start)
+        let lineEnd = LanguageServer.lineEndOf(bytes, statement.node.span.end)
+        return Refactoring(title: "Inline '\(local.name)'", kind: "refactor.inline", changes: [
+            TextChange(TextSpan(from: lineStart, to: lineEnd < bytes.count ? lineEnd + 1 : lineEnd), ""),
+            TextChange(use.span, written),
+        ])
+    }
+
+    /// Whether a value is the same wherever it is evaluated in its member:
+    /// it calls nothing and reads only literals and 'let' locals and
+    /// parameters.
+    static fn isSteady(_ model: SemanticModel, _ value: SyntaxNode) -> Bool {
+        for each in value.descendantNodesAndSelf() {
+            if InvocationExpressionSyntax.cast(each) != none || ElementAccessExpressionSyntax.cast(each) != none || AssignmentExpressionSyntax.cast(each) != none
+                || ClosureExpressionSyntax.cast(each) != none || BraceClosureExpressionSyntax.cast(each) != none || PrefixUnaryExpressionSyntax.cast(each) != none
+                || SelfExpressionSyntax.cast(each) != none || MemberAccessExpressionSyntax.cast(each) != none || ImplicitMemberAccessExpressionSyntax.cast(each) != none {
+                return false
+            }
+        }
+
+        for token in value.descendantTokens() {
+            if token.kind != SableKind.IdentifierToken.raw {
+                continue
+            }
+
+            let named = model.getSymbolOfToken(token)
+            if let local = named as? LocalSymbol, !local.isMutable {
+                continue
+            }
+
+            if let parameter = named as? ParameterSymbol, parameter.modifier == .None {
+                continue
+            }
+
+            return false
+        }
+
+        return true
+    }
+
+    /// An expression that needs no parentheses wherever an expression goes.
+    static fn isPrimary(_ node: SyntaxNode) -> Bool {
+        return IdentifierNameSyntax.cast(node) != none || LiteralExpressionSyntax.cast(node) != none || InvocationExpressionSyntax.cast(node) != none
+            || MemberAccessExpressionSyntax.cast(node) != none || ElementAccessExpressionSyntax.cast(node) != none || ParenthesizedExpressionSyntax.cast(node) != none
+            || TupleExpressionSyntax.cast(node) != none || ArrayExpressionSyntax.cast(node) != none || SelfExpressionSyntax.cast(node) != none
+            || InterpolatedStringExpressionSyntax.cast(node) != none || ImplicitMemberAccessExpressionSyntax.cast(node) != none
+    }
+
+    /// Whether an expression stands where any expression could without
+    /// parentheses: an argument, a value, a statement's own expression.
+    static fn isDelimited(_ node: SyntaxNode) -> Bool {
+        guard let parent = node.parent else {
+            return false
+        }
+
+        if let assignment = AssignmentExpressionSyntax.cast(parent) {
+            return assignment.right.node == node
+        }
+
+        return parent.isList || ArgumentSyntax.cast(parent) != none || EqualsValueClauseSyntax.cast(parent) != none || ExpressionStatementSyntax.cast(parent) != none
+            || ReturnStatementSyntax.cast(parent) != none || ParenthesizedExpressionSyntax.cast(parent) != none || TupleElementSyntax.cast(parent) != none
+            || InterpolationSyntax.cast(parent) != none || ThrowStatementSyntax.cast(parent) != none || YieldStatementSyntax.cast(parent) != none
+    }
+
+    /// The node whose statements a statement is one of.
+    static fn statementOwner(_ statement: SyntaxNode) -> SyntaxNode? {
+        guard let list = statement.parent, list.isList else {
+            return none
+        }
+
+        return list.parent
+    }
+
+    /// The statement after another in the same list.
+    static fn statementAfter(_ statement: SyntaxNode, _ owner: SyntaxNode) -> SyntaxNode? {
+        guard let list = statement.parent else {
+            return none
+        }
+
+        var seen = false
+        for each in list.childNodes {
+            if seen {
+                return each
+            }
+
+            seen = each == statement
+        }
+
+        return none
+    }
+
+    // -----------------------------------------------------------------------
+    // Extract a function
+
+    /// "Extract to a function": whole statements of one block, moved into a
+    /// function after the member they are in (a method of the same type,
+    /// static or mutating as the member is) and a call in their place. What
+    /// they read from before becomes a parameter, 'inout' where they change
+    /// it; what they declare and the member reads after comes back as the
+    /// result. Not out of a generic function or a closure, nor statements
+    /// that return, break or continue out of the selection, yield, defer,
+    /// or declare a type or function.
+    static fn extractFunction(_ model: SemanticModel, _ document: LspDocument, _ member: SyntaxNode, _ selection: TextSpan) -> Refactoring? {
+        let source = document.text
+        let bytes = source.utf8Bytes()
+        let wanted = LanguageServer.trimmedSpan(bytes, selection)
+        guard !wanted.isEmpty, let function = FunctionDeclarationSyntax.cast(member), function.typeParameters == none, function.body != none else {
+            return none
+        }
+
+        guard let (first, last) = LanguageServer.statementsIn(document.file.root, member, wanted) else {
+            return none
+        }
+
+        if !LanguageServer.startsLine(bytes, first.span.start) || !LanguageServer.endsLine(bytes, last.span.end) {
+            return none
+        }
+
+        // What leaves the selection other than by its end.
+        guard let firstStatement = StatementSyntax.cast(first), let lastStatement = StatementSyntax.cast(last) else {
+            return none
+        }
+
+        let control = model.analyzeControlFlow(firstStatement, lastStatement)
+        if !control.succeeded || !control.returnStatements.isEmpty || !control.exitPoints.isEmpty {
+            return none
+        }
+
+        let selected = TextSpan(from: first.span.start, to: last.span.end)
+        var throwing = false
+        var waiting = false
+        var top = first
+        var statements: SyntaxNode[>..] = []
+        if let list = first.parent {
+            for each in list.childNodes {
+                if each.span.start >= selected.start && each.span.end <= selected.end {
+                    statements.append(each)
+                }
+            }
+        }
+
+        for each in statements {
+            if DeclarationStatementSyntax.cast(each) != none || DeferStatementSyntax.cast(each) != none {
+                return none
+            }
+
+            for node in each.descendantNodesAndSelf() {
+                if YieldStatementSyntax.cast(node) != none || FallthroughStatementSyntax.cast(node) != none {
+                    return none
+                }
+
+                if let attempt = TryExpressionSyntax.cast(node), attempt.questionOrBangToken == none, attempt.catchKeyword == none, !LanguageServer.isCaught(node, each) {
+                    throwing = true
+                }
+
+                if let loop = ForStatementSyntax.cast(node) {
+                    if loop.tryKeyword != none && !LanguageServer.isCaught(node, each) {
+                        throwing = true
+                    }
+
+                    if loop.awaitKeyword != none && !LanguageServer.inClosure(node, each) {
+                        waiting = true
+                    }
+                }
+
+                if let unary = PrefixUnaryExpressionSyntax.cast(node), unary.operatorToken.kind == SableKind.AwaitKeyword.raw, !LanguageServer.inClosure(node, each) {
+                    waiting = true
+                }
+
+                if let declaration = LocalDeclarationStatementSyntax.cast(node), declaration.asyncKeyword != none {
+                    return none
+                }
+            }
+
+            top = each
+        }
+
+        let flow = model.analyzeDataFlow(firstStatement, lastStatement)
+        if !flow.succeeded {
+            return none
+        }
+
+        let declaredInside = { (symbol: Symbol) -> Bool in
+            flow.variablesDeclared.contains(where: { $0 === symbol })
+        }
+
+        // Where each name is first written in the selection, for the order
+        // of the parameters and results.
+        var firstUse: (symbol: Symbol, offset: Int)[>..] = []
+        var usedAfter: Symbol[>..] = []
+        for token in member.descendantTokens() {
+            if token.kind != SableKind.IdentifierToken.raw || token.span.start < selected.start {
+                continue
+            }
+
+            guard let named = model.getSymbolOfToken(token) else {
+                continue
+            }
+
+            if token.span.start < selected.end {
+                if !firstUse.contains(where: { $0.symbol === named }) {
+                    firstUse.append((symbol: named, offset: token.span.start))
+                }
+            } else if declaredInside(named) && !usedAfter.contains(where: { $0 === named }) {
+                usedAfter.append(named)
+            }
+        }
+
+        let orderOf = { (symbol: Symbol) -> Int in
+            firstUse.first(where: { $0.symbol === symbol })?.offset ?? Int.max
+        }
+
+        // The parameters: what flows in, and what is changed and was
+        // declared before.
+        var parameters: (symbol: Symbol, isInOut: Bool)[>..] = []
+        for symbol in flow.dataFlowsIn {
+            if symbol.name == "self" || declaredInside(symbol) || parameters.contains(where: { $0.symbol === symbol }) {
+                continue
+            }
+
+            parameters.append((symbol: symbol, isInOut: false))
+        }
+
+        for symbol in flow.writtenInside {
+            if declaredInside(symbol) || symbol.name == "self" {
+                continue
+            }
+
+            if let local = symbol as? LocalSymbol {
+                if !local.isMutable {
+                    return none
+                }
+            } else if let parameter = symbol as? ParameterSymbol {
+                if parameter.modifier != .InOut {
+                    return none
+                }
+            } else {
+                continue
+            }
+
+            // A closure that keeps a name it changes keeps the name, not a
+            // copy of it.
+            if flow.captured.contains(where: { $0 === symbol }) {
+                return none
+            }
+
+            if let at = parameters.firstIndex(where: { $0.symbol === symbol }) {
+                parameters[at] = (symbol: symbol, isInOut: true)
+            } else {
+                parameters.append((symbol: symbol, isInOut: true))
+            }
+        }
+
+        parameters.sort(by: { orderOf($0.symbol) < orderOf($1.symbol) })
+        usedAfter.sort(by: { orderOf($0) < orderOf($1) })
+
+        var declared: String[>..] = []
+        var arguments: String[>..] = []
+        for parameter in parameters {
+            guard let type = LanguageServer.typeOf(parameter.symbol) else {
+                return none
+            }
+
+            declared.append("_ \(parameter.symbol.name): " + (parameter.isInOut ? "inout " : "") + type)
+            arguments.append((parameter.isInOut ? "&" : "") + parameter.symbol.name)
+        }
+
+        var resultTypes: String[>..] = []
+        var resultNames: String[>..] = []
+        var mutable = false
+        for symbol in usedAfter {
+            guard let local = symbol as? LocalSymbol, let type = LanguageServer.typeOf(symbol) else {
+                return none
+            }
+
+            resultTypes.append(type)
+            resultNames.append(local.name)
+            mutable = mutable || local.isMutable
+        }
+
+        if !resultNames.isEmpty && !control.endPointIsReachable {
+            return none
+        }
+
+        // The function, after the member, indented as it is.
+        var modifiers = ""
+        for modifier in function.modifiers {
+            if modifier.kind == SableKind.StaticKeyword.raw || modifier.kind == SableKind.ClassKeyword.raw || modifier.kind == SableKind.MutatingKeyword.raw {
+                modifiers = modifiers + modifier.text + " "
+            }
+        }
+
+        let name = LanguageServer.freshName("extracted", document.file.root)
+        let memberLine = LanguageServer.lineStartOf(bytes, member.span.start)
+        let memberIndent = TextSpan(from: memberLine, to: LanguageServer.firstSolid(bytes, memberLine)).of(source)
+        var signature = memberIndent + modifiers + "fn " + name + "(" + declared.joined(separator: ", ") + ")"
+        if waiting {
+            signature = signature + " async"
+        }
+
+        if throwing {
+            signature = signature + " " + (function.throwsSpec.map { $0.node.span.of(source) } ?? "throws")
+        }
+
+        if resultTypes.count == 1 {
+            signature = signature + " -> " + resultTypes[0]
+        } else if resultTypes.count > 1 {
+            signature = signature + " -> (" + resultTypes.joined(separator: ", ") + ")"
+        }
+
+        let selectedStart = LanguageServer.lineStartOf(bytes, first.span.start)
+        let selectedEnd = LanguageServer.lineEndOf(bytes, top.span.end)
+        let indent = TextSpan(from: selectedStart, to: first.span.start).of(source)
+        let body = TextBuilder()
+        body.append(signature + " {\n")
+        for text in TextSpan(from: selectedStart, to: selectedEnd).of(source).split("\n") {
+            if text.trimmed().isEmpty {
+                body.append("\n")
+            } else if text.hasPrefix(indent) {
+                body.append(memberIndent + "    " + TextSpan(from: indent.utf8Count, to: text.utf8Count).of(text) + "\n")
+            } else {
+                body.append(memberIndent + "    " + text.trimmedStart() + "\n")
+            }
+        }
+
+        if resultNames.count == 1 {
+            body.append(memberIndent + "    return " + resultNames[0] + "\n")
+        } else if resultNames.count > 1 {
+            body.append(memberIndent + "    return (" + resultNames.joined(separator: ", ") + ")\n")
+        }
+
+        body.append(memberIndent + "}")
+
+        var call = name + "(" + arguments.joined(separator: ", ") + ")"
+        if waiting {
+            call = "await " + call
+        }
+
+        if throwing {
+            call = "try " + call
+        }
+
+        let keyword = mutable ? "var " : "let "
+        if resultNames.count == 1 {
+            call = keyword + resultNames[0] + " = " + call
+        } else if resultNames.count > 1 {
+            call = keyword + "(" + resultNames.joined(separator: ", ") + ") = " + call
+        }
+
+        return Refactoring(title: "Extract to a function", kind: "refactor.extract.function", changes: [
+            TextChange(TextSpan(from: selectedStart, to: selectedEnd), indent + call),
+            TextChange(TextSpan(start: member.span.end, length: 0), "\n\n" + body.build()),
+        ])
+    }
+
+    /// The first and last of the statements of one block a selection covers
+    /// exactly, in a member and in no closure of it.
+    static fn statementsIn(_ root: SyntaxNode, _ member: SyntaxNode, _ wanted: TextSpan) -> (first: SyntaxNode, last: SyntaxNode)? {
+        var at = root.node(covering: wanted)
+        while let node = at, node != member {
+            if ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none {
+                return none
+            }
+
+            if let block = BlockSyntax.cast(node), let list = block.statements.node {
+                var first: SyntaxNode? = none
+                var last: SyntaxNode? = none
+                for each in list.childNodes {
+                    if each.span.end > wanted.start && each.span.start < wanted.end {
+                        if first == none {
+                            first = each
+                        }
+
+                        last = each
+                    }
+                }
+
+                guard let from = first, let to = last, from.span.start == wanted.start, to.span.end == wanted.end else {
+                    return none
+                }
+
+                // And no closure or local function between the block and the
+                // member.
+                var up = block.node.parent
+                while let outer = up, outer != member {
+                    if ClosureExpressionSyntax.cast(outer) != none || BraceClosureExpressionSyntax.cast(outer) != none || DeclarationSyntax.cast(outer) != none {
+                        return none
+                    }
+
+                    up = outer.parent
+                }
+
+                return (first: from, last: to)
+            }
+
+            at = node.parent
+        }
+
+        return none
+    }
+
+    /// Whether a node in a statement is inside a closure of it, or a 'do'
+    /// with a 'catch' of it: whether a 'try' there throws out of it.
+    static fn isCaught(_ node: SyntaxNode, _ statement: SyntaxNode) -> Bool {
+        var at = node.parent
+        while let outer = at, outer != statement.parent {
+            if ClosureExpressionSyntax.cast(outer) != none || BraceClosureExpressionSyntax.cast(outer) != none {
+                return true
+            }
+
+            if let attempt = DoStatementSyntax.cast(outer), !attempt.catches.isEmpty {
+                return true
+            }
+
+            at = outer.parent
+        }
+
+        return false
+    }
+
+    /// Whether a node in a statement is inside a closure of it.
+    static fn inClosure(_ node: SyntaxNode, _ statement: SyntaxNode) -> Bool {
+        var at = node.parent
+        while let outer = at, outer != statement.parent {
+            if ClosureExpressionSyntax.cast(outer) != none || BraceClosureExpressionSyntax.cast(outer) != none {
+                return true
+            }
+
+            at = outer.parent
+        }
+
+        return false
+    }
+
+    /// The type of a local or parameter, as it can be written.
+    static fn typeOf(_ symbol: Symbol) -> String? {
+        if let local = symbol as? LocalSymbol {
+            return LanguageServer.writtenType(local.type)
+        }
+
+        if let parameter = symbol as? ParameterSymbol {
+            return LanguageServer.writtenType(parameter.type)
+        }
+
+        return none
+    }
+
+    // -----------------------------------------------------------------------
+    // Lines
+
+    static fn lineStartOf(_ bytes: U8[>..], _ offset: Int) -> Int {
+        var at = offset
+        while at > 0 && bytes[at - 1] != 0x0A {
+            at -= 1
+        }
+
+        return at
+    }
+
+    /// Where the line an offset is on ends: at its line feed, or the text's end.
+    static fn lineEndOf(_ bytes: U8[>..], _ offset: Int) -> Int {
+        var at = offset
+        while at < bytes.count && bytes[at] != 0x0A {
+            at += 1
+        }
+
+        return at
+    }
+
+    /// The first byte of a line that is not a space or a tab.
+    static fn firstSolid(_ bytes: U8[>..], _ lineStart: Int) -> Int {
+        var at = lineStart
+        while at < bytes.count && (bytes[at] == 0x20 || bytes[at] == 0x09) {
+            at += 1
+        }
+
+        return at
+    }
+
+    /// Whether only spaces and tabs are before an offset on its line.
+    static fn startsLine(_ bytes: U8[>..], _ offset: Int) -> Bool {
+        return LanguageServer.firstSolid(bytes, LanguageServer.lineStartOf(bytes, offset)) == offset
+    }
+
+    /// Whether only spaces and tabs are after an offset on its line.
+    static fn endsLine(_ bytes: U8[>..], _ offset: Int) -> Bool {
+        return LanguageServer.isBlank(bytes, offset, LanguageServer.lineEndOf(bytes, offset))
+    }
+
+    /// Whether the bytes between two offsets are all white space.
+    static fn isBlank(_ bytes: U8[>..], _ start: Int, _ end: Int) -> Bool {
+        var at = start
+        while at < end {
+            let byte = bytes[at]
+            if byte != 0x20 && byte != 0x09 && byte != 0x0A && byte != 0x0D {
+                return false
+            }
+
+            at += 1
+        }
+
+        return true
+    }
+
+    /// A selection without the white space at its ends.
+    static fn trimmedSpan(_ bytes: U8[>..], _ span: TextSpan) -> TextSpan {
+        var start = span.start
+        var end = span.end.min(other: bytes.count)
+        while start < end && LanguageServer.isBlank(bytes, start, start + 1) {
+            start += 1
+        }
+
+        while end > start && LanguageServer.isBlank(bytes, end - 1, end) {
+            end -= 1
+        }
+
+        return TextSpan(from: start, to: end)
+    }
+}

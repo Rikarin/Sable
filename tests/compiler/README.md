@@ -318,6 +318,8 @@ a comment):
 "`) |
 | `signal <name> <SIG>` | a signal sent to it: `HUP`, `INT`, `QUIT`, `KILL`, `USR1`, `USR2` or `TERM` (below, for Windows) |
 | `wait <name> <regex>` | waits for a line of its output (standard output, then standard error) that the regular expression matches, then shows that line, which no later `wait` or `end` shows again; the lines it passed over stay for them. A named group (`(?P<url>http://\S+)`) is shown as `{url}`, and `{url}` in the following lines is its text. It waits 60 seconds at most, within the case's `timeout:`, and the case fails with the output so far if the line does not come |
+| `wait <name> file <path>` | waits for a file to be there, for a program that prints nothing when it is ready (an entry of the REPL that writes it, then runs on); looked for a tenth of a second apart, 60 seconds at most, and the case fails if the program ends first |
+| `until <regex> -- sable\|$ ... [\| <view>]` | a command run again, a tenth of a second apart and 300 times at most, until the regular expression matches in its output (standard output, then error; `^` and `$` match at each line, `(?s)` lets `.` cross lines): for what another process does in its own time (a running program's tasks reaching their awaits); then shown as a command is |
 | `end <name>` | its standard input closed, then waits for it to end and shows what it printed that no `wait` took, through the start's view, and its exit status |
 | `kill <name>` | it ends at once (its process tree, on Windows); nothing is shown |
 
@@ -329,7 +331,9 @@ line. A path of `write` with a space in it is quoted (`write "My Lib/x" ""`). A 
 `//--- <the step's line>`, then its output through its view, then its
 standard error and exit status as a case's are written. The commands share
 the case's `timeout:`. A case of `steps` has no `run:`, `agree:`, `check:`,
-`batch:`, `stdin` or `files:`. What a `wait` named is written as `{name}`
+`batch:`, `stdin` or `files:`. With `source: <case>`, its text is its
+own script, run on that case's files (without that case's script, if it
+is one): other steps on a scenario written once. What a `wait` named is written as `{name}`
 wherever the output says it (a port the system chose, a token): it is the
 run's own.
 

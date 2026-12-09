@@ -185,6 +185,11 @@ def read_test(test):
             other = by_name.get(case.directives["source"])
             if other is None or other is case or "source" in other.directives:
                 raise BadTest(f"{case.name}: 'source:' names no earlier case of its own text")
+            if "steps" in case.directives and not case.directives["steps"].strip():
+                # Steps of its own (its text) on the earlier case's files, without its script.
+                script = "steps" in other.directives and not other.directives["steps"].strip()
+                case.files = case.files[:1] + (other.files[1:] if script else other.files)
+                continue
             if any(line.strip() and not line.lstrip().startswith("//") for _, text in case.files for line in text.split("\n")):
                 raise BadTest(f"{case.name}: a case with 'source:' has no text of its own, but comments")
             case.files = [(f"{case.name}.sb", other.files[0][1])] + other.files[1:]
@@ -640,19 +645,42 @@ def run_steps(case, sable, directory):
                 listed, view = (rest[:bar], rest[bar + 3:].strip()) if bar >= 0 else (rest, "stdout")
                 out.append(f"//--- {text}\n")
                 out.append(shown(case, view, files_shown(case, word, shlex.split(listed), (here, directory)), "", 0, (here, directory)))
-            elif word in ("sable", "$"):
+            elif word in ("sable", "$", "until"):
+                ready = None
+                if word == "until":
+                    # 'until <regex> -- <command>': the command run again, a
+                    # bounded number of times, until its output (standard
+                    # output, then error) has a match; for what another
+                    # process does in its own time.
+                    expression, dashes, rest = rest.partition(" -- ")
+                    word, _, rest = rest.strip().partition(" ")
+                    if not dashes or word not in ("sable", "$"):
+                        raise BadTest(f"{case.name}: 'until <regex> -- sable ...' or 'until <regex> -- $ ...', not '{text}'")
+                    try:
+                        ready = re.compile(substitute(expression.strip()), re.MULTILINE)
+                    except re.error as e:
+                        raise BadTest(f"{case.name}: '{text}': {e}")
                 command, view = command_and_view(rest)
                 program = program_of(word, command)
-                left = deadline - time.monotonic()
-                try:
-                    completed = subprocess.run(program, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                               timeout=max(left, 1))
-                except subprocess.TimeoutExpired:
-                    return Result(case, failure=f"timed out after {timeout:g}s in '{text}'")
-                except OSError as e:
-                    return Result(case, failure=f"'{text}': {e}")
-                stdout = cleaned(completed.stdout.decode("utf-8", errors="replace"), directory)
-                stderr = cleaned(completed.stderr.decode("utf-8", errors="replace"), directory)
+                tries = 0
+                while True:
+                    left = deadline - time.monotonic()
+                    try:
+                        completed = subprocess.run(program, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                                   timeout=max(left, 1))
+                    except subprocess.TimeoutExpired:
+                        return Result(case, failure=f"timed out after {timeout:g}s in '{text}'")
+                    except OSError as e:
+                        return Result(case, failure=f"'{text}': {e}")
+                    stdout = cleaned(completed.stdout.decode("utf-8", errors="replace"), directory)
+                    stderr = cleaned(completed.stderr.decode("utf-8", errors="replace"), directory)
+                    tries += 1
+                    if ready is None or ready.search(stdout + stderr):
+                        break
+                    if tries >= UNTIL_TRIES or time.monotonic() > deadline:
+                        out.append(f"//--- {text}\n")
+                        return Result(case, failure=f"'{text}': no line matched after {tries} tries; the last said:\n{stdout}{stderr}", actual=said())
+                    time.sleep(UNTIL_PAUSE)
                 out.append(f"//--- {text}\n")
                 if view == "-":
                     if completed.returncode != 0:
@@ -683,6 +711,20 @@ def run_steps(case, sable, directory):
                 problem = program.signal(signal_name)
                 if problem:
                     return Result(case, failure=f"'{text}': {problem}")
+            elif word == "wait" and named(rest)[1].startswith("file "):
+                # A file the program writes, for one that prints nothing
+                # when it is ready: looked for until it is there, bounded.
+                program, more = named(rest)
+                place = here(more[5:].strip())
+                out.append(f"//--- {text}\n")
+                until = min(deadline, time.monotonic() + BACKGROUND_PATIENCE)
+                while not os.path.exists(place):
+                    if program.process.poll() is not None:
+                        return Result(case, failure=f"'{text}': it ended, and the file is not there; it wrote:\n{program.left()}", actual=said())
+                    if time.monotonic() > until:
+                        return Result(case, failure=f"'{text}': the file was not there within {BACKGROUND_PATIENCE}s", actual=said())
+                    time.sleep(UNTIL_PAUSE)
+                out.append(f"{more[5:].strip()} is there\n")
             elif word == "wait":
                 program, expression = named(rest)
                 try:
@@ -728,6 +770,8 @@ def run_steps(case, sable, directory):
 
 
 BACKGROUND_PATIENCE = 60  # seconds a 'wait' waits for its line
+UNTIL_TRIES = 300  # times 'until' runs its command at most
+UNTIL_PAUSE = 0.1  # seconds between them, and between looks for a file
 SIGNALS = ("HUP", "INT", "QUIT", "KILL", "USR1", "USR2", "TERM")
 # What a console can be told on Windows: Ctrl+C an interrupt, Ctrl+Break the
 # runtime's quit (runtime/platform_process_win32.c).

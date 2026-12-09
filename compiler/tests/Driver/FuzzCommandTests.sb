@@ -1,0 +1,195 @@
+module Main
+
+// 'sable fuzz' (Driver/FuzzCommand.sb, CodeGen/FuzzBuild.sb): where a
+// target's inputs are kept, what libFuzzer and clang are asked for, the
+// harness a fuzz build is, how failures are told apart, and what is said
+// where clang has no libFuzzer. The items of v0.9.3's
+// tests/Sable.CodeGen.Tests/FuzzCommandTests.cs that #690 lists. The port's
+// FuzzLayout has no Fuzzer or ReplayProgram (the builds' paths are
+// FuzzCommand's own, 'build/fuzzer' and 'build/replay'), so those two lines
+// of WhereInputsAreKept are struck; no fuzzer is run here, and of
+// WithoutLibFuzzerItSaysSo only the message is (the C# ran 'sable fuzz'
+// where clang had no libFuzzer). Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Testing
+
+let fuzzTargets = """
+    module Bytes
+
+    union Bad: Error { Odd }
+
+    @fuzz
+    fn findsFuzz(_ data: U8[:]) {
+        if data.count > 2 && data[0] == 70 && data[1] == 85 && data[2] == 90 {
+            fatalError("found it")
+        }
+    }
+
+    @fuzz
+    fn throwsOnOne(_ data: U8[:]) throws(Bad) {
+        if data.count == 1 {
+            throw .Odd
+        }
+    }
+
+    @main
+    fn main() {
+    }
+    """
+
+/// The names of the files at 'paths'.
+fn fileNames(_ paths: String[>..]) -> String[>..] => paths.map { Path.fileName($0) }
+
+/// Each target's inputs under 'target/fuzz/<Module.function>/'.
+@test
+fn whereInputsAreKept() throws {
+    let target = Path.join("pkg", "target")
+    let layout = FuzzLayout.of(target, "M.parses")
+    let directory = Path.join(Path.join(target, "fuzz"), "M.parses")
+    expect(layout.corpus == Path.join(directory, "corpus"), layout.corpus)
+    expect(layout.crashes == Path.join(directory, "crashes"), layout.crashes)
+    expect(layout.summary == Path.join(directory, "summary.txt"), layout.summary)
+
+    // What is replayed: the failures, not their minimised copies or notes,
+    // then the corpus.
+    try withTemporaryDirectory({ root in
+        let kept = FuzzLayout.of(root, "M.parses")
+        try Directory.create(kept.crashes, recursive: true)
+        try Directory.create(kept.corpus, recursive: true)
+        for name in ["crash-b", "crash-a", "crash-a.min", "crash-a.txt", "timeout-c"] {
+            try File.write(Path.join(kept.crashes, name), "x")
+        }
+
+        try File.write(Path.join(kept.corpus, "0123"), "y")
+        expect(fileNames(kept.savedCrashes()) == ["crash-a", "crash-b", "timeout-c"], "\(kept.savedCrashes())")
+        expect(fileNames(kept.savedCorpus()) == ["0123"], "\(kept.savedCorpus())")
+        expect(FuzzLayout.of(root, "M.other").savedCrashes().isEmpty)
+    })
+}
+
+/// libFuzzer writes what it keeps to the first directory it is given, the
+/// corpus; the package's seeds come after; failures go to 'crashes/'; fork
+/// mode keeps going past one; and what the user passed comes last.
+@test
+fn whatLibFuzzerIsAskedFor() {
+    let layout = FuzzLayout.of("t", "M.f")
+    let arguments = FuzzCommand.engineArguments(layout, ["seeds"], 90 * 60 * 1000, 4, ["-max_len=64"])
+    expect(arguments[0] == layout.corpus)
+    expect(arguments[1] == "seeds")
+    #if os(windows)
+    expect(arguments.contains("-artifact_prefix=\(layout.crashes)\\"), "\(arguments)")
+    #else
+    expect(arguments.contains("-artifact_prefix=\(layout.crashes)/"), "\(arguments)")
+    #endif
+    for wanted in ["-fork=4", "-ignore_crashes=1", "-ignore_timeouts=1", "-max_total_time=5400", "-timeout=20"] {
+        expect(arguments.contains(wanted), "\(wanted) is not in \(arguments)")
+    }
+
+    expect(arguments[arguments.count - 1] == "-max_len=64")
+
+    // Until stopped, with the user's own time limit for an input.
+    let untimed = FuzzCommand.engineArguments(layout, [], none, 1, ["-timeout=3"])
+    expect(!untimed.contains(where: { $0.hasPrefix("-max_total_time") }), "\(untimed)")
+    expect(untimed.filter({ $0.hasPrefix("-timeout=") }) == ["-timeout=3"], "\(untimed)")
+    expect(untimed.contains("-fork=1"))
+
+    // So many runs: one process, which stops at the first failure.
+    let runs = FuzzCommand.engineArguments(layout, [], none, 4, [], runs: 5000, dictionary: "t.dict")
+    expect(runs.contains("-runs=5000"))
+    expect(runs.contains("-dict=t.dict"))
+    expect(!runs.contains(where: { $0.hasPrefix("-fork") || $0.hasPrefix("-ignore") }), "\(runs)")
+
+    let minimise: String[>..] = ["-minimize_crash=1", "-max_total_time=60", "-timeout=20", "-exact_artifact_path=c.min", "c"]
+    expect(FuzzCommand.minimiseArguments("c", 60) == minimise, "\(FuzzCommand.minimiseArguments("c", 60))")
+}
+
+/// The fuzzer has libFuzzer and both sanitizers; the replay build, the
+/// sanitizers and a main of its own.
+@test
+fn whatClangIsAskedFor() {
+    let fuzzer = FuzzBuild.flags(.LibFuzzer)
+    expect(fuzzer.contains("-fsanitize=fuzzer,address,undefined"))
+    expect(fuzzer.contains("-fno-sanitize-recover=all"))
+    expect(fuzzer.contains("-fno-omit-frame-pointer"))
+    expect(!fuzzer.contains("-DSABLE_FUZZ_REPLAY"))
+
+    let replay = FuzzBuild.flags(.Replay)
+    expect(replay.contains("-fsanitize=address,undefined"))
+    expect(replay.contains("-DSABLE_FUZZ_REPLAY"))
+    expect(FuzzBuild.flags(.LibFuzzer, mutates: true).contains("-DSABLE_FUZZ_MUTATOR"))
+    expect(!fuzzer.contains("-DSABLE_FUZZ_MUTATOR"))
+
+    // The program's own code is checked by ASan too: every function asks
+    // for it.
+    let ir = NativeBuild.forTarget("define i64 @\"M.f\"(i64 %a) nounwind {\n}\n", NativeTarget.host, extraAttributes: FuzzBuild.programAttributes)
+    expect(ir.contains("define i64 @\"M.f\"(i64 %a) #9000 nounwind {"), ir)
+    let attributes = ir.split("\n").first(where: { $0.hasPrefix("attributes #9000 = { ") }) ?? ""
+    expect(attributes.hasSuffix("sanitize_address optforfuzzing }"), ir)
+    expect(!replay.contains(where: { $0.contains("fuzzer") }), "\(replay)")
+
+    let arguments = FuzzBuild.arguments("h.ll", "rt.c", "fuzz.c", "out", .LibFuzzer, NativeTarget.host, link: ["-lz"])
+    let output = require(arguments.firstIndex(of: "-o"), "no -o")
+    let around: String[>..] = ["h.ll", "rt.c", "fuzz.c", "-o", "out"]
+    var found: String[>..] = []
+    for i in (output - 3)..<(output + 2) {
+        found.append(arguments[i])
+    }
+
+    expect(found == around, "\(arguments)")
+    expect(arguments[arguments.count - 1] == "-lz")
+    expect(FuzzBuild.shim.contains("LLVMFuzzerTestOneInput"))
+    expect(FuzzBuild.shim.contains("getenv(\"SABLE_FUZZ_TARGET\")"))
+}
+
+/// A fuzz build is a library: no entry point, the program's own '@main'
+/// left alone, and what C calls exported.
+@test
+fn theHarnessIsALibraryCCalls() {
+    let host = NativeTarget.host
+    let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set<String>(["DEBUG"]))
+    let result = TestHarness.compile([SourceFile("test.sb", ParsedFile.parse(fuzzTargets, options))], kind: .Fuzz)
+    require(result.succeeded, result.errors.joined(separator: "\n"))
+    let silModule = require(result.silModule)
+    expect(silModule.isLibrary)
+    expect(silModule.entryPoint == none)
+    var exported: String[>..] = []
+    for (_, name) in silModule.exports {
+        exported.append(name)
+    }
+
+    exported.sort()
+    expect(exported == ["sable_harness_fuzz_begin", "sable_harness_fuzz_push", "sable_harness_fuzz_run"], "\(exported)")
+    let llvmIr = result.llvmIr ?? ""
+    expect(llvmIr.contains("@\"sable_harness_fuzz_run\""))
+    expect(!llvmIr.contains("define i32 @main("))
+}
+
+@test
+fn failuresAreToldApartByWhatTheySay() {
+    expect(FuzzCommand.signature("fatal error: found it\n  at t.sb:8:9\n  at Bytes.findsFuzz\n") == "fatal error: found it at t.sb:8:9")
+    expect(FuzzCommand.signature("==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1\n    #0 0x2 in f\nSUMMARY: AddressSanitizer: heap-buffer-overflow strings.c:41 in sable_string_slice\n")
+        == "SUMMARY: AddressSanitizer: heap-buffer-overflow strings.c:41 in sable_string_slice")
+    expect(FuzzCommand.signature("arrays.c:12:7: runtime error: shift exponent 64 is too large for 64-bit type 'uint64_t'\n")
+        == "runtime error: shift exponent 64 is too large for 64-bit type 'uint64_t'")
+    expect(FuzzCommand.signature("ALARM: working on the last Unit for 20 seconds\n==9== ERROR: libFuzzer: timeout after 20 seconds\n") == "ERROR: libFuzzer: timeout after 20 seconds")
+    expect(FuzzCommand.signature("\nsomething else\nand more") == "something else")
+}
+
+/// Where clang has no libFuzzer runtime (Apple's), fuzzing says so, and
+/// how to get one; the replay still runs.
+@test
+fn withoutLibFuzzerItSaysSo() {
+    let apple = FuzzBuild.missingLibFuzzer("clang", (major: 17, apple: true), .MacOS)
+    expect(apple.contains("'clang' is Apple's clang 17, which has no libFuzzer runtime"), apple)
+    expect(apple.contains("brew install llvm"), apple)
+    expect(apple.contains("sable fuzz --replay"), apple)
+    expect(FuzzBuild.missingLibFuzzer("clang", (major: 18, apple: false), .Linux).contains("libclang-rt"))
+}

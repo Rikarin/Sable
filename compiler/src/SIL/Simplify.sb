@@ -10,6 +10,14 @@ module Compiler.SIL
 // C# replaces in a list of a dictionary's, which is the list itself, is
 // replaced here in the copy the loop holds; the C# starts again after
 // any such change, so the dictionary's own copy is never read again.
+//
+// Cheaper than the C#, with the same result (#703): the loop stops once
+// every rewrite in a row has found nothing, not at the end of a round;
+// merged blocks, folded constants and fields replace their uses in one
+// walk after the rest; dead code goes by counting uses down, not by
+// sweeping again; what common subexpressions compute is a ComputedKey,
+// not text; and dominance is asked of the dominator tree, not of a set
+// of each block's dominators.
 
 import Sable.Collections
 
@@ -51,24 +59,41 @@ public final class Simplify: SilPass {
             return
         }
 
-        var changed = true
-        while changed {
-            changed = Simplify.foldConstants(function)
-            changed = Simplify.foldExtracts(function) || changed
-            changed = Simplify.foldBranches(function) || changed
-            changed = Simplify.removeDecidedChecks(function) || changed
-            let before = function.blocks.count
-            function.removeUnreachableBlocks()
-            changed = changed || function.blocks.count != before
-            changed = Simplify.mergeBlocks(function) || changed
-            changed = Simplify.skipForwardingBlocks(function) || changed
-            changed = Simplify.removeDead(function) || changed
-            changed = Simplify.simplifyArguments(function) || changed
-            changed = Simplify.eliminateCommonSubexpressions(function) || changed
-            changed = Simplify.reuseThroughArguments(function) || changed
-            changed = Simplify.directCalls(function) || changed
-            changed = Simplify.directWitnesses(function) || changed
-            changed = Simplify.foldBoxProjections(function) || changed
+        // The rewrites in turn, round and round, until each has found
+        // nothing to do in the function as it now is: one that found
+        // nothing, with nothing changed since, finds nothing again.
+        var quiet = 0
+        var step = 0
+        while quiet < Simplify.steps {
+            quiet = Simplify.step(step, function) ? 0 : quiet + 1
+            step = step + 1 == Simplify.steps ? 0 : step + 1
+        }
+    }
+
+    /// How many rewrites 'step' takes turns at.
+    static var steps: Int => 14
+
+    /// One of the rewrites, by its turn; whether it changed the function.
+    static fn step(_ turn: Int, _ function: SilFunction) -> Bool {
+        match turn {
+            case 0 => return Simplify.foldConstants(function)
+            case 1 => return Simplify.foldExtracts(function)
+            case 2 => return Simplify.foldBranches(function)
+            case 3 => return Simplify.removeDecidedChecks(function)
+            case 4 => {
+                let before = function.blocks.count
+                function.removeUnreachableBlocks()
+                return function.blocks.count != before
+            }
+            case 5  => return Simplify.mergeBlocks(function)
+            case 6  => return Simplify.skipForwardingBlocks(function)
+            case 7  => return Simplify.removeDead(function)
+            case 8  => return Simplify.simplifyArguments(function)
+            case 9  => return Simplify.eliminateCommonSubexpressions(function)
+            case 10 => return Simplify.reuseThroughArguments(function)
+            case 11 => return Simplify.directCalls(function)
+            case 12 => return Simplify.directWitnesses(function)
+            default => return Simplify.foldBoxProjections(function)
         }
     }
 
@@ -343,22 +368,30 @@ public final class Simplify: SilPass {
 
     // ---- Constants ----------------------------------------------------------
 
+    /// A builtin of literals is the literal it works out to: each one's
+    /// uses are replaced once, after the walk, a builtin's own operands
+    /// as the walk reaches it.
     static fn foldConstants(_ function: SilFunction) -> Bool {
-        var changed = false
+        var replaced: Dictionary<SilValue, SilValue> = [:]
         for block in function.blocks {
             for i in 0..<block.instructions.count {
-                guard let builtin = block.instructions[i] as? BuiltinInst, let value = Simplify.fold(builtin) else {
+                guard let builtin = block.instructions[i] as? BuiltinInst else {
+                    continue
+                }
+
+                Simplify.replaceOperands(builtin, replaced)
+                guard let value = Simplify.fold(builtin) else {
                     continue
                 }
 
                 let literal = SilEdit.placed(IntegerLiteralInst(builtin.type, value), block, builtin.location)
                 block.instructions[i] = literal
-                Uses.replace(function, builtin, literal)
-                changed = true
+                replaced[builtin] = literal
             }
         }
 
-        return changed
+        Simplify.replaceAll(function, replaced)
+        return !replaced.isEmpty
     }
 
     /// The value of a builtin whose operands are literals, when it can be worked out and does not trap.
@@ -407,14 +440,21 @@ public final class Simplify: SilPass {
 
     /// A trivial field of a struct or tuple the function made is the value it was made from.
     static fn foldExtracts(_ function: SilFunction) -> Bool {
-        var changed = false
+        var replaced: Dictionary<SilValue, SilValue> = [:]
         for block in function.blocks {
             var i = 0
             while i < block.instructions.count {
+                let instruction = block.instructions[i]
+                if !(instruction is StructExtractInst || instruction is TupleExtractInst) || !instruction.type.isTrivial {
+                    i += 1
+                    continue
+                }
+
+                Simplify.replaceOperands(instruction, replaced)
                 var part: SilValue? = none
-                if let extract = block.instructions[i] as? StructExtractInst, extract.type.isTrivial, let made = extract.value as? StructInst {
+                if let extract = instruction as? StructExtractInst, let made = extract.value as? StructInst {
                     part = made.operands[extract.fieldIndex]
-                } else if let extract = block.instructions[i] as? TupleExtractInst, extract.type.isTrivial, let made = extract.value as? TupleInst {
+                } else if let extract = instruction as? TupleExtractInst, let made = extract.value as? TupleInst {
                     part = made.operands[extract.element]
                 }
 
@@ -423,13 +463,13 @@ public final class Simplify: SilPass {
                     continue
                 }
 
-                Uses.replace(function, block.instructions[i], found)
+                replaced[instruction] = Simplify.resolved(replaced, found)
                 _ = block.instructions.remove(at: i)
-                changed = true
             }
         }
 
-        return changed
+        Simplify.replaceAll(function, replaced)
+        return !replaced.isEmpty
     }
 
     /// A check whose condition is a literal false never fails.
@@ -539,16 +579,27 @@ public final class Simplify: SilPass {
     }
 
     /// A block whose only predecessor ends in a 'br' to it joins that predecessor.
+    ///
+    /// What a merged block's arguments become is noted and put in place
+    /// once, after every merge, and the merged blocks are dropped together:
+    /// a value read on the way is read through what has been noted.
     static fn mergeBlocks(_ function: SilFunction) -> Bool {
-        var changed = false
         let edges = Simplify.edges(function)
-        var i = 0
-        while i < function.blocks.count {
-            let block = function.blocks[i]
+        let blocks = function.blocks
+        var merged = Set<SilBlock>()
+        var replaced: Dictionary<SilValue, SilValue> = [:]
+        for block in blocks {
+            if merged.contains(block) {
+                continue
+            }
+
             while let branch = block.terminator as? BranchInst, branch.target != block && branch.target != function.entry && edges[branch.target] == 1 {
                 let next = branch.target
                 for k in 0..<next.arguments.count {
-                    Uses.replace(function, next.arguments[k], branch.operands[k])
+                    let value = Simplify.resolved(replaced, branch.operands[k])
+                    if value !== next.arguments[k] {
+                        replaced[next.arguments[k]] = value
+                    }
                 }
 
                 _ = block.instructions.removeLast()
@@ -558,21 +609,60 @@ public final class Simplify: SilPass {
                 }
 
                 next.instructions = []
-                if let gone = function.blocks.firstIndex(where: { $0 === next }) {
-                    _ = function.blocks.remove(at: gone)
-                }
-
-                if let at = function.blocks.firstIndex(where: { $0 === block }), at < i {
-                    i = at
-                }
-
-                changed = true
+                _ = merged.insert(next)
             }
-
-            i += 1
         }
 
-        return changed
+        if merged.isEmpty {
+            return false
+        }
+
+        var kept: SilBlock[>..] = []
+        for block in blocks {
+            if !merged.contains(block) {
+                kept.append(block)
+            }
+        }
+
+        function.blocks = kept
+        Simplify.replaceAll(function, replaced)
+        return true
+    }
+
+    /// What a value has become: through each replacement noted, to one that has none.
+    static fn resolved(_ replaced: Dictionary<SilValue, SilValue>, _ value: SilValue) -> SilValue {
+        var found = value
+        while let next = replaced[found] {
+            found = next
+        }
+
+        return found
+    }
+
+    /// An instruction's operands that a replacement was noted for, replaced by what they have become.
+    static fn replaceOperands(_ instruction: SilInstruction, _ replaced: Dictionary<SilValue, SilValue>) {
+        if replaced.isEmpty {
+            return
+        }
+
+        for i in 0..<instruction.operands.count {
+            if replaced[instruction.operands[i]] != none {
+                instruction.setOperand(i, Simplify.resolved(replaced, instruction.operands[i]))
+            }
+        }
+    }
+
+    /// Every operand of the function's that a replacement was noted for, replaced by what it has become.
+    static fn replaceAll(_ function: SilFunction, _ replaced: Dictionary<SilValue, SilValue>) {
+        if replaced.isEmpty {
+            return
+        }
+
+        for block in function.blocks {
+            for instruction in block.instructions {
+                Simplify.replaceOperands(instruction, replaced)
+            }
+        }
     }
 
     /// A block with no arguments that only branches on is routed around:
@@ -652,28 +742,49 @@ public final class Simplify: SilPass {
 
     // ---- Dead code --------------------------------------------------------------
 
+    /// An instruction nothing uses that can go goes, and with it what only
+    /// it used: each value's uses counted once, then lowered as its users go.
     static fn removeDead(_ function: SilFunction) -> Bool {
-        var changed = false
-        var again = true
-        while again {
-            again = false
-            var used = Set<SilValue>()
-            for block in function.blocks {
-                for instruction in block.instructions {
-                    for operand in instruction.operands {
-                        _ = used.insert(operand)
-                    }
+        var uses: Dictionary<SilValue, Int> = [:]
+        for block in function.blocks {
+            for instruction in block.instructions {
+                for operand in instruction.operands {
+                    uses[operand] = (uses[operand] ?? 0) + 1
                 }
             }
-
-            for block in function.blocks {
-                again = Simplify.removeAll(block, { i in !used.contains(i) && Simplify.removable(i) }) > 0 || again
-            }
-
-            changed = changed || again
         }
 
-        return changed
+        var dead = Set<SilInstruction>()
+        var pending: SilInstruction[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if uses[instruction] == none && Simplify.removable(instruction) {
+                    _ = dead.insert(instruction)
+                    pending.append(instruction)
+                }
+            }
+        }
+
+        if pending.isEmpty {
+            return false
+        }
+
+        while !pending.isEmpty {
+            let instruction = pending.removeLast()
+            for operand in instruction.operands {
+                let left = uses[operand]! - 1
+                uses[operand] = left
+                if left == 0, let user = operand as? SilInstruction, Simplify.removable(user), dead.insert(user) {
+                    pending.append(user)
+                }
+            }
+        }
+
+        for block in function.blocks {
+            _ = Simplify.removeAll(block, { i in dead.contains(i) })
+        }
+
+        return true
     }
 
     // ---- Block arguments ----------------------------------------------------------
@@ -821,9 +932,9 @@ public final class Simplify: SilPass {
         }
 
         let ids = ValueIds()
-        var available: Dictionary<String, SilInstruction> = [:]
+        var available: Dictionary<ComputedKey, SilInstruction> = [:]
         var replace: Dictionary<SilValue, SilValue> = [:]
-        var pending: (block: SilBlock, added: String[>..]?)[>..] = [(block: function.entry, added: none)]
+        var pending: (block: SilBlock, added: ComputedKey[>..]?)[>..] = [(block: function.entry, added: none)]
         while !pending.isEmpty {
             let item = pending.removeLast()
             // Leaving a block's subtree: what it computed is no longer available.
@@ -835,7 +946,7 @@ public final class Simplify: SilPass {
                 continue
             }
 
-            var mine: String[>..] = []
+            var mine: ComputedKey[>..] = []
             for instruction in item.block.instructions {
                 for i in 0..<instruction.operands.count {
                     if let earlier = replace[instruction.operands[i]] {
@@ -843,7 +954,7 @@ public final class Simplify: SilPass {
                     }
                 }
 
-                guard let key = Simplify.key(instruction, { ids.id($0) }) else {
+                guard let key = Simplify.key(instruction, ids) else {
                     continue
                 }
 
@@ -855,7 +966,7 @@ public final class Simplify: SilPass {
                 }
             }
 
-            let leaving: String[>..]? = mine
+            let leaving: ComputedKey[>..]? = mine
             pending.append((block: item.block, added: leaving))
             for child in children[item.block] ?? [] {
                 pending.append((block: child, added: none))
@@ -893,13 +1004,17 @@ public final class Simplify: SilPass {
     /// selected index a branch: a merge loop's, taken one way or the other
     /// at random, mispredicted half the time.
     static fn reuseThroughArguments(_ function: SilFunction) -> Bool {
-        let dominators = SilVerifier.dominators(function)
+        if !Simplify.anyBuiltinOfArgument(function) {
+            return false
+        }
+
+        let dominators = DominatorTree(function)
         var incoming: Dictionary<SilBlock, SilInstruction[>..]> = [:]
-        var computed: Dictionary<String, SilInstruction[>..]> = [:]
+        var computed: Dictionary<ComputedKey, SilInstruction[>..]> = [:]
         var users: Dictionary<SilBlock, BuiltinInst[>..]> = [:] // the builtins of each block's arguments
         let ids = ValueIds()
         for block in function.blocks {
-            if dominators[block] == none {
+            if !dominators.reaches(block) {
                 continue
             }
 
@@ -908,7 +1023,7 @@ public final class Simplify: SilPass {
             }
 
             for instruction in block.instructions {
-                guard let builtin = instruction as? BuiltinInst, let key = Simplify.key(builtin, { ids.id($0) }) else {
+                guard let builtin = instruction as? BuiltinInst, let key = Simplify.key(builtin, ids) else {
                     continue
                 }
 
@@ -928,7 +1043,7 @@ public final class Simplify: SilPass {
 
         var replace: Dictionary<SilValue, SilValue> = [:]
         for (block, candidates) in users {
-            guard let above = dominators[block], var branches = incoming[block],
+            guard dominators.reaches(block), var branches = incoming[block],
                 !branches.contains(where: { t in
                     if let conditional = t as? CondBranchInst {
                         return conditional.whenTrue == conditional.whenFalse
@@ -941,7 +1056,7 @@ public final class Simplify: SilPass {
 
             for builtin in candidates {
                 // Each operand is the block's argument or computed above the block, where the branches to it are.
-                if !builtin.operands.allSatisfy({ v in Simplify.available(v, block, above) }) {
+                if !builtin.operands.allSatisfy({ v in Simplify.available(v, block, dominators) }) {
                     continue
                 }
 
@@ -959,8 +1074,8 @@ public final class Simplify: SilPass {
                         }
                     }
 
-                    guard let key = Simplify.keyWith(builtin, operands, { ids.id($0) }), let same = computed[key],
-                        let earlier = same.first(where: { c in c !== builtin && replace[c] == none && dominators[from]!.contains(c.block!) }) else {
+                    guard let key = Simplify.keyWith(builtin, operands, ids), let same = computed[key],
+                        let earlier = same.first(where: { c in c !== builtin && replace[c] == none && dominators.dominates(c.block!, from) }) else {
                         break
                     }
 
@@ -1005,13 +1120,32 @@ public final class Simplify: SilPass {
     }
 
     /// Whether a value is the block's argument or computed above the block (ReuseThroughArguments' Available).
-    static fn available(_ value: SilValue, _ block: SilBlock, _ above: Set<SilBlock>) -> Bool {
+    static fn available(_ value: SilValue, _ block: SilBlock, _ dominators: DominatorTree) -> Bool {
         if let argument = value as? SilArgument, argument.block == block {
             return true
         }
 
         if let defined = Simplify.definedIn(value) {
-            return defined != block && above.contains(defined)
+            return defined != block && dominators.dominates(defined, block)
+        }
+
+        return false
+    }
+
+    /// Whether a builtin of the function's has an argument of a block but the entry as an operand: what 'reuseThroughArguments' looks for.
+    static fn anyBuiltinOfArgument(_ function: SilFunction) -> Bool {
+        for block in function.blocks {
+            for instruction in block.instructions {
+                guard instruction is BuiltinInst else {
+                    continue
+                }
+
+                for operand in instruction.operands {
+                    if let argument = operand as? SilArgument, argument.block != function.entry {
+                        return true
+                    }
+                }
+            }
         }
 
         return false
@@ -1059,52 +1193,51 @@ public final class Simplify: SilPass {
         return replacement
     }
 
-    /// What an instruction computes, as text equal for two that compute the
-    /// same: only for a trivial value that depends on nothing but its
-    /// operands; none for anything else.
-    static fn key(_ instruction: SilInstruction, _ id: (SilValue) -> String) -> String? => Simplify.keyWith(instruction, instruction.operands, id)
+    /// What an instruction computes, equal for two that compute the same:
+    /// only for a trivial value that depends on nothing but its operands;
+    /// none for anything else.
+    static fn key(_ instruction: SilInstruction, _ ids: ValueIds) -> ComputedKey? => Simplify.keyWith(instruction, instruction.operands, ids)
 
     /// What an instruction would compute of these operands in place of its own.
-    static fn keyWith(_ instruction: SilInstruction, _ of: SilValue[>..], _ id: (SilValue) -> String) -> String? {
+    static fn keyWith(_ instruction: SilInstruction, _ of: SilValue[>..], _ ids: ValueIds) -> ComputedKey? {
         if !instruction.hasResult || !instruction.type.isTrivial || of.contains(where: { $0.type is AddressType }) {
             return none
         }
 
-        let operands = of.map({ id($0) }).joined(separator: ",")
         if let literal = instruction as? IntegerLiteralInst {
-            return "int \(literal.type) \(literal.wideValue)"
+            return ComputedKey(0, ids.type(literal.type), "", literal.wideValue, [])
         }
 
         if let literal = instruction as? FloatLiteralInst {
-            return "float \(literal.type) \(literal.value.bits)"
+            return ComputedKey(1, ids.type(literal.type), "", I128(literal.value.bits), [])
         }
 
         if let reference = instruction as? FunctionRefInst {
-            return "fn \(reference.function) \(reference.type)"
+            return ComputedKey(2, ids.type(reference.type), reference.function, 0, [])
         }
 
         if let extract = instruction as? StructExtractInst {
-            return "se \(extract.fieldIndex) \(operands)"
+            return ComputedKey(3, -1, "", I128(extract.fieldIndex), ids.all(of))
         }
 
         if let extract = instruction as? TupleExtractInst {
-            return "te \(extract.element) \(operands)"
+            return ComputedKey(4, -1, "", I128(extract.element), ids.all(of))
         }
 
         if let made = instruction as? StructInst {
-            return "s \(made.type) \(operands)"
+            return ComputedKey(5, ids.type(made.type), "", 0, ids.all(of))
         }
 
         if let made = instruction as? TupleInst {
-            return "t \(made.type) \(operands)"
+            return ComputedKey(6, ids.type(made.type), "", 0, ids.all(of))
         }
 
         if let made = instruction as? EnumInst {
-            return "e \(made.type) \(made.caseIndex) \(operands)"
+            return ComputedKey(7, ids.type(made.type), "", I128(made.caseIndex), ids.all(of))
         }
 
         if let builtin = instruction as? BuiltinInst, Simplify.pure(builtin.name) || Simplify.onlyTraps(builtin.name) {
-            return "b \(builtin.name) \(builtin.inBounds) \(builtin.reassociate) \(builtin.type) \(operands)"
+            return ComputedKey(8, ids.type(builtin.type), builtin.name, I128((builtin.inBounds ? 1 : 0) + (builtin.reassociate ? 2 : 0)), ids.all(of))
         }
 
         return none
@@ -1241,19 +1374,116 @@ final class DominatorsOnce {
     }
 }
 
-/// A number for each value, in the order first asked for, as text: the C#'s 'Id' of a value.
+/// A number for each value, and for each type by its text, in the order
+/// first asked for: what a ComputedKey is made of. A type object's number
+/// is kept by its serial, so its text is made once.
 final class ValueIds {
     var ids: Dictionary<SilValue, Int> = [:]
+    var typeIds: Dictionary<SilType, Int> = [:]
+    var bySerial: Dictionary<Int, Int> = [:]
 
     init() { }
 
-    fn id(_ value: SilValue) -> String {
+    fn id(_ value: SilValue) -> Int {
         if let known = ids[value] {
-            return "\(known)"
+            return known
         }
 
         let made = ids.count
         ids[value] = made
-        return "\(made)"
+        return made
+    }
+
+    fn all(_ values: SilValue[>..]) -> Int[>..] {
+        var found: Int[>..] = []
+        found.reserveCapacity(values.count)
+        for value in values {
+            found.append(id(value))
+        }
+
+        return found
+    }
+
+    fn type(_ type: SilType) -> Int {
+        if let known = bySerial[type.serial] {
+            return known
+        }
+
+        var number = typeIds.count
+        if let same = typeIds[type] {
+            number = same
+        } else {
+            typeIds[type] = number
+        }
+
+        bySerial[type.serial] = number
+        return number
+    }
+}
+
+/// What an instruction computes (Simplify.key): its kind (0 an integer
+/// literal, 1 a float literal, 2 a function_ref, 3 a struct field, 4 a
+/// tuple element, 5 a struct, 6 a tuple, 7 an enum, 8 a builtin), type,
+/// name and number — a literal's value, a field's index, a case's, a builtin's
+/// flags — and its operands, each by its ValueIds number.
+struct ComputedKey: Hashable {
+    let kind: Int
+    let type: Int
+    let name: String
+    let number: I128
+    let operands: Int[>..]
+
+    init(_ kind: Int, _ type: Int, _ name: String, _ number: I128, _ operands: Int[>..]) {
+        self.kind = kind
+        self.type = type
+        self.name = name
+        self.number = number
+        self.operands = operands
+    }
+
+    public operator == (lhs: ComputedKey, rhs: ComputedKey) -> Bool {
+        return lhs.kind == rhs.kind && lhs.type == rhs.type && lhs.number == rhs.number && lhs.name == rhs.name && lhs.operands == rhs.operands
+    }
+
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(kind)
+        hasher.combine(type)
+        hasher.combine(number)
+        hasher.combine(name)
+        hasher.combine(operands.count)
+        for operand in operands {
+            hasher.combine(operand)
+        }
+    }
+}
+
+/// A function's dominator tree: whether one block dominates another, by
+/// walking up from the one dominated (SilVerifier.immediateDominators).
+final class DominatorTree {
+    var index: Dictionary<SilBlock, Int> = [:]
+    let immediate: Int[>..]
+
+    init(_ function: SilFunction) {
+        let (order, immediate) = SilVerifier.immediateDominators(function)
+        self.immediate = immediate
+        for i in 0..<order.count {
+            index[order[i]] = i
+        }
+    }
+
+    /// Whether the entry reaches the block.
+    fn reaches(_ block: SilBlock) -> Bool => index[block] != none
+
+    /// Whether every path from the entry to 'dominated' passes 'dominator' (a block dominates itself); false where the entry reaches either not.
+    fn dominates(_ dominator: SilBlock, _ dominated: SilBlock) -> Bool {
+        guard let above = index[dominator], var at = index[dominated] else {
+            return false
+        }
+
+        while at > above {
+            at = immediate[at]
+        }
+
+        return at == above
     }
 }

@@ -51,9 +51,16 @@ extension Parser {
     /// Whether trivia separates the current token from the one before.
     var hasSpaceBeforeCurrent: Bool => current.leadingTriviaWidth > 0 || (index > 0 && lexedTokenAt(index - 1).trailingTriviaWidth > 0)
 
+    /// A '&' that touches the type before it and ends its line is that
+    /// type's reference suffix, not a composition with the next line:
+    /// 'var t: Int&' above 't = &a'.
+    var atReferenceEndingLine: Bool => at(.AmpersandToken) && !hasSpaceBeforeCurrent && hasNewLineAfterCurrent
+
+    var hasNewLineAfterCurrent: Bool => GreenNode.hasNewLine(current.trailingTrivia) || GreenNode.hasNewLine(peek(1).leadingTrivia)
+
     fn parseIntersectionType(_ inExpression: Bool = false) -> GreenNode {
         var left = parsePostfixType(inExpression)
-        while at(.AmpersandToken) && Parser.canFollowCompositionAmpersand(peekKind(1)) {
+        while at(.AmpersandToken) && Parser.canFollowCompositionAmpersand(peekKind(1)) && !atReferenceEndingLine {
             let ampersand = eatToken()
             left = CompositionTypeSyntax.make(left: left, ampersandToken: ampersand, right: parsePostfixType(inExpression))
         }
@@ -75,7 +82,14 @@ extension Parser {
                 type = OptionalTypeSyntax.make(elementType: type, questionToken: splitLeadingCharacter(.QuestionToken, .DotToken))
             } else if kind == .BangToken && !atStatementStart {
                 type = ImplicitlyUnwrappedTypeSyntax.make(elementType: type, bangToken: eatToken())
-            } else if kind == .AmpersandToken && !Parser.canFollowCompositionAmpersand(peekKind(1)) {
+            } else if kind == .AmpersandToken && (!Parser.canFollowCompositionAmpersand(peekKind(1)) || atReferenceEndingLine) {
+                // The lexer takes '&' for an operator, which cannot end a
+                // statement; a type's '&' at the end of its line can:
+                // 'let s: Int&' above the next statement.
+                if hasNewLineAfterCurrent && !SyntaxFacts.continuesStatement(peekKind(1)) {
+                    markEndsStatement()
+                }
+
                 let ampersand = eatToken()
                 let spec: GreenNode? = at(.LessToken) ? parseRelativeReferenceSpec() : none
                 let question = tryEatToken(.QuestionToken)
@@ -580,7 +594,7 @@ extension Parser {
         return false
     }
 
-    /// Whether a balanced ')' followed by '=>' (or '->', 'throws') is ahead.
+    /// Whether a balanced ')' followed by '=>' (or '->', 'async', 'throws') is ahead.
     fn looksLikeArrowClosure() -> Bool {
         var depth = 0
         for offset in 0..<256 {
@@ -591,7 +605,7 @@ extension Parser {
                 depth -= 1
                 if depth == 0 {
                     let after = peekKind(offset + 1)
-                    return after == .FatArrowToken || after == .ArrowToken || after == .ThrowsKeyword || after == .RethrowsKeyword
+                    return after == .FatArrowToken || after == .ArrowToken || after == .AsyncKeyword || after == .ThrowsKeyword || after == .RethrowsKeyword
                 }
             } else if kind == .EndOfFile {
                 return false
@@ -637,13 +651,14 @@ extension Parser {
     fn parseClosureSignature() -> GreenNode {
         if !at(.OpenParenToken) {
             let parameter = ClosureParameterSyntax.make(identifier: eatIdentifier(), colonToken: none, modifierToken: none, type: none)
-            return ClosureSignatureSyntax.make(openParenToken: none, parameters: GreenNode.list([parameter]), closeParenToken: none, throwsSpec: none, arrowToken: none, returnType: none)
+            return ClosureSignatureSyntax.make(openParenToken: none, parameters: GreenNode.list([parameter]), closeParenToken: none, asyncKeyword: none, throwsSpec: none, arrowToken: none, returnType: none)
         }
 
         return withBracesAllowed({
             let openToken = self.eatToken(.OpenParenToken)
             let parameters = self.parseSeparatedList(.CloseParenToken, { self.parseClosureParameter() })
             let close = self.eatToken(.CloseParenToken)
+            let asyncKeyword = self.tryEatToken(.AsyncKeyword)
             let throwsSpec = self.parseThrowsSpecOrNone()
             var arrow: GreenNode? = none
             var returnType: GreenNode? = none
@@ -652,7 +667,7 @@ extension Parser {
                 returnType = self.parseType()
             }
 
-            return ClosureSignatureSyntax.make(openParenToken: openToken, parameters: parameters, closeParenToken: close, throwsSpec: throwsSpec, arrowToken: arrow, returnType: returnType)
+            return ClosureSignatureSyntax.make(openParenToken: openToken, parameters: parameters, closeParenToken: close, asyncKeyword: asyncKeyword, throwsSpec: throwsSpec, arrowToken: arrow, returnType: returnType)
         })
     }
 
@@ -728,7 +743,7 @@ extension Parser {
     fn parseClosureHeader() -> GreenNode {
         let openToken = tryEatToken(.OpenParenToken)
         var items: GreenNode[>..] = []
-        while !at(.InKeyword) && !at(.ArrowToken) && !at(.ThrowsKeyword) && !at(.RethrowsKeyword) && !at(.CloseParenToken) && !at(.EndOfFile) {
+        while !at(.InKeyword) && !at(.ArrowToken) && !at(.AsyncKeyword) && !at(.ThrowsKeyword) && !at(.RethrowsKeyword) && !at(.CloseParenToken) && !at(.EndOfFile) {
             items.append(parseClosureParameter())
             guard let comma = tryEatToken(.CommaToken) else {
                 break
@@ -738,6 +753,7 @@ extension Parser {
         }
 
         let close: GreenNode? = openToken == none ? none : tryEatToken(.CloseParenToken)
+        let asyncKeyword = tryEatToken(.AsyncKeyword)
         let throwsSpec = parseThrowsSpecOrNone()
         var arrow: GreenNode? = none
         var returnType: GreenNode? = none
@@ -747,7 +763,7 @@ extension Parser {
         }
 
         let inKeyword = eatToken(.InKeyword)
-        return ClosureHeaderSyntax.make(openParenToken: openToken, parameters: GreenNode.list(items), closeParenToken: close, throwsSpec: throwsSpec, arrowToken: arrow, returnType: returnType, inKeyword: inKeyword)
+        return ClosureHeaderSyntax.make(openParenToken: openToken, parameters: GreenNode.list(items), closeParenToken: close, asyncKeyword: asyncKeyword, throwsSpec: throwsSpec, arrowToken: arrow, returnType: returnType, inKeyword: inKeyword)
     }
 
     // ---- match ------------------------------------------------------------
@@ -758,6 +774,22 @@ extension Parser {
         let openToken = eatToken(.OpenBraceToken)
         var arms: GreenNode[>..] = []
         while !at(.CloseBraceToken) && !at(.EndOfFile) {
+            // What no arm starts with is said once, as a missing 'case', and
+            // skipped to the end of its line; not at all where the arm
+            // before stopped at it and said so ('case 2 => )'), rather than
+            // as a missing 'case', pattern, '=>' and body each.
+            if !at(.CaseKeyword) && !at(.DefaultKeyword) && (reportedAt == index || !Parser.canStartPattern(currentKind)) {
+                if reportedAt != index {
+                    reportUnexpected(.ERR_ExpectedToken, "expected 'case' but found '\(describeCurrent())'")
+                }
+
+                repeat {
+                    skipCurrentToken()
+                } while !hasNewLineBeforeCurrent && !at(.CaseKeyword) && !at(.DefaultKeyword) && !at(.CloseBraceToken) && !at(.EndOfFile)
+
+                continue
+            }
+
             let before = index
             arms.append(parseMatchArm())
             if index == before {
@@ -808,7 +840,12 @@ extension Parser {
         // '=> return r', '=> break', '=> continue': a statement that leaves is
         // an arm's body as a block of it alone would be.
         var body: GreenNode
-        if at(.OpenBraceToken) {
+        if arrow.isMissing && !Parser.canStartExpression(currentKind) {
+            // The missing '=>' is said; what stands in its place is not
+            // said again as a missing body.
+            reportedAt = index
+            body = Parser.missingExpression()
+        } else if at(.OpenBraceToken) {
             body = parseBlock()
         } else if at(.ReturnKeyword) || at(.BreakKeyword) || at(.ContinueKeyword) {
             let statement = parseStatement()

@@ -1,0 +1,427 @@
+module Main
+
+// Separate compilation (#182): how a package is cut into units, what of a
+// file is interface (Driver/Build/InterfaceFingerprint.sb), a unit's
+// lowering against its dependents, and the flags of a separate build's
+// compile and link (CodeGen/NativeBuild.sb, NativeObjects.sb). The items of
+// v0.9.3's tests/Sable.CodeGen.Tests/IncrementalTests.cs that #690 lists
+// and that need no build; what builds show is
+// tests/compiler/packages/incremental-tests.sb's. Run from the repository's
+// root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Testing
+
+/// A workspace package's library is cut into as few units as hold the
+/// budget each on average, each a run of its files, as even as the files
+/// allow; one that fits is one unit, and so is one of no files.
+@test
+fn aLargePackageIsCutIntoRunsOfItsFiles() {
+    expect(PackageUnits.cut([3, 4, 3], 10) == [0, 0, 0])
+    expect(PackageUnits.cut([3, 4, 3, 4], 10) == [0, 0, 1, 1])
+    expect(PackageUnits.cut([5, 5, 5, 5, 5], 10) == [0, 0, 1, 2, 2])
+    // A file bigger than the budget is a unit of its own, and the files
+    // around it go where their middles fall: the units are the runs of one
+    // number, whatever numbers are skipped.
+    expect(PackageUnits.cut([1, 30, 1], 10) == [0, 2, 3])
+    expect(PackageUnits.cut([0, 0], 10) == [0, 0])
+    expect(PackageUnits.cut([], 10).isEmpty)
+}
+
+/// The printed SIL of the first file's unit, the files compiled with the
+/// library.
+fn loweredUnit(_ files: String[>..]) -> String {
+    var trees: SourceFile[>..] = []
+    for i in 0..<files.count {
+        trees.append(parsedFile("f\(i).sb", files[i]))
+    }
+
+    let compilation = kept(compiledWithLibrary(trees))
+    let errors = programErrors(compilation, trees)
+    expect(errors.isEmpty, errors.joined(separator: "\n"))
+    let first = trees[0]
+    let (silModule, diagnostics) = SilGen.lowerUnit(compilation, SilUnit({ $0 === first }))
+    expect(diagnostics.isEmpty, diagnostics.map({ (d: SableDiagnostic) -> String in d.message }).joined(separator: "\n"))
+    return SilPrinter.print(silModule)
+}
+
+/// A unit's lowering is a function of what it can name: lowered with a
+/// unit that depends on it, whatever that unit declares — a subclass of
+/// its open class, globals of its own — it comes out as it does alone.
+@test
+fn aUnitsLoweringDoesNotDependOnItsDependents() {
+    let shapes = """
+        module Shapes
+
+        public open class Shape {
+            public init() { }
+            public open fn area() -> Int { return 0 }
+        }
+
+        public fn total(_ shapes: Shape[>..]) -> Int {
+            var sum = 0
+            for shape in shapes {
+                sum = sum + shape.area()
+            }
+            return sum
+        }
+
+        public var made = 0
+        """
+    let app = """
+        module App
+
+        import Shapes
+
+        public class Square: Shape {
+            var side: Int
+            public init(side: Int) { self.side = side; super.init() }
+            public override fn area() -> Int { return side * side }
+        }
+
+        public var squares: Shape[>..] = [Square(side: 2)]
+        public var count = 0
+
+        fn main() {
+            made = total(squares)
+        }
+        """
+    let alone = loweredUnit([shapes])
+    expect(alone == loweredUnit([shapes, app]))
+}
+
+// ---- Interface fingerprints -------------------------------------------------
+
+/// A name a unit's extension extends is looked for in the standard
+/// library's text as a word, not inside another (#479).
+@test(arguments: [
+    ("public struct Point {}", true),
+    ("extension Point: Debug {}", true),
+    ("fn f(_ p: Point) {}", true),
+    ("Point", true),
+    ("public struct CodePoint {}", false),
+    ("protocol FloatingPoint {}", false),
+    ("let Point_s = 1; let Points = 2", false),
+])
+fn anExtendedNameIsFoundAsAWord(_ text: String, _ found: Bool) {
+    expect(InterfaceFingerprint.mentionsWord(text, "Point") == found)
+}
+
+@test
+fn everyKindOfTypeAProgramDeclaresIsNamed() {
+    let tree = parsedFile("f.sb", """
+        module M
+
+        public struct Point {}
+        struct Box<T> {}
+        protocol Shape { associatedtype Unit }
+        class Base { enum Kind { case a } }
+        alias Count = Int
+        extension Int {}
+        """)
+    var names: String[>..] = []
+    for name in InterfaceFingerprint.declaredTypeNames([tree]) {
+        names.append(name)
+    }
+
+    names.sort(by: { a, b in InterfaceDump.ordinalLess(a, b) })
+    expect(names == ["Base", "Box", "Count", "Kind", "Point", "Shape", "Unit"], "\(names)")
+}
+
+fn fingerprintOf(_ source: String) -> String {
+    let tree = parsedFile("f.sb", source)
+    return InterfaceFingerprint.of(tree, InterfaceFingerprint.concreteTypeNames([tree])).fingerprint
+}
+
+let interfaceSource = """
+    module M
+
+    public const fn seed() -> Int {
+        return 7
+    }
+
+    public struct Box {
+        var value: Int
+
+        fn get() -> Int {
+            return value
+        }
+    }
+
+    extension Box {
+        fn twice() -> Int {
+            return value * 2
+        }
+    }
+
+    fn plain(_ x: Int) -> Int {
+        return x + 1
+    }
+
+    public fn generic<T>(_ x: T) -> T {
+        return x
+    }
+
+    fn last() -> Int {
+        return 1
+    }
+    """
+
+@test(arguments: [
+    ("return x + 1", "return x + 2"),
+    ("return value * 2", "return value * 3"),
+    ("return value\n", "return value + 0\n"),
+    ("fn last() -> Int {\n    return 1", "fn last() -> Int {\n    let y = 2\n    return y"),
+])
+fn anOrdinaryBodyIsNotInterface(_ old: String, _ replacement: String) {
+    let changed = interfaceSource.replacing(old, with: replacement)
+    expect(changed != interfaceSource)
+    expect(fingerprintOf(changed) == fingerprintOf(interfaceSource))
+}
+
+/// What other units see is interface: a generic's body, a signature, a
+/// stored property, the lines a body takes (a later declaration's place),
+/// generic parameters, and a constant function's body, from which another
+/// unit's constant may be computed.
+@test(arguments: [
+    ("return x\n", "let y = x\n    return y\n"),
+    ("fn plain(_ x: Int) -> Int", "fn plain(_ x: Int, _ y: Int = 0) -> Int"),
+    ("var value: Int", "var value: Int\n    var other: Int"),
+    ("fn plain(_ x: Int) -> Int {\n    return x + 1", "fn plain(_ x: Int) -> Int {\n    let y = x\n    return y + 1"),
+    ("public struct Box", "public struct Box<T>"),
+    ("return 7", "return 8"),
+])
+fn whatOtherUnitsSeeIsInterface(_ old: String, _ replacement: String) {
+    let changed = interfaceSource.replacing(old, with: replacement)
+    expect(changed != interfaceSource)
+    expect(fingerprintOf(changed) != fingerprintOf(interfaceSource))
+}
+
+// ---- Compile and link flags --------------------------------------------------
+
+/// A separate build's link takes what the whole program's build does on
+/// each platform: on Linux '--gc-sections', libm, libdl and '-pthread'; on
+/// macOS '-dead_strip'. Checked by its arguments, as this may not run where
+/// Linux does.
+@test(arguments: [(NativePlatform.Linux, ["-Wl,--gc-sections", "-lm", "-ldl", "-pthread"]), (NativePlatform.MacOS, ["-Wl,-dead_strip"])])
+fn aSeparateLinkTakesThePlatformsLibraries(_ platform: NativePlatform, _ flags: String[]) {
+    let wanted = String[>..](flags)
+    expect(NativeBuild.platformLinkFlags(platform) == wanted, "\(NativeBuild.platformLinkFlags(platform))")
+    var arguments: String[>..] = ["a.o", "runtime.o", "-o", "program"]
+    arguments.append(contentsOf: wanted)
+    let given = NativeObjects.linkArguments(["a.o", "runtime.o"], "program", platform, options: NativeOptions.of(false, false))
+    expect(given == arguments, "\(given)")
+}
+
+fn nativeOptions(_ optLevel: String, debug: Bool = false, lto: LtoMode = .Fat, strip: StripMode = .Nothing, rpath: Bool = false, target: NativeTarget? = none) -> NativeOptions {
+    var options = NativeOptions()
+    options.optLevel = optLevel
+    options.debugInfo = debug
+    options.lto = lto
+    options.strip = strip
+    options.rpath = rpath
+    options.target = target
+    return options
+}
+
+fn spaced(_ flags: String[>..]) -> String => flags.joined(separator: " ")
+
+/// A profile's settings as clang's flags: each opt-level its own, debug
+/// information at any of them, link-time optimisation on Linux through lld
+/// (where it links), and what the link strips on each platform.
+@test
+fn aProfilesSettingsAreClangsFlags() {
+    let mac = NativeTarget.of("arm64-apple-macosx14.0")
+    expect(NativeBuild.compileFlags(nativeOptions("s", target: mac)) == ["-Os"])
+    expect(NativeBuild.compileFlags(nativeOptions("3", debug: true, target: mac)) == ["-g", "-O3"])
+    var unoptimised = NativeOptions.of(true, true)
+    unoptimised.target = mac
+    expect(NativeBuild.compileFlags(unoptimised) == ["-g", "-O0"], "\(NativeBuild.compileFlags(unoptimised))")
+
+    expect(NativeBuild.ltoFlags(nativeOptions("3"), .MacOS, true) == ["-flto"])
+    expect(NativeBuild.ltoFlags(nativeOptions("3", lto: .Thin), .Linux, true) == ["-flto=thin", "-fuse-ld=lld"])
+    expect(NativeBuild.ltoFlags(nativeOptions("3"), .Linux, false).isEmpty)
+    expect(NativeBuild.ltoFlags(nativeOptions("3", lto: .Off), .MacOS, true).isEmpty)
+    expect(NativeBuild.ltoFlags(nativeOptions("0"), .MacOS, true).isEmpty)
+
+    let linux = "-Wl,--gc-sections -lm -ldl -pthread"
+    expect(spaced(NativeBuild.linkFlags(nativeOptions("3", strip: .Symbols, rpath: true), .Linux)) == linux + " -Wl,--strip-all -Wl,-rpath,$ORIGIN")
+    expect(NativeBuild.linkFlags(nativeOptions("3", strip: .DebugInfo), .MacOS) == ["-Wl,-dead_strip", "-Wl,-S"])
+    expect(NativeBuild.linkFlags(nativeOptions("3", strip: .Local), .MacOS) == ["-Wl,-dead_strip", "-Wl,-x"])
+    expect(spaced(NativeBuild.linkFlags(nativeOptions("3", strip: .Local), .Linux)) == linux + " -Wl,--discard-all")
+    expect(spaced(NativeObjects.linkArguments(["a.o"], "program", .Linux, options: nativeOptions("3", strip: .DebugInfo))) == "a.o -o program " + linux + " -Wl,--strip-debug")
+    expect(spaced(NativeBuild.linkFlags(NativeOptions.of(false, true), .Linux)) == linux + " -Wl,--no-gc-sections")
+    expect(mac.irFlags == ["-Wno-override-module", "-fno-global-isel"], "\(mac.irFlags)")
+    expect(NativeTarget.of("aarch64-unknown-linux-gnu").irFlags == ["-Wno-override-module"])
+    let windows = NativeBuild.platformLinkFlags(.Windows)
+    expect(windows.contains("-Wl,/OPT:REF"))
+    expect(!windows.contains(where: { $0.hasPrefix("-Wl,/OPT:ICF") }))
+}
+
+/// On Linux and Windows every function and datum of a unit, the runtime's
+/// too, is compiled into a section of its own, which the link leaves out
+/// when nothing reaches it; on macOS, whose linker strips by symbol, and
+/// WebAssembly, whose objects LLVM always gives them, it is not asked for.
+@test(arguments: [
+    ("x86_64-unknown-linux-gnu", true),
+    ("aarch64-unknown-linux-gnu", true),
+    ("x86_64-pc-windows-msvc", true),
+    ("arm64-apple-macosx14.0", false),
+    ("wasm32-wasip1", false),
+])
+fn eachFunctionHasItsOwnSectionWhereTheLinkerNeedsIt(_ triple: String, _ sections: Bool) {
+    let expected: String[>..] = sections ? ["-ffunction-sections", "-fdata-sections"] : []
+    let target = NativeTarget.of(triple)
+    expect(NativeBuild.sectionFlags(target) == expected)
+    for options in [NativeOptions.of(false, true), NativeOptions.of(true, false), nativeOptions("2", debug: true)] {
+        var targeted = options
+        targeted.target = target
+        targeted.lto = .Off
+        expect(NativeObjects.flags(targeted).contains("-ffunction-sections") == sections)
+        expect(NativeBuild.compileFlags(targeted).contains("-fdata-sections") == sections)
+        expect(NativeBuild.runtimeFlags(targeted, []).contains("-ffunction-sections") == sections)
+    }
+}
+
+let shapesSource = """
+    module Shapes
+
+    /// A shape: its area, and a name.
+    public open class Shape {
+        public var label: String
+
+        public init(_ label: String) {
+            self.label = label
+            created = created + 1
+        }
+
+        public open fn area() -> Int {
+            return 0
+        }
+
+        public fn describe() -> String {
+            return "\\(label) of area \\(area())"
+        }
+    }
+
+    public class Circle: Shape {
+        public var radius: Int
+
+        public init(radius: Int) {
+            self.radius = radius
+            super.init("circle")
+        }
+
+        public override fn area() -> Int {
+            return scale(radius * radius * 3)
+        }
+    }
+
+    /// How many shapes have been made.
+    public var created = 0
+
+    fn scale(_ x: Int) -> Int {
+        return x
+    }
+
+    /// The largest of the values, or none.
+    public fn largest<T: Comparable>(_ xs: T[>..]) -> T? {
+        if xs.count == 0 {
+            return none
+        }
+        var best = xs[0]
+        for x in xs {
+            if x > best {
+                best = x
+            }
+        }
+        return best
+    }
+
+    public struct Point {
+        public var x: Int
+        public var y: Int
+
+        public var sum: Int { get { return x + y } }
+    }
+
+    #if feature(fancy)
+    public fn flourish() -> String {
+        return "~fancy~"
+    }
+    #else
+    public fn flourish() -> String {
+        return "plain"
+    }
+    #endif
+    """
+
+/// Each unit's interface is written as a binary '.sbi' file (its files'
+/// fingerprints, and their source with the bodies other units cannot see
+/// blanked) and read back; one cut short, corrupted or of another version
+/// is not read. The C# had a build write and read it; that the builds use
+/// it is tests/compiler/packages/incremental-tests.sb's.
+@test
+fn eachUnitsInterfaceIsWrittenAndReadBack() throws {
+    let file = "../shapes/src/lib.sb"
+    let tree = parsedFile(file, shapesSource)
+    let face = InterfaceFingerprint.of(tree, InterfaceFingerprint.concreteTypeNames([tree]))
+    let bytes = InterfaceFile("lib shapes-0.1.0", [], [(file: file, face: face)]).write()
+    try withTemporaryDirectory({ root in
+        let path = Path.join(root, "shapes.sbi")
+        try File.writeBytes(path, bytes)
+        let read = require(InterfaceFile.read(path, "lib shapes-0.1.0", [file]), "the file is not read back")
+        expect(InterfaceFile.read(path, "lib other-0.1.0", [file]) == none, "read as another unit's")
+        require(read.files.count == 1)
+        let shapes = read.files[0].face
+        expect(bytes[0] == 0x53 && bytes[1] == 0x42 && bytes[2] == 0x49, "no SBI")
+
+        // Its source: every line where it is, an ordinary body blanked.
+        expect(shapes.source.count == shapesSource.count, "\(shapes.source.count) characters for \(shapesSource.count)")
+        expect(shapes.source.filter({ $0 == '\n' }).count == shapesSource.filter({ $0 == '\n' }).count)
+        expect(shapes.source.hasPrefix("module Shapes\n"), shapes.source)
+        let scale = shapes.source.split("fn scale(_ x: Int) -> Int {", maxSplits: Int.max, omittingEmpty: false)
+        require(scale.count == 2, shapes.source)
+        expect(scale[1].trimmedStart().hasPrefix("}"), shapes.source)
+        expect(!shapes.source.contains("return x\n"), shapes.source)
+        // A generic body is lowered where it is used: it is interface.
+        expect(shapes.source.contains("if x > best {"), shapes.source)
+        // The dotted names it writes, from which what depends on what is
+        // found.
+        expect(shapes.references.contains("xs.count"), "\(shapes.references)")
+
+        // Each declaration's own fingerprint and what it mentions, and the
+        // names the file writes, by which other units depend on it.
+        expect(shapes.declarations.contains(where: { $0.name == "largest" && $0.mentions.contains("Comparable") }))
+        expect(shapes.declarations.contains(where: { $0.name == DeclarationPrint.everyone }))
+        expect(shapes.uses.contains("scale"), "\(shapes.uses)")
+        expect(shapes.fingerprint == face.fingerprint)
+        expect(shapes.references == face.references)
+        expect(shapes.uses == face.uses)
+
+        // One cut short, corrupted or of another version is not read.
+        var short: U8[>..] = []
+        for i in 0..<(bytes.count - 10) {
+            short.append(bytes[i])
+        }
+
+        var corrupted = bytes
+        corrupted[40] = corrupted[40] ^ 1
+        var otherVersion = bytes
+        otherVersion[3] = 99
+        otherVersion[4] = 0
+        otherVersion[5] = 0
+        otherVersion[6] = 0
+        for damaged in [short, corrupted, otherVersion] {
+            try File.writeBytes(path, damaged)
+            expect(InterfaceFile.read(path, "lib shapes-0.1.0", [file]) == none, "a damaged file is read")
+        }
+    })
+}

@@ -122,16 +122,8 @@ extension SilGen {
                     abstractStub(symbol, name, next.type)
                 } else if let local = localGenerics[symbol] {
                     lowerLocalFunction(symbol, local.body, name, next.type, local.source, next.substitution, localGenericClosures[name])
-                } else if generic == none && deinitThunk(symbol, name, next.type, next.substitution) {
-                    // An instance's deinit is the one compiled once.
                 } else if let declared = declarationsBySymbol[symbol] {
                     loweringInstance = name
-
-                    // Generic code this unit copies for types it knows: what
-                    // compiling generics once leaves.
-                    if SilGen.tracesGenerics && generics == .Unspecialised && generic == none {
-                        SilGen.trace("instance \(name) of \(traceName(symbol))")
-                    }
 
                     if let compiledOnce = generic {
                         let opaqueCount = enterOpaque(compiledOnce.shape)
@@ -338,6 +330,15 @@ extension SilGen {
         }
 
         if bound == none {
+            // Compile-time evaluation runs only what a constant may call
+            // (S3220), a 'const fn' or 'const init', whose body another
+            // unit's interface keeps; the rest of such a file's bodies are
+            // blanked, and lowered they are not the functions but failures
+            // that the constant being computed would be taken to have.
+            if evaluation != none && model.tree.bodiesBlanked && !symbol.isConst {
+                return
+            }
+
             bound = bodyModel(model, syntax).getBoundNode(syntax)
         }
 
@@ -655,10 +656,12 @@ extension SilGen {
     /// name, and its signature — lowered later, once, however many calls ask
     /// for it. None when the arguments are not all known types.
     ///
-    /// A call, 'polymorphic', may be given the one instance that serves
-    /// every type instead, when the one it asks for would be one of an
-    /// endless series ('polymorphicInstance'); it then passes its arguments
-    /// as that instance takes them.
+    /// A call, 'polymorphic', of a '@polymorphic' function is given the one
+    /// instance that serves every type instead ('polymorphicInstance'); it
+    /// then passes its arguments as that instance takes them. One that
+    /// would ask for a copy that is one of an endless series calls the
+    /// function compiled once ('growsWithoutEnd') and does not come here
+    /// unless it cannot be: S7003.
     public fn instance(_ symbol: FunctionSymbol, _ given: TypeSubstitution, _ at: SyntaxNode, polymorphic: Bool = false) -> (name: String, type: FunctionType)? {
         guard let baseName = names[symbol], declarationsBySymbol[symbol] != none || localGenerics[symbol] != none else {
             return none
@@ -724,10 +727,6 @@ extension SilGen {
         }
 
         if let endless = endlessInstances(symbol, substitution) {
-            if polymorphic && endless.grows, let shared = polymorphicInstance(symbol, at) {
-                return shared
-            }
-
             diagnosticBag.error(.ERR_EndlessInstantiation, at.span, endless.message)
             return none
         }
@@ -752,12 +751,6 @@ extension SilGen {
         instances[name] = type
         instanceOrigins[name] = (symbol: symbol, substitution: substitution, requester: loweringInstance)
         requests[name] = at
-
-        // One the library has in its archive: called there.
-        if generics == .Unspecialised, let library = compiledBy(symbol), let prepared = library.prepared, prepared.contains(name) {
-            externalSignatures[name] = { type }
-            return (name: name, type: type)
-        }
 
         pending.enqueue((symbol: symbol, name: name, type: type, substitution: substitution))
         return (name: name, type: type)
@@ -835,9 +828,9 @@ extension SilGen {
                 if let before = origin.substitution.lookup(parameter), let after = substitution.lookup(parameter), SilGen.grows(before, after) {
                     return (message: "'\(symbol.name)' with \(parameter.name) = '\(before.toDisplayString())' leads to a call of it with "
                         + "\(parameter.name) = '\(after.toDisplayString())', which leads to a larger type again, without end: "
-                        + "a generic function is compiled once for each type it is used with, so this would not finish compiling; "
-                        + "it can be compiled once for every type only when each of its parameters and its result is a type "
-                        + "parameter or mentions none, and each type parameter is constrained to protocols alone", grows: true)
+                        + "a generic function is compiled once for each type it is used with, so this would not finish compiling, "
+                        + "and it cannot be compiled once for every type here"
+                        + (refusals[symbol].map({ " (\($0))" }) ?? ""), grows: true)
                 }
             }
         }
@@ -845,20 +838,32 @@ extension SilGen {
         return none
     }
 
+    /// Whether a call, made while lowering the current instance, would ask
+    /// for a copy of a generic function that is one of an endless series:
+    /// polymorphic recursion, which the function compiled once serves
+    /// instead (#650). Not for a '@polymorphic' function, whose one
+    /// instance serves every type already.
+    public fn growsWithoutEnd(_ symbol: FunctionSymbol, _ given: TypeSubstitution) -> Bool {
+        if symbol.isPolymorphic || loweringInstance == none {
+            return false
+        }
+
+        return endlessInstances(symbol, SilGen.withAssociatedTypes(symbol, given))?.grows ?? false
+    }
+
     /// The function and the existentials of an instance that serves every
     /// type, or none for any other.
     public fn polymorphicOf(_ instance: String) -> (symbol: FunctionSymbol, substitution: TypeSubstitution)? => polymorphic[instance]
 
-    /// The one instance of a generic function that serves every type, for
-    /// polymorphic recursion, which no set of copies can: each type
-    /// parameter stands for 'any C' of its constraints, so a value comes
-    /// boxed with the witnesses of its type's conformances — the dictionary
-    /// passed at run time — and the instance's own calls of the function,
-    /// with whatever types they build, are calls of it again. None when the
-    /// function's signature cannot be passed that way: a parameter or
-    /// result that mentions a type parameter without being one (a 'T[]'
+    /// The one instance of a '@polymorphic' function that serves every
+    /// type: each type parameter stands for 'any C' of its constraints, so a
+    /// value comes boxed with the witnesses of its type's conformances — the
+    /// dictionary passed at run time — and the instance's own calls of the
+    /// function, with whatever types they build, are calls of it again. None
+    /// when the function's signature cannot be passed that way: a parameter
+    /// or result that mentions a type parameter without being one (a 'T[]'
     /// would need each element boxed), or a type parameter constrained by
-    /// more than protocols, or one of a type around the function.
+    /// more than protocols, or one of a type around the function (S3512).
     fn polymorphicInstance(_ symbol: FunctionSymbol, _ at: SyntaxNode) -> (name: String, type: FunctionType)? {
         let name = "\(names[symbol]!)$polymorphic"
         if let existing = instances[name] {
@@ -1143,22 +1148,12 @@ extension SilGen {
             return
         }
 
-        // One made at run time, of a hierarchy compiled once: as its
-        // definition's.
-        let opaqueInstance = SilGen.hierarchiesOnce && SilType.mentionsOpaque(type)
-        let opaqueScope = opaqueInstance ? enterOpaque(GenericShape(symbol.originalDefinition.typeParameters, [])) : opaque.count
-        defer {
-            leaveOpaque(opaqueScope)
-        }
-
         // A class of a type parameter's own, 'Rule<V>', was lowered to ask
         // what a closure may capture: no object is one, and its methods have
         // no instances.
-        if !opaqueInstance {
-            for argument in symbol.typeArguments {
-                if !(argument is ValueTypeArgumentSymbol) && !argument.equals(core.never) && lower(argument) == none {
-                    return
-                }
+        for argument in symbol.typeArguments {
+            if !(argument is ValueTypeArgumentSymbol) && !argument.equals(core.never) && lower(argument) == none {
+                return
             }
         }
 
@@ -1169,10 +1164,6 @@ extension SilGen {
 
         if !isInherited(symbol) && type.superclass == none {
             return
-        }
-
-        if opaqueInstance && hasSlotsOnce(symbol.originalDefinition) {
-            superclassAccessor(symbol.originalDefinition)
         }
 
         // A generic class's methods, for this class's type arguments:
@@ -1211,16 +1202,7 @@ extension SilGen {
                 continue
             }
 
-            if let entry = slotEntry(type, symbol, method) {
-                name = entry
-            } else if opaqueInstance {
-                // No object of it is made: what it has is each slot in its
-                // place.
-                name = missingSlot(type)
-                if type.methodIndex(SilGen.vTableSlot(method)) >= 0 || !method.typeParameters.isEmpty {
-                    continue
-                }
-            } else if SilGen.isGeneric(method) {
+            if SilGen.isGeneric(method) {
                 guard method.typeParameters.isEmpty, !method.declarations.isEmpty, let made = instance(method, arguments, method.declarations[0]) else {
                     continue
                 }

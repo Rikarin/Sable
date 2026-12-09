@@ -109,6 +109,12 @@ public final class Compilation {
     /// Every extension, in the order declaring reached it.
     public var extensions: PendingExtension[>..] = []
 
+    /// Where the checks that run on each bound body ('bind: flow' and the
+    /// rest) say how long they took, in wall and processor nanoseconds:
+    /// 'sable check --timings' (BuildTimings.add). None, and nothing timed,
+    /// otherwise.
+    public var phaseSink: ((String, Int, Int) -> ())? = none
+
     // The state of the other parts (Compilation*.sb), as the C# keeps it in
     // each partial file.
 
@@ -211,6 +217,44 @@ public final class Compilation {
         }
 
         declareAll()
+        if interfaceLibrary != none {
+            orderModulesByFiles()
+        }
+    }
+
+    /// Its modules in the order of the files that first declare them, the
+    /// core's first, as a compilation declaring every file from source has
+    /// them: the libraries' read from their symbols come before the
+    /// program's otherwise, and the modules' order is the order of their
+    /// witness tables and globals (#677).
+    fn orderModulesByFiles() {
+        var ordered: ModuleSymbol[>..] = []
+        var seen = Set<ModuleSymbol>()
+        if let core = moduleTable[CoreLibrary.moduleName] {
+            ordered.append(core)
+            seen.insert(core)
+        }
+
+        for tree in syntaxTrees {
+            var declared: ModuleSymbol? = fileScopes[tree]?.moduleSymbol
+            if declared == none, isFromInterface(tree), let name = tree.moduleName {
+                declared = moduleTable[name]
+            }
+
+            if let found = declared, !seen.contains(found) {
+                ordered.append(found)
+                seen.insert(found)
+            }
+        }
+
+        for each in moduleOrder {
+            if !seen.contains(each) {
+                ordered.append(each)
+                seen.insert(each)
+            }
+        }
+
+        moduleOrder = ordered
     }
 
     /// A compilation of the files, taking the libraries' declarations from
@@ -244,6 +288,25 @@ public final class Compilation {
     public var typeBinder: TypeBinder => binder!
 
     public var modules: ModuleSymbol[>..] => moduleOrder
+
+    /// Now, in wall and processor nanoseconds, to time a phase from with
+    /// 'phaseEnd'; none when nothing is timed ('phaseSink').
+    fn phaseStart() -> (wall: Int, processor: Int)? {
+        guard phaseSink != none else {
+            return none
+        }
+
+        return (wall: Runtime.monotonicNanoseconds(), processor: Runtime.measurement(0))
+    }
+
+    /// Says to 'phaseSink' the time since 'started' as 'phase'.
+    fn phaseEnd(_ phase: String, _ started: (wall: Int, processor: Int)?) {
+        guard let from = started, let sink = phaseSink else {
+            return
+        }
+
+        sink(phase, Runtime.monotonicNanoseconds() - from.wall, Runtime.measurement(0) - from.processor)
+    }
 
     fn addModule(_ added: ModuleSymbol) {
         moduleTable[added.name] = added

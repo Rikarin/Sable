@@ -6,9 +6,9 @@ module Compiler.SIL
 // (GenericShape, UnspecialisedShape) and the protocols a witness table
 // serves. Lines 616-1058 are SilGenShapes.sb, 1060-1401 and 2290-2354
 // SilGenSignatures.sb, 1403-2288 (the ShapeChecker) SilGenShapeChecker.sb
-// and SilGenShapeCheckerUses.sb. GenericsMode, ParseGenerics and
-// '_generics' are in SilGen.sb; the fields of this part are in SilGen.sb's
-// 'SilGen.Unspecialised.cs' section.
+// and SilGenShapeCheckerUses.sb. The fields of this part are in SilGen.sb's
+// 'SilGen.Unspecialised.cs' section. The C#'s GenericsMode, which could
+// compile all generic code this way, is gone (#651).
 //
 // A generic function compiled once for every type, as Swift compiles one.
 // A value of a type parameter's type is an OpaqueType, held indirectly in
@@ -20,15 +20,15 @@ module Compiler.SIL
 // convention (SilWitnessTable.genericEntries), which take the value where
 // it is and Self's metadata.
 //
-// A function is compiled this way when the build asks for it
-// (GenericsMode.Unspecialised) and every use it makes of a type parameter
-// is one it can serve (ShapeChecker): values of the type parameter itself,
+// A function is compiled this way when code that knows a type only by its
+// metadata calls it (a call that opened a Type, or polymorphic recursion,
+// #650) and every use it makes of a type parameter is one it can serve
+// (ShapeChecker): values of the type parameter itself,
 // passed, stored, returned, compared by metatype, written out, given to a
 // requirement of its protocols or to another such function, a closure over
 // them among them, an async function's awaits among them (its frame keeps
 // the metadata, AsyncLowering). Anything else — a slice of 'T', a method of
-// a generic class — is still specialised for its type arguments, so a
-// program builds either way.
+// a generic class — is specialised for its type arguments.
 //
 // Where the types are known, a call stores each argument of a type
 // parameter's type in a slot of its frame and passes its address, and gives
@@ -83,14 +83,6 @@ public final class GenericShape {
 }
 
 extension SilGen {
-    /// Lowers with this mode, on this code path and what it calls, until
-    /// the mode given back is set again.
-    public static fn useGenerics(_ mode: GenericsMode?) -> GenericsMode? {
-        let before = SilGen.ambientGenerics.value
-        SilGen.ambientGenerics.value = mode
-        return before
-    }
-
     /// 'SABLE_GENERICS_TRACE': says of each generic function which way it
     /// was compiled and why, and each instance made for known types.
     static var tracesGenerics: Bool => (Environment.variable("SABLE_GENERICS_TRACE") ?? "").count > 0
@@ -101,19 +93,9 @@ extension SilGen {
         standardError.write(line + "\n")
     }
 
-    /// Lowers for an optimised build, or not, until what is given back is
-    /// set again: one keeps the functions its generic types store in the
-    /// convention of their types (StoredFunctionType), as the
-    /// specialisation pass would otherwise convert them at each use.
-    public static fn useOptimised(_ optimised: Bool) -> Bool {
-        let before = SilGen.ambientOptimised.value
-        SilGen.ambientOptimised.value = optimised
-        return before
-    }
-
-    /// Whether generic code compiled once is made: in an unspecialised
-    /// build, or once a call has opened a Type.
-    var compilesOnce: Bool => generics == .Unspecialised || opening
+    /// Whether generic code compiled once is made: once a call has opened
+    /// a Type, or recursed polymorphically (#650).
+    var compilesOnce: Bool => opening
 
     /// Notes that a call opens a Type: from now on, generic code is compiled
     /// once where it is called so.
@@ -592,21 +574,9 @@ extension SilGen {
     /// is given ('generic_describe'), and so needs that type's describer:
     /// as its body says, or, for one still being decided — a recursion —
     /// yes.
-    fn describesValues(_ callee: FunctionSymbol) -> Bool => (describes[callee] ?? true) || mayDescribe(callee)
+    fn describesValues(_ callee: FunctionSymbol) -> Bool => describes[callee] ?? true
 
-    /// A method a subclass may override, whatever its own body does; and an
-    /// initialiser of a class in a hierarchy or with a deinit, whose methods
-    /// are later given what they describe by the object's class.
-    fn mayDescribe(_ callee: FunctionSymbol) -> Bool {
-        guard SilGen.hierarchiesOnce, let owner = SilGen.owner(callee)?.originalDefinition, owner.typeKind == .Class || owner.typeKind == .Actor, !owner.typeParameters.isEmpty else {
-            return false
-        }
-
-        return SilGen.isVirtual(callee) && isInherited(owner)
-            || callee.functionKind == .Initializer && (isInherited(owner) || SilGen.superclassOf(owner) != none || SilGen.deinitOf(owner) != none)
-    }
-
-    fn debugDescribesValues(_ callee: FunctionSymbol) -> Bool => (debugDescribes[callee] ?? false) || mayDescribe(callee)
+    fn debugDescribesValues(_ callee: FunctionSymbol) -> Bool => debugDescribes[callee] ?? false
 
     /// What a generic function takes compiled once for every type, or none
     /// when it is specialised: when lowering is not unspecialised, or when
@@ -619,26 +589,6 @@ extension SilGen {
 
         if let known = shapes[symbol] {
             return known
-        }
-
-        // A library's generic function: as the library compiled it, without
-        // binding its body — compiled once in its archive, or not at all. A
-        // specialised archive has none: what an opened call needs is made
-        // here.
-        if generics == .Unspecialised, let library = compiledBy(symbol) {
-            let name = names[symbol]!
-            var compiled: GenericShape? = none
-            if let describing = library.functions[name] {
-                compiled = signatureShape(symbol).shape
-                if compiled != none {
-                    describes[symbol] = describing
-                    debugDescribes[symbol] = library.debugDescribing?.contains(name) ?? false
-                }
-            }
-
-            _ = shapes.updateValue(compiled, forKey: symbol)
-            shapeOrder.append(symbol)
-            return compiled
         }
 
         let signature = signatureShape(symbol)
@@ -683,23 +633,6 @@ extension SilGen {
         _ = shapes.updateValue(decided, forKey: symbol)
         shapeOrder.append(symbol)
         return allowed ? shape : none
-    }
-
-    /// The library whose archive compiled the generic functions of the file
-    /// declaring 'symbol', when that is not this unit's (SilUnit.libraries);
-    /// none otherwise.
-    fn compiledBy(_ symbol: FunctionSymbol) -> CompiledGenerics? {
-        guard let owner = unit, !owner.libraries.isEmpty, let declared = declarationsBySymbol[symbol], !owner.owns(declared.model.tree), names[symbol] != none else {
-            return none
-        }
-
-        for library in owner.libraries {
-            if library.covers(declared.model.tree) {
-                return library
-            }
-        }
-
-        return none
     }
 
     /// The largest unspecialised function, in SIL instructions, whose body

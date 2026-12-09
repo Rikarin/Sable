@@ -1,0 +1,251 @@
+module Main
+
+// The PubGrub resolver (Driver/Packages/Resolver.sb), on the examples of
+// pub's solver documentation and the design document's own, and the
+// explanations it gives. v0.9.3's tests/Sable.CodeGen.Tests/ResolverTests.cs,
+// test for test. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.Collections
+import Sable.Testing
+
+/// Packages in memory: for each, its versions, each with what it depends
+/// on, as 'name requirement'.
+final class MemorySource: PackageSource {
+    let packages: Dictionary<String, (version: String, dependencies: String[])[]>
+
+    init(_ packages: Dictionary<String, (version: String, dependencies: String[])[]>) {
+        self.packages = packages
+    }
+
+    fn versions(_ pkg: String) throws(PackageError) -> SemVersion[>..] {
+        guard let known = packages[pkg] else {
+            return []
+        }
+
+        return known.map({ (entry: (version: String, dependencies: String[])) -> SemVersion in version(entry.version) })
+    }
+
+    fn dependencies(_ pkg: String, _ at: SemVersion) throws(PackageError) -> (pkg: String, requirement: VersionReq)[>..] {
+        var found: (pkg: String, requirement: VersionReq)[>..] = []
+        for entry in packages[pkg] ?? [] where version(entry.version) == at {
+            for dependency in entry.dependencies {
+                let parts = dependency.split(" ", maxSplits: 1)
+                found.append((pkg: parts[0], requirement: requirement(parts[1])))
+            }
+        }
+
+        return found
+    }
+
+    fn exists(_ pkg: String) throws(PackageError) -> Bool => packages[pkg] != none
+
+    fn display(_ pkg: String) -> String => pkg
+}
+
+fn solved(_ packages: Dictionary<String, (version: String, dependencies: String[])[]>, _ preferred: Dictionary<String, SemVersion> = [:]) -> String[>..] {
+    do {
+        let solution = try Resolver.resolve(MemorySource(packages), "root", version("1.0.0"), preferred)
+        var chosen: String[>..] = []
+        for (name, chosenVersion) in solution where name != "root" {
+            chosen.append("\(name) \(chosenVersion.description)")
+        }
+
+        chosen.sort(by: { a, b in InterfaceDump.ordinalLess(a, b) })
+        return chosen
+    } catch {
+        fail("not resolved: \(error.message)")
+        return []
+    }
+}
+
+fn resolutionFailure(_ packages: Dictionary<String, (version: String, dependencies: String[])[]>) -> String {
+    do {
+        let solution = try Resolver.resolve(MemorySource(packages), "root", version("1.0.0"))
+        fail("resolved: \(solution.count) packages")
+        return ""
+    } catch {
+        expect(error.isResolution)
+        return error.message
+    }
+}
+
+fn sortedOrdinal(_ list: String[>..]) -> String[>..] {
+    var sorted = list
+    sorted.sort(by: { a, b in InterfaceDump.ordinalLess(a, b) })
+    return sorted
+}
+
+@test
+fn noConflicts() {
+    expect(solved([
+        "root": [(version: "1.0.0", dependencies: ["foo ^1.0.0"])],
+        "foo": [(version: "1.0.0", dependencies: ["bar ^1.0.0"])],
+        "bar": [(version: "1.0.0", dependencies: []), (version: "2.0.0", dependencies: [])],
+    ]) == sortedOrdinal(["foo 1.0.0", "bar 1.0.0"]))
+}
+
+@test
+fn avoidingAConflictWhileDeciding() {
+    expect(solved([
+        "root": [(version: "1.0.0", dependencies: ["foo ^1.0.0", "bar ^1.0.0"])],
+        "foo": [(version: "1.1.0", dependencies: ["bar ^2.0.0"]), (version: "1.0.0", dependencies: [])],
+        "bar": [(version: "1.0.0", dependencies: []), (version: "1.1.0", dependencies: []), (version: "2.0.0", dependencies: [])],
+    ]) == sortedOrdinal(["foo 1.0.0", "bar 1.1.0"]))
+}
+
+@test
+fn performingConflictResolution() {
+    expect(solved([
+        "root": [(version: "1.0.0", dependencies: ["foo >=1.0.0"])],
+        "foo": [(version: "2.0.0", dependencies: ["bar ^1.0.0"]), (version: "1.0.0", dependencies: [])],
+        "bar": [(version: "1.0.0", dependencies: ["foo ^1.0.0"])],
+    ]) == ["foo 1.0.0"])
+}
+
+@test
+fn conflictResolutionWithAPartialSatisfier() {
+    expect(solved([
+        "root": [(version: "1.0.0", dependencies: ["foo ^1.0.0", "target ^2.0.0"])],
+        "foo": [(version: "1.1.0", dependencies: ["left ^1.0.0", "right ^1.0.0"]), (version: "1.0.0", dependencies: [])],
+        "left": [(version: "1.0.0", dependencies: ["shared >=1.0.0"])],
+        "right": [(version: "1.0.0", dependencies: ["shared <2.0.0"])],
+        "shared": [(version: "2.0.0", dependencies: []), (version: "1.0.0", dependencies: ["target ^1.0.0"])],
+        "target": [(version: "2.0.0", dependencies: []), (version: "1.0.0", dependencies: [])],
+    ]) == sortedOrdinal(["foo 1.0.0", "target 2.0.0"]))
+}
+
+@test
+fn circularDependenciesResolve() {
+    expect(solved([
+        "root": [(version: "1.0.0", dependencies: ["foo 1.0.0"])],
+        "foo": [(version: "1.0.0", dependencies: ["bar 1.0.0"])],
+        "bar": [(version: "1.0.0", dependencies: ["foo 1.0.0"])],
+    ]) == sortedOrdinal(["foo 1.0.0", "bar 1.0.0"]))
+}
+
+/// Found by the resolver fuzzer: a package depending on itself at another
+/// version has its two terms merged into one, and explaining the failure
+/// read a second term that was not there.
+@test
+fn aPackageDependingOnAnotherVersionOfItselfIsExplained() {
+    let message = resolutionFailure([
+        "root": [(version: "1.0.0", dependencies: ["foo ^1.0.0"])],
+        "foo": [(version: "1.0.0", dependencies: ["foo ^2.0.0"]), (version: "2.0.0", dependencies: [])],
+    ])
+    expect(message.contains("foo ^1.0.0 which depends on a version of foo other than itself"), message)
+
+    // The root, too, and a self-dependency it satisfies is no obstacle.
+    let root = resolutionFailure(["root": [(version: "1.0.0", dependencies: ["root 0"])]])
+    expect(root.contains("other than itself"), root)
+    expect(solved([
+        "root": [(version: "1.0.0", dependencies: ["foo ^1.0.0"])],
+        "foo": [(version: "1.0.0", dependencies: ["foo ^1.0.0"])],
+    ]) == ["foo 1.0.0"])
+}
+
+@test
+fn theLockFilesVersionIsPreferredWhileItFits() {
+    let packages: Dictionary<String, (version: String, dependencies: String[])[]> = [
+        "root": [(version: "1.0.0", dependencies: ["foo ^1.0.0"])],
+        "foo": [(version: "1.0.0", dependencies: []), (version: "1.1.0", dependencies: []), (version: "1.2.0", dependencies: []), (version: "2.0.0", dependencies: [])],
+    ]
+    expect(solved(packages) == ["foo 1.2.0"])
+    expect(solved(packages, ["foo": version("1.1.0")]) == ["foo 1.1.0"])
+    expect(solved(packages, ["foo": version("2.0.0")]) == ["foo 1.2.0"])
+}
+
+@test
+fn aPreReleaseIsChosenOnlyWhenARequirementNamesOne() {
+    expect(solved([
+        "root": [(version: "1.0.0", dependencies: ["foo >=1.0.0"])],
+        "foo": [(version: "1.0.0", dependencies: []), (version: "2.0.0-beta.1", dependencies: [])],
+    ]) == ["foo 1.0.0"])
+    expect(solved([
+        "root": [(version: "1.0.0", dependencies: ["foo ^2.0.0-beta.1"])],
+        "foo": [(version: "1.0.0", dependencies: []), (version: "2.0.0-beta.1", dependencies: [])],
+    ]) == ["foo 2.0.0-beta.1"])
+}
+
+@test
+fn linearErrorReporting() {
+    let message = resolutionFailure([
+        "root": [(version: "1.0.0", dependencies: ["foo ^1.0.0", "baz ^1.0.0"])],
+        "foo": [(version: "1.0.0", dependencies: ["bar ^2.0.0"])],
+        "bar": [(version: "2.0.0", dependencies: ["baz ^3.0.0"])],
+        "baz": [(version: "1.0.0", dependencies: []), (version: "3.0.0", dependencies: [])],
+    ])
+    let expected = """
+        error: cannot resolve dependencies
+
+          Because foo depends on bar ^2.0.0 which depends on baz ^3.0.0, foo requires baz ^3.0.0.
+          So, because root depends on both foo ^1.0.0 and baz ^1.0.0, resolution failed.
+
+        note: a dependency graph holds one major version of each package, so baz ^1.0.0 and baz ^3.0.0 cannot both be used (docs/05 §5.3)
+
+        """
+    expect(message == expected, message)
+}
+
+@test
+fn branchingErrorReporting() {
+    let message = resolutionFailure([
+        "root": [(version: "1.0.0", dependencies: ["foo ^1.0.0"])],
+        "foo": [(version: "1.0.0", dependencies: ["a ^1.0.0", "b ^1.0.0"]), (version: "1.1.0", dependencies: ["x ^1.0.0", "y ^1.0.0"])],
+        "a": [(version: "1.0.0", dependencies: ["b ^2.0.0"])],
+        "b": [(version: "1.0.0", dependencies: []), (version: "2.0.0", dependencies: [])],
+        "x": [(version: "1.0.0", dependencies: ["y ^2.0.0"])],
+        "y": [(version: "1.0.0", dependencies: []), (version: "2.0.0", dependencies: [])],
+    ])
+    // Both branches are explained, the first numbered so the second can refer to it.
+    let expected = """
+        error: cannot resolve dependencies
+
+              Because foo <1.1.0 depends on a ^1.0.0 which depends on b ^2.0.0, foo <1.1.0 requires b ^2.0.0.
+          (1) So, because foo <1.1.0 depends on b ^1.0.0, foo <1.1.0 is forbidden.
+
+              Because foo >=1.1.0 depends on x ^1.0.0 which depends on y ^2.0.0, foo >=1.1.0 requires y ^2.0.0.
+              And because foo >=1.1.0 depends on y ^1.0.0, foo >=1.1.0 is forbidden.
+              And because foo <1.1.0 is forbidden (1), foo is forbidden.
+              So, because root depends on foo ^1.0.0, resolution failed.
+
+        note: a dependency graph holds one major version of each package, so b ^1.0.0 and b ^2.0.0 cannot both be used (docs/05 §5.3)
+
+        """
+    expect(message == expected, message)
+}
+
+/// docs/05 §5.3: image needs color-space 2, platform 1.4 needs 1.8.
+@test
+fn theDesignDocumentsExample() {
+    let message = resolutionFailure([
+        "root": [(version: "1.0.0", dependencies: ["image ^0.6", "platform ^1.4"])],
+        "image": [(version: "0.6.0", dependencies: ["color-space ^2.0"]), (version: "0.6.1", dependencies: ["color-space ^2.0"])],
+        "platform": [(version: "1.4.0", dependencies: ["color-space ^1.8"]), (version: "2.0.0-beta.1", dependencies: ["color-space ^2.0"])],
+        "color-space": [(version: "1.8.0", dependencies: []), (version: "1.9.0", dependencies: []), (version: "2.0.0", dependencies: []), (version: "2.1.0", dependencies: [])],
+    ])
+    expect(message.contains("image depends on color-space ^2.0.0"), message)
+    expect(message.contains("platform <2.0.0-beta.1 depends on color-space ^1.8.0"), message)
+    expect(message.contains("root depends on both image ^0.6.0 and platform ^1.4.0"), message)
+    expect(message.contains("resolution failed"), message)
+    expect(message.contains("one major version of each package"), message)
+}
+
+@test
+fn aMissingPackageIsNamed() {
+    let message = resolutionFailure([
+        "root": [(version: "1.0.0", dependencies: ["foo ^1.0.0"])],
+        "foo": [(version: "1.0.0", dependencies: ["ghost ^1.0.0"])],
+    ])
+    expect(message.contains("foo depends on ghost ^1.0.0 which doesn't exist"), message)
+}
+
+@test
+fn noMatchingVersionIsNamed() {
+    let message = resolutionFailure([
+        "root": [(version: "1.0.0", dependencies: ["foo ^3.0.0"])],
+        "foo": [(version: "1.0.0", dependencies: []), (version: "2.0.0", dependencies: [])],
+    ])
+    expect(message.contains("Because root depends on foo ^3.0.0 which doesn't match any versions, resolution failed."), message)
+}

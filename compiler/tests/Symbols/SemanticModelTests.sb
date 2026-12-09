@@ -1,0 +1,188 @@
+module Main
+
+// The semantic model's data-flow and control-flow analyses
+// (Symbols/SemanticModel.sb, Symbols/FlowAnalysisResults.sb): what they
+// answer for the tools that read them. The items of v0.9.3's
+// tests/Sable.Symbols.Tests/SemanticModelTests.cs that #690 lists. Struck,
+// for the port has no step budget (Compilation.WithBindOptions, StepBudget:
+// no binder reports S3038, ERR_ExpressionTooComplex):
+// - AnExpressionOverTheBudgetIsReportedRatherThanBound
+// - TheBudgetIsReportedOncePerStatement
+// In module Main, where the library is (SilProgramTests.sb's helpers). Run
+// from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Syntax
+import Sable.Testing
+
+/// The model of 'source', as the file of module M, compiled with the
+/// library, and the file.
+fn modelOf(_ source: String) -> (model: SemanticModel, tree: SourceFile) {
+    let tree = parsedFile("m.sb", "module M\n" + source)
+    let compilation = kept(compiledWithLibrary([tree]))
+    return (model: compilation.getSemanticModel(tree), tree: tree)
+}
+
+/// The statement at 'index' of the file's first block.
+fn nthStatement(_ tree: SourceFile, _ index: Int) -> StatementSyntax {
+    for node in tree.root.descendantNodes() {
+        if let block = BlockSyntax.cast(node) {
+            return block.statements[index]
+        }
+    }
+
+    fail("no block")
+    return require(StatementSyntax.cast(tree.root))
+}
+
+/// The names of the symbols, sorted.
+fn sortedNames(_ symbols: Symbol[>..]) -> String[>..] {
+    var all = symbols.map({ (s: Symbol) -> String in s.name })
+    all.sort(by: { a, b in InterfaceDump.ordinalLess(a, b) })
+    return all
+}
+
+@test
+fn dataFlowReportsWhatAStatementReadsAndWrites() {
+    let (model, tree) = modelOf("""
+        fn probe(_ a: Int, _ b: Int) -> Int {
+            var total = 0
+            total = a + b
+            return total
+        }
+        """)
+    let flow = model.analyzeDataFlow(nthStatement(tree, 1))
+    expect(flow.succeeded)
+    expect(sortedNames(flow.readInside) == ["a", "b"], "\(sortedNames(flow.readInside))")
+    expect(sortedNames(flow.writtenInside) == ["total"], "\(sortedNames(flow.writtenInside))")
+    expect(flow.variablesDeclared.isEmpty)
+}
+
+@test
+fn dataFlowReportsWhatCrossesTheBoundary() {
+    let (model, tree) = modelOf("""
+        fn probe(_ a: Int) -> Int {
+            var total = 0
+            total = a + 1
+            return total
+        }
+        """)
+    let flow = model.analyzeDataFlow(nthStatement(tree, 1))
+    expect(sortedNames(flow.dataFlowsIn) == ["a"], "\(sortedNames(flow.dataFlowsIn))")
+    expect(sortedNames(flow.dataFlowsOut) == ["total"], "\(sortedNames(flow.dataFlowsOut))")
+}
+
+@test
+fn aValueWrittenAndNeverReadDoesNotFlowOut() {
+    let (model, tree) = modelOf("""
+        fn probe(_ a: Int) -> Int {
+            var unused = 0
+            unused = a
+            return a
+        }
+        """)
+    let flow = model.analyzeDataFlow(nthStatement(tree, 1))
+    expect(flow.dataFlowsOut.isEmpty, "\(sortedNames(flow.dataFlowsOut))")
+}
+
+@test
+fn aDeclarationIsReportedAsDeclared() {
+    let (model, tree) = modelOf("""
+        fn probe(_ a: Int) -> Int {
+            let doubled = a * 2
+            return doubled
+        }
+        """)
+    let flow = model.analyzeDataFlow(nthStatement(tree, 0))
+    expect(sortedNames(flow.variablesDeclared) == ["doubled"], "\(sortedNames(flow.variablesDeclared))")
+    expect(sortedNames(flow.dataFlowsIn) == ["a"], "\(sortedNames(flow.dataFlowsIn))")
+}
+
+@test
+fn aClosureReportsWhatItCaptures() {
+    let (model, tree) = modelOf("""
+        fn probe(_ a: Int) -> Int {
+            let f = () => { return a }
+            return f()
+        }
+        """)
+    let flow = model.analyzeDataFlow(nthStatement(tree, 0))
+    expect(sortedNames(flow.captured) == ["a"], "\(sortedNames(flow.captured))")
+}
+
+@test
+fn controlFlowFindsTheReturns() {
+    let (model, tree) = modelOf("""
+        fn probe(_ a: Int) -> Int {
+            if a > 0 {
+                return 1
+            } else {
+                return 2
+            }
+        }
+        """)
+    let flow = model.analyzeControlFlow(nthStatement(tree, 0))
+    expect(flow.succeeded)
+    expect(flow.returnStatements.count == 2)
+    expect(!flow.endPointIsReachable)
+}
+
+@test
+fn aStatementThatFallsThroughHasAReachableEnd() {
+    let (model, tree) = modelOf("""
+        fn probe(_ a: Int) -> Int {
+            if a > 0 {
+                return 1
+            }
+            return 2
+        }
+        """)
+    let flow = model.analyzeControlFlow(nthStatement(tree, 0))
+    expect(flow.endPointIsReachable)
+    expect(flow.returnStatements.count == 1)
+}
+
+/// The break ends the loop, and the loop is the region: control goes on
+/// past it normally, so nothing leaves early.
+@test
+fn aBreakInsideTheRegionDoesNotLeaveIt() {
+    let (model, tree) = modelOf("""
+        fn probe(_ items: Int[]) -> Int {
+            for i in items {
+                break
+            }
+            return 0
+        }
+        """)
+    let flow = model.analyzeControlFlow(nthStatement(tree, 0))
+    expect(flow.exitPoints.isEmpty)
+    expect(flow.returnStatements.isEmpty)
+    expect(flow.endPointIsReachable)
+}
+
+@test
+fn aBreakToALoopOutsideTheRegionIsAnExitPoint() {
+    let (model, tree) = modelOf("""
+        fn probe(_ items: Int[]) -> Int {
+            outer: for i in items {
+                for j in items {
+                    break outer
+                }
+            }
+            return 0
+        }
+        """)
+    var inner: StatementSyntax? = none
+    for node in tree.root.descendantNodes() where ForStatementSyntax.cast(node) != none {
+        inner = StatementSyntax.cast(node)
+    }
+
+    let flow = model.analyzeControlFlow(require(inner))
+    require(flow.exitPoints.count == 1)
+    expect(flow.exitPoints[0] is BoundBreak)
+    // 'items' may be empty, so the inner loop can also just finish.
+    expect(flow.endPointIsReachable)
+}

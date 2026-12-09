@@ -1,0 +1,302 @@
+module Main
+
+// The semantic model as an editor uses it (Symbols/SemanticModelTooling.sb):
+// one member bound at a time, a member's new text bound against the
+// compilation it was edited from, the names in scope at a position, what a
+// value offers after a dot, and every reference to a symbol. The items of
+// v0.9.3's tests/Sable.Symbols.Tests/ToolingTests.cs that #690 lists, test
+// for test. In module Main, where the library is (SilProgramTests.sb's
+// 'compiledWithLibrary' and 'parsedFile'). Run from the repository's root
+// with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Symbols
+import Sable.Concurrency
+import Compiler.Syntax
+import Sable.Syntax
+import Sable.Testing
+
+let toolingSource = """
+    module M
+
+    /// A point in the plane.
+    public struct Point {
+        public var x: Int
+        public var y: Int
+
+        public fn sum() -> Int {
+            return x + y
+        }
+
+        public fn scaled(by factor: Int) -> Point {
+            let doubled = factor * 2
+            return Point { x: x * doubled, y: y * doubled }
+        }
+    }
+
+    public class Base {
+        public fn greet() -> String => "hi"
+    }
+
+    public class Derived: Base {
+        public fn shout() -> String => greet()
+    }
+
+    fn use(_ p: Point, _ d: Derived) -> Int {
+        let total = p.sum()
+        for i in 0..<3 {
+            let inner = i + total
+            print(inner)
+        }
+        let later = 1
+        return total + later
+    }
+    """
+
+/// What the tests have compiled, kept for the rest of the run: a model
+/// holds its compilation 'unowned' (SemanticModel.compilation), and a test
+/// that keeps only the model would read a compilation that is gone.
+let keptCompilations: Mutex<Compilation[>..]> = Mutex([])
+
+/// The compilation, kept for the rest of the run.
+fn kept(_ compilation: Compilation) -> Compilation {
+    keptCompilations.withLock({ $0.append(compilation) })
+    return compilation
+}
+
+/// The source compiled with the library: the compilation, its file and the
+/// file's model.
+fn tooling(_ source: String = toolingSource) -> (compilation: Compilation, tree: SourceFile, model: SemanticModel) {
+    let tree = parsedFile("m.sb", source)
+    let compilation = kept(compiledWithLibrary([tree]))
+    return (compilation: compilation, tree: tree, model: compilation.getSemanticModel(tree))
+}
+
+/// The offset of the first 'marker' in the text, and 'offset' more.
+fn at(_ text: String, _ marker: String, _ offset: Int = 0) -> Int {
+    guard let found = text.firstIndex(of: marker) else {
+        fail("no '\(marker)' in the source")
+        return 0
+    }
+
+    return found.utf8Offset + offset
+}
+
+fn names(_ symbols: Symbol[>..]) -> String[>..] => symbols.map({ (s: Symbol) -> String in s.name })
+
+/// The first node of the tree that 'matches', and whose text is 'text'.
+fn nodeWithText(_ root: SyntaxNode, _ text: String, _ matches: (SyntaxNode) -> Bool) -> SyntaxNode? {
+    for node in root.descendantNodes() where matches(node) && node.text.trimmed() == text {
+        return node
+    }
+
+    return none
+}
+
+@test
+fn findMemberAnswersWithTheOutermostBindableDeclaration() {
+    let (_, tree, _) = tooling()
+    let member = require(SemanticModel.findMember(tree.root, at(tree.text, "doubled = factor")))
+    let function = require(FunctionDeclarationSyntax.cast(member))
+    expect(function.identifier.text == "scaled", function.identifier.text)
+    expect(SemanticModel.findMember(tree.root, at(tree.text, "public struct Point")) == none)
+}
+
+@test
+fn findTokenFindsTheNameEndingAtTheCaret() {
+    let (_, tree, _) = tooling()
+    let position = at(tree.text, "doubled = factor", "doubled".utf8Count)
+    expect(SemanticModel.findToken(tree.root, position)?.text == "doubled")
+    expect(SemanticModel.findToken(tree.root, position - 3)?.text == "doubled")
+}
+
+@test
+fn aMemberModelBindsOnlyItsMember() {
+    let (_, tree, model) = tooling()
+    let member = require(SemanticModel.findMember(tree.root, at(tree.text, "let total")))
+    let memberModel = model.getMemberModel(member)
+    expect(memberModel === model.getMemberModel(member))
+
+    let call = require(nodeWithText(tree.root, "p.sum()", { InvocationExpressionSyntax.cast($0) != none }))
+    expect(memberModel.getTypeOf(call)?.toDisplayString() == "Int")
+
+    // Another member's expressions are not bound by it.
+    let product = require(nodeWithText(tree.root, "factor * 2", { BinaryExpressionSyntax.cast($0) != none }))
+    expect(memberModel.getTypeOf(product) == none)
+}
+
+@test
+fn lookupSymbolsSeesLocalsDeclaredBeforeThePositionAndNothingAfter() {
+    let (_, tree, model) = tooling()
+    let seen = names(model.lookupSymbols(at(tree.text, "print(inner)")))
+    for name in ["inner", "i", "total", "p", "Point", "use", "print"] {
+        expect(seen.contains(name), name)
+    }
+
+    expect(!seen.contains("later"))
+    expect(!seen.contains("doubled"))
+    // Nearest first.
+    expect((seen.firstIndex(of: "inner") ?? Int.max) < (seen.firstIndex(of: "Point") ?? -1))
+}
+
+@test
+fn lookupSymbolsInAMethodSeesTheTypesMembers() {
+    let (_, tree, model) = tooling()
+    let seen = names(model.lookupSymbols(at(tree.text, "let doubled")))
+    for name in ["factor", "x", "sum"] {
+        expect(seen.contains(name), name)
+    }
+
+    expect(!seen.contains("doubled"))
+    let inherited = names(model.lookupSymbols(at(tree.text, "=> greet()", 3)))
+    expect(inherited.contains("greet"))
+    expect(inherited.contains("shout"))
+}
+
+@test
+fn lookupSymbolsInAnEmptyLineOfABlock() {
+    let source = toolingSource.replacing("    let later = 1\n", with: "    let later = 1\n    \n")
+    let (_, tree, model) = tooling(source)
+    let seen = names(model.lookupSymbols(at(tree.text, "let later = 1\n    ", "let later = 1\n    ".utf8Count)))
+    expect(seen.contains("later"))
+    expect(seen.contains("total"))
+    expect(!seen.contains("inner"))
+}
+
+/// The type of module M named 'name'.
+fn typeOfM(_ compilation: Compilation, _ name: String) -> NamedTypeSymbol? {
+    return compilation.getModule("M")?.members.first(where: { $0.name == name }) as? NamedTypeSymbol
+}
+
+@test
+fn getMembersOfIncludesInheritedMembers() {
+    let (compilation, _, model) = tooling()
+    let derived = names(model.getMembersOf(require(typeOfM(compilation, "Derived"))))
+    expect(derived.contains("shout"))
+    expect(derived.contains("greet"))
+    expect(names(model.getMembersOf(require(typeOfM(compilation, "Point")))).contains("x"))
+    expect(names(model.getMembersOf(compilation.core.string)).contains("count"))
+}
+
+@test
+fn getSymbolAtResolvesUsesDeclarationsCallsAndTypeNames() {
+    let (_, tree, model) = tooling()
+    expect(model.getSymbolAt(at(tree.text, "sum()\n", 1))?.kind == .Function)
+    let sum = model.getSymbolAt(at(tree.text, "p.sum()", 3))
+    expect(sum?.name == "sum")
+    expect(sum is FunctionSymbol)
+
+    let type = model.getSymbolAt(at(tree.text, "_ p: Point", 6))
+    expect(type?.name == "Point")
+    expect(type is NamedTypeSymbol)
+
+    expect(model.getSymbolAt(at(tree.text, "total + later", 1))?.kind == .Local)
+    expect(model.getSymbolAt(at(tree.text, "factor: Int", 1))?.kind == .Parameter)
+    expect(model.getSymbolAt(at(tree.text, "return x + y", 7))?.kind == .Field)
+    expect(model.getSymbolAt(at(tree.text, "=> greet()", 4))?.name == "greet")
+}
+
+@test
+fn getSymbolAtResolvesImplicitMemberAccesses() {
+    let (_, tree, model) = tooling("""
+        module M
+
+        enum Kind {
+            Automatic
+            Decimal
+        }
+
+        struct Spec {
+            public var kind: Kind = .Automatic
+        }
+
+        fn pick(_ k: Kind) -> Kind {
+            let other: Kind = .Decimal
+            if k == .Automatic {
+                return other
+            }
+            return .Decimal
+        }
+
+        fn code(_ k: Kind) -> Int {
+            return match k {
+                case .Automatic => 0
+                case _ => if k == Kind.Decimal { 1 } else { 2 }
+            }
+        }
+        """)
+    let automatic = require(model.getSymbolAt(at(tree.text, ".Automatic\n", 2)))
+    expect(automatic.name == "Automatic")
+    expect(!automatic.declarations.isEmpty)
+    let decimalCase = require(model.getSymbolAt(at(tree.text, ".Decimal\n", 2)))
+    expect(decimalCase.name == "Decimal")
+
+    expect(model.getSymbolAt(at(tree.text, ".Automatic {", 2)) === automatic)
+    expect(model.getSymbolAt(at(tree.text, ".Automatic =>", 2)) === automatic)
+    expect(model.getSymbolAt(at(tree.text, "Kind.Decimal", 6)) === decimalCase)
+    expect(model.getSymbolAt(at(tree.text, "Automatic\n    Decimal", 1)) === automatic)
+    // Its declaration, the default, the comparison and the pattern.
+    expect(model.findReferences(automatic).count == 4, "\(model.findReferences(automatic).count)")
+}
+
+/// The text a span covers.
+fn spanned(_ text: String, _ span: TextSpan) -> String => String.fromUtf8Lossy(U8[>..](text.utf8Bytes()[span.start..<(span.start + span.length)]))
+
+@test
+fn findReferencesFindsTheDeclarationAndEveryUse() {
+    let (_, tree, model) = tooling()
+    let total = require(model.getSymbolAt(at(tree.text, "let total", 5)))
+    let spans = model.findReferences(total)
+    expect(spans.count == 3, "\(spans.count)")
+    for span in spans {
+        expect(spanned(tree.text, span) == "total", spanned(tree.text, span))
+    }
+
+    let point = require(model.getSymbolAt(at(tree.text, "struct Point", 8)))
+    expect(model.findReferences(point).count == 4, "\(model.findReferences(point).count)")
+
+    // A field: its declaration, its two uses, and the label that
+    // initialises it.
+    let x = require(model.getSymbolAt(at(tree.text, "var x", 4)))
+    expect(x.kind == .Field)
+    expect(model.findReferences(x).count == 4, "\(model.findReferences(x).count)")
+    expect(model.getSymbolAt(at(tree.text, "{ x: x", 2)) === x)
+
+    let doubled = require(model.getSymbolAt(at(tree.text, "let doubled", 5)))
+    expect(model.findReferences(doubled).count == 3, "\(model.findReferences(doubled).count)")
+}
+
+@test
+fn findReferencesWorksAcrossFiles() {
+    let first = parsedFile("a.sb", "module M\npublic fn helper() -> Int => 1\n")
+    let second = parsedFile("b.sb", "module M\nfn a() -> Int => helper() + helper()\n")
+    let compilation = kept(compiledWithLibrary([first, second]))
+    let firstModel = compilation.getSemanticModel(first)
+    let secondModel = compilation.getSemanticModel(second)
+    let helper = require(firstModel.getSymbolAt(at(first.text, "helper")))
+    expect(firstModel.findReferences(helper).count == 1)
+    expect(secondModel.findReferences(helper).count == 2)
+}
+
+@test
+fn aSpeculativeModelBindsNewTextAgainstTheOldSymbols() {
+    let (_, tree, model) = tooling()
+    let position = at(tree.text, "let later = 1")
+    let edited = tree.parsed.withChange(TextChange(TextSpan(start: position, length: 0), "let fresh = p.sum() * 2\n    "))
+    let editedRoot = SyntaxNode(edited.root)
+    let original = require(SemanticModel.findMember(tree.root, position))
+    let replacement = require(SemanticModel.findMember(editedRoot, position))
+
+    let caret = at(edited.text, "let later")
+    let speculative = model.getSpeculativeModel(original, replacement, caret)
+    expect(names(speculative.lookupSymbols(caret)).contains("fresh"))
+
+    let multiply = require(nodeWithText(editedRoot, "p.sum() * 2", { BinaryExpressionSyntax.cast($0) != none }))
+    expect(speculative.getTypeOf(multiply)?.toDisplayString() == "Int")
+
+    // The symbol is the compilation's own.
+    let call = require(nodeWithText(editedRoot, "p.sum()", { InvocationExpressionSyntax.cast($0) != none }))
+    let sum = require(speculative.getSymbolOf(call))
+    expect(model.getSymbolAt(at(tree.text, "fn sum", 3)) === sum)
+}

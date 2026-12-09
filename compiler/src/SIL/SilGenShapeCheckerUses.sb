@@ -274,20 +274,12 @@ extension ShapeChecker {
     }
 
     fn callAllowed(_ call: BoundCall) -> Bool {
-        // Through the slot another method introduces: a call of that.
-        var callee = call.function
-        if !(call.receiver is BoundSuperAccess) && SilGen.hasSelf(call.function) && generator.isDynamic(call.function), let root = generator.dynamicRoot(call.function) {
-            callee = root
-        }
+        let callee = call.function
 
-        if callee !== call.function && !SilGen.isGeneric(callee) {
-            let substitution = call.substitution
-            return simple(call.type) && argumentsSimple(call.arguments) && substitution.parameters.allSatisfy({ !self.mentions(substitution.apply($0)) }) || no()
-        }
-
-        // 'type(of: x)': the metadata, or an object's own class.
+        // 'type(of: x)': the metadata, or an object's own class; of an
+        // array of them, the array's, made from the element's (#719).
         if callee.name == "type", let moduleSymbol = callee.containingSymbol as? ModuleSymbol, moduleSymbol.name == "Sable.Core" {
-            return call.arguments.count == 1 && isOwn(call.arguments[0].type)
+            return call.arguments.count == 1 && (isOwn(call.arguments[0].type) || isOwnArray(call.arguments[0].type))
         }
 
         if let declaring = callee.containingSymbol as? NamedTypeSymbol, declaring.typeKind == .Protocol {
@@ -313,15 +305,10 @@ extension ShapeChecker {
             return true
         }
 
-        // A task's, which the compiler writes: its class is one for every
-        // result.
+        // A task's, which the compiler writes: its class is laid out for
+        // its result, so its code is not compiled once.
         if SilGen.isCompilerWritten(callee), let task = core.task, let container = callee.containingSymbol, container === task {
-            var onTask = true
-            if let receiver = call.receiver, !(receiver is BoundTypeExpression), !(receiver.type is NamedTypeSymbol) {
-                onTask = false
-            }
-
-            return SilGen.tasksCompiledOnce && simple(call.type) && argumentsSimple(call.arguments) && onTask || no()
+            return no()
         }
 
         if let builtin = callee.builtin {
@@ -730,9 +717,10 @@ extension ShapeChecker {
             return true
         }
 
-        // A task's value, and its handle.
-        if let task = core.task, let container = field.containingSymbol, container === task, field.name == "value" || field.name == "handle", let taskReceiver = access.receiver {
-            return SilGen.tasksCompiledOnce && simple(taskReceiver.type) && simple(access.type)
+        // A task's value, and its handle: its class is laid out for its
+        // result.
+        if let task = core.task, let container = field.containingSymbol, container === task, field.name == "value" || field.name == "handle", access.receiver != none {
+            return false
         }
 
         // A stored field of a generic struct this function holds, where its

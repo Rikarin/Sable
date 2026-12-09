@@ -16,26 +16,37 @@ import Sable.Collections
 /// (InstrumentProfile): the runtime keeps, for each site, the first four
 /// functions it reached and how often, and how often anything else, and
 /// writes them as the program ends (runtime/profile.c). '--profile-use'
-/// reads that (ProfileData), and a site whose most reached function had at
-/// least 'dominant' of its calls, and at least 'fewest', tests for that
-/// function and calls it directly (UseProfile) — where the inliner can then
-/// take its body — the call as it was left for anything else. The test is
-/// of the function itself, so a wrong guess costs a comparison, never a
-/// wrong call.
+/// reads that (ProfileData), and a site of at least 'fewest' calls whose
+/// most reached function — or two most reached, together — had at least
+/// 'dominant' of them tests for each and calls it directly (UseProfile) —
+/// where the inliner can then take its body — the call as it was left for
+/// anything else. The test is of the function itself, so a wrong guess
+/// costs a comparison, never a wrong call; and it is of the function rather
+/// than the receiver's class, so one guess covers every class that
+/// inherits the function, however many overrides the hierarchy has.
 ///
 /// A site is named by its function, which of the function's indirect
 /// calls it is, and a fingerprint of the function's SIL as it is when
 /// counted: so a function changed since, or built another way, has sites
 /// no profile names, and a stale profile is only unused. Both passes run
-/// at the same place among the optimising passes, after the static
-/// devirtualisation and before the inliner.
+/// at the same place among the optimising passes: after the static
+/// devirtualisation, and before the speculative one by class shape
+/// (SpeculativeDevirtualise) and the inliner. The profile's guess is put
+/// first: a call it guessed at is left alone by the guesses from the
+/// class shape, which are made, as without a profile, at the calls it does
+/// not know or knows no function dominant at.
 public struct CallProfile {
     /// The first line of a profile.
     public static let header: String = "sable-profile 1"
 
-    /// The share of a site's calls its most reached function must have had
-    /// to be guessed.
-    public static let dominant: F64 = 0.9
+    /// The share of a site's calls its most reached function, or its two
+    /// most reached together, must have had to be guessed. .NET's guarded
+    /// devirtualisation guesses a class seen in at least 30% of a site's
+    /// calls; 'dominant' asks the guesses to cover most of them.
+    public static let dominant: F64 = 0.6
+
+    /// The most functions one site guesses at, as from the class shape.
+    public static let mostGuesses: Int = SpeculativeDevirtualise.mostGuesses
 
     /// The fewest calls a site must have made to be guessed for.
     public static let fewest: Int = 64
@@ -225,10 +236,11 @@ public final class InstrumentProfile: SilPass {
     }
 }
 
-/// Guesses each indirect call's callee where a profile says one function
-/// took nearly all its calls (CallProfile): 'function_is' tests for it, and
-/// it is called directly — a closure's code given the closure's context —
-/// the call as it was left for anything else.
+/// Guesses each indirect call's callee where a profile says one function,
+/// or two, took most of its calls (CallProfile): 'function_is' tests for
+/// each, the most reached first, and it is called directly — a closure's
+/// code given the closure's context — the call as it was left for
+/// anything else.
 public final class UseProfile: SilPass {
     let profile: ProfileData
 
@@ -251,21 +263,42 @@ public final class UseProfile: SilPass {
                 continue
             }
 
-            // The first of the most reached, as .NET's MaxBy gives it.
-            var most = site.targets[0]
-            for target in site.targets {
-                if target.count > most.count {
-                    most = target
-                }
-            }
-
-            guard F64(most.count) >= CallProfile.dominant * F64(site.total), let target = silModule.find(most.function), !target.blocks.isEmpty, UseProfile.fits(call, target) else {
+            let targets = UseProfile.guesses(site, call, silModule)
+            if targets.isEmpty {
                 continue
             }
 
-            UseProfile.speculate(function, call, target)
+            UseProfile.speculate(function, call, targets)
             guessed += 1
         }
+    }
+
+    /// The fewest of the site's most reached functions, at most
+    /// 'mostGuesses', that took 'dominant' of its calls between them —
+    /// each one the call can make — or none.
+    static fn guesses(_ site: ProfileSite, _ call: SilInstruction, _ silModule: SilModule) -> SilFunction[>..] {
+        // The most reached first; of two reached as often, the first kept.
+        var left = site.targets
+        var targets: SilFunction[>..] = []
+        var covered = 0
+        while targets.count < CallProfile.mostGuesses && !left.isEmpty && F64(covered) < CallProfile.dominant * F64(site.total) {
+            var most = 0
+            for i in 1..<left.count {
+                if left[i].count > left[most].count {
+                    most = i
+                }
+            }
+
+            let (name, count) = left.remove(at: most)
+            guard let target = silModule.find(name), !target.blocks.isEmpty, UseProfile.fits(call, target) else {
+                return []
+            }
+
+            targets.append(target)
+            covered += count
+        }
+
+        return F64(covered) >= CallProfile.dominant * F64(site.total) ? targets : []
     }
 
     static fn sameTypes(_ a: SilType[>..], _ b: SilType[>..], from: Int = 0) -> Bool {
@@ -317,18 +350,19 @@ public final class UseProfile: SilPass {
         return own.isSubclassOf(selfType) || selfType.isSubclassOf(own)
     }
 
-    /// The call made two: a test of its callee against the function, and a
-    /// direct call of that where it holds; the call itself otherwise. The
-    /// two meet where the call went on, with its result.
-    static fn speculate(_ function: SilFunction, _ call: SilInstruction, _ target: SilFunction) {
+    /// The call made one for each function and one more: a test of its
+    /// callee against each function in turn, and a direct call of the first
+    /// that holds; the call itself where none does. They meet where the call
+    /// went on, with its result.
+    static fn speculate(_ function: SilFunction, _ call: SilInstruction, _ targets: SilFunction[>..]) {
         let block = call.block!
         let location = call.location
         let at = SilEdit.indexOf(block.instructions, call)
         let callee = call.operands[0]
-        var arguments: SilValue[>..] = []
+        var given: SilValue[>..] = []
         var a = 1
         while a < call.operands.count {
-            arguments.append(call.operands[a])
+            given.append(call.operands[a])
             a += 1
         }
 
@@ -357,38 +391,48 @@ public final class UseProfile: SilPass {
         }
 
         _ = block.instructions.remove(at: at)
-        let reference = block.append(SilEdit.placed(FunctionRefInst(target.name, target.type), none, location))
-        let guessed = block.append(SilEdit.placed(BuiltinInst("function_is", SilType.bool, [callee, reference]), none, location))
-        let direct = function.addBlock()
-        let fallback = function.addBlock()
-        _ = block.append(SilEdit.placed(CondBranchInst(guessed, direct, [], fallback, []), none, location))
+        var testing = block
+        for target in targets {
+            let reference = testing.append(SilEdit.placed(FunctionRefInst(target.name, target.type), none, location))
+            let guessed = testing.append(SilEdit.placed(BuiltinInst("function_is", SilType.bool, [callee, reference]), none, location))
+            let direct = function.addBlock()
+            let next = function.addBlock()
+            _ = testing.append(SilEdit.placed(CondBranchInst(guessed, direct, [], next, []), none, location))
+            testing = next
 
-        // The guess: a method's self seen as the class the function takes it
-        // as (its class inherits that function, so it is one); a closure's
-        // context copied for its code, and destroyed after.
-        var context: SilValue? = none
-        if callee.type is ThickFunctionType {
-            let made = direct.append(SilEdit.placed(BuiltinInst("closure_context", SilType.object, [callee]), none, location))
-            context = made
-            arguments.append(made)
-        } else if !arguments.isEmpty && !(target.type.parameters[0] == arguments[0].type) {
-            arguments[0] = direct.append(SilEdit.placed(UncheckedRefCastInst(arguments[0], target.type.parameters[0] as! ClassType), none, location))
-        }
-
-        if let apply = call as? ApplyInst {
-            let made = direct.append(SilEdit.placed(ApplyInst(reference, apply.type, arguments), none, location))
-            if let held = context {
-                _ = direct.append(SilEdit.placed(DestroyValueInst(held), none, location))
+            // The guess: a method's self seen as the class the function takes
+            // it as (its class inherits that function, so it is one); a
+            // closure's context copied for its code, and destroyed after.
+            var arguments = given
+            var context: SilValue? = none
+            if callee.type is ThickFunctionType {
+                let made = direct.append(SilEdit.placed(BuiltinInst("closure_context", SilType.object, [callee]), none, location))
+                context = made
+                arguments.append(made)
+            } else if !arguments.isEmpty && !(target.type.parameters[0] == arguments[0].type) {
+                arguments[0] = direct.append(SilEdit.placed(UncheckedRefCastInst(arguments[0], target.type.parameters[0] as! ClassType), none, location))
             }
 
-            _ = direct.append(SilEdit.placed(BranchInst(rest!, apply.hasResult ? [made as SilValue] : []), none, location))
-            _ = fallback.append(apply)
-            _ = fallback.append(SilEdit.placed(BranchInst(rest!, apply.hasResult ? [apply as SilValue] : []), none, location))
+            if let apply = call as? ApplyInst {
+                let made = direct.append(SilEdit.placed(ApplyInst(reference, apply.type, arguments), none, location))
+                if let held = context {
+                    _ = direct.append(SilEdit.placed(DestroyValueInst(held), none, location))
+                }
+
+                _ = direct.append(SilEdit.placed(BranchInst(rest!, apply.hasResult ? [made as SilValue] : []), none, location))
+            } else if let tryApply = call as? TryApplyInst {
+                let normal = UseProfile.through(function, tryApply.normal, context, location)
+                let error = UseProfile.through(function, tryApply.error, context, location)
+                _ = direct.append(SilEdit.placed(TryApplyInst(reference, tryApply.resultType, arguments, normal, error), none, location))
+            }
+        }
+
+        // Where no guess holds, the call as it was.
+        if let apply = call as? ApplyInst {
+            _ = testing.append(apply)
+            _ = testing.append(SilEdit.placed(BranchInst(rest!, apply.hasResult ? [apply as SilValue] : []), none, location))
         } else if let tryApply = call as? TryApplyInst {
-            let normal = UseProfile.through(function, tryApply.normal, context, location)
-            let error = UseProfile.through(function, tryApply.error, context, location)
-            _ = direct.append(SilEdit.placed(TryApplyInst(reference, tryApply.resultType, arguments, normal, error), none, location))
-            _ = fallback.append(tryApply)
+            _ = testing.append(tryApply)
         }
     }
 

@@ -1,0 +1,547 @@
+module Compiler.Syntax
+
+// Incremental reparsing (ParsedFile.withChange, Syntax/Incremental.sb):
+// tests/Sable.Syntax.Tests/IncrementalTests.cs of v0.9.3, test for test,
+// with InterpolationTests.AnEditThatInsertsTextWithNoValue and
+// LookaheadTests.AnIncrementalParseAnswersTheSame (#691). The contract is
+// simple and absolute: an edit gives the tree and the diagnostics a full
+// parse of the edited text gives. Each test holds the two to the same
+// 'sable dump tree' text, which has every token with its trivia and flags,
+// so however clever the reuse gets it cannot quietly make another tree.
+// (IncrementalTimingTests timed an edit against a parse; no test here
+// depends on the clock.) Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+import Sable.Testing
+
+/// What the tests of incremental reparsing share.
+struct Reparsing {
+    static let sample = """
+        module App
+
+        import Sable.IO
+
+        public struct Point {
+            public var x: F64
+            public var y: F64
+
+            public fn length() -> F64 => (x * x + y * y).sqrt()
+        }
+
+        public union Shape {
+            Circle(radius: F64)
+            Rect(width: F64, height: F64)
+        }
+
+        public enum Direction { North, South, East, West }
+
+        public fn area(_ s: Shape) -> F64 {
+            return match s {
+                case .Circle(let r) => 3.14 * r * r
+                case .Rect(let w, let h) => w * h
+            }
+        }
+
+        public fn main() {
+            let p = Point { x: 1.0, y: 2.0 }
+            for i in 0..<10 {
+                print("\\(i): \\(p.length())")
+            }
+        }
+        """
+
+    static fn parse(_ text: String) -> ParsedFile => ParsedFile.parse(text, ParseOptions.host)
+
+    /// A parse as text: every node and token, with its span, text, trivia
+    /// and flags, then every diagnostic.
+    static fn dump(_ file: ParsedFile) -> String => SyntaxDump.tree(file.root, file.diagnostics)
+
+    /// The byte offset of the first 'needle' in 'text'; -1 if none.
+    static fn offset(of needle: String, in text: String) -> Int {
+        let haystack = text.utf8Bytes()
+        let wanted = needle.utf8Bytes()
+        var at = 0
+        while at + wanted.count <= haystack.count {
+            var matches = true
+            for i in 0..<wanted.count {
+                if haystack[at + i] != wanted[i] {
+                    matches = false
+                    break
+                }
+            }
+
+            if matches {
+                return at
+            }
+
+            at += 1
+        }
+
+        return -1
+    }
+
+    /// The byte offset of the last 'needle' in 'text'; -1 if none.
+    static fn lastOffset(of needle: String, in text: String) -> Int {
+        var found = -1
+        var rest = 0
+        while true {
+            let next = Reparsing.offset(of: needle, in: TextSpan(from: rest, to: text.utf8Count).of(text))
+            if next < 0 {
+                return found
+            }
+
+            found = rest + next
+            rest = found + 1
+        }
+    }
+
+    /// 'text' 'count' times over.
+    static fn repeated(_ text: String, _ count: Int) -> String {
+        var made = ""
+        for _ in 0..<count {
+            made += text
+        }
+
+        return made
+    }
+
+    /// The edit made incrementally gives the text, the tree and the
+    /// diagnostics a full parse of the edited text gives; the edited file.
+    static fn expectSameAsFullParse(_ before: ParsedFile, _ change: TextChange, file: String = #file, line: Int = #line) -> ParsedFile {
+        let incremental = before.withChange(change)
+        let expected = TextChange.apply([change], to: before.text)
+        expect(incremental.text == expected, "the edited text is not the text with the edit made", file: file, line: line)
+        expect(incremental.root.fullText == expected, "the edited tree does not give back the edited text", file: file, line: line)
+        let full = ParsedFile.parse(expected, before.options)
+        let want = Reparsing.dump(full)
+        let got = Reparsing.dump(incremental)
+        expect(want == got, "replacing \(change.span.start)..\(change.span.end) with \"\(change.newText)\": the incremental parse differs from a full one\n---- full ----\n\(want)---- incremental ----\n\(got)", file: file, line: line)
+        return incremental
+    }
+
+    /// A file of 'count' generated structs.
+    static fn generated(_ moduleName: String, _ count: Int, named: Bool) -> String {
+        var text = "module \(moduleName)\n"
+        for i in 0..<count {
+            text += "public struct Item\(i) {\n    public var id: U64\n"
+            if named {
+                text += "    public var name: String\n"
+            }
+
+            text += "    public fn describe() -> String => \"item\"\n    public fn total(_ qty: Int) -> Int {\n        var sum = 0\n"
+            text += named ? "        for k in 0..<qty { sum += k * \(i) }\n" : "        for k in 0..<qty { sum += k }\n"
+            text += "        return sum\n    }\n}\n"
+        }
+
+        return text
+    }
+
+    /// The .sb files of a directory of the repository, by name.
+    static fn files(in directory: String) -> String[>..] {
+        var found: String[>..] = []
+        do {
+            for name in try Directory.list(directory) {
+                if name.hasSuffix(".sb") {
+                    found.append(directory + "/" + name)
+                }
+            }
+        } catch {
+            fail("cannot list \(directory): run from the repository's root")
+        }
+
+        return found
+    }
+
+    static fn read(_ path: String) -> String {
+        do {
+            return try File.read(path)
+        } catch {
+            fail("cannot read \(path)")
+            return ""
+        }
+    }
+}
+
+// ---- Targeted edits --------------------------------------------------------
+
+@test
+fn insertingInsideAFunctionBody() {
+    let index = Reparsing.offset(of: "3.14", in: Reparsing.sample)
+    Reparsing.expectSameAsFullParse(Reparsing.parse(Reparsing.sample), TextChange(TextSpan(start: index, length: 4), "3.14159"))
+}
+
+@test
+fn insertingANewMemberInTheMiddle() {
+    let index = Reparsing.offset(of: "    public fn length()", in: Reparsing.sample)
+    Reparsing.expectSameAsFullParse(Reparsing.parse(Reparsing.sample), TextChange(TextSpan(start: index, length: 0), "    public var z: F64\n\n"))
+}
+
+@test
+fn deletingAWholeMember() {
+    let start = Reparsing.offset(of: "public enum Direction", in: Reparsing.sample)
+    let end = start + Reparsing.offset(of: "\n", in: TextSpan(from: start, to: Reparsing.sample.utf8Count).of(Reparsing.sample)) + 1
+    Reparsing.expectSameAsFullParse(Reparsing.parse(Reparsing.sample), TextChange(TextSpan(from: start, to: end), ""))
+}
+
+@test
+fn renamingATypeUsedLater() {
+    let index = Reparsing.offset(of: "Point {", in: Reparsing.sample)
+    Reparsing.expectSameAsFullParse(Reparsing.parse(Reparsing.sample), TextChange(TextSpan(start: index, length: 5), "Vector"))
+}
+
+@test
+fn editAtTheVeryStart() {
+    Reparsing.expectSameAsFullParse(Reparsing.parse(Reparsing.sample), TextChange(TextSpan(start: 0, length: 0), "// a leading comment\n"))
+}
+
+@test
+fn editAtTheVeryEnd() {
+    Reparsing.expectSameAsFullParse(Reparsing.parse(Reparsing.sample), TextChange(TextSpan(start: Reparsing.sample.utf8Count, length: 0), "\nfn extra() { }\n"))
+}
+
+@test
+fn deletingEverything() {
+    Reparsing.expectSameAsFullParse(Reparsing.parse(Reparsing.sample), TextChange(TextSpan(start: 0, length: Reparsing.sample.utf8Count), ""))
+}
+
+@test
+fn anEditThatBreaksTheFile() {
+    let index = Reparsing.offset(of: "public union Shape {", in: Reparsing.sample)
+    Reparsing.expectSameAsFullParse(Reparsing.parse(Reparsing.sample), TextChange(TextSpan(start: index + 19, length: 0), "   // oops"))
+}
+
+/// Typing the second '/' must not let the old tokens after it survive.
+@test
+fn anEditThatOpensAComment() {
+    let index = Reparsing.offset(of: "public enum", in: Reparsing.sample)
+    Reparsing.expectSameAsFullParse(Reparsing.parse(Reparsing.sample), TextChange(TextSpan(start: index, length: 0), "/*"))
+}
+
+@test
+fn anEditThatOpensAString() {
+    let index = Reparsing.offset(of: "public enum", in: Reparsing.sample)
+    Reparsing.expectSameAsFullParse(Reparsing.parse(Reparsing.sample), TextChange(TextSpan(start: index, length: 0), "\""))
+}
+
+@test
+fn anEditThatRemovesABrace() {
+    let index = Reparsing.offset(of: "public struct Point {", in: Reparsing.sample) + 20
+    Reparsing.expectSameAsFullParse(Reparsing.parse(Reparsing.sample), TextChange(TextSpan(start: index, length: 1), ""))
+}
+
+@test
+fn anEditInsideAUnionBody() {
+    let index = Reparsing.offset(of: "Rect(width", in: Reparsing.sample)
+    Reparsing.expectSameAsFullParse(Reparsing.parse(Reparsing.sample), TextChange(TextSpan(start: index, length: 4), "Square"))
+}
+
+@test
+fn anEditInsideAnEnumBody() {
+    let index = Reparsing.offset(of: "South", in: Reparsing.sample)
+    Reparsing.expectSameAsFullParse(Reparsing.parse(Reparsing.sample), TextChange(TextSpan(start: index, length: 5), "Down"))
+}
+
+/// Each 'F64' renamed in turn, each edit from the last incremental parse.
+@test
+fn sequentialEditsStayCorrect() {
+    var file = Reparsing.parse(Reparsing.sample)
+    var text = Reparsing.sample
+    for _ in 0..<20 {
+        let index = Reparsing.offset(of: "F64", in: file.text)
+        if index < 0 {
+            break
+        }
+
+        let change = TextChange(TextSpan(start: index, length: 3), "Double")
+        text = TextChange.apply([change], to: text)
+        file = Reparsing.expectSameAsFullParse(file, change)
+    }
+
+    expect(file.text == text)
+    expect(Reparsing.offset(of: "F64", in: file.text) < 0)
+}
+
+// ---- Typing ----------------------------------------------------------------
+
+@test
+fn typingAFunctionOneCharacterAtATime() {
+    var file = Reparsing.parse(Reparsing.sample)
+    var position = Reparsing.sample.utf8Count
+    for character in "\npublic fn typed(a: Int) -> Int => a * 2\n" {
+        let typed = "\(character)"
+        file = Reparsing.expectSameAsFullParse(file, TextChange(TextSpan(start: position, length: 0), typed))
+        position += typed.utf8Count
+    }
+}
+
+@test
+fn deletingBackwardsOneCharacterAtATime() {
+    var file = Reparsing.parse(Reparsing.sample)
+    var remaining = Reparsing.sample.utf8Count
+    for _ in 0..<60 {
+        if remaining == 0 {
+            break
+        }
+
+        file = Reparsing.expectSameAsFullParse(file, TextChange(TextSpan(start: remaining - 1, length: 1), ""))
+        remaining -= 1
+    }
+}
+
+// ---- Random edits ----------------------------------------------------------
+
+/// Random edits to each of examples/, each from the file's own parse.
+@test
+fn randomEditsOnTheCorpusMatchAFullParse() {
+    var random = SeededRandomNumberGenerator(seed: 20261120)
+    let insertions = [" ", "\n", "x", "}", "{", "(", ")", "\"", "/*", "//", "fn ", "let ", ".", ",", "#if A\n", "public ", "0", "=>", "<", ">"]
+    for path in Reparsing.files(in: "examples") {
+        let original = Reparsing.parse(Reparsing.read(path))
+        let length = original.text.utf8Count
+        for _ in 0..<120 {
+            let position = Reparsing.scalarStart(original.text, Int.random(in: 0...length, using: &random))
+            let inserted = insertions[Int.random(in: 0..<insertions.count, using: &random)]
+            let kind = Int.random(in: 0..<3, using: &random)
+            var deleted = 0
+            if kind == 1 {
+                deleted = Int.random(in: 1..<12, using: &random)
+            } else if kind == 2 {
+                deleted = Int.random(in: 0..<6, using: &random)
+            }
+
+            let end = Reparsing.scalarStart(original.text, (position + deleted).min(other: length))
+            Reparsing.expectSameAsFullParse(original, TextChange(TextSpan(from: position, to: end), kind == 1 ? "" : inserted))
+        }
+    }
+}
+
+@test
+fn randomEditsOnAGeneratedFileMatchAFullParse() {
+    let original = Reparsing.parse(Reparsing.generated("Generated", 40, named: false))
+    let length = original.text.utf8Count
+    var random = SeededRandomNumberGenerator(seed: 20261121)
+    for _ in 0..<200 {
+        let position = Int.random(in: 0..<length, using: &random)
+        if Int.random(in: 0..<2, using: &random) == 0 {
+            Reparsing.expectSameAsFullParse(original, TextChange(TextSpan(start: position, length: 0), "qz"))
+        } else {
+            Reparsing.expectSameAsFullParse(original, TextChange(TextSpan(from: position, to: (position + 3).min(other: length)), ""))
+        }
+    }
+}
+
+/// Edits one after another to the same file, each from the last
+/// incremental result and never from a fresh parse, into files that have
+/// errors already: what an editor's buffer looks like.
+@test
+fn chainedEditsMatchAFullParseExactly() {
+    let snippets = [
+        "", " ", "\n", "x", "(", ")", "{", "}", "[", "]", ".", ",", ";", "fn ", "let ", "struct ", "+", "=", "\"", "\\(", "<", ">", "?", "//", "/*", "*/", "case ",
+        "=>", "1", "_", "while ", "else ",
+    ]
+    var files = Reparsing.files(in: "tests/corpus")
+    files.append(contentsOf: Reparsing.files(in: "examples"))
+    var random = SeededRandomNumberGenerator(seed: 20261121)
+    for round in 0..<60 {
+        var file = Reparsing.parse(Reparsing.read(files[Int.random(in: 0..<files.count, using: &random)]))
+        var history: String[>..] = []
+        for step in 0..<25 {
+            let length = file.text.utf8Count
+            let start = Reparsing.scalarStart(file.text, Int.random(in: 0...length, using: &random))
+            var deleted = 0
+            if Int.random(in: 0..<4, using: &random) == 0 {
+                deleted = Int.random(in: 0..<6, using: &random)
+            }
+
+            let end = Reparsing.scalarStart(file.text, (start + deleted).min(other: length))
+            let inserted = snippets[Int.random(in: 0..<snippets.count, using: &random)]
+            history.append("@\(start)-\(end - start)+\(inserted)")
+            file = file.withChange(TextChange(TextSpan(from: start, to: end), inserted))
+            let full = ParsedFile.parse(file.text, file.options)
+            if Reparsing.dump(full) != Reparsing.dump(file) {
+                fail("round \(round), step \(step): the incremental parse differs from a full one after \(history.joined(separator: " "))")
+                return
+            }
+        }
+    }
+}
+
+extension Reparsing {
+    /// The offset, or the start of the scalar it is inside.
+    static fn scalarStart(_ text: String, _ offset: Int) -> Int {
+        let bytes = text.utf8Bytes()
+        var at = offset
+        while at > 0 && at < bytes.count && (bytes[at] & 0xC0) == 0x80 {
+            at -= 1
+        }
+
+        return at
+    }
+}
+
+// ---- Reuse -----------------------------------------------------------------
+
+/// After a one-letter edit, the members it did not touch are the very same
+/// green nodes as before.
+@test
+fn mostMembersAreReusedAfterASmallEdit() {
+    let text = Reparsing.generated("Bench", 1000, named: true)
+    let file = Reparsing.parse(text)
+    let updated = file.withChange(TextChange(TextSpan(start: Reparsing.offset(of: "Item500", in: text) + 4, length: 0), "z"))
+    guard let before = CompilationUnitSyntax.cast(SyntaxNode(file.root)), let after = CompilationUnitSyntax.cast(SyntaxNode(updated.root)) else {
+        fail("not a compilation unit")
+        return
+    }
+
+    expect(before.members.count == after.members.count)
+    if before.members.count != after.members.count {
+        return
+    }
+
+    var shared = 0
+    for i in 0..<before.members.count {
+        if before.members[i].green === after.members[i].green {
+            shared += 1
+        }
+    }
+
+    expect(shared * 10 > before.members.count * 9, "only \(shared) of \(before.members.count) members were reused")
+}
+
+@test
+fn reuseIsSkippedForFilesWithDirectives() {
+    let text = "module D\n#if DEBUG\nfn a() { }\n#endif\nfn b() { }"
+    Reparsing.expectSameAsFullParse(Reparsing.parse(text), TextChange(TextSpan(start: text.utf8Count, length: 0), "\nfn c() { }\n"))
+}
+
+/// An edit past a directive: the lexer that takes over after the reused
+/// tokens has to know which branches are open there, or the rest of an
+/// '#else' lexes as if no '#if' were open, and a branch that is off as if
+/// it were on. Found by the coverage-guided fuzzer.
+@test(arguments: [
+    ("module D\n#if NOPE\nfn a() { }\n#else\nfn b() { }\nfn c() { }\n#endif\n", "fn c", "fn d"),
+    ("module D\n#if NOPE\nlet g = \"\n#else\npublic fn e(_ m: String)\n#endif\n", "public fn e", ""),
+    ("module D\n#if YES\nfn a() { }\n#else\nfn b() { }\nfn c() { }\n#endif\n", "fn c", "fn d"),
+])
+fn anEditPastADirectiveMatchesAFullParse(_ text: String, _ replaced: String, _ replacement: String) {
+    var options = ParseOptions.host
+    options.symbols.insert("YES")
+    let file = ParsedFile.parse(text, options)
+    Reparsing.expectSameAsFullParse(file, TextChange(TextSpan(start: Reparsing.offset(of: replaced, in: text), length: replaced.utf8Count), replacement))
+}
+
+// ---- What a member's parse depended on beyond its tokens ---------------------
+
+/// 'let a = 1 +' is reported at 'fn', the next member's first token; the
+/// member that caused it must not be reused without it.
+@test
+fn anErrorReportedAtTheNextMemberSurvivesAnEditElsewhere() {
+    let text = "module M\nlet a = 1 +\nfn b() { }\nfn c() { }\n"
+    let file = Reparsing.parse(text)
+    expect(!file.diagnostics.isEmpty)
+    Reparsing.expectSameAsFullParse(file, TextChange(TextSpan(start: text.utf8Count - 2, length: 0), " "))
+}
+
+/// Inside an unbalanced '(' a line break ends no statement, so opening one
+/// at the top changes the flags of every token after it.
+@test
+fn aBracketOpenedEarlierChangesWhereLaterStatementsEnd() {
+    let text = "module M\nfn f() {\n    let a = 1\n    let b = 2\n}\nfn g() { }\n"
+    let edited = Reparsing.expectSameAsFullParse(Reparsing.parse(text), TextChange(TextSpan(start: Reparsing.offset(of: "let a", in: text), length: 0), "("))
+    Reparsing.expectSameAsFullParse(edited, TextChange(TextSpan(start: Reparsing.offset(of: "(let a", in: edited.text), length: 1), ""))
+}
+
+/// Whether 'e<r' names a record's type is decided by looking for its '>',
+/// and that lookahead runs past the function's closing brace into the next
+/// member. An edit there, which leaves the function's own tokens alone,
+/// changes how the function parses, so it must not be reused. Found by
+/// the coverage-guided parser fuzzer, minimised.
+@test(arguments: ["struct{//\npublic fn s(e:B){()&e<r}public n e<>{}", "module M\nstruct S {\n    fn f(e: B) { () & e<r }\n    public n e<>{}\n}\n"])
+fn lookaheadPastAMembersEndIsReparsedWhenItChanges(_ text: String) {
+    let at = Reparsing.lastOffset(of: "<>", in: text)
+    // The '>' now closes 'e<r', and the brace after it is a record's.
+    let deleted = Reparsing.expectSameAsFullParse(Reparsing.parse(text), TextChange(TextSpan(start: at, length: 1), ""))
+    // And back: the old reading of 'e<r' must not be reused either.
+    Reparsing.expectSameAsFullParse(deleted, TextChange(TextSpan(start: at, length: 0), "<"))
+}
+
+/// Attributes at the top of a file are read before the members are, and
+/// handed to the first; when no declaration follows them, the member list
+/// skips the next token without a word. The same attributes after another
+/// member are read by a member of their own, and the token after them is
+/// reported. So the member after that token was parsed from state carried
+/// over, and must not be reused once something comes before the
+/// attributes. Found by the coverage-guided parser fuzzer, minimised.
+@test(arguments: [
+    ("// other programs d=> v \n     @main\n ne    UInt:on F32: C\u{FFFD}", 0, 18, "\u{0} }\nexA "),
+    ("@main\nne\nx: Int\ny: Int\n", 0, 0, "fn f() {}\n"),
+])
+fn aMemberAfterSilentlySkippedTextIsReparsed(_ text: String, _ start: Int, _ length: Int, _ replacement: String) {
+    let edited = Reparsing.expectSameAsFullParse(Reparsing.parse(text), TextChange(TextSpan(start: start, length: length), replacement))
+    // And back.
+    let undone = Reparsing.expectSameAsFullParse(edited, TextChange(TextSpan(start: start, length: replacement.utf8Count), TextSpan(start: start, length: length).of(text)))
+    expect(Reparsing.dump(undone) == Reparsing.dump(Reparsing.parse(text)))
+}
+
+/// A raw string opens with any number of '#'s, so text typed after a run
+/// of them can turn the whole run into one token. Lexing again from two
+/// tokens before the edit, as for any other edit, left the run's first
+/// '#'s standing alone. Found by the coverage-guided parser fuzzer,
+/// minimised. (The offsets are bytes; the C# gave the second's in UTF-16
+/// units, 35, before its two three-byte characters.)
+@test(arguments: [
+    ("######", 4, 2, "################\"#####.0}"),
+    ("module Sable.Mat\"s\"r and flo\u{FFFD}\u{FFFD}################", 39, 11, "################\"#####.0}\n"),
+    ("module M\nlet a = 1\n##########\n", 26, 0, "\"x\"##########"),
+])
+fn typingARawStringsQuoteAfterARunOfHashesRelexesTheRun(_ text: String, _ start: Int, _ length: Int, _ replacement: String) {
+    Reparsing.expectSameAsFullParse(Reparsing.parse(text), TextChange(TextSpan(start: start, length: length), replacement))
+}
+
+/// The nesting limit is reported once a file, so whether a member too deep
+/// says so depends on every member before it. One that reached the limit
+/// is never reused.
+@test
+fn aMemberPastTheNestingLimitIsReparsed() {
+    let first = "let a = " + Reparsing.repeated("(", 300) + "1" + Reparsing.repeated(")", 300) + "\n"
+    let text = first + "let m = 1\n" + "let b = " + Reparsing.repeated("(", 300) + "1" + Reparsing.repeated(")", 300) + "\n" + "let c = 1\n"
+    // 'a' no longer goes too deep, so 'b' is now the one to say so.
+    Reparsing.expectSameAsFullParse(Reparsing.parse(text), TextChange(TextSpan(start: 0, length: first.utf8Count), "let a = 1\n"))
+}
+
+// ---- InterpolationTests and LookaheadTests -----------------------------------
+
+/// The fuzzer's: an edit that inserts text with no value between holes,
+/// at every place of a file.
+@test(arguments: ["\"}\\(d(t]))\\u{32767f}\\(", "\"\\(())\\u{75807f\\("])
+fn anEditThatInsertsTextWithNoValue(_ inserted: String) {
+    let text = "module M\nfn f() { let x = 1 }\nfn g() { }\n"
+    let file = Reparsing.parse(text)
+    for at in 0...text.utf8Count {
+        let edited = file.withChange(TextChange(TextSpan(start: at, length: 0), inserted))
+        expect(edited.root.fullText == TextChange.apply([TextChange(TextSpan(start: at, length: 0), inserted)], to: text), "inserting at \(at)")
+    }
+}
+
+/// What the parser decides by parsing ahead (a metatype of a compound type,
+/// a 'where' item that is a constraint) is remembered for each place in
+/// the text; the answers must not reach an incremental parse as anything a
+/// full one would not have found.
+@test
+fn anIncrementalParseAnswersTheSame() {
+    let text = "module M\nfn a() { let y = " + Reparsing.repeated("n[", 30) + "x.self" + Reparsing.repeated("]", 30) + " }\n"
+        + "fn b<T>() where n[{ fn g<U>() where U: P { } }].count > 0 { let z = n[m[x.self]].self }\n"
+        + "fn c() { let y = n[x.self, " + Reparsing.repeated("n[", 140) + "x.self\n\nfn d() { let t = [Int: List<List<Int>>].self }"
+    let file = Reparsing.parse(text)
+    for inserted in ["]", "[", ".self", "{", "}", "x", ">", " "] {
+        var at = 9
+        while at < text.utf8Count {
+            Reparsing.expectSameAsFullParse(file, TextChange(TextSpan(start: at, length: 0), inserted))
+            at += 29
+        }
+    }
+}

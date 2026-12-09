@@ -137,6 +137,7 @@ extension Binder {
             ExpressionSyntax.cast(closure.node)!,
             closure.captureList,
             signature.parameters,
+            signature.asyncKeyword != none,
             signature.throwsSpec,
             signature.returnType,
             closure.body,
@@ -151,6 +152,7 @@ extension Binder {
             ExpressionSyntax.cast(syntax.node)!,
             syntax.captureList,
             header?.parameters ?? SeparatedSyntaxList<ClosureParameterSyntax>(none),
+            header?.asyncKeyword != none,
             header?.throwsSpec,
             header?.returnType,
             syntax.node,
@@ -170,6 +172,7 @@ extension Binder {
         _ syntax: ExpressionSyntax,
         _ captureList: CaptureListSyntax?,
         _ declared: SeparatedSyntaxList<ClosureParameterSyntax>,
+        _ declaredAsync: Bool,
         _ throwsSpec: ThrowsSpecSyntax?,
         _ returnTypeSyntax: TypeSyntax?,
         _ body: SyntaxNode,
@@ -179,7 +182,12 @@ extension Binder {
         let expected = Binder.expand(expectedType) as? FunctionTypeSymbol
 
         let symbol = FunctionSymbol("", containingSymbol, syntax.node, .Private, .Ordinary)
-        symbol.isAsync = expected?.isAsync ?? false
+
+        // A closure is async where the context wants one, or where its
+        // header says so, '(x: Int) async -> Int in', even if it never
+        // awaits. One that says so where a function that is not async is
+        // wanted does not convert to it.
+        symbol.isAsync = declaredAsync || (expected?.isAsync ?? false)
 
         // A closure passed where '() throws -> T' is wanted may throw. Where
         // the error type is the call's to infer, '() throws(E) -> T', it may
@@ -474,7 +482,7 @@ extension Binder {
             return
         }
 
-        if FlowAnalysis.alwaysExits(bound) {
+        if alwaysExits(bound) {
             return
         }
 
@@ -670,6 +678,84 @@ extension Binder {
     // Functions as values
     // -----------------------------------------------------------------------
 
+    /// 'X.init(seed:)', 'move(from:to:)', 'f(_:)': of the functions the name
+    /// gives, those whose parameters' labels are the ones written, one for
+    /// one ('_' for a parameter with none). Still a group, which the place
+    /// it is used in makes a value as it does a bare name's, or calls.
+    fn bindLabeledReference(_ syntax: LabeledReferenceExpressionSyntax) -> BoundExpression {
+        var written: String[>..] = []
+        for label in syntax.labels {
+            written.append(label.nameToken.text)
+        }
+
+        let named = bindExpression(syntax.expression)
+        if named is BoundError {
+            return named
+        }
+
+        let spelled = "(" + written.map({ "\($0):" }).joined() + ")"
+        guard let group = named as? BoundFunctionGroup else {
+            error(.ERR_NotAValue, syntax.node.span, "only a function or an initialiser is named by its labels, as in 'X.init(seed:)'; this is not one")
+            return BoundError(syntax.node, [named])
+        }
+
+        var fitting: FunctionSymbol[>..] = []
+        for candidate in group.candidates {
+            if Binder.hasLabels(candidate, written) {
+                fitting.append(candidate)
+            }
+        }
+
+        if fitting.isEmpty {
+            error(.ERR_NoMatchingOverload, syntax.node.span, "no '\(group.candidates[0].name)' takes the labels \(spelled)")
+            return BoundError(syntax.node, [group])
+        }
+
+        let chosen = BoundFunctionGroup(syntax.node, group.receiver, fitting)
+        chosen.substitution = group.substitution
+        chosen.isOptionalChain = group.isOptionalChain
+
+        // Called where it is named, 'join(_:with:)("a", "b")', it is the
+        // value called, whose arguments take no labels.
+        if Binder.isCalledHere(syntax.node) {
+            return materialize(chosen, none)
+        }
+
+        return chosen
+    }
+
+    /// Whether a node is what a call calls, in parentheses or not.
+    static fn isCalledHere(_ given: SyntaxNode) -> Bool {
+        var node = given
+        while let parent = Compilation.syntaxParent(node), let parenthesized = ParenthesizedExpressionSyntax.cast(parent), parenthesized.expression.node == node {
+            node = parent
+        }
+
+        guard let parent = Compilation.syntaxParent(node), let invocation = InvocationExpressionSyntax.cast(parent) else {
+            return false
+        }
+
+        return invocation.expression.node == node
+    }
+
+    /// Whether a function's parameters are labelled as written, one for one:
+    /// each its label, or its name where it has none of its own, '_' for
+    /// one that takes none.
+    static fn hasLabels(_ function: FunctionSymbol, _ written: String[>..]) -> Bool {
+        if function.parameters.count != written.count {
+            return false
+        }
+
+        for i in 0..<written.count {
+            let parameter = function.parameters[i]
+            if (parameter.label ?? parameter.name) != written[i] {
+                return false
+            }
+        }
+
+        return true
+    }
+
     /// Turns a named function into a value of function type.
     ///
     /// A bare name that resolves to functions is a group until something
@@ -687,6 +773,8 @@ extension Binder {
         var chosen: FunctionSymbol? = none
 
         if let wanted = Binder.expand(expected) as? FunctionTypeSymbol {
+            // One of the type wanted before one that converts to it.
+            var cheapest = Int.max
             for candidate in group.candidates {
                 // A generic function's own type parameters are what the type
                 // wanted makes them: 'let f: (Int) -> Int = id' is id<Int>.
@@ -695,13 +783,13 @@ extension Binder {
                 }
 
                 let type = Binder.apply(candidate.functionType, inferred)
-                if !conversions.hasImplicitConversion(type, wanted) {
+                guard let kind = conversions.classify(type, wanted, false), Conversions.cost(kind) < cheapest else {
                     continue
                 }
 
                 chosen = candidate
                 substitution = inferred
-                break
+                cheapest = Conversions.cost(kind)
             }
         } else if group.candidates.count == 1 {
             let only = group.candidates[0]
@@ -750,9 +838,223 @@ extension Binder {
         }
 
         checkUnsafeUse(function, group.syntax, "take it as a value")
+        if let called = typeMemberOfProtocol(group, function, substitution, expected) {
+            return called
+        }
+
         let reference = BoundFunctionReference(group.syntax, Binder.apply(function.functionType, substitution), group.receiver, function)
         reference.substitution = substitution
         return reference
+    }
+
+    /// 'T.make' or 'T.init' as a value, of a protocol's static member or
+    /// initialiser named through what Self stands for: which function it
+    /// is, the conforming type's own, is known only where T is, as for a
+    /// call. A closure that calls it, as '{ T.make($0) }' would, so that
+    /// the call finds it as any call does: the specialised type's member,
+    /// or its witness from T's table where the code is compiled once
+    /// (#717). Of the type wanted, where one is, converting what it takes
+    /// and gives as 'convertFunction' would, with no second closure. None
+    /// for any other function.
+    fn typeMemberOfProtocol(_ group: BoundFunctionGroup, _ function: FunctionSymbol, _ substitution: TypeSubstitution, _ expected: TypeSymbol?) -> BoundExpression? {
+        var owner = function.containingSymbol as? NamedTypeSymbol
+        if let extended = function.containingSymbol as? ExtensionSymbol {
+            owner = extended.extendedType
+        }
+
+        guard let protocolType = owner?.originalDefinition, protocolType.typeKind == .Protocol, let protocolSelf = protocolType.selfTypeParameter,
+            function.isStatic || function.functionKind == .Initializer else {
+            return none
+        }
+
+        var receiver = group.receiver
+        if receiver != none && !(receiver is BoundTypeExpression) {
+            return none
+        }
+
+        if receiver == none && function.functionKind == .Initializer {
+            receiver = BoundTypeExpression(group.syntax, substitution.lookup(protocolSelf) ?? protocolSelf)
+        }
+
+        let from = Binder.apply(function.functionType, substitution)
+        var to = from
+        var converts = false
+        if let wanted = Binder.expand(expected) as? FunctionTypeSymbol, wanted.parameterTypes.count == from.parameterTypes.count, !mentionsOpen(wanted),
+            conversions.classify(from, wanted, false) != none {
+            to = wanted
+            converts = true
+        }
+
+        // What converts inside is the closure's own, recorded against this
+        // syntax as it is converted: what the model keeps for it is the
+        // closure.
+        let syntax = group.syntax
+        let recorded = bound[syntax]
+        let symbol = FunctionSymbol("", containingSymbol, syntax, .Private, .Ordinary)
+        symbol.isAsync = to.isAsync
+        let thrown = to.thrownType
+        symbol.thrownTypeResolver = { thrown }
+        let returned = to.returnType
+        symbol.returnTypeResolver = { returned }
+
+        let outer = containingSymbol
+        containingSymbol = symbol
+        defer {
+            containingSymbol = outer
+        }
+
+        var parameters: ParameterSymbol[>..] = []
+        var arguments: BoundExpression[>..] = []
+        for i in 0..<to.parameterTypes.count {
+            let parameter = ParameterSymbol("$\(i)", none, symbol, none, i)
+            parameter.modifier = to.isInOut(i) ? .InOut : .None
+            parameter.isEscaping = to.isEscaping(i)
+            let parameterType = to.parameterTypes[i]
+            parameter.typeResolver = { parameterType }
+            parameters.append(parameter)
+            let given = BoundParameterAccess(syntax, parameter)
+            arguments.append(converts ? convert(given, from.parameterTypes[i], syntax) : given)
+        }
+
+        symbol.parameters = parameters
+        let call = BoundCall(syntax, receiver, function, arguments, type: from.returnType)
+        call.substitution = substitution
+        var statements: BoundStatement[>..] = []
+        if to.returnType.equals(core.void) {
+            statements.append(BoundExpressionStatement(syntax, call))
+        } else {
+            statements.append(BoundReturn(syntax, converts ? convert(call, to.returnType, syntax) : call))
+        }
+
+        if let previous = recorded {
+            bound[syntax] = previous
+        } else {
+            _ = bound.remove(syntax)
+        }
+
+        return BoundClosure(syntax, to, symbol, [], BoundBlock(syntax, [], statements))
+    }
+
+    /// A function value where a function type it is a subtype of is wanted
+    /// (docs/03 §3.8), when a parameter or the result has to change to get
+    /// there: a closure of the wanted type that holds the function, as
+    /// '[f = value] in f(args) as wanted' would, converting each argument
+    /// to what the function takes and what it gives to what is wanted, as
+    /// the binder converts any value (Swift's reabstraction thunk). None
+    /// when only the effects differ, which the value's own conversion
+    /// makes.
+    fn convertFunction(_ value: BoundExpression, _ target: TypeSymbol, _ syntax: SyntaxNode) -> BoundExpression? {
+        guard let from = value.type as? FunctionTypeSymbol, let to = target as? FunctionTypeSymbol, from.parameterTypes.count == to.parameterTypes.count else {
+            return none
+        }
+
+        var same = from.returnType.equals(to.returnType)
+        for i in 0..<from.parameterTypes.count {
+            same = same && from.parameterTypes[i].equals(to.parameterTypes[i])
+        }
+
+        if same || Binder.convertsFreely(from, to) {
+            return none
+        }
+
+        // The pieces are converted as any value is, each recorded against
+        // this syntax as it is converted: what the model keeps for it is
+        // the closure, as for any conversion.
+        let recorded = bound[syntax]
+
+        let symbol = FunctionSymbol("", containingSymbol, syntax, .Private, .Ordinary)
+        symbol.isAsync = to.isAsync
+        let thrown = to.thrownType
+        symbol.thrownTypeResolver = { thrown }
+        let returned = to.returnType
+        symbol.returnTypeResolver = { returned }
+
+        let held = LocalSymbol("$converted", containingSymbol, none, false)
+        let heldType = value.type
+        held.typeResolver = { heldType }
+
+        // What converts inside is the closure's own: a thunk in it, for a
+        // function given or given back, captures from it.
+        let outer = containingSymbol
+        containingSymbol = symbol
+        defer {
+            containingSymbol = outer
+        }
+
+        var parameters: ParameterSymbol[>..] = []
+        var arguments: BoundExpression[>..] = []
+        for i in 0..<to.parameterTypes.count {
+            let parameter = ParameterSymbol("$\(i)", none, symbol, none, i)
+            parameter.modifier = to.isInOut(i) ? .InOut : .None
+            parameter.isEscaping = to.isEscaping(i)
+            let parameterType = to.parameterTypes[i]
+            parameter.typeResolver = { parameterType }
+            parameters.append(parameter)
+            arguments.append(convert(BoundParameterAccess(syntax, parameter), from.parameterTypes[i], syntax))
+        }
+
+        symbol.parameters = parameters
+        let call = BoundIndirectCall(syntax, from.returnType, BoundLocalAccess(syntax, held), arguments)
+        var statements: BoundStatement[>..] = []
+        if to.returnType.equals(core.void) && from.returnType.equals(core.void) {
+            statements.append(BoundExpressionStatement(syntax, call))
+        } else {
+            statements.append(BoundReturn(syntax, convert(call, to.returnType, syntax)))
+        }
+
+        let closure = BoundClosure(syntax, to, symbol, [BoundCapture(syntax, held, .ByValue, value)], BoundBlock(syntax, [], statements), wrapped: value)
+        if syntax == value.syntax {
+            bound[syntax] = closure
+        } else if let previous = recorded {
+            bound[syntax] = previous
+        } else {
+            _ = bound.remove(syntax)
+        }
+
+        return closure
+    }
+
+    /// True when a function converts to another with no change to what it
+    /// takes or gives but the classes of objects, each passed as the same
+    /// pointer either way, and no change of effects: the same closure, with
+    /// the type wanted.
+    static fn convertsFreely(_ from: FunctionTypeSymbol, _ to: FunctionTypeSymbol) -> Bool {
+        if from.isAsync != to.isAsync || from.parameterTypes.count != to.parameterTypes.count {
+            return false
+        }
+
+        if let thrown = from.thrownType {
+            if !thrown.equals(to.thrownType) {
+                return false
+            }
+        } else if to.thrownType != none {
+            return false
+        }
+
+        fn same(_ source: TypeSymbol, _ target: TypeSymbol) -> Bool {
+            if source.equals(target) {
+                return true
+            }
+
+            if let inner = source as? FunctionTypeSymbol, let wanted = target as? FunctionTypeSymbol {
+                return Binder.convertsFreely(inner, wanted)
+            }
+
+            guard let derived = source as? NamedTypeSymbol, derived.typeKind == .Class || derived.typeKind == .Actor,
+                let base = target as? NamedTypeSymbol, base.typeKind == .Class || base.typeKind == .Actor else {
+                return false
+            }
+
+            return Conversions.isDerivedFrom(derived, base)
+        }
+
+        for i in 0..<from.parameterTypes.count {
+            if !same(to.parameterTypes[i], from.parameterTypes[i]) {
+                return false
+            }
+        }
+
+        return same(from.returnType, to.returnType)
     }
 
     /// What a function's own type parameters are when it is taken as a
@@ -860,6 +1162,29 @@ extension Binder {
 
         // Declared before the body is bound, so the function can call itself.
         declare(function.name, function)
+
+        // Its parameters' defaults name what is visible here, the locals
+        // declared so far among them: each call binds them so, and their
+        // errors are reported here, once.
+        for each in locals {
+            let seen = NameScope()
+            seen.names = each.names
+            seen.symbols = each.symbols
+            function.declaredAmong.append(seen)
+        }
+
+        for parameter in function.parameters {
+            guard parameter.declaringSyntax.count == 1, let syntax = ParameterSyntax.cast(parameter.declaringSyntax[0]), let clause = syntax.defaultValue else {
+                continue
+            }
+
+            let defaults = Binder(compilation, scope, function).forDeclaredDefault(parameter)
+            defaults.locals = function.declaredAmong
+            _ = defaults.bindDefaultValue(clause.value, parameter, parameter.type)
+            for diagnostic in defaults.diagnostics {
+                diagnosticBag.add(diagnostic)
+            }
+        }
 
         let logMessage = Binder.logMessageOf(declaration)
         var body: BoundBlock? = none

@@ -420,11 +420,14 @@ extension LlvmEmitter {
         let text = TextBuilder()
         var declared = Set<String>()
         var called = Set<String>()
+        var runtimeCalls: BuiltinInst[>..] = []
         for function in silModule.functions {
             for block in function.blocks {
                 for instruction in block.instructions {
                     if let reference = instruction as? FunctionRefInst {
                         _ = called.insert(reference.function)
+                    } else if let builtin = instruction as? BuiltinInst, builtin.name.hasPrefix(SilBuiltins.runtimePrefix) {
+                        runtimeCalls.append(builtin)
                     }
                 }
             }
@@ -573,6 +576,25 @@ extension LlvmEmitter {
                 text.append(LlvmEmitter.unspill(type.result, "%out", "%r", "%result.place"))
                 text.append(returned)
             }
+        }
+
+        // The runtime's functions that '@builtin's no table has name (#751),
+        // as their calls pass them: once each, and not again where the
+        // runtime's own declarations or an '@extern' of it have.
+        for builtin in runtimeCalls {
+            let symbol = builtin.name
+            let named = "@\(symbol)("
+            if LlvmEmitter.declarations.contains(named) || LlvmEmitter.runtimeCallDeclarations.contains(named) || exportedSymbols.contains(symbol) || !declared.insert(symbol) {
+                continue
+            }
+
+            var parameters: String[>..] = []
+            for operand in builtin.operands {
+                parameters.append(LlvmEmitter.runtimeCallType(SilBuiltins.runtimeKind(operand.type)!, parameter: true))
+            }
+
+            let result = builtin.type == SilType.unit ? "void" : LlvmEmitter.runtimeCallType(SilBuiltins.runtimeKind(builtin.type)!)
+            text.append("declare \(result) @\(symbol)(\(parameters.joined(separator: ", ")))\(LlvmEmitter.wasmImport(symbol))\n")
         }
 
         return text.build()

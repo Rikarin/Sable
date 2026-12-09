@@ -1,10 +1,76 @@
 // 'sable diag': what is read of its arguments before a program is asked
-// anything. A trace of a running program needs the clock and the program,
-// and is not here. Each case names '.' (a directory) so that the runner
-// adds no file to the command line.
+// anything, and a trace of a program that exits during it. Each case of
+// arguments names '.' (a directory) so that the runner adds no file to the
+// command line.
 //=== a-trace-of-no-number-of-seconds-is-bad-usage
 //@ run: diag trace 1 --duration soon -o .
 //=== a-trace-sampled-every-no-number-is-bad-usage
 //@ run: diag trace 1 --sample-every often --samples .
 //=== a-trace-refreshed-is-bad-usage
 //@ run: diag trace 1 --refresh 1 -o .
+//=== a-trace-of-a-program-that-exits-keeps-what-it-gave
+//@ run: run
+//@ env: SABLE_DIAG_TOOL={sable}
+//@ timeout: 600
+// #680: the traced program (this one again, run with "traced") is told to
+// exit once the trace has started, as the trace's line says, and the trace
+// writes what it took and says the program exited, rather than that none
+// listens. The order is forced by pipes: the traced program says it is
+// listening, then waits for its standard input to close. How many samples
+// the trace took before the exit is the scheduler's, so numbers are
+// written '#'.
+module P
+import Sable.IO
+import Sable.Process
+import Sable.Text
+
+fn masked(_ line: String) -> String {
+    var shown = ""
+    var digits = false
+    for c in line {
+        if c >= '0' && c <= '9' {
+            if !digits {
+                shown += "#"
+            }
+
+            digits = true
+        } else {
+            shown += "\(c)"
+            digits = false
+        }
+    }
+
+    return shown
+}
+
+@main
+fn main() async throws {
+    if Environment.arguments() == ["traced"] {
+        print("listening")
+        Console.flush()
+        while Console.readLine() != none {}
+        return
+    }
+
+    let program = "\(Environment.executablePath!)"
+    let traced = try Command(program).argument("traced").environment("SABLE_DIAGNOSTICS", "1").stdin(.Piped).stdout(.Piped).spawn()
+    var said = traced.stdout!.lines().makeAsyncIterator()
+    print(try await said.next()!)
+
+    let tool = Environment.variable("SABLE_DIAG_TOOL")!
+    let trace = try Command(tool).arguments(["diag", "trace", "\(traced.id)", "--duration", "600", "-o", "trace.json", "--samples", "stacks.json"]).stdout(.Null).stderr(.Piped).spawn()
+    var lines = trace.stderr!.lines().makeAsyncIterator()
+    let first = try await lines.next()!
+    print(masked(first))
+
+    traced.stdin!.close()
+    print(try await traced.wait().success)
+    while let line = try await lines.next() {
+        print(masked(line))
+    }
+
+    print(try await trace.wait().success)
+    let written = try File.read("trace.json")
+    print(written.hasPrefix("{\"displayTimeUnit\":\"ms\",\"traceEvents\":[") && written.hasSuffix("]}"))
+    print(try File.read("stacks.json").hasPrefix("{\"$schema\":\"https://www.speedscope.app/"))
+}

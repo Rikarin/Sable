@@ -696,6 +696,20 @@ void sable_object_unmade(void *pointer) {
     flags_set(pointer, SABLE_UNMADE);
 }
 
+// An object made in the frame whose fields were taken into one on the
+// heap, where it escaped on a path that does not return (#638): gone, with
+// neither its deinit nor its fields' releases, which are the new object's
+// now. Whatever else still refers to it is never used again.
+void sable_object_moved_out(void *pointer) {
+    SableObject *object = pointer;
+    if (object == NULL || !(object_flags(object) & SABLE_STACK) || object->type == &sable_frame_block_metadata) {
+        return;
+    }
+
+    object->strong = 0;
+    object_gone(object);
+}
+
 // The end of a deinited object there is more to than giving its block back.
 __attribute__((noinline)) static void release_rest(SableObject *object) {
     // Unowned references hold the memory, not the object, until they go;
@@ -847,6 +861,83 @@ void sable_release_last(void *pointer) {
     }
 
     release_nesting--;
+}
+
+// ---- Reuse ---------------------------------------------------------------
+
+// Compiled code's 'destroy_value [reuse]' (ReuseMemory, docs/04 §3.7): a
+// release followed in its block by the allocation of an object of 'size'
+// bytes. An object of the same size class that this is the last release of,
+// which only this thread reaches and nothing holds weakly or unowned, is
+// destroyed as its last release destroys it — the deinit, then the fields —
+// and its block is kept for that allocation rather than given back: the
+// memory, which the allocation makes the new object in
+// (sable_alloc_reusing). Any other is released as any is, and null is
+// kept. Neither the object's going nor the new one's making is counted an
+// allocation, so that the live count stays the difference of the two.
+void *sable_release_reuse(void *pointer, int64_t size) {
+    SableObject *object = pointer;
+    if (object == NULL) {
+        return NULL;
+    }
+
+    unsigned class = small_class(size);
+    uint32_t flags = object_flags(object);
+    SableThread *thread = this_thread_get();
+    // The class's bits alone: not shared, in the frame, held weakly or
+    // unowned, immortal or deinited.
+    if (class == 0 || flags != class << SABLE_CLASS_SHIFT || object->strong != 1 || thread == NULL
+        || release_nesting >= RELEASE_NESTING || object->type == &sable_lent_array_metadata) {
+        sable_release(object);
+        return NULL;
+    }
+
+    count_release();
+    if (object->type->destroy != NULL) {
+        release_nesting++;
+        object->type->destroy(object);
+        if (__builtin_expect(object->strong != 1, 0)) {
+            sable_trap("an object outlived its deinit");
+        }
+
+        if (__builtin_expect(release_nesting == 1 && release_deferred_count > 0, 0)) {
+            release_deferred_destroy();
+        }
+
+        release_nesting--;
+        // A deinit that let a weak or unowned reference to it be made: its
+        // end is a release's.
+        if (__builtin_expect(object_flags(object) != class << SABLE_CLASS_SHIFT, 0)) {
+            release_freed(object);
+            return NULL;
+        }
+    }
+
+    object->strong = 0;
+    if (__builtin_expect(tracking, 0)) {
+        track(object, false);
+    }
+
+    return object;
+}
+
+// Compiled code's 'alloc_ref [reuse]': the object made in the block
+// 'sable_release_reuse' kept, its count one and the rest whatever was there,
+// for the caller to clear; or, given null, a new one.
+void *sable_alloc_reusing(void *token, const SableMetadata *type, int64_t size) {
+    if (token == NULL) {
+        return alloc_object(type, size, false);
+    }
+
+    SableObject *object = token;
+    object->type = type;
+    object->strong = 1;
+    object->flags = small_class(size) << SABLE_CLASS_SHIFT;
+    if (__builtin_expect(tracking, 0)) {
+        track(object, true);
+    }
+
+    return object;
 }
 
 // ---- Raw memory ----------------------------------------------------------

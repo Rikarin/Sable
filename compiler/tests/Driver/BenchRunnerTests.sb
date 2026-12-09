@@ -1,0 +1,56 @@
+module Main
+
+// 'sable bench --against <commit>' (Driver/BenchCommand.sb): a commit's
+// tree, as git archives it, extracted. The item of v0.9.3's
+// tests/Sable.CodeGen.Tests/BenchRunnerTests.cs that #690 lists; what a
+// benchmark run prints is tests/compiler/cli's cases. Run from the
+// repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.IO
+import Sable.IO.Archives
+import Sable.Testing
+
+/// A symbolic link entry of a tar archive, to 'target'.
+fn linkEntry(_ name: String, _ target: String) -> TarEntry {
+    var entry = TarEntry(name, kind: .Symlink)
+    entry.linkTarget = target
+    return entry
+}
+
+/// A commit's tree, as git archives it, is extracted with its symbolic
+/// links as copies of what they name: Windows lets few users make links
+/// (#415). A link out of the tree, or to nothing, is left out.
+@test
+fn aCommitsSymbolicLinksAreExtractedAsCopies() throws {
+    try withTemporaryDirectory({ root in
+        let writer = TarWriter(MemoryStream())
+        try writer.add(TarEntry("queries/", kind: .Directory))
+        try writer.add(TarEntry("queries/highlights.scm"), "(comment) @comment".utf8Bytes())
+        // Named before what it names is written, as an archive may.
+        try writer.add(linkEntry("vim/again", "../vim/queries"))
+        try writer.add(linkEntry("vim/queries", "../queries"))
+        try writer.add(linkEntry("vim/one.scm", "../queries/highlights.scm"))
+        try writer.add(linkEntry("vim/out", "../../outside"))
+        try writer.add(linkEntry("vim/none", "missing"))
+        try writer.finish()
+        let archive = Path.join(root, "tree.tar")
+        try File.writeBytes(archive, writer.inner.bytes)
+
+        let tree = Path.join(root, "tree")
+        BenchCommand.extractTree(archive, tree)
+        for copy in ["vim/one.scm", "vim/queries/highlights.scm", "vim/again/highlights.scm"] {
+            var parts: String[>..] = [tree]
+            parts.append(contentsOf: copy.split("/"))
+            let path = joinedPath(parts)
+            expect(!(try File.metadata(path, followLinks: false)).isSymlink, "\(copy) is a link")
+            expect(try File.read(path) == "(comment) @comment", copy)
+        }
+
+        let queries = Path.join(Path.join(tree, "vim"), "queries")
+        expect(!(try File.metadata(queries, followLinks: false)).isSymlink, "vim/queries is a link")
+        expect(!File.exists(Path.join(Path.join(tree, "vim"), "out")) && !Directory.exists(Path.join(Path.join(tree, "vim"), "out")))
+        expect(!File.exists(Path.join(Path.join(tree, "vim"), "none")) && !Directory.exists(Path.join(Path.join(tree, "vim"), "none")))
+    })
+}

@@ -69,26 +69,53 @@ extension Pipeline {
     /// 'sable check' with the lint set (docs/05 §5.7): the errors, the
     /// compiler's warnings, and what the lints report over 'linted', a
     /// lint at the error level among the errors. The lints run only on a
-    /// program that type-checks. Pipeline.CheckAndLint.
-    static fn checkAndLint(_ given: SourceFile[>..], _ configuration: LintConfiguration, _ linted: SourceFile[>..]) -> (errors: String[>..], warnings: String[>..]) {
+    /// program that type-checks. With 'timings', each phase is timed
+    /// ('sable check --timings'). Pipeline.CheckAndLint.
+    static fn checkAndLint(_ given: SourceFile[>..], _ configuration: LintConfiguration, _ linted: SourceFile[>..], timings: BuildTimings? = none) -> (errors: String[>..], warnings: String[>..]) {
+        var started = BuildTimings.start(timings)
         let (program, reported, warned) = LibraryGenerators.expand(given)
+        BuildTimings.end(timings, "library generators", started)
         if !reported.isEmpty {
             return (errors: reported, warnings: warned)
         }
 
-        let compilation = Pipeline.compilationOf(program)
-        var errors = Pipeline.errorsOf(compilation, program)
+        started = BuildTimings.start(timings)
+        var files = program
+        files.append(contentsOf: Library.forProgram(program, program[0].options))
+        BuildTimings.end(timings, "library source", started)
+        started = BuildTimings.start(timings)
+        SourceFile.parseAll(files)
+        BuildTimings.end(timings, "parse", started)
+        started = BuildTimings.start(timings)
+        let compilation = Compilation(files, program[0].options)
+        BuildTimings.end(timings, "bind: declare", started)
+        var errors = Pipeline.errorsOf(compilation, program, timings: timings)
         if errors.isEmpty {
+            started = BuildTimings.start(timings)
             errors = Pipeline.constantErrors(compilation, program)
+            BuildTimings.end(timings, "constants", started)
         }
 
         var warnings = warned
+        started = BuildTimings.start(timings)
         warnings.append(contentsOf: Pipeline.warningsOf(compilation, program))
+        BuildTimings.end(timings, "warnings", started)
         if !errors.isEmpty {
             return (errors: errors, warnings: warnings)
         }
 
-        for (diagnostic, tree) in Lints.runByFile(compilation, configuration, linted) {
+        // Each lint is timed too, its time a part of 'lints'.
+        if let owner = timings {
+            compilation.phaseSink = { phase, wall, processor in
+                owner.add(phase, nanoseconds: wall, processor: processor)
+            }
+        }
+
+        started = BuildTimings.start(timings)
+        let linting = Lints.runByFile(compilation, configuration, linted)
+        BuildTimings.end(timings, "lints", started)
+        compilation.phaseSink = none
+        for (diagnostic, tree) in linting {
             if diagnostic.severity == .Error {
                 errors.append(LibraryGenerators.format(diagnostic, tree))
             } else {
@@ -100,16 +127,44 @@ extension Pipeline {
     }
 
     /// The type errors; and for a program without any, what the checks
-    /// that run on SIL say (moves, overlapping accesses, roots). Pipeline.Errors.
-    static fn errorsOf(_ compilation: Compilation, _ program: SourceFile[>..]) -> String[>..] {
+    /// that run on SIL say (moves, overlapping accesses, roots). With
+    /// 'timings', binding the bodies is timed apart from the checks each
+    /// bound body is given (Compilation.phaseSink). Pipeline.Errors.
+    static fn errorsOf(_ compilation: Compilation, _ program: SourceFile[>..], timings: BuildTimings? = none) -> String[>..] {
+        var started = BuildTimings.start(timings)
         let standard = Pipeline.libraryChecked(compilation, program)
+        BuildTimings.end(timings, "library checked", started)
+        started = BuildTimings.start(timings)
+        compilation.typeBinder.forceAll()
+        BuildTimings.end(timings, "bind: signatures", started)
+
+        // The bodies' own time is what is left of binding them when the
+        // checks run on each are taken out.
+        var nested = (wall: 0, processor: 0)
+        if let owner = timings {
+            compilation.phaseSink = { phase, wall, processor in
+                owner.add(phase, nanoseconds: wall, processor: processor)
+                nested = (wall: nested.wall + wall, processor: nested.processor + processor)
+            }
+        }
+
+        started = BuildTimings.start(timings)
         let found = compilation.getAllDiagnosticsByFile(bodiesOf: Pipeline.bodiesOf(standard))
+        if let owner = timings, let from = started {
+            let now = PhaseStart.now()
+            owner.add("bind: bodies", nanoseconds: now.wall.durationSince(from.wall).totalNanoseconds - nested.wall, processor: now.processor - from.processor - nested.processor)
+            compilation.phaseSink = none
+        }
+
         let errors = Pipeline.formatted(found, program)
         if !errors.isEmpty {
             return errors
         }
 
-        return Pipeline.formatted(SilGen.check(compilation, onDemand: standard), program)
+        started = BuildTimings.start(timings)
+        let checked = SilGen.check(compilation, onDemand: standard)
+        BuildTimings.end(timings, "sil checks", started)
+        return Pipeline.formatted(checked, program)
     }
 
     /// What computing the constants and running the comptime blocks

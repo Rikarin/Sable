@@ -236,16 +236,26 @@ features, build profiles and build scripts are all described in
 | `sable check` | type-check without generating code — fast |
 | `sable test` | run `@test` functions; `--doc` also runs doc examples |
 | `sable bench` | run `@bench` functions and compare with a baseline |
+| `sable fuzz` | fuzz `@fuzz` functions with libFuzzer |
 | `sable fmt` | format source; there are no options, by design |
 | `sable lint`, `sable fix` | run the lints, at the levels your manifest sets; apply their fixes |
 | `sable doc` | generate documentation |
 | `sable debug` | build with debug info and run under lldb (or gdb with `--gdb`), with Sable-aware formatters |
+| `sable diag` | read a running program's counters, traces, heap and tasks |
 | `sable repl` | an interactive session |
+| `sable clean`, `sable cache` | remove the target directory; list, prune, clean or warm the shared cache |
 | `sable add`, `remove`, `update`, `tree`, `vendor` | manage dependencies |
-| `sable publish`, `yank`, `search`, `install` | work with a registry |
+| `sable tool` | run or list the package's tools, at their locked versions |
+| `sable publish`, `yank`, `search`, `owner`, `login`, `logout` | work with a registry |
+| `sable install`, `uninstall` | install a published package's binaries in `~/.sable/bin`, or remove them |
+| `sable registry` | serve a registry of your own, and issue its tokens |
+| `sable toolchain` | install, list, choose and pin toolchain versions (see Install) |
+| `sable target` | add the C library of another machine, for `--target` |
 | `sable explain S3004` | the full explanation of a compiler diagnostic |
 | `sable bindgen header.h` | Sable declarations for a C header |
 | `sable lsp` | the language server, for editors |
+| `sable completions bash` | a completion script for bash, zsh or fish |
+| `sable dump`, `interpret` | the compiler's layers as text, and its SIL interpreter, for the compiler's own tests |
 
 `sable help <command>` shows each command's options. `--target <triple>`
 cross-compiles, and `--message-format json` gives machine-readable diagnostics.

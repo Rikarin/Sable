@@ -11,6 +11,7 @@ import Compiler.CodeGen
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.CommandLine
 import Sable.IO
 
 extension ManifestLints {
@@ -31,49 +32,28 @@ extension ManifestLints {
 }
 
 struct LintCommand {
-    /// Reads the lint options 'sable fix' takes for loose files: the
-    /// levels, and the paths. None when they are all right; otherwise the
-    /// exit code, having said what is wrong.
-    static fn readOptions(_ arguments: String[>..], _ command: String, _ paths: inout String[>..], _ configuration: inout LintConfiguration) -> Int? {
-        paths = []
-        configuration = LintConfiguration.`default`
-
-        var i = 0
-        while i < arguments.count {
-            let argument = arguments[i]
-            if (argument == "--allow" || argument == "--warn" || argument == "--error") && i + 1 < arguments.count {
-                let level = LintConfiguration.parseLevel(String(argument.dropFirst(2)))!
-                i += 1
-                let name = arguments[i]
-                if configuration.find(name) == none {
-                    Lines.error("sable \(command): no lint named '\(name)'; 'sable lint --list' lists them")
-                    return 2
-                }
-
-                configuration = configuration.with(name, level)!
-                i += 1
-                continue
+    /// The levels '--allow', '--warn' and '--error' set, in the order
+    /// given, the last for a lint winning; none, having said so, when one
+    /// names no lint.
+    static fn levels(_ parsed: ParsedArguments, _ command: String) -> (name: String, level: LintLevel)[>..]? {
+        let known = LintConfiguration.`default`
+        var levels: (name: String, level: LintLevel)[>..] = []
+        for (option, value) in parsed.occurrences(["allow", "warn", "error"]) {
+            let name = value ?? ""
+            if known.find(name) == none {
+                Lines.error("sable \(command): no lint named '\(name)'; 'sable lint --list' lists them")
+                return none
             }
 
-            if argument.hasPrefix("-") {
-                Lines.error("sable \(command): unknown option '\(argument)'")
-                return 2
-            }
-
-            paths.append(argument)
-            i += 1
+            levels.append((name: name, level: LintConfiguration.parseLevel(option)!))
         }
 
-        return none
+        return levels
     }
 
-    static fn run(_ arguments: String[>..]) -> Int {
-        var levels: (name: String, level: LintLevel)[>..] = []
-        var paths: String[>..] = []
-        var member: String? = none
-
+    static fn run(_ parsed: ParsedArguments) -> Int {
         let known = LintConfiguration.`default`
-        if arguments.contains("--list") {
+        if parsed.flag("list") {
             for lint in known.all {
                 Lines.out("\(LintCommand.padded(lint.name, 20)) \(LintCommand.padded(lint.defaultLevel.name.lowercased(), 6)) \(lint.code.id)  \(lint.description)")
             }
@@ -81,38 +61,12 @@ struct LintCommand {
             return 0
         }
 
-        var i = 0
-        while i < arguments.count {
-            let argument = arguments[i]
-            if (argument == "--allow" || argument == "--warn" || argument == "--error") && i + 1 < arguments.count {
-                let level = LintConfiguration.parseLevel(String(argument.dropFirst(2)))!
-                i += 1
-                let name = arguments[i]
-                if known.find(name) == none {
-                    Lines.error("sable lint: no lint named '\(name)'; 'sable lint --list' lists them")
-                    return 2
-                }
-
-                levels.append((name: name, level: level))
-                i += 1
-                continue
-            }
-
-            if (argument == "-p" || argument == "--package") && i + 1 < arguments.count {
-                i += 1
-                member = arguments[i]
-                i += 1
-                continue
-            }
-
-            if argument.hasPrefix("-") {
-                return ToolCommands.badUsage("lint")
-            }
-
-            paths.append(argument)
-            i += 1
+        guard let levels = LintCommand.levels(parsed, "lint") else {
+            return 2
         }
 
+        let paths = parsed.values("paths")
+        let member = parsed.value("package")
         if paths.isEmpty && Workspace.findManifestDirectory(".") != none {
             return PackageCommand.guard({ try LintCommand.lintPackage(member, levels) })
         }
@@ -275,34 +229,33 @@ struct LintCommand {
 /// 'let', an unused import removed, 'x = x' deleted, to the loose files
 /// named.
 struct FixCommand {
-    static fn run(_ arguments: String[>..]) -> Int {
-        let check = arguments.contains("--check")
-        var rest: String[>..] = []
-        for argument in arguments {
-            if argument != "--check" {
-                rest.append(argument)
+    static fn run(_ parsed: ParsedArguments) -> Int {
+        let check = parsed.flag("check")
+        let paths = parsed.values("paths")
+        if PackageCommand.gives(parsed, PackageCommand.selectionOptions) {
+            // A package's own files, at its levels: no paths, no levels.
+            if !paths.isEmpty || PackageCommand.gives(parsed, ["allow", "warn", "error"]) {
+                return ToolCommands.badUsage("fix")
             }
-        }
 
-        let packageOptions = ["-p", "--package", "--features", "-F", "--no-default-features", "--all-features", "--locked"]
-        if rest.contains(where: { packageOptions.contains($0) }) {
-            var ignored: String[>..] = []
-            let parsed = PackageCommand.parseBuildRequest(rest, &ignored, takesProgramArguments: false)
-            guard let selected = parsed else {
+            guard let selected = PackageCommand.request(parsed) else {
                 return ToolCommands.badUsage("fix")
             }
 
             return PackageCommand.guard({ try PackageBuilder.fix(try PackageCommand.loadWorkspace(), selected, check) })
         }
 
-        var paths: String[>..] = []
+        guard let levels = LintCommand.levels(parsed, "fix") else {
+            return 2
+        }
+
         var configuration = LintConfiguration.`default`
-        if let failure = LintCommand.readOptions(rest, "fix", &paths, &configuration) {
-            return failure
+        for (name, level) in levels {
+            configuration = configuration.with(name, level)!
         }
 
         // Paths, or lint options only loose files take, or no package here: loose files.
-        if paths.isEmpty && rest.isEmpty && Workspace.findManifestDirectory(".") != none {
+        if paths.isEmpty && levels.isEmpty && Workspace.findManifestDirectory(".") != none {
             return PackageCommand.guard({ try PackageBuilder.fix(try PackageCommand.loadWorkspace(), BuildRequest(), check) })
         }
 

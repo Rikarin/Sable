@@ -1,0 +1,93 @@
+module Main
+
+// Generic code compiled once where a call opens a Type (SYNTAX.md "Opening
+// a type", SIL/SilGenUnspecialised.sb): the unit that opens one compiles
+// the generic function once, records it (SilUnitInfo.generics), and its
+// interface (Driver/Build/LibraryInterface.sb) carries the record. Of
+// v0.9.3's tests/Sable.SIL.Tests/CompiledGenericsTests.cs, none is ported
+// as written: they test a library unit that compiled all its generic code
+// once, into an archive other units called, which a5700ca3 (#651) removed
+// with GenericsMode. Struck for that reason (#690):
+// - ALibrarysUnitCompilesEveryGenericFunctionItCanOnceAndDefinesItForEveryUnit
+// - AUnitLoweredAgainstTheLibraryCallsItsGenericCodeRatherThanLoweringItAgain
+// - AProgramUsingTheCoresCollectionsCompilesNoneOfTheirGenericCodeAgain
+// - ASpecialisedBuildRecordsNoGenericCode
+// - AnOptimisedUnitCopiesInTheLibrarysInlinableCodeAndSpecialisesIt
+// TheInterfaceRecordsTheGenericCodeAndReadsItBack is ported for what
+// exists: the generic a unit compiles once because it opens a Type. In
+// module Main, where the library and its interface are. Run from the
+// repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Testing
+
+/// A library whose own code opens a Type: 'named' calls 'describe' with
+/// a type known only at run time.
+let opensLibrary = """
+    module Opens
+
+    public fn describe<T: Hashable>(_ type: T.Type) -> String => "\\(type)"
+
+    public fn named() -> String {
+        let types: Type[>..] = [Int.self, String.self]
+        return describe(types[1])
+    }
+    """
+
+/// The library with the core, compiled for this machine; it must have no
+/// error.
+fn opensCompilation() -> (compilation: Compilation, library: SourceFile) {
+    let host = NativeTarget.host
+    let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set<String>(["DEBUG"]))
+    let library = SourceFile("opens.sb", ParsedFile.parse(opensLibrary, options))
+    var files: SourceFile[>..] = [library]
+    files.append(contentsOf: Library.forProgram([library], options))
+    let compilation = Compilation(files, options)
+    for (diagnostic, _) in compilation.getAllDiagnosticsByFile() where diagnostic.severity == .Error {
+        fail("error[\(diagnostic.id)]: \(diagnostic.message)")
+    }
+
+    return (compilation: compilation, library: library)
+}
+
+/// A unit that opens a Type compiles the generic function it calls once,
+/// owns it and records it; the unit's interface carries the record and
+/// reads back as it was written.
+@test
+fn aUnitThatOpensATypeRecordsTheGenericAndItsInterfaceReadsItBack() {
+    let (compilation, library) = opensCompilation()
+    let unit = SilUnit({ $0 === library })
+    unit.compilesGenerics = true
+    let (silModule, diagnostics) = SilGen.lowerUnit(compilation, unit, program: SilProgram.index(compilation))
+    for diagnostic in diagnostics {
+        fail("error[\(diagnostic.id)]: \(diagnostic.message)")
+    }
+
+    let problems = SilVerifier.verify(silModule)
+    expect(problems.isEmpty, problems.joined(separator: "\n"))
+    let info = require(silModule.unit)
+    var recorded: String[>..] = []
+    for (name, _) in info.generics {
+        recorded.append(name)
+    }
+
+    expect(recorded.contains(where: { $0.contains("describe") }), "recorded: \(recorded)")
+    for name in recorded {
+        expect(silModule.find(name + "$generic") != none, name)
+        expect(info.owned.contains(name + "$generic"), name)
+    }
+
+    let face = LibraryInterface.of(compilation, "Opens", { $0 === library }, "test-compiler", "settings", LibraryInterface.inlinableSil(silModule, info), info)
+    let written = face.write()
+    let read = require(LibraryInterface.read(written, "test-compiler"))
+    expect(read.generics == info.generics)
+    expect(read.inlinable == info.inlinable)
+    expect(read.write() == written)
+}

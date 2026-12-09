@@ -497,6 +497,19 @@ bool sable_file_set_length(int64_t file, int64_t length) {
     return file_set_length(file, length, file_error_cleared());
 }
 
+// A lock on the file's bytes from 'start', 'length' of them or (0) to any
+// end, as platform.h's file_lock: 'how' none (0), shared (1) or exclusive
+// (2), and 4 to wait. 1 done, 0 another's in the way, -1 failing.
+int64_t sable_file_lock(int64_t file, int64_t start, int64_t length, int64_t how) {
+    FileError *error = file_error_cleared();
+    if (start < 0 || length < 0) {
+        error->kind = FILE_ERROR_INVALID;
+        return -1;
+    }
+
+    return file_lock(file, start, length, (int)how, error);
+}
+
 // What the file is, as the ten integers of platform.h's FileMetadata: none
 // on failure.
 static SableArray *metadata_array(const FileMetadata *metadata, const SableMetadata *type) {
@@ -645,7 +658,8 @@ SableArray *sable_env_all(void) {
 
 // A text about the system (0 the host's name, 1 the user's, 2 the home
 // directory, 3 the temporary one, 4 the OS version, 5 the user's locale, 6
-// its time zone as a POSIX TZ rule): empty where it gives none.
+// its time zone as a POSIX TZ rule, 7 its time zone's Windows id, 8 the
+// user's region): empty where it gives none.
 SableString *sable_system_text(int64_t which) {
     char *text = which == 0 ? host_name()
         : which == 1        ? user_name()
@@ -654,6 +668,8 @@ SableString *sable_system_text(int64_t which) {
         : which == 4        ? os_version()
         : which == 5        ? user_locale()
         : which == 6        ? system_time_zone()
+        : which == 7        ? system_time_zone_id()
+        : which == 8        ? user_region()
                             : NULL;
     if (text == NULL) {
         return make_string("", 0);

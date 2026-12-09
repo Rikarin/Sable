@@ -127,6 +127,38 @@ fn main() {
     let box = Box(numbers[0])
     print("\(numbers[0]) \(numbers[1]) \(numbers[2]) \(last) \(words[1] == "plum") \(box.value) \(Platform.os) \(Platform.arch) \(Platform.pointerWidth)")
 }
+//=== the-flags-word-is-read-where-the-targets-header-has-it
+//@ run: dump ir -O --after-llvm --target wasm32-wasi
+//@ view: grep -o getelementptr inbounds (?:nuw )?i8, ptr %[\w.]+, i(?:32|64) \d+(?=\n\s*%[\w.]+ = load atomic i32, ptr %[\w.]+ monotonic)
+//@ requires: target:wasm32-wasi
+// A store into an object looks at its header's flags word, to share what is
+// stored if the object is shared (share_into): the header's third word, after
+// the metadata pointer and the strong count, at 8 where a pointer is 4 bytes
+// (#736). Optimised, LLVM writes the word's place as a byte offset;
+// 'rename' is kept apart, as inlined its object's word is known.
+module Main
+
+class Holder {
+    var name: String
+    init(_ name: String) { self.name = name }
+}
+
+@inline(never)
+fn rename(_ holder: Holder, _ name: String) {
+    holder.name = name
+}
+
+fn main() {
+    let holder = Holder("a")
+    rename(holder, "b")
+    print(holder.name)
+}
+//=== the-flags-word-is-read-where-the-targets-header-has-it-64
+//@ source: the-flags-word-is-read-where-the-targets-header-has-it
+//@ run: dump ir -O --after-llvm --target x86_64-unknown-linux-gnu
+//@ view: grep -o getelementptr inbounds (?:nuw )?i8, ptr %[\w.]+, i(?:32|64) \d+(?=\n\s*%[\w.]+ = load atomic i32, ptr %[\w.]+ monotonic)
+//@ requires: target:x86_64-unknown-linux-gnu
+// The same where a pointer is 8 bytes: at 12.
 //=== a-program-compiles-to-an-object-for-each-target-1
 //@ run: build --emit obj --target x86_64-unknown-linux-gnu -o program
 //@ view: none
@@ -387,4 +419,125 @@ fn main() {
     let words = ["pear", "plum"]
     let box = Box(numbers[0])
     print("\(numbers[0]) \(numbers[1]) \(numbers[2]) \(last) \(words[1] == "plum") \(box.value) \(Platform.os) \(Platform.arch) \(Platform.pointerWidth)")
+}
+//=== a-windows-debug-builds-pdb-describes-the-program
+//@ steps
+//@ requires: os:windows
+//@ timeout: 1200
+// On Windows a debug build's PDB holds the program's CodeView: its source
+// file among it.
+sable build main.sb -g -o program | -
+file program.pdb | grep -o main\.sb
+//--- main.sb
+module Main
+
+class Box {
+    var value: Int
+    init(_ value: Int) { self.value = value }
+}
+
+fn main() {
+    let box = Box(41)
+    print(box.value + 1)
+}
+//=== a-missing-sysroot-is-said-with-where-one-is-looked-for-1
+//@ run: build {file} --target wasm32-wasi --sysroot {case}/sysroot -o out
+//@ env: SABLE_HOME={case}/home
+//@ stderr: grep -o the C library for \S+ is not in the sysroot \{case\}/sysroot|put it at \{case\}/home.sysroots.[^,]+|wasi-libc|debootstrap|clang said:
+// From TargetTests.AMissingSysrootIsSaidWithWhereOneIsLookedFor: a build
+// for another machine whose C library is not where clang looks says so, and
+// where it is looked for ($SABLE_HOME/sysroots/<triple>), with a hint of
+// where one comes from (wasi-libc; for Linux, debootstrap) and what clang
+// said, not an internal error made of clang's: here a sysroot with nothing
+// in it. Shown are those parts of the report; the rest is clang's.
+module Main
+
+fn main() {
+    print(1)
+}
+//--- sysroot/README
+Nothing of a C library.
+//=== a-missing-sysroot-is-said-with-where-one-is-looked-for-2
+//@ run: build {file} --target aarch64-unknown-linux-gnu --sysroot {case}/sysroot -o out
+//@ env: SABLE_HOME={case}/home
+//@ stderr: grep -o the C library for \S+ is not in the sysroot \{case\}/sysroot|put it at \{case\}/home.sysroots.[^,]+|wasi-libc|debootstrap|clang said:
+// The same for Linux, but not this machine's (unless it is an arm64 Linux).
+module Main
+
+fn main() {
+    print(1)
+}
+//--- sysroot/README
+Nothing of a C library.
+//=== an-intel-mac-program-is-built-and-runs-on-an-apple-silicon-mac
+//@ steps
+//@ requires: os:macos arch:arm64 lipo
+// From TargetTests.AnIntelMacProgramIsBuiltAndRunsOnAnAppleSiliconMac: on
+// an Apple Silicon Mac, a whole x86-64 macOS program, compiled, linked
+// with the runtime built for it, and run under Rosetta, where it says it is
+// x86-64. Not run where it was moved (Windows): its expected output is the
+// C# test's.
+sable build main.sb --target x86_64-apple-darwin -o app | -
+$ lipo -archs app
+$ ./app
+//--- main.sb
+module Main
+
+class Box {
+    var value: Int
+    init(_ value: Int) { self.value = value }
+}
+
+fn main() {
+    var numbers: Int[>..] = [3, 1, 4]
+    numbers.append(1)
+    numbers[0] = numbers[0] + numbers.count
+    let last = numbers.removeLast()
+    let words = ["pear", "plum"]
+    let box = Box(numbers[0])
+    print("\(numbers[0]) \(numbers[1]) \(numbers[2]) \(last) \(words[1] == "plum") \(box.value) \(Platform.os) \(Platform.arch) \(Platform.pointerWidth)")
+}
+//=== a-package-is-built-for-the-target-it-is-asked-for
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ requires: os:macos arch:arm64 lipo
+// From TargetTests.APackageIsBuiltForTheTargetItIsAskedFor: 'sable build
+// --target' puts the program in target/<triple>/<profile>/, parses the
+// program's files for the target, and leaves out a dependency whose 'when'
+// names another system; built for this machine, the same package goes
+// where it always did. On an Apple Silicon Mac, for Intel, run under
+// Rosetta. Not run where it was moved (Windows): its expected output is
+// the C# test's.
+cd app
+sable build -q --target x86_64-apple-darwin | -
+$ lipo -archs target/x86_64-apple-darwin/dev/app
+$ target/x86_64-apple-darwin/dev/app
+sable build -q | -
+$ target/dev/app
+//--- linuxonly/sable.toml
+[package]
+name = "linuxonly"
+version = "0.1.0"
+//--- linuxonly/src/lib.sb
+module LinuxOnly
+
+public fn penguin() -> String {
+    return "penguin"
+}
+//--- app/sable.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+linuxonly = { path = "../linuxonly", when = "os(linux)" }
+//--- app/src/main.sb
+module App
+
+fn main() {
+    #if os(linux)
+    print("linux")
+    #else
+    print("\(Platform.os) \(Platform.arch)")
+    #endif
 }

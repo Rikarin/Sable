@@ -138,15 +138,23 @@ test("the language server is started as 'sable lsp' with the editor's settings",
   const client = recorded.clients[0];
   assert.equal(client.serverOptions.run.command, "/opt/sable/bin/sable");
   assert.deepEqual(client.serverOptions.run.args, ["lsp"]);
-  assert.deepEqual(client.clientOptions.initializationOptions, { inlayHints: { enable: true }, lints: { enable: true }, diagnostics: { workspace: true } });
+  assert.deepEqual(client.clientOptions.initializationOptions, { inlayHints: { enable: true, types: true, closureTypes: true, parameterNames: true, roots: true }, lints: { enable: true }, diagnostics: { workspace: true }, targets: {} });
   assert.equal(client.clientOptions.synchronize.configurationSection, "sable");
   assert.ok(client.isRunning());
 });
 
 test("inlay hints and lints can be turned off, and the server turned off", async () => {
-  const off = load({ folders: [tree({})], settings: { "sable.inlayHints.enable": false, "sable.lints.enable": false, "sable.diagnostics.workspace": false } });
+  const off = load({
+    folders: [tree({})],
+    settings: { "sable.inlayHints.enable": false, "sable.inlayHints.roots": false, "sable.lints.enable": false, "sable.diagnostics.workspace": false },
+  });
   await off.modules.extension.activate(context(os.tmpdir()));
-  assert.deepEqual(off.recorded.clients[0].clientOptions.initializationOptions, { inlayHints: { enable: false }, lints: { enable: false }, diagnostics: { workspace: false } });
+  assert.deepEqual(off.recorded.clients[0].clientOptions.initializationOptions, {
+    inlayHints: { enable: false, types: true, closureTypes: true, parameterNames: true, roots: false },
+    lints: { enable: false },
+    diagnostics: { workspace: false },
+    targets: {},
+  });
 
   const none = load({ folders: [tree({})], settings: { "sable.server.enable": false } });
   await none.modules.extension.activate(context(os.tmpdir()));
@@ -160,6 +168,544 @@ test("changing the binary offers a restart; changing a server setting does not",
   assert.equal(recorded.messages.length, 0);
   await recorded.configurationListeners.fire({ affectsConfiguration: (s) => s === "sable.path" });
   assert.match(recorded.messages[0].text, /restart the language server/);
+});
+
+/** An editor of a document, which records the snippets inserted into it. */
+function editor(file, text, version = 1) {
+  return {
+    document: { ...document(file, text), version },
+    inserted: [],
+    async insertSnippet(snippet, range, options) {
+      this.inserted.push({ snippet: snippet.value, range, options });
+      return true;
+    },
+  };
+}
+
+test("a third '/' typed asks the server, and its skeleton is inserted as a snippet", async () => {
+  const skeleton = "/// ${1}\n///\n/// ```sable\n/// $0\n/// ```";
+  const active = editor(path.join(os.tmpdir(), "docs.sb"), "module App\n\n///\nfn f() { }\n", 4);
+  const { modules, recorded, vscode } = load({
+    folders: [tree({})],
+    editor: active,
+    answers: {
+      "sable/onAutoInsert": () => ({ textEdit: { range: { start: { line: 2, character: 0 }, end: { line: 2, character: 3 } }, newText: skeleton }, textEditFormat: 2 }),
+    },
+  });
+  await modules.extension.activate(context(os.tmpdir()));
+
+  const typed = (text, at = 2) => ({ document: active.document, contentChanges: [{ range: new vscode.Range(2, at, 2, at), rangeLength: 0, text }] });
+  await recorded.changeListeners.fire(typed("/"));
+  const asked = recorded.sent.filter((s) => s.method === "sable/onAutoInsert");
+  assert.equal(asked.length, 1);
+  assert.deepEqual(asked[0].params.position, { line: 2, character: 3 });
+  assert.equal(asked[0].params.character, "/");
+  assert.equal(active.inserted.length, 1);
+  assert.equal(active.inserted[0].snippet, skeleton);
+  assert.deepEqual([active.inserted[0].range.start.line, active.inserted[0].range.start.character, active.inserted[0].range.end.character], [2, 0, 3]);
+
+  // Another character, or one typed into a file of another language: the server is not asked.
+  await recorded.changeListeners.fire(typed("a"));
+  await recorded.changeListeners.fire({ ...typed("/"), document: { ...active.document, languageId: "plaintext" } });
+  assert.equal(recorded.sent.filter((s) => s.method === "sable/onAutoInsert").length, 1);
+});
+
+test("an answer for text typed on since is not inserted", async () => {
+  const active = editor(path.join(os.tmpdir(), "docs.sb"), "///\nfn f() { }\n", 1);
+  const { modules, recorded, vscode } = load({
+    folders: [tree({})],
+    editor: active,
+    answers: {
+      "sable/onAutoInsert": () => {
+        active.document.version += 1;
+        return { textEdit: { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: "/// $0" }, textEditFormat: 2 };
+      },
+    },
+  });
+  await modules.extension.activate(context(os.tmpdir()));
+  await recorded.changeListeners.fire({ document: active.document, contentChanges: [{ range: new vscode.Range(0, 2, 0, 2), rangeLength: 0, text: "/" }] });
+  assert.equal(active.inserted.length, 0);
+});
+
+test("the target a package is analysed for is chosen, kept in the workspace's state, and given to the next server", async () => {
+  const analysed = {
+    package: "file:///w/app",
+    name: "app",
+    os: "macos",
+    arch: "arm64",
+    symbols: [],
+    features: ["default"],
+    conditions: { symbols: ["TRACING"], features: ["quiet"] },
+  };
+  const state = {};
+  const picks = [];
+  const { modules, recorded } = load({
+    folders: [tree({})],
+    editor: editor(path.join(os.tmpdir(), "main.sb"), MAIN),
+    answers: { "sable/target": () => analysed },
+    pick: (items, options) => {
+      picks.push(options.title);
+      if (options.canPickMany) {
+        return items.filter((i) => i.label === "TRACING");
+      }
+
+      return items.find((i) => i.label === (picks.length === 1 ? "windows" : "x86_64"));
+    },
+  });
+  await modules.extension.activate(context(os.tmpdir(), state));
+  assert.deepEqual(recorded.statusItems.find((i) => i.id === "sable.target").selector, { language: "sable" });
+
+  await recorded.commands.get("sable.chooseTarget")();
+  assert.equal(picks.length, 3);
+  const chosen = { "file:///w/app": { os: "windows", arch: "x86_64", symbols: ["TRACING"], features: [] } };
+  assert.deepEqual(state["sable.targets"], chosen);
+  const told = recorded.sent.find((s) => s.method === "workspace/didChangeConfiguration");
+  assert.deepEqual(told.params, { settings: { sable: { targets: chosen } } });
+  const target = recorded.statusItems.find((i) => i.id === "sable.target");
+  assert.equal(target.text, "macos arm64 · feature(default)");
+  assert.equal(target.detail, "package app");
+
+  // The next session's server starts with it.
+  const next = load({ folders: [tree({})] });
+  await next.modules.extension.activate(context(os.tmpdir(), state));
+  assert.deepEqual(next.recorded.clients[0].clientOptions.initializationOptions.targets, chosen);
+});
+
+test("the excluded-code token type is declared, dimmed as a comment", () => {
+  const type = manifest.contributes.semanticTokenTypes.find((t) => t.id === "excludedCode");
+  assert.equal(type?.superType, "comment");
+  const scopes = manifest.contributes.semanticTokenScopes.find((s) => s.language === "sable");
+  assert.match(scopes.scopes.excludedCode[0], /^comment\./);
+});
+
+const CHECKED = [
+  "error[S3004]: cannot convert 'Int' to 'String'",
+  "  --> src/main.sb:4:21",
+  "",
+  "error[S7003]: instantiating 'f' never ends",
+  "  --> src/main.sb:9:5",
+  "",
+  "warning[S3300]: constant 'x' is never read",
+  "   --> ../elsewhere/lib.sb:2:9",
+  "",
+  "error: could not check the package: it has errors",
+].join("\n");
+
+test("a task's output is read as $sable reads it, a diagnostic without a code too", () => {
+  const { modules } = load({ folders: [] });
+  const found = modules.build.parse(CHECKED + "\nerror: linking failed\n  --> src/main.sb:1:1\n", "/w/app");
+  assert.deepEqual(
+    found.map((f) => [f.severity, f.code, path.relative("/w", f.file).split(path.sep).join("/"), f.line, f.column]),
+    [
+      ["error", "S3004", "app/src/main.sb", 4, 21],
+      ["error", "S7003", "app/src/main.sb", 9, 5],
+      ["warning", "S3300", "elsewhere/lib.sb", 2, 9],
+      ["error", undefined, "app/src/main.sb", 1, 1],
+    ],
+  );
+});
+
+test("a task lists what the server does not: a build's own codes, and files it does not diagnose", async () => {
+  const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN });
+  const { modules, recorded } = load({ folders: [root], answers: { "sable/buildOnlyDiagnosticCodes": () => ({ codes: ["S7003"] }) } });
+  await modules.extension.activate(context(os.tmpdir()));
+  await modules.build.learn(modules.client.running());
+  const listed = recorded.diagnostics.get("sable build");
+
+  modules.build.publish("check", modules.build.parse(CHECKED, root));
+  const main = listed.get(path.join(root, "src", "main.sb"));
+  assert.deepEqual(main.map((d) => [d.code, d.range.start.line, d.range.start.character]), [["S7003", 8, 4]], "S3004 is the server's to list");
+  assert.deepEqual(listed.get(path.resolve(root, "..", "elsewhere", "lib.sb")).map((d) => d.code), ["S3300"], "a file outside the workspace");
+
+  // The next run replaces it; with the server stopped, everything is listed.
+  await modules.client.stop();
+  modules.build.publish("check", modules.build.parse(CHECKED.split("\n").slice(0, 2).join("\n"), root));
+  assert.deepEqual(listed.get(path.join(root, "src", "main.sb")).map((d) => d.code), ["S3004"]);
+  assert.equal(listed.get(path.resolve(root, "..", "elsewhere", "lib.sb")), undefined);
+});
+
+test("without the server's answer, S7000-S8999 are a build's own", () => {
+  const { modules } = load({ folders: [] });
+  assert.ok(modules.build.isBuildOnly("S7000") && modules.build.isBuildOnly("S8999"));
+  assert.ok(!modules.build.isBuildOnly("S3004") && !modules.build.isBuildOnly("S9000"));
+});
+
+test("a listed task runs sable in a terminal of its own, shows what it prints, and lists it when it ends", async () => {
+  const root = tree({ "fake.js": `console.log(${JSON.stringify(CHECKED)}); process.exit(1);\n` });
+  const { modules, recorded } = load({ folders: [] });
+  modules.build.register(context(os.tmpdir()));
+  const execution = modules.build.execution(process.execPath, [path.join(root, "fake.js")], root);
+  const terminal = await execution.callback();
+  let shown = "";
+  terminal.onDidWrite((text) => (shown += text));
+  const code = await new Promise((resolve) => {
+    terminal.onDidClose(resolve);
+    terminal.open();
+  });
+  assert.equal(code, 1);
+  assert.match(shown, /error\[S3004\]: cannot convert 'Int' to 'String'\r\n/);
+  // No server: all three are listed.
+  const listed = recorded.diagnostics.get("sable build");
+  assert.deepEqual(listed.get(path.join(root, "src", "main.sb")).map((d) => d.code), ["S3004", "S7003"]);
+});
+
+test("the language status item shows the file's package and the server's state; the status bar only an error", async () => {
+  const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN });
+  const { modules, recorded, vscode } = load({ folders: [root], editor: editor(path.join(root, "src", "main.sb"), MAIN) });
+  await modules.extension.activate(context(os.tmpdir()));
+
+  const item = recorded.statusItems.find((i) => i.id === "sable.server");
+  assert.deepEqual(item.selector, { language: "sable" });
+  assert.equal(item.text, "$(package) demo");
+  assert.match(item.detail, /running/);
+  assert.equal(item.command.command, "sable.restartServer");
+  const bar = recorded.statusBarItems.find((i) => i.id === "sable.status");
+  assert.equal(bar.visible, false);
+
+  // A file in no package.
+  vscode.window.activeTextEditor = editor(path.join(os.tmpdir(), "loose.sb"), MAIN);
+  await recorded.editorListeners.fire(vscode.window.activeTextEditor);
+  assert.equal(item.text, "no package");
+
+  // The server stops: an error, in the item and in the status bar.
+  await recorded.clients[0].stop();
+  assert.equal(item.severity, vscode.LanguageStatusSeverity.Error);
+  assert.equal(bar.visible, true);
+  assert.equal(bar.command, "sable.restartServer");
+});
+
+test("Collect Logs traces the server while asked, then writes one file and opens its folder", async () => {
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), "sable-logs-"));
+  const { modules, recorded } = load({
+    folders: [tree({})],
+    settings: { "sable.lints.enable": false },
+    answer: (text) => (/being recorded/.test(text) ? "Done" : undefined),
+  });
+  await modules.extension.activate(context(storage));
+  modules.sable.channel().appendLine("[Trace] Sending request 'textDocument/hover'");
+
+  const file = await recorded.commands.get("sable.collectLogs")();
+  assert.deepEqual(recorded.traces, ["verbose", "off"], "verbose while asked, then the setting's");
+  assert.equal(path.dirname(file), path.join(storage, "logs"));
+  const text = fs.readFileSync(file, "utf8");
+  for (const heading of ["## Versions", "## System", "## Settings", "## Analysis targets", "## The Sable output channel"]) {
+    assert.ok(text.includes(heading), heading);
+  }
+
+  assert.match(text, /VS Code: 1\.99\.0-mock/);
+  assert.match(text, /\[Trace\] Sending request 'textDocument\/hover'/);
+  assert.match(text, /"sable\.lints\.enable": false/);
+  const revealed = recorded.executed.find((e) => e.id === "revealFileInOS");
+  assert.equal(revealed.args[0].fsPath, file);
+
+  // Cancelled: nothing written.
+  const cancelled = load({ folders: [tree({})] });
+  await cancelled.modules.extension.activate(context(fs.mkdtempSync(path.join(os.tmpdir(), "sable-logs-"))));
+  assert.equal(await cancelled.recorded.commands.get("sable.collectLogs")(), undefined);
+});
+
+/**
+ * A workspace of two members, app and util, and a `sable` that is node
+ * running a script named for the command (`sable tree ...` runs `./tree`):
+ * it answers `tree --json` with what the real one prints for such a
+ * workspace, `search` with one package, and records every call. It runs
+ * wherever node does, Windows too.
+ */
+function packagesWorkspace() {
+  const root = tree({ "workspace.sb": "Workspace {\n}\n", "app/package.sb": PACKAGE, "app/src/main.sb": MAIN, "util/package.sb": PACKAGE });
+  const home = tree({ "numbers/package.sb": PACKAGE, "numbers/src/lib.sb": "module Numbers\n", "digits/package.sb": PACKAGE });
+  const at = (...parts) => path.join(root, ...parts);
+  const numbers = { name: "numbers", version: "1.2.0", source: "registry", directory: path.join(home, "numbers"), manifest: path.join(home, "numbers", "package.sb"), features: ["default"], dependencies: ["digits"] };
+  const digits = { name: "digits", version: "0.1.0", source: "registry", directory: path.join(home, "digits"), manifest: path.join(home, "digits", "package.sb"), features: [], dependencies: [] };
+  const printed = {
+    root,
+    lock: at("sable.lock"),
+    members: [
+      {
+        name: "app",
+        version: "1.0.0",
+        directory: at("app"),
+        manifest: at("app", "package.sb"),
+        targets: [
+          { kind: "library", name: "app", path: at("app", "src", "lib.sb") },
+          { kind: "binary", name: "app", path: at("app", "src", "main.sb") },
+          { kind: "tests", name: "tests", path: at("app", "tests") },
+        ],
+        modules: ["App"],
+        dependencies: [
+          { name: "util", kind: "normal", requirement: null, version: "0.3.0", source: "member", directory: at("util") },
+          { name: "numbers", kind: "dev", requirement: "^1", version: "1.2.0", source: "registry", directory: numbers.directory },
+        ],
+      },
+      { name: "util", version: "0.3.0", directory: at("util"), manifest: at("util", "package.sb"), targets: [{ kind: "library", name: "util", path: at("util", "src", "lib.sb") }], modules: ["Util"], dependencies: [] },
+    ],
+    packages: [
+      { name: "app", version: "1.0.0", source: "member", directory: at("app"), manifest: at("app", "package.sb"), features: [], dependencies: ["util"] },
+      digits,
+      numbers,
+      { name: "util", version: "0.3.0", source: "member", directory: at("util"), manifest: at("util", "package.sb"), features: [], dependencies: [] },
+    ],
+  };
+  fs.writeFileSync(at("tree.json"), JSON.stringify(printed));
+  const script = `"use strict";
+const fs = require("fs");
+const path = require("path");
+const root = ${JSON.stringify(root)};
+const command = path.basename(process.argv[1]);
+const args = process.argv.slice(2);
+fs.appendFileSync(path.join(root, "calls.log"), JSON.stringify({ cwd: process.cwd(), args: [command, ...args] }) + "\\n");
+const stale = path.join(root, "stale");
+if (command === "tree") {
+  if (args.includes("--locked") && fs.existsSync(stale)) {
+    process.stderr.write("error: sable.lock needs to change, and --locked forbids it: run 'sable update' or build without --locked\\n");
+    process.exit(1);
+  }
+  if (!args.includes("--json")) {
+    fs.rmSync(stale, { force: true });
+    process.exit(0);
+  }
+  process.stdout.write(fs.readFileSync(path.join(root, "tree.json"), "utf8"));
+  process.exit(0);
+}
+if (command === "search") {
+  if (args.includes("offline")) {
+    process.stderr.write("error: the registry at https://registry.invalid cannot be reached\\n");
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify(args.includes("nothing") ? [] : [{ name: "numbers", version: "1.2.0", description: "Integer helpers" }]));
+  process.exit(0);
+}
+if (command === "add" && args[0] === "missing") {
+  process.stderr.write("error: the registry has no package called 'missing'\\n");
+  process.exit(1);
+}
+process.exit(0);
+`;
+  for (const directory of [root, at("app"), at("util")]) {
+    for (const command of ["tree", "search", "add", "remove", "update"]) {
+      fs.writeFileSync(path.join(directory, command), script);
+    }
+  }
+
+  const calls = () =>
+    fs.existsSync(at("calls.log"))
+      ? fs.readFileSync(at("calls.log"), "utf8").trim().split("\n").map((line) => JSON.parse(line))
+      : [];
+  return { root, home, at, calls, settings: { "sable.path": process.execPath } };
+}
+
+/** Waits for what another process does, a bounded number of times. */
+async function until(condition) {
+  for (let i = 0; i < 300 && !condition(); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+
+  assert.ok(condition(), "the condition was not met");
+}
+
+/** The view's items, as VS Code shows them: label and description, below a node. */
+function shownBelow(view, node) {
+  return view.getChildren(node).map((child) => [view.getTreeItem(child).label, view.getTreeItem(child).description ?? ""]);
+}
+
+test("the Sable Packages view lists each member's targets, modules and dependencies, from 'sable tree --json'", async () => {
+  const w = packagesWorkspace();
+  const { modules, recorded } = load({ folders: [w.root], settings: w.settings });
+  await modules.extension.activate(context(os.tmpdir()));
+  await modules.packages.refresh();
+  const view = recorded.treeProviders.get("sable.packages");
+
+  // One workspace, read once at its root: its members' manifests are its.
+  const [workspace] = view.getChildren(undefined);
+  assert.equal(view.getChildren(undefined).length, 1);
+  assert.deepEqual([view.getTreeItem(workspace).label, view.getTreeItem(workspace).description], [path.basename(w.root), "workspace"]);
+  const reads = w.calls().filter((c) => c.args[0] === "tree");
+  assert.ok(reads.length > 0);
+  assert.deepEqual(new Set(reads.map((c) => JSON.stringify(c))), new Set([JSON.stringify({ cwd: w.root, args: ["tree", "--json", "--locked"] })]));
+  assert.ok(recorded.executed.some((e) => e.id === "setContext" && e.args[0] === "sable.hasPackages" && e.args[1] === true));
+
+  const [app, util] = view.getChildren(workspace);
+  assert.deepEqual(shownBelow(view, workspace), [["app", "1.0.0"], ["util", "0.3.0"]]);
+  assert.equal(view.getTreeItem(app).contextValue, "sable.package.runnable");
+  assert.equal(view.getTreeItem(util).contextValue, "sable.package");
+
+  const below = view.getChildren(app);
+  assert.deepEqual(shownBelow(view, app), [["app", "library"], ["app", "binary"], ["tests", "tests"], ["Modules", ""], ["Dependencies", ""]]);
+  assert.deepEqual(below.slice(0, 3).map((n) => view.getTreeItem(n).contextValue), ["sable.target.library", "sable.target.binary", "sable.target.tests"]);
+  assert.equal(view.getTreeItem(below[1]).command.arguments[0].fsPath, w.at("app", "src", "main.sb"));
+  assert.deepEqual(shownBelow(view, below[3]), [["App", ""]]);
+
+  const dependencies = view.getChildren(below[4]);
+  assert.deepEqual(shownBelow(view, below[4]), [["util", "0.3.0 · member"], ["numbers", "1.2.0 · (^1) · dev"]]);
+  assert.equal(view.getTreeItem(dependencies[1]).contextValue, "sable.dependency");
+  // A dependency expands into its own, which are not the member's to remove.
+  const [digits] = view.getChildren(dependencies[1]);
+  assert.deepEqual(shownBelow(view, dependencies[1]), [["digits", "0.1.0"]]);
+  assert.equal(view.getTreeItem(digits).contextValue, "sable.dependency.transitive");
+
+  // Go to Source opens the library a dependency starts at, else its manifest.
+  await recorded.commands.get("sable.packages.goToSource")(dependencies[1]);
+  await recorded.commands.get("sable.packages.goToSource")(digits);
+  await recorded.commands.get("sable.packages.openManifest")(app);
+  assert.deepEqual(recorded.shown.map((u) => u.fsPath), [path.join(w.home, "numbers", "src", "lib.sb"), path.join(w.home, "digits", "package.sb"), w.at("app", "package.sb")]);
+});
+
+test("the view's packages and targets build, run, test and debug through the tasks and the debug configuration", async () => {
+  const w = packagesWorkspace();
+  const { modules, recorded } = load({ folders: [w.root], settings: w.settings, extensions: ["llvm-vs-code-extensions.lldb-dap"] });
+  await modules.extension.activate(context(os.tmpdir()));
+  await modules.packages.refresh();
+  const view = recorded.treeProviders.get("sable.packages");
+  const [app] = view.getChildren(view.getChildren(undefined)[0]);
+  const [library, binary, tests] = view.getChildren(app);
+
+  await recorded.commands.get("sable.packages.build")(library);
+  await recorded.commands.get("sable.packages.run")(binary);
+  await recorded.commands.get("sable.packages.test")(tests);
+  await recorded.commands.get("sable.packages.bench")(app);
+  assert.deepEqual(
+    recorded.executedTasks.map((t) => [t.definition.command, t.definition.args, t.definition.cwd]),
+    [["build", [], w.at("app")], ["run", ["--bin", "app"], w.at("app")], ["test", [], w.at("app")], ["bench", [], w.at("app")]],
+  );
+
+  await recorded.commands.get("sable.packages.debug")(binary);
+  assert.deepEqual(recorded.started[0].configuration, { type: "sable", request: "launch", name: "Debug app", package: w.at("app"), cwd: w.at("app"), bin: "app" });
+});
+
+test("a dependency is added from the registry, searched as it is typed, or from disk, and removed and updated, by sable", async () => {
+  const w = packagesWorkspace();
+  const other = tree({ "text/package.sb": 'Package {\n    name: "acme/text"\n}\n' });
+  let driving = async () => {};
+  const { modules, recorded } = load({
+    folders: [w.root],
+    settings: w.settings,
+    quickPick: (pick) => driving(pick),
+    input: () => "1.2",
+    pick: (items) => items.find((i) => i.dev),
+    openDialog: () => [Uri.file(path.join(other, "text"))],
+    answer: (text, choices) => (choices.includes("Remove") ? "Remove" : undefined),
+  });
+  await modules.extension.activate(context(os.tmpdir()));
+  await modules.packages.refresh();
+  const view = recorded.treeProviders.get("sable.packages");
+  const [app] = view.getChildren(view.getChildren(undefined)[0]);
+  const dependencies = view.getChildren(view.getChildren(app)[4]);
+
+  // From the registry: what is typed is searched; the package chosen, its requirement, dev.
+  let offered;
+  driving = async (pick) => {
+    await pick.type("integer helpers");
+    await until(() => pick.items.length > 1);
+    offered = pick.items.map((i) => [i.label, i.description ?? ""]);
+    await pick.accept(pick.items[1]);
+  };
+  await recorded.commands.get("sable.packages.addDependency")(app);
+  assert.deepEqual(offered, [["$(folder) A package on disk…", "a path dependency"], ["numbers", "1.2.0"]]);
+  const search = w.calls().find((c) => c.args[0] === "search");
+  assert.deepEqual(search, { cwd: w.at("app"), args: ["search", "integer", "helpers", "--json"] });
+  assert.deepEqual(w.calls().filter((c) => c.args[0] === "add").at(-1), { cwd: w.at("app"), args: ["add", "numbers@1.2", "--dev", "-p", "app"] });
+
+  // From disk: the folder's package, by the path from the member.
+  driving = async (pick) => pick.accept(pick.items[0]);
+  await recorded.commands.get("sable.packages.addDependency")(app);
+  const relative = path.relative(w.at("app"), path.join(other, "text")).split(path.sep).join("/");
+  assert.deepEqual(w.calls().filter((c) => c.args[0] === "add").at(-1).args, ["add", "acme/text", "--path", relative, "--dev", "-p", "app"]);
+
+  // No registry: the search says so, rather than show an empty list; nothing is added.
+  const adds = w.calls().filter((c) => c.args[0] === "add").length;
+  driving = async (pick) => {
+    await pick.type("offline");
+    await until(() => pick.items.length > 1);
+    offered = pick.items.map((i) => i.label);
+    await pick.accept(pick.items[1]);
+    pick.hide();
+  };
+  await recorded.commands.get("sable.packages.addDependency")(app);
+  assert.deepEqual(offered, ["$(folder) A package on disk…", "$(warning) the registry at https://registry.invalid cannot be reached"]);
+  driving = async (pick) => {
+    await pick.type("nothing");
+    await until(() => pick.items.length > 1);
+    offered = pick.items.map((i) => i.label);
+    pick.hide();
+  };
+  await recorded.commands.get("sable.packages.addDependency")(app);
+  assert.deepEqual(offered, ["$(folder) A package on disk…", "No package matches 'nothing'"]);
+  assert.equal(w.calls().filter((c) => c.args[0] === "add").length, adds);
+
+  // Remove (once confirmed) and update a dependency; update the package's: those of the registry.
+  await recorded.commands.get("sable.packages.remove")(dependencies[1]);
+  await recorded.commands.get("sable.packages.update")(dependencies[1]);
+  await recorded.commands.get("sable.packages.updateDependencies")(app);
+  assert.deepEqual(
+    w.calls().filter((c) => ["remove", "update"].includes(c.args[0])).map((c) => [c.cwd, c.args]),
+    [[w.at("app"), ["remove", "numbers", "-p", "app"]], [w.at("app"), ["update", "numbers"]], [w.at("app"), ["update", "numbers"]]],
+  );
+  assert.match(modules.sable.logged(), /> sable remove numbers -p app/);
+});
+
+test("a change the CLI refuses is said in a notification, its output in the Sable output", async () => {
+  const w = packagesWorkspace();
+  const { modules, recorded } = load({
+    folders: [w.root],
+    settings: w.settings,
+    quickPick: async (pick) => {
+      await pick.type("numbers");
+      await until(() => pick.items.length > 1);
+      pick.items[1].hit.name = "missing";
+      await pick.accept(pick.items[1]);
+    },
+    input: () => "",
+    pick: (items) => items[0],
+  });
+  await modules.extension.activate(context(os.tmpdir()));
+  await modules.packages.refresh();
+  const view = recorded.treeProviders.get("sable.packages");
+  const [app] = view.getChildren(view.getChildren(undefined)[0]);
+
+  await recorded.commands.get("sable.packages.addDependency")(app);
+  assert.deepEqual(w.calls().find((c) => c.args[0] === "add").args, ["add", "missing", "-p", "app"]);
+  const error = recorded.messages.find((m) => m.level === "error");
+  assert.equal(error.text, "Sable: the registry has no package called 'missing'");
+  assert.match(modules.sable.logged(), /error: the registry has no package called 'missing'/);
+});
+
+test("a manifest saved with its lock out of date is resolved again, unless sable.dependencies.resolveOnSave is off", async () => {
+  for (const on of [true, false]) {
+    const w = packagesWorkspace();
+    fs.writeFileSync(w.at("stale"), "");
+    const { modules, recorded } = load({ folders: [w.root], settings: { ...w.settings, "sable.dependencies.resolveOnSave": on } });
+    await modules.extension.activate(context(os.tmpdir()));
+    await modules.packages.refresh();
+    const view = recorded.treeProviders.get("sable.packages");
+    const [stale] = view.getChildren(undefined);
+    assert.equal(view.getTreeItem(stale).description, "sable.lock is out of date");
+    assert.equal(view.getTreeItem(stale).command.command, "sable.packages.resolve");
+
+    await recorded.saveListeners.fire({ uri: Uri.file(w.at("app", "package.sb")), fileName: w.at("app", "package.sb"), languageId: "sable" });
+    const resolved = w.calls().filter((c) => c.args.length === 1 && c.args[0] === "tree");
+    if (on) {
+      assert.deepEqual(resolved, [{ cwd: w.at("app"), args: ["tree"] }]);
+      assert.equal(view.getTreeItem(view.getChildren(undefined)[0]).description, "workspace");
+    } else {
+      assert.deepEqual(resolved, []);
+      assert.equal(view.getTreeItem(view.getChildren(undefined)[0]).description, "sable.lock is out of date");
+    }
+  }
+});
+
+test("the view is read again as a manifest or the lock file changes", async () => {
+  const w = packagesWorkspace();
+  const { modules, recorded } = load({ folders: [w.root], settings: w.settings });
+  await modules.extension.activate(context(os.tmpdir()));
+  await modules.packages.refresh();
+  const watcher = recorded.watchers.find((x) => x.glob === "**/{package.sb,sable.toml,workspace.sb,sable.lock}");
+  const before = w.calls().length;
+  await watcher.fire("change", Uri.file(w.at("sable.lock")));
+  await watcher.fire("change", Uri.file(w.at("app", "package.sb")));
+  // Both changes are read once.
+  await until(() => w.calls().length > before);
+  await modules.packages.refresh();
+  assert.equal(w.calls().length, before + 2);
 });
 
 test("in a workspace of several folders, each folder's sable.path is its own", () => {
@@ -224,7 +770,10 @@ test("tasks are offered for every package of every folder", async () => {
   assert.equal(build.execution.process, "/second/sable");
   assert.deepEqual(build.execution.args, ["build"]);
   assert.equal(build.execution.options.cwd, path.join(second, "tools", "gen"));
-  assert.deepEqual(build.problemMatchers, ["$sable"]);
+  // Build lists its diagnostics itself, leaving out the server's (#700); run is matched by $sable.
+  assert.deepEqual(build.problemMatchers, []);
+  assert.ok(build.execution instanceof vscode.CustomExecution);
+  assert.deepEqual(tasks.find((t) => t.definition.command === "run").problemMatchers, ["$sable"]);
   assert.deepEqual(tasks.find((t) => t.definition.command === "fmt").problemMatchers, []);
 
   // A tasks.json entry is resolved against its own folder.

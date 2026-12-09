@@ -122,11 +122,16 @@ struct AffectedScopes {
 
     /// The units of 'packages', with paths relative to 'root': each library
     /// module (a package of many keeps each in the directory of its name),
-    /// executable, test module under 'tests/' and test program ('[tests]
-    /// programs'); and the global inputs, the manifests, the lock file and
-    /// the toolchain's pin among them.
+    /// executable, test module under 'tests/', test program ('[tests]
+    /// programs'), the generators under 'generators/' and each of their
+    /// snapshot cases under 'generators/tests/'; the global inputs, the
+    /// manifests, the lock file and the toolchain's pin among them; and
+    /// what the generators of a package reach: the packages each depends
+    /// on directly, and the files each gives its generators.
     static fn of(_ root: String, _ workspaceRoot: String, _ packages: LocalPackage[>..]) -> AffectedScope {
         var units: AffectedUnit[>..] = []
+        var dependencies: Dictionary<String, String[>..]> = [:]
+        var generatorInputs: (packageName: String, patterns: PathPatterns)[>..] = []
         var inputs: PathPatterns[>..] = [
             PathPatterns(directory: "", patterns: ["/" + Toolchains.pinFile]),
             PathPatterns(directory: AffectedScopes.relative(root, workspaceRoot), patterns: ["/" + ManifestFiles.workspaceFile, "/" + Workspace.lockName, "/" + Toolchains.pinFile]),
@@ -180,9 +185,70 @@ struct AffectedScopes {
             for program in AffectedScopes.programs(owner.directory, tests.programs) {
                 units.append(AffectedScopes.unit(root, owner, directory, AffectedScopes.relative(root, program), .Program, AffectedScopes.sources(program), program, []))
             }
+
+            units.append(contentsOf: AffectedScopes.generators(root, owner, directory))
+            var direct: String[>..] = []
+            for dependency in owner.manifest.dependencies {
+                direct.append(dependency.name)
+            }
+
+            for dependency in owner.manifest.devDependencies {
+                direct.append(dependency.name)
+            }
+
+            dependencies[owner.name] = direct
+            if !owner.manifest.generatorInputs.isEmpty {
+                generatorInputs.append((packageName: owner.name, patterns: PathPatterns(directory: directory, patterns: owner.manifest.generatorInputs)))
+            }
         }
 
-        return AffectedScope(units: units, inputs: inputs, packages: packages.map { AffectedScopes.relative(root, $0.directory) })
+        var scope = AffectedScope(units: units, inputs: inputs, packages: packages.map { AffectedScopes.relative(root, $0.directory) })
+        scope.dependencies = dependencies
+        scope.generatorInputs = generatorInputs
+        return scope
+    }
+
+    /// A package's generators, a unit of the attributes they answer to, and
+    /// each of their snapshot cases, a unit of its directory; none for a
+    /// package with no generators.
+    static fn generators(_ root: String, _ owner: LocalPackage, _ directory: String) -> AffectedUnit[>..] {
+        guard let generatorSet = GeneratorSet.load(owner.name, owner.directory, { $0 }) else {
+            return []
+        }
+
+        var found: AffectedUnit[>..] = []
+        let generators = AffectedScopes.unit(root, owner, directory, SourceGenerators.directoryName, .Generators, generatorSet.files.map { $0.path }, none, [])
+        let (types, members) = generatorSet.attributes
+        var answered = Set<String>()
+        for name in types {
+            answered.insert(name)
+        }
+
+        for name in members {
+            answered.insert(name)
+        }
+
+        generators.attributes = answered
+        generators.always = generatorSet.generators.contains(where: { $0.kind == .Package && $0.always })
+        found.append(generators)
+
+        let tests = GeneratorSet.testsDirectory(owner.directory)
+        var cases: String[>..] = []
+        if Directory.exists(tests), let names = try? Directory.list(tests) {
+            for name in names {
+                let path = NativeBuild.fullPath(Path.join(tests, name))
+                if Directory.exists(path) {
+                    cases.append(path)
+                }
+            }
+        }
+
+        cases.sort()
+        for path in cases {
+            found.append(AffectedScopes.unit(root, owner, directory, "\(SourceGenerators.directoryName)/tests/\(Path.fileName(path))", .GeneratorCase, AffectedScopes.sources(path), path, []))
+        }
+
+        return found
     }
 
     /// One unit of a package, its files read.
@@ -193,7 +259,7 @@ struct AffectedScopes {
             trees.append((tree: SourceFile(file, ParsedFile.parse(text, AffectedScopes.parseOptions)), text: text))
         }
 
-        let (facts, hasTests, hasExamples) = AffectedTests.read(trees, modules)
+        let (facts, hasTests, hasExamples, attributes) = AffectedTests.read(trees, modules)
         let tests = owner.manifest.tests
         let dataName = kind == .Program ? Path.fileName(owned!) : name
         var data = PathPatterns.nothing
@@ -206,7 +272,9 @@ struct AffectedScopes {
             ownedRelative = AffectedScopes.relative(root, given)
         }
 
-        return AffectedUnit(name, owner.name, kind, files.map { AffectedScopes.relative(root, $0) }, ownedRelative, facts, hasTests, hasExamples, data)
+        let unit = AffectedUnit(name, owner.name, kind, files.map { AffectedScopes.relative(root, $0) }, ownedRelative, facts, hasTests, hasExamples, data)
+        unit.attributes = attributes
+        return unit
     }
 
     /// The directories '[tests] programs' names, each holding a source

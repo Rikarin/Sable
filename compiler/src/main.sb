@@ -73,9 +73,10 @@ module Main
 // the source tools, the lints and their fixes (LintCommand.sb), a running
 // program's diagnostics (DiagCommand.sb) and the package graph
 // (ToolCommands.sb), and 'sable --help', 'sable help <command>' and 'sable
-// --version' as the C#'s Program.cs answers them. The options every
-// command takes (-q, -v, --color, --message-format, -j, --offline) are
-// taken first, from anywhere (GlobalOptions.sb, ConsoleOutput.sb).
+// --version' as the C#'s Program.cs answers them. The command line is read
+// once, by the parser of every command (Commands.sb), which takes the
+// options every command takes (-q, -v, --color, --message-format, -j,
+// --offline) from anywhere (GlobalOptions.sb, ConsoleOutput.sb).
 //
 //     sable lsp [--stdio]
 //
@@ -87,7 +88,7 @@ module Main
 // the package and build cache, and the package's target directory
 // (CacheCommand.sb).
 //
-//     sable check [<file.sb>|<directory>] [-p <package>]
+//     sable check [<file.sb>|<directory>] [-p <member>]
 //
 // type-checks a file, a directory's files as one program, or the package
 // in this directory, as the C# compiler's 'sable check' does (CheckCommand.sb).
@@ -103,6 +104,7 @@ import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.CommandLine
 import Sable.IO
 import Sable.Syntax
 import Sable.Text
@@ -116,32 +118,37 @@ fn runtimeIsTool()
 
 fn main() -> Int {
     runtimeIsTool()
-    // The options every command takes, from anywhere before '--'
-    // (GlobalOptions.sb).
-    let (global, given, badOption) = GlobalOptions.parse(Environment.arguments())
-    guard let globalOptions = global else {
-        printFailure("sable: \(badOption ?? "")")
-        return 2
-    }
-
-    let (arguments, badGenerics) = GlobalOptions.takeGenerics(given)
-    if let problem = badGenerics {
-        printFailure("sable: \(problem)")
-        return 2
-    }
-
-    GlobalOptions.apply(globalOptions)
+    let given = Environment.arguments()
 
     // 'SABLE_LIBRARY_SOURCE=<root>': the library and runtime of a checkout,
-    // read from disk; one that cannot be is an error, never the embedded ones.
+    // read from disk; one that cannot be is an error, never the embedded
+    // ones, whatever the command line asks.
     if let problem = LibrarySource.problem() {
         printFailure("sable: \(problem)")
         return 2
     }
 
+    // The command line, read once: the options every command takes, from
+    // anywhere before '--' (GlobalOptions.sb), and the command's
+    // (Commands.sb). '--help', '--version' and a mistake are answered here.
+    var parsed: ParsedArguments
+    do {
+        parsed = try Commands.sable.parse(given)
+    } catch {
+        return Commands.answer(error, given)
+    }
+
+    let (global, badOption) = GlobalOptions.read(parsed)
+    guard let globalOptions = global else {
+        printFailure(badOption ?? "")
+        return 2
+    }
+
+    GlobalOptions.apply(globalOptions)
+
     // What the options' writers hold back is written when the command is
     // done.
-    let code = runCommand(arguments)
+    let code = runCommand(parsed)
     GlobalOptions.finish()
     // Ended as an exit, not a return: what the compiler still holds is no
     // leak, and SABLE_CHECK_LEAKS, which a test sets for the program 'sable
@@ -149,125 +156,52 @@ fn main() -> Int {
     Runtime.exit(code)
 }
 
-fn runCommand(_ arguments: String[:]) -> Int {
-    if let code = ToolCommands.dispatch(arguments) {
+fn runCommand(_ parsed: ParsedArguments) -> Int {
+    let name = parsed.command.count > 1 ? parsed.command[1] : ""
+    if let code = ToolCommands.dispatch(name, parsed) {
         return code
     }
 
-    if arguments.count >= 1 && arguments[0] == "run" {
-        var rest: String[>..] = []
-        for i in 1..<arguments.count {
-            rest.append(arguments[i])
-        }
-
-        return RunCommand.run(rest)
+    return match name {
+        case "run" => RunCommand.run(parsed)
+        // '--deny-warnings' (#580), in the commands that take it (WarningCounter).
+        case "build"     => WarningCounter.finish(BuildCommand.run(WarningCounter.counting(parsed)))
+        case "check"     => WarningCounter.finish(CheckCommand.run(WarningCounter.counting(parsed)))
+        case "test"      => WarningCounter.finish(TestCommand.run(WarningCounter.counting(parsed)))
+        case "bench"     => BenchCommand.run(parsed)
+        case "fuzz"      => FuzzCommand.run(parsed)
+        case "cache"     => CacheCommand.run(parsed)
+        case "clean"     => CleanCommand.run()
+        case "interpret" => InterpretCommand.run(parsed)
+        case "bindgen"   => BindgenCommand.run(parsed)
+        case "lsp"       => LspCommand.run()
+        case "repl"      => ReplCommand.run(parsed)
+        case "debug"     => DebugCommand.run(parsed)
+        case "toolchain" => ToolchainCommand.run(parsed)
+        case "target"    => TargetCommand.run(parsed)
+        case "tool"      => ToolCommand.run(parsed)
+        case "dump"      => dump(parsed)
+        case _           => ToolCommands.badUsage(name)
     }
+}
 
-    // '--deny-warnings' (#580), in the commands that take it (WarningCounter).
-    if arguments.count >= 1 && (arguments[0] == "build" || arguments[0] == "check" || arguments[0] == "test") {
-        var given: String[>..] = []
-        for i in 1..<arguments.count {
-            given.append(arguments[i])
-        }
-
-        let rest = WarningCounter.take(given)
-        let code = arguments[0] == "build" ? BuildCommand.run(rest) : arguments[0] == "check" ? CheckCommand.run(rest) : TestCommand.run(rest)
-        return WarningCounter.finish(code)
-    }
-
-    if arguments.count >= 1 && (arguments[0] == "bench" || arguments[0] == "fuzz") {
-        var rest: String[>..] = []
-        for i in 1..<arguments.count {
-            rest.append(arguments[i])
-        }
-
-        return arguments[0] == "bench" ? BenchCommand.run(rest) : FuzzCommand.run(rest)
-    }
-
-    if arguments.count >= 1 && (arguments[0] == "cache" || arguments[0] == "clean") {
-        var rest: String[>..] = []
-        for i in 1..<arguments.count {
-            rest.append(arguments[i])
-        }
-
-        return arguments[0] == "cache" ? CacheCommand.run(rest) : CleanCommand.run(rest)
-    }
-
-    if arguments.count >= 1 && arguments[0] == "interpret" {
-        var rest: String[>..] = []
-        for i in 1..<arguments.count {
-            rest.append(arguments[i])
-        }
-
-        return InterpretCommand.run(rest)
-    }
-
-    if arguments.count >= 1 && arguments[0] == "bindgen" {
-        var rest: String[>..] = []
-        for i in 1..<arguments.count {
-            rest.append(arguments[i])
-        }
-
-        return BindgenCommand.run(rest)
-    }
-
-    if arguments.count >= 1 && arguments[0] == "lsp" {
-        var rest: String[>..] = []
-        for i in 1..<arguments.count {
-            rest.append(arguments[i])
-        }
-
-        return LspCommand.run(rest)
-    }
-
-    if arguments.count >= 1 && (arguments[0] == "repl" || arguments[0] == "debug" || arguments[0] == "toolchain" || arguments[0] == "target" || arguments[0] == "tool") {
-        var rest: String[>..] = []
-        for i in 1..<arguments.count {
-            rest.append(arguments[i])
-        }
-
-        return match arguments[0] {
-            case "repl"      => ReplCommand.run(rest)
-            case "debug"     => DebugCommand.run(rest)
-            case "toolchain" => ToolchainCommand.run(rest)
-            case "target"    => TargetCommand.run(rest)
-            case _           => ToolCommand.run(rest)
-        }
-    }
-
-    if arguments.isEmpty || arguments[0] != "dump" {
-        return usage()
-    }
-
-    // DumpCommand.Run: what it does not take is answered with its usage.
-    if arguments.count < 3 {
+/// 'sable dump <layer> <inputs>...' (DumpCommand.Run): what it does not
+/// take is answered with its usage.
+fn dump(_ parsed: ParsedArguments) -> Int {
+    let layer = parsed.value("layer") ?? ""
+    let layers = ["tokens", "tree", "symbols", "bound", "diagnostics", "roundtrip", "reparse", "interface", "sil", "ir"]
+    if !layers.contains(layer) || (parsed.flag("each-pass") && layer != "sil") || (parsed.flag("after-llvm") && layer != "ir")
+        || (parsed.contains("function") && layer != "sil" && layer != "ir") {
         return ToolCommands.badUsage("dump")
     }
 
-    let layer = arguments[1]
+    let level = parsed.value("opt-level")
+    let eachPass = parsed.flag("each-pass")
+    let functions = parsed.values("function")
+    let triple = parsed.value("target")
     var inputs: String[>..] = []
-    var level: String? = none
-    var eachPass = false
-    var functions: String[>..] = []
-    var triple: String? = none
-    var i = 2
-    while i < arguments.count {
-        let argument = arguments[i]
-        if argument == "-O" {
-            level = "2"
-        } else if argument == "-O0" || argument == "-O1" || argument == "-O2" || argument == "-O3" || argument == "-Os" || argument == "-Oz" {
-            level = String(argument.dropFirst(2))
-        } else if argument == "--each-pass" && layer == "sil" {
-            eachPass = true
-        } else if argument == "--function" && (layer == "sil" || layer == "ir") && i + 1 < arguments.count {
-            i += 1
-            functions.append(arguments[i])
-        } else if argument == "--target" && i + 1 < arguments.count {
-            i += 1
-            triple = arguments[i]
-        } else if argument.hasPrefix("-") {
-            return ToolCommands.badUsage("dump")
-        } else if layer != "interface" && Directory.exists(argument) {
+    for argument in parsed.values("inputs") {
+        if layer != "interface" && Directory.exists(argument) {
             // A directory: every file under it, in ordinal order.
             var found: String[>..] = []
             do {
@@ -284,14 +218,12 @@ fn runCommand(_ arguments: String[:]) -> Int {
         } else {
             inputs.append(argument)
         }
-
-        i += 1
     }
 
     var target = NativeTarget.host
     if let given = triple {
-        let (parsed, error) = NativeTarget.parse(given)
-        guard let found = parsed else {
+        let (named, error) = NativeTarget.parse(given)
+        guard let found = named else {
             printFailure("sable: \(error ?? "")")
             return 2
         }
@@ -402,7 +334,18 @@ fn runCommand(_ arguments: String[:]) -> Int {
             }
         }
     } else if layer == "sil" && inputs.count == 1 {
-        let (text, _, failed) = sil(inputs[0], options, eachPass, level ?? "0")
+        // With --each-pass, each pass's module is written as it is printed
+        // (#676): all of them, for a large program, are more than one
+        // string holds.
+        let found = FoundFunctions()
+        let streamed = { (piece: String) in
+            let chosen = TextBuilder()
+            keepFunctions(chosen, piece, false, functions, found)
+            var stdout = StandardOutput()
+            stdout.write(chosen.build())
+        }
+
+        let (text, _, failed) = sil(inputs[0], options, eachPass, level ?? "0", eachPassTo: eachPass ? streamed : none)
         if failed {
             output.append(text)
             var stdout = StandardOutput()
@@ -410,7 +353,8 @@ fn runCommand(_ arguments: String[:]) -> Int {
             return 1
         }
 
-        status = onlyFunctions(output, text, false, functions)
+        keepFunctions(output, text, false, functions, found)
+        status = missingFunctions(found, false, functions)
     } else if layer == "ir" && inputs.count == 1 {
         // The program's IR after the passes of its opt-level, as 'sable
         // build --emit llvm-ir' writes it: no debug information, the
@@ -421,7 +365,22 @@ fn runCommand(_ arguments: String[:]) -> Int {
         }
 
         if let silModule = compiled {
-            status = onlyFunctions(output, NativeBuild.withTargetHeader(LlvmEmitter.emit(silModule, target: target), target), true, functions)
+            var ir = NativeBuild.withTargetHeader(LlvmEmitter.emit(silModule, target: target), target)
+            if parsed.flag("after-llvm") {
+                // What LLVM's passes made of it, as a build's clang runs them.
+                var native = NativeOptions()
+                native.optLevel = level ?? "0"
+                native.target = triple != none ? target : none
+                let optimised = NativeBuild.optimiseIr(ir, native)
+                if !optimised.succeeded {
+                    printFailure("sable: \(optimised.report)")
+                    return 1
+                }
+
+                ir = optimised.output
+            }
+
+            status = onlyFunctions(output, ir, true, functions)
         }
     } else {
         return ToolCommands.badUsage("dump")
@@ -595,10 +554,10 @@ fn bound(_ path: String, _ options: ParseOptions) -> String {
 
 /// The program lowered to SIL and through the passes of the opt-level
 /// ('Pipeline.compile'), the file as given its name.
-fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool, _ optLevel: String, printing: Bool = true) -> (String, SilModule?, Bool) {
+fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool, _ optLevel: String, printing: Bool = true, eachPassTo: ((String) -> Void)? = none) -> (String, SilModule?, Bool) {
     let text = Library.source(path)
     let tree = SourceFile(path.replacing("\\", with: "/"), ParsedFile.parse(text, options), directory: BuildCommand.directoryOf(path))
-    return Pipeline.compile([tree], eachPass, optLevel: optLevel, printing: printing, again: true)
+    return Pipeline.compile([tree], eachPass, optLevel: optLevel, printing: printing, eachPassTo: eachPassTo)
 }
 
 /// Of a SIL or IR dump, the functions of the names given, each from its
@@ -608,12 +567,25 @@ fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool, _ optLevel: St
 /// 'sable.' its symbol has. Returns the exit status: 1 when a name is of no
 /// function. DumpCommand.OnlyFunctions.
 fn onlyFunctions(_ output: TextBuilder, _ text: String, _ ir: Bool, _ names: String[>..]) -> Int {
+    let found = FoundFunctions()
+    keepFunctions(output, text, ir, names, found)
+    return missingFunctions(found, ir, names)
+}
+
+/// The names of the functions 'keepFunctions' kept, over every piece of a
+/// dump it was given.
+final class FoundFunctions {
+    var names = Set<String>()
+}
+
+/// Of a piece of a SIL or IR dump, whole lines, what 'onlyFunctions'
+/// keeps, appended to the output; the names kept added to 'found'.
+fn keepFunctions(_ output: TextBuilder, _ text: String, _ ir: Bool, _ names: String[>..], _ found: FoundFunctions) {
     if names.isEmpty {
         output.append(text)
-        return 0
+        return
     }
 
-    var found = Set<String>()
     let lines = text.split("\n")
     var i = 0
     while i < lines.count {
@@ -639,7 +611,7 @@ fn onlyFunctions(_ output: TextBuilder, _ text: String, _ ir: Bool, _ names: Str
             continue
         }
 
-        found.insert(chosen)
+        found.names.insert(chosen)
         while i < lines.count {
             output.append(lines[i])
             output.append("\n")
@@ -653,10 +625,14 @@ fn onlyFunctions(_ output: TextBuilder, _ text: String, _ ir: Bool, _ names: Str
         output.append("\n")
         i += 1
     }
+}
 
+/// The exit status of a dump limited to functions: 1, each named, when a
+/// name given is of no function kept.
+fn missingFunctions(_ found: FoundFunctions, _ ir: Bool, _ names: String[>..]) -> Int {
     var status = 0
     for name in names {
-        if !found.contains(name) {
+        if !found.names.contains(name) {
             printFailure("sable: no function '\(name)' in the \(ir ? "IR" : "SIL")")
             status = 1
         }
@@ -737,11 +713,6 @@ fn writeDiagnostics(_ output: TextBuilder, _ found: SableDiagnostic[>..], _ text
 
         output.append("\n")
     }
-}
-
-fn usage() -> Int {
-    printFailure("usage: sable dump tokens|tree|symbols|bound|diagnostics|roundtrip|reparse <file.sb|directory>... [-O] | sable dump interface <module>... | sable dump sil <file.sb> [--each-pass] [-O<level>] | sable dump ir <file.sb> [-O<level>] | sable build|run [<file.sb>] ... | sable lsp [--stdio]")
-    return 2
 }
 
 fn printFailure(_ message: String) {

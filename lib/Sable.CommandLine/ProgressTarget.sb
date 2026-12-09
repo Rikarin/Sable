@@ -1,0 +1,123 @@
+module Sable.CommandLine
+
+import Sable.IO
+
+/// Where progress bars are drawn (`ProgressBar`, `ProgressGroup`): a
+/// stream to write to, how wide it is, and whether it takes block
+/// characters. indicatif's `ProgressDrawTarget`.
+///
+/// `standardError()` is the terminal's standard error, where it is one and
+/// nothing says not to draw (`shouldDraw`); elsewhere it is `hidden`, and
+/// nothing is written at all, so that what goes to a file, a pipe or a CI
+/// log is what it would be without the bars. A test gives one of its own,
+/// which writes into a string.
+///
+/// ```sable
+/// var written = ""
+/// let target = ProgressTarget(columns: { 40 }, write: { written += $0 })
+/// assert(target.isDrawn && target.unicode)
+/// assert(!ProgressTarget.hidden.isDrawn)
+/// ```
+public struct ProgressTarget {
+    let writer: (String) -> Void
+    let width: () -> Int?
+
+    /// Whether anything is drawn there: false for `hidden`.
+    public let isDrawn: Bool
+
+    /// Whether it takes block characters (`█▌`), else ASCII (`=>`).
+    public let unicode: Bool
+
+    /// A target that writes with 'write', in 'columns' columns (none for
+    /// not known: 80), with block characters or not. It is drawn on,
+    /// terminal or not: the caller insists.
+    public init(unicode: Bool = true, columns: @escaping () -> Int? = { none }, write: @escaping (String) -> Void) {
+        self.writer = write
+        self.width = columns
+        self.isDrawn = true
+        self.unicode = unicode
+    }
+
+    init(hidden: Bool) {
+        self.writer = { _ in }
+        self.width = { none }
+        self.isDrawn = false
+        self.unicode = false
+    }
+
+    /// Where nothing is drawn.
+    public static var hidden: ProgressTarget => ProgressTarget(hidden: true)
+
+    /// Standard error, if it is a terminal and `shouldDraw` says to draw
+    /// there by this program's environment, or if 'force' is true; else
+    /// `hidden`. On Windows its console is asked to read escape sequences
+    /// first. Its width is the terminal's, asked each time it is drawn, so
+    /// that a resized window is filled.
+    public static fn standardError(force: Bool = false) -> ProgressTarget {
+        // What turns on a Windows console's escape sequences, and says
+        // whether standard error is a terminal that takes them.
+        let isTerminal = Runtime.terminalStyles(2)
+        if !force && !ProgressTarget.shouldDraw(isTerminal: isTerminal, variables: { Runtime.environment($0) }) {
+            return ProgressTarget.hidden
+        }
+
+        let unicode = ProgressTarget.takesUnicode(windows: Platform.operatingSystem == .Windows, variables: { Runtime.environment($0) })
+        return ProgressTarget(unicode: unicode, columns: { Console.size?.columns }, write: { Console.writeError($0) })
+    }
+
+    /// Whether bars are drawn on a stream: only on a terminal, and not where
+    /// TERM is 'dumb' or CI is set (a CI log keeps every redraw).
+    ///
+    /// ```sable
+    /// let unset: (String) -> String? = { _ in none }
+    /// assert(ProgressTarget.shouldDraw(isTerminal: true, variables: unset))
+    /// assert(!ProgressTarget.shouldDraw(isTerminal: false, variables: unset))
+    /// assert(!ProgressTarget.shouldDraw(isTerminal: true, variables: { $0 == "CI" ? "true" : none }))
+    /// ```
+    public static fn shouldDraw(isTerminal: Bool, variables: (String) -> String?) -> Bool {
+        if !isTerminal || variables("TERM") == "dumb" {
+            return false
+        }
+
+        return (variables("CI") ?? "").isEmpty
+    }
+
+    /// Whether a terminal takes block characters: on Windows, always (the
+    /// runtime sets the console's code page to UTF-8); elsewhere, where the
+    /// locale's character set (LC_ALL, else LC_CTYPE, else LANG) is UTF-8.
+    ///
+    /// ```sable
+    /// let variables = ["LANG": "en_GB.UTF-8"]
+    /// assert(ProgressTarget.takesUnicode(windows: false, variables: { variables[$0] }))
+    /// assert(!ProgressTarget.takesUnicode(windows: false, variables: { _ in none }))
+    /// ```
+    public static fn takesUnicode(windows: Bool, variables: (String) -> String?) -> Bool {
+        if windows {
+            return true
+        }
+
+        for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+            if let value = variables(name), !value.isEmpty {
+                let lowered = value.lowercased()
+                return lowered.contains("utf-8") || lowered.contains("utf8")
+            }
+        }
+
+        return false
+    }
+
+    /// Text written there.
+    public fn write(_ text: String) {
+        if isDrawn {
+            writer(text)
+        }
+    }
+
+    /// Its width in columns: 80 where it does not say.
+    public var columns: Int {
+        get {
+            let columns = width() ?? 80
+            return columns > 0 ? columns : 80
+        }
+    }
+}

@@ -12,47 +12,38 @@ import Compiler.CodeGen
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.CommandLine
 import Sable.IO
 import Sable.Time
 
 struct CacheCommand {
     /// The usage, as 'sable help cache' writes it (Commands.sb).
-    static var usage: String => Commands.find("cache")!.usage
+    static var usage: String => Commands.find("cache")!.help()
 
-    static fn run(_ arguments: String[>..]) -> Int {
-        if arguments.count == 1 && arguments[0] == "list" {
+    static fn run(_ parsed: ParsedArguments) -> Int {
+        let action = parsed.subcommand ?? ""
+        if action == "list" {
             return CacheCommand.list()
         }
 
-        if arguments.count >= 1 && arguments[0] == "prune" {
+        if action == "prune" {
             var days = 30
-            if arguments.count == 3 && arguments[1] == "--max-age" {
-                guard let parsed = try? Int.parse(arguments[2]), parsed >= 0 else {
+            if let given = parsed.value("max-age") {
+                guard let read = try? Int.parse(given), read >= 0 else {
                     return CacheCommand.badUsage()
                 }
 
-                days = parsed
-            } else if arguments.count != 1 {
-                return CacheCommand.badUsage()
+                days = read
             }
 
             return CacheCommand.prune(days)
         }
 
-        if arguments.count == 1 && arguments[0] == "clean" {
+        if action == "clean" {
             return CacheCommand.clean()
         }
 
-        if arguments.count >= 1 && arguments[0] == "warm" {
-            var rest: String[>..] = []
-            for i in 1..<arguments.count {
-                rest.append(arguments[i])
-            }
-
-            return CacheCommand.warm(rest)
-        }
-
-        return CacheCommand.badUsage()
+        return CacheCommand.warm(parsed)
     }
 
     static fn badUsage() -> Int {
@@ -112,47 +103,21 @@ struct CacheCommand {
         return 0
     }
 
-    static fn warm(_ arguments: String[>..]) -> Int {
+    static fn warm(_ parsed: ParsedArguments) -> Int {
         var target: NativeTarget? = none
-        var release = false
-        var imports: String[>..] = []
-        var into: String? = none
-        var i = 0
-        while i < arguments.count {
-            let argument = arguments[i]
-            if i + 1 >= arguments.count {
-                return CacheCommand.badUsage()
+        if let value = parsed.value("target") {
+            let (found, error) = NativeTarget.parse(value)
+            guard let known = found else {
+                Lines.error("sable: \(error ?? "unknown target '\(value)'")")
+                return 2
             }
 
-            i += 1
-            let value = arguments[i]
-            if argument == "--target" {
-                let (parsed, error) = NativeTarget.parse(value)
-                guard let known = parsed else {
-                    Lines.error("sable: \(error ?? "unknown target '\(value)'")")
-                    return 2
-                }
-
-                target = known
-            } else if argument == "--profile" {
-                if value == "dev" {
-                    release = false
-                } else if value == "release" {
-                    release = true
-                } else {
-                    return CacheCommand.badUsage()
-                }
-            } else if argument == "--import" {
-                imports.append(value)
-            } else if argument == "--into" {
-                into = value
-            } else {
-                return CacheCommand.badUsage()
-            }
-
-            i += 1
+            target = known
         }
 
+        let release = parsed.value("profile") == "release"
+        let imports = parsed.values("import")
+        let into = parsed.value("into")
         if !NativeObjects.compilerAvailable {
             Lines.error("error: \(NativeBuild.missingCompilerMessage)")
             return 1
@@ -328,13 +293,23 @@ struct CacheCommand {
             }
 
             let path = Path.join(directory, name)
-            if Directory.exists(path) {
-                _ = try? Directory.remove(path, recursive: true)
-            } else {
-                _ = try? File.remove(path)
-            }
+            // In use, or gone already: the next prune tries again.
+            do {
+                if Directory.exists(path) {
+                    try Directory.remove(path, recursive: true)
+                } else {
+                    try File.remove(path)
+                }
 
-            removed.append(path)
+                removed.append(path)
+            } catch {
+                continue
+            }
+        }
+
+        // Emptied, the directory goes too.
+        if removed.count > 0, let left = try? Directory.list(directory), left.isEmpty {
+            _ = try? Directory.remove(directory)
         }
 
         return removed
@@ -381,14 +356,10 @@ struct CacheCommand {
 }
 
 /// src/Sable.Driver/Commands/CleanCommand.cs: 'sable clean' removes the
-/// workspace's 'target/' (PackageBuilder.Clean).
+/// workspace's 'target/' (PackageBuilder.Clean). It takes no arguments
+/// (Commands.sb).
 struct CleanCommand {
-    static fn run(_ arguments: String[>..]) -> Int {
-        if !arguments.isEmpty {
-            Lines.error(Commands.find("clean")!.usage)
-            return 2
-        }
-
+    static fn run() -> Int {
         var workspace: Workspace
         do {
             workspace = try PackageCommand.loadWorkspace()

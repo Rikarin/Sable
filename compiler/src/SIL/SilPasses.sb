@@ -45,12 +45,14 @@ public struct SilPassManager {
     /// ARC's traffic down.
     ///
     /// Copies are forwarded before loads are borrowed and after: each
-    /// uncovers more of the other.
+    /// uncovers more of the other. A release and an allocation after it are
+    /// paired last (ReuseMemory), and again after any pass that follows
+    /// these, once nothing else is to move.
     public static var defaultPasses: (any SilPass)[>..] {
         get {
             return [
                 ReadElementReferences(), PromoteSlots(), InitFields(), ForwardCopies(), BorrowLoads(), ReadInPlace(), LendInlineArrays(), BorrowHeld(), BorrowViews(), ForwardCopies(), BorrowFields(), BorrowLocals(), BorrowLets(), BorrowWalks(),
-                PromoteToStack(), BorrowCaptures(), ReadInPlace(), HoistUniqueness(), TakePayloads(), OwnUpcasts(),
+                PromoteToStack(), BorrowCaptures(), ReadInPlace(), HoistUniqueness(), TakePayloads(), OwnUpcasts(), ReuseMemory(),
             ]
         }
     }
@@ -68,14 +70,18 @@ public struct SilPassManager {
     /// chain of blocks each call leaves merged, so that the passes after
     /// see the callee's body in the caller's; a loop too big to inline that
     /// is given a closure with no context is called as a copy made for
-    /// that code (SpecialiseClosures); what is left is tidied last. An
+    /// that code (SpecialiseClosures); an owned parameter a function only
+    /// reads is borrowed (BorrowParameters), before the ARC passes take
+    /// away the copy each call made for it, and after them a parameter
+    /// nothing uses is dropped (DropParameters); what is left is tidied
+    /// last. An
     /// unoptimised build keeps its calls, so that a trap's backtrace names
     /// every frame.
     public static var optimisingPasses: (any SilPass)[>..] {
         get {
-            var passes: (any SilPass)[>..] = [Specialise(), Devirtualise(), SpeculativeDevirtualise(), BorrowLoads(), Inliner(), InlineClosures(), Simplify(), SpecialiseClosures(), SplitSlots()]
+            var passes: (any SilPass)[>..] = [Specialise(), Devirtualise(), SpeculativeDevirtualise(), BorrowLoads(), Inliner(), InlineClosures(), Simplify(), SpecialiseClosures(), SplitSlots(), BorrowParameters()]
             passes.append(contentsOf: SilPassManager.defaultPasses)
-            passes.append(contentsOf: [ExplodeArguments(), CanonicalLoops(), VersionLoops(), ProveNoOverflow(), Simplify()] as (any SilPass)[>..])
+            passes.append(contentsOf: [DropParameters(), ExplodeArguments(), CanonicalLoops(), VersionLoops(), ProveNoOverflow(), Simplify(), ReuseMemory()] as (any SilPass)[>..])
             return passes
         }
     }
@@ -95,8 +101,10 @@ public struct SilPassManager {
     /// - 'z': without the inliner too, which copies callees into every caller.
     ///
     /// The same, with a profile's pass (CallProfile) — one that counts the
-    /// calls, or one that guesses from the counts — where the devirtualising
-    /// passes end and the inliner has not started.
+    /// calls, or one that guesses from the counts — where the static
+    /// devirtualising passes end: before the guesses from the class shape,
+    /// which leave a call the profile guessed at (or counts) alone, and the
+    /// inliner.
     public static fn forLevel(_ optLevel: String, _ profile: (any SilPass)?) -> (any SilPass)[>..] {
         let passes = SilPassManager.forLevel(optLevel)
         guard let counting = profile else {
@@ -123,8 +131,8 @@ public struct SilPassManager {
         return placed
     }
 
-    /// The C#'s 'p is Specialise or Devirtualise or SpeculativeDevirtualise'.
-    static fn devirtualises(_ pass: any SilPass) -> Bool => pass is Specialise || pass is Devirtualise || pass is SpeculativeDevirtualise
+    /// A pass that devirtualises from what the program's types prove.
+    static fn devirtualises(_ pass: any SilPass) -> Bool => pass is Specialise || pass is Devirtualise
 
     public static fn forLevel(_ optLevel: String) -> (any SilPass)[>..] {
         match optLevel {
@@ -138,13 +146,13 @@ public struct SilPassManager {
             case "s" => {
                 var passes: (any SilPass)[>..] = [Specialise(forSize: true), Devirtualise(), BorrowLoads(), Inliner(), InlineClosures(), Simplify()]
                 passes.append(contentsOf: SilPassManager.defaultPasses)
-                passes.append(contentsOf: [ProveNoOverflow(), Simplify()] as (any SilPass)[>..])
+                passes.append(contentsOf: [ProveNoOverflow(), Simplify(), ReuseMemory()] as (any SilPass)[>..])
                 return passes
             }
             case "z" => {
                 var passes: (any SilPass)[>..] = [Devirtualise(), Simplify(), ExpandViews()]
                 passes.append(contentsOf: SilPassManager.defaultPasses)
-                passes.append(Simplify())
+                passes.append(contentsOf: [Simplify(), ReuseMemory()] as (any SilPass)[>..])
                 return passes
             }
             default => fatalError("an opt-level is 0, 1, 2, 3, s or z (Parameter 'optLevel')\nActual value was \(optLevel).")
@@ -157,6 +165,12 @@ public struct SilPassManager {
     public static fn removeUnreachable(_ silModule: SilModule) {
         guard let reached = SilPassManager.reachable(silModule) else {
             return
+        }
+
+        for function in silModule.functions {
+            if !reached.contains(function.name) {
+                _ = silModule.unreached.insert(function.name)
+            }
         }
 
         _ = silModule.removeAll({ !reached.contains($0.name) })
@@ -441,11 +455,20 @@ public struct SilPassManager {
                     } else if let metadata = instruction as? MetadataInst {
                         witnesses(metadata.described)
                     } else if let builtin = instruction as? BuiltinInst {
-                        // A boxed value written out: whatever type it is, its describer.
+                        // A boxed value written out: whatever type it is, its
+                        // describer — and, for a type made at run time, the
+                        // debug describers of its parts (#719).
                         if builtin.name == "generic_describe" && !describing {
                             describing = true
                             for (_, describer) in silModule.describers {
                                 pending.push(describer.function)
+                            }
+
+                            if !debugDescribing {
+                                debugDescribing = true
+                                for (_, describer) in silModule.debugDescribers {
+                                    pending.push(describer.function)
+                                }
                             }
                         } else if builtin.name == "generic_debug_describe" && !debugDescribing {
                             debugDescribing = true
@@ -521,32 +544,38 @@ public struct SilPassManager {
     ///
     /// 'afterEach' is called with each pass's name and the module as the
     /// pass left it: what 'sable dump sil --each-pass' prints (#496).
-    public static fn run(_ silModule: SilModule, _ passes: (any SilPass)[>..], _ afterEach: ((String, SilModule) -> ())? = none) throws(SilPassException) {
+    /// 'finished' is called as each step ends, with its name — a pass's, or
+    /// "verify", or "drop checks" — for 'sable build --timings' to time the
+    /// steps by (BuildTimings.lap).
+    public static fn run(_ silModule: SilModule, _ passes: (any SilPass)[>..], _ afterEach: ((String, SilModule) -> ())? = none, finished: ((String) -> ())? = none) throws(SilPassException) {
         // A build without dynamic exclusivity checks loses them before the
         // passes, which then see the code as it runs.
         if !silModule.checkExclusivity {
             SharedStorage.dropChecks(silModule)
+            finished?("drop checks")
         }
 
         let each = SilPassManager.verifiesEachPass
         for pass in passes {
             pass.runModule(silModule)
+            finished?(pass.name)
             if let after = afterEach {
                 after(pass.name, silModule)
             }
 
             if each {
-                try SilPassManager.verify(silModule, "the '\(pass.name)' pass")
+                try SilPassManager.verify(silModule, "the '\(pass.name)' pass", finished)
             }
         }
 
         if !each {
-            try SilPassManager.verify(silModule, "the passes (SABLE_VERIFY_PASSES=1 names the one)")
+            try SilPassManager.verify(silModule, "the passes (SABLE_VERIFY_PASSES=1 names the one)", finished)
         }
     }
 
-    static fn verify(_ silModule: SilModule, _ after: String) throws(SilPassException) {
+    static fn verify(_ silModule: SilModule, _ after: String, _ finished: ((String) -> ())?) throws(SilPassException) {
         let problems = SilVerifier.verify(silModule)
+        finished?("verify")
         if problems.isEmpty {
             return
         }

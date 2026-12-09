@@ -80,7 +80,10 @@ let x = a ?? b ?? c
 Its expected output is the sibling `.out` file (`expressions.sb`,
 `expressions.out`): what the command printed, through the view.
 `--bless` writes it; read the diff before committing it, since it is what
-the compiler is held to from then on.
+the compiler is held to from then on. A case that fails as it is blessed
+(it timed out, a step failed, `check: clean` found an error) keeps the
+section it had, and the run says so: what a failing run printed is not
+written.
 
 ### Cases
 
@@ -121,12 +124,13 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 
 | Directive | Meaning |
 | --- | --- |
-| `//@ run: <arguments>` | the `sable` command line (required, but for `steps`). `{file}` is the case's main file, appended when not written, the case has no `sable.toml`, `package.sb` or `workspace.sb` (a package's command runs on the package in its directory), no argument names a directory (`run: check .` checks a case's files as one program, `run: check {root}/tests/corpus` a directory of the repository) and there is no `no-file`; `{case}` the case's directory, `{root}` the repository's. Split as a POSIX shell splits it. |
+| `//@ run: <arguments>` | the `sable` command line (required, but for `steps`). `{file}` is the case's main file, appended when not written, the case has no `sable.toml`, `package.sb` or `workspace.sb` (a package's command runs on the package in its directory), no argument names a directory (`run: check .` checks a case's files as one program, `run: check {root}/tests/corpus` a directory of the repository) and there is no `no-file`; `{case}` the case's directory, `{root}` the repository's, `{sable}` the `sable` under test (also in `env:`: a program that runs a command of it). Split as a POSIX shell splits it. |
 | `//@ no-file` | nothing is appended to the command line: `run: --version`, `run: completions bash`, a package's `run: build` in the case's directory. The main file is still written |
-| `//@ agree: <arguments>` | a second command line, run on its own copy of the case, that must give the same output, standard error and exit status as `run:` (the interpreter beside the native program: `run: run`, `agree: interpret`) |
+| `//@ agree: <arguments>` | a second command line, run on its own copy of the case, that must give the same output, standard error and exit status as `run:` (the interpreter beside the native program: `run: run`, `agree: interpret`); what the view keeps of it, or with `view: none` all of it |
+| `//@ agree-env: NAME=value...` | variables for the `agree:` command alone, after `env:`'s (the standard library's declarations from its source beside its symbols: `env: SABLE_LIBRARY_SYMBOLS=interface`, `agree-env: SABLE_LIBRARY_SYMBOLS=source`) |
 | `//@ steps [<path>]` | the case is a script of commands run in turn on one directory (below), rather than one `run:`; the script is that file of the case, or the main text, which is then no file of the case's |
 | `//@ view: <view>` | what of standard output is compared (below; default `stdout`) |
-| `//@ stderr: none` or `grep [-o] <regex>` | what of standard error is compared: nothing, or what the `grep` or `grep -o` view keeps of it (timings, a list that grows with the library) |
+| `//@ stderr: none` or `grep [-o] <regex>` | what of standard error is compared: nothing, or what the `grep` or `grep -o` view keeps of it (timings, a list that grows with the library, what a debugger says of itself); in a case of `steps`, of each command |
 | `//@ check: <check>...` | properties checked besides the output (below) |
 | `//@ stdin` | the main file is given on standard input rather than as an argument (`run: fmt -`) |
 | `//@ stdin: <path>` | that file of the case is given on standard input |
@@ -145,6 +149,12 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 
 The command runs with `NO_COLOR=1` and the environment the runner was
 given (`sable run` and `build` find clang on `PATH`, as they do for a user).
+
+`sable test` runs tests at once and says each as it ends, so a case whose
+output keeps more than one `test ... ok` line sets `env: SABLE_TEST_STABLE=1`
+(each test said in the order listed, with no times) or runs them one after
+another (`-- --in-process`); otherwise the lines come in whichever order
+the tests end (#682).
 
 ### The output compared
 
@@ -202,6 +212,19 @@ Views:
   llvm-ir` or `dump sil`, whether the instruction a case is about is there,
   without the registers around it. Standard error is shown apart, as
   `stderr:` says.
+- `grep -c <regex>`: how many lines of standard output and standard error
+  the regular expression matches, a number: for a check that a thing is
+  there once (`view: grep -c atomicrmw` over `dump ir --after-llvm`), or
+  that lines whose order is not the program's are all there.
+- `file <path>...`: the text of files a command wrote, from the case's
+  directory (`{case}` and `{root}` substituted), each headed `=== <path>`
+  when there are several; `<path>: no such file` for one that is not there.
+  The command's own output is not shown. (`file` alone is the case's main
+  file, above.)
+- `files <dir> [<glob>...]`: the files under a directory, a line each, their
+  paths from it with `/`, sorted; only those a glob matches when globs are
+  given; `<dir>: no such directory` when it is not there (a directory a
+  command removed, or never made).
 - `none`: nothing is compared; the checks are the test.
 - `claims`: the `//!` claims of the case's files are compared with the
   diagnostics it reported (below).
@@ -217,8 +240,7 @@ Checks:
 - `clean`: exit status 0 and no error, rendered (`error[S1234]`) or dumped
   (`error S1234 …`).
 - `roundtrip`: for `dump tree` (or `dump tokens`), the tokens and trivia,
-  in order, are the file's text exactly (but for one byte order mark at its
-  start, which reading a file takes off).
+  in order, are the file's text exactly.
 - `tiles`: for `dump tree`, each node's children, and each token's trivia
   and text, cover it from end to end with no gap or overlap.
 - `fixpoint`: the command given its own output gives it back (`fmt` of
@@ -293,13 +315,54 @@ a comment):
 | `write <path> "<text>"` | a file of the case's directory written (the text as JSON writes a string, `{case}` and `{root}` substituted in it) |
 | `copy <from> <to>` | a file (or a directory, with what is in it) copied in the case's directory: a second version of a file, kept as a file of the case (`//--- edits/main.sb`), or one of the repository's (`{root}/...`) |
 | `delete <path>` | a file or a directory of the case's deleted |
+| `file <path>... [\| <view>]` | files as the `file` view shows them, from the current directory, then through the view if one is given (`file sable.lock \| grep name`) |
+| `files <dir> [<glob>...] [\| <view>]` | the files under a directory, as the `files` view shows them |
+| `start <name> sable\|$ ... [\| <view>]` | a program started in the background, named for the steps that drive it; nothing is shown. Its output is read as it comes, a line at a time |
+| `send <name> "<text>"` | text written to its standard input (as JSON writes a string: `"quit
+"`) |
+| `signal <name> <SIG>` | a signal sent to it: `HUP`, `INT`, `QUIT`, `KILL`, `USR1`, `USR2` or `TERM` (below, for Windows) |
+| `wait <name> <regex>` | waits for a line of its output (standard output, then standard error) that the regular expression matches, then shows that line, which no later `wait` or `end` shows again; the lines it passed over stay for them. A named group (`(?P<url>http://\S+)`) is shown as `{url}`, and `{url}` in the following lines is its text. It waits 60 seconds at most, within the case's `timeout:`, and the case fails with the output so far if the line does not come |
+| `wait <name> file <path>` | waits for a file to be there, for a program that prints nothing when it is ready (an entry of the REPL that writes it, then runs on); looked for a tenth of a second apart, 60 seconds at most, and the case fails if the program ends first |
+| `until <regex> -- sable\|$ ... [\| <view>]` | a command run again, a tenth of a second apart and 300 times at most, until the regular expression matches in its output (standard output, then error; `^` and `$` match at each line, `(?s)` lets `.` cross lines): for what another process does in its own time (a running program's tasks reaching their awaits); then shown as a command is |
+| `end <name>` | its standard input closed, then waits for it to end and shows what it printed that no `wait` took, through the start's view, and its exit status |
+| `kill <name>` | it ends at once (its process tree, on Windows); nothing is shown |
 
-`{case}`, `{root}` and (when the script is a file of the case) `{file}` are
-substituted in each line. A command's standard input is empty. The output compared is each command's: a line
+`{case}`, `{root}`, `{sable}`, `{python}` (the Python running the tests, for
+a step the commands lack: `$ {python} -I -c "..."`, `$ {python} -I check.py`),
+`{<name>.pid}` (a started program's process id, also once it has ended), what a `wait` named, and
+(when the script is a file of the case) `{file}` are substituted in each
+line. A path of `write` with a space in it is quoted (`write "My Lib/x" ""`). A command's standard input is empty. The output compared is each command's: a line
 `//--- <the step's line>`, then its output through its view, then its
 standard error and exit status as a case's are written. The commands share
 the case's `timeout:`. A case of `steps` has no `run:`, `agree:`, `check:`,
-`batch:`, `stdin` or `files:`.
+`batch:`, `stdin` or `files:`. With `source: <case>`, its text is its
+own script, run on that case's files (without that case's script, if it
+is one): other steps on a scenario written once. What a `wait` named is written as `{name}`
+wherever the output says it (a port the system chose, a token): it is the
+run's own.
+
+Nothing waits for a time: a step that needs a program to be ready waits for
+the line it prints when it is. A program still running when the steps end
+fails the case (each is ended or killed, and killed anyway). On Windows a
+program is started in a console of its own, hidden, so that it can be sent
+Ctrl+C (`INT`) and Ctrl+Break (`QUIT`, which the runtime takes as SIGQUIT);
+a case that sends any other signal is skipped there, as the signal means
+nothing to a Windows program (`requires:` says nothing of it: the runner
+sees the steps).
+
+```sable
+//=== a-hangup-reloads-it
+//@ steps
+sable build worker.sb -o worker | -
+start worker $ ./worker
+wait worker ^started$
+signal worker HUP
+wait worker ^reloaded$
+signal worker TERM
+end worker
+//--- worker.sb
+...
+```
 
 ```sable
 //=== an-edit-recompiles-one-unit

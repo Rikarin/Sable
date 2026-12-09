@@ -67,6 +67,27 @@ enum BinaryLevel: U8 {
     None
 }
 
+/// What a piece of source parsed alone is parsed as: the C#'s
+/// SyntaxTree.ParseExpression, ParseStatement and ParseType, for the fuzzers
+/// and the tests of error recovery.
+public enum SourcePiece {
+    Expression
+    Statement
+    Type
+}
+
+/// A piece of source parsed alone (Parser.parsePiece): its node, and the end
+/// of file after it, which carries whatever the node did not take as
+/// skipped text, so that the two give back the text.
+public struct ParsedPiece {
+    public let root: GreenNode
+    public let endOfFile: GreenNode
+    public let diagnostics: SableDiagnostic[>..]
+
+    /// Its whole text: the source it was parsed from, byte for byte.
+    public var fullText: String => root.fullText + endOfFile.fullText
+}
+
 /// The parser of a file's tokens.
 public final class Parser {
     let tokens: GreenNode[>..]
@@ -114,9 +135,10 @@ public final class Parser {
     var errorLimit: Int = -1
     var gaveUp: Bool = false
 
-    /// Where the last missing statement end was reported, so that one is
-    /// reported once.
-    var statementEndReportedAt: Int = -1
+    /// The token a diagnostic last said was wrong (a missing statement end
+    /// before it, or that it is not an expression), so that the statement
+    /// list does not report it again.
+    var reportedAt: Int = -1
 
     /// Whether '*' is an argument: '#available(macos: "14", *)'.
     var availabilityArguments: Bool = false
@@ -139,6 +161,34 @@ public final class Parser {
     static fn over(_ text: String, _ options: ParseOptions) -> Parser {
         let (tokens, diagnostics) = Lexer.tokenize(text, options)
         return Parser(options, tokens, diagnostics)
+    }
+
+    /// The text parsed as an expression, a statement or a type, and what
+    /// follows it skipped onto the end of file, with an error: the C#'s
+    /// Parser.Finish.
+    public static fn parsePiece(_ text: String, as piece: SourcePiece, _ options: ParseOptions) -> ParsedPiece {
+        let parser = Parser.over(text, options)
+        let root = match piece {
+            case .Expression => parser.parseExpression()
+            case .Statement  => parser.parseStatement()
+            case .Type       => parser.parseType()
+        }
+
+        let what = match piece {
+            case .Expression => "expression"
+            case .Statement  => "statement"
+            case .Type       => "type"
+        }
+
+        if !parser.at(.EndOfFile) {
+            parser.reportUnexpected(.ERR_UnexpectedTrailingTokens, "unexpected '\(parser.describeCurrent())' after the end of the \(what)")
+            while !parser.at(.EndOfFile) {
+                parser.skipCurrentToken()
+            }
+        }
+
+        let endOfFile = parser.eatToken()
+        return ParsedPiece(root: root, endOfFile: endOfFile, diagnostics: parser.diagnostics.items)
     }
 
     // ---- Suppressions -----------------------------------------------------
@@ -332,7 +382,7 @@ public final class Parser {
         let splits = splitLog.count
         let savedSkipped = skipped
         let savedEndOfFile = endOfFileEaten
-        let savedStatementEnd = statementEndReportedAt
+        let savedReportedAt = reportedAt
         let savedReportedTooDeep = reportedTooDeep
         let savedTooDeepCount = tooDeepCount
         let errors = diagnostics.suppressedErrors
@@ -342,7 +392,7 @@ public final class Parser {
         let savedLowest = lowestRead
         let savedHighest = highestRead
 
-        statementEndReportedAt = -1
+        reportedAt = -1
         reportedTooDeep = false
         errorLimit = kind == .CompoundType ? errors : -1
         deepest = nesting
@@ -378,7 +428,7 @@ public final class Parser {
         splitLog.removeLast(splitLog.count - splits)
         skipped = savedSkipped
         endOfFileEaten = savedEndOfFile
-        statementEndReportedAt = savedStatementEnd
+        reportedAt = savedReportedAt
         reportedTooDeep = savedReportedTooDeep
         diagnostics.suppressedErrors = errors
         errorLimit = savedErrorLimit
@@ -449,6 +499,21 @@ public final class Parser {
         split[index] = remainder
         tokenPosition += token.leadingTriviaWidth + 1
         return attachSkipped(first)
+    }
+
+    /// Marks the current token as ending its statement, where the lexer
+    /// could not know it does: a reference type's '&' at the end of a line.
+    fn markEndsStatement() {
+        let token = tokenAt(index)
+        if token.terminatesStatement {
+            return
+        }
+
+        if lookahead > 0 {
+            splitLog.append((index, split[index]))
+        }
+
+        split[index] = token.flagged(true)
     }
 
     /// Consumes a '>', splitting '>>' where it must.
@@ -686,6 +751,13 @@ public final class Parser {
                 continue
             }
 
+            // 'X.init(seed:)': labels alone, each with its ':', name a
+            // function as a value rather than call it.
+            if kind == .OpenParenToken && isLabeledReference() {
+                expression = parseLabeledReference(expression)
+                continue
+            }
+
             if kind == .OpenParenToken {
                 let arguments = parseArgumentList(.OpenParenToken, .CloseParenToken)
                 let trailing = tryParseTrailingClosure()
@@ -752,6 +824,35 @@ public final class Parser {
 
             return expression
         }
+    }
+
+    /// At '(' of 'name(label:label:)': one label or more, each a name, a
+    /// keyword or '_' with a ':' against it, then ')'. A call has an
+    /// argument after each label's ':', so none is one.
+    fn isLabeledReference() -> Bool {
+        var offset = 1
+        while true {
+            let label = peek(offset)
+            if !(label.syntaxKind == .IdentifierToken || label.syntaxKind == .UnderscoreToken || label.isKeywordToken) || peekKind(offset + 1) != .ColonToken {
+                return false
+            }
+
+            offset += 2
+            if peekKind(offset) == .CloseParenToken {
+                return true
+            }
+        }
+    }
+
+    fn parseLabeledReference(_ expression: GreenNode) -> GreenNode {
+        let openParen = eatToken(.OpenParenToken)
+        var labels: GreenNode[>..] = []
+        while !at(.CloseParenToken) {
+            let name = eatToken()
+            labels.append(ReferenceLabelSyntax.make(nameToken: name, colonToken: eatToken(.ColonToken)))
+        }
+
+        return LabeledReferenceExpressionSyntax.make(expression: expression, openParenToken: openParen, labels: GreenNode.list(labels), closeParenToken: eatToken(.CloseParenToken))
     }
 
     fn parseSimpleName(_ memberContext: Bool = false) -> GreenNode {
@@ -956,8 +1057,9 @@ public final class Parser {
             return LiteralExpressionSyntax.make(token: eatToken())
         }
 
-        // '_ = f()' drops what it is given; '_' is no expression elsewhere.
-        if kind == .UnderscoreToken && peekKind(1) == .EqualsToken {
+        // '_ = f()' drops what it is given, and so does a '_' in a tuple on
+        // the left of '=': '(a, _) = f()'. The binder refuses it elsewhere.
+        if kind == .UnderscoreToken && (peekKind(1) == .EqualsToken || peekKind(1) == .CommaToken || peekKind(1) == .CloseParenToken) {
             return DiscardExpressionSyntax.make(underscoreToken: eatToken())
         }
 
@@ -1074,6 +1176,7 @@ public final class Parser {
         }
 
         diagnostics.error(.ERR_ExpectedExpression, currentSpan, "expected an expression but found '\(describeCurrent())'")
+        reportedAt = index
         return IdentifierNameSyntax.make(identifier: Tokens.missing(.IdentifierToken))
     }
 

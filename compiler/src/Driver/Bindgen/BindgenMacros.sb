@@ -16,21 +16,125 @@ extension Bindgen {
     /// '^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(?![\w(])((?:[^\n\\]|\\\r?\n|\\[^\n])*)', each line.
     static var define: Regex => try! Regex(#"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(?![\w(])((?:[^\n\\]|\\\r?\n|\\[^\n])*)"#, options: [.Multiline, .Backtracking])
 
-    /// The object-like macros the sources define, in order: a function-like one is no constant.
+    /// '#ifndef X' or '#if !defined(X)', then (past blank lines) '#define Y':
+    /// an include guard where X is Y.
+    static var guarded: Regex => try! Regex(#"^[ \t]*#[ \t]*if(?:ndef[ \t]+([A-Za-z_]\w*)|[ \t]+![ \t]*defined[ \t]*\(?[ \t]*([A-Za-z_]\w*)[ \t]*\)?)[ \t]*\r?\n(?:[ \t]*\r?\n)*[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)"#, options: [.Multiline, .Backtracking])
+
+    /// The object-like macros the sources define, in order: a function-like
+    /// one is no constant, nor is a header's include guard ('#ifndef FOO_H_'
+    /// then '#define FOO_H_ 1').
     static fn macros(_ sources: BindgenSource[>..]) -> Macro[>..] {
         var macros: Macro[>..] = []
         let define = Bindgen.define
+        let guarded = Bindgen.guarded
         for source in sources {
+            var guards = Set<String>()
+            for found in guarded.allCaptures(in: source.text) {
+                let tested = (found[1] ?? found[2]).map { "\($0)" } ?? ""
+                let defined = found[3].map { "\($0)" } ?? ""
+                if tested == defined {
+                    _ = guards.insert(defined)
+                }
+            }
+
             for found in define.allCaptures(in: source.text) {
+                let name = found[1].map { "\($0)" } ?? ""
                 let joined = (found[2].map { "\($0)" } ?? "").replacing("\\\r\n", with: " ").replacing("\\\n", with: " ")
                 let body = Bindgen.withoutComments(joined).trimmed()
-                if !body.isEmpty {
-                    macros.append(Macro(name: found[1].map { "\($0)" } ?? "", body: body))
+                if !body.isEmpty && !guards.contains(name) {
+                    macros.append(Macro(name: name, body: body))
                 }
             }
         }
 
         return macros
+    }
+
+    /// The macros clang has defined once it has read the unit: one in an
+    /// '#if' not taken, or '#undef'ined after, is none; of a name the text
+    /// defines more than once, the definition clang has (the first where
+    /// none is the same). All of them where clang cannot say.
+    static fn active(_ macros: Macro[>..], _ unit: String, _ arguments: String[>..]) -> Macro[>..] {
+        guard let defined = Bindgen.definedMacros(unit, arguments) else {
+            return macros
+        }
+
+        var kept: Macro[>..] = []
+        var placed: [String: Int] = [:]
+        for macro in macros {
+            guard let body = defined[macro.name] else {
+                continue
+            }
+
+            if let at = placed[macro.name] {
+                if Bindgen.spaced(kept[at].body) != body && Bindgen.spaced(macro.body) == body {
+                    kept[at] = macro
+                }
+
+                continue
+            }
+
+            placed[macro.name] = kept.count
+            kept.append(macro)
+        }
+
+        return kept
+    }
+
+    /// What clang's '-E -dM' says of the unit: each object-like macro's
+    /// body, as 'spaced' writes it; none where clang cannot say.
+    static fn definedMacros(_ unit: String, _ arguments: String[>..]) -> [String: String]? {
+        var all: String[>..] = ["-E", "-dM"]
+        all.append(contentsOf: arguments)
+        all.append(unit)
+        guard let (output, _, status) = try? Bindgen.clang(all), status == 0 else {
+            return none
+        }
+
+        var defined: [String: String] = [:]
+        for line in output.split(separator: '\n') {
+            let text = "\(line)".trimmedEnd()
+            if !text.hasPrefix("#define ") {
+                continue
+            }
+
+            let rest = text.slice(from: 8, to: text.utf8Count)
+            let bytes = rest.utf8Bytes()
+            var end = 0
+            while end < bytes.count && Bindgen.isWord(bytes[end]) {
+                end += 1
+            }
+
+            // A function-like macro is no constant.
+            if end < bytes.count && bytes[end] == 0x28 {
+                continue
+            }
+
+            defined[rest.slice(from: 0, to: end)] = Bindgen.spaced(rest.slice(from: end, to: bytes.count))
+        }
+
+        return defined
+    }
+
+    /// The text with each run of spaces and tabs one space, and none at its ends.
+    static fn spaced(_ text: String) -> String {
+        let builder = TextBuilder()
+        var space = false
+        for c in text.trimmed() {
+            if c == ' ' || c == '\t' {
+                space = true
+                continue
+            }
+
+            if space {
+                builder.append(" ")
+                space = false
+            }
+
+            builder.append(c)
+        }
+
+        return builder.build()
     }
 
     /// C's text without its comments, those in a string or a character left as they are.
@@ -132,6 +236,15 @@ extension Bindgen {
 
         return at == n ? body.slice(from: start, to: end) : none
     }
+
+    /// Whether the body is an integer literal with 'u' or 'U' ('0x20u',
+    /// '0x20ULL'): of an unsigned type, which clang works out.
+    static fn isUnsignedLiteral(_ body: String) -> Bool {
+        return Bindgen.integerLiteral(body) != none && (body.contains(character: 'u') || body.contains(character: 'U'))
+    }
+
+    /// An enum constant's value as a CInt keeps it: an unsigned int's past CInt's is its bits.
+    static fn asCInt(_ value: Int) -> Int => value > 2147483647 && value <= 4294967295 ? ((value unchecked as I32) as Int) : value
 
     static fn isHex(_ b: U8) -> Bool => (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
 
@@ -722,13 +835,19 @@ extension Bindgen {
             }
         }
 
-        // An integer is Int, as a literal's is, where it fits; past that, unsigned long long's own type.
-        if signed || bits <= (Int.max as U64) {
+        // A signed integer is Int, as a literal's is; an unsigned one is its C type ('0x20u' a
+        // CUnsignedInt, 'UINT64_C(0x20)' a CUnsignedLongLong), as an expression of it is.
+        if signed {
             return (("Int", "\(bits unchecked as Int)"), none)
         }
 
-        if spelled == "unsigned long long" {
-            return (("CUnsignedLongLong", "\(bits)"), none)
+        let unsigned: [String: String] = ["unsigned char": "CUnsignedChar", "unsigned short": "CUnsignedShort", "unsigned int": "CUnsignedInt", "unsigned long": "CUnsignedLong", "unsigned long long": "CUnsignedLongLong"]
+        if let type = unsigned[spelled] {
+            return ((type, "\(bits)"), none)
+        }
+
+        if bits <= (Int.max as U64) {
+            return (("Int", "\(bits unchecked as Int)"), none)
         }
 
         return (none, "its value, \(bits), is past Int's, and '\(spelled)' is as wide as each platform makes it")

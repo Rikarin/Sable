@@ -32,6 +32,24 @@ extension FunctionEmitter {
             return made
         }
 
+        // The runtime's C function of a '@builtin' no table has (#751),
+        // passed what it is given as C takes it.
+        if builtin.name.hasPrefix(SilBuiltins.runtimePrefix) {
+            var passed: String[>..] = []
+            for i in 0..<operands.count {
+                passed.append("\(LlvmEmitter.runtimeCallType(SilBuiltins.runtimeKind(builtin.operands[i].type)!, parameter: true)) \(operands[i])")
+            }
+
+            let call = "@\(builtin.name)(\(passed.joined(separator: ", ")))"
+            if builtin.type == SilType.unit {
+                line("call void \(call)")
+            } else {
+                line("\(result()) = call \(LlvmEmitter.runtimeCallType(SilBuiltins.runtimeKind(builtin.type)!)) \(call)")
+            }
+
+            return
+        }
+
         if builtin.name.hasPrefix("atomic_") {
             atomic(builtin, operands, result)
             return
@@ -248,6 +266,11 @@ extension FunctionEmitter {
                 return
             }
 
+            case "object_moved_out" => {
+                line("call void @sable_object_moved_out(ptr \(operands[0]))")
+                return
+            }
+
             case "object_unmade" => {
                 line("call void @sable_object_unmade(ptr \(operands[0]))")
                 return
@@ -255,6 +278,15 @@ extension FunctionEmitter {
 
             case "task_run_until_main" => {
                 line("call void @sable_task_run_until_main()")
+                return
+            }
+
+            // A buffer unmarked as shared where it is the only reference to
+            // it: the runtime looks, as the empty array has none.
+            case "array_unshare" => {
+                let array = fresh()
+                line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+                line("call void @sable_array_unshare(ptr \(array))")
                 return
             }
 
@@ -272,6 +304,12 @@ extension FunctionEmitter {
             case "share_into", "share_into_at" => {
                 var owner = operands[0]
                 let inSlot = builtin.operands[0].type is AddressType
+                // An object made here with no header is never shared
+                // (StackHeaders): nothing to look at, nor any word to read.
+                if !inSlot && headerless.holders[builtin.operands[0]] != none {
+                    return
+                }
+
                 if inSlot {
                     owner = fresh()
                     line("\(owner) = load ptr, ptr \(operands[0])")

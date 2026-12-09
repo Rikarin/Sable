@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **The Sable Packages view**: each package's targets, modules and dependencies (`sable tree
+  --json`), with build, run, test, bench and debug on each; dependencies added (the registry
+  searched with `sable search --json`, or a package on disk), updated and removed through `sable`;
+  a manifest saved with its lock file out of date resolved again (`sable.dependencies.resolveOnSave`).
+- Diagnostics of the build, check, test and bench tasks are listed once: what the language server
+  lists already is left out, and a build's own (code generation, linking) stays.
+- **Sable: Collect Logs**, one file to attach to an issue.
+- A switch for each kind of inlay hint: `sable.inlayHints.types`, `closureTypes`, `parameterNames`
+  and `roots`.
+- The server's state and the file's package are a language status item (the `{}` by the language's
+  name); the status-bar item is shown only while the server is down.
+- Typing `///` above a declaration inserts a doc comment's skeleton (the server's
+  `sable/onAutoInsert`), with the cursor on the summary.
+- Branches of `#if` that are not taken are dimmed (the `excludedCode` semantic token), and a
+  language status item chooses the system, architecture and conditions each package is analysed
+  for (`sable.chooseTarget`), kept in the workspace's state.
 - The Test Explorer shows tests under their suites, with their tags (`@sable:slow` filters) and why
   one is skipped; follows a run as it goes (`sable test --json -`); and marks a failure where its
   expectation is.

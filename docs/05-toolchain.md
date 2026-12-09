@@ -24,9 +24,9 @@ sable doc [--open] [--json]        generate documentation + symbol graph
 sable add <pkg>[@<ver>] [--dev]    add a dependency, update the lock
 sable remove <pkg>
 sable update [pkg]                 re-resolve within semver bounds
-sable tree                         print the resolved dependency graph
+sable tree [--json] [--locked]     print the resolved dependency graph; with --json, for an editor
 sable publish [--dry-run]          publish to the registry
-sable search <query>               search the registry
+sable search <query> [--json]      search the registry
 sable login / logout               keep or forget a network registry's token
 sable owner [<pkg>] [--add|--remove <key>]  who may publish a package
 sable install <pkg>[@<ver>]        build a package's binaries into ~/.sable/bin
@@ -54,6 +54,17 @@ object a line on standard output — `severity`, `code`, `message`, `file`,
 `--offline`; and `sable -V` prints the version. None of them changes what a
 build produces.
 
+Where standard error is a terminal, `sable build` draws a progress line
+while units compile (`Building [====>   ] 14/31 Sable.Collections, clang
+4`: the program's checking and each unit a step) and `sable test` one while
+tests run (`Testing [====>   ] 812/1203 806 passed, 2 failed`), with
+Sable.CommandLine's `ProgressBar` (#711). What is written meanwhile goes
+above it, a failed test's report as soon as it fails, and a test run's
+summary is followed by its five slowest tests. It is erased before the
+`Finished` line. With `-q`, `--color never`, `NO_COLOR`, `TERM=dumb`, `CI`
+set, `--message-format json` or `--json -`, or standard error not a
+terminal, none is drawn and the output is what it is without it.
+
 `sable check`, `sable build` and `sable test` also take `--deny-warnings`
 (#580), as `rustc -D warnings` and `dotnet build -warnaserror` do: any
 warning the command reports — a lint's at the `warn` level, the compiler's
@@ -75,7 +86,7 @@ for a name the package has no executable of, or for files named rather than
 a package). A package without executables builds nothing more.
 
 `sable test` runs tests in processes of their own, as many at once as there
-are processors (`-j`, or `--max-parallel`): a process for each, but one for
+are processors (`-j`): a process for each, but one for
 those that share a fixture (docs/06 §6.4) and for the cases of a suite's
 functions, up to 64 of them, one after another. A test that traps ends its process; those after it
 in the process are run in another. What `@test` may say of one:
@@ -211,8 +222,9 @@ thread and of the processes waited for, in place of the clock's.
 them. `--compare <git ref>` builds the benchmarks as they were at a commit
 (`git archive`, so nothing of the working tree is touched) with this compiler,
 and `--job <name>=<words>` builds or runs them another way: a level,
-`-generics=unspecialised`, `--exclusivity=...`, `SABLE_WORKERS=1`, `ref=...`,
-or `sable=<path>` for another compiler. Jobs are run in turn, launch by launch
+`--exclusivity=...`, `--profile-use=<file>` (the guesses a profile makes,
+below), `SABLE_WORKERS=1`, `ref=...`, or `sable=<path>` for another compiler;
+`--profile-use <file>` alone builds them all so. Jobs are run in turn, launch by launch
 (three of each), so that what the machine does is done to all of them, and
 each is compared with the first. The test is **Mann-Whitney's**, on all the
 samples, rather than Welch's t: a benchmark's samples have a floor and a tail
@@ -228,7 +240,7 @@ the same in every process and job; if not, the run fails.
 `--markdown`, `--csv` and `--json` write the results; `--history <path>` adds
 a row for each to a tab-separated file: the date, the commit (with `+` for
 uncommitted changes), the benchmark, its median in milliseconds an operation,
-and its allocations, retains and releases. `--sil` and `--asm` print what the
+and its allocations, retains and releases. `--emit sil` and `--emit asm` print what the
 benchmarks were compiled to, each and its closures as functions of their own
 (what is inlined into them with them), in place of a run.
 
@@ -238,24 +250,30 @@ function the call is about to reach: at each such site, the first four and
 how often each, and how often anything else. As it ends it writes them to
 `<output>.sableprof` (`--profile-generate=<path>` names another file; the
 variable `SABLE_PROFILE_FILE`, where set, wins), anew each run. `sable build
---profile-use <path> <file.sb>` then has each site whose most reached function
-took at least nine calls in ten, and 64 calls, test for that function and call
-it directly — where the inliner can take its body — and leave the call as it
-was for anything else; the test is of the function itself, so a wrong guess
-costs one comparison. A site is known by its function, its place among the
+--profile-use <path> <file.sb>` then has each site of at least 64 calls whose
+most reached function, or two most reached together, took at least six calls
+in ten test for each and call it directly — where the inliner can take its
+body — and leave the call as it was for anything else; the test is of the
+function itself, so a wrong guess costs one comparison, and one guess covers
+every class that inherits the function, however many overrides there are.
+A call the profile guessed at is not guessed at again from the class shape
+(docs/04's speculative devirtualisation), which is left the calls the
+profile does not know or knows no function dominant at. A site is known by its function, its place among the
 function's indirect calls and a fingerprint of the function's SIL as it is
 counted: a function changed since the profile was made, or built with other
 options (another level, `-g`, `--exclusivity`), has no sites the profile
 names, and is built as without one, so a stale profile is ignored, never
 wrong. Both need an optimised build of a file; a package's build takes
-neither yet. (`compiler/src/SIL/CallProfile.sb`, and the runtime's
+neither yet. `sable bench --profile-use` builds the benchmarks with a
+profile's guesses, made by a run of the program's `main`. (`compiler/src/SIL/CallProfile.sb`, and the runtime's
 `profile.c`.)
 
 `sable fuzz` fuzzes a `@fuzz` function — one that takes the fuzzer's bytes,
 `U8[:]`, or up to four values made of them, and fails by trapping or throwing
 (S3104 says what else it may not be) — of the package (its library, `tests/`
-and `benches/`) or of the files named (a directory is those in it). The program
-is built as a library: the compiler writes a harness whose `@export` functions
+and `benches/`) or of the files named (a directory is every file under it, as
+for `sable test`; the first file's directory has the seeds and `target/`). The
+program is built as a library: the compiler writes a harness whose `@export` functions
 take an input a byte at a time and run the target on it, and a C shim is
 libFuzzer's entry point. clang compiles the IR, the runtime and the shim with
 `-fsanitize=fuzzer,address,undefined`: SanitizerCoverage counts every edge of
@@ -291,10 +309,10 @@ reads its source. `@fuzz(mutator: f)` names a function of the module,
 `f(_ input: U8[:], _ seed: U64) -> U8[>..]`, that makes another input of one:
 three inputs in four are its, the others libFuzzer's own. The mutator for Sable
 source edits whole nodes of the syntax tree — replaces one by another that can
-stand there, deletes, copies, trades, wraps or unwraps it — and was written in
-the C# compiler (`SyntaxMutator`): a function of an input and a seed and
-nothing else, so that the compiler written in Sable has it as a
-`@fuzz(mutator:)` function, with the compiler's other fuzzers (#692).
+stand there, deletes, copies, trades, wraps or unwraps it — is the
+compiler's `SyntaxMutator` (`compiler/src/Syntax/SyntaxMutator.sb`): a
+function of an input and a seed and nothing else, which the compiler's own
+targets (`compiler/fuzz`, #692) have as their `@fuzz(mutator:)`.
 
 *Sanitizers.* AddressSanitizer instruments the Sable code as well as the C:
 each function of the program's IR is marked `sanitize_address`, and the
@@ -347,8 +365,15 @@ one module, their types shared (`jni.h` with the NDK's
 UIKit): each class and protocol is a struct of an object's pointer with a
 method of each message it takes, its superclasses', protocols' and
 categories' too, labelled by the selector (`add:to:` is `add(_:to:)`) and sent
-through `objc_msgSend` declared of the message's C type (`objc_msgSend_stret`
-on x86-64 for a struct returned in memory). A `#define` is a constant: of an
+through `objc_msgSend` of the message's C type (`objc_msgSend_stret`
+on x86-64 for a struct returned in memory), as Sable.Interop's `ObjCRuntime`
+finds it in libobjc opened as the program runs: nothing is linked with it, so
+a program that sends nothing builds and runs where there is none. With
+`--objc`, `--bind <name,...>` binds only the classes and protocols named, of
+any header read (an umbrella's), or only some messages of a class:
+`NSColor.colorWithRed` (by the method's name or the selector),
+`-[NSColor colorUsingColorSpace:]`, `+[NSColor controlAccentColor]`; a class
+not bound is a `RawPtr<Opaque>` where a message takes or returns one. A `#define` is a constant: of an
 integer literal, of a string, of another constant's name, or of what clang
 works out of an expression (`SDL_UINT64_C(0x20)`, `(1 << 4)`); a cast is of
 the type cast to (`EGL_CAST(EGLDisplay, 0)` a null `RawPtr<Opaque>`), a
@@ -888,6 +913,19 @@ alone. A dev build with debug information, compiled so, runs
 none. A single file's `sable build` takes the same levels as `-O0` to
 `-O3`, `-Os` and `-Oz` (`-O2` by default), and `-g` alone builds at `-O0`.
 
+A single file's optimised build whose link optimises the whole program
+(lld, Apple's linker) splits its module into parts compiled side by side
+(#742): one a megabyte of IR, from two to sixteen, so that the parts are
+the same on every machine, as many compiled at once as `-j` says (one a
+processor by default), and the link, which merges them before it
+optimises, generates its code in as many partitions. An internal symbol
+another part uses is hidden in the parts and internal again after the
+link; a function always inlined, or a constant of literal data, is copied
+into each part that uses it. With debug information, for a library or a
+plugin host, the module stays whole, as `--emit llvm-ir` prints it.
+`SABLE_LLVM_PARTS=<n>` sets the number of parts (a test's, to split a
+small program).
+
 The opt-level is the program's own units'. The libraries it links — the
 standard library's unit and each registry or git dependency's — are
 compiled optimised whatever it says: an unoptimised build compiles them at
@@ -1247,9 +1285,13 @@ its memory, gives the page where they are, and asks for the next frame.
 run the module under Node (`NODE`, or on the path), which stands in for
 the page: `run.mjs`, carried beside the loader, loads it with the loader,
 gives it the arguments and `--env` variables, and exits with what `main`
-returns; the harness runs its tests in the one process, as for WASI. A
-JavaScript function no page is there to give stops the program when it is
-called, naming it. In CI the selfhost-browser job installs Node and runs
+returns; the harness runs its tests in the one process, as for WASI. The
+page's imports are what `sable test --imports <module.mjs>` gives (#619):
+each module's default export is what `load` takes as `imports` (an object
+of modules of functions, or a function given the program that returns
+one), a later module's function standing over an earlier one's. A
+JavaScript function none gives stops the program when it is called,
+naming it. In CI the selfhost-browser job installs Node and runs
 `tests/compiler/cli/browser-tests.sb` — the example built, and called back
 a frame at a time from a stand-in for `requestAnimationFrame`, the pixels
 read where the program says they are — and the WASI job Sable.Math's
@@ -1290,20 +1332,38 @@ at the base. With no merge base (a shallow checkout: CI fetches with
 - a test module: the files under `tests/` that declare it, all built into
   the package's harness;
 - a test program of its own, a directory `[tests] programs` names: built and
-  run apart (`sable test <directory>`), every file under it its own.
+  run apart (`sable test <directory>`), every file under it its own;
+- a package's generators, the files under its `generators/` but
+  `generators/tests/` (docs/08 §8.1), and each of their snapshot cases, a
+  directory under `generators/tests/` with every file under it (§8.8).
 
 A unit depends on those declaring a module it imports or names in full
-(`UnitGraph.Direct`, as an incremental build finds them, §5.4), across a
-workspace's members too. Every library module is seen by every unit; a test
+(`UnitGraph.direct`, as an incremental build finds them, §5.4), across a
+workspace's members too. A name written in full is of the longest module it
+starts with: `Nest.B.Leaf`, and `module Nest.B` itself, are of `Nest.B`,
+not of `Nest`, whose names `Nest.B` does not see. A module nested in another
+so depends on it only as any module does, by importing it or naming
+something of it in full. Every library module is seen by every unit; a test
 module by the other test modules of its package; a program by nothing but
-itself. The units a change touches, and every unit that depends on one of
+itself.
+
+A package's generators are compiled apart from it (docs/08 §8.5), and are
+no unit's import: they reach their snapshot cases, and the library modules,
+test modules and executables, of the package and of those depending on it
+directly (§8.2), that write an attribute they answer to (`@json`, or a
+member's `@rename`), or every one of those when a package generator runs
+with no declaration for it (`always: true`). A file the manifest gives the
+generators (`generatorInputs`, §8.3) reaches the package's units that use a
+generator, and a file of a snapshot case reaches that case alone. The units a change touches, and every unit that depends on one of
 them, directly or through others, are affected, by the whole of what they
 depend on and not by its interface: a change to a body changes behaviour,
 and inlining and specialisation carry bodies from one unit into another.
 
-*What runs.* The test modules and programs affected, and the library modules
-affected that declare `@test`s; with `--doc`, the doc examples of the
-library modules affected too. A package's are run in its harness, under a
+*What runs.* The test modules, programs and generator snapshot cases
+affected, and the library modules affected that declare `@test`s; with
+`--doc`, the doc examples of the library modules affected too. A package's
+snapshot cases run first, as `sable test` runs them, those selected alone,
+and without its harness when nothing else of it is selected. A package's are run in its harness, under a
 `--filter` of their files' names (put together with one given); a program,
 or a module of a package of many, by its directory. Nothing else is built.
 A harness all of whose tests are selected runs with no filter of files;
@@ -1343,7 +1403,8 @@ what it reaches is selected on them alone.
 *Output.* With `--list`, the selection and, for each test, the changed file
 that reached it; with `--list --json`, one object for CI: `count`, the
 `platforms` the whole needs (`["all"]`, or the systems named), the `tests`
-(each `name`, `package`, `kind` — `tests`, `program` or `library` —
+(each `name`, `package`, `kind` — `tests`, `program`, `generator` (a
+snapshot case, named `generators/tests/<case>`) or `library` —
 `directory`, `reason` and `platforms`), the `changed` files, the `unmapped`
 ones, and `everything`, why every test was selected, or null. An empty
 selection succeeds and says so.
@@ -1548,8 +1609,7 @@ global's initialiser, and a type's reflected attribute values. They are bound
 from their file in its file scope, so a unit's symbols can stand in for its
 trees only where each such file can still be had when one of them is asked
 for — which the standard library's always can, since it comes with the
-compiler. Built unspecialised, its generics are compiled once (#297) and few
-of them are.
+compiler.
 
 **Library interfaces (`.sbi`), as built** (#182, stage 4). A library unit's
 interface — `LibraryInterface` in Sable.SIL, written for Sable.Core by
@@ -1571,7 +1631,7 @@ After it comes the table of the unit's generic functions compiled once
 into its archive, each with whether it writes out a value of a type it is
 given and whether it is inlinable. The file is binary: `SBIL`, the
 format's version (2), then the compiler's identity, the settings (target os
-and arch, profile, `--deny-reflection`, unspecialised generics), the unit's
+and arch, profile, `--deny-reflection`), the unit's
 name, each of its files' name and SHA-256, its modules, what other units'
 extensions add to its types in the compilation it was lowered in, the
 sections, and the payload's SHA-256. One of another version, another compiler, cut short or corrupt is
@@ -1657,7 +1717,11 @@ at come out as they do when the file was declared. Lowering lists the library's
 functions, accessors, globals and `@builtin`s from the symbols
 (`Compilation.InterfaceDeclarations`) rather than from the outline of its
 files. `--timings` says how many of the library's files a build parsed
-(`library files parsed`): for the program below, none. Nor does an
+(`library files parsed`): for the program below, none. A build of one file
+takes `--timings` as a package's does (`sable build --timings main.sb`): an
+unoptimised one goes through the same incremental build and times the same
+phases; an optimised one, compiled whole, times its parse, compile, emit
+and clang. Nor does an
 extension the program writes of its own type cost one: the incremental
 build looks for an extended name in the library's text only when no unit
 declares a type of it, and only as a whole word, so `extension Point` of the
@@ -1672,10 +1736,10 @@ build of a single file and a fallback to compiling whole; `sable check`,
 hovers and navigation read the library's files all the time. A library with
 something the symbols do not hold — a generator function (one that
 `yield`s), a lazy or observed property, a `comptime` block, a hidden `some`,
-an attribute of its own — has none; `LibrarySymbolsTests` fails when the
-standard library gains one. What a source generator wrote is not among
-these: it is source like any other, and its declarations are in the symbols
-of the library it was written for.
+an attribute of its own — has none; `LibrarySymbolsTests`
+(`compiler/tests/Driver`) fails when the standard library gains one. What a
+source generator wrote is not among these: it is source like any other, and
+its declarations are in the symbols of the library it was written for.
 
 **A dependency's declarations from its interface** (#471). A registry, git
 or path dependency's entry has its symbols too, `<package>.symbols` beside its
@@ -1697,9 +1761,10 @@ second project using it parses none of them
 (`BuildCacheTests.AWarmBuildParsesNoFileOfAKeptDependency`).
 `SABLE_LIBRARY_SYMBOLS=source` turns them off, and `=interface` gives them to
 every compilation, made in the process: what the tests hold the two to each
-other with. `LibrarySymbolsTests` compares the diagnostics, SIL, layouts and
-external functions of the examples and the corpus both ways, and binds every
-body of the whole library against its own symbols.
+other with. `tests/compiler/cli/library-interface.sb` compares what `sable
+dump sil` writes of the examples, the corpus and smaller programs both ways,
+and `LibrarySymbolsTests` binds every body of the whole library against its
+own symbols.
 
 Measured on a package of the three-line program (`print("hi \(name) \(1 + 2)")`),
 warm cache, its `target/` removed before each build, `sable` built Release on an
@@ -1999,6 +2064,16 @@ types, docs/04 "Debugging, as implemented".) So debug builds stay specialised fo
 edit gain is small next to the size and `-O0` run time, and the choice is to
 be made again once the binary-size follow-ups (#299, #300) land.
 
+*The switch removed (#651).* It was not made again: the switch
+(`-generics=unspecialised`, `SABLE_GENERICS`) went, with the whole-program
+compile-once paths only it reached — generic class hierarchies' slot
+thunks, one task class for every result, stored functions in the generic
+convention, and a library's generics compiled into its archive for other
+units to call. Every build specialises, and compiles a generic function
+once only where a call opens a `Type` or recurses polymorphically (#650,
+docs/06 §6.2). The measurements of unspecialised builds in this section are
+history.
+
 *One witness-table convention (#299).* Existentials became Swift's
 layout, always boxed — the box, the value's metadata and a table pointer
 per protocol — and every witness table one inline list of entries in the
@@ -2219,7 +2294,12 @@ writes it (and `sable cache warm`) records them in
 program that cannot change how it binds or lowers
 (`Compilation.ReachesIntoLibrary`): a build of one file and `sable check`
 bind only the program's bodies, and lower only the library functions it
-reaches. So does the **language server**: its SIL checks — use after move,
+reaches. The build that checks the library whole, the first in a cache (or
+each, with `SABLE_CHECK_LIBRARY` set), then compiles the program again
+that way before any pass, so that it builds the same program as every build
+after it (#750): lowered whole, the passes met the library's functions in
+another order and numbered what they made otherwise. The **language
+server** checks no more than a build does: its SIL checks — use after move,
 overlapping accesses, roots — lower the package with the library on demand
 (`LanguageServerOptions.LibraryCheck`), and a server that checked the
 library whole with nothing to say records it for the next. Its compilation
@@ -2320,7 +2400,10 @@ the unit's `.sbi`, format 4), `InterfaceFingerprint.Interface` writes:
   that may matter to a unit that never writes its name — an operator, a
   global or constant (whose initial value the entry unit runs), `fn
   Type.method`, anything not recognised — is named `*`;
-- the file's *uses*: every identifier it writes, bodies included.
+- the file's *uses*: every name it writes, bodies included — an
+  identifier, or a keyword, which names a declaration too (`struct get`,
+  `fn region` called as `Words.region()`); a name a part of the interface
+  mentions is counted the same way.
 
 *The key.* `IncrementalBuild.DependencyKey` takes, for unit *u* and each
 unit *d* it depends on (`UnitGraph`, as before):
@@ -2392,6 +2475,9 @@ call on; one running finishes in its old body.
   the program's slots (`sable_hot_apply`, runtime/plugins.c). Its types'
   records are its own, known by name as any image's are. A patch is never
   unloaded, as a frame may be in it.
+- *Its IR can be read.* `--emit llvm-ir` with `--hot`, or beside
+  `--emit plugin` or `--emit patch`, prints the file's unit as that build
+  emits it, and builds nothing (#726).
 - *Bodies only.* A patch carries the manifest of the program's files —
   their interfaces, the declarations' shapes — and one that differs (a
   signature, a type's fields, a new global) is refused, `PluginError.Incompatible`:

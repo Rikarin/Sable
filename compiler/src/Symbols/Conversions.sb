@@ -43,6 +43,13 @@ public struct Conversions {
             return .Identity
         }
 
+        // A tuple is the tuple of the same elements with labels added or
+        // taken away: '(1, 3)' is a '(from: Int, to: Int)', and the reverse.
+        // Labels never reorder: '(a: Int, b: Int)' is no '(b: Int, a: Int)'.
+        if Conversions.relabels(source, target) {
+            return .Identity
+        }
+
         // Inside a generic type, 'self' is of the definition, which is the
         // type over its own parameters.
         if Conversions.isOwnConstruction(source, target) || Conversions.isOwnConstruction(target, source) {
@@ -162,12 +169,16 @@ public struct Conversions {
         }
 
         // A function that throws less, or does not suspend, fits where one
-        // that may is wanted. Parameters and result stay invariant.
+        // that may is wanted; so does one that takes more and gives less
+        // (docs/03 §3.8): each parameter the wanted function is given must
+        // convert to the one this function takes, and what this one gives
+        // to what the wanted one gives. An inout parameter stays invariant.
         if let from = source as? FunctionTypeSymbol, let to = target as? FunctionTypeSymbol, from.parameterTypes.count == to.parameterTypes.count,
-            from.returnType.equals(to.returnType), !from.isAsync || to.isAsync, from.thrownType == none || to.thrownType != none {
+            !from.isAsync || to.isAsync, from.thrownType == none || to.thrownType != none, subsumes(from.returnType, to.returnType) {
             var parametersMatch = true
             for i in 0..<from.parameterTypes.count {
-                if from.parameterTypes[i].equals(to.parameterTypes[i]) && from.isInOut(i) == to.isInOut(i) && (!from.isEscaping(i) || to.isEscaping(i)) {
+                if from.isInOut(i) == to.isInOut(i) && (!from.isEscaping(i) || to.isEscaping(i))
+                    && (from.parameterTypes[i].equals(to.parameterTypes[i]) || !from.isInOut(i) && subsumes(to.parameterTypes[i], from.parameterTypes[i])) {
                     continue
                 }
 
@@ -214,6 +225,65 @@ public struct Conversions {
         }
 
         return none
+    }
+
+    /// Whether two tuples differ only where one names an element the other
+    /// leaves unnamed, at any depth of tuples in tuples.
+    static fn relabels(_ source: TypeSymbol, _ target: TypeSymbol) -> Bool {
+        guard let from = source as? TupleTypeSymbol, let to = target as? TupleTypeSymbol, from.elementTypes.count == to.elementTypes.count else {
+            return false
+        }
+
+        for i in 0..<from.elementTypes.count {
+            let left: String? = i < from.elementNames.count ? from.elementNames[i] : none
+            let right: String? = i < to.elementNames.count ? to.elementNames[i] : none
+            if let a = left, let b = right, a != b {
+                return false
+            }
+
+            if !from.elementTypes[i].equals(to.elementTypes[i]) && !Conversions.relabels(from.elementTypes[i], to.elementTypes[i]) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// True when a value of 'source' is one of 'target' by the subtyping
+    /// relation of docs/03 §3.8, as a function's parameter or result is
+    /// converted: the same type, a class's base, an optional of it, an
+    /// existential it conforms to, a union it is a case of, 'Never'
+    /// anywhere, or a function type that is one by the same rule. A
+    /// move-only type is only itself.
+    public fn subsumes(_ source: TypeSymbol, _ target: TypeSymbol) -> Bool {
+        if source.equals(target) {
+            return true
+        }
+
+        if Copyability.isNoncopyable(source) || Copyability.isNoncopyable(target) {
+            return false
+        }
+
+        guard let kind = classify(source, target, false) else {
+            // 'Dog' where a '(any Pet)?' is wanted: boxed, then wrapped, as
+            // the binder converts it.
+            if let optional = target as? OptionalTypeSymbol, !(source is OptionalTypeSymbol), let inner = classify(source, optional.underlyingType, false) {
+                return inner == .Existential && Conversions.isExistential(optional.underlyingType) || inner == .Upcast
+            }
+
+            return false
+        }
+
+        if kind == .Existential {
+            return Conversions.isExistential(target)
+        }
+
+        return kind == .Identity || kind == .Upcast || kind == .OptionalWrap || kind == .UnionInjection || kind == .Bottom || kind == .MetatypeErasure
+    }
+
+    /// An 'any P' or 'any A & B': what a value is boxed as, not a 'some P'.
+    static fn isExistential(_ type: TypeSymbol) -> Bool {
+        return type is ExistentialTypeSymbol || type is CompositionTypeSymbol
     }
 
     public fn hasImplicitConversion(_ source: TypeSymbol, _ target: TypeSymbol, sourceIsLiteral: Bool = false) -> Bool {
@@ -492,17 +562,25 @@ public struct Conversions {
             return found
         }
 
-        var visited: NamedTypeSymbol[>..] = []
+        // The types visited, by their definition's serial: two types are
+        // equal only when they have one definition, so only those of the
+        // same definition are compared. Comparing with every type visited
+        // made this quadratic, and a large package's binding asks it often
+        // (#706).
+        var visited: Dictionary<Int, NamedTypeSymbol[>..]> = [:]
         var queue: NamedTypeSymbol[>..] = [named]
         var next = 0
         while next < queue.count {
             let current = queue[next]
             next += 1
-            if visited.contains(where: { $0.equals(current) }) {
+            let definition = current.originalDefinition.serial
+            var same = visited[definition] ?? []
+            if same.contains(where: { $0.equals(current) }) {
                 continue
             }
 
-            visited.append(current)
+            same.append(current)
+            visited[definition] = same
             let arguments = TypeSubstitution.forType(current)
             for written in current.originalDefinition.baseTypes {
                 let baseType = arguments.apply(written)

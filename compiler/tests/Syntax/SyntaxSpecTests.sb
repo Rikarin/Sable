@@ -1,0 +1,272 @@
+module Compiler.Syntax
+
+// Phase 1's exit criterion: every construct spec/SYNTAX.md shows parses.
+// SyntaxSpecTests.EveryCodeBlockOfTheSpecParses and TheSpecHasCodeBlocks
+// of v0.9.3's tests/Sable.Syntax.Tests (#690). The spec's ```sable blocks
+// are written for a reader, not a parser: some are whole files, some
+// statements, some declarations followed by a call to them, and some
+// listings of types, patterns or literals, several to a line. So a block
+// passes when it parses as a file, as the body of a function, or piece by
+// piece: each top-level piece (a line at the left margin and what is
+// indented under it) as a file or a body, and failing that each item of a
+// listing line (items are set apart by two or more spaces) as a type, an
+// expression, a statement or a match case. A block that shows what is
+// deliberately not Sable is marked in the spec itself, with
+// '<!-- not-sable: why -->' on the line before its fence. The C#'s theory
+// of a case per block is one test here, which names each block that fails
+// by its line. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.IO
+import Sable.Syntax
+import Sable.Testing
+
+struct SpecBlock {
+    let line: Int
+    let code: String
+    let notSable: String?
+}
+
+/// The reason a 'not-sable' marker line gives, or none.
+fn notSableReason(_ line: String) -> String? {
+    let trimmed = line.trimmed()
+    guard trimmed.hasPrefix("<!--"), trimmed.hasSuffix("-->") else {
+        return none
+    }
+
+    let inner = String(trimmed.dropFirst(4).dropLast(3)).trimmed()
+    guard inner.hasPrefix("not-sable:") else {
+        return none
+    }
+
+    return String(inner.dropFirst("not-sable:".count)).trimmed()
+}
+
+/// The spec's ```sable blocks, each with the line its code starts on.
+fn specBlocks() throws -> SpecBlock[>..] {
+    let lines = try File.read("spec/SYNTAX.md").split("\n")
+    var blocks: SpecBlock[>..] = []
+    var i = 0
+    while i < lines.count {
+        if lines[i].trimmed() != "```sable" {
+            i += 1
+            continue
+        }
+
+        let start = i + 1
+        let reason = i > 0 ? notSableReason(lines[i - 1]) : none
+        var end = start
+        while end < lines.count && lines[end].trimmed() != "```" {
+            end += 1
+        }
+
+        var code = ""
+        for k in start..<end {
+            code += lines[k] + "\n"
+        }
+
+        blocks.append(SpecBlock { line: start + 1, code: code, notSable: reason })
+        i = end + 1
+    }
+
+    return blocks
+}
+
+/// The errors of the code parsed as a file, which must give its text back.
+fn specErrors(_ code: String) -> String[>..] {
+    let parsed = ParsedFile.parse(code, ParseOptions.host)
+    expect(SyntaxNode(parsed.root).fullText == code, "the tree does not give the text back")
+    return parsed.diagnostics.filter({ (d: SableDiagnostic) -> Bool in d.severity == .Error }).map({ (d: SableDiagnostic) -> String in "error[\(d.id)]: \(d.message)" })
+}
+
+fn asBody(_ code: String) -> String => "fn specBlock() {\n" + code + "\n}\n"
+
+/// Whether a trimmed line is an attribute alone: '@name' or '@name(...)'.
+fn isAttributeLine(_ line: String) -> Bool {
+    let trimmed = line.trimmed()
+    guard trimmed.hasPrefix("@") else {
+        return false
+    }
+
+    var name = true
+    var rest = ""
+    for c in trimmed.dropFirst(1) {
+        if name && (c.isLetter || c.codePoint >= 0x30 && c.codePoint <= 0x39 || c.codePoint == 0x5F || c.codePoint == 0x2E) {
+            continue
+        }
+
+        name = false
+        rest += "\(c)"
+    }
+
+    return rest.isEmpty || rest.hasPrefix("(") && rest.hasSuffix(")")
+}
+
+fn occurrences(_ text: String, _ what: String) -> Int => text.ranges(of: what).count
+
+/// The block cut at each line that starts at the left margin, except a
+/// closing bracket or an 'else' or 'catch' going on with the piece before,
+/// and the declaration after an attribute line.
+fn specPieces(_ code: String) -> String[>..] {
+    var pieces: String[>..][>..] = []
+    for line in code.split("\n") {
+        if line.trimmed().isEmpty {
+            continue
+        }
+
+        var continues = false
+        if let last = pieces.last {
+            let first = line.first!
+            continues = first.isWhitespace || first.codePoint == 0x7D || first.codePoint == 0x29 || first.codePoint == 0x5D
+                || line.hasPrefix("else") || line.hasPrefix("catch") || isAttributeLine(last[last.count - 1])
+                || occurrences(last.joined(separator: "\n"), "\"\"\"") % 2 == 1
+        }
+
+        if continues {
+            pieces[pieces.count - 1].append(line)
+        } else {
+            pieces.append([line])
+        }
+    }
+
+    return pieces.map({ (p: String[>..]) -> String in p.joined(separator: "\n") })
+}
+
+/// The text with each line's trailing comment cut, unless the '//' is
+/// inside a string.
+fn strippedComment(_ text: String) -> String {
+    var lines: String[>..] = []
+    for line in text.split("\n") {
+        let bytes = line.utf8Bytes()
+        var inString = false
+        var cut = bytes.count
+        var i = 0
+        while i + 1 < bytes.count {
+            if bytes[i] == 0x22 {
+                inString = !inString
+            } else if !inString && bytes[i] == 0x2F && bytes[i + 1] == 0x2F {
+                cut = i
+                break
+            }
+
+            i += 1
+        }
+
+        lines.append(String.fromUtf8Lossy(U8[>..](bytes[0..<cut])))
+    }
+
+    return lines.joined(separator: "\n")
+}
+
+/// The items of a listing line: set apart by two or more spaces or tabs.
+fn listingItems(_ text: String) -> String[>..] {
+    var items: String[>..] = []
+    var current = ""
+    var blanks = ""
+    for c in text {
+        if c.codePoint == 0x20 || c.codePoint == 0x09 {
+            blanks += "\(c)"
+            continue
+        }
+
+        if blanks.utf8Count >= 2 {
+            items.append(current)
+            current = ""
+        } else {
+            current += blanks
+        }
+
+        blanks = ""
+        current += "\(c)"
+    }
+
+    items.append(current)
+    return items.filter({ !$0.isEmpty })
+}
+
+/// Whether the parser reads all of the text as one thing, with no error.
+fn parsesClean(_ text: String, _ parse: (Parser) -> GreenNode) -> Bool {
+    let parser = Parser.over(text, ParseOptions.host)
+    let node = parse(parser)
+    return parser.at(.EndOfFile) && !node.containsDiagnostics && !parser.diagnostics.items.contains(where: { $0.severity == .Error })
+}
+
+fn itemParses(_ item: String) -> Bool {
+    return parsesClean(item, { $0.parseType() }) || parsesClean(item, { $0.parseExpression() }) || parsesClean(item, { $0.parseStatement() })
+        || specErrors(asBody("match x {\n" + item + " => 0\n}")).isEmpty
+}
+
+fn pieceParses(_ piece: String) -> Bool {
+    if specErrors(piece).isEmpty || specErrors(asBody(piece)).isEmpty {
+        return true
+    }
+
+    // A listing: each line's items, and a line that is not yet whole (a
+    // multi-line string's opening quotes) taken with the lines after.
+    var pending = ""
+    for line in piece.split("\n") {
+        pending = pending.isEmpty ? line : pending + "\n" + line
+        if listingItems(strippedComment(pending).trimmed()).allSatisfy({ itemParses($0) }) {
+            pending = ""
+        }
+    }
+
+    return pending.isEmpty
+}
+
+@test
+fn everyCodeBlockOfTheSpecParses() throws {
+    for block in try specBlocks() {
+        let asFile = specErrors(block.code)
+        let asBodyErrors = specErrors(asBody(block.code))
+        var failing: String[>..] = []
+        if !asFile.isEmpty && !asBodyErrors.isEmpty {
+            failing = specPieces(block.code).filter({ !pieceParses($0) })
+        }
+
+        let parses = asFile.isEmpty || asBodyErrors.isEmpty || failing.isEmpty
+        if let reason = block.notSable {
+            expect(!parses, "SYNTAX.md:\(block.line) is marked not-sable (\(reason)) but parses; remove the marker")
+            continue
+        }
+
+        expect(parses, "SYNTAX.md:\(block.line) does not parse:\n\(block.code)as a file:\n\(asFile.prefix(3).joined(separator: "\n"))\nas a function body:\n\(asBodyErrors.prefix(3).joined(separator: "\n"))\npieces that parse neither way:\n\(failing.joined(separator: "\n---\n"))")
+    }
+}
+
+@test
+fn theSpecHasCodeBlocks() throws {
+    expect(try specBlocks().count > 40)
+}
+
+/// CorpusTests.SpecSnippetsInTheSyntaxReferenceParse: the blocks that are
+/// declarations all the way down parse as a file, with no error. Many
+/// snippets mix a declaration with the statements that use it, and a file
+/// holds declarations only. The blocks are everyCodeBlockOfTheSpecParses's: the C# took a
+/// fence that starts with ```sable, this one that is it.
+@test
+fn specSnippetsInTheSyntaxReferenceParse() throws {
+    let starts = ["public ", "struct ", "union ", "enum ", "extension ", "protocol ", "class ", "actor ", "fn ", "alias ", "@"]
+    var whole = 0
+    for block in try specBlocks() {
+        let topLevel = block.code.split("\n").filter({ !$0.isEmpty && !$0.first!.isWhitespace })
+        let declares = topLevel.contains(where: { (l: String) -> Bool in
+            starts.contains(where: { l.hasPrefix($0) })
+        })
+
+        let only = topLevel.allSatisfy({ (l: String) -> Bool in
+            l.hasPrefix("}") || l.hasPrefix("//") || starts.contains(where: { l.hasPrefix($0) })
+        })
+
+        if topLevel.isEmpty || !declares || !only {
+            continue
+        }
+
+        whole += 1
+        let errors = specErrors(block.code)
+        expect(errors.isEmpty, "spec snippet at SYNTAX.md:\(block.line) did not parse:\n\(block.code)\(errors.joined(separator: "\n"))")
+    }
+
+    expect(whole > 0)
+}

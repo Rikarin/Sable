@@ -10,7 +10,29 @@ through `sable` too.
   quick fix, **Explain S####**, that opens the code's page from `sable explain`.
 - **Completion, hover, signature help, go to definition, find references, rename** and the
   **outline**, across the workspace.
-- **Inlay hints** for inferred types, and for the roots the compiler infers.
+- **Quick fixes** for the compiler's errors and the lints: `try` where a call can throw, a
+  `match`'s missing cases, stubs of what a protocol requires, the import of a name not found, a
+  parameter's label, an unused name or import; and **Fix everything that has a fix**.
+- **Refactorings** at the cursor or the selection: **Add the explicit type** of a `let` or `var`,
+  **Extract to a local**, **Inline** a `let` read once, and **Extract to a function** (what the
+  statements read becomes parameters, `inout` where they change it, and what they declare and the
+  code after reads comes back). **Organize imports** sorts the imports and drops the unused ones;
+  to run it on save, add `"source.organizeImports": "explicit"` to `editor.codeActionsOnSave`.
+  Each edit is formatted when the file was.
+- **Inlay hints** for inferred types (of locals, and of closures), for the parameter an argument
+  without a label is for, and for the roots the compiler infers; each kind can be turned off.
+- **Status**: the `{}` by the language's name in the status bar shows the package the file is in,
+  how the language server is doing (with **Restart**), and what the file is analysed for. A
+  status-bar item appears only while the server is down.
+- **Doc comments**: typing `///` above a function, an initializer, a subscript or a type that has no
+  doc comment yet inserts a skeleton, with the cursor on the summary: a `- parameter` line for each
+  parameter, `- returns:` and `- throws:` where they apply, and an empty `sable` example (Tab moves
+  on). Enter inside a `///` block continues it.
+- **`#if` branches**: the ones not taken are dimmed. The `{}` item in the status bar shows the
+  system, architecture and conditions the file's package is analysed for; click it (or run
+  **Sable: Choose What the Package Is Analysed For…**) to pick others, such as Windows from a Mac,
+  and the dimmed and live branches swap, with the other branch's diagnostics. Each package keeps
+  its own choice in the workspace's state.
 - **Formatting** (`Format Document`, or format on save): `sable fmt`'s one style. A file with a
   syntax error is left alone.
 - **Run and Debug** above a program's `main`, and in the editor title; `Cmd/Ctrl+F5` runs.
@@ -23,7 +45,27 @@ through `sable` too.
   outcomes of the decisions on a line (an `if` either way, each `match` arm, the right side of `&&`)
   happened, from `target/coverage/lcov.info`.
 - **Tasks** for `build`, `check`, `run`, `test`, `bench`, `fmt` and `clean` in every package
-  (Terminal → Run Task → sable). Their diagnostics reach the Problems panel through `$sable`.
+  (Terminal → Run Task → sable). What `build`, `check`, `test` and `bench` report is listed in
+  Problems once: an error the language server lists already is not listed again, and a build's own
+  (code generation, linking) is. `run`'s diagnostics are matched by `$sable`.
+- **The Sable Packages view** (in the Explorer, where the workspace has a package): each package
+  with its targets (the library, each binary, `tests/`, `benches/`), its library's modules and its
+  dependencies, each with the version `sable.lock` chose, what the manifest requires, and whether it
+  is a path, git or workspace package or a dev-dependency; a dependency expands into its own, as
+  `sable tree` shows them. It is what `sable tree --json` prints, read again as a manifest or
+  `sable.lock` changes.
+  - On a package or a target: **Build**, **Run**, **Debug**, **Test** and **Benchmark**, the tasks
+    above and the `sable` debug configuration (a binary target: that binary).
+  - On a package: **Open Manifest**, **Add Dependency…** (the registry searched as you type, by
+    `sable search`, or a package on disk; then its version requirement, the newest by default, and
+    whether it is a dev-dependency), **Update Dependencies** and **New Package…**.
+  - On a dependency: **Update**, **Remove**, **Open Manifest** and **Go to Source**.
+
+  Adding, removing and updating run `sable add`, `remove` and `update`, so the manifest and the lock
+  file are what the command line writes; their output goes to the **Sable** output, and an error to
+  a notification. A saved manifest that leaves `sable.lock` out of date is resolved again
+  (`sable.dependencies.resolveOnSave`), and the language server reads the new lock file; with the
+  setting off, the view says the lock file is out of date, and **Resolve Dependencies** resolves it.
 - **Debugging** with lldb: Sable's formatters are loaded, so a `String` shows its text, a list its
   elements, and a union its case.
 - **Snippets**, and highlighting for Sable code blocks in Markdown.
@@ -74,11 +116,31 @@ starts the debug adapter with the plugin imported.
 | --- | --- | --- |
 | `sable.path` | `sable` | The `sable` binary. `${workspaceFolder}` and `~` are expanded; in a workspace of several folders, each folder may set its own. |
 | `sable.server.enable` | `true` | Run the language server. |
-| `sable.inlayHints.enable` | `true` | Inlay hints: inferred types, and the roots a returned reference may point into. |
+| `sable.inlayHints.enable` | `true` | Inlay hints, all of them; each kind has its own switch: |
+| `sable.inlayHints.types` | `true` | A local's type, where it is inferred. |
+| `sable.inlayHints.closureTypes` | `true` | A closure's parameter and result types, where they are inferred. |
+| `sable.inlayHints.parameterNames` | `true` | The parameter an argument without a label is for, unless the argument already says it. |
+| `sable.inlayHints.roots` | `true` | What a reference a local holds, or a function returns, may refer into. |
 | `sable.lints.enable` | `true` | Report `sable check`'s lints as you type, at the package's `[lints]` levels. |
 | `sable.diagnostics.workspace` | `true` | Report the problems of every file in the workspace, not only of the open ones. |
+| `sable.dependencies.resolveOnSave` | `true` | Resolve the dependencies again when a saved manifest leaves `sable.lock` out of date. |
 | `sable.codeLens.enable` | `true` | Run and Debug above `main`. |
 | `sable.trace.server` | `off` | Log the language server's messages to the Sable output. |
+
+## Reporting a problem
+
+**Sable: Collect Logs** records the language server's messages (a verbose trace) while you do again
+what went wrong; choose **Done** and it writes one file, `sable-logs-<time>.txt`, in the
+extension's log folder, and opens that folder. The file holds, each under a heading:
+
+- the versions: `sable --version` (and which binary), VS Code's, the extension's;
+- the system and architecture;
+- the `sable.*` settings, and the target each package is analysed for;
+- everything the **Sable** output channel showed since the extension started (its latest 4 MB),
+  the server's log and the trace among it.
+
+It holds your file paths and whatever the trace carried, which can be your code: read it before
+you attach it to an issue.
 
 ## Development
 

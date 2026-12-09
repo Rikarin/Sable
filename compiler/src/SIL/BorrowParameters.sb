@@ -1,0 +1,321 @@
+module Compiler.SIL
+
+// An owned parameter a function only reads, borrowed instead (#640).
+
+import Sable.Collections
+
+/// Borrows an owned parameter its function only reads (Swift's
+/// owned-to-guaranteed signature optimisation, Lean's borrow inference).
+///
+/// 'fn weigh(_ node: consuming Node) -> Int { node.value * 2 }', an
+/// initialiser's argument it only reads fields of: the parameter is owned,
+/// so each caller copies what it passes ('load [copy]', a retain) and the
+/// callee destroys it as it returns (a release). Borrowed, the callee
+/// destroys nothing and each caller destroys its own value just after the
+/// call, where ForwardCopies and BorrowLoads, which run after, take away
+/// the copy it made for the call.
+///
+/// A parameter qualifies when it is counted, held as a value (not in
+/// memory, not noncopyable), and every use but its destroys only borrows
+/// it, none copying it: a callee that keeps a copy ('var mine = held')
+/// counts on being handed the last reference, to change what it holds in
+/// place. Each destroy must be in a block that returns, with nothing that
+/// a deinit could observe between it and the return (quietAfter), and the
+/// borrowed parameters destroyed in the same order in every such block, so
+/// that the caller's destroys, in that order, release where the callee's
+/// did. Every call must be an 'apply' that passes the argument there alone.
+///
+/// Only a function every reference to which is the callee of a call, in a
+/// program compiled whole (ExplodeArguments' rule), and none whose entry
+/// block is branched back to. Callees go before their callers, over up to
+/// 'rounds' rounds: a caller that only hands its parameter on to one that
+/// now borrows it only reads it in turn.
+public final class BorrowParameters: SilPass {
+    /// The most rounds made: each one may change the callers of what the last changed.
+    static let rounds: Int = 8
+
+    public init() { }
+
+    public var name: String => "borrow-parameters"
+
+    public fn run(_ function: SilFunction) {
+        if let silModule = function.owningModule {
+            runModule(silModule)
+        }
+    }
+
+    public fn runModule(_ silModule: SilModule) {
+        if silModule.unit != none || silModule.isLibrary || silModule.entryPoint == none {
+            return
+        }
+
+        let named = ExplodeArguments.namedElsewhere(silModule)
+        for _ in 0..<BorrowParameters.rounds {
+            let references = ExplodeArguments.references(silModule)
+            var changed = false
+            for function in silModule.functions {
+                if !function.type.owned.isEmpty && ExplodeArguments.candidate(function, named, references) && !BorrowParameters.reentered(function) {
+                    let order = BorrowParameters.borrowable(function, references[function.name]!)
+                    if !order.isEmpty {
+                        BorrowParameters.borrow(function, references[function.name]!, order)
+                        changed = true
+                    }
+                }
+            }
+
+            if !changed {
+                break
+            }
+        }
+    }
+
+    /// Whether a block branches back to the entry: its arguments are then
+    /// more than the parameters.
+    static fn reentered(_ function: SilFunction) -> Bool {
+        for block in function.blocks {
+            if block.successors.contains(where: { $0 === function.entry }) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether every call is an 'apply': one after which a value can be destroyed.
+    static fn everyCallIsApply(_ references: FunctionReferences) -> Bool {
+        return references.calls.allSatisfy({ (call: SilInstruction?) -> Bool in
+            call.map({ $0 is ApplyInst }) ?? false
+        })
+    }
+
+    /// The parameters to borrow, in the order each returning block destroys
+    /// them; empty when there are none, or when the blocks disagree.
+    static fn borrowable(_ function: SilFunction, _ references: FunctionReferences) -> Int[>..] {
+        if !BorrowParameters.everyCallIsApply(references) {
+            return []
+        }
+
+        let entry = function.entry
+        let type = function.type
+        let uses = Uses(function)
+        var chosen = Set<Int>()
+        var destroysOf: Dictionary<Int, DestroyValueInst[>..]> = [:]
+        for i in 0..<entry.arguments.count {
+            let parameter = entry.arguments[i]
+            if !type.isOwned(i) || parameter.type.isTrivial || SilType.isIndirect(parameter.type) || SilType.isInMemory(parameter.type) {
+                continue
+            }
+
+            if let structType = parameter.type as? StructType, structType.isNoncopyable {
+                continue
+            }
+
+            if !BorrowParameters.passedOnce(i, references) {
+                continue
+            }
+
+            var destroys: DestroyValueInst[>..] = []
+            var only = true
+            for user in uses.of(parameter) {
+                if BorrowParameters.copies(user, uses, 0) {
+                    only = false
+                    break
+                }
+
+                if !Uses.consumes(user, parameter) {
+                    continue
+                }
+
+                guard let destroy = user as? DestroyValueInst, !destroy.uncounted, let home = destroy.block, home.instructions.last is ReturnInst else {
+                    only = false
+                    break
+                }
+
+                destroys.append(destroy)
+            }
+
+            if only && !destroys.isEmpty {
+                _ = chosen.insert(i)
+                destroysOf[i] = destroys
+            }
+        }
+
+        // A destroy with code a deinit could observe after it stays; and
+        // with it, the parameter, which may let another's destroy stay too.
+        var settled = false
+        while !settled {
+            settled = true
+            var each: Int[>..] = []
+            for i in chosen {
+                each.append(i)
+            }
+
+            for i in each {
+                for destroy in destroysOf[i]! {
+                    if !BorrowParameters.quietAfter(destroy, entry, chosen) {
+                        _ = chosen.remove(i)
+                        settled = false
+                        break
+                    }
+                }
+            }
+        }
+
+        if chosen.isEmpty {
+            return []
+        }
+
+        var order: Int[>..]? = none
+        for block in function.blocks {
+            if !(block.instructions.last is ReturnInst) {
+                continue
+            }
+
+            var found: Int[>..] = []
+            for instruction in block.instructions {
+                if let destroy = instruction as? DestroyValueInst, let argument = destroy.value as? SilArgument, argument.block === entry,
+                    let at = entry.arguments.firstIndex(of: argument), chosen.contains(at) {
+                    found.append(at)
+                }
+            }
+
+            if found.count != chosen.count {
+                return []
+            }
+
+            if let first = order {
+                if first != found {
+                    return []
+                }
+            } else {
+                order = found
+            }
+        }
+
+        return order ?? []
+    }
+
+    /// Whether a use copies the value, or a part of it, and keeps the copy:
+    /// one only destroyed again, or handed to a call that borrows it, is
+    /// no reference kept.
+    static fn copies(_ user: SilInstruction, _ uses: Uses, _ depth: Int) -> Bool {
+        if depth > 8 {
+            return true
+        }
+
+        if user is CopyValueInst {
+            return uses.of(user).contains(where: { u in (Uses.consumes(u, user) && !(u is DestroyValueInst)) || BorrowParameters.copies(u, uses, depth + 1) })
+        }
+
+        let derives = user is StructExtractInst || user is TupleExtractInst || user is UncheckedRefCastInst || user is UpcastInst
+            || (user as? StructInst)?.borrowed == true || (user as? EnumInst)?.borrowed == true
+        if derives {
+            return uses.of(user).contains(where: { u in BorrowParameters.copies(u, uses, depth + 1) })
+        }
+
+        return false
+    }
+
+    /// Whether every call passes its argument for the parameter there
+    /// alone: one it can destroy after the call.
+    static fn passedOnce(_ index: Int, _ references: FunctionReferences) -> Bool {
+        for found in references.calls {
+            let call = found!
+            let argument = call.operands[index + 1]
+            for k in 0..<call.operands.count {
+                if k != index + 1 && call.operands[k] === argument {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+
+    /// Whether only what a deinit cannot observe follows the destroy before
+    /// the return: other borrowed parameters' destroys, and instructions
+    /// that run no code.
+    static fn quietAfter(_ destroy: DestroyValueInst, _ entry: SilBlock, _ chosen: Set<Int>) -> Bool {
+        guard let block = destroy.block else {
+            return false
+        }
+
+        var after = false
+        for instruction in block.instructions {
+            if instruction === destroy {
+                after = true
+                continue
+            }
+
+            if !after || instruction is ReturnInst {
+                continue
+            }
+
+            if let other = instruction as? DestroyValueInst {
+                guard let argument = other.value as? SilArgument, argument.block === entry, let at = entry.arguments.firstIndex(of: argument), chosen.contains(at) else {
+                    return false
+                }
+
+                continue
+            }
+
+            if !BorrowParameters.quiet(instruction) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn quiet(_ instruction: SilInstruction) -> Bool {
+        return instruction is IntegerLiteralInst || instruction is FloatLiteralInst || instruction is StringLiteralInst || instruction is MetadataInst
+            || instruction is FunctionRefInst || instruction is StructInst || instruction is TupleInst || instruction is EnumInst || instruction is StructExtractInst
+            || instruction is TupleExtractInst || instruction is UpcastInst || instruction is UncheckedRefCastInst || instruction is OwnedUpcastInst
+            || instruction is CopyValueInst || instruction is EndBorrowInst || instruction is DeallocStackInst
+    }
+
+    /// The parameters borrowed: their destroys gone, the type's marks
+    /// cleared, and each call followed by the caller's destroys, in order.
+    static fn borrow(_ function: SilFunction, _ references: FunctionReferences, _ order: Int[>..]) {
+        let entry = function.entry
+        let type = function.type
+        var borrowed = Set<SilValue>()
+        for i in order {
+            _ = borrowed.insert(entry.arguments[i])
+        }
+
+        for block in function.blocks {
+            var kept: SilInstruction[>..] = []
+            for instruction in block.instructions {
+                if let destroy = instruction as? DestroyValueInst, borrowed.contains(destroy.value) {
+                    continue
+                }
+
+                kept.append(instruction)
+            }
+
+            block.instructions = kept
+        }
+
+        var owned: Bool[>..] = []
+        for i in 0..<type.parameters.count {
+            owned.append(type.isOwned(i) && !order.contains(i))
+        }
+
+        let changed = FunctionType(type.parameters, type.result, thrown: type.thrown, owned: owned, isAsync: type.isAsync)
+        function.type = changed
+        for reference in references.references {
+            reference.retype(changed)
+        }
+
+        for found in references.calls {
+            let call = found!
+            let block = call.block!
+            var at = SilEdit.indexOf(block.instructions, call) + 1
+            for i in order {
+                block.instructions.insert(SilEdit.placed(DestroyValueInst(call.operands[i + 1]), block, call.location), at: at)
+                at += 1
+            }
+        }
+    }
+}

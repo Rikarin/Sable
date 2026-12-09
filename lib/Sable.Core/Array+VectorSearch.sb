@@ -60,6 +60,50 @@ extension<Element: SIMDScalar> Element[:] {
         let at = firstEqualToAny(self, candidates)
         return at < 0 ? none : at
     }
+
+    /// Where the other array's elements first occur in this one, or none:
+    /// a vector of candidate starts at a time, tested on the other's first
+    /// and last elements (as .NET's IndexOf of a span is).
+    ///
+    /// ```sable
+    /// let body: U8[>..] = [0x2D, 0x2D, 0x62, 0x0D, 0x0A, 0x2D, 0x2D, 0x62]
+    /// assert(body.firstRange(of: [0x0D, 0x0A, 0x2D, 0x2D]) == 3..<7)
+    /// ```
+    public fn firstRange(of other: Element[:]) -> Range<Int>? {
+        let at = firstOccurrence(self, other)
+        return at < 0 ? none : at..<at + other.count
+    }
+
+    /// Whether the other array's elements occur in this one, in order and
+    /// together.
+    ///
+    /// ```sable
+    /// let xs: I32[>..] = [1, 2, 3, 4]
+    /// assert(xs.contains([3, 4]))
+    /// ```
+    public fn contains(_ other: Element[:]) -> Bool => firstOccurrence(self, other) >= 0
+
+    /// Where the first element not equal to this one is, or none.
+    ///
+    /// ```sable
+    /// let padded: U8[>..] = [0, 0, 7, 0]
+    /// assert(padded.firstIndex(notOf: 0) == 2)
+    /// ```
+    public fn firstIndex(notOf element: Element) -> Int? {
+        let at = firstUnequal(self, element)
+        return at < 0 ? none : at
+    }
+
+    /// Where the last element not equal to this one is, or none.
+    ///
+    /// ```sable
+    /// let padded: U8[>..] = [0, 7, 0, 0]
+    /// assert(padded.lastIndex(notOf: 0) == 1)
+    /// ```
+    public fn lastIndex(notOf element: Element) -> Int? {
+        let at = lastUnequal(self, element)
+        return at < 0 ? none : at
+    }
 }
 
 // Fewer than 256 bytes: searched where they are, without choosing the
@@ -356,6 +400,159 @@ fn firstEqualToAny<T: SIMDScalar, N: Int>(_ xs: T[:], _ a: SIMD<T, N>, _ b: SIMD
 // Whether to take steps of 64 bytes: in the builds of a '@vectorised'
 // function for AVX2 (two registers) and AVX-512 (one), of an array of at
 // least that many bytes ('width' is how many elements 16 bytes hold).
+// Where the needle first occurs, or -1; 0 when it is empty.
+@vectorised
+fn firstOccurrence<T: SIMDScalar>(_ xs: T[:], _ needle: T[:]) -> Int {
+    let size = needle.count
+    if size < 2 {
+        return size == 0 ? 0 : firstEqualAnyLength(xs, needle[0])
+    }
+
+    let first = needle[0]
+    let last = needle[size - 1]
+    let width = T.preferredVectorWidth
+    if widest(xs.count, width) {
+        return width == 16 ? firstOccurrence(xs, needle, SIMD<T, 64>(repeating: first), SIMD<T, 64>(repeating: last))
+            : width == 8 ? firstOccurrence(xs, needle, SIMD<T, 32>(repeating: first), SIMD<T, 32>(repeating: last))
+            : width == 4 ? firstOccurrence(xs, needle, SIMD<T, 16>(repeating: first), SIMD<T, 16>(repeating: last))
+            : firstOccurrence(xs, needle, SIMD<T, 8>(repeating: first), SIMD<T, 8>(repeating: last))
+    }
+
+    return width == 16 ? firstOccurrence(xs, needle, SIMD<T, 32>(repeating: first), SIMD<T, 32>(repeating: last))
+        : width == 8 ? firstOccurrence(xs, needle, SIMD<T, 16>(repeating: first), SIMD<T, 16>(repeating: last))
+        : width == 4 ? firstOccurrence(xs, needle, SIMD<T, 8>(repeating: first), SIMD<T, 8>(repeating: last))
+        : firstOccurrence(xs, needle, SIMD<T, 4>(repeating: first), SIMD<T, 4>(repeating: last))
+}
+
+// A vector of candidate starts at a time: those where the needle's first
+// element is, and its last as far from it as the needle is long, which
+// rarely both hold by chance; only those are compared whole (Muła's
+// "generic SIMD" search, as the runtime's string search is). The starts a
+// whole vector does not reach are tried one at a time.
+@inline(always)
+fn firstOccurrence<T: SIMDScalar, N: Int>(_ xs: T[:], _ needle: T[:], _ first: SIMD<T, N>, _ last: SIMD<T, N>) -> Int {
+    let size = needle.count
+    let end = xs.count - size
+    var i = 0
+    while i + N - 1 <= end {
+        // The steps that find no candidate, in a loop of their own: the
+        // candidates' comparison, a call where the needle is long, is
+        // outside it, so the loop keeps its registers rather than the
+        // stack.
+        var bits: U64 = 0
+        while i + N - 1 <= end {
+            bits = (SIMD<T, N>.load(from: xs, at: i).lanesEqual(first) & SIMD<T, N>.load(from: xs, at: i + size - 1).lanesEqual(last)).bits
+            if bits != 0 {
+                break
+            }
+
+            i += N
+        }
+
+        while bits != 0 {
+            let at = i + bits.trailingZeroCount
+            if xs.slice(from: at + 1, to: at + size - 1).commonPrefixLength(with: needle.slice(from: 1, to: size - 1)) == size - 2 {
+                return at
+            }
+
+            bits = bits & (bits &- 1)
+        }
+
+        if i + N - 1 <= end {
+            i += N
+        }
+    }
+
+    let head = needle[0]
+    while i <= end {
+        if xs[i] == head && xs.slice(from: i, to: i + size).commonPrefixLength(with: needle) == size {
+            return i
+        }
+
+        i += 1
+    }
+
+    return -1
+}
+
+// Where the first element not equal to the value is, or -1: a vector of
+// 32 bytes at a time, the last over the array's last elements again.
+@inline(always)
+fn firstUnequal<T: SIMDScalar>(_ xs: T[:], _ value: T) -> Int {
+    let width = T.preferredVectorWidth
+    return width == 16 ? firstUnequal(xs, value, SIMD<T, 32>(repeating: value))
+        : width == 8 ? firstUnequal(xs, value, SIMD<T, 16>(repeating: value))
+        : width == 4 ? firstUnequal(xs, value, SIMD<T, 8>(repeating: value))
+        : firstUnequal(xs, value, SIMD<T, 4>(repeating: value))
+}
+
+@inline(always)
+fn firstUnequal<T: SIMDScalar, N: Int>(_ xs: T[:], _ value: T, _ wanted: SIMD<T, N>) -> Int {
+    let count = xs.count
+    var i = 0
+    if count >= N {
+        let last = count - N
+        while i < last {
+            let found = SIMD<T, N>.load(from: xs, at: i).lanesNotEqual(wanted)
+            if found.anyTrue {
+                return i + found.firstTrue
+            }
+
+            i += N
+        }
+
+        let found = SIMD<T, N>.load(from: xs, at: last).lanesNotEqual(wanted)
+        return found.anyTrue ? last + found.firstTrue : -1
+    }
+
+    while i < count {
+        if xs[i] != value {
+            return i
+        }
+
+        i += 1
+    }
+
+    return -1
+}
+
+// Where the last element not equal to the value is, or -1.
+@inline(always)
+fn lastUnequal<T: SIMDScalar>(_ xs: T[:], _ value: T) -> Int {
+    let width = T.preferredVectorWidth
+    return width == 16 ? lastUnequal(xs, value, SIMD<T, 32>(repeating: value))
+        : width == 8 ? lastUnequal(xs, value, SIMD<T, 16>(repeating: value))
+        : width == 4 ? lastUnequal(xs, value, SIMD<T, 8>(repeating: value))
+        : lastUnequal(xs, value, SIMD<T, 4>(repeating: value))
+}
+
+@inline(always)
+fn lastUnequal<T: SIMDScalar, N: Int>(_ xs: T[:], _ value: T, _ wanted: SIMD<T, N>) -> Int {
+    var end = xs.count
+    if end >= N {
+        while end > N {
+            let found = SIMD<T, N>.load(from: xs, at: end - N).lanesNotEqual(wanted)
+            if found.anyTrue {
+                return end - N + found.lastTrue
+            }
+
+            end -= N
+        }
+
+        let found = SIMD<T, N>.load(from: xs, at: 0).lanesNotEqual(wanted)
+        return found.anyTrue ? found.lastTrue : -1
+    }
+
+    while end > 0 {
+        end -= 1
+        if xs[end] != value {
+            return end
+        }
+    }
+
+    return -1
+}
+
 @inline(always)
 fn widest(_ count: Int, _ width: Int) -> Bool => buildVectorBytes() >= 32 && count >= 4 * width
 

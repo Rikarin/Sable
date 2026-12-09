@@ -355,3 +355,159 @@ typedef struct Fielded { uint8_t tag; uint32_t __attribute__((aligned(8))) value
 typedef struct Holder { uint8_t a; Sixteen v; One h; Eight e; EightUnion u; } Holder;
 Holder roundtrip(Holder h);
 int64_t layout(void);
+//=== an-include-guard-is-no-constant
+//@ run: bindgen guard.h -o {file}
+// A header's include guard, '#ifndef X' (or '#if !defined(X)') then '#define X', is no API: the
+// constants beside it are (#615).
+//--- guard.h
+#ifndef GUARD_H_
+#define GUARD_H_ 1
+#define REAL_CONSTANT 7
+#if !defined(INNER_GUARD_H)
+
+#define INNER_GUARD_H 1
+#define INNER_CONSTANT 8
+#endif
+#endif
+//=== an-unsigned-integer-macro-is-of-its-unsigned-type
+//@ run: bindgen flags.h -o {file}
+// An integer macro whose type is unsigned is of that type, as clang gives it: an unsigned literal,
+// one made by a macro as UINT64_C makes it, and an expression of them; a signed one is Int (#585).
+// The header defines its own UINT64_C: <stdint.h>'s is 'unsigned long' on Linux and 'unsigned long
+// long' elsewhere.
+//--- flags.h
+#define MY_UINT64_C(c) c##ULL
+#define FLAG_UINT64_C MY_UINT64_C(0x20)
+#define FLAG_ULL 0x20ULL
+#define FLAG_U 0x20u
+#define FLAG_TOP 0x8000000000000000ULL
+#define FLAG_SHIFTED (1u << 3)
+#define FLAG_SIGNED 0x20L
+#define FLAG_PLAIN 32
+//=== a-define-in-an-if-not-taken-is-not-bound
+//@ run: bindgen inactive.h -o {file}
+// A '#define' in an '#if' not taken is not bound, and a function it would have renamed is; of a
+// name defined in both branches, the one taken (#584).
+//--- inactive.h
+#ifdef NOT_DEFINED_ANYWHERE
+#define ONLY_WHEN_DEFINED 1
+#define my_free free
+#define CHOSEN 1
+#else
+#define CHOSEN 2
+#endif
+#define GONE 3
+#undef GONE
+void my_free(void *mem);
+//=== an-enum-declared-before-it-is-defined-is-bound-once-of-its-fixed-type
+//@ run: bindgen shade.h -o {file}
+// NS_ENUM's shape: an enum of a fixed underlying type, declared and named by a typedef before it
+// is defined, is one type, of that underlying type (#621). Declared on its own first: only Apple's
+// clang takes 'typedef enum Shade : NSInteger Shade;' in C.
+//--- shade.h
+typedef long NSInteger;
+typedef unsigned long NSUInteger;
+enum Shade : NSInteger;
+typedef enum Shade Shade;
+enum Shade : NSInteger { ShadeLight, ShadeDark };
+enum Tint : NSUInteger;
+typedef enum Tint Tint;
+enum Tint : NSUInteger { TintBlue = 1, TintGraphite = 6 };
+Shade current_shade(Tint tint);
+//=== a-pointer-with-a-nullability-qualifier-is-the-pointer
+//@ run: bindgen --objc nullable.h --module Repro -o {file}
+//@ requires: clang
+// A pointer with a nullability qualifier, written or assumed (NS_ASSUME_NONNULL), is the pointer
+// (#622).
+//--- nullable.h
+@interface Thing
++ (Thing *)plain;
++ (Thing * _Nonnull)shared;
+- (void)takeText:(const char * _Nonnull)text;
+- (void)takeThing:(Thing * _Nullable)other;
+@end
+#pragma clang assume_nonnull begin
+@interface Thing (Assumed)
+- (Thing *)assumed;
+@property (class, readonly) Thing *current;
+@end
+#pragma clang assume_nonnull end
+//=== an-objective-c-binding-links-nothing-and-opens-the-runtime-as-the-program-runs
+//@ steps
+//@ requires: clang
+// A program that can send a message builds wherever it is built, and runs where there is no
+// Objective-C runtime as long as it sends none: the binding sends through Sable.Interop's
+// ObjCRuntime, libobjc opened as the program runs, not through objc_msgSend linked with (#623).
+sable bindgen --objc thing.h --module Things -o src/things.sb | -
+sable run -q
+//--- thing.h
+@interface Thing
++ (Thing *)plain;
+- (int)count;
+- (void)setCount:(int)count;
+@end
+//--- sable.toml
+[package]
+name = "app"
+version = "0.1.0"
+//--- src/main.sb
+module Main
+
+import Sable.Interop
+import Things
+
+fn main() {
+    // Sent where there is a runtime: to nil, as no image defines Thing, which answers 0. Reached
+    // everywhere, so the program must build with the sends in it.
+    unsafe {
+        if (try? ObjCRuntime.load()) != none {
+            let thing = Thing.plain()
+            thing.setCount(2)
+            print(thing.isNull && thing.count() == 0)
+        } else {
+            print(true)
+        }
+    }
+
+    print(Thing.null.isNull)
+}
+//=== bind-with-objc-binds-the-classes-and-messages-named
+//@ run: bindgen --objc counter.h --module Objects --bind 'Shape,Counter.add,Counter.twin,-[Counter reset],+[Counter shared]' -o {file}
+//@ view: file
+//@ requires: clang
+// With --objc, --bind names the classes and protocols to bind whole (Shape), or a class's
+// messages alone: by the method's name or selector (Counter.add), or as Objective-C writes
+// them (-[Counter reset], +[Counter shared]). Twin is not bound, so a message of it is a
+// pointer; NSObject is not, and none of its messages is Counter's (#624).
+//--- counter.h
+@protocol Shape
+- (double)area;
+@end
+@interface NSObject
++ (instancetype)alloc;
+- (instancetype)init;
+@end
+@interface Twin : NSObject
+- (int)other;
+@end
+@interface Counter : NSObject <Shape>
++ (instancetype)shared;
+- (int)add:(int)a to:(int)b;
+- (void)reset;
+- (void)resetTo:(int)value;
+- (Twin *)twin;
+@end
+//=== a-chained-structs-type-of-a-second-enum-is-a-value-of-the-chains
+//@ run: bindgen ext.h --bind-from . --module E -o {file}
+// wgpu.h's shape: a second enum adds cases named as the chain's own enum's are
+// ('WGPUSType_InstanceExtras' of WGPUNativeSType beside WGPUSType), and a struct the chain
+// holds defaults to its case, as a value of the chain's enum (#613).
+//--- base.h
+typedef enum BSType { BSType_SourceA = 1 } BSType;
+typedef struct BChainedStruct { struct BChainedStruct const * next; BSType sType; } BChainedStruct;
+typedef struct BSourceA { BChainedStruct chain; int x; } BSourceA;
+//--- ext.h
+#include "base.h"
+typedef enum BNativeSType { BSType_Extras = 0x00030006 } BNativeSType;
+typedef struct BExtras { BChainedStruct chain; int y; } BExtras;
+typedef struct BOther { BChainedStruct chain; int z; } BOther;

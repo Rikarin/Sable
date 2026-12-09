@@ -9,51 +9,103 @@ import Sable.Collections
 import Sable.IO
 import Sable.Time
 
+/// When a phase started: the clock's time and the processor time this
+/// process (and, where the system says, the processes it waited for) had
+/// taken by then.
+struct PhaseStart {
+    let wall: Instant
+    let processor: Int
+
+    static fn now() -> PhaseStart => PhaseStart(wall: MonotonicClock().now(), processor: PhaseStart.processorTime())
+
+    /// Of this process and of those it has waited for; Windows does not say
+    /// the latter, so there clang's time is not in it.
+    static fn processorTime() -> Int {
+        let own = Runtime.measurement(0)
+        let children = Runtime.measurement(1)
+        return (own > 0 ? own : 0) + (children > 0 ? children : 0)
+    }
+}
+
 /// Where a build's time went, phase by phase, and what each phase counted.
 /// Phases that run at once add up their own time, so the sum can be more
 /// than the wall-clock time.
 final class BuildTimings {
     var nanoseconds: Dictionary<String, Int> = [:]
+
+    /// The processor time each phase took, beside its wall time: less than
+    /// it on a loaded machine, more where threads or clangs run at once.
+    var processor: Dictionary<String, Int> = [:]
     var counts: Dictionary<String, Int> = [:]
 
     /// The phases and counts in the order each was first recorded, a count
     /// marked with '#'.
     var order: String[>..] = []
 
+    /// The start of the step a lap times next ('lap').
+    var lapStarted: PhaseStart? = none
+
     init() { }
 
     /// Now, to time a phase from: what 'end' takes. None when there is
     /// nothing to record into.
-    static fn start(_ timings: BuildTimings?) -> Instant? {
+    static fn start(_ timings: BuildTimings?) -> PhaseStart? {
         guard timings != none else {
             return none
         }
 
-        return MonotonicClock().now()
+        return PhaseStart.now()
     }
 
     /// Adds the time since 'started' to 'phase': the C#'s scope disposed.
-    static fn end(_ timings: BuildTimings?, _ phase: String, _ started: Instant?) {
+    static fn end(_ timings: BuildTimings?, _ phase: String, _ started: PhaseStart?) {
         guard let owner = timings, let from = started else {
             return
         }
 
-        owner.add(phase, nanoseconds: MonotonicClock().now().durationSince(from).totalNanoseconds)
+        owner.add(phase, since: from)
     }
 
     /// Times 'action' under 'phase'.
     fn measure<T>(_ phase: String, _ action: () -> T) -> T {
-        let started = MonotonicClock().now()
+        let started = PhaseStart.now()
         let result = action()
-        add(phase, nanoseconds: MonotonicClock().now().durationSince(started).totalNanoseconds)
+        add(phase, since: started)
         return result
     }
 
-    fn add(_ phase: String, nanoseconds elapsed: Int) {
+    /// Steps timed one after another, each from where the last ended, under
+    /// 'heading' and its name: what SilPassManager.run's 'finished' is given,
+    /// so that each SIL pass is a phase of its own. None when there is
+    /// nothing to record into.
+    static fn lap(_ timings: BuildTimings?, _ heading: String) -> ((String) -> ())? {
+        guard let owner = timings else {
+            return none
+        }
+
+        owner.lapStarted = PhaseStart.now()
+        return { step in
+            let now = PhaseStart.now()
+            if let from = owner.lapStarted {
+                owner.add(heading + step, since: from)
+            }
+
+            owner.lapStarted = now
+        }
+    }
+
+    fn add(_ phase: String, since from: PhaseStart) {
+        let now = PhaseStart.now()
+        add(phase, nanoseconds: now.wall.durationSince(from.wall).totalNanoseconds, processor: now.processor - from.processor)
+    }
+
+    fn add(_ phase: String, nanoseconds elapsed: Int, processor used: Int = 0) {
         if let known = nanoseconds[phase] {
             nanoseconds[phase] = known + elapsed
+            processor[phase] = (processor[phase] ?? 0) + used
         } else {
             nanoseconds[phase] = elapsed
+            processor[phase] = used
             order.append(phase)
         }
     }
@@ -70,17 +122,23 @@ final class BuildTimings {
 
     fn countOf(_ what: String) -> Int => counts[what] ?? 0
 
-    /// The phases in the order they first ran, each with its time, then the
-    /// counts.
+    /// The phases in the order they first ran, each with its wall and
+    /// processor time, then the counts, then the most memory the process
+    /// held.
     fn write() {
-        Lines.error("     Timings")
+        Lines.error("     Timings\(BuildTimings.padLeft("wall", 45))\(BuildTimings.padLeft("cpu", 12))")
         for entry in order {
             if entry.hasPrefix("#") {
                 let what = String(entry.dropFirst(1))
-                Lines.error("\(BuildTimings.pad("", 16))\(BuildTimings.pad(what, 24))\(BuildTimings.padLeft("\(counts[what] ?? 0)", 9))")
+                Lines.error("\(BuildTimings.pad("", 16))\(BuildTimings.pad(what, 32))\(BuildTimings.padLeft("\(counts[what] ?? 0)", 9))")
             } else {
-                Lines.error("\(BuildTimings.pad("", 16))\(BuildTimings.pad(entry, 24))\(BuildTimings.padLeft(BuildTimings.tenths(nanoseconds[entry] ?? 0), 9)) ms")
+                Lines.error("\(BuildTimings.pad("", 16))\(BuildTimings.pad(entry, 32))\(BuildTimings.padLeft(BuildTimings.tenths(nanoseconds[entry] ?? 0), 9)) ms\(BuildTimings.padLeft(BuildTimings.tenths(processor[entry] ?? 0), 9)) ms")
             }
+        }
+
+        let peak = MemoryStatistics.current().peakResidentBytes
+        if peak > 0 {
+            Lines.error("\(BuildTimings.pad("", 16))\(BuildTimings.pad("peak memory", 32))\(BuildTimings.padLeft("\(peak / (1024 * 1024))", 9)) MB")
         }
     }
 

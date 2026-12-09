@@ -1,0 +1,489 @@
+module TimeIcuZoneTests
+
+// Zones of ICU's data: Europe/Prague's changes, the same from TZif files and
+// from the ICU data Windows ships; and bundles of ICU's format written here,
+// read through ICU_TIMEZONE_FILES_DIR on every system.
+
+import Sable.IO
+import Sable.Testing
+import Sable.Time
+import TimeSupport
+
+fn moment(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int = 0) -> UtcDateTime {
+    return UtcDateTime.of(year: year, month: month, day: day, hour: hour, minute: minute, second: 0)!
+}
+
+/// Every change of Prague's clocks from 1850 to 1981, in seconds since
+/// the epoch, with the offset after it: the IANA database's, which the
+/// TZif files and ICU's data agree on.
+let pragueChanges: (at: Int, offset: Int)[>..] = [
+    (at: -2469401864, offset: 3600), (at: -1693706400, offset: 7200), (at: -1680483600, offset: 3600),
+    (at: -1663455600, offset: 7200), (at: -1650150000, offset: 3600), (at: -1632006000, offset: 7200),
+    (at: -1618700400, offset: 3600), (at: -938905200, offset: 7200), (at: -857257200, offset: 3600),
+    (at: -844556400, offset: 7200), (at: -828226800, offset: 3600), (at: -812502000, offset: 7200),
+    (at: -796777200, offset: 3600), (at: -781052400, offset: 7200), (at: -765327600, offset: 3600),
+    (at: -746578800, offset: 7200), (at: -733359600, offset: 3600), (at: -728517600, offset: 0),
+    (at: -721260000, offset: 3600), (at: -716425200, offset: 7200), (at: -701910000, offset: 3600),
+    (at: -684975600, offset: 7200), (at: -670460400, offset: 3600), (at: -654217200, offset: 7200),
+    (at: -639010800, offset: 3600), (at: 291776400, offset: 7200), (at: 307501200, offset: 3600),
+    (at: 323830800, offset: 7200), (at: 338950800, offset: 3600),
+]
+
+@test(skip(if: !hasDatabase, "there is no time zone database"))
+fn pragueChangesAsTheDatabaseSaysEverywhere() {
+    let prague = try! TimeZone.find("Europe/Prague")
+    var at = moment(1850, 1, 1, 0)
+    assertEqual(prague.offset(at: at).totalSeconds, 3464)
+    for change in pragueChanges {
+        let next = prague.nextTransition(after: at)!
+        assertEqual(next.instant.secondsSinceEpoch, change.at)
+        assertEqual(next.offset.totalSeconds, change.offset)
+        expect(next.isDaylightSaving == (change.offset == 7200), "\(next.instant)")
+        at = next.instant
+    }
+
+    // And by the EU's rule since: the last Sundays of March and October,
+    // at 01:00 UTC.
+    for (year, march, october) in [(2026, 29, 25), (2037, 29, 25), (2040, 25, 28), (2100, 28, 31)] {
+        let spring = prague.nextTransition(after: moment(year, 1, 1, 0))!
+        assertEqual(spring.instant, moment(year, 3, march, 1))
+        assertEqual(spring.offset.totalSeconds, 7200)
+        let autumn = prague.nextTransition(after: spring.instant)!
+        assertEqual(autumn.instant, moment(year, 10, october, 1))
+        assertEqual(autumn.offset.totalSeconds, 3600)
+        assertEqual(prague.previousTransition(before: autumn.instant)!.instant, spring.instant)
+    }
+}
+
+@test(skip(if: Platform.operatingSystem != .Windows, "only Windows has no TZif files of its own"))
+fn windowsListsTheZonesOfItsIcuData() throws {
+    try skip(if: !hasDatabase, "Windows before 10 1703 has no ICU data")
+    let ids = TimeZone.identifiers()
+    expect(ids.contains("Europe/Prague") && ids.contains("America/Argentina/Buenos_Aires") && ids.contains("Etc/GMT+5"))
+    expect(!ids.contains("PST") && !ids.contains("Factory"))
+    var i = 1
+    while i < ids.count {
+        assert(ids[i - 1] < ids[i], ids[i])
+        i += 1
+    }
+}
+
+@test(skip(if: !hasDatabase, "there is no time zone database"))
+fn aWindowsIdFindsItsZoneForTheWorld() {
+    assertEqual(try! TimeZone.find("Central Europe Standard Time").id, "Europe/Budapest")
+    assertEqual(try! TimeZone.find("Tokyo Standard Time").offset(at: moment(2026, 1, 1, 0)).totalSeconds, 32400)
+}
+
+// --- Bundles written here ---------------------------------------------------
+
+/// An ICU resource bundle, written as ICU's genrb lays one file: its header,
+/// the root resource and the indexes, the keys, the 16-bit area, then the
+/// 32-bit resources. Keys and 16-bit strings are all made before any 32-bit
+/// resource, whose offsets count from where they begin.
+final class Bundle {
+    let big: Bool
+    var keys: U8[>..] = []
+    var keyOffsets: (name: String, at: Int)[>..] = []
+    var units: U8[>..] = []
+    var words: U8[>..] = []
+    var base = -1
+
+    init(big: Bool) {
+        self.big = big
+    }
+
+    fn put16(_ bytes: inout U8[>..], _ value: Int) {
+        if big {
+            bytes.append(U8.truncating(value >> 8))
+            bytes.append(U8.truncating(value))
+        } else {
+            bytes.append(U8.truncating(value))
+            bytes.append(U8.truncating(value >> 8))
+        }
+    }
+
+    fn put32(_ bytes: inout U8[>..], _ value: Int) {
+        if big {
+            put16(&bytes, value >> 16)
+            put16(&bytes, value)
+        } else {
+            put16(&bytes, value)
+            put16(&bytes, value >> 16)
+        }
+    }
+
+    /// The key's offset, in bytes from the data's start.
+    fn key(_ name: String) -> Int {
+        for known in keyOffsets {
+            if known.name == name {
+                return known.at
+            }
+        }
+
+        let at = 32 + keys.count
+        keys.append(utf8: name)
+        keys.append(0)
+        keyOffsets.append((name: name, at: at))
+        return at
+    }
+
+    /// A string of the 16-bit area, its length first or ended by a NUL.
+    fn string16(_ text: String, counted: Bool) -> Int {
+        let at = units.count / 2
+        let codes = text.toArray()
+        if counted {
+            put16(&units, 0xDC00 | codes.count)
+        }
+
+        for char in codes {
+            put16(&units, char.codePoint)
+        }
+
+        put16(&units, 0)
+        return (6 << 28) | at
+    }
+
+    /// An array of strings of the 16-bit area.
+    fn array16(_ items: Int[>..]) -> Int {
+        let at = units.count / 2
+        put16(&units, items.count)
+        for item in items {
+            put16(&units, item & 0xFFFF)
+        }
+
+        return (9 << 28) | at
+    }
+
+    /// Where the 32-bit resources begin, in 32-bit units: the keys and the
+    /// 16-bit area are done.
+    fn startWords() {
+        while keys.count % 4 != 0 {
+            keys.append(0xAA)
+        }
+
+        while units.count % 4 != 0 {
+            units.append(0)
+        }
+
+        base = (32 + keys.count + units.count) / 4
+    }
+
+    fn here() -> Int {
+        precondition(base >= 0)
+        return base + words.count / 4
+    }
+
+    fn integers(_ values: Int[>..]) -> Int {
+        let at = here()
+        put32(&words, values.count)
+        for value in values {
+            put32(&words, value)
+        }
+
+        return (14 << 28) | at
+    }
+
+    fn binary(_ values: U8[>..]) -> Int {
+        let at = here()
+        put32(&words, values.count)
+        words.append(contentsOf: values)
+        while words.count % 4 != 0 {
+            words.append(0)
+        }
+
+        return (1 << 28) | at
+    }
+
+    /// A string of UTF-16 after its length, in the 32-bit area.
+    fn string32(_ text: String) -> Int {
+        let at = here()
+        let codes = text.toArray()
+        put32(&words, codes.count)
+        for char in codes {
+            put16(&words, char.codePoint)
+        }
+
+        put16(&words, 0)
+        while words.count % 4 != 0 {
+            words.append(0)
+        }
+
+        return at
+    }
+
+    fn integer(_ value: Int) -> Int {
+        return (7 << 28) | (value & 0x0FFFFFFF)
+    }
+
+    fn array(_ items: Int[>..]) -> Int {
+        let at = here()
+        put32(&words, items.count)
+        for item in items {
+            put32(&words, item)
+        }
+
+        return (8 << 28) | at
+    }
+
+    /// A table of 16-bit keys.
+    fn table(_ members: (key: String, value: Int)[>..]) -> Int {
+        let at = here()
+        put16(&words, members.count)
+        for member in members {
+            put16(&words, key(member.key))
+        }
+
+        if members.count % 2 == 0 {
+            put16(&words, 0xAAAA)
+        }
+
+        for member in members {
+            put32(&words, member.value)
+        }
+
+        return (2 << 28) | at
+    }
+
+    /// A table of 32-bit keys.
+    fn table32(_ members: (key: String, value: Int)[>..]) -> Int {
+        let at = here()
+        put32(&words, members.count)
+        for member in members {
+            put32(&words, key(member.key))
+        }
+
+        for member in members {
+            put32(&words, member.value)
+        }
+
+        return (4 << 28) | at
+    }
+
+    /// The file: the header (ICU's UDataInfo), the root, the indexes, and
+    /// the rest.
+    fn bytes(root: Int, version: U8 = 2) -> U8[>..] {
+        var file: U8[>..] = []
+        put16(&file, 32)
+        file.append(contentsOf: [0xDA, 0x27])
+        put16(&file, 20)
+        file.append(contentsOf: [0, 0, big ? 1 : 0, 0, 2, 0, 0x52, 0x65, 0x73, 0x42, version, 0, 0, 0, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        let keysTop = (32 + keys.count) / 4
+        let unitsTop = keysTop + units.count / 4
+        let top = unitsTop + words.count / 4
+        put32(&file, root)
+        for index in [7, keysTop, top, top, 8, 0, unitsTop] {
+            put32(&file, index)
+        }
+
+        file.append(contentsOf: keys)
+        file.append(contentsOf: units)
+        file.append(contentsOf: words)
+        return file
+    }
+}
+
+/// A bundle of zoneinfo64's shape: "PST" (Java's, an alias of Test/Fixed),
+/// Test/Alias (of Test/Rule), Test/Broken (a change to a type it has not),
+/// Test/Days and Test/Weekdays (zones of a rule alone), Test/Fixed
+/// (+05:30), and Test/Rule (Prague's first changes, then the EU's rule).
+fn zoneinfo(big: Bool) -> U8[>..] {
+    let bundle = Bundle(big: big)
+    for name in ["Names", "Zones", "Rules", "TZVersion", "typeOffsets", "trans", "transPre32", "transPost32", "typeMap", "finalRule", "finalRaw", "finalYear", "EU", "Zion", "Fix"] {
+        _ = bundle.key(name)
+    }
+
+    let ids = ["PST", "Test/Alias", "Test/Broken", "Test/Days", "Test/Fixed", "Test/Rule", "Test/Weekdays"]
+    var names: Int[>..] = []
+    for id in ids {
+        names.append(bundle.string16(id, counted: id.count % 2 == 0))
+    }
+
+    let namesArray = bundle.array16(names)
+    let version = bundle.string16("2099z", counted: true)
+    let eu = bundle.string16("EU", counted: false)
+    let fix = bundle.string16("Fix", counted: true)
+    bundle.startWords()
+    let zion = bundle.string32("Zion")
+    let rules = bundle.table([
+        (key: "EU", value: bundle.integers([2, -31, -1, 3600, 2, 9, -31, -1, 3600, 2, 3600])),
+        (key: "Fix", value: bundle.integers([3, 1, 0, 0, 1, 9, 2, 1, 3600, 1, 3600])),
+        (key: "Zion", value: bundle.integers([2, 23, -6, 7200, 0, 9, -31, -1, 7200, 0, 3600])),
+    ])
+    let broken = bundle.table([
+        (key: "typeOffsets", value: bundle.integers([3600, 0])),
+        (key: "trans", value: bundle.integers([100])),
+        (key: "typeMap", value: bundle.binary([5])),
+    ])
+    let days = bundle.table([
+        (key: "typeOffsets", value: bundle.integers([-18000, 0])),
+        (key: "finalRule", value: fix),
+        (key: "finalRaw", value: bundle.integer(-18000)),
+        (key: "finalYear", value: bundle.integer(1990)),
+    ])
+    let fixed = bundle.table([(key: "typeOffsets", value: bundle.integers([19800, 0]))])
+    let rule = bundle.table([
+        (key: "transPre32", value: bundle.integers([-1, -2469401864 & 0xFFFFFFFF])),
+        (key: "trans", value: bundle.integers([-1693706400, -1680483600])),
+        (key: "transPost32", value: bundle.integers([])),
+        (key: "typeOffsets", value: bundle.integers([3464, 0, 3600, 0, 3600, 3600])),
+        (key: "typeMap", value: bundle.binary([1, 2, 1])),
+        (key: "finalRule", value: eu),
+        (key: "finalRaw", value: bundle.integer(3600)),
+        (key: "finalYear", value: bundle.integer(1917)),
+    ])
+    let weekdays = bundle.table32([
+        (key: "typeOffsets", value: bundle.integers([7200, 0])),
+        (key: "finalRule", value: zion),
+        (key: "finalRaw", value: bundle.integer(7200)),
+        (key: "finalYear", value: bundle.integer(2013)),
+    ])
+    let zones = bundle.array([bundle.integer(4), bundle.integer(5), broken, days, fixed, rule, weekdays])
+    let root = bundle.table([(key: "Names", value: namesArray), (key: "Rules", value: rules), (key: "TZVersion", value: version), (key: "Zones", value: zones)])
+    return bundle.bytes(root: root)
+}
+
+/// Runs the body with ICU_TIMEZONE_FILES_DIR naming a directory of a
+/// zoneinfo64.res of the bytes.
+fn withIcuData(_ bytes: U8[>..], _ body: () -> ()) {
+    let directory = try! Temp.directory()
+    try! File.writeBytes(directory.path.appending("zoneinfo64.res"), bytes)
+    unsafe {
+        _ = Runtime.setEnvironment("ICU_TIMEZONE_FILES_DIR", directory.path.string!)
+    }
+
+    body()
+    unsafe {
+        _ = Runtime.removeEnvironment("ICU_TIMEZONE_FILES_DIR")
+    }
+}
+
+@test(arguments: [false, true])
+fn aZoneOfIcuDataIsItsChangesThenItsRule(_ big: Bool) {
+    withIcuData(zoneinfo(big: big)) {
+        let zone = try! TimeZone.find("Test/Rule")
+        assertEqual(zone.id, "Test/Rule")
+        assertEqual(zone.offset(at: moment(1850, 1, 1, 0)).totalSeconds, 3464)
+        assertEqual(zone.abbreviation(at: moment(1850, 1, 1, 0)), "+005744")
+        var at = moment(1850, 1, 1, 0)
+        for change in pragueChanges.slice(from: 0, to: 3) {
+            let next = zone.nextTransition(after: at)!
+            assertEqual(next.instant.secondsSinceEpoch, change.at)
+            assertEqual(next.offset.totalSeconds, change.offset)
+            at = next.instant
+        }
+
+        // The EU's rule: the last Sundays of March and October, 01:00 UTC.
+        let spring = zone.nextTransition(after: moment(2026, 1, 1, 0))!
+        assertEqual(spring.instant, moment(2026, 3, 29, 1))
+        expect(spring.isDaylightSaving)
+        assertEqual(spring.abbreviation, "+02")
+        assertEqual(zone.nextTransition(after: spring.instant)!.instant, moment(2026, 10, 25, 1))
+        assertEqual(zone.offset(at: moment(2060, 7, 1, 0)).totalSeconds, 7200)
+        assertEqual(zone.abbreviation(at: moment(2060, 1, 1, 0)), "+01")
+        expect(!zone.isFixed)
+
+        // An alias is its zone, by its own id.
+        let aliased = try! TimeZone.find("Test/Alias")
+        assertEqual(aliased.id, "Test/Alias")
+        assertEqual(aliased.nextTransition(after: moment(2026, 1, 1, 0))!.instant, spring.instant)
+        let fixed = try! TimeZone.find("Test/Fixed")
+        expect(fixed.isFixed)
+        assertEqual(fixed.offset(at: moment(2026, 1, 1, 0)).toString(), "+05:30")
+        assertEqual(fixed.abbreviation(at: moment(2026, 1, 1, 0)), "+0530")
+    }
+}
+
+@test
+fn icuRulesHaveDaysOfEveryKind() {
+    withIcuData(zoneinfo(big: false)) {
+        // Friday on or after the 23rd of March at 02:00, to the last Sunday
+        // of October at 02:00 by the clock: Israel's.
+        let weekdays = try! TimeZone.find("Test/Weekdays")
+        let spring = weekdays.nextTransition(after: moment(2026, 1, 1, 0))!
+        assertEqual(spring.instant, moment(2026, 3, 27, 0))
+        assertEqual(spring.offset.totalSeconds, 10800)
+        assertEqual(weekdays.nextTransition(after: spring.instant)!.instant, moment(2026, 10, 24, 23))
+        // The 1st of April at midnight by standard time, to the second Sunday
+        // of October at 01:00 by standard time.
+        let days = try! TimeZone.find("Test/Days")
+        let start = days.nextTransition(after: moment(2026, 1, 1, 0))!
+        assertEqual(start.instant, moment(2026, 4, 1, 5))
+        assertEqual(start.abbreviation, "-04")
+        assertEqual(days.nextTransition(after: start.instant)!.instant, moment(2026, 10, 11, 6))
+    }
+}
+
+@test
+fn whatIcuDataDoesNotHaveIsNotFound() {
+    withIcuData(zoneinfo(big: false)) {
+        for id in ["PST", "Test/Broken", "Test/Nothing", "A", "Zzz/Last"] {
+            expectThrows(TimeZoneError.NotFound(id: id)) { _ = try TimeZone.find(id) }
+        }
+    }
+}
+
+@test(arguments: [
+    ("not ICU's", [0x20, 0, 0x00, 0x00]),
+    ("too short", [0x20, 0, 0xDA, 0x27]),
+])
+fn aFileThatIsNoBundleHasNoZones(_ what: String, _ head: U8[>..]) {
+    var bytes = head
+    while bytes.count < 64 {
+        bytes.append(0)
+    }
+
+    withIcuData(what == "too short" ? head : bytes) {
+        expectThrows(TimeZoneError.NotFound(id: "Test/Rule")) { _ = try TimeZone.find("Test/Rule") }
+    }
+}
+
+@test
+fn aBundleOfAnotherFormatHasNoZones() {
+    var bytes = zoneinfo(big: false)
+    // Format version 1, which ICU no longer writes.
+    bytes[16] = 1
+    withIcuData(bytes) {
+        expectThrows(TimeZoneError.NotFound(id: "Test/Rule")) { _ = try TimeZone.find("Test/Rule") }
+    }
+
+    // Format version 3 is read as 2.
+    bytes[16] = 3
+    withIcuData(bytes) {
+        expect((try? TimeZone.find("Test/Rule")) != none)
+    }
+}
+
+// A bundle with any one byte changed is read without a trap: a zone is
+// found or not, and what is found answers.
+@test
+fn aDamagedBundleIsReadWithoutATrap() {
+    let good = zoneinfo(big: false)
+    let directory = try! Temp.directory()
+    let path = directory.path.appending("zoneinfo64.res")
+    unsafe {
+        _ = Runtime.setEnvironment("ICU_TIMEZONE_FILES_DIR", directory.path.string!)
+    }
+
+    // One zone of each damaged bundle, each in turn.
+    let ids = ["Test/Alias", "Test/Days", "Test/Fixed", "Test/Rule", "Test/Weekdays"]
+    var found = 0
+    var place = 0
+    while place < good.count {
+        var bytes = good
+        bytes[place] = bytes[place] ^ 0xFF
+        try! File.writeBytes(path, bytes)
+        if let zone = try? TimeZone.find(ids[place % ids.count]) {
+            found += 1
+            _ = zone.offset(at: moment(2026, 7, 1, 0))
+            _ = zone.nextTransition(after: moment(1900, 1, 1, 0))
+        }
+
+        place += 1
+    }
+
+    unsafe {
+        _ = Runtime.removeEnvironment("ICU_TIMEZONE_FILES_DIR")
+    }
+
+    expect(found > 0)
+}

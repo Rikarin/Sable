@@ -1,0 +1,110 @@
+module Main
+
+// 'sable diag' (Driver/DiagTrace.sb): a speedscope file written from
+// sampled stacks, and a trace file in Chrome's format. The items of
+// v0.9.3's tests/Sable.CodeGen.Tests/DiagnosticsTests.cs that #690 lists;
+// a program diagnosed while it runs is tests/compiler/cli's. Run from the
+// repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.Serialize
+import Sable.Testing
+
+fn parsedJson(_ text: String) -> JsonValue {
+    do {
+        return try Json.decode(JsonValue.self, from: text)
+    } catch {
+        fail("not JSON: \(error)\n\(text)")
+        return null()
+    }
+}
+
+/// A path of fields and indices into a document.
+fn jsonAt(_ value: JsonValue, _ path: String[>..]) -> JsonValue? {
+    var current = value
+    for step in path {
+        if let index = step.toInt() {
+            guard let next = element(current, index) else {
+                return none
+            }
+
+            current = next
+        } else {
+            guard let next = field(current, step) else {
+                return none
+            }
+
+            current = next
+        }
+    }
+
+    return current
+}
+
+fn jsonInt(_ value: JsonValue?) -> Int {
+    guard let held = value, let number = asNumber(held) else {
+        return -1
+    }
+
+    return Int(number)
+}
+
+/// A speedscope file of samples: each stack from its outermost frame,
+/// named, weighing the interval.
+@test
+fn samplesAreWrittenForSpeedscope() {
+    let samples = DiagTraceSamples.parse("frame\ta\tmain\nframe\tb\tchurn\nsample\t10\tb\ta\nsample\t20\ta\n")
+    let file = parsedJson(samples.speedscope(7, 1000, false))
+    var frames: String[>..] = []
+    for frame in itemsOf(jsonAt(file, ["shared", "frames"]) ?? null()) {
+        frames.append(asText(field(frame, "name") ?? null()) ?? "?")
+    }
+
+    let profile = jsonAt(file, ["profiles", "0"]) ?? null()
+    var stacks: String[>..] = []
+    for sample in itemsOf(field(profile, "samples") ?? null()) {
+        var names: String[>..] = []
+        for index in itemsOf(sample) {
+            let at = Int(asNumber(index) ?? -1)
+            names.append(at >= 0 && at < frames.count ? frames[at] : "?")
+        }
+
+        stacks.append(names.joined(separator: ","))
+    }
+
+    expect(stacks == ["main,churn", "main"], "\(stacks)")
+    var weights: Int[>..] = []
+    for weight in itemsOf(field(profile, "weights") ?? null()) {
+        weights.append(jsonInt(weight))
+    }
+
+    expect(weights == [1000, 1000], "\(weights)")
+    expect(jsonInt(field(profile, "startValue")) == 10)
+    expect(jsonInt(field(profile, "endValue")) == 20)
+
+    // A thread waiting is left out, unless asked for.
+    let waiting = DiagTraceSamples.parse("frame\ta\tworker_main + 12\nframe\tc\tpthread_cond_wait + 529\nframe\td\t0x7f42\nsample\t10\td\tc\ta\nsample\t11\ta\n")
+    require(waiting.samples.count == 2)
+    expect(waiting.isWaiting(waiting.samples[0]))
+    expect(!waiting.isWaiting(waiting.samples[1]))
+    expect(countOf(jsonAt(parsedJson(waiting.speedscope(7, 1000, false)), ["profiles", "0", "samples"]) ?? null()) == 1)
+    expect(countOf(jsonAt(parsedJson(waiting.speedscope(7, 1000, true)), ["profiles", "0", "samples"]) ?? null()) == 2)
+}
+
+/// The trace file holds the events as they came, and each sample of the
+/// counters as counter events grouped by what they count.
+@test
+fn aTraceFileIsChromesFormat() {
+    let events = "{\"ph\":\"i\",\"s\":\"t\",\"ts\":10.5,\"pid\":7,\"tid\":0,\"cat\":\"S\",\"name\":\"E\",\"args\":{}}\n"
+    let counters: DiagCounter[>..] = [DiagCounter(name: "memory.allocations", value: 3), DiagCounter(name: "memory.live_objects", value: 2), DiagCounter(name: "tasks.spawned", value: 1)]
+    let file = parsedJson(DiagCommand.traceFile(7, events, [(time: 20, counters: counters)]))
+    let all = itemsOf(field(file, "traceEvents") ?? null())
+    require(all.count == 3, "\(all.count) events")
+    expect(asText(field(all[0], "name") ?? null()) == "E")
+    expect(asText(field(all[1], "name") ?? null()) == "memory")
+    expect(jsonInt(jsonAt(all[1], ["args", "live_objects"])) == 2)
+    expect(jsonInt(field(all[2], "ts")) == 20)
+    expect(jsonInt(jsonAt(all[2], ["args", "spawned"])) == 1)
+    expect(asText(field(file, "displayTimeUnit") ?? null()) == "ms")
+}

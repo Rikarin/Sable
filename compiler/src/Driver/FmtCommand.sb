@@ -9,23 +9,21 @@ module Main
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.CommandLine
 import Sable.IO
 import Sable.Syntax
 
 struct FmtCommand {
-    static fn run(_ arguments: String[:]) -> Int {
-        var check = false
-        var paths: String[>..] = []
-        for argument in arguments {
-            if argument == "--check" {
-                check = true
-            } else if argument == "-" && arguments.count == 1 {
+    static fn run(_ parsed: ParsedArguments) -> Int {
+        let check = parsed.flag("check")
+        var paths = parsed.values("paths")
+        // '-' alone is standard input.
+        if paths.contains("-") {
+            if paths.count == 1 && !check {
                 return FmtCommand.formatStandardInput()
-            } else if argument.hasPrefix("-") {
-                return ToolCommands.badUsage("fmt")
-            } else {
-                paths.append(argument)
             }
+
+            return ToolCommands.badUsage("fmt")
         }
 
         if paths.isEmpty {
@@ -43,14 +41,14 @@ struct FmtCommand {
 
         for file in FmtCommand.sourceFiles(paths) {
             let text = Library.source(file)
-            let parsed = ParsedFile.parse(text, FmtCommand.options)
-            if FmtCommand.reportErrors(parsed, file) {
+            let tree = ParsedFile.parse(text, FmtCommand.options)
+            if FmtCommand.reportErrors(tree, file) {
                 Lines.error("sable fmt: \(file) has syntax errors; not formatted")
                 failed = true
                 continue
             }
 
-            let formatted = SyntaxFormatter.format(SyntaxNode(parsed.root))
+            let formatted = SyntaxFormatter.format(SyntaxNode(tree.root))
             if formatted == text {
                 continue
             }
@@ -107,12 +105,8 @@ struct FmtCommand {
             return 1
         }
 
-        // A byte order mark is the reader's, not the text's.
-        var text = String.fromUtf8Lossy(bytes)
-        if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
-            text = String.fromUtf8Lossy(bytes[3...])
-        }
-
+        // A byte order mark is kept, as in a file, and refused (S0018).
+        let text = String.fromUtf8Lossy(bytes)
         let parsed = ParsedFile.parse(text, FmtCommand.options)
         if FmtCommand.reportErrors(parsed, "<stdin>") {
             return 1
@@ -163,12 +157,20 @@ struct FmtCommand {
         }
 
         for name in directories {
-            if name == "target" || name.hasPrefix(".") {
+            if name == "target" || name.hasPrefix(".") || FmtCommand.isSnapshot(directory, name) {
                 continue
             }
 
             FmtCommand.walk(FmtCommand.combine(directory, name), &files)
         }
+    }
+
+    /// Whether 'name' in 'directory' is a generator snapshot case's
+    /// 'expected/' (docs/08 §8.8): what the generators wrote, held as they
+    /// wrote it, not to the formatter.
+    static fn isSnapshot(_ directory: String, _ name: String) -> Bool {
+        let tests = Path.directory(directory)
+        return name == "expected" && Path.fileName(tests) == "tests" && Path.fileName(Path.directory(tests)) == "generators"
     }
 
     /// Whether '*.sb' matches the name, as Windows matches it there: with

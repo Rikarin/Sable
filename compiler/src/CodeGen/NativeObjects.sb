@@ -48,6 +48,7 @@ public struct NativeObjects {
         }
 
         var flags = NativeBuild.compileFlags(options)
+        flags.append(contentsOf: NativeBuild.mergeFlags(options))
         flags.append(contentsOf: NativeObjects.bitcode(options))
         return flags
     }
@@ -72,14 +73,18 @@ public struct NativeObjects {
     }
 
     /// Compiles one unit's IR to an object file for the options' target,
-    /// written whole or not at all.
-    public static fn compileIr(_ llvmIr: String, _ objectPath: String, _ options: NativeOptions) -> NativeBuildResult {
+    /// written whole or not at all. 'unit': the unit's name, which the
+    /// object is named by within itself, rather than by the temporary files
+    /// it is compiled from and to, so that it is the same bytes wherever it
+    /// is compiled (#686); the object file's name when not given.
+    public static fn compileIr(_ llvmIr: String, _ objectPath: String, _ options: NativeOptions, unit: String? = none) -> NativeBuildResult {
         let target = options.targetOrHost
         let temporary = NativeObjects.temporaryFor(objectPath)
         let irPath = temporary + ".ll"
-        let ir = NativeBuild.forTarget(llvmIr, target, inlinesRuntime: NativeObjects.bitcode(options).count > 0)
+        let name = unit ?? Path.withoutExtension(Path.fileName(objectPath))
+        let ir = NativeBuild.forTarget(llvmIr, target, inlinesRuntime: NativeObjects.bitcode(options).count > 0, extraAttributes: NativeBuild.sizeAttributes(options))
         do {
-            try File.write(irPath, NativeBuild.positionIndependentFlags(options).count > 0 ? NativeBuild.withPicLevel(ir) : ir)
+            try File.write(irPath, NativeBuild.withSourceFileName(NativeBuild.positionIndependentFlags(options).count > 0 ? NativeBuild.withPicLevel(ir) : ir, name))
         } catch {
             return NativeBuildResult(false, "could not write '\(irPath)': \(error)")
         }
@@ -87,6 +92,7 @@ public struct NativeObjects {
         var arguments = target.clangFlags
         arguments.append(contentsOf: NativeObjects.flags(options))
         arguments.append(contentsOf: NativeBuild.positionIndependentFlags(options))
+        arguments.append(contentsOf: NativeBuild.reproducibleFlags(target, debugInfo: options.debugInfo, objectName: name + (target.platform == .Windows ? ".obj" : ".o")))
         arguments.append(contentsOf: target.irFlags)
         arguments.append(contentsOf: ["-c", "-x", "ir", irPath, "-o", temporary])
         let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) ?? (-1, NativeBuild.missingCompilerMessage)
@@ -102,7 +108,7 @@ public struct NativeObjects {
         }
 
         do {
-            try File.move(from: temporary, to: objectPath, overwrite: true)
+            try NativeBuild.moveBuilt(from: temporary, to: objectPath)
         } catch {
             _ = try? File.remove(temporary)
             return NativeBuildResult(false, "could not move the object to '\(objectPath)': \(error)")
@@ -152,7 +158,7 @@ public struct NativeObjects {
         }
 
         do {
-            try File.move(from: temporary, to: objectPath, overwrite: true)
+            try NativeBuild.moveBuilt(from: temporary, to: objectPath)
         } catch {
             _ = try? File.remove(temporary)
             return NativeBuildResult(false, "could not move the object to '\(objectPath)': \(error)")
@@ -177,57 +183,52 @@ public struct NativeObjects {
     /// that makes a program, which a relocatable link must not have.
     static fn link(_ objects: String[>..], _ outputPath: String, _ options: NativeOptions, _ thinLtoCache: String?, _ kind: String[>..], asProgram: Bool) -> NativeBuildResult {
         let target = options.targetOrHost
-        // A Windows DLL is linked where it goes, as the whole program's
-        // build links it: lld-link names the DLL, in its exports, and its
-        // import library — what a C program links against — for the file it
-        // writes, so a DLL linked as 'counter.dll.123.tmp' and moved would
-        // have neither counter.lib beside it nor its own name.
-        let temporary = target.platform == .Windows && kind.contains("-shared") ? outputPath : outputPath + ".\(Process.id()).tmp"
         let lto = NativeBuild.ltoFlags(options, target.family, NativeBuild.linksBitcodeFor(target))
-        var cache: String[>..] = []
-        if let directory = thinLtoCache, options.lto == .Thin && lto.count > 0 {
-            if target.family == .MacOS {
-                cache.append("-Wl,-cache_path_lto," + directory)
-            } else if target.platform == .Windows {
-                cache.append("-Wl,/lldltocache:" + directory)
-            } else {
-                cache.append("-Wl,--thinlto-cache-dir=" + directory)
-            }
-        }
-
-        var arguments = target.clangFlags
-        arguments.append(contentsOf: NativeBuild.sysrootFlags(options))
+        var leading = target.clangFlags
+        leading.append(contentsOf: NativeBuild.sysrootFlags(options))
         if lto.count > 0 {
-            arguments.append(contentsOf: NativeBuild.compileFlags(options))
+            leading.append(contentsOf: NativeBuild.compileFlags(options))
         }
 
-        arguments.append(contentsOf: lto)
-        arguments.append(contentsOf: cache)
-        arguments.append(contentsOf: kind)
-        if asProgram {
-            arguments.append(contentsOf: NativeObjects.linkArguments(objects, temporary, target.platform, options: options))
-        } else {
-            arguments.append(contentsOf: objects)
-            arguments.append(contentsOf: ["-o", temporary])
-        }
+        leading.append(contentsOf: lto)
+        leading.append(contentsOf: kind)
 
-        arguments.append(contentsOf: NativeBuild.crossLinkFlags(target, options))
-        let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) ?? (-1, NativeBuild.missingCompilerMessage)
+        // Linked in a directory of its own and moved where it goes
+        // (NativeBuild.linkIn): a Windows DLL is linked under its own name
+        // there, since lld-link names the DLL, in its exports, and its
+        // import library — what a C program links against — for the file
+        // it writes.
+        let fixed = leading
+        let linked = NativeBuild.linkIn(objects, outputPath, renames: NativeBuild.renamesInputs(options), { inputs, output, root in
+            var arguments = fixed
+            // ThinLTO's cache, from where the link runs: a PDB names each
+            // module optimised from it by its path there, and the link's
+            // command line.
+            if let given = thinLtoCache, options.lto == .Thin && lto.count > 0 {
+                let directory = NativeBuild.relativeTo(root, given)
+                if target.family == .MacOS {
+                    arguments.append("-Wl,-cache_path_lto," + directory)
+                } else if target.platform == .Windows {
+                    arguments.append("-Wl,/lldltocache:" + directory)
+                } else {
+                    arguments.append("-Wl,--thinlto-cache-dir=" + directory)
+                }
+            }
+
+            if asProgram {
+                arguments.append(contentsOf: NativeObjects.linkArguments(inputs, output, target.platform, options: options))
+            } else {
+                arguments.append(contentsOf: inputs)
+                arguments.append(contentsOf: ["-o", output])
+            }
+
+            arguments.append(contentsOf: NativeBuild.crossLinkFlags(target, options))
+            return arguments
+        })
+
+        let (exitCode, output) = linked ?? (-1, NativeBuild.missingCompilerMessage)
         if exitCode != 0 {
-            if temporary != outputPath {
-                _ = try? File.remove(temporary)
-            }
-
             return NativeBuild.explained(NativeBuildResult(false, output), options)
-        }
-
-        if temporary != outputPath {
-            do {
-                try File.move(from: temporary, to: outputPath, overwrite: true)
-            } catch {
-                _ = try? File.remove(temporary)
-                return NativeBuildResult(false, "could not move the executable to '\(outputPath)': \(error)")
-            }
         }
 
         if asProgram {

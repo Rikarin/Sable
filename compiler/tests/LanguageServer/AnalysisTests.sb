@@ -1,0 +1,135 @@
+module Main
+
+// What the language server keeps of its analyses and lowerings
+// (LanguageServer/Analysis.sb's AnalysisCache, LanguageServer/InlayHints.sb's
+// LoweredChecks): the items of v0.9.3's tests/Sable.LanguageServer.Tests
+// that #690 lists — WorkspaceTests.ACompilationThatThrowsIsNotTriedAgainUntilItsFilesChange,
+// DiagnosticsTests.TheChecksLeaveALibraryKnownToBeCleanAlone and
+// PackageTests.ADependencysFilesAreLibraryFilesToTheChecks. The C# drove a
+// server through a client; these call the parts those tests reached. Run
+// from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Syntax
+import Sable.Testing
+
+final class AnalysisTries {
+    var count: Int = 0
+    var asked: SourceFile[>..][>..] = []
+    var passed: Int = 0
+}
+
+/// A document of the loose files, '/w/a.sb', with the text.
+fn looseDocument(_ text: String) -> LspDocument {
+    return LspDocument("file:///w/a.sb", SourceFile("/w/a.sb", ParsedFile.parse(text, LspWorkspace.options)), 1, true)
+}
+
+fn snapshotOf(_ generation: Int, _ document: LspDocument) -> LspSnapshot {
+    return LspSnapshot(documents: [LspWorkspace.keyOf(document.uri): document], generation: generation, layout: ProjectLayout.empty)
+}
+
+/// What asking the cache did: none when it threw, else whether it had an
+/// analysis; and the panic's message when it threw.
+fn asked(_ cache: AnalysisCache, _ snapshot: LspSnapshot, _ start: (LspSnapshot, String) -> AnalysisBuild) -> String {
+    let key = snapshot.keyOf(snapshot.byUri[0])
+    do {
+        return try cache.ready(snapshot, key, start) == none ? "building" : "built"
+    } catch {
+        return "failed: \(error.message)"
+    }
+}
+
+/// Each request and each round asks for the package's analysis; one whose
+/// build panicked would otherwise be built again for every snapshot, and
+/// asking for it again stopped the server (fatalError) before #690's fix.
+@test
+fn aCompilationThatPanicsIsNotTriedAgainUntilItsFilesChange() {
+    let cache = AnalysisCache()
+    let tries = AnalysisTries()
+    let start: (LspSnapshot, String) -> AnalysisBuild = { snapshot, key in
+        tries.count += 1
+        let build = AnalysisBuild(snapshot, key)
+        build.outcome.withLock({ $0 = (done: true, analysis: none, panic: PanicInfo(message: "the compiler gave up", site: "", frames: [])) })
+        return build
+    }
+
+    let a = looseDocument("module A\n")
+    expect(asked(cache, snapshotOf(1, a), start) == "building")
+    expect(cache.ended({ _ in }))
+    expect(asked(cache, snapshotOf(1, a), start) == "failed: the compiler gave up")
+    expect(asked(cache, snapshotOf(2, a), start) == "failed: the compiler gave up")
+    expect(tries.count == 1, "\(tries.count) builds")
+
+    // Its file changed: tried again.
+    expect(asked(cache, snapshotOf(3, looseDocument("module A\n\nfn f() {}\n")), start) == "building")
+    expect(tries.count == 2, "\(tries.count) builds")
+}
+
+let movedSource = "module App\n\n@noncopy struct H { var v: Int }\n\nfn take(_ h: consuming H) -> Int { return h.v }\n\nfn f() -> Int {\n    let h = H(v: 1)\n    let a = take(h)\n    return a + take(h)\n}\n"
+
+/// The program's file with the library's, and the file.
+fn checkedProgram(_ text: String) -> (trees: SourceFile[>..], own: SourceFile) {
+    let tree = parsedFile("clean-library.sb", text)
+    var trees: SourceFile[>..] = [tree]
+    trees.append(contentsOf: Library.forProgram([tree], programOptions()))
+    return (trees: trees, own: tree)
+}
+
+/// The SIL checks of a small file leave the standard library alone once it
+/// is known to check cleanly (#182): they bind none of its bodies, lower
+/// only what the file reaches, and still find the file's own problems.
+/// Until it is known, they check it whole, and say so when nothing was
+/// found — what the next server reads.
+@test
+fn theChecksLeaveALibraryKnownToBeCleanAlone() {
+    let unknown = AnalysisTries()
+    let (trees, own) = checkedProgram("module App\n\nfn f() -> Int {\n    return [1, 2].count\n}\n")
+    var known = true
+    let found = LoweredChecks.lower(trees, [own], 1, "", roots: false, &known, libraryCheck: { _, given in
+        unknown.asked.append(given)
+        return LibraryKnowledge(skipped: none, passed: { unknown.passed += 1 })
+    })
+
+    expect(!known)
+    expect(found.lowered)
+    expect(unknown.passed == 1, "passed \(unknown.passed) times")
+    // Asked with the program's own files: the document, not the library's.
+    require(unknown.asked.count == 1 && unknown.asked[0].count == 1)
+    expect(unknown.asked[0][0] === own)
+
+    let (movedTrees, moved) = checkedProgram(movedSource)
+    let clean = LoweredChecks.lower(movedTrees, [moved], 1, "", roots: false, &known, libraryCheck: { _, given in
+        return LibraryKnowledge(skipped: { tree in
+            !given.contains(where: { $0 === tree })
+        }, passed: { fail("nothing was checked whole") })
+    })
+
+    expect(known)
+    let mine = clean.checks.first(where: { $0.tree === moved })?.diagnostics ?? []
+    expect(mine.contains(where: { $0.code == .ERR_UsedAfterMove }), mine.map({ (d: SableDiagnostic) -> String in d.id }).joined(separator: ", "))
+}
+
+/// A dependency's files are library files to the SIL checks (#182): its
+/// files, known by their text, can be known to check cleanly as the
+/// standard library's are. The C# asked through a server with a package
+/// and its dependency; this asks LibraryCheck with the trees a package's
+/// analysis has, the package's own file its own. Whether the server takes
+/// its documents for 'own' and the dependency's for the library is not
+/// checked here (Analysis.isOwn).
+@test
+fn aDependencysFilesAreLibraryFilesToTheChecks() throws {
+    try skip(if: (Environment.variable("SABLE_CHECK_LIBRARY") ?? "") != "", "SABLE_CHECK_LIBRARY checks the library with every program")
+    let main = parsedFile("root/app/src/main.sb", "module Main\n\nimport Util\n\nfn main() {\n    print(twice(2))\n}\n")
+    let dependency = SourceFile("root/util/src/lib.sb", ParsedFile.parse("module Util\n\n/// Twice its argument.\npublic fn twice(_ x: Int) -> Int => x * 2\n", programOptions()), packageName: "util")
+    let compilation = kept(compiledWithLibrary([main, dependency]))
+    let check = require(LibraryCheck.checkFor(compilation, [main]))
+    expect(check.library.contains(where: { $0 === dependency }))
+    expect(!check.library.contains(where: { $0 === main }))
+    expect(check.key.contains(LibraryCheck.contentOf(dependency)), check.key)
+}

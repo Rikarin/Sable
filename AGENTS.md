@@ -20,10 +20,11 @@ is what to hold to while changing things.
   (and in other modules); extend it rather than add a rival.
 - **Every library module is core or an extension,** listed in
   `lib/package.sb` (docs/06 §6.4). A core module never imports an extension,
-  even through another (S3239, which `sable check lib` reports); a new
-  module gets a tier.
-- **Debug builds stay specialised by default;** unspecialised generics
-  (`SABLE_GENERICS=unspecialised`) are tested, not the default.
+  even through another (S3239, `tests/compiler/cli/library-tiers.sb`,
+  `compiler/tests/Driver/LibraryTierTests.sb`); a new module gets a tier.
+- **Every build specialises generics;** a generic function is compiled
+  once only where a call opens a `Type` or recurses polymorphically
+  (docs/06 §6.2). There is no switch to compile all of them once (#651).
 - Data from official sources (test vectors, RFCs, specs) may be downloaded
   into a scratch directory, treated as untrusted and never executed. Bulk
   data is not committed: a repeatable script goes under
@@ -46,10 +47,9 @@ tools/stdlib-coverage.sh Sable.Core
 ```
 
 - Run from the repository root: tests find their data from there.
-- A library test module is run in two modes: default and
-  `SABLE_GENERICS=unspecialised`. `sable test` runs every test with the
-  shared check on (`SABLE_CHECK_SHARED=1`, docs/02 §2.7), so no mode of its
-  own is needed for it.
+- `sable test` runs every test with the shared check on
+  (`SABLE_CHECK_SHARED=1`, docs/02 §2.7), so a library test module is run
+  once, with no mode of its own for it.
 - After changing a file of `compiler/src/Syntax/` that is not Sable
   (`Syntax.xml`, `SyntaxKinds.txt`, `ErrorCodes.txt`), run `sable run
   tools/syntax/generate.sb`. A new kind or code is a line in
@@ -69,7 +69,7 @@ tools/stdlib-coverage.sh Sable.Core
   can touch and every test whose expected text or messages it changed (grep
   `tests/` for the old text). Selected tests alone have let red changes in.
   `tools/affected-tests.py` prints which `tests/compiler` files, library
-  modules (in the two modes), doc examples and coverage a branch's change
+  modules, doc examples and coverage a branch's change
   reaches, and `--run` runs them: start there rather than with a whole
   directory, and add what it cannot know (the old text's tests).
 - A case with `agree: interpret` builds the program natively and runs it in
@@ -110,10 +110,11 @@ tools/stdlib-coverage.sh Sable.Core
 New library code must stay usable from the library's interface
 (docs/05 §5.4): a generator, `lazy`, `comptime`, inline layout, hidden `some`
 or an attribute of its own in `lib/` makes the whole library fall back to
-source. The C# compiler's `LibrarySymbolsTests`, `LibrarySourceTests` and
-`BuildCacheTests.AWarmBuildParsesNoFileOfTheStandardLibrary` caught it;
-their successors, `tests/compiler` cases, are #691: until they land, check
-a build with `-v` parses no file of the library.
+source. `compiler/tests/Driver/LibrarySymbolsTests.sb` and
+`compiler/tests/Symbols/LibrarySourceTests.sb` (`sable test compiler/src
+compiler/tests`), `tests/compiler/cli/library-interface.sb` and the case
+`a-warm-build-parses-no-file-of-the-standard-library` of
+`tests/compiler/packages/build-cache-tests.sb` catch it.
 
 ## Platforms
 
@@ -169,8 +170,7 @@ of CI each. Several issues go to master through one pull request:
 ## CI
 
 `ci.yml` (the compiler built on every platform by the pinned release, its
-sharded `tests/compiler`, the library's tests and doc examples on it in the
-two modes on Linux, macOS and Windows (`tools/library-tests.py`,
+sharded `tests/compiler`, the library's tests and doc examples on it on Linux, macOS and Windows (`tools/library-tests.py`,
 sharded), the bootstrap, WASI, iOS, Android, the VS Code extension, the
 NumPy conformance job) runs on every push to master and every pull request.
 `coverage.yml` (the thresholds), `benchmarks.yml` (the comparison tables),

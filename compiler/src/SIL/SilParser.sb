@@ -352,11 +352,12 @@ public final class SilParser {
 
     fn error(_ message: String) -> SilParseError => SilParseError(message, current.line)
 
-    /// A count, an index, a line or a column: digits that fit an Int, as
-    /// anything else is malformed SIL rather than a number to read.
+    /// A count, an index, a line or a column: digits that fit an I32, as
+    /// the C#'s 'int' did and a line of DWARF does, as anything else is
+    /// malformed SIL rather than a number to read.
     fn count(_ what: String) throws(SilParseError) -> Int {
         let token = try expect(.Number, what)
-        guard let value = try? Int.parse(token.text, radix: 10, styles: .None) else {
+        guard let value = try? Int.parse(token.text, radix: 10, styles: .None), value <= Int(I32.max) else {
             throw SilParseError("expected \(what) but found '\(token.text)'", token.line)
         }
 
@@ -1065,6 +1066,14 @@ public final class SilParser {
                     return UnownedStorageType(payload, isUnsafe: true, optional: optional)
                 }
 
+                // An optional declared further on has no cases yet: its
+                // payload is the class its name is of (a field of a class
+                // declared before the optional of another).
+                if let optional = referent as? EnumType, optional.cases.isEmpty, optional.name.hasPrefix("Optional$"),
+                    let payload = silModule.findType(String(optional.name.dropFirst(9))) as? ClassType {
+                    return UnownedStorageType(payload, isUnsafe: true, optional: optional)
+                }
+
                 throw error("@sil_unowned(unsafe) needs a class or an optional of one")
             }
 
@@ -1454,6 +1463,12 @@ public final class SilParser {
             }
 
             case "enum" => {
+                let borrowed = accept("[")
+                if borrowed {
+                    try expect("borrowed")
+                    try expect("]")
+                }
+
                 guard let enumType = try parseType() as? EnumType else {
                     throw SilParseError("enum needs an enum type", line)
                 }
@@ -1470,7 +1485,9 @@ public final class SilParser {
                     payload = try operand(0)
                 }
 
-                return EnumInst(enumType, caseIndex, payload)
+                let made = EnumInst(enumType, caseIndex, payload)
+                made.borrowed = borrowed
+                return made
             }
 
             case "switch_enum" => {
@@ -1623,25 +1640,54 @@ public final class SilParser {
             }
 
             case "destroy_value" => {
-                let uncounted = try acceptFlag("uncounted")
+                var uncounted = false
+                var reuse = false
+                if accept("[") {
+                    if accept("reuse") {
+                        reuse = true
+                    } else {
+                        try expect("uncounted")
+                        uncounted = true
+                    }
+
+                    try expect("]")
+                }
+
                 let destroyed = DestroyValueInst(try operand(0))
                 destroyed.uncounted = uncounted
+                destroyed.reuse = reuse
                 return destroyed
             }
 
             case "destroy_addr" => {
-                let uncounted = try acceptFlag("uncounted")
+                var uncounted = false
+                var reuse = false
+                if accept("[") {
+                    if accept("reuse") {
+                        reuse = true
+                    } else {
+                        try expect("uncounted")
+                        uncounted = true
+                    }
+
+                    try expect("]")
+                }
+
                 let destroyed = DestroyAddrInst(try operand(0))
                 destroyed.uncounted = uncounted
+                destroyed.reuse = reuse
                 return destroyed
             }
 
             case "alloc_ref" => {
                 var onStack = false
                 var unassigned = false
+                var reuse = false
                 while accept("[") {
                     if accept("stack") {
                         onStack = true
+                    } else if accept("reuse") {
+                        reuse = true
                     } else {
                         try expect("unassigned")
                         unassigned = true
@@ -1657,6 +1703,7 @@ public final class SilParser {
                 let alloc = AllocRefInst(classType)
                 alloc.onStack = onStack
                 alloc.unassigned = unassigned
+                alloc.reuse = reuse
                 return alloc
             }
 

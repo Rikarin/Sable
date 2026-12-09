@@ -35,13 +35,9 @@ import Sable.Syntax
 import Sable.Text
 
 struct LspCommand {
-    static fn run(_ arguments: String[>..]) -> Int {
-        for argument in arguments {
-            if argument != "--stdio" {
-                return ToolCommands.badUsage("lsp")
-            }
-        }
-
+    /// The server, over standard input and output, which '--stdio' asks
+    /// for and is all it takes (Commands.sb).
+    static fn run() -> Int {
         // What the C# returns from leaves the process at once, its read of
         // standard input abandoned: this one's reader thread, waiting in a
         // read, would keep the process going until the input ends.
@@ -94,6 +90,9 @@ final class LanguageServer {
     /// The client takes 'workspace/diagnostic/refresh'.
     var refresh: Bool = false
 
+    /// The client takes 'workspace/semanticTokens/refresh'.
+    var refreshTokens: Bool = false
+
     /// The client shows progress the server reports.
     var progress: Bool = false
 
@@ -107,14 +106,18 @@ final class LanguageServer {
     /// The client takes completions as snippets.
     var snippets: Bool = false
 
+    /// The client asks for a code action's edit when it is chosen
+    /// ('codeAction/resolve'), so the refactorings are offered without one.
+    var resolveActions: Bool = false
+
     /// The client lets the server say which files it wants to hear about.
     var registerWatchers: Bool = false
 
     /// Whether the files nobody opened are diagnosed: 'sable.diagnostics.workspace'.
     var diagnoseClosed: Bool = true
 
-    /// The editor's 'inlayHints.enable'.
-    var inlayHints: Bool = true
+    /// The editor's 'inlayHints' settings: which kinds it shows.
+    var inlayHints: InlayHintKinds = InlayHintKinds()
 
     /// The editor's 'lints.enable'.
     var lints: Bool = true
@@ -472,12 +475,12 @@ final class LanguageServer {
         "textDocument/completion", "completionItem/resolve", "textDocument/hover", "textDocument/definition", "textDocument/declaration",
         "textDocument/typeDefinition", "textDocument/implementation", "textDocument/references", "textDocument/documentHighlight",
         "workspace/symbol", "textDocument/foldingRange", "textDocument/selectionRange", "textDocument/semanticTokens/full",
-        "textDocument/semanticTokens/range", "textDocument/codeAction", "textDocument/codeLens", "codeLens/resolve",
+        "textDocument/semanticTokens/range", "textDocument/codeAction", "codeAction/resolve", "textDocument/codeLens", "codeLens/resolve",
         "textDocument/documentLink", "workspace/executeCommand", "textDocument/prepareCallHierarchy", "callHierarchy/incomingCalls",
         "callHierarchy/outgoingCalls", "textDocument/prepareTypeHierarchy", "typeHierarchy/supertypes", "typeHierarchy/subtypes",
         "textDocument/prepareRename", "textDocument/rename", "textDocument/documentSymbol", "textDocument/signatureHelp",
         "textDocument/inlayHint", "textDocument/formatting", "textDocument/rangeFormatting", "textDocument/onTypeFormatting",
-        "textDocument/diagnostic", "workspace/diagnostic",
+        "textDocument/diagnostic", "workspace/diagnostic", "sable/target", "sable/onAutoInsert", "sable/buildOnlyDiagnosticCodes",
     ]
 
     fn dispatch(_ method: String, _ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
@@ -529,6 +532,18 @@ final class LanguageServer {
             return try semanticTokens(snapshot, parameters, none)
         }
 
+        if method == "sable/target" {
+            return targetOf(snapshot, parameters)
+        }
+
+        if method == "sable/buildOnlyDiagnosticCodes" {
+            return LanguageServer.buildOnlyDiagnosticCodes()
+        }
+
+        if method == "sable/onAutoInsert" {
+            return try onAutoInsert(snapshot, parameters)
+        }
+
         if method == "textDocument/semanticTokens/range" {
             let range: LspRange? = Lsp.get(parameters, "range") != none ? Lsp.readRange(Lsp.get(parameters, "range")) : none
             return try semanticTokens(snapshot, parameters, range)
@@ -544,6 +559,10 @@ final class LanguageServer {
 
         if method == "textDocument/documentSymbol" {
             return try documentSymbols(snapshot, parameters)
+        }
+
+        if method == "codeAction/resolve" {
+            return try resolveCodeAction(snapshot, parameters)
         }
 
         if method == "textDocument/codeAction" {
@@ -754,7 +773,12 @@ final class LanguageServer {
             member("foldingRangeProvider", boolean(true)),
             member("selectionRangeProvider", boolean(true)),
             member("semanticTokensProvider", object([member("legend", LanguageServer.semanticTokensLegend()), member("full", boolean(true)), member("range", boolean(true))])),
-            member("codeActionProvider", object([member("codeActionKinds", array([text("quickfix"), text("source.fixAll")]))])),
+            member("codeActionProvider", object([
+                member("codeActionKinds", array([
+                    text("quickfix"), text("refactor.extract"), text("refactor.inline"), text("refactor.rewrite"), text("source.organizeImports"), text("source.fixAll"),
+                ])),
+                member("resolveProvider", boolean(true)),
+            ])),
             member("codeLensProvider", object([member("resolveProvider", boolean(true))])),
             member("documentLinkProvider", object([member("resolveProvider", boolean(false))])),
             member("executeCommandProvider", object([member("commands", array([text(LanguageServer.fixAllCommand)]))])),
@@ -842,7 +866,14 @@ final class LanguageServer {
     }
 
     fn analysisOf(_ snapshot: LspSnapshot, _ key: String) throws(LspError) -> Analysis {
-        guard let analysis = readyAnalysis(snapshot, key) else {
+        var ready: Analysis? = none
+        do {
+            ready = try readyAnalysis(snapshot, key)
+        } catch {
+            throw LspError(LspError.requestFailed, "compiling \(key.isEmpty ? "the loose files" : key) failed: \(error.message)")
+        }
+
+        guard let analysis = ready else {
             throw LspError.waiting
         }
 
@@ -850,9 +881,10 @@ final class LanguageServer {
     }
 
     /// The analysis of a package in exactly a snapshot, if it is built; its
-    /// build begun if it is not under way.
-    fn readyAnalysis(_ snapshot: LspSnapshot, _ key: String) -> Analysis? {
-        guard let analysis = analyses.ready(snapshot, key, { known, key in self.startBuild(known, key) }) else {
+    /// build begun if it is not under way. A build that panicked throws its
+    /// panic, until a file it compiles changes.
+    fn readyAnalysis(_ snapshot: LspSnapshot, _ key: String) throws(PanicInfo) -> Analysis? {
+        guard let analysis = try analyses.ready(snapshot, key, { known, key in self.startBuild(known, key) }) else {
             return none
         }
 
@@ -880,7 +912,7 @@ final class LanguageServer {
             var made: Analysis? = none
             var panic: PanicInfo? = none
             do {
-                made = try Task.catchingPanic({ Analysis.build(given.snapshot, given.key, given.dependencies, given.generate, given.lints) })
+                made = try Task.catchingPanic({ Analysis.build(given.snapshot, given.key, given.dependencies, given.generate, given.lints, given.machine) })
             } catch {
                 panic = error
             }
@@ -938,7 +970,8 @@ final class LanguageServer {
             }
         }
 
-        return AnalysisInput(snapshot: snapshot, key: key, dependencies: dependencies, generate: generate, lints: project?.lints ?? LintConfiguration.`default`)
+        return AnalysisInput(snapshot: snapshot, key: key, dependencies: dependencies, generate: generate, lints: project?.lints ?? LintConfiguration.`default`,
+            machine: LspLibrary.machineOf(snapshot.layout.optionsOf(key: key)))
     }
 
     /// Held while generators run: one program at a time, as the caches of

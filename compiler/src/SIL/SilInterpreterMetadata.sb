@@ -16,6 +16,7 @@ module Compiler.SIL
 // returns an Answer, none when the builtin is another.
 
 import Sable.Collections
+import Sable.Text
 
 /// A type's metadata, as the interpreter holds it: one per type of the
 /// program, so that two are equal when they describe one type.
@@ -157,7 +158,7 @@ extension SilInterpreter {
                 let conformer = table.conformer
                 let base = table.bases[step]
                 if let found = silModule.findWitnessTable(conformer, base) {
-                    table = found
+                    table = try reached(found, conformer, base)
                 } else if let found = try witnessTableOf(conformer, base) {
                     table = found
                 } else {
@@ -479,9 +480,165 @@ extension SilInterpreter {
         return model
     }
 
+    /// A value of a type parameter's type written out, '"\(x)"', or as
+    /// '"\(x:?)"' writes it: by its type's describer, or, for a type no
+    /// describer was made for — one generic code compiled once made at run
+    /// time — as 'sable_opaque_describe' writes it (#719).
+    fn describedOpaque(_ value: AnyValue, _ type: MetadataModel, debug: Bool, _ depth: Int) throws(SilTrap) -> AnyValue {
+        let describers = debug ? silModule.debugDescribers : silModule.describers
+        if let describer = describers[type.described.type.description], let describe = silModule.find(describer.function) {
+            let arguments: AnyValue[>..] = [value, type]
+            return try call(describe, arguments, depth + 1)
+        }
+
+        if let made = try describedAsMade(value, type, debug: debug, depth) {
+            return made
+        }
+
+        throw SilTrap("a '\(type.described.name)' with no description")
+    }
+
+    /// An array, a slice or a tuple as its parts as Debug writes them; an
+    /// optional as what it holds, or 'none'; a type that is Debug by its
+    /// table's 'debugDescription', where a plain description is not
+    /// Formattable's. None for any other.
+    fn describedAsMade(_ value: AnyValue, _ type: MetadataModel, debug: Bool, _ depth: Int) throws(SilTrap) -> AnyValue? {
+        let silType = type.described.type
+        if let array = silType as? ArrayType {
+            var parts: AnyValue[>..] = []
+            if let held = value as? HeapArray {
+                parts = held.elements
+            }
+
+            return try partsDescribed(parts, parts.map({ _ in array.element }), "[", "]", depth)
+        }
+
+        if let slice = silType as? SliceType {
+            var parts: AnyValue[>..] = []
+            if let held = value as? SliceValue, let buffer = held.buffer {
+                for i in held.start..<held.start + held.count {
+                    parts.append(buffer.elements[i])
+                }
+            }
+
+            return try partsDescribed(parts, parts.map({ _ in slice.element }), "[", "]", depth)
+        }
+
+        if let tuple = silType as? TupleType, let parts = value as? AnyValue[>..] {
+            return try partsDescribed(parts, tuple.elements, "(", ")", depth)
+        }
+
+        if type.described.kind == .Optional, let optional = silType as? EnumType, let held = value as? EnumValue {
+            let present = optional.cases.firstIndex(where: { $0.name == "Some" }) ?? 0
+            if held.caseIndex != present {
+                return allocate(HeapString("none"))
+            }
+
+            // An optional '()' holds no payload: present, it is '()'.
+            guard let wrapped = optional.cases[present].payload else {
+                return allocate(HeapString("()"))
+            }
+
+            return try describedOpaque(held.payload, metadataOf(wrapped), debug: debug, depth)
+        }
+
+        if !debug && (try witnessTableOf(silType, "Sable.Core.Formattable")) != none {
+            return none
+        }
+
+        if let table = try witnessTableOf(silType, "Sable.Core.Debug"), !table.entries.isEmpty, let entry = table.entries[0].function,
+            let describe = silModule.find(entry) {
+            let arguments: AnyValue[>..] = [value, type]
+            return try call(describe, arguments, depth + 1)
+        }
+
+        // A struct as Reflect.describe writes one: 'Box<Int>(item: 1)'.
+        if let structType = silType as? StructType, let fields = value as? AnyValue[>..], fields.count == structType.fields.count {
+            let joined = TextBuilder()
+            joined.append(SilInterpreter.withoutModules(type.described.name))
+            joined.append("(")
+            for i in 0..<fields.count {
+                joined.append(i == 0 ? "" : ", ")
+                joined.append(structType.fields[i].name)
+                joined.append(": ")
+                let described = try describedOpaque(fields[i], metadataOf(structType.fields[i].type), debug: true, depth)
+                joined.append((try text(described)).value)
+                try release(SilType.string, described, depth)
+            }
+
+            joined.append(")")
+            return allocate(HeapString(joined.build()))
+        }
+
+        return none
+    }
+
+    /// A type's name as source writes it, without the modules its names are
+    /// qualified by: 'Box<Box<Int>>' for 'M.Box<M.Box<Int>>'.
+    static fn withoutModules(_ name: String) -> String {
+        var kept: Char[>..] = []
+        var run = 0
+        var inRun = false
+        for c in name {
+            if c == '.' {
+                while kept.count > run {
+                    _ = kept.removeLast()
+                }
+
+                inRun = false
+                continue
+            }
+
+            let part = c.isLetter || c.isDigit || c == '_'
+            if part && !inRun {
+                run = kept.count
+            }
+
+            inRun = part
+            kept.append(c)
+        }
+
+        return String(kept)
+    }
+
+    /// The parts, each as Debug writes it, between 'open' and 'close' and
+    /// separated by ', '.
+    fn partsDescribed(_ parts: AnyValue[>..], _ types: SilType[>..], _ open: String, _ close: String, _ depth: Int) throws(SilTrap) -> AnyValue {
+        let joined = TextBuilder()
+        joined.append(open)
+        for i in 0..<parts.count {
+            if i > 0 {
+                joined.append(", ")
+            }
+
+            let described = try describedOpaque(parts[i], metadataOf(types[i]), debug: true, depth)
+            joined.append((try text(described)).value)
+            try release(SilType.string, described, depth)
+        }
+
+        joined.append(close)
+        return allocate(HeapString(joined.build()))
+    }
+
     /// The registry: the witness table of a type's conformance to a protocol
     /// — its own, or a superclass's for a class — or none, as
     /// 'sable_witness_table' finds it in the records.
+    /// The module's table of a type, or, where nothing the program runs
+    /// reached its witnesses and they were dropped, one made from its
+    /// generic type's template: code compiled once makes such an instance
+    /// at run time, and the native registry gives it the template's (#719).
+    fn reached(_ found: SilWitnessTable, _ type: SilType, _ protocolName: String) throws(SilTrap) -> SilWitnessTable {
+        let dropped = found.entries.contains(where: { e in
+            e.function.map({ silModule.unreached.contains($0) }) ?? false
+        })
+
+        if dropped, let made = try templateInstance(type, protocolName) {
+            return made
+        }
+
+        return found
+    }
+
     fn witnessTableOf(_ type: SilType, _ protocolName: String) throws(SilTrap) -> SilWitnessTable? {
         var at: SilType? = type
         while let level = at {
@@ -490,7 +647,7 @@ extension SilInterpreter {
                     // An instance made here, at run time: its generic type's
                     // template, as its shape points the native one at.
                     if let found = table {
-                        return found
+                        return try reached(found, level, protocolName)
                     }
 
                     return try templateInstance(level, protocolName)
@@ -508,7 +665,7 @@ extension SilInterpreter {
         }
 
         if let found = silModule.findWitnessTable(type, protocolName) {
-            return found
+            return try reached(found, type, protocolName)
         }
 
         return try templateInstance(type, protocolName)
@@ -868,14 +1025,7 @@ extension SilInterpreter {
             // Written out by its type's describer, or its debug describer for
             // '"\(x:?)"'.
             case "generic_describe", "generic_debug_describe" => {
-                let type = operands[1]! as! MetadataModel
-                let describers = name == "generic_describe" ? silModule.describers : silModule.debugDescribers
-                guard let describer = describers[type.described.type.description], let describe = silModule.find(describer.function) else {
-                    throw SilTrap("a '\(type.described.name)' with no description")
-                }
-
-                let arguments: AnyValue[>..] = [operands[0], type]
-                return Answer(try call(describe, arguments, depth + 1))
+                return Answer(try describedOpaque(operands[0], operands[1]! as! MetadataModel, debug: name == "generic_debug_describe", depth))
             }
 
             // An error of one, boxed as 'any Error' by its type's eraser; the
@@ -1065,7 +1215,7 @@ extension SilInterpreter {
             let table = operands[0]! as! SilWitnessTable
             let index = SilInterpreter.parseInteger(name.slice(from: "witness_base:".count, to: name.count))!
             if let found = silModule.findWitnessTable(table.conformer, table.bases[index]) {
-                return Answer(found)
+                return Answer(try reached(found, table.conformer, table.bases[index]))
             }
 
             return Answer(SilInterpreter.boxed(try witnessTableOf(table.conformer, table.bases[index])))
@@ -1118,7 +1268,7 @@ extension SilInterpreter {
             let type = (operands[0]! as! MetadataModel).described.type
             let protocolName = name.slice(from: "witness_table_known:".count, to: name.count)
             if let found = silModule.findWitnessTable(type, protocolName) {
-                return Answer(found)
+                return Answer(try reached(found, type, protocolName))
             }
 
             return Answer(SilInterpreter.boxed(try witnessTableOf(type, protocolName)))

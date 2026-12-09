@@ -431,7 +431,7 @@ module.exports = grammar({
     closure_expression: ($) =>
       seq(
         "{",
-        optional(seq(optional($.capture_list), optional(choice($.closure_parameters, commaSep1($.identifier))), optional($.throws_clause), optional(seq("->", $._type)), "in")),
+        optional(seq(optional($.capture_list), optional(choice($.closure_parameters, commaSep1($.identifier))), optional("async"), optional($.throws_clause), optional(seq("->", $._type)), "in")),
         repeat(choice($._statement, $._declaration)),
         "}",
       ),
@@ -447,7 +447,10 @@ module.exports = grammar({
         seq(optional($.capture_list), field("signature", $.closure_signature), "=>", field("body", choice($.block, $._expression))),
       ),
     closure_signature: ($) =>
-      choice(seq("(", commaSep($.closure_parameter), ")", optional(seq("->", field("result", $._type)))), field("name", $.identifier)),
+      choice(
+        seq("(", commaSep($.closure_parameter), ")", optional("async"), optional($.throws_clause), optional(seq("->", field("result", $._type)))),
+        field("name", $.identifier),
+      ),
 
     // '$0', '$1': a brace closure's parameters by position.
     shorthand_parameter: (_) => /\$[0-9]+/,

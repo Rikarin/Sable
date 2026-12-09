@@ -47,7 +47,52 @@ extension Binder {
             return BoundDiscard(node, core.void, dropped)
         }
 
-        let spine = Binder.spine(syntax.left)
+        if let places = TupleExpressionSyntax.cast(Binder.unparenthesised(syntax.left).node) {
+            return bindTupleAssignment(syntax, places)
+        }
+
+        let target = bindStorePlace(syntax.left, isPlain)
+
+        // 'a.next?.v = 9', 'a?.inner.x -= 1', 'xs?[i] *= 2': stored when
+        // the chain has a value, and nothing is when it does not; the value
+        // is the place's own type, not the chain's optional one.
+        let chainRoot = Binder.chainRoot(target, core.optional)
+        let stored = Binder.storedType(target, core.optional)
+        let value = bindExpression(syntax.right, expectedType: stored)
+
+        if !checkStore(target, syntax.left, none) {
+            return BoundError(node, [target, value])
+        }
+
+        if !isPlain {
+            // A compound assignment is the binary operator then the store.
+            // The operator's result need not be the target's type: 'x ??= 5'
+            // on an Int? computes 'x ?? 5', an Int, which is stored as an Int?.
+            if let kind = Binder.compoundOperatorKind(syntax.operatorToken.kind) {
+                // Through a chain, the operator reads the place the chain
+                // reaches, once it has; lowering stands the place in for
+                // 'reached' there.
+                if chainRoot != none {
+                    let reached = BoundConversion(syntax.left.node, stored, target, .Explicit)
+                    let combined = bindBinaryOperator(node, kind, reached, value, syntax.operatorToken)
+                    return BoundAssignment(node, target, convert(combined, stored, node), chainedRead: reached)
+                }
+
+                let combined = bindBinaryOperator(node, kind, target, value, syntax.operatorToken)
+                return BoundAssignment(node, target, convert(combined, target.type, node))
+            }
+        }
+
+        let converted = convert(value, stored, syntax.right.node)
+        checkStoredReference(target, converted, syntax.right.node)
+        return BoundAssignment(node, target, converted)
+    }
+
+    /// The place the left side of an assignment names, bound as a place to
+    /// store to: what a test narrowed is let go, and a reference is stored
+    /// through.
+    fn bindStorePlace(_ left: ExpressionSyntax, _ isPlain: Bool) -> BoundExpression {
+        let spine = Binder.spine(left)
         Binder.addAll(&assignedSpine, spine)
         let outerTarget = storeTarget
         storeTarget = none
@@ -58,7 +103,7 @@ extension Binder {
             }
         }
 
-        var target = bindExpression(syntax.left)
+        var target = bindExpression(left)
         storeTarget = outerTarget
         Binder.removeAll(&assignedSpine, spine)
 
@@ -67,11 +112,11 @@ extension Binder {
         // fine. What a test narrowed applies to reads, not to the slot.
         if isPlain {
             if let local = target as? BoundLocalAccess, local.isNarrowed {
-                target = BoundLocalAccess(syntax.left.node, local.local)
-                record(syntax.left.node, target)
+                target = BoundLocalAccess(left.node, local.local)
+                record(left.node, target)
             } else if let parameter = target as? BoundParameterAccess, parameter.isNarrowed {
-                target = BoundParameterAccess(syntax.left.node, parameter.parameter)
-                record(syntax.left.node, target)
+                target = BoundParameterAccess(left.node, parameter.parameter)
+                record(left.node, target)
             }
         }
 
@@ -79,49 +124,58 @@ extension Binder {
         // the reference, to what it refers to. A 'var' that holds a reference
         // is given another reference instead ('r = &other').
         if let referenced = target.type as? ReferenceTypeSymbol, referenced.relativeWidth == none, Binder.isReferenceStore(target) {
-            target = BoundConversion(syntax.left.node, referenced.referencedType, target, .Dereference)
-            record(syntax.left.node, target)
+            target = BoundConversion(left.node, referenced.referencedType, target, .Dereference)
+            record(left.node, target)
         }
 
-        // 'a.next?.v = 9' stores a 'v' when there is a next, and nothing
-        // when there is not: the value is the field's own type, not the
-        // chain's optional one.
-        var stored = target.type
-        var throughChain = false
-        if let chainTarget = target as? BoundFieldAccess, let chainReceiver = chainTarget.receiver, chainReceiver.type is OptionalTypeSymbol {
-            if let member = MemberAccessExpressionSyntax.cast(syntax.left.node), member.operatorToken.kind == SableKind.QuestionDotToken.raw {
-                throughChain = true
-            }
+        return target
+    }
+
+    /// The type a place is given: through an optional chain, the type of
+    /// the place the chain reaches, once it has a value.
+    static fn storedType(_ target: BoundExpression, _ optional: NamedTypeSymbol) -> TypeSymbol {
+        if Binder.chainRoot(target, optional) != none {
+            return Binder.chainedPlaceType(target, optional)
         }
 
-        if throughChain, let chained = target as? BoundFieldAccess, !chained.flattensChain, let reached = target.type as? OptionalTypeSymbol {
-            stored = reached.underlyingType
-        }
+        return target.type
+    }
 
-        let value = bindExpression(syntax.right, expectedType: stored)
-
-        if throughChain && !isPlain {
-            error(.ERR_NotAssignable, syntax.operatorToken.span, "'\(syntax.operatorToken.text)' through '?.' is not supported; unwrap with 'if let' first")
-            return BoundError(node, [target, value])
-        }
-
+    /// Reports a place that cannot be stored to, and ends what a test
+    /// established about a binding stored to. False for a subscript with no
+    /// 'set', which there is no store to bind. 'element' says which one of a
+    /// tuple of places it is.
+    fn checkStore(_ target: BoundExpression, _ left: ExpressionSyntax, _ element: String?) -> Bool {
         // 'text[^1] = c': a subscript with no 'set' only reads.
         if let readOnlyTarget = target as? BoundIndexAccess, let readOnly = readOnlyTarget.subscriptFunction, !readOnly.hasSetter {
-            error(.ERR_NotAssignable, syntax.left.node.span, "'\(Binder.signature(readOnly))' of '\(readOnlyTarget.receiver.type.toDisplayString())' only reads: it has no 'set' to store through")
-            return BoundError(node, [target, value])
+            error(.ERR_NotAssignable, left.node.span, "'\(Binder.signature(readOnly))' of '\(readOnlyTarget.receiver.type.toDisplayString())' only reads: it has no 'set' to store through")
+            return false
         }
 
-        if !target.hasError && !Binder.isAssignableThroughChain(target) && !initialisesLetField(target) {
-            if let reading = Binder.throughReadingReference(target) {
-                error(.ERR_NotAssignable, syntax.left.node.span, "\(reading) only reads: a reference writes where it is '&' of a place that may be written, or what a 'mutating' member returns")
+        var assignable = target.isAssignable
+        if let root = Binder.chainRoot(target, core.optional) {
+            assignable = Binder.isWritableThroughChain(target, root, core.optional)
+        }
+
+        if !target.hasError && !assignable && !initialisesLetField(target) {
+            if let later = target as? BoundLocalAccess, later.local.isAssignedLater {
+                // Once on each path, in its own body: definite assignment
+                // reports a second, and a compound one, which reads it first.
+                if later.local.containingSymbol !== containingSymbol {
+                    error(.ERR_NotAssignable, left.node.span, "'\(later.local.name)' is a 'let': it is given its value in its own body, not from a closure or local function, which may run more than once")
+                }
+            } else if let reading = Binder.throughReadingReference(target) {
+                error(.ERR_NotAssignable, left.node.span, "\(reading) only reads: a reference writes where it is '&' of a place that may be written, or what a 'mutating' member returns")
+            } else if let named = element {
+                error(.ERR_NotAssignable, left.node.span, "'\(named)' cannot be assigned: each element of a tuple on the left of '=' must be a mutable binding or '_'")
             } else {
-                error(.ERR_NotAssignable, syntax.left.node.span, "the left side of an assignment must be a mutable binding")
+                error(.ERR_NotAssignable, left.node.span, "the left side of an assignment must be a mutable binding")
             }
         }
 
         // 'private(set) var count': readable here, but not writable.
         if let setField = target as? BoundFieldAccess, let setter = setField.field.setterAccessibility, !isAccessible(setField.field, setter) {
-            error(.ERR_NotAssignable, syntax.left.node.span, "'\(setField.field.name)' can be read here but not written: its setter is \(Binder.accessibilityWord(setter))")
+            error(.ERR_NotAssignable, left.node.span, "'\(setField.field.name)' can be read here but not written: its setter is \(Binder.accessibilityWord(setter))")
         }
 
         // Whatever a test established about this binding, the write ends it.
@@ -147,24 +201,138 @@ extension Binder {
             }
         }
 
-        if !isPlain {
-            // A compound assignment is the binary operator then the store.
-            // The operator's result need not be the target's type: 'x ??= 5'
-            // on an Int? computes 'x ?? 5', an Int, which is stored as an Int?.
-            if let kind = Binder.compoundOperatorKind(syntax.operatorToken.kind) {
-                let combined = bindBinaryOperator(node, kind, target, value, syntax.operatorToken)
-                return BoundAssignment(node, target, convert(combined, target.type, node))
+        return true
+    }
+
+    /// A 'var' that writes through what it holds is given only references that write.
+    fn checkStoredReference(_ target: BoundExpression, _ converted: BoundExpression, _ right: SyntaxNode) {
+        if let writerAccess = target as? BoundLocalAccess, writerAccess.local.isWritableReference, !converted.hasError, !BoundExpression.isWritableReference(converted) {
+            error(.ERR_NotAssignable, right.span, "'\(writerAccess.local.name)' writes through the reference it holds, so it is given only one that writes: '&' of a place that may be written, or what a 'mutating' member returns")
+        }
+    }
+
+    /// '(a, b) = f()', '(a, _) = f()', '((a, b), c) = g()': the right side
+    /// is evaluated whole, then taken apart into each place, left to right
+    /// (spec/SYNTAX.md §13). It is bound as 'match f() { case (let $0,
+    /// let $1) => { a = $0; b = $1 } }', so each store is an assignment of
+    /// its own, for definite assignment and every check a store has.
+    fn bindTupleAssignment(_ syntax: AssignmentExpressionSyntax, _ places: TupleExpressionSyntax) -> BoundExpression {
+        let node = syntax.node
+        var targets: (place: SyntaxNode, target: BoundExpression)[>..] = []
+        var discards = false
+        let wanted = bindTuplePlaces(places, &targets, &discards)
+
+        // What the places hold is what the right side is read as: '(x, y)
+        // = (1, 2)' with 'x: U8' makes a U8. A '_' says nothing of its
+        // element, so it is passed on only to a tuple written out.
+        var expected: TypeSymbol? = wanted
+        if discards && TupleExpressionSyntax.cast(Binder.unparenthesised(syntax.right).node) == none {
+            expected = none
+        }
+
+        let value = asValue(bindExpression(syntax.right, expectedType: expected))
+        var children: BoundExpression[>..] = []
+        for each in targets {
+            children.append(each.target)
+        }
+
+        children.append(value)
+
+        if syntax.operatorToken.kind != SableKind.EqualsToken.raw {
+            error(.ERR_NotAssignable, syntax.operatorToken.span, "'\(syntax.operatorToken.text)' cannot take a tuple apart: only '=' assigns to a tuple of places")
+            return BoundError(node, children)
+        }
+
+        var stores: BoundStatement[>..] = []
+        var failed = false
+        let pattern = tuplePlacePattern(syntax.left, value.type, targets, &stores, &failed)
+        if failed || value.hasError {
+            return BoundError(node, children)
+        }
+
+        let arm = BoundMatchArm(node, [pattern], none, BoundBlock(node, [], stores))
+        return BoundMatch(node, core.void, value, [arm])
+    }
+
+    /// Binds the places of a tuple on the left of '=', left to right, and
+    /// gives the tuple type they make: an element that is '_' or does not
+    /// bind is an error type in it.
+    fn bindTuplePlaces(_ places: TupleExpressionSyntax, _ targets: inout (place: SyntaxNode, target: BoundExpression)[>..], _ discards: inout Bool) -> TypeSymbol {
+        var types: TypeSymbol[>..] = []
+        var names: String?[>..] = []
+        for element in places.elements {
+            let written = Binder.unparenthesised(element.expression)
+            names.append(element.nameToken.map { $0.text })
+            if DiscardExpressionSyntax.cast(written.node) != none {
+                discards = true
+                types.append(ErrorTypeSymbol.instance)
+            } else if let nested = TupleExpressionSyntax.cast(written.node) {
+                types.append(bindTuplePlaces(nested, &targets, &discards))
+            } else {
+                let target = bindStorePlace(element.expression, true)
+                targets.append((place: element.expression.node, target: target))
+                types.append(Binder.storedType(target, core.optional))
             }
         }
 
-        let converted = convert(value, stored, syntax.right.node)
+        return TupleTypeSymbol(types, names)
+    }
 
-        // A 'var' that writes through what it holds is given only references that write.
-        if let writerAccess = target as? BoundLocalAccess, writerAccess.local.isWritableReference, !converted.hasError, !BoundExpression.isWritableReference(converted) {
-            error(.ERR_NotAssignable, syntax.right.node.span, "'\(writerAccess.local.name)' writes through the reference it holds, so it is given only one that writes: '&' of a place that may be written, or what a 'mutating' member returns")
+    /// The pattern that takes a value of 'type' apart as a tuple of places
+    /// does, each place given a store from the local its element is bound
+    /// to. 'failed' is set where the value is not a tuple of that shape, or
+    /// a place cannot be stored to.
+    fn tuplePlacePattern(_ written: ExpressionSyntax, _ type: TypeSymbol, _ targets: (place: SyntaxNode, target: BoundExpression)[>..], _ stores: inout BoundStatement[>..], _ failed: inout Bool) -> BoundPattern {
+        let place = Binder.unparenthesised(written)
+        let node = place.node
+        if DiscardExpressionSyntax.cast(node) != none {
+            return BoundWildcardPattern(node, type)
         }
 
-        return BoundAssignment(node, target, converted)
+        if let tuple = TupleExpressionSyntax.cast(node) {
+            let elements = tuple.elements.toArray()
+            guard let tupleType = Binder.expand(type) as? TupleTypeSymbol else {
+                if !type.isError {
+                    error(.ERR_TypeMismatch, node.span, "the value is of type '\(type.toDisplayString())', not a tuple of \(elements.count) to take apart")
+                }
+
+                failed = true
+                return BoundErrorPattern(node)
+            }
+
+            if tupleType.elementTypes.count != elements.count {
+                error(.ERR_TypeMismatch, node.span, "the value is a tuple of \(tupleType.elementTypes.count), but \(elements.count) places take it apart")
+                failed = true
+                return BoundErrorPattern(node)
+            }
+
+            var patterns: BoundPattern[>..] = []
+            for (i, element) in elements.enumerated() {
+                patterns.append(tuplePlacePattern(element.expression, tupleType.elementTypes[i], targets, &stores, &failed))
+            }
+
+            return BoundTuplePattern(node, type, patterns)
+        }
+
+        guard let at = targets.firstIndex(where: { $0.place == written.node }) else {
+            failed = true
+            return BoundErrorPattern(node)
+        }
+
+        let target = targets[at].target
+        if !checkStore(target, written, written.node.text.trimmed()) {
+            failed = true
+            return BoundErrorPattern(node)
+        }
+
+        let local = LocalSymbol("$\(at)", containingSymbol, none, false)
+        local.typeResolver = { type }
+        let stored = Binder.storedType(target, core.optional)
+        let converted = convert(BoundLocalAccess(node, local), stored, node)
+        checkStoredReference(target, converted, node)
+        failed = failed || converted.hasError || target.hasError
+        stores.append(BoundExpressionStatement(node, BoundAssignment(node, target, converted)))
+        return BoundBindingPattern(node, type, local)
     }
 
     /// What stores through a reference rather than to it: a call's result,
@@ -174,8 +342,9 @@ extension Binder {
             return true
         }
 
+        // A 'let' declared with no value is given its reference.
         if let local = target as? BoundLocalAccess {
-            return !local.local.isMutable
+            return !local.local.isMutable && !local.local.isAssignedLater
         }
 
         if let parameter = target as? BoundParameterAccess {
@@ -238,19 +407,115 @@ extension Binder {
         return none
     }
 
-    /// Assignable as a place is, or (reached through '?.') a mutable field
-    /// of an object, which is written where it is, or of a value in a place
-    /// the optional can be written back to.
-    static fn isAssignableThroughChain(_ target: BoundExpression) -> Bool {
-        if target.isAssignable {
-            return true
+    /// The receiver of 'x?[i]' when an index is reached through a chain:
+    /// the optional 'x', which the binder unwraps to index it. So too the
+    /// 'c?.items' of 'c?.items[i]', whose '[...]' goes on the chain the '?.'
+    /// began, as a '.' after it does.
+    public static fn chainedIndexReceiver(_ index: BoundIndexAccess, _ optional: NamedTypeSymbol) -> BoundExpression? {
+        guard let unwrapped = index.receiver as? BoundConversion, unwrapped.conversionKind == .Explicit, unwrapped.operand.type is OptionalTypeSymbol,
+            let written = ElementAccessExpressionSyntax.cast(index.syntax) else {
+            return none
         }
 
-        guard let access = target as? BoundFieldAccess, access.field.isMutable, !access.field.isStatic, let receiver = access.receiver, let optional = receiver.type as? OptionalTypeSymbol else {
-            return false
+        if written.questionToken == none && !Binder.continuesChain(written.expression, unwrapped.operand, optional) {
+            return none
         }
 
-        return (!access.field.isComputed || access.field.hasSetter) && (optional.underlyingType.isReferenceType || receiver.isAssignable)
+        return unwrapped.operand
+    }
+
+    /// The optional a place is reached from through '?.' or '?[...]', the
+    /// first of its chain: 'x' of 'x?.a.b', of 'x?[i]' and of 'x?.a?.b'.
+    /// None for a place reached through no chain.
+    public static fn chainRoot(_ place: BoundExpression, _ optional: NamedTypeSymbol) -> BoundExpression? {
+        var at = place
+        var found: BoundExpression? = none
+        while true {
+            if let wrap = at as? BoundConversion, wrap.conversionKind == .OptionalWrap, let index = wrap.operand as? BoundIndexAccess, let receiver = Binder.chainedIndexReceiver(index, optional) {
+                found = receiver
+                at = receiver
+                continue
+            }
+
+            if let index = at as? BoundIndexAccess {
+                if let receiver = Binder.chainedIndexReceiver(index, optional) {
+                    found = receiver
+                    at = receiver
+                } else {
+                    at = index.receiver
+                }
+
+                continue
+            }
+
+            if let field = at as? BoundFieldAccess, !field.field.isStatic, let receiver = field.receiver {
+                // An optional's own members are reached with '.', not through it.
+                let own = (field.field.containingSymbol as? NamedTypeSymbol)?.originalDefinition === optional
+                if receiver.type is OptionalTypeSymbol && !own {
+                    found = receiver
+                }
+
+                at = receiver
+                continue
+            }
+
+            return found
+        }
+    }
+
+    /// What a place reached through a chain holds once the chain has a
+    /// value: 'Int' of 'x?.count', whose chain makes it 'Int?'; an optional
+    /// field's own type where the chain flattens into it.
+    static fn chainedPlaceType(_ place: BoundExpression, _ optional: NamedTypeSymbol) -> TypeSymbol {
+        if let wrap = place as? BoundConversion, wrap.conversionKind == .OptionalWrap, let index = wrap.operand as? BoundIndexAccess, Binder.chainedIndexReceiver(index, optional) != none {
+            return index.type
+        }
+
+        if let field = place as? BoundFieldAccess, let receiver = field.receiver, receiver.type is OptionalTypeSymbol, !field.flattensChain,
+            (field.field.containingSymbol as? NamedTypeSymbol)?.originalDefinition !== optional, let reached = field.type as? OptionalTypeSymbol {
+            return reached.underlyingType
+        }
+
+        return place.type
+    }
+
+    /// Whether a place reached through a chain from 'root' can be written,
+    /// once the chain has a value: each link a field or an element that can
+    /// be, of an object, which is written where it is, or of a value in a
+    /// place that can be written back — at the root, the optional itself.
+    static fn isWritableThroughChain(_ place: BoundExpression, _ root: BoundExpression, _ optional: NamedTypeSymbol) -> Bool {
+        if place === root {
+            return root.isAssignable
+        }
+
+        if let wrap = place as? BoundConversion, wrap.conversionKind == .OptionalWrap || wrap.conversionKind == .Explicit {
+            return Binder.isWritableThroughChain(wrap.operand, root, optional)
+        }
+
+        var receiver: BoundExpression
+        if let index = place as? BoundIndexAccess {
+            if let function = index.subscriptFunction, !function.hasSetter {
+                return false
+            }
+
+            receiver = index.receiver
+        } else if let field = place as? BoundFieldAccess, let fieldReceiver = field.receiver {
+            if !field.field.isMutable || field.field.isStatic || field.field.isComputed && !field.field.hasSetter {
+                return false
+            }
+
+            receiver = fieldReceiver
+        } else {
+            return place.isAssignable
+        }
+
+        // What the link is of, once the chain has a value.
+        var holder = receiver.type
+        if let chained = holder as? OptionalTypeSymbol {
+            holder = chained.underlyingType
+        }
+
+        return holder.isReferenceType || Binder.isWritableThroughChain(receiver, root, optional)
     }
 
     static fn compoundOperatorKind(_ kind: U16) -> BinaryOperatorKind? {
@@ -1382,7 +1647,8 @@ extension Binder {
     }
 
     /// '==' and '!=' on what has no comparison of its own but is made of
-    /// parts that do: two tuples, element by element; two arrays, as long as
+    /// parts that do: two tuples, element by element ('()', the empty one,
+    /// is always equal to itself); two arrays, as long as
     /// each other and equal element by element; and two optionals (or an
     /// optional and a value) of a type whose '==' is not built in, by what
     /// they hold. None when none applies.
@@ -1395,7 +1661,9 @@ extension Binder {
         }
 
         var compared: TypeSymbol
-        if left.type is TupleTypeSymbol && right.type is TupleTypeSymbol {
+        if left.type.equals(core.void) && right.type.equals(core.void) {
+            compared = core.void
+        } else if left.type is TupleTypeSymbol && right.type is TupleTypeSymbol {
             // Tuples of different types do not compare: '==' is not defined
             // for them, as for any two different types.
             if !conversions.hasImplicitConversion(right.type, left.type, sourceIsLiteral: Binder.isLiteral(right)) {
@@ -1441,7 +1709,9 @@ extension Binder {
         let rightAccess = BoundLocalAccess(syntax, rightPart)
 
         var equal: BoundExpression
-        if let tuple = compared as? TupleTypeSymbol {
+        if compared.equals(core.void) {
+            equal = BoundLiteral(syntax, core.bool, LiteralValue.Token(SyntaxValue.Boolean(true)))
+        } else if let tuple = compared as? TupleTypeSymbol {
             var all: BoundExpression? = none
             for i in 0..<tuple.elementTypes.count {
                 let element = bindBinaryOperator(syntax, .Equal, BoundTupleElementAccess(syntax, tuple.elementTypes[i], leftAccess, i), BoundTupleElementAccess(syntax, tuple.elementTypes[i], rightAccess, i), operatorToken, symbolOverride: "==")

@@ -24,6 +24,13 @@ public final class ArrayChunk<Element: Sendable> {
         self.array = array
     }
 
+    init(_ array: RawPtr<Element>, _ first: Int, _ length: Int, _ step: Int) {
+        self.array = array
+        self.first = first
+        self.length = length
+        self.step = step
+    }
+
     /// Where the chunk starts in the array.
     public var startIndex: Int => first
 
@@ -48,13 +55,13 @@ public final class ArrayChunk<Element: Sendable> {
         get {
             check(index)
             unsafe {
-                return array.load(at: first + index * step)
+                return array.load(at: first &+ index &* step)
             }
         }
         set {
             check(index)
             unsafe {
-                array.store(newValue, at: first + index * step)
+                array.store(newValue, at: first &+ index &* step)
             }
         }
     }
@@ -85,8 +92,8 @@ public final class ArrayChunk<Element: Sendable> {
         check(j)
         if i != j {
             unsafe {
-                let a = first + i * step
-                let b = first + j * step
+                let a = first &+ i &* step
+                let b = first &+ j &* step
                 let held = array.move(at: a)
                 array.initialize(to: array.move(at: b), at: a)
                 array.initialize(to: held, at: b)
@@ -94,8 +101,90 @@ public final class ArrayChunk<Element: Sendable> {
         }
     }
 
+    /// Runs `left` with the chunk's first `index` elements and `right` with
+    /// the rest, at once as workers are free to: Rust's `split_at_mut` and
+    /// `rayon::join`, for a recursive build whose split is known only once
+    /// a step of it has run. Either may split its half again. Nothing is
+    /// copied; the chunk is empty until both have returned, and a half is of
+    /// use until its closure returns. If one throws, its error is thrown
+    /// once the other has ended, as `parallelInvoke`'s.
+    ///
+    /// ```sable
+    /// // Each element made its depth in a halving of uneven halves.
+    /// fn depths(_ chunk: ArrayChunk<Int>, _ depth: Int) {
+    ///     if chunk.count < 2 {
+    ///         chunk.modifyEach { $0 = depth }
+    ///         return
+    ///     }
+    ///
+    ///     _ = chunk.parallelSplit(at: chunk.count / 3 + 1, { depths($0, depth + 1) }, { depths($0, depth + 1) })
+    /// }
+    ///
+    /// var xs = [0, 0, 0, 0, 0]
+    /// _ = xs.parallelSplit(at: 2, { depths($0, 1) }, { depths($0, 1) })
+    /// assert(xs == [2, 2, 3, 3, 2])
+    /// ```
+    public fn parallelSplit<A: Sendable, B: Sendable, E: Error>(at index: Int, _ left: @Sendable (ArrayChunk<Element>) throws(E) -> A, _ right: @Sendable (ArrayChunk<Element>) throws(E) -> B) throws(E) -> (A, B) {
+        precondition(index >= 0 && index <= length, "a split at \(index) of a chunk of \(length)")
+        let array = self.array
+        let low = first
+        let high = first + index * step
+        let rest = length - index
+        let step = self.step
+        let held = length
+        length = 0
+        defer {
+            length = held
+        }
+
+        return try parallelInvoke({ () throws(E) -> A in
+            return try ArrayChunk.lend(ArrayChunk<Element>(array, low, index, step), left)
+        }, { () throws(E) -> B in
+            return try ArrayChunk.lend(ArrayChunk<Element>(array, high, rest, step), right)
+        })
+    }
+
+    // The body run with the chunk, which is empty after.
+    static fn lend<R, E: Error>(_ chunk: ArrayChunk<Element>, _ body: (ArrayChunk<Element>) throws(E) -> R) throws(E) -> R {
+        defer {
+            chunk.end()
+        }
+
+        return try body(chunk)
+    }
+
+    // Whether an element of the array is in both pieces: a run or a column
+    // of each.
+    static fn overlap(_ x: (first: Int, count: Int, step: Int), _ y: (first: Int, count: Int, step: Int)) -> Bool {
+        if x.count == 0 || y.count == 0 {
+            return false
+        }
+
+        let xEnd = x.first + (x.count - 1) * x.step
+        let yEnd = y.first + (y.count - 1) * y.step
+        if xEnd < y.first || yEnd < x.first {
+            return false
+        }
+
+        if x.step == 1 && y.step == 1 {
+            return true
+        }
+
+        var k = 0
+        while k < x.count {
+            let at = x.first + k * x.step
+            if at >= y.first && at <= yEnd && (at - y.first) % y.step == 0 {
+                return true
+            }
+
+            k += 1
+        }
+
+        return false
+    }
+
     fn check(_ index: Int) {
-        precondition(index >= 0 && index < length, "index \(index) is out of range for a chunk of \(length)")
+        precondition(index: index, inBounds: length)
     }
 
     // The piece of the layout that starts at `piece`, and goes on to `after`;
@@ -184,4 +273,69 @@ fn shareElements<Element>(_ start: RawPtr<Element>, _ count: Int) {
 
         i += 1
     }
+}
+
+/// As a chunk's `parallelSplit(at:)`, of two chunks at once, each split at
+/// its own place: a build that writes uneven, disjoint ranges of two arrays
+/// — the order of its items at `i`, the slots of its nodes at `j` — from
+/// two tasks, without copying. Either may split its halves again.
+///
+/// The chunks may be of one array only where no half of one overlaps the
+/// other's half in the other task: with `SABLE_CHECK_SHARED` set, as `sable
+/// test` sets it, halves that do stop the program.
+///
+/// ```sable
+/// // A value written in its half of each array, uneven halves.
+/// var order = [0, 0, 0, 0, 0]
+/// var slots = [0, 0, 0]
+/// _ = parallelSplit(&order, at: 4, &slots, at: 1, { o, s in
+///     o.modifyEach { $0 = 1 }
+///     s.modifyEach { $0 = 1 }
+/// }, { o, s in
+///     o.modifyEach { $0 = 2 }
+///     s.modifyEach { $0 = 2 }
+/// })
+/// assert(order == [1, 1, 1, 1, 2] && slots == [1, 2, 2])
+/// ```
+public fn parallelSplit<A: Sendable, B: Sendable, L: Sendable, R: Sendable, E: Error>(_ a: ArrayChunk<A>, at i: Int, _ b: ArrayChunk<B>, at j: Int, _ left: @Sendable (ArrayChunk<A>, ArrayChunk<B>) throws(E) -> L, _ right: @Sendable (ArrayChunk<A>, ArrayChunk<B>) throws(E) -> R) throws(E) -> (L, R) {
+    precondition(i >= 0 && i <= a.length, "a split at \(i) of a chunk of \(a.length)")
+    precondition(j >= 0 && j <= b.length, "a split at \(j) of a chunk of \(b.length)")
+    let pa = a.array
+    let pb = b.array
+    let lowA = (first: a.first, count: i, step: a.step)
+    let highA = (first: a.first + i * a.step, count: a.length - i, step: a.step)
+    let lowB = (first: b.first, count: j, step: b.step)
+    let highB = (first: b.first + j * b.step, count: b.length - j, step: b.step)
+    if pa.address == pb.address && Runtime.environment(name: "SABLE_CHECK_SHARED") != none {
+        precondition(!ArrayChunk<A>.overlap(lowA, highB) && !ArrayChunk<A>.overlap(highA, lowB), "the halves overlap: two threads would write the same elements")
+    }
+
+    let heldA = a.length
+    let heldB = b.length
+    a.length = 0
+    b.length = 0
+    defer {
+        a.length = heldA
+        b.length = heldB
+    }
+
+    return try parallelInvoke({ () throws(E) -> L in
+        let x = ArrayChunk<A>(pa, lowA.first, lowA.count, lowA.step)
+        let y = ArrayChunk<B>(pb, lowB.first, lowB.count, lowB.step)
+        defer {
+            x.end()
+            y.end()
+        }
+
+        return try left(x, y)
+    }, { () throws(E) -> R in
+        let x = ArrayChunk<A>(pa, highA.first, highA.count, highA.step)
+        let y = ArrayChunk<B>(pb, highB.first, highB.count, highB.step)
+        defer {
+            x.end()
+            y.end()
+        }
+
+        return try right(x, y)
+    })
 }

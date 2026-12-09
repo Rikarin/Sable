@@ -1,12 +1,15 @@
 // @ts-check
-// The language client: `sable lsp` over stdio, and a status bar item that
-// says how it is doing.
+// The language client: `sable lsp` over stdio. How it is doing is shown by
+// status.js.
 "use strict";
 
 const vscode = require("vscode");
 const { LanguageClient, TransportKind, State } = require("vscode-languageclient/node");
 const sable = require("./sable");
 const freshness = require("./freshness");
+const targets = require("./targets");
+const build = require("./build");
+const status = require("./status");
 
 /** @type {LanguageClient | undefined} */
 let client;
@@ -14,14 +17,11 @@ let client;
 /** The check, after the server started, that its sable is not older than the workspace's compiler sources. */
 let checked = Promise.resolve();
 
-/** @type {vscode.StatusBarItem | undefined} */
-let status;
-
 /** @param {vscode.ExtensionContext} context */
 async function start(context) {
-  status ??= createStatus(context);
+  status.register(context);
   if (!vscode.workspace.getConfiguration("sable").get("server.enable", true)) {
-    showStatus("$(circle-slash) Sable", "The language server is off ('sable.server.enable')", undefined);
+    status.set("off", "The language server is off ('sable.server.enable')");
     return;
   }
 
@@ -38,7 +38,7 @@ async function start(context) {
       ],
       // What the server starts with; a change is sent as the "sable"
       // section of workspace/didChangeConfiguration, which it reads the same.
-      initializationOptions: serverSettings(),
+      initializationOptions: serverSettings(context),
       synchronize: {
         // Sources, and what decides how they are compiled: a manifest
         // (package.sb, or sable.toml) or the lock file changing makes the
@@ -56,13 +56,20 @@ async function start(context) {
   client.onDidChangeState(({ newState }) => {
     switch (newState) {
       case State.Starting:
-        showStatus("$(sync~spin) Sable", "The language server is starting", "sable.showOutput");
+        status.set("starting", "The language server is starting");
         break;
       case State.Running:
-        showStatus("$(check) Sable", `The language server is running: ${command} lsp`, "sable.showOutput");
+        status.set("running", `The language server is running: ${command} lsp`);
+        // The client is not running yet as the state changes.
+        setImmediate(() => {
+          targets.show();
+          if (client) {
+            build.learn(client);
+          }
+        });
         break;
       case State.Stopped:
-        showStatus("$(error) Sable", "The language server stopped. Click to restart it.", "sable.restartServer");
+        status.set("stopped", "The language server stopped. Click to restart it.");
         break;
     }
   });
@@ -73,7 +80,7 @@ async function start(context) {
     checked = freshness.warnIfStale(command).catch((error) => sable.channel().appendLine(`checking the server's build failed: ${error}`));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    showStatus("$(error) Sable", `The language server did not start: ${message}`, "sable.restartServer");
+    status.set("failed", `The language server did not start: ${message}`);
     const choice = await vscode.window.showErrorMessage(
       `Sable: could not start '${command} lsp'. Install sable, or set 'sable.path' to it.`,
       "Open Settings",
@@ -87,13 +94,25 @@ async function start(context) {
   }
 }
 
-/** The settings the server takes: inlay hints and lints, on or off. */
-function serverSettings() {
+/**
+ * The settings the server takes: inlay hints and lints, on or off; and what
+ * each package is analysed for, kept in the workspace's state, so that a
+ * choice outlives the server.
+ * @param {vscode.ExtensionContext} context
+ */
+function serverSettings(context) {
   const configuration = vscode.workspace.getConfiguration("sable");
   return {
-    inlayHints: { enable: configuration.get("inlayHints.enable", true) },
+    inlayHints: {
+      enable: configuration.get("inlayHints.enable", true),
+      types: configuration.get("inlayHints.types", true),
+      closureTypes: configuration.get("inlayHints.closureTypes", true),
+      parameterNames: configuration.get("inlayHints.parameterNames", true),
+      roots: configuration.get("inlayHints.roots", true),
+    },
     lints: { enable: configuration.get("lints.enable", true) },
     diagnostics: { workspace: configuration.get("diagnostics.workspace", true) },
+    targets: targets.stored(context),
   };
 }
 
@@ -111,33 +130,14 @@ async function restart(context) {
   await start(context);
 }
 
-/** @param {vscode.ExtensionContext} context */
-function createStatus(context) {
-  const item = vscode.window.createStatusBarItem("sable.status", vscode.StatusBarAlignment.Left, 0);
-  item.name = "Sable";
-  context.subscriptions.push(item);
-  return item;
-}
-
-/**
- * @param {string} text
- * @param {string} tooltip
- * @param {string | undefined} command
- */
-function showStatus(text, tooltip, command) {
-  if (!status) {
-    return;
-  }
-
-  status.text = text;
-  status.tooltip = tooltip;
-  status.command = command;
-  status.show();
-}
-
 /** The latest check of the server's build, for what waits for it. */
 function whenChecked() {
   return checked;
 }
 
-module.exports = { start, stop, restart, serverSettings, whenChecked };
+/** The language client while the server runs. */
+function running() {
+  return client?.isRunning() ? client : undefined;
+}
+
+module.exports = { start, stop, restart, serverSettings, whenChecked, running };

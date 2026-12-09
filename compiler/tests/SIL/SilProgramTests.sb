@@ -1,0 +1,217 @@
+module Main
+
+// Lowering's index of what another unit can see (SilProgram, SIL/SilUnit.sb)
+// is built from the compilation's symbols, not by walking the other files'
+// syntax (docs/05 §5.4, #182): it must find what that walk found, in the
+// same order, or units would name and lower their functions differently.
+// The items of v0.9.3's tests/Sable.SIL.Tests/SilProgramTests.cs, test for
+// test. In module Main, where the library is. Run from the repository's
+// root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Testing
+
+/// What lowering declares: SilProgram.isDeclaration, which is the
+/// module's own.
+fn declares(_ node: SyntaxNode) -> Bool {
+    return FunctionDeclarationSyntax.cast(node) != none || InitDeclarationSyntax.cast(node) != none || DeinitDeclarationSyntax.cast(node) != none
+        || OperatorDeclarationSyntax.cast(node) != none || AccessorSyntax.cast(node) != none || SubscriptDeclarationSyntax.cast(node) != none
+        || ClassDeclarationSyntax.cast(node) != none || FieldDeclarationSyntax.cast(node) != none || ConstDeclarationSyntax.cast(node) != none
+}
+
+/// The members a declaration holds, as its syntax has them.
+fn syntaxMembersOf(_ node: SyntaxNode) -> SyntaxNode[>..] {
+    var members: SyntaxNode[>..] = []
+    if let unit = CompilationUnitSyntax.cast(node) {
+        members.append(contentsOf: unit.members)
+    } else if let s = StructDeclarationSyntax.cast(node) {
+        members.append(contentsOf: s.members)
+    } else if let c = ClassDeclarationSyntax.cast(node) {
+        members.append(contentsOf: c.members)
+    } else if let a = ActorDeclarationSyntax.cast(node) {
+        members.append(contentsOf: a.members)
+    } else if let p = ProtocolDeclarationSyntax.cast(node) {
+        members.append(contentsOf: p.members)
+    } else if let u = UnionDeclarationSyntax.cast(node) {
+        members.append(contentsOf: u.members)
+    } else if let e = EnumDeclarationSyntax.cast(node) {
+        members.append(contentsOf: e.members)
+    } else if let x = ExtensionDeclarationSyntax.cast(node) {
+        members.append(contentsOf: x.members)
+    } else if let f = FieldDeclarationSyntax.cast(node), let accessors = f.accessors {
+        for accessor in accessors.accessors {
+            members.append(accessor.node)
+        }
+    } else if let s = SubscriptDeclarationSyntax.cast(node), let accessors = s.accessors {
+        for accessor in accessors.accessors {
+            members.append(accessor.node)
+        }
+    }
+
+    return members
+}
+
+/// What the index used to be: a file's declarations outside bodies, by
+/// walking its members' syntax.
+fn syntaxOutline(_ node: SyntaxNode, _ found: inout SyntaxNode[>..]) {
+    for member in syntaxMembersOf(node) {
+        if declares(member) {
+            found.append(member)
+        }
+
+        syntaxOutline(member, &found)
+    }
+}
+
+/// The first line of a node's text, to name it.
+fn firstLine(_ node: SyntaxNode) -> String => "\(node)".trimmed().split("\n").first ?? ""
+
+/// Each file's outline from the symbols is its syntax's.
+fn expectSameOutline(_ compilation: Compilation) {
+    let index = SilProgram.index(compilation)
+    for tree in compilation.syntaxTrees {
+        var expected: SyntaxNode[>..] = []
+        syntaxOutline(tree.root, &expected)
+        let actual = index.outline(tree)
+        if expected != actual {
+            let missing = expected.filter({ (n: SyntaxNode) -> Bool in !actual.contains(n) }).prefix(5).map({ (n: SyntaxNode) -> String in firstLine(n) })
+            let extra = actual.filter({ (n: SyntaxNode) -> Bool in !expected.contains(n) }).prefix(5).map({ (n: SyntaxNode) -> String in firstLine(n) })
+            fail("\(tree.path): the symbols' outline differs from the syntax's\nmissing: \(missing.joined(separator: ", "))\nextra: \(extra.joined(separator: ", "))")
+        }
+    }
+}
+
+/// The files, with the library, compiled for this machine.
+fn compiledWithLibrary(_ program: SourceFile[>..]) -> Compilation {
+    var files = program
+    files.append(contentsOf: Library.forProgram(program, programOptions()))
+    return Compilation(files, programOptions())
+}
+
+fn programOptions() -> ParseOptions {
+    let host = NativeTarget.host
+    return ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set<String>(["DEBUG"]))
+}
+
+fn parsedFile(_ path: String, _ text: String) -> SourceFile => SourceFile(path, ParsedFile.parse(text, programOptions()))
+
+@test
+fn theCoreLibrarysOutlineComesFromItsSymbols() {
+    expectSameOutline(compiledWithLibrary([parsedFile("m.sb", "module M\nfn main() { }")]))
+}
+
+@test
+fn aProgramsOutlineComesFromItsSymbols() {
+    expectSameOutline(compiledWithLibrary([parsedFile("m.sb", """
+        module M
+
+        struct Point {
+            var x: Int
+            var y: Int
+            var sum: Int { get { x + y } }
+            lazy var cached: Int = 3
+            subscript(i: Int) -> Int { get { i } set { } }
+            init(x: Int, y: Int) { self.x = x; self.y = y }
+        }
+
+        class Shape {
+            var sides: Int = 0
+            deinit { }
+            class Inner { fn f() { } }
+        }
+
+        extension Point {
+            fn twice() -> Int {
+                fn local() -> Int { 2 }
+                return sum * local()
+            }
+        }
+
+        extension Int {
+            fn doubled() -> Int { self * 2 }
+        }
+
+        protocol Named {
+            fn name() -> String
+        }
+
+        union Shape2 {
+            case circle(Int)
+            fn area() -> Int { 0 }
+        }
+
+        const limit: Int = 4
+        var counter = 0
+        fn main() { }
+        """)]))
+}
+
+/// A unit lowered against files it does not own binds only what it reaches
+/// of them, one member at a time (#182): instantiating one generic method
+/// of another unit's type — a subscript's setter, whose body names the
+/// accessor's own 'newValue' — binds that member, not the other file
+/// whole, and lowers as it did.
+@test
+fn aUnitBindsOnlyTheMembersOfOtherFilesItReaches() {
+    let library = parsedFile("lib.sb", """
+        module Lib
+
+        public struct Box<T> {
+            var items: T[>..]
+
+            public init() { items = [] }
+
+            public subscript(index: Int) -> T {
+                get { items[index] }
+                set { items[index] = newValue }
+            }
+
+            public mutating fn add(_ item: T) { items.append(item) }
+
+            public fn unused() -> Int { items.count * 2 }
+        }
+
+        public fn helper() -> Int { 40 + 2 }
+        """)
+    let program = parsedFile("app.sb", """
+        module App
+
+        import Lib
+
+        @main
+        fn main() {
+            var box = Box<Int>()
+            box.add(1)
+            box[0] = 2
+            var words: [String: Int] = [:]
+            words["a"] = box[0]
+            print(helper() + (words["a"] ?? 0))
+        }
+        """)
+    let compilation = compiledWithLibrary([program, library])
+    for (diagnostic, _) in compilation.getAllDiagnosticsByFile(bodiesOf: { $0 === program }) where diagnostic.severity == .Error {
+        fail("error[\(diagnostic.id)]: \(diagnostic.message)")
+    }
+
+    let (silModule, diagnostics) = SilGen.lowerUnit(compilation, SilUnit({ $0 === program }), program: SilProgram.index(compilation))
+    for diagnostic in diagnostics {
+        fail("error[\(diagnostic.id)]: \(diagnostic.message)")
+    }
+
+    let problems = SilVerifier.verify(silModule)
+    expect(problems.isEmpty, problems.joined(separator: "\n"))
+    expect(silModule.functions.contains(where: { $0.name.contains("subscript") && $0.name.contains("set$of$Int") }))
+    // Neither the other unit's file nor the core's Dictionary was bound
+    // whole.
+    expect(!compilation.getSemanticModel(library).bodiesBound)
+    let dictionaries = compilation.syntaxTrees.filter({ (t: SourceFile) -> Bool in t.path.hasSuffix("/Dictionary.sb") })
+    require(dictionaries.count == 1, "\(dictionaries.count) files named Dictionary.sb")
+    expect(!compilation.getSemanticModel(dictionaries[0]).bodiesBound)
+}

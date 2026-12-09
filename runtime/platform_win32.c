@@ -125,7 +125,31 @@ static void name_frame(void *frame, char *text, size_t size) {
     if (!started) {
         started = true;
         SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
-        symbols = SymInitialize(process, NULL, TRUE) != FALSE;
+        // The program names its PDB by its file name alone (/PDBALTPATH,
+        // so that a build is the same bytes wherever it is made, #686),
+        // and DbgHelp's own path is the working directory and
+        // _NT_SYMBOL_PATH: the program's directory goes first, so that a
+        // program run from elsewhere still finds the PDB beside it.
+        char search[MAX_PATH * 2 + 4];
+        DWORD length = GetModuleFileNameA(NULL, search, MAX_PATH);
+        while (length > 0 && search[length - 1] != '\\' && search[length - 1] != '/') {
+            length--;
+        }
+
+        const char *path = NULL;
+        if (length > 0 && length < MAX_PATH) {
+            search[length - 1] = '\0';
+            const char *more = getenv("_NT_SYMBOL_PATH");
+            if (more != NULL && strlen(more) < MAX_PATH) {
+                snprintf(search + length - 1, sizeof search - (length - 1), ";.;%s", more);
+            } else {
+                snprintf(search + length - 1, sizeof search - (length - 1), ";.");
+            }
+
+            path = search;
+        }
+
+        symbols = SymInitialize(process, path, TRUE) != FALSE;
     }
 
     union {
@@ -2123,6 +2147,40 @@ static bool file_set_length(PlatformFile file, int64_t length, FileError *error)
     return true;
 }
 
+// LockFileEx's, the handle's. A length of 0 is every byte from the start
+// on, as fcntl's is. A range not locked is let go of without complaint, as
+// POSIX's is.
+static int file_lock(PlatformFile file, int64_t start, int64_t length, int how, FileError *error) {
+    bool wait = (how & FILE_LOCK_WAIT) != 0;
+    int kind = how & ~FILE_LOCK_WAIT;
+    uint64_t count = length == 0 ? UINT64_MAX - (uint64_t)start : (uint64_t)length;
+    OVERLAPPED at = { 0 };
+    at.Offset = (DWORD)((uint64_t)start & 0xFFFFFFFF);
+    at.OffsetHigh = (DWORD)((uint64_t)start >> 32);
+    DWORD low = (DWORD)(count & 0xFFFFFFFF);
+    DWORD high = (DWORD)(count >> 32);
+    if (kind == FILE_LOCK_NONE) {
+        if (UnlockFileEx(handle_of(file), 0, low, high, &at) || GetLastError() == ERROR_NOT_LOCKED) {
+            return 1;
+        }
+
+        file_failed(error);
+        return -1;
+    }
+
+    DWORD flags = (kind == FILE_LOCK_EXCLUSIVE ? LOCKFILE_EXCLUSIVE_LOCK : 0) | (wait ? 0 : LOCKFILE_FAIL_IMMEDIATELY);
+    if (LockFileEx(handle_of(file), flags, 0, low, high, &at)) {
+        return 1;
+    }
+
+    if (!wait && GetLastError() == ERROR_LOCK_VIOLATION) {
+        return 0;
+    }
+
+    file_failed(error);
+    return -1;
+}
+
 static bool file_close(PlatformFile file, FileError *error) {
     if (!CloseHandle(handle_of(file))) {
         file_failed(error);
@@ -2395,6 +2453,33 @@ static char *system_time_zone(void) {
     }
 
     return strdup(rule);
+}
+
+static char *system_time_zone_id(void) {
+    DYNAMIC_TIME_ZONE_INFORMATION zone;
+    if (GetDynamicTimeZoneInformation(&zone) == TIME_ZONE_ID_INVALID || zone.TimeZoneKeyName[0] == 0) {
+        return NULL;
+    }
+
+    // Kept to standard time all year: the zone's rules are not the clocks'.
+    if (zone.DynamicDaylightTimeDisabled && zone.DaylightDate.wMonth != 0) {
+        return NULL;
+    }
+
+    return from_wide(zone.TimeZoneKeyName);
+}
+
+typedef int(WINAPI *GetUserDefaultGeoNameCall)(LPWSTR, int);
+
+static char *user_region(void) {
+    // Windows 10 1709 on.
+    GetUserDefaultGeoNameCall call = (GetUserDefaultGeoNameCall)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetUserDefaultGeoName");
+    wchar_t name[16];
+    if (call == NULL || call(name, 16) <= 1) {
+        return NULL;
+    }
+
+    return from_wide(name);
 }
 
 static char *home_directory(void) {

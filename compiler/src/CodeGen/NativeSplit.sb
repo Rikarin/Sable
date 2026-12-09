@@ -1,0 +1,699 @@
+module Compiler.CodeGen
+
+// A single file's module split into parts that clang compiles side by side
+// (#742). An optimised build with link-time optimisation hands clang one
+// module, which it optimised on one thread before the link optimised the
+// whole program again, also on one thread: 10-chat spent 23 s in the first
+// and 42 s in the second. Split, each part is compiled to bitcode on a
+// thread of its own, and the link, which merges them, generates its code in
+// as many partitions.
+//
+// The parts are cut from the IR's text, whose top level the emitter writes a
+// line an entity (a function's body runs to its closing brace): every
+// definition is in one part, and what another part uses of it is declared
+// there. An internal symbol so used becomes hidden: the link, which sees
+// every part, makes it internal again. What has no address of its own to
+// keep, a constant of literal data ('unnamed_addr') or a function that is
+// always inlined, is copied into each part that uses it, so that each part
+// still inlines and folds it before the link.
+//
+// The text is read by its bytes, its entities and their names kept as
+// offsets into it, and each part written by copying runs of it (#747): no
+// string is made for a line or a name, which for 10-chat's 65 MB took 8 s.
+
+import Sable.Collections
+import Sable.Concurrency
+
+/// What a top-level entity of the IR is, for splitting.
+enum IrEntity {
+    /// In every part: the target, types, metadata, attribute groups,
+    /// comdats and declarations.
+    Shared
+
+    /// A function defined in one part, declared in the others that call it.
+    Function
+
+    /// Copied into each part that uses it: a function always inlined, one
+    /// a link keeps one copy of (linkonce), or a constant of literal data.
+    Copied
+
+    /// A global variable or a constant whose address is its identity (a
+    /// type's metadata, a witness table), and what only one module may
+    /// have ('llvm.global_ctors'): in the first part.
+    First
+}
+
+/// One top-level entity: its bytes in the text (to its end, without the
+/// newline), what it is, and the name it defines, all offsets into the
+/// text. A global's definition after its '=' starts at 'rest'.
+struct IrPiece {
+    let start: Int
+    let end: Int
+    var entity: IrEntity
+    let nameStart: Int
+    let nameEnd: Int
+    let rest: Int
+    let isFunction: Bool
+}
+
+/// What leads a global's definition after its '=', to the first of
+/// 'global', 'constant', 'alias' and 'ifunc': read word by word, without
+/// reading on into its value (a string's text may hold any of the words).
+struct IrLeading {
+    /// Where 'global' or 'constant' starts, or -1.
+    var keyword: Int = -1
+    var isConstant: Bool = false
+    var isAlias: Bool = false
+    var unnamedAddress: Bool = false
+    var hidden: Bool = false
+
+    /// Where a 'thread_local' word is, or -1, and where it ends.
+    var threadLocal: Int = -1
+    var threadLocalEnd: Int = -1
+}
+
+/// The names the module defines, each looked up by its bytes in the text
+/// without a string made of it: open addressing, a slot a piece's index.
+struct IrNames {
+    var slots: Int[>..]
+    let mask: Int
+
+    init(_ ir: String, _ pieces: IrPiece[>..]) {
+        var size = 16
+        while size < pieces.count * 2 {
+            size *= 2
+        }
+
+        mask = size - 1
+        slots = Int[>..](repeating: -1, count: size)
+        let bytes = ir.utf8
+        for k in 0..<pieces.count {
+            let piece = pieces[k]
+            if piece.nameEnd <= piece.nameStart {
+                continue
+            }
+
+            var slot = IrNames.hash(bytes, piece.nameStart, piece.nameEnd) & mask
+            while slots[slot] >= 0 {
+                slot = (slot + 1) & mask
+            }
+
+            slots[slot] = k
+        }
+    }
+
+    /// The piece that defines the name of the bytes from 'start' to 'end',
+    /// or -1.
+    fn find(_ bytes: Utf8View, _ pieces: IrPiece[>..], _ start: Int, _ end: Int) -> Int {
+        var slot = IrNames.hash(bytes, start, end) & mask
+        while true {
+            let k = slots[slot]
+            if k < 0 {
+                return -1
+            }
+
+            let piece = pieces[k]
+            if piece.nameEnd - piece.nameStart == end - start && NativeSplit.same(bytes, piece.nameStart, start, end - start) {
+                return k
+            }
+
+            slot = (slot + 1) & mask
+        }
+    }
+
+    /// FNV-1a of the bytes, never negative.
+    static fn hash(_ bytes: Utf8View, _ start: Int, _ end: Int) -> Int {
+        var h = -3750763034362895579
+        for i in start..<end {
+            h = (h ^ Int(bytes[i])) &* 1099511628211
+        }
+
+        return h & 0x7FFF_FFFF_FFFF_FFFF
+    }
+}
+
+/// The module of a single file split into parts compiled side by side.
+public struct NativeSplit {
+    /// About how many bytes of IR a part is: a module of less than twice
+    /// this stays whole.
+    static let partBytes: Int = 1_000_000
+
+    /// The most parts a module is split into.
+    static let mostParts: Int = 16
+
+    /// How many parts IR of so many bytes is split into: fixed by the IR,
+    /// not by the machine building it, so that two machines build the same
+    /// program (#686); how many are compiled at once is the machine's.
+    public static fn partsFor(_ bytes: Int) -> Int {
+        let parts = bytes / NativeSplit.partBytes
+        return parts < 2 ? 1 : parts > NativeSplit.mostParts ? NativeSplit.mostParts : parts
+    }
+
+    /// The module's parts, as many as asked where it can be split, each
+    /// led by its heading (its 'source_filename', or nothing); the module
+    /// whole, without one, where it cannot (an alias, or module-level
+    /// assembly, which the split does not place) or when one is asked for.
+    public static fn split(_ ir: String, _ parts: Int, headings: String[>..]) -> String[>..] {
+        if parts < 2 {
+            return [ir]
+        }
+
+        guard var pieces = NativeSplit.pieces(ir) else {
+            return [ir]
+        }
+
+        // What each entity refers to of the names defined.
+        let bytes = ir.utf8
+        let names = IrNames(ir, pieces)
+        var seen = Int[>..](repeating: -1, count: pieces.count)
+        var refers: Int[>..][>..] = []
+        for k in 0..<pieces.count {
+            refers.append(NativeSplit.references(bytes, pieces, names, k, &seen))
+        }
+
+        // A function whose address a global or the metadata holds is one
+        // function, not a copy a part: it is defined once.
+        for k in 0..<pieces.count {
+            if pieces[k].entity == .Shared || pieces[k].entity == .First {
+                for r in refers[k] {
+                    if pieces[r].entity == .Copied && pieces[r].isFunction && !NativeSplit.linksOnce(bytes, pieces[r].start) {
+                        pieces[r].entity = .Function
+                    }
+                }
+            }
+        }
+
+        // The functions placed, the biggest first, each in the part with
+        // the fewest bytes so far; the first part has the globals.
+        var owner = Int[>..](repeating: -1, count: pieces.count)
+        var load = Int[>..](repeating: 0, count: parts)
+        var functions: Int[>..] = []
+        var total = 0
+        for k in 0..<pieces.count {
+            total += pieces[k].end - pieces[k].start + 1
+            if pieces[k].entity == .First {
+                owner[k] = 0
+                load[0] += pieces[k].end - pieces[k].start
+            } else if pieces[k].entity == .Function {
+                functions.append(k)
+            }
+        }
+
+        functions.sort { a, b in
+            let left = pieces[a].end - pieces[a].start
+            let right = pieces[b].end - pieces[b].start
+            return left != right ? left > right : a < b
+        }
+
+        for k in functions {
+            var least = 0
+            for p in 1..<parts {
+                if load[p] < load[least] {
+                    least = p
+                }
+            }
+
+            owner[k] = least
+            load[least] += pieces[k].end - pieces[k].start
+        }
+
+        var made: String[>..] = []
+        for p in 0..<parts {
+            let heading = p < headings.count ? headings[p] : ""
+            made.append(NativeSplit.part(ir, pieces, refers, owner, p, heading, total / parts))
+        }
+
+        return made
+    }
+
+    /// Part 'p': every entity it has, in the order of the module, and a
+    /// declaration of each it uses that another part defines.
+    static fn part(_ ir: String, _ pieces: IrPiece[>..], _ refers: Int[>..][>..], _ owner: Int[>..], _ p: Int, _ heading: String, _ expected: Int) -> String {
+        var present = Bool[>..](repeating: false, count: pieces.count)
+        var declared = Bool[>..](repeating: false, count: pieces.count)
+        var work: Int[>..] = []
+        for k in 0..<pieces.count {
+            if owner[k] == p {
+                present[k] = true
+                work.append(k)
+            } else if pieces[k].entity == .Shared {
+                work.append(k)
+            }
+        }
+
+        while !work.isEmpty {
+            let k = work.removeLast()
+            for r in refers[k] {
+                if pieces[r].entity == .Copied {
+                    if !present[r] {
+                        present[r] = true
+                        work.append(r)
+                    }
+                } else if owner[r] != p {
+                    declared[r] = true
+                }
+            }
+        }
+
+        let bytes = ir.utf8
+        unsafe {
+            var text = StringWriter.allocate(capacity: expected + expected / 4 + heading.utf8Count + 64)
+            text.append(utf8: heading, from: 0, to: heading.utf8Count)
+            for k in 0..<pieces.count {
+                let piece = pieces[k]
+                if piece.entity == .Shared || present[k] && piece.entity == .Copied {
+                    text.append(utf8: ir, from: piece.start, to: piece.end)
+                } else if present[k] {
+                    NativeSplit.writeHidden(&text, ir, bytes, piece)
+                } else if declared[k] {
+                    let line = NativeSplit.declaration(RuntimeProfiles.piece(ir, piece.start, NativeSplit.lineEnd(bytes, piece.start)), piece.isFunction)
+                    text.append(utf8: line, from: 0, to: line.utf8Count)
+                } else {
+                    continue
+                }
+
+                text.append(byte: 0x0A)
+            }
+
+            return text.finish()
+        }
+    }
+
+    /// The definition written with an internal or private symbol made
+    /// hidden: a part's that another part may use.
+    static fn writeHidden(_ text: inout StringWriter, _ ir: String, _ bytes: Utf8View, _ piece: IrPiece) {
+        let hidden = "hidden "
+        if piece.isFunction {
+            for linkage in ["define internal ", "define private "] {
+                if NativeSplit.hasAt(bytes, piece.start, linkage) {
+                    text.append(utf8: "define ", from: 0, to: 7)
+                    text.append(utf8: hidden, from: 0, to: hidden.utf8Count)
+                    text.append(utf8: ir, from: piece.start + linkage.utf8Count, to: piece.end)
+                    return
+                }
+            }
+        } else {
+            for linkage in ["internal ", "private "] {
+                if NativeSplit.hasAt(bytes, piece.rest, linkage) {
+                    text.append(utf8: ir, from: piece.start, to: piece.rest)
+                    text.append(utf8: hidden, from: 0, to: hidden.utf8Count)
+                    text.append(utf8: ir, from: piece.rest + linkage.utf8Count, to: piece.end)
+                    return
+                }
+            }
+        }
+
+        text.append(utf8: ir, from: piece.start, to: piece.end)
+    }
+
+    /// The module's top-level entities; none where it has one the split
+    /// does not place.
+    static fn pieces(_ ir: String) -> IrPiece[>..]? {
+        let bytes = ir.utf8
+        let count = bytes.count
+        var pieces: IrPiece[>..] = []
+        var i = 0
+        while i < count {
+            let end = NativeSplit.lineEnd(bytes, i)
+            if end == i {
+                i = end + 1
+                continue
+            }
+
+            let first = bytes[i]
+            if first == 0x64 && NativeSplit.hasAt(bytes, i, "define ") {
+                // To the line that is only its closing brace.
+                var last = count
+                var j = end
+                while j < count {
+                    if bytes[j] == 0x0A && j + 1 < count && bytes[j + 1] == 0x7D && (j + 2 == count || bytes[j + 2] == 0x0A) {
+                        last = j + 2
+                        break
+                    }
+
+                    j += 1
+                }
+
+                let at = NativeSplit.byteAt(bytes, 0x40, i, end)
+                let nameStart = at < 0 ? end : NativeSplit.nameStart(bytes, at)
+                let nameEnd = at < 0 ? end : NativeSplit.nameEnd(bytes, nameStart, end)
+                let local = NativeSplit.hasAt(bytes, i, "define internal ") || NativeSplit.hasAt(bytes, i, "define private ")
+                let inlined = local && NativeSplit.contains(bytes, i, end, " alwaysinline")
+                let copied = inlined || NativeSplit.linksOnce(bytes, i)
+                pieces.append(IrPiece(start: i, end: last, entity: copied ? .Copied : .Function, nameStart: nameStart, nameEnd: nameEnd, rest: i, isFunction: true))
+                i = last + 1
+                continue
+            }
+
+            if first == 0x6D && NativeSplit.hasAt(bytes, i, "module asm") {
+                return none
+            }
+
+            if first == 0x40 {
+                let nameStart = NativeSplit.nameStart(bytes, i)
+                let nameEnd = NativeSplit.nameEnd(bytes, nameStart, end)
+                let equals = NativeSplit.find(bytes, i, end, " = ")
+                if equals < 0 {
+                    return none
+                }
+
+                let rest = equals + 3
+                let leading = NativeSplit.leading(bytes, rest, end)
+                if leading.isAlias {
+                    return none
+                }
+
+                var entity = IrEntity.First
+                if NativeSplit.hasAt(bytes, rest, "external ") || NativeSplit.hasAt(bytes, rest, "extern_weak ") {
+                    entity = .Shared
+                } else if (NativeSplit.hasAt(bytes, rest, "private ") || NativeSplit.hasAt(bytes, rest, "internal ")) && leading.isConstant && leading.unnamedAddress {
+                    entity = .Copied
+                }
+
+                let named = entity != .Shared
+                pieces.append(IrPiece(start: i, end: end, entity: entity, nameStart: named ? nameStart : 0, nameEnd: named ? nameEnd : 0, rest: rest, isFunction: false))
+                i = end + 1
+                continue
+            }
+
+            pieces.append(IrPiece(start: i, end: end, entity: .Shared, nameStart: 0, nameEnd: 0, rest: i, isFunction: false))
+            i = end + 1
+        }
+
+        return pieces
+    }
+
+    /// What leads a global's definition from 'rest', its words to the
+    /// first of 'global', 'constant', 'alias' and 'ifunc' (at most 16).
+    static fn leading(_ bytes: Utf8View, _ rest: Int, _ end: Int) -> IrLeading {
+        var found = IrLeading()
+        var start = rest
+        var words = 0
+        var i = rest
+        while i <= end && words < 16 {
+            if i == end || bytes[i] == 0x20 {
+                if i > start {
+                    words += 1
+                    let length = i - start
+                    if NativeSplit.isWord(bytes, start, length, "global") || NativeSplit.isWord(bytes, start, length, "constant") {
+                        found.keyword = start
+                        found.isConstant = length == 8
+                        return found
+                    }
+
+                    if NativeSplit.isWord(bytes, start, length, "alias") || NativeSplit.isWord(bytes, start, length, "ifunc") {
+                        found.isAlias = true
+                        return found
+                    }
+
+                    if NativeSplit.isWord(bytes, start, length, "internal") || NativeSplit.isWord(bytes, start, length, "private") || NativeSplit.isWord(bytes, start, length, "hidden") {
+                        found.hidden = true
+                    } else if NativeSplit.isWord(bytes, start, length, "unnamed_addr") || NativeSplit.isWord(bytes, start, length, "local_unnamed_addr") {
+                        found.unnamedAddress = true
+                    } else if NativeSplit.hasAt(bytes, start, "thread_local") {
+                        found.threadLocal = start
+                        found.threadLocalEnd = i
+                    }
+                }
+
+                start = i + 1
+            }
+
+            i += 1
+        }
+
+        return found
+    }
+
+    /// Whether the 'length' bytes from 'start' are the word.
+    static fn isWord(_ bytes: Utf8View, _ start: Int, _ length: Int, _ word: String) -> Bool =>
+        length == word.utf8Count && NativeSplit.hasAt(bytes, start, word)
+
+    /// Whether the function whose definition starts at 'start' is one a
+    /// link keeps one copy of, whichever module it comes from.
+    static fn linksOnce(_ bytes: Utf8View, _ start: Int) -> Bool {
+        return NativeSplit.hasAt(bytes, start, "define linkonce_odr ") || NativeSplit.hasAt(bytes, start, "define linkonce ") || NativeSplit.hasAt(bytes, start, "define available_externally ") || NativeSplit.hasAt(bytes, start, "define weak_odr ")
+    }
+
+    /// The definitions the entity refers to by name, other than itself,
+    /// each once: 'seen' marks those found for it.
+    static fn references(_ bytes: Utf8View, _ pieces: IrPiece[>..], _ names: IrNames, _ own: Int, _ seen: inout Int[>..]) -> Int[>..] {
+        var found: Int[>..] = []
+        let piece = pieces[own]
+        let end = piece.end
+        var i = piece.start
+        while i < end {
+            if bytes[i] != 0x40 {
+                i += 1
+                continue
+            }
+
+            var start = i + 1
+            var stop = start
+            if start < end && bytes[start] == 0x22 {
+                start += 1
+                stop = start
+                while stop < end && bytes[stop] != 0x22 {
+                    stop += 1
+                }
+
+                i = stop + 1
+            } else {
+                while stop < end && NativeSplit.isNameByte(bytes[stop]) {
+                    stop += 1
+                }
+
+                i = stop
+            }
+
+            if stop > start {
+                let k = names.find(bytes, pieces, start, stop)
+                if k >= 0 && k != own && seen[k] != own {
+                    seen[k] = own
+                    found.append(k)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// A byte of a name LLVM writes without quotes: [-a-zA-Z$._0-9].
+    static fn isNameByte(_ b: U8) -> Bool {
+        return b >= 0x61 && b <= 0x7A || b >= 0x41 && b <= 0x5A || b >= 0x30 && b <= 0x39 || b == 0x2D || b == 0x24 || b == 0x2E || b == 0x5F
+    }
+
+    /// Where the name after the sigil at 'at' starts, past its quote.
+    static fn nameStart(_ bytes: Utf8View, _ at: Int) -> Int {
+        return at + 1 < bytes.count && bytes[at + 1] == 0x22 ? at + 2 : at + 1
+    }
+
+    /// Where the name that starts at 'start' ends, before its quote if it
+    /// is quoted, no further than 'limit'.
+    static fn nameEnd(_ bytes: Utf8View, _ start: Int, _ limit: Int) -> Int {
+        var i = start
+        if start > 0 && bytes[start - 1] == 0x22 {
+            while i < limit && bytes[i] != 0x22 {
+                i += 1
+            }
+
+            return i
+        }
+
+        while i < limit && NativeSplit.isNameByte(bytes[i]) {
+            i += 1
+        }
+
+        return i
+    }
+
+    /// The linkage and visibility words that may lead a definition.
+    static let leading: Set<String> = Set(["private", "internal", "available_externally", "linkonce", "weak", "common", "appending", "extern_weak", "linkonce_odr", "weak_odr", "external", "default", "hidden", "protected", "dso_local", "dso_preemptable"])
+
+    /// The declaration of a definition, from its first line: a function's
+    /// header with its parameters' names and what follows them left out; a
+    /// global's type. Hidden where the definition was internal, private or
+    /// hidden.
+    static fn declaration(_ header: String, _ isFunction: Bool) -> String {
+        if isFunction {
+            let at = RuntimeProfiles.find(header, "@", 0)
+            let close = NativeBuild.parametersEnd(header)
+            let words = RuntimeProfiles.piece(header, "define ".utf8Count, at).split(" ")
+            var kept: String[>..] = []
+            var hide = false
+            var leads = true
+            for word in words {
+                let each = "\(word)"
+                if each.isEmpty {
+                    continue
+                }
+
+                if leads && NativeSplit.leading.contains(each) {
+                    hide = hide || each == "internal" || each == "private" || each == "hidden"
+                    continue
+                }
+
+                leads = false
+                kept.append(each)
+            }
+
+            let bytes = header.utf8
+            let nameStart = NativeSplit.nameStart(bytes, at)
+            let nameEnd = NativeSplit.nameEnd(bytes, nameStart, bytes.count)
+            let paren = RuntimeProfiles.find(header, "(", nameEnd < bytes.count && bytes[nameEnd] == 0x22 ? nameEnd + 1 : nameEnd)
+            let name = RuntimeProfiles.piece(header, at, paren)
+            let parameters = NativeSplit.unnamed(RuntimeProfiles.piece(header, paren + 1, close))
+            let qualifiers = kept.isEmpty ? "" : kept.joined(separator: " ") + " "
+            return "declare " + (hide ? "hidden " : "") + qualifiers + name + "(" + parameters + ")"
+        }
+
+        let bytes = header.utf8
+        let equals = RuntimeProfiles.find(header, " = ", 0)
+        let name = RuntimeProfiles.piece(header, 0, equals)
+        let leading = NativeSplit.leading(bytes, equals + 3, bytes.count)
+        let local = leading.threadLocal < 0 ? "" : RuntimeProfiles.piece(header, leading.threadLocal, leading.threadLocalEnd) + " "
+        let typeStart = RuntimeProfiles.find(header, " ", leading.keyword) + 1
+        let type = RuntimeProfiles.piece(header, typeStart, NativeSplit.typeEnd(header, typeStart))
+        return name + " = external " + (leading.hidden ? "hidden " : "") + local + "global " + type
+    }
+
+    /// The parameters with their names left out, as a declaration has them.
+    static fn unnamed(_ parameters: String) -> String {
+        let bytes = parameters.utf8
+        var each: String[>..] = []
+        var depth = 0
+        var start = 0
+        for i in 0...bytes.count {
+            if i == bytes.count || depth == 0 && bytes[i] == 0x2C {
+                each.append(RuntimeProfiles.piece(parameters, start, i).trimmed())
+                start = i + 1
+                continue
+            }
+
+            let b = bytes[i]
+            if b == 0x28 || b == 0x7B || b == 0x5B || b == 0x3C {
+                depth += 1
+            } else if b == 0x29 || b == 0x7D || b == 0x5D || b == 0x3E {
+                depth -= 1
+            }
+        }
+
+        var kept: String[>..] = []
+        for parameter in each {
+            if parameter.isEmpty {
+                continue
+            }
+
+            let space = NativeSplit.lastSpace(parameter)
+            if space > 0 && RuntimeProfiles.piece(parameter, space + 1, parameter.utf8Count).hasPrefix("%") {
+                kept.append(RuntimeProfiles.piece(parameter, 0, space))
+            } else {
+                kept.append(parameter)
+            }
+        }
+
+        return kept.joined(separator: ", ")
+    }
+
+    static fn lastSpace(_ text: String) -> Int {
+        let bytes = text.utf8
+        var i = bytes.count - 1
+        while i >= 0 && bytes[i] != 0x20 {
+            i -= 1
+        }
+
+        return i
+    }
+
+    /// Where the type that starts at 'start' ends: at the first space or
+    /// comma outside its brackets.
+    static fn typeEnd(_ text: String, _ start: Int) -> Int {
+        let bytes = text.utf8
+        var depth = 0
+        var i = start
+        while i < bytes.count {
+            let b = bytes[i]
+            if b == 0x28 || b == 0x7B || b == 0x5B || b == 0x3C {
+                depth += 1
+            } else if b == 0x29 || b == 0x7D || b == 0x5D || b == 0x3E {
+                depth -= 1
+            } else if depth == 0 && (b == 0x20 || b == 0x2C) {
+                return i
+            }
+
+            i += 1
+        }
+
+        return i
+    }
+
+    /// Where the line that starts at 'start' ends: its newline, or the end.
+    static fn lineEnd(_ bytes: Utf8View, _ start: Int) -> Int {
+        let count = bytes.count
+        var i = start
+        while i < count && bytes[i] != 0x0A {
+            i += 1
+        }
+
+        return i
+    }
+
+    /// Where the byte first is from 'start' up to 'end', or -1.
+    static fn byteAt(_ bytes: Utf8View, _ byte: U8, _ start: Int, _ end: Int) -> Int {
+        var i = start
+        while i < end {
+            if bytes[i] == byte {
+                return i
+            }
+
+            i += 1
+        }
+
+        return -1
+    }
+
+    /// Where 'text' first is from 'start', ending by 'end', or -1.
+    static fn find(_ bytes: Utf8View, _ start: Int, _ end: Int, _ text: String) -> Int {
+        let length = text.utf8Count
+        var i = start
+        while i + length <= end {
+            if NativeSplit.hasAt(bytes, i, text) {
+                return i
+            }
+
+            i += 1
+        }
+
+        return -1
+    }
+
+    /// Whether 'text' is somewhere from 'start', ending by 'end'.
+    static fn contains(_ bytes: Utf8View, _ start: Int, _ end: Int, _ text: String) -> Bool =>
+        NativeSplit.find(bytes, start, end, text) >= 0
+
+    /// Whether the 'length' bytes from 'a' are those from 'b'.
+    static fn same(_ bytes: Utf8View, _ a: Int, _ b: Int, _ length: Int) -> Bool {
+        for j in 0..<length {
+            if bytes[a + j] != bytes[b + j] {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn hasAt(_ bytes: Utf8View, _ at: Int, _ text: String) -> Bool {
+        let wanted = text.utf8
+        if at < 0 || at + wanted.count > bytes.count {
+            return false
+        }
+
+        for j in 0..<wanted.count {
+            if bytes[at + j] != wanted[j] {
+                return false
+            }
+        }
+
+        return true
+    }
+}

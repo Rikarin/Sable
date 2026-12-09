@@ -1361,9 +1361,15 @@ SableString *sable_heap_report(int64_t which) {
 // object with the flag) and it is never released, so it is no longer one of
 // the live objects a leak is counted from. What it keeps alive is no leak
 // either: those objects are found at exit, by walking from the immortal
-// ones, before anything is reported.
+// ones, before anything is reported. What it holds is shared as a global's
+// value is, as the first thread but the main one starts, or at once after
+// that (share_held, tasks.c): the walk that shares stops at an immortal
+// object, so it would never reach them.
 static SableObject **immortals;
 static int64_t immortal_count, immortal_capacity;
+
+extern bool sable_threaded;
+static void share_held(SableObject *object);
 
 void sable_make_immortal(void *pointer) {
     SableObject *object = pointer;
@@ -1385,6 +1391,9 @@ void sable_make_immortal(void *pointer) {
 
     immortals[immortal_count++] = object;
     spin_unlock(&tracked_lock);
+    if (__atomic_load_n(&sable_threaded, __ATOMIC_RELAXED)) {
+        share_held(object);
+    }
 }
 
 // The walk from the immortal objects: each live object found is taken out

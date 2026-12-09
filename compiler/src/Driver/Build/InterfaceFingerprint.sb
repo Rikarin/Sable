@@ -8,9 +8,9 @@ module Main
 // list's elements are its owner's children, and their parent is the owner.
 // Here a list is a node, so 'InterfaceFingerprint.children' and 'parentOf'
 // see through it. A kind is written as the C#'s number (SyntaxKindNumbers),
-// a token's place as the C#'s one-based line and column in UTF-16 units,
-// and a blanked body as the C# blanks it, a space for each UTF-16 unit, so
-// that a fingerprint, and an '.sbi' file, are the same bytes as the C#'s.
+// and a token's place as the C#'s one-based line and column in UTF-16
+// units, so that a fingerprint is the same as the C#'s. A blanked body
+// keeps its bytes' count, unlike the C#'s, which kept its UTF-16 units'.
 // The C#'s regular expression for a dotted name is matched by hand.
 
 import Compiler.CodeGen
@@ -361,10 +361,14 @@ struct InterfaceFingerprint {
         return names
     }
 
+    /// Whether a token can be a name: an identifier, or a keyword, which
+    /// names a declaration too ('struct get', 'fn region').
+    static fn isName(_ token: SyntaxToken) -> Bool => token.kind == SableKind.IdentifierToken.raw || SyntaxFacts.isKeyword(token.kind as SableKind)
+
     static fn lastName(_ extended: ExtensionDeclarationSyntax) -> String? {
         var last: String? = none
         for token in extended.type.node.descendantTokens() {
-            last = token.kind == SableKind.IdentifierToken.raw ? token.text : last
+            last = InterfaceFingerprint.isName(token) ? token.text : last
         }
 
         return last
@@ -405,7 +409,7 @@ struct InterfaceFingerprint {
 
         var identifiers = Set<String>()
         for token in tree.root.descendantTokens() {
-            if token.kind == SableKind.IdentifierToken.raw {
+            if InterfaceFingerprint.isName(token) {
                 identifiers.insert(token.text)
             }
         }
@@ -429,7 +433,7 @@ struct InterfaceFingerprint {
     static fn declaredName(_ member: SyntaxNode) -> String {
         // 'fn Type.method' adds to a type, as an extension does.
         if let f = FunctionDeclarationSyntax.cast(member) {
-            return f.dotToken == none && f.identifier.kind == SableKind.IdentifierToken.raw ? f.identifier.text : DeclarationPrint.everyone
+            return f.dotToken == none && InterfaceFingerprint.isName(f.identifier) ? f.identifier.text : DeclarationPrint.everyone
         }
 
         if let s = StructDeclarationSyntax.cast(member) {
@@ -465,7 +469,8 @@ struct InterfaceFingerprint {
 }
 
 /// A file's text with what the C# reads of it by UTF-16 unit: a byte
-/// offset's one-based line and column, a body blanked, the dotted names.
+/// offset's one-based line and column, the dotted names; and its bodies
+/// blanked.
 final class TextPlaces {
     let text: String
     let bytes: U8[>..]
@@ -485,8 +490,9 @@ final class TextPlaces {
 
     /// The text with each body left out of what other units see: a block
     /// becomes an empty one, an expression '0', and the rest spaces — a
-    /// space for each UTF-16 unit — with its line breaks kept, so that
-    /// everything after it is where it was.
+    /// space for each byte — with its line breaks kept, so that everything
+    /// after it is at the byte offset it was: where a node of the file as
+    /// written is looked for (SilGen.counterpart, #715).
     fn blanked(_ bodies: (start: Int, end: Int)[>..]) -> String {
         if bodies.isEmpty {
             return text
@@ -502,36 +508,19 @@ final class TextPlaces {
             }
 
             let block = bytes[body.start] == 0x7B
-            var first = true
             while at < body.end {
                 let b = bytes[at]
-                var length = 1
-                if b >= 0xF0 {
-                    length = 4
-                } else if b >= 0xE0 {
-                    length = 3
-                } else if b >= 0xC0 {
-                    length = 2
-                }
-
-                let units = length == 4 ? 2 : 1
-                let last = at + length >= body.end
                 if b == 0x0A || b == 0x0D {
                     built.append(b)
+                } else if at == body.start {
+                    built.append(block ? 0x7B : 0x30)
+                } else if block && at + 1 == body.end {
+                    built.append(0x7D)
                 } else {
-                    for unit in 0..<units {
-                        if first && unit == 0 {
-                            built.append(block ? 0x7B : 0x30)
-                        } else if block && last && unit == units - 1 {
-                            built.append(0x7D)
-                        } else {
-                            built.append(0x20)
-                        }
-                    }
+                    built.append(0x20)
                 }
 
-                first = false
-                at += length
+                at += 1
             }
         }
 
@@ -711,7 +700,7 @@ final class FingerprintWriter {
     }
 
     fn token(_ token: SyntaxToken, _ positional: Bool) {
-        if token.kind == SableKind.IdentifierToken.raw {
+        if InterfaceFingerprint.isName(token) {
             mentions.insert(token.text)
         }
 
@@ -887,12 +876,12 @@ final class FingerprintWriter {
         }
 
         for token in tokens {
-            if token.kind != SableKind.IdentifierToken.raw && token.kind != SableKind.DotToken.raw {
+            if !InterfaceFingerprint.isName(token) && token.kind != SableKind.DotToken.raw {
                 return false
             }
         }
 
         let last = tokens[tokens.count - 1]
-        return last.kind == SableKind.IdentifierToken.raw && concreteTypes.contains(last.text)
+        return InterfaceFingerprint.isName(last) && concreteTypes.contains(last.text)
     }
 }

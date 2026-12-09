@@ -1,0 +1,168 @@
+module Main
+
+// Random registries for the PubGrub resolver, and random text for the
+// version parsers it rests on (#692): ResolverFuzzTests of v0.9.3's
+// tests/Sable.CodeGen.Tests, each its fixed seed and count. The resolver
+// must end with an answer or a resolution error; an answer must satisfy
+// every requirement of every version chosen, choose only what the root
+// needs, and choose nothing yanked the lock did not hold; a failure must
+// be right: where no pre-release complicates the rules, every assignment
+// is tried, and none may work. The long runs are 'sable fuzz''s, of the
+// targets Main.resolverRegistry and Main.resolverVersionText (compiler/fuzz/Driver.sb).
+// The C#'s ten seconds a registry is not kept: no test here may depend on
+// the clock, and 'sable fuzz' has its own limit for an input that hangs.
+// Run from the repository's root with
+//
+//     sable test compiler/fuzz compiler/src compiler/tests
+
+import Sable.Collections
+import Sable.Testing
+import Sable.Text
+
+@test
+fn randomRegistriesResolveCorrectlyOrFailTruthfully() {
+    var random = SeededRandomNumberGenerator(seed: 20261122)
+    var solved = 0
+    for _ in 0..<300 {
+        let (problem, done) = ResolverCheck.check(RegistryGenerator.registry(&random))
+        if let wrong = problem {
+            fail(wrong)
+            return
+        }
+
+        solved += done ? 1 : 0
+    }
+
+    expect(solved > 0, "no registry was solved")
+}
+
+/// A registry's text reads back as the same registry: what a failure prints
+/// is the input that reproduces it, here and for the fuzz target, whose
+/// inputs are that text.
+@test
+fn aRegistryReadsBackFromItsText() {
+    var random = SeededRandomNumberGenerator(seed: 20261126)
+    for _ in 0..<200 {
+        let text = RegistryGenerator.registry(&random).description
+        let again = MemoryRegistry.parse(text).description
+        if again != text {
+            fail("the registry reads back as\n\(again)\nfrom\n\(text)")
+            return
+        }
+    }
+}
+
+let versionAlphabet: String[>..] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "-", "+", "^", "~", "=", "<", ">", "*", "x", "X", ",", " ", "a", "b", "z", "\t"]
+
+/// Text of the version parsers' alphabet, at random.
+fn versionNoise(_ random: inout SeededRandomNumberGenerator) -> String {
+    let text = TextBuilder()
+    for _ in 0..<Int.random(in: 0..<14, using: &random) {
+        text.append(versionAlphabet[Int.random(in: 0..<versionAlphabet.count, using: &random)])
+    }
+
+    return text.build()
+}
+
+/// What is wrong with how the version parsers read the text: a version
+/// that does not write as itself. (What the C# caught as thrown is a
+/// crash here, which fails the test as well.)
+fn versionTextProblem(_ text: String) -> String? {
+    if let version = SemVersion.parse(text).0 {
+        guard let again = SemVersion.parse(version.description).0, again == version, again.description == version.description else {
+            return "'\(text)' does not round-trip"
+        }
+    }
+
+    _ = VersionReq.parse(text)
+    return none
+}
+
+@test
+fn randomTextNeverThrowsFromTheVersionParsers() {
+    var random = SeededRandomNumberGenerator(seed: 20261123)
+    for _ in 0..<5000 {
+        let text = Int.random(in: 0..<2, using: &random) == 0 ? versionNoise(&random) : RegistryGenerator.requirement(&random)
+        if let problem = versionTextProblem(text) {
+            fail(problem)
+            return
+        }
+    }
+}
+
+/// A requirement naming a whole version ('^1.2.3', '~1.2.3', '=1.2.3',
+/// '>=1.2.3', '<=1.2.3') admits that version, whatever its numbers.
+@test
+fn aRequirementNamingAVersionAdmitsIt() {
+    var random = SeededRandomNumberGenerator(seed: 20261124)
+    let operators = ["", "^", "~", "=", ">=", "<="]
+    let numbers = ["0", "1", "2", "7", "10", "4294967296", "9223372036854775806", "9223372036854775807"]
+    for _ in 0..<2000 {
+        let major = numbers[Int.random(in: 0..<numbers.count, using: &random)]
+        let minor = numbers[Int.random(in: 0..<numbers.count, using: &random)]
+        let patch = numbers[Int.random(in: 0..<numbers.count, using: &random)]
+        let version = "\(major).\(minor).\(patch)"
+        let text = operators[Int.random(in: 0..<operators.count, using: &random)] + version
+        guard let requirement = VersionReq.parse(text).0 else {
+            continue
+        }
+
+        expect(requirement.set.contains(SemVersion.parse(version).0!), "'\(text)' does not admit \(version): it is \(requirement.set.description)")
+    }
+}
+
+@test
+fn theSetAlgebraAgreesWithMembership() {
+    var random = SeededRandomNumberGenerator(seed: 20261125)
+    var samples: SemVersion[>..] = []
+    for major in [0, 1, 2, 3] {
+        for minor in [0, 1, 2] {
+            for patch in [0, 1, 3] {
+                samples.append(SemVersion(major, minor, patch))
+                samples.append(SemVersion(major, minor, patch, ["0"]))
+                samples.append(SemVersion(major, minor, patch, ["alpha"]))
+                samples.append(SemVersion(major, minor, patch, ["rc", "1"]))
+            }
+        }
+    }
+
+    for _ in 0..<1000 {
+        let a = randomSet(&random)
+        let b = randomSet(&random)
+        let either = a.union(b)
+        let intersection = a.intersect(b)
+        let complement = a.complement()
+        let difference = a.difference(b)
+        for v in samples {
+            let inA = a.contains(v)
+            let inB = b.contains(v)
+            let context = "\(v.description) in A = \(a.description), B = \(b.description)"
+            if either.contains(v) != (inA || inB) || intersection.contains(v) != (inA && inB) || complement.contains(v) == inA || difference.contains(v) != (inA && !inB) || (a.isSubset(of: b) && inA && !inB) || (a.isDisjoint(from: b) && inA && inB) {
+                fail("the algebra disagrees with membership: \(context)")
+                return
+            }
+        }
+
+        expect(a.complement().complement().equals(a), "double complement of \(a.description)")
+    }
+}
+
+/// A set of a random requirement: as it is, its complement, or its union
+/// with another's.
+fn randomSet(_ random: inout SeededRandomNumberGenerator) -> VersionSet {
+    while true {
+        if let requirement = VersionReq.parse(RegistryGenerator.requirement(&random)).0 {
+            let set = requirement.set
+            let way = Int.random(in: 0..<4, using: &random)
+            if way == 0 {
+                return set.complement()
+            }
+
+            if way == 1, let other = VersionReq.parse(RegistryGenerator.requirement(&random)).0 {
+                return set.union(other.set)
+            }
+
+            return set
+        }
+    }
+}

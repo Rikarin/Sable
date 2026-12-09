@@ -1,20 +1,24 @@
 module Sable.Time
 
 // The system's time zone database: TZif files (RFC 8536) under a zoneinfo
-// directory, one per IANA id, as every Unix system keeps them. Windows
-// keeps its zones in the registry, by its own names and rules, and has no
-// TZif files: there the directories are TZDIR's and a 'zoneinfo' folder
-// beside the executable, which a program that wants IANA zones ships, and
-// the system's zone is the rule its clocks keep this year (docs/06 says
-// why this rather than the registry or ICU).
+// directory, one per IANA id, as every Unix system keeps them. Windows has
+// no TZif files: there the directories are TZDIR's and a 'zoneinfo' folder
+// beside the executable, and after them the IANA zones of the ICU data
+// Windows ships (TimeZone+Icu.sb); the system's zone is the IANA zone of
+// the Windows id it is set to (CLDR's table, TimeZone+Windows.sb). docs/06
+// says why.
 
 extension TimeZone {
-    /// The zone of the IANA id, read from the system's database; "UTC" (and
-    /// "Etc/UTC", "GMT", "Z") is UTC wherever there is no database.
-    /// `.NotFound` when there is no zone of the id, `.Malformed` when its
-    /// file is not TZif.
+    /// The zone of the IANA id, read from the system's database: TZif files
+    /// (on Windows a `zoneinfo` folder beside the executable), and on
+    /// Windows, after them, the ICU data it ships, whose zones name their
+    /// offsets by number ("+01"). "UTC" (and "Etc/UTC", "GMT", "Z") is UTC
+    /// wherever there is no database. A Windows id ("Central Europe
+    /// Standard Time") is the zone CLDR's table gives it for the world,
+    /// by that zone's IANA id. `.NotFound` when there is no zone of the
+    /// id, `.Malformed` when its file is not TZif.
     ///
-    /// ```sable
+    /// ```sable skip(if: TimeZone.identifiers().isEmpty, "there is no time zone database")
     /// let kolkata = try! TimeZone.find("Asia/Kolkata")
     /// assert(kolkata.id == "Asia/Kolkata" && kolkata.isFixed == false)
     /// assert((try? TimeZone.find("Nowhere/Special")) == none)
@@ -30,6 +34,18 @@ extension TimeZone {
 
         if id == "UTC" || id == "Etc/UTC" || id == "GMT" || id == "Etc/GMT" || id == "Z" {
             return TimeZone.utc
+        }
+
+        if isPlausibleZoneId(id) {
+            if let zone = TimeZone.fromIcu(id) {
+                return zone
+            }
+        }
+
+        if let iana = TimeZone.ianaId(ofWindows: id) {
+            if iana != id {
+                return try TimeZone.find(iana)
+            }
         }
 
         throw .NotFound(id: id)
@@ -49,7 +65,10 @@ extension TimeZone {
     /// The zone the system is set to: the `TZ` variable's (an id, a path
     /// to a TZif file, or a POSIX rule), else on Unix the zone
     /// `/etc/localtime` is, or `/etc/timezone` names, and on Windows the
-    /// rule its clocks keep this year, whose id is the rule
+    /// IANA zone of the Windows id it is set to, in the user's region
+    /// (Windows's "Country or region"; CLDR's table), or where there is
+    /// none of that, or its clocks keep standard time all year, the rule
+    /// they keep this year, whose id is the rule
     /// ("<+01>-1<+02>,M3.5.0/2,M10.5.0/3"); UTC where there is none of
     /// those.
     public static fn system() -> TimeZone {
@@ -77,6 +96,12 @@ extension TimeZone {
         }
 
         if Platform.operatingSystem == .Windows {
+            if let iana = TimeZone.ianaId(ofWindows: Runtime.systemText(7), territory: Runtime.systemText(8)) {
+                if let zone = try? TimeZone.find(iana) {
+                    return zone
+                }
+            }
+
             return (try? TimeZone.posix(Runtime.systemText(6))) ?? TimeZone.utc
         }
 
@@ -103,7 +128,8 @@ extension TimeZone {
     }
 
     /// Every id of the system's database, in order: "Africa/Abidjan" to
-    /// "Zulu". Empty where there is none.
+    /// "Zulu"; on Windows, where there are no TZif files, those of the ICU
+    /// data it ships. Empty where there is none.
     public static fn identifiers() -> String[>..] {
         var ids: String[>..] = []
         for directory in zoneinfoDirectories() {
@@ -111,6 +137,10 @@ extension TimeZone {
             if !ids.isEmpty {
                 break
             }
+        }
+
+        if ids.isEmpty {
+            ids = TimeZone.icuIdentifiers()
         }
 
         ids.sort()

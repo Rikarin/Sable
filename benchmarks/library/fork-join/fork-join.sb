@@ -1,0 +1,80 @@
+module ForkJoin
+
+import Sable.Concurrency
+import Sable.Testing
+
+// A binary tree built over a million items by fork-join, as a BVH's build
+// is (#641): each node's items partitioned around their mean, an uneven
+// split known only once the partition has run, and the two halves built in
+// two tasks, each writing its own range of the items' order and of the
+// node slots, without copying. Ranges under 'cutoff' are built on the
+// thread that has them. Against .NET's Parallel.Invoke over spans.
+
+let cutoff = 4096
+
+fn build(_ keys: Int[:], _ order: ArrayChunk<Int>, _ start: Int, _ count: Int, _ nodes: ArrayChunk<Int>, _ slot: Int) {
+    if count == 1 {
+        nodes[slot] = order[start]
+        return
+    }
+
+    var sum = 0
+    for k in start..<start + count {
+        sum += keys[order[k]]
+    }
+
+    var middle = start
+    for k in start..<start + count {
+        if keys[order[k]] * count < sum {
+            order.swapAt(k, middle)
+            middle += 1
+        }
+    }
+
+    let below = middle - start
+    let left = below == 0 || below == count ? count / 2 : below
+    nodes[slot] = -left
+    let rightSlot = slot + 2 * left
+    if count >= cutoff {
+        _ = parallelSplit(order, at: start + left, nodes, at: rightSlot, { o, n in
+            build(keys, o, start, left, n, slot + 1)
+        }, { o, n in
+            build(keys, o, 0, count - left, n, 0)
+        })
+    } else {
+        build(keys, order, start, left, nodes, slot + 1)
+        build(keys, order, start + left, count - left, nodes, rightSlot)
+    }
+}
+
+fn run(_ keys: Int[:]) -> String {
+    let count = keys.count
+    var order = (0..<count).toArray()
+    var nodes: Int[>..] = []
+    nodes.append(repeating: 0, count: 2 * count - 1)
+    _ = parallelSplit(&order, at: count, &nodes, at: 2 * count - 1, { o, n in
+        build(keys, o, 0, count, n, 0)
+    }, { _, _ in })
+
+    var check = 0
+    var i = 0
+    while i < nodes.count {
+        check = check &* 31 &+ nodes[i]
+        i += 1
+    }
+
+    return "\(order[0]) \(order[count / 2]) \(nodes[1]) \(check)"
+}
+
+@bench(tags: ["wall"])
+fn measure(_ b: Bencher) {
+    var keys: Int[>..] = []
+    var x = 12345
+    for _ in 0..<1_000_000 {
+        x = (x &* 1103515245 &+ 12345) & 0x7fffffff
+        keys.append((x >> 8) % 100_000)
+    }
+
+    let held: Int[:] = keys
+    b.check(b.iterate { run(held) })
+}

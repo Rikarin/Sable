@@ -62,7 +62,7 @@ struct TestHarness {
     /// 'optLevel' is the level whose SIL passes are run (every one of them
     /// when none); 'apart' keeps each test a function of its own, inlined
     /// nowhere, to look at what it became. TestHarness.Compile.
-    static fn compile(_ trees: SourceFile[>..], kind: TestKind = .Test, docExamples: Bool = false, coverage: CoverageRequest? = none, documented: ((String) -> Bool)? = none, checkExclusivity: Bool = true, debugDirectory: String? = none, optLevel: String? = none, apart: Bool = false, target: NativeTarget? = none) -> HarnessResult {
+    static fn compile(_ trees: SourceFile[>..], kind: TestKind = .Test, docExamples: Bool = false, coverage: CoverageRequest? = none, documented: ((String) -> Bool)? = none, checkExclusivity: Bool = true, debugDirectory: String? = none, optLevel: String? = none, apart: Bool = false, target: NativeTarget? = none, profile: (any SilPass)? = none, madeAgain: Bool = false) -> HarnessResult {
         var result = HarnessResult()
         var program = trees
         if docExamples {
@@ -121,7 +121,7 @@ struct TestHarness {
         // A fuzz harness is a library, lowered whole: the standard library's
         // bodies are checked with it.
         let check = wholeLibrary || kind == .Fuzz ? none : LibraryCheck.checkFor(compilation, withHarness)
-        let standard = check?.skipped
+        let standard = madeAgain ? check?.files : check?.skipped
         let harnessErrors = TestHarness.errors(compilation, primary, standard)
         if !harnessErrors.isEmpty {
             result.errors = harnessErrors.map { "internal error: the \(TestHarness.harnessModule) harness did not compile:\n\($0)" }
@@ -165,6 +165,14 @@ struct TestHarness {
         if !problems.isEmpty {
             result.errors = problems.map { "internal error: SIL verification failed: \($0)" }
             return result
+        }
+
+        // Checked and lowered whole, and all well: the library checks
+        // cleanly, and the harness is made again with it lowered on demand,
+        // as every later one is (Pipeline.compileOnce, #750).
+        if check != none && standard == none {
+            check?.passed()
+            return TestHarness.compile(trees, kind: kind, docExamples: docExamples, coverage: coverage, documented: documented, checkExclusivity: checkExclusivity, debugDirectory: debugDirectory, optLevel: optLevel, apart: apart, target: target, profile: profile, madeAgain: true)
         }
 
         if apart {
@@ -214,7 +222,7 @@ struct TestHarness {
             do {
                 // Over what the harness can reach, as a build's.
                 SilPassManager.removeUnreachable(silModule)
-                try SilPassManager.run(silModule, optLevel == none ? SilPassManager.defaultPasses : SilPassManager.forLevel(optLevel!))
+                try SilPassManager.run(silModule, optLevel == none ? SilPassManager.defaultPasses : SilPassManager.forLevel(optLevel!, profile))
             } catch {
                 result.errors = ["internal error: \(error)"]
                 return result
@@ -227,10 +235,6 @@ struct TestHarness {
             result.llvmIr = LlvmEmitter.emitWithDebugInfo(silModule, directory, target: target ?? NativeTarget.host, optimised: optimised, sources: Pipeline.embeddedSources(compilation.syntaxTrees, program))
         } else {
             result.llvmIr = LlvmEmitter.emit(silModule, target: target ?? NativeTarget.host)
-        }
-
-        if standard == none {
-            check?.passed()
         }
 
         return result

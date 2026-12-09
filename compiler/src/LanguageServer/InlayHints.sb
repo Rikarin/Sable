@@ -130,6 +130,26 @@ final class RootSummaries {
     }
 }
 
+/// What lowering for the checks knows of a compilation's library files —
+/// the standard library's and the dependencies' (the C#'s LibraryKnowledge):
+/// 'skipped', once they are known to check cleanly, says which files to
+/// leave alone; 'passed' records that they were checked whole with nothing
+/// found.
+struct LibraryKnowledge {
+    let skipped: ((SourceFile) -> Bool)?
+    let passed: () -> Void
+
+    /// What LibraryCheck knows of the compilation's files besides 'own':
+    /// the knowledge the server lowers with.
+    static fn of(_ compilation: Compilation, _ own: SourceFile[>..]) -> LibraryKnowledge? {
+        guard let check = LibraryCheck.checkFor(compilation, own) else {
+            return none
+        }
+
+        return LibraryKnowledge(skipped: check.skipped, passed: { check.passed() })
+    }
+}
+
 /// What lowering a package for its checks found (RootSummaries), as the
 /// thread that lowered it hands it back: Sendable.
 struct LoweredChecks {
@@ -164,14 +184,19 @@ struct LoweredChecks {
     /// program with type errors is lowered only for 'roots'. 'own' are the
     /// package's own trees among 'trees'. A lowering that panics has
     /// nothing to show, and says so in the log.
-    static fn compute(_ trees: SourceFile[>..], _ own: SourceFile[>..], _ generation: Int, _ key: String, roots: Bool) -> LoweredChecks {
+    /// 'libraryCheck': what is known of the library files, asked with the
+    /// compilation and 'own'.
+    static fn compute(
+        _ trees: SourceFile[>..], _ own: SourceFile[>..], _ generation: Int, _ key: String, roots: Bool,
+        libraryCheck: (Compilation, SourceFile[>..]) -> LibraryKnowledge? = LibraryKnowledge.of
+    ) -> LoweredChecks {
         let started = Runtime.monotonicNanoseconds()
         let name = key.isEmpty ? "the loose files" : key
         var found = LoweredChecks(generation, key)
         var known = false
         do {
             try Task.catchingPanic({ () -> Void in
-                found = LoweredChecks.lower(trees, own, generation, key, roots: roots, &known)
+                found = LoweredChecks.lower(trees, own, generation, key, roots: roots, &known, libraryCheck: libraryCheck)
             })
         } catch {
             found = LoweredChecks(generation, key)
@@ -183,15 +208,19 @@ struct LoweredChecks {
         return found
     }
 
-    static fn lower(_ trees: SourceFile[>..], _ own: SourceFile[>..], _ generation: Int, _ key: String, roots: Bool, _ knownClean: inout Bool) -> LoweredChecks {
+    static fn lower(
+        _ trees: SourceFile[>..], _ own: SourceFile[>..], _ generation: Int, _ key: String, roots: Bool, _ knownClean: inout Bool,
+        libraryCheck: (Compilation, SourceFile[>..]) -> LibraryKnowledge? = LibraryKnowledge.of
+    ) -> LoweredChecks {
         var summaries = LoweredChecks(generation, key)
-        let compilation = Compilation(trees, LspWorkspace.options)
+        // For the system and architecture the trees were parsed for (#698).
+        let compilation = Compilation(trees, LspLibrary.machineOf(trees.isEmpty ? LspWorkspace.options : trees[0].options))
 
         // The standard library and the dependencies' files, once they are
         // known to check cleanly with a program like this one — the
         // dependencies' by their text — are lowered only where the program
         // reaches, and their bodies are not checked again.
-        let library = LibraryCheck.checkFor(compilation, own)
+        let library = libraryCheck(compilation, own)
         let clean = library?.skipped
         knownClean = clean != none
 
@@ -242,7 +271,9 @@ struct LoweredChecks {
             // Checked and lowered whole, with nothing to say: what the next
             // compilation — this server's, a build's — need not learn again.
             if clean == none && lowering.isEmpty {
-                library?.passed()
+                if let known = library {
+                    known.passed()
+                }
             }
         } else if roots {
             // A program the lowering cannot take yet has no summaries to
@@ -365,8 +396,9 @@ extension LanguageServer {
     /// into — where the borrow checker infers them.
     fn inlayHints(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let document = try documentOf(snapshot, parameters)
-        if !inlayHints {
-            // Turned off by the editor's 'inlayHints' setting.
+        let kinds = inlayHints.shown
+        if !inlayHints.anyOn {
+            // Turned off by the editor's 'inlayHints' settings.
             return array([])
         }
 
@@ -385,7 +417,7 @@ extension LanguageServer {
         // Root inference runs on SIL, and lowering the workspace is not
         // free: only when something here returns a reference.
         var summaries: RootSummaries? = none
-        if members.contains(where: { LanguageServer.returnsReference($0) }) || members.contains(where: { LanguageServer.takesAddress($0) }) {
+        if kinds.roots && (members.contains(where: { LanguageServer.returnsReference($0) }) || members.contains(where: { LanguageServer.takesAddress($0) })) {
             summaries = try loweredChecks(analysis, roots: true)
         }
 
@@ -393,8 +425,8 @@ extension LanguageServer {
         var hints: JsonValue[>..] = []
         for each in members {
             let model = fileModel.getMemberModel(each)
-            LanguageServer.addTypeHints(document, model, each, start, end, summaries, &hints)
-            LanguageServer.addCallAndClosureHints(document, model, each, start, end, &hints)
+            LanguageServer.addTypeHints(document, model, each, start, end, summaries, kinds, &hints)
+            LanguageServer.addCallAndClosureHints(document, model, each, start, end, kinds, &hints)
             if let function = FunctionDeclarationSyntax.cast(each), let result = function.returnClause, let known = summaries,
                 let symbol = model.getSymbolOf(each) as? FunctionSymbol, let names = known.rootsOf(symbol) {
                 var tooltip = "'\(symbol.name)' returns a reference that may refer into "
@@ -444,7 +476,8 @@ extension LanguageServer {
     static fn quotedNames(_ names: String[>..]) -> String => names.map({ "'\($0)'" }).joined(separator: " and ")
 
     static fn addTypeHints(
-        _ document: LspDocument, _ model: SemanticModel, _ declaration: SyntaxNode, _ start: Int, _ end: Int, _ summaries: RootSummaries?, _ hints: inout JsonValue[>..]
+        _ document: LspDocument, _ model: SemanticModel, _ declaration: SyntaxNode, _ start: Int, _ end: Int, _ summaries: RootSummaries?, _ kinds: InlayHintKinds,
+        _ hints: inout JsonValue[>..]
     ) {
         var localRoots: (local: LocalSymbol, roots: Set<String>)[>..] = []
         for node in declaration.descendantNodes() {
@@ -467,7 +500,7 @@ extension LanguageServer {
                 continue
             }
 
-            if statement.declarator.typeAnnotation == none && !local.type.isError {
+            if kinds.types && statement.declarator.typeAnnotation == none && !local.type.isError {
                 hints.append(object([
                     member("position", Lsp.position(document.lines.positionOf(binding.identifier.span.end))),
                     member("label", text(": " + SymbolDisplay.type(local.type))),
@@ -475,7 +508,7 @@ extension LanguageServer {
                 ]))
             }
 
-            if holdsReference, let rootedIn = localRoots.first(where: { $0.local === local }), !rootedIn.roots.isEmpty {
+            if kinds.roots && holdsReference, let rootedIn = localRoots.first(where: { $0.local === local }), !rootedIn.roots.isEmpty {
                 var names: String[>..] = []
                 for name in rootedIn.roots {
                     names.append(name)
@@ -492,9 +525,15 @@ extension LanguageServer {
     /// it — where the call takes more than one and the argument does not
     /// already say it; and a closure's parameter and result types, where
     /// they are inferred.
-    static fn addCallAndClosureHints(_ document: LspDocument, _ model: SemanticModel, _ declaration: SyntaxNode, _ start: Int, _ end: Int, _ hints: inout JsonValue[>..]) {
+    static fn addCallAndClosureHints(
+        _ document: LspDocument, _ model: SemanticModel, _ declaration: SyntaxNode, _ start: Int, _ end: Int, _ kinds: InlayHintKinds, _ hints: inout JsonValue[>..]
+    ) {
         for node in declaration.descendantNodes() {
             if node.span.end < start || node.span.start > end {
+                continue
+            }
+
+            if !kinds.parameterNames && InvocationExpressionSyntax.cast(node) != none || !kinds.closureTypes && InvocationExpressionSyntax.cast(node) == none {
                 continue
             }
 
@@ -692,6 +731,74 @@ extension LanguageServer {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Which inlay hints the editor wants (#701): the 'inlayHints' setting's
+/// 'enable', for all of them, and a switch for each kind.
+struct InlayHintKinds {
+    /// Whether any is shown: 'enable', apart from the kinds' switches.
+    var enabled: Bool = true
+
+    /// A local's type, where it is inferred.
+    var types: Bool = true
+
+    /// A closure's parameter and result types, where they are inferred.
+    var closureTypes: Bool = true
+
+    /// The parameter an argument without a label is for.
+    var parameterNames: Bool = true
+
+    /// What a reference a local holds, or a function returns, may refer into.
+    var roots: Bool = true
+
+    init() { }
+
+    /// The kinds shown: none while 'enable' is off, whatever their switches say.
+    var shown: InlayHintKinds {
+        get {
+            var kinds = self
+            if !enabled {
+                kinds.types = false
+                kinds.closureTypes = false
+                kinds.parameterNames = false
+                kinds.roots = false
+            }
+
+            return kinds
+        }
+    }
+
+    var anyOn: Bool => enabled && (types || closureTypes || parameterNames || roots)
+
+    /// '"inlayHints": false', '{ "enable": false }', and a switch of each
+    /// kind ('{ "types": false, "parameterNames": true }'): what is not
+    /// given keeps what it was. 'enable' turns every kind off while it is
+    /// off, and leaves their switches as they are.
+    mutating fn read(_ value: JsonValue) {
+        if let on = LanguageServer.enabled(object([member("inlayHints", value)]), "inlayHints") {
+            enabled = on
+        }
+
+        if !Lsp.isObject(value) {
+            return
+        }
+
+        if let given = Lsp.get(value, "types"), let on = asBool(given) {
+            types = on
+        }
+
+        if let given = Lsp.get(value, "closureTypes"), let on = asBool(given) {
+            closureTypes = on
+        }
+
+        if let given = Lsp.get(value, "parameterNames"), let on = asBool(given) {
+            parameterNames = on
+        }
+
+        if let given = Lsp.get(value, "roots"), let on = asBool(given) {
+            roots = on
         }
     }
 }

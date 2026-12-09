@@ -8,6 +8,7 @@ module Main
 // 'sable diag trace' is DiagTrace.sb's.
 
 import Sable.Collections
+import Sable.CommandLine
 import Sable.Concurrency
 import Sable.IO
 import Sable.IO.Ipc
@@ -39,15 +40,17 @@ final class DiagTask {
     }
 }
 
-/// No program with the pid listens: DiagnosticsUnavailableException's
-/// message.
+/// No program with the pid listens (DiagnosticsUnavailableException's
+/// message), or, 'busy', its endpoint took no connection in time: another
+/// tool's was being answered.
 struct DiagUnavailable: Error {
     var message: String
+    var busy: Bool = false
 }
 
 struct DiagCommand {
     static fn usage() -> String {
-        return Commands.find("diag")!.usage
+        return Commands.find("diag")!.help()
     }
 
     static fn badUsage() -> Int {
@@ -55,9 +58,10 @@ struct DiagCommand {
         return 2
     }
 
-    static fn run(_ arguments: String[>..]) -> Int {
-        if arguments.count == 2 && arguments[0] == "analyze" {
-            let path = arguments[1]
+    static fn run(_ parsed: ParsedArguments) -> Int {
+        let command = parsed.subcommand ?? ""
+        if command == "analyze" {
+            let path = parsed.value("file") ?? ""
             if !File.exists(path) || Directory.exists(path) {
                 Lines.error("sable diag: there is no dump \(path)")
                 return 1
@@ -66,52 +70,15 @@ struct DiagCommand {
             return DiagCommand.analyze(Library.source(path))
         }
 
-        if arguments.count < 2 {
+        guard let pid = DiagCommand.parseDigits(parsed.value("pid") ?? "") else {
             return DiagCommand.badUsage()
         }
 
-        guard let pid = DiagCommand.parseDigits(arguments[1]) else {
-            return DiagCommand.badUsage()
-        }
-
-        var options: Dictionary<String, String> = [:]
-        var keys: String[>..] = []
-        let last = arguments[arguments.count - 1]
-        let retained = arguments.count >= 3 && last == "--retained"
-        let allThreads = arguments.count >= 3 && last == "--all-threads"
-        let end = arguments.count - (retained || allThreads ? 1 : 0)
-        var i = 2
-        while i < end {
-            let option = arguments[i]
-            let known = option == "--refresh" || option == "--duration" || option == "--interval" || option == "-o" || option == "--sample-every" || option == "--samples"
-            if i + 1 >= arguments.count || !known {
-                return DiagCommand.badUsage()
-            }
-
-            if options[option] == none {
-                keys.append(option)
-            }
-
-            options[option] = arguments[i + 1]
-            i += 2
-        }
-
-        let only: (String) -> Bool = { name in
-            for key in keys {
-                if key != name {
-                    return false
-                }
-            }
-
-            return true
-        }
-
-        let command = arguments[0]
         var outcome: Int? = none
         do {
-            if command == "counters" && !retained && !allThreads && only("--refresh") {
+            if command == "counters" {
                 var refresh: F64? = none
-                if let text = options["--refresh"] {
+                if let text = parsed.value("refresh") {
                     guard let seconds = DiagCommand.parseSeconds(text) else {
                         return DiagCommand.badUsage()
                     }
@@ -120,21 +87,21 @@ struct DiagCommand {
                 }
 
                 outcome = try DiagCommand.counters(pid, refresh)
-            } else if command == "trace" && !retained && options["--refresh"] == none {
+            } else if command == "trace" {
                 // Each value read before anything is asked, as the C#'s
                 // arguments are: one that is no number is bad usage.
-                guard let duration = DiagCommand.secondsOption(options, "--duration", 10.0), let interval = DiagCommand.secondsOption(options, "--interval", 1.0),
-                    let sampleEvery = DiagCommand.secondsOption(options, "--sample-every", 10.0) else {
+                guard let duration = DiagCommand.secondsOption(parsed, "duration", 10.0), let interval = DiagCommand.secondsOption(parsed, "interval", 1.0),
+                    let sampleEvery = DiagCommand.secondsOption(parsed, "sample-every", 10.0) else {
                     return DiagCommand.badUsage()
                 }
 
-                outcome = try DiagCommand.trace(pid, duration, interval, options["-o"] ?? "sable-trace-\(pid).json", sampleEvery, options["--samples"] ?? "sable-trace-\(pid).speedscope.json", allThreads)
-            } else if command == "heap" && keys.isEmpty && !allThreads {
-                outcome = try DiagCommand.heap(pid, retained)
-            } else if command == "tasks" && keys.isEmpty && !retained && !allThreads {
+                outcome = try DiagCommand.trace(pid, duration, interval, parsed.value("output") ?? "sable-trace-\(pid).json", sampleEvery, parsed.value("samples") ?? "sable-trace-\(pid).speedscope.json", parsed.flag("all-threads"))
+            } else if command == "heap" {
+                outcome = try DiagCommand.heap(pid, parsed.flag("retained"))
+            } else if command == "tasks" {
                 outcome = try DiagCommand.tasks(pid)
-            } else if command == "dump" && !retained && !allThreads && only("-o") {
-                outcome = try DiagCommand.dump(pid, options["-o"] ?? "sable-\(pid).sabledump")
+            } else if command == "dump" {
+                outcome = try DiagCommand.dump(pid, parsed.value("output") ?? "sable-\(pid).sabledump")
             }
         } catch {
             Lines.error("sable diag: \(error.message)")
@@ -200,6 +167,12 @@ struct DiagCommand {
 
             return String.fromUtf8Lossy(answer)
         } catch {
+            // A program that listens but answers another tool: the endpoint
+            // is there, and the connection waited for it in vain.
+            if case .TimedOut = error {
+                throw DiagUnavailable(message: "the Sable program with pid \(pid) is busy: its diagnostics endpoint at \(endpoint) took no connection in 5 s; try again", busy: true)
+            }
+
             throw failure
         }
     }
@@ -594,8 +567,8 @@ struct DiagCommand {
     /// point, an exponent.
     /// An option's seconds, or 'otherwise' when it is not given; none when
     /// it is given and is no number. Seconds.
-    static fn secondsOption(_ options: Dictionary<String, String>, _ option: String, _ otherwise: F64) -> F64? {
-        guard let text = options[option] else {
+    static fn secondsOption(_ parsed: ParsedArguments, _ option: String, _ otherwise: F64) -> F64? {
+        guard let text = parsed.value(option) else {
             return otherwise
         }
 

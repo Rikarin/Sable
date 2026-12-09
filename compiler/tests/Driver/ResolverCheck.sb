@@ -1,0 +1,514 @@
+module Main
+
+// v0.9.3's tests/Sable.CodeGen.Tests/ResolverCheck.cs and the generator of
+// ResolverFuzzTests.cs (#692): a registry in memory for the resolver
+// (Driver/Packages/Resolver.sb), and what the resolver owes one. Shared by
+// ResolverFuzzTests.sb and the fuzz target Main.resolverRegistry
+// (compiler/fuzz/Driver.sb), whose inputs are a registry's text.
+
+import Sable.Collections
+import Sable.Text
+
+/// One version of a package in a MemoryRegistry.
+struct RegistryVersion {
+    let version: SemVersion
+    let yanked: Bool
+    let dependencies: (pkg: String, requirement: VersionReq)[>..]
+}
+
+/// A registry in memory, with what a lock file holds deciding which yanked
+/// versions may still be chosen, as for a real one. It writes itself as
+/// text that 'parse' reads back, one version a line, so that a failing
+/// registry is its own reproducer:
+///
+///     root 1.0.0: p0 '^1.0', p1 '>=0.1, <2'
+///     p0 1.0.0 (yanked): root '1'
+///     locked: p0 1.0.0
+final class MemoryRegistry: PackageSource {
+    /// The packages in the order they were added, each its versions.
+    var names: String[>..] = []
+    var packages: Dictionary<String, RegistryVersion[>..]> = [:]
+    var lockedNames: String[>..] = []
+    var locked: Dictionary<String, SemVersion> = [:]
+
+    init() { }
+
+    fn add(_ name: String, _ version: RegistryVersion) {
+        if packages[name] == none {
+            names.append(name)
+            packages[name] = []
+        }
+
+        var list = packages[name]!
+        list.append(version)
+        packages[name] = list
+    }
+
+    fn lock(_ name: String, _ version: SemVersion) {
+        if locked[name] == none {
+            lockedNames.append(name)
+        }
+
+        locked[name] = version
+    }
+
+    fn versions(_ pkg: String) throws(PackageError) -> SemVersion[>..] => available(pkg)
+
+    /// The versions that may be chosen: not yanked, unless the lock holds it.
+    fn available(_ pkg: String) -> SemVersion[>..] {
+        var found: SemVersion[>..] = []
+        for v in packages[pkg] ?? [] where !v.yanked || SemVersion.same(locked[pkg], v.version) {
+            found.append(v.version)
+        }
+
+        return found
+    }
+
+    fn dependencies(_ pkg: String, _ version: SemVersion) throws(PackageError) -> (pkg: String, requirement: VersionReq)[>..] => dependenciesOf(pkg, version)
+
+    fn dependenciesOf(_ pkg: String, _ version: SemVersion) -> (pkg: String, requirement: VersionReq)[>..] {
+        for v in packages[pkg] ?? [] where v.version == version {
+            return v.dependencies
+        }
+
+        return []
+    }
+
+    fn exists(_ pkg: String) throws(PackageError) -> Bool => packages[pkg] != none
+
+    fn display(_ pkg: String) -> String => pkg
+
+    /// Whether a version is a pre-release or a requirement mentions one.
+    var hasPrereleases: Bool {
+        get {
+            for (_, list) in packages {
+                for v in list {
+                    if v.version.isPrerelease || v.dependencies.contains(where: { $0.requirement.mentionsPrerelease }) {
+                        return true
+                    }
+                }
+            }
+
+            return false
+        }
+    }
+
+    var description: String {
+        get {
+            let text = TextBuilder()
+            for name in names {
+                for v in packages[name]! {
+                    text.append("  \(name) \(v.version.description)\(v.yanked ? " (yanked)" : ""): ")
+                    text.append(v.dependencies.map({ "\($0.pkg) '\($0.requirement.text)'" }).joined(separator: ", "))
+                    text.append("\n")
+                }
+            }
+
+            for name in lockedNames {
+                text.append("  locked: \(name) \(locked[name]!.description)\n")
+            }
+
+            return text.build()
+        }
+    }
+
+    /// The words of the text, split at spaces.
+    static fn words(_ text: String) -> String[>..] => text.split(" ").filter({ !$0.isEmpty })
+
+    /// A registry from its text, as 'description' writes it, with whatever
+    /// does not read — a line, a version, a requirement — left out, and at
+    /// most 'most' packages of at most 'versions' versions each. The root
+    /// is always at ResolverCheck.rootVersion, with the dependencies of its
+    /// first line.
+    static fn parse(_ text: String, most: Int = 8, versions: Int = 6) -> MemoryRegistry {
+        let registry = MemoryRegistry()
+        for raw in text.split("\n") {
+            let line = raw.trimmed()
+            if line.hasPrefix("locked:") {
+                let words = MemoryRegistry.words(String(line.dropFirst(7)))
+                if words.count == 2, let at = SemVersion.parse(words[1]).0 {
+                    registry.lock(words[0], at)
+                }
+
+                continue
+            }
+
+            guard let colon = SemVersion.indexOf(line, ':') else {
+                continue
+            }
+
+            let head = MemoryRegistry.words(SemVersion.before(line, colon))
+            guard head.count >= 2 && head.count <= 3, var version = SemVersion.parse(head[1]).0 else {
+                continue
+            }
+
+            let name = head[0]
+            if name == "root" {
+                if registry.packages["root"] != none {
+                    continue
+                }
+
+                version = ResolverCheck.rootVersion
+            }
+
+            if registry.packages[name] == none && registry.names.count >= most {
+                continue
+            }
+
+            let list = registry.packages[name] ?? []
+            if list.count >= versions || list.contains(where: { $0.version == version }) {
+                continue
+            }
+
+            var dependencies: (pkg: String, requirement: VersionReq)[>..] = []
+            for (target, written) in MemoryRegistry.dependencyTexts(SemVersion.after(line, colon)) {
+                if !target.isEmpty && !dependencies.contains(where: { $0.pkg == target }), let requirement = VersionReq.parse(written).0 {
+                    dependencies.append((pkg: target, requirement: requirement))
+                }
+            }
+
+            registry.add(name, RegistryVersion(version: version, yanked: name != "root" && head.count == 3 && head[2] == "(yanked)", dependencies: dependencies))
+        }
+
+        if registry.packages["root"] == none {
+            registry.add("root", RegistryVersion(version: ResolverCheck.rootVersion, yanked: false, dependencies: []))
+        }
+
+        return registry
+    }
+
+    static fn isSpace(_ c: Char) -> Bool => c == ' ' || c == '\t'
+
+    static fn isQuote(_ c: Char) -> Bool => c.codePoint == 39
+
+    static fn text(_ chars: Char[>..], _ start: Int, _ end: Int) -> String {
+        let text = TextBuilder()
+        for i in start..<end {
+            text.append(chars[i])
+        }
+
+        return text.build()
+    }
+
+    /// Each "name 'requirement'" of a line's dependencies: the C#'s
+    /// '(\S+)\s+'([^']*)'', its name with the commas before it left out.
+    static fn dependencyTexts(_ text: String) -> (String, String)[>..] {
+        var chars: Char[>..] = []
+        for c in text {
+            chars.append(c)
+        }
+
+        var found: (String, String)[>..] = []
+        var at = 0
+        while at < chars.count {
+            // A word, then space, then a quote.
+            if MemoryRegistry.isSpace(chars[at]) {
+                at += 1
+                continue
+            }
+
+            var end = at
+            while end < chars.count && !MemoryRegistry.isSpace(chars[end]) {
+                end += 1
+            }
+
+            var quote = end
+            while quote < chars.count && MemoryRegistry.isSpace(chars[quote]) {
+                quote += 1
+            }
+
+            if quote == end || quote >= chars.count || !MemoryRegistry.isQuote(chars[quote]) {
+                at = end
+                continue
+            }
+
+            var close = quote + 1
+            while close < chars.count && !MemoryRegistry.isQuote(chars[close]) {
+                close += 1
+            }
+
+            if close >= chars.count {
+                break
+            }
+
+            // The name is the word's end that has no quote in it, as the
+            // pattern's '\S+' matches the latest start it can.
+            var start = at
+            var i = at
+            while i < end {
+                if MemoryRegistry.isQuote(chars[i]) {
+                    start = i + 1
+                }
+
+                i += 1
+            }
+
+            while start < end && chars[start] == ',' {
+                start += 1
+            }
+
+            found.append((MemoryRegistry.text(chars, start, end), MemoryRegistry.text(chars, quote + 1, close)))
+            at = close + 1
+        }
+
+        return found
+    }
+}
+
+/// What the resolver owes a registry: an answer that holds, or a failure
+/// that is true.
+struct ResolverCheck {
+    static var rootVersion: SemVersion => SemVersion(1, 0, 0)
+
+    static fn describe(_ solution: Dictionary<String, SemVersion>) -> String {
+        var keys: String[>..] = []
+        for (key, _) in solution {
+            keys.append(key)
+        }
+
+        keys.sort()
+        return keys.map({ "\($0) \(solution[$0]!.description)" }).joined(separator: ", ")
+    }
+
+    /// What is wrong with a solution, if anything.
+    static fn violation(_ registry: MemoryRegistry, _ solution: Dictionary<String, SemVersion>) -> String? {
+        if !SemVersion.same(solution["root"], ResolverCheck.rootVersion) {
+            return "the root is not chosen at its version"
+        }
+
+        for (pkg, version) in solution {
+            if !registry.available(pkg).contains(version) {
+                return "\(pkg) \(version.description) is not a version to choose"
+            }
+
+            for (dependency, requirement) in registry.dependenciesOf(pkg, version) {
+                guard let chosen = solution[dependency] else {
+                    return "\(pkg) \(version.description) needs \(dependency) '\(requirement.text)', and none is chosen"
+                }
+
+                if !requirement.set.contains(chosen) {
+                    return "\(pkg) \(version.description) needs \(dependency) '\(requirement.text)', and \(chosen.description) is chosen"
+                }
+            }
+
+            // A pre-release is chosen only where a requirement names one, or the lock holds it.
+            if version.isPrerelease && !SemVersion.same(registry.locked[pkg], version) && !ResolverCheck.asksForPrereleases(registry, pkg) {
+                return "the pre-release \(pkg) \(version.description) is chosen, and nothing asks for pre-releases of it"
+            }
+        }
+
+        // Only what the root needs, through what is chosen.
+        var needed = Set<String>(["root"])
+        var pending: String[>..] = ["root"]
+        while !pending.isEmpty {
+            let pkg = pending.removeLast()
+            for (dependency, _) in registry.dependenciesOf(pkg, solution[pkg]!) {
+                if needed.insert(dependency) {
+                    pending.append(dependency)
+                }
+            }
+        }
+
+        for (pkg, _) in solution where !needed.contains(pkg) {
+            return "\(pkg) is chosen, and nothing chosen needs it"
+        }
+
+        return none
+    }
+
+    static fn asksForPrereleases(_ registry: MemoryRegistry, _ pkg: String) -> Bool {
+        for (_, list) in registry.packages {
+            for v in list {
+                if v.dependencies.contains(where: { $0.pkg == pkg && $0.requirement.mentionsPrerelease }) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Every assignment of a version, or none, to each package: one that
+    /// satisfies every requirement, if there is one.
+    static fn bruteForce(_ registry: MemoryRegistry) -> Dictionary<String, SemVersion>? {
+        let others = registry.names.filter({ $0 != "root" })
+        var choice: Dictionary<String, SemVersion> = ["root": ResolverCheck.rootVersion]
+        return ResolverCheck.search(registry, others, 0, &choice) ? choice : none
+    }
+
+    static fn search(_ registry: MemoryRegistry, _ others: String[>..], _ index: Int, _ choice: inout Dictionary<String, SemVersion>) -> Bool {
+        if index == others.count {
+            for (pkg, version) in choice {
+                for (dependency, requirement) in registry.dependenciesOf(pkg, version) {
+                    guard let chosen = choice[dependency], requirement.set.contains(chosen) else {
+                        return false
+                    }
+                }
+            }
+
+            return true
+        }
+
+        let pkg = others[index]
+        if ResolverCheck.search(registry, others, index + 1, &choice) {
+            return true
+        }
+
+        for version in registry.available(pkg) {
+            choice[pkg] = version
+            if ResolverCheck.search(registry, others, index + 1, &choice) {
+                return true
+            }
+        }
+
+        choice[pkg] = none
+        return false
+    }
+
+    /// What is wrong with how the resolver met the registry: none when it
+    /// chose a solution that holds, or failed where trying everything finds
+    /// none (or a pre-release makes that too hard to tell); and whether it
+    /// solved it.
+    static fn check(_ registry: MemoryRegistry) -> (problem: String?, solved: Bool) {
+        var solution: Dictionary<String, SemVersion>
+        do {
+            solution = try Resolver.resolve(registry, "root", ResolverCheck.rootVersion, registry.locked)
+        } catch {
+            if !error.isResolution {
+                return (problem: "the resolver failed for another reason: \(error.message)\nthe registry:\n\(registry.description)", solved: false)
+            }
+
+            if error.message.trimmed().isEmpty {
+                return (problem: "an empty explanation\nthe registry:\n\(registry.description)", solved: false)
+            }
+
+            if !registry.hasPrereleases, let exists = ResolverCheck.bruteForce(registry) {
+                return (problem: "the resolver found no solution, but \(ResolverCheck.describe(exists)) is one\n\(error.message)\nthe registry:\n\(registry.description)", solved: false)
+            }
+
+            return (problem: none, solved: false)
+        }
+
+        if let violation = ResolverCheck.violation(registry, solution) {
+            return (problem: "\(violation); chose \(ResolverCheck.describe(solution))\nthe registry:\n\(registry.description)", solved: true)
+        }
+
+        return (problem: none, solved: true)
+    }
+}
+
+/// Random registries and requirements, of a seeded generator.
+struct RegistryGenerator {
+    static let versions: String[>..] = [
+        "0.0.1", "0.1.0", "0.1.1", "0.2.0", "1.0.0", "1.0.1", "1.1.0", "1.2.3", "2.0.0", "3.0.0",
+        "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-beta.2", "2.0.0-rc.1", "1.0.0+build.7",
+    ]
+
+    static let numbers: String[>..] = ["0", "1", "2", "3", "10", "00", "01", "x", "*", "X", "", "a", "-1", "9223372036854775807", "99999999999999999999"]
+
+    static let operators: String[>..] = ["", "^", "~", "=", ">=", ">", "<", "<=", "==", "=>", "~>", " "]
+
+    static fn below(_ count: Int, _ random: inout SeededRandomNumberGenerator) -> Int => Int.random(in: 0..<count, using: &random)
+
+    /// A requirement, mostly well formed and sometimes not.
+    static fn requirement(_ random: inout SeededRandomNumberGenerator, prereleases: Bool = true) -> String {
+        let text = TextBuilder()
+        var written = false
+        var comparators = RegistryGenerator.below(5, &random) == 0 ? 2 : 1
+        while comparators > 0 {
+            comparators -= 1
+            if written {
+                text.append(RegistryGenerator.below(8, &random) == 0 ? "," : ", ")
+            }
+
+            written = true
+            let of = RegistryGenerator.below(4, &random) == 0 ? RegistryGenerator.operators.count : 8
+            text.append(RegistryGenerator.operators[RegistryGenerator.below(of, &random)])
+            if RegistryGenerator.below(10, &random) == 0 {
+                text.append(RegistryGenerator.numbers[RegistryGenerator.below(RegistryGenerator.numbers.count, &random)])
+                continue
+            }
+
+            let most = RegistryGenerator.below(6, &random) == 0 ? 5 : 4
+            let parts = Int.random(in: 1..<most, using: &random)
+            for i in 0..<parts {
+                text.append(i == 0 ? "" : ".")
+                if RegistryGenerator.below(5, &random) == 0 {
+                    text.append(RegistryGenerator.numbers[RegistryGenerator.below(RegistryGenerator.numbers.count, &random)])
+                } else {
+                    text.append("\(RegistryGenerator.below(3, &random))")
+                }
+            }
+
+            if prereleases && RegistryGenerator.below(6, &random) == 0 {
+                text.append(RegistryGenerator.below(2, &random) == 0 ? "-alpha" : "-rc.1")
+            }
+        }
+
+        return text.build()
+    }
+
+    /// A handful of packages with a few versions each — pre-releases,
+    /// build metadata and yanked versions among them — whose versions
+    /// depend on one another (the root and themselves included, so there
+    /// are cycles), with requirements drawn from every operator, partial
+    /// and wildcard versions, comma-joined ranges; and sometimes a lock
+    /// file preferring versions that are yanked or do not exist.
+    static fn registry(_ random: inout SeededRandomNumberGenerator) -> MemoryRegistry {
+        let registry = MemoryRegistry()
+
+        // Half the registries without pre-releases, whose failures can be checked by trying everything.
+        let prereleases = RegistryGenerator.below(2, &random) == 0
+        var names: String[>..] = []
+        for i in 0..<Int.random(in: 1..<6, using: &random) {
+            names.append("p\(i)")
+        }
+
+        var targets = names
+        targets.append("root")
+        targets.append("ghost")
+        registry.add("root", RegistryVersion(version: ResolverCheck.rootVersion, yanked: false, dependencies: RegistryGenerator.dependencies("root", targets, prereleases, &random)))
+        for name in names {
+            var pool = RegistryGenerator.versions.filter({ prereleases || !$0.contains("-") })
+            var chosen: SemVersion[>..] = []
+            let count = Int.random(in: 1..<5, using: &random)
+            while chosen.count < count && !pool.isEmpty {
+                let picked = pool.remove(at: RegistryGenerator.below(pool.count, &random))
+                let version = SemVersion.parse(picked).0!
+                if !chosen.contains(where: { $0.release == version.release && $0.prerelease == version.prerelease }) {
+                    chosen.append(version)
+                }
+            }
+
+            for version in chosen {
+                let yanked = RegistryGenerator.below(6, &random) == 0
+                registry.add(name, RegistryVersion(version: version, yanked: yanked, dependencies: RegistryGenerator.dependencies(name, targets, prereleases, &random)))
+            }
+
+            if RegistryGenerator.below(4, &random) == 0 {
+                registry.lock(name, RegistryGenerator.below(5, &random) == 0 ? SemVersion(9, 9, 9) : chosen[RegistryGenerator.below(chosen.count, &random)])
+            }
+        }
+
+        return registry
+    }
+
+    static fn dependencies(_ own: String, _ targets: String[>..], _ prereleases: Bool, _ random: inout SeededRandomNumberGenerator) -> (pkg: String, requirement: VersionReq)[>..] {
+        var dependencies: (pkg: String, requirement: VersionReq)[>..] = []
+        var n = RegistryGenerator.below(4, &random)
+        while n > 0 {
+            n -= 1
+            let target = targets[RegistryGenerator.below(targets.count, &random)]
+            if dependencies.contains(where: { $0.pkg == target }) || (target == own && RegistryGenerator.below(3, &random) > 0) {
+                continue
+            }
+
+            // What does not parse is the manifest's error, before any resolving; drop it.
+            if let requirement = VersionReq.parse(RegistryGenerator.requirement(&random, prereleases: prereleases)).0 {
+                dependencies.append((pkg: target, requirement: requirement))
+            }
+        }
+
+        return dependencies
+    }
+}

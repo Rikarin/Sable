@@ -1,0 +1,244 @@
+module Sable.IO
+
+/// A cursor over a ByteSequence that binary data is read from, value by
+/// value, whichever segments the bytes lie in: .NET's `SequenceReader<byte>`.
+/// It reads as ByteReader does over one run of bytes — integers and floats
+/// in the reader's byte order, LEB128 integers, UTF-8 — and a value split
+/// between two segments is put together from both, with nothing copied
+/// otherwise. A run of bytes read is a ByteSequence of its own, sharing the
+/// segments. A read that cannot be made throws a ByteReadError and moves
+/// nothing.
+///
+/// ```sable
+/// let frame = ByteSequence(segments: [[0x00, 0x05, 0x68], [0x65, 0x6C, 0x6C, 0x6F, 0x0A]])
+/// var reader = ByteSequenceReader(frame, endian: .Big)
+/// let length = try! reader.readU16()
+/// assert(try! reader.readUtf8(byteCount: Int(length)) == "hello")
+/// assert(try! reader.readU8() == 0x0A && reader.isAtEnd)
+/// ```
+public struct ByteSequenceReader {
+    let sequence: ByteSequence
+
+    // The segment read from, by its index in the sequence's, the offset in
+    // it, and how many bytes of the sequence are before that.
+    var index: Int
+    var offset: Int
+    var consumed: Int
+
+    // The segment read from, held here so that a read in it retains nothing.
+    var current: U8[>..]
+
+    /// The order multi-byte values are read in.
+    public var endian: Endian
+
+    /// A reader at the start of the bytes, reading in the byte order given:
+    /// little-endian unless told otherwise.
+    public init(_ sequence: ByteSequence, endian: Endian = .Little) {
+        self.sequence = sequence
+        index = 0
+        offset = sequence.start
+        consumed = 0
+        current = sequence.segments.isEmpty ? [] : sequence.segments[0]
+        self.endian = endian
+    }
+
+    /// How many bytes have been read.
+    public var position: Int => consumed
+
+    /// How many bytes are left to read.
+    public var remaining: Int => sequence.count - consumed
+
+    /// Whether every byte has been read.
+    public var isAtEnd: Bool => consumed == sequence.count
+
+    /// The bytes not yet read: the segments shared.
+    public var unread: ByteSequence => sequence.slice(from: consumed, count: remaining)
+
+    /// The next byte, without reading it; none at the end.
+    public fn peekU8() -> U8? {
+        return isAtEnd ? none : current[offset]
+    }
+
+    /// Moves past 'count' bytes.
+    public mutating fn skip(_ count: Int) throws(ByteReadError) {
+        try self.need(count)
+        self.move(count)
+    }
+
+    /// Reads one byte.
+    public mutating fn readU8() throws(ByteReadError) -> U8 {
+        try self.need(1)
+        let byte = current[offset]
+        self.move(1)
+        return byte
+    }
+
+    /// Reads one byte, as the I8 whose two's complement it is.
+    public mutating fn readI8() throws(ByteReadError) -> I8 {
+        return try self.readU8() unchecked as I8
+    }
+
+    /// Reads a U16, in the reader's order.
+    public mutating fn readU16() throws(ByteReadError) -> U16 {
+        return try self.readWord(2) unchecked as U16
+    }
+
+    /// Reads an I16, two's complement, in the reader's order.
+    public mutating fn readI16() throws(ByteReadError) -> I16 {
+        return try self.readWord(2) unchecked as U16 unchecked as I16
+    }
+
+    /// Reads a U32, in the reader's order.
+    ///
+    /// ```sable
+    /// var reader = ByteSequenceReader(ByteSequence(segments: [[1, 0], [0, 0]]))
+    /// assert(try! reader.readU32() == 1)
+    /// ```
+    public mutating fn readU32() throws(ByteReadError) -> U32 {
+        return try self.readWord(4) unchecked as U32
+    }
+
+    /// Reads an I32, two's complement, in the reader's order.
+    public mutating fn readI32() throws(ByteReadError) -> I32 {
+        return try self.readWord(4) unchecked as U32 unchecked as I32
+    }
+
+    /// Reads a U64, in the reader's order.
+    public mutating fn readU64() throws(ByteReadError) -> U64 {
+        return try self.readWord(8)
+    }
+
+    /// Reads an I64, two's complement, in the reader's order.
+    public mutating fn readI64() throws(ByteReadError) -> I64 {
+        return try self.readWord(8) unchecked as I64
+    }
+
+    /// Reads an F32 from its IEEE 754 bits, in the reader's order.
+    public mutating fn readF32() throws(ByteReadError) -> F32 {
+        return F32.fromBits(try self.readWord(4) unchecked as U32)
+    }
+
+    /// Reads an F64 from its IEEE 754 bits, in the reader's order.
+    public mutating fn readF64() throws(ByteReadError) -> F64 {
+        return F64.fromBits(try self.readWord(8))
+    }
+
+    /// Reads the next 'count' bytes: a sequence of them, sharing the
+    /// segments, with no copy.
+    public mutating fn readBytes(_ count: Int) throws(ByteReadError) -> ByteSequence {
+        try self.need(count)
+        let bytes = sequence.slice(from: consumed, count: count)
+        self.move(count)
+        return bytes
+    }
+
+    /// Reads 'byteCount' bytes as UTF-8 text; a byte that cannot begin a
+    /// scalar, or a sequence cut short, reads as U+FFFD.
+    public mutating fn readUtf8(byteCount: Int) throws(ByteReadError) -> String {
+        try self.need(byteCount)
+        if byteCount <= current.count - offset {
+            let text = current[offset..<offset + byteCount].toString()
+            self.move(byteCount)
+            return text
+        }
+
+        return (try self.readBytes(byteCount)).toArray().toString()
+    }
+
+    /// Reads the bytes up to the first that is 'delimiter', and moves past
+    /// that one too: .NET's `TryReadTo`. None, and no move, when no byte
+    /// left is the delimiter.
+    ///
+    /// ```sable
+    /// var reader = ByteSequenceReader(ByteSequence(segments: [[0x47, 0x45], [0x54, 0x20, 0x2F]]))
+    /// let method = reader.read(until: 0x20)!
+    /// assert(method.toArray().toString() == "GET" && reader.remaining == 1)
+    /// assert(reader.read(until: 0x20) == none)
+    /// ```
+    public mutating fn read(until delimiter: U8) -> ByteSequence? {
+        guard let found = self.unread.firstIndex(of: delimiter) else {
+            return none
+        }
+
+        let bytes = sequence.slice(from: consumed, count: found)
+        self.move(found + 1)
+        return bytes
+    }
+
+    /// Reads an unsigned LEB128 variable-length integer, as
+    /// ByteBuffer.writeVarUInt writes one.
+    public mutating fn readVarUInt() throws(ByteReadError) -> U64 {
+        var result: U64 = 0
+        var shift: U64 = 0
+        var at = 0
+        while at < remaining {
+            let byte = sequence[consumed + at]
+            at += 1
+            if shift == 63 && byte > 1 {
+                throw ByteReadError.VarIntTooLong(at: consumed)
+            }
+
+            result |= U64(byte & 0x7F) << shift
+            if byte < 0x80 {
+                self.move(at)
+                return result
+            }
+
+            shift += 7
+        }
+
+        throw ByteReadError.EndOfData(at: consumed, needed: at + 1, remaining: remaining)
+    }
+
+    /// Reads a ZigZag-encoded variable-length integer, as
+    /// ByteBuffer.writeVarInt writes one.
+    public mutating fn readVarInt() throws(ByteReadError) -> I64 {
+        let zigzag = try self.readVarUInt()
+        return I64(zigzag >> 1) ^ -I64(zigzag & 1)
+    }
+
+    // EndOfData unless 'count' more bytes are left.
+    fn need(_ count: Int) throws(ByteReadError) {
+        if count < 0 || count > remaining {
+            throw ByteReadError.EndOfData(at: consumed, needed: count, remaining: remaining)
+        }
+    }
+
+    // Past 'count' bytes, which are there: into the segments after, as far
+    // as they go.
+    mutating fn move(_ count: Int) {
+        consumed += count
+        offset += count
+        if offset < current.count || sequence.segments.isEmpty {
+            return
+        }
+
+        while index < sequence.segments.count - 1 && offset >= sequence.segments[index].count {
+            offset -= sequence.segments[index].count
+            index += 1
+        }
+
+        current = sequence.segments[index]
+    }
+
+    // The next 'width' bytes, there, as an integer in the reader's order:
+    // one load where they lie in one segment, else byte by byte.
+    mutating fn readWord(_ width: Int) throws(ByteReadError) -> U64 {
+        try self.need(width)
+        var value: U64 = 0
+        if width <= current.count - offset {
+            value = width == 2 ? U64(current.readU16(at: offset, endian: endian))
+                : width == 4 ? U64(current.readU32(at: offset, endian: endian))
+                : current.readU64(at: offset, endian: endian)
+        } else {
+            for i in 0..<width {
+                let byte = U64(sequence[consumed + i])
+                let shift = endian == .Little ? i * 8 : (width - 1 - i) * 8
+                value |= byte << U64(shift)
+            }
+        }
+
+        self.move(width)
+        return value
+    }
+}

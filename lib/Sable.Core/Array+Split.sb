@@ -1,8 +1,11 @@
 module Sable.Core
 
 // An array cut into runs: by a separator, into chunks, into overlapping
-// windows. Each run is a slice of the array (docs/02 §2.5) — a view of its
-// buffer, with no element copied — and the runs come in an array of them.
+// windows; and trimmed at its ends. Each run is a slice of the array
+// (docs/02 §2.5) — a view of its buffer, with no element copied — and the
+// runs come in an array of them. A separator is an element or a run of
+// them, as a String's is a character or a string: 'split' takes the same
+// 'maxSplits' and 'omittingEmpty' as StringProtocol's.
 
 extension<Element> Element[:] {
     /// The runs between the elements that pass the test, which are left
@@ -30,6 +33,57 @@ extension<Element> Element[:] {
 
         runs.append(self[start..<self.count])
         return runs
+    }
+
+    /// The array without the elements the test accepts at either end
+    /// (.NET's Trim): a slice of it.
+    ///
+    /// ```sable
+    /// let padded: U8[>..] = [0, 0, 7, 0, 8, 0]
+    /// assert(padded.trimmed(where: (b: U8) => b == 0) == [7, 0, 8])
+    /// ```
+    public fn trimmed(where test: (Element) -> Bool) -> Element[:] {
+        var end = self.count
+        while end > 0 && test(self[end - 1]) {
+            end = end - 1
+        }
+
+        var start = 0
+        while start < end && test(self[start]) {
+            start = start + 1
+        }
+
+        return self[start..<end]
+    }
+
+    /// The array without the elements the test accepts at its start.
+    ///
+    /// ```sable
+    /// let xs: Int[>..] = [0, 0, 1, 0]
+    /// assert(xs.trimmedStart(where: (x: Int) => x == 0) == [1, 0])
+    /// ```
+    public fn trimmedStart(where test: (Element) -> Bool) -> Element[:] {
+        var start = 0
+        while start < self.count && test(self[start]) {
+            start = start + 1
+        }
+
+        return self[start..<self.count]
+    }
+
+    /// The array without the elements the test accepts at its end.
+    ///
+    /// ```sable
+    /// let xs: Int[>..] = [0, 1, 0, 0]
+    /// assert(xs.trimmedEnd(where: (x: Int) => x == 0) == [0, 1])
+    /// ```
+    public fn trimmedEnd(where test: (Element) -> Bool) -> Element[:] {
+        var end = self.count
+        while end > 0 && test(self[end - 1]) {
+            end = end - 1
+        }
+
+        return self[0..<end]
     }
 
     /// The elements in runs of 'size', in order, the last shorter when the
@@ -76,4 +130,131 @@ extension<Element> Element[:] {
 
         return runs
     }
+}
+
+extension<Element: Equatable> Element[:] {
+    /// The runs between the elements equal to the separator, left to
+    /// right, cut at most 'maxSplits' times — the last run is the rest —
+    /// and without the empty runs when 'omittingEmpty' (which a cut does
+    /// not count), as a String's 'split' makes them.
+    ///
+    /// ```sable
+    /// let csv: U8[>..] = [0x61, 0x2C, 0x2C, 0x62]
+    /// assert(csv.split(0x2C) == [[0x61], [], [0x62]])
+    /// assert(csv.split(0x2C, omittingEmpty: true) == [[0x61], [0x62]])
+    /// assert(csv.split(0x2C, maxSplits: 1) == [[0x61], [0x2C, 0x62]])
+    /// ```
+    public fn split(_ separator: Element, maxSplits: Int = 9223372036854775807, omittingEmpty: Bool = false) -> Element[:][>..] {
+        return runs(self, 1, maxSplits, omittingEmpty, (from: Int) => self.firstIndex(equalTo: separator, from: from))
+    }
+
+    /// The runs between the occurrences of the separator, a run of
+    /// elements, as 'split' cuts at an element (.NET's Split of a span). An
+    /// empty separator cuts nowhere: the whole array is the one run.
+    ///
+    /// ```sable
+    /// let lines: U8[>..] = [0x61, 0x0D, 0x0A, 0x62, 0x0D, 0x0A]
+    /// assert(lines.split([0x0D, 0x0A]) == [[0x61], [0x62], []])
+    /// ```
+    public fn split(_ separator: Element[:], maxSplits: Int = 9223372036854775807, omittingEmpty: Bool = false) -> Element[:][>..] {
+        if separator.isEmpty {
+            return runs(self, 0, 0, omittingEmpty, (from: Int) => -1)
+        }
+
+        return runs(self, separator.count, maxSplits, omittingEmpty, (from: Int) => firstOccurrence(self, separator, from: from))
+    }
+
+    // Where the first element equal to the value is at or after 'from', or -1.
+    fn firstIndex(equalTo value: Element, from: Int) -> Int {
+        var i = from
+        while i < self.count {
+            if self[i] == value {
+                return i
+            }
+
+            i = i + 1
+        }
+
+        return -1
+    }
+}
+
+extension<Element: SIMDScalar> Element[:] {
+    /// The runs between the elements equal to the separator, as an array of
+    /// any Equatable elements has them, found a vector at a time.
+    ///
+    /// ```sable
+    /// let xs: I32[>..] = [1, 0, 2, 0]
+    /// assert(xs.split(0) == [[1], [2], []])
+    /// ```
+    public fn split(_ separator: Element, maxSplits: Int = 9223372036854775807, omittingEmpty: Bool = false) -> Element[:][>..] {
+        return runs(self, 1, maxSplits, omittingEmpty, (from: Int) => {
+            let at = firstEqualAnyLength(self.slice(from: from, to: self.count), separator)
+            return at < 0 ? -1 : from + at
+        })
+    }
+
+    /// The runs between the occurrences of the separator, as an array of
+    /// any Equatable elements has them, found a vector at a time.
+    ///
+    /// ```sable
+    /// let header: U8[>..] = [0x61, 0x3A, 0x20, 0x62]
+    /// assert(header.split([0x3A, 0x20]) == [[0x61], [0x62]])
+    /// ```
+    public fn split(_ separator: Element[:], maxSplits: Int = 9223372036854775807, omittingEmpty: Bool = false) -> Element[:][>..] {
+        if separator.isEmpty {
+            return runs(self, 0, 0, omittingEmpty, (from: Int) => -1)
+        }
+
+        return runs(self, separator.count, maxSplits, omittingEmpty, (from: Int) => {
+            let at = firstOccurrence(self.slice(from: from, to: self.count), separator)
+            return at < 0 ? -1 : from + at
+        })
+    }
+}
+
+// The runs of the array between the separators, each 'size' elements long,
+// that 'next' finds: where the first is at or after an index, or -1.
+fn runs<T>(_ xs: T[:], _ size: Int, _ maxSplits: Int, _ omittingEmpty: Bool, _ next: (Int) -> Int) -> T[:][>..] {
+    var parts: T[:][>..] = []
+    var start = 0
+    var splits = 0
+    var at = maxSplits > 0 ? next(0) : -1
+    // The first two separators found before anything is made: where there
+    // are fewer, the runs, one or two, are given room for them alone
+    // rather than for the four an append makes room for (a run is 24
+    // bytes, where .NET's Range is 8).
+    var ahead = -2
+    if !omittingEmpty {
+        if at >= 0 && maxSplits > 1 {
+            ahead = next(at + size)
+        }
+
+        if ahead < 0 {
+            parts.reserveCapacity(at < 0 ? 1 : 2)
+        }
+    }
+
+    while at >= 0 {
+        if !omittingEmpty || at > start {
+            parts.append(xs[start..<at])
+            splits = splits + 1
+        }
+
+        start = at + size
+        if splits >= maxSplits {
+            at = -1
+        } else if ahead != -2 {
+            at = ahead
+            ahead = -2
+        } else {
+            at = next(start)
+        }
+    }
+
+    if !omittingEmpty || start < xs.count {
+        parts.append(xs[start..<xs.count])
+    }
+
+    return parts
 }

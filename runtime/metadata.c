@@ -302,6 +302,10 @@ void sable_register_describer(const SableTypeMetadata *type, SableDescriber desc
     describer_count++;
 }
 
+// A value of a type no image registered a describer for: one generic code
+// compiled once made at run time (below).
+static SableString *described_as_made(void *value, const SableTypeMetadata *type, bool debug);
+
 SableString *sable_opaque_describe(void *value, const SableTypeMetadata *type) {
     for (int64_t i = 0; i < describer_count; i++) {
         if (describers[i].type == type) {
@@ -315,7 +319,12 @@ SableString *sable_opaque_describe(void *value, const SableTypeMetadata *type) {
         }
     }
 
-    sable_trap("a value with no description");
+    SableString *made = described_as_made(value, type, false);
+    if (made == NULL) {
+        sable_trap("a value with no description");
+    }
+
+    return made;
 }
 
 // The same for '"\(x:?)"': what writes a value out as Debug describes it.
@@ -354,7 +363,12 @@ SableString *sable_opaque_debug_describe(void *value, const SableTypeMetadata *t
         }
     }
 
-    sable_trap("a value with no description");
+    SableString *made = described_as_made(value, type, true);
+    if (made == NULL) {
+        sable_trap("a value with no description");
+    }
+
+    return made;
 }
 
 int64_t sable_enum_tag(const void *value, const SableTypeMetadata *type);
@@ -1590,6 +1604,200 @@ static const SableTypeMetadata *structural_union_made(const SableTypeMetadata *c
 
 const SableTypeMetadata *sable_tuple_type(void **cache, int64_t count, const SableTypeMetadata *const *elements) {
     return aggregate_instance(cache, NULL, count, elements);
+}
+
+// ---- Writing out a value of a type made at run time -------------------------
+
+// A type generic code compiled once makes at run time — '[T]' of a T it was
+// given, in a function that recurses polymorphically (#650, #719) — has no
+// describer: no image knew it. Its value is written as the compiler writes
+// one of the same type where it knows it: an array, a slice or a tuple as
+// its parts as Debug writes them, in brackets or parentheses; an optional
+// as what it holds, or 'none'; a type that is Debug, by its table's
+// 'debugDescription' — the first requirement, in a describer's convention —
+// where a plain description is not Formattable's. Each part is found by
+// its own describer, so the types it is made of are the compiler's to
+// register (SilGen.partDescribers). Null for any other.
+
+static bool is_made_aggregate(const SableTypeMetadata *type) {
+    for (SableAggregateInstance *at = __atomic_load_n(&aggregate_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+        if (&at->type == type) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static const SableWitnessTable *table_by_name(const SableTypeMetadata *type, const char *name) {
+    SableProtocol protocol;
+    sable_set_ref(&protocol.name, name);
+    return sable_witness_table(type, &protocol);
+}
+
+// The parts, each as Debug writes it, between 'open' and 'close' and
+// separated by ', '.
+static SableString *parts_described(void *first, const SableTypeMetadata *const *types, const int64_t *offsets, int64_t stride, int64_t count, const char *open, const char *close) {
+    int64_t piece_count = count == 0 ? 2 : 2 * count + 1;
+    SableString **pieces = calloc((size_t)piece_count, sizeof *pieces);
+    if (pieces == NULL) {
+        sable_trap("out of memory");
+    }
+
+    pieces[0] = make_cstring(open);
+    for (int64_t i = 0; i < count; i++) {
+        char *at = (char *)first + (offsets == NULL ? i * stride : offsets[i]);
+        pieces[2 * i + 1] = sable_opaque_debug_describe(at, types == NULL ? NULL : types[offsets == NULL ? 0 : i]);
+        pieces[2 * i + 2] = make_cstring(i == count - 1 ? close : ", ");
+    }
+
+    if (count == 0) {
+        pieces[1] = make_cstring(close);
+    }
+
+    SableString *joined = sable_string_concat_many(piece_count, pieces);
+    for (int64_t i = 0; i < piece_count; i++) {
+        sable_release(&pieces[i]->header);
+    }
+
+    free(pieces);
+    return joined;
+}
+
+// A struct as Reflect.describe writes one: its name as source writes it,
+// without the modules ('Box<Box<Int>>'), and each field named and as Debug
+// writes it: 'Box<Int>(item: 1)'.
+static SableString *struct_described(void *value, const SableTypeMetadata *type) {
+    const char *name = name_of(type);
+    size_t length = strlen(name);
+    char *bare = malloc(length + 2);
+    if (bare == NULL) {
+        sable_trap("out of memory");
+    }
+
+    // A run of a name's characters that a '.' ends is a module's: dropped.
+    size_t written = 0, run = 0;
+    bool in_run = false;
+    for (size_t i = 0; i < length; i++) {
+        char c = name[i];
+        if (c == '.') {
+            written = run;
+            in_run = false;
+            continue;
+        }
+
+        bool part = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || (unsigned char)c >= 0x80;
+        if (part && !in_run) {
+            run = written;
+        }
+
+        in_run = part;
+        bare[written++] = c;
+    }
+
+    bare[written++] = '(';
+    bare[written] = 0;
+
+    int64_t count = type->field_count;
+    int64_t piece_count = 2 * count + 1;
+    SableString **pieces = calloc((size_t)piece_count, sizeof *pieces);
+    if (pieces == NULL) {
+        sable_trap("out of memory");
+    }
+
+    pieces[0] = make_cstring(bare);
+    free(bare);
+    for (int64_t i = 0; i < count; i++) {
+        const SableField *field = &type_fields(type)[i];
+        const char *field_label = field_name(field) == NULL ? "" : field_name(field);
+        size_t label_length = strlen(field_label);
+        char *label = malloc(label_length + 5);
+        if (label == NULL) {
+            sable_trap("out of memory");
+        }
+
+        snprintf(label, label_length + 5, "%s%s: ", i == 0 ? "" : ", ", field_label);
+        pieces[2 * i + 1] = make_cstring(label);
+        free(label);
+        pieces[2 * i + 2] = sable_opaque_debug_describe((char *)value + field->offset, field_type(field));
+    }
+
+    SableString *closing = make_cstring(")");
+    SableString *opened = sable_string_concat_many(piece_count, pieces);
+    SableString *both[2] = {opened, closing};
+    SableString *joined = sable_string_concat_many(2, both);
+    for (int64_t i = 0; i < piece_count; i++) {
+        sable_release(&pieces[i]->header);
+    }
+
+    sable_release(&opened->header);
+    sable_release(&closing->header);
+    free(pieces);
+    return joined;
+}
+
+static SableString *described_as_made(void *value, const SableTypeMetadata *type, bool debug) {
+    if (type->kind == SABLE_KIND_ARRAY || type->kind == SABLE_KIND_SLICE) {
+        const SableTypeMetadata *element = type_argument(type, 0);
+        char *first = NULL;
+        int64_t count = 0;
+        if (type->kind == SABLE_KIND_ARRAY) {
+            const SableArray *array = *(const SableArray *const *)value;
+            first = array == NULL ? NULL : array->elements;
+            count = array == NULL ? 0 : array->count;
+        } else {
+            const SableSlice *slice = value;
+            first = slice->buffer == NULL ? NULL : slice->buffer->elements + slice->start * element->stride;
+            count = slice->count;
+        }
+
+        return parts_described(first, &element, NULL, element->stride, count, "[", "]");
+    }
+
+    if (is_made_aggregate(type) && type->kind == SABLE_KIND_TUPLE) {
+        int64_t count = type->field_count;
+        const SableTypeMetadata **types = calloc((size_t)(count > 0 ? count : 1), sizeof *types);
+        int64_t *offsets = calloc((size_t)(count > 0 ? count : 1), sizeof *offsets);
+        if (types == NULL || offsets == NULL) {
+            sable_trap("out of memory");
+        }
+
+        for (int64_t i = 0; i < count; i++) {
+            types[i] = field_type(&type_fields(type)[i]);
+            offsets[i] = type_fields(type)[i].offset;
+        }
+
+        SableString *described = parts_described(value, types, offsets, 0, count, "(", ")");
+        free(types);
+        free(offsets);
+        return described;
+    }
+
+    if (is_made_aggregate(type) && type->kind == SABLE_KIND_OPTIONAL) {
+        const SableAggregateInstance *instance = aggregate_of(type);
+        if (sable_enum_tag(value, type) != instance->some) {
+            return make_cstring("none");
+        }
+
+        void *payload = sable_enum_payload(value, type);
+        const SableTypeMetadata *wrapped = instance->parts[instance->some];
+        return debug ? sable_opaque_debug_describe(payload, wrapped) : sable_opaque_describe(payload, wrapped);
+    }
+
+    if (!debug && table_by_name(type, "Sable.Core.Formattable") != NULL) {
+        return NULL;
+    }
+
+    const SableWitnessTable *table = table_by_name(type, "Sable.Core.Debug");
+    if (table != NULL && table->requirement_count >= 1 && table->requirements[0] != NULL) {
+        return ((SableDescriber)table->requirements[0])(value, type);
+    }
+
+    if (is_made_aggregate(type) && type->kind == SABLE_KIND_STRUCT) {
+        return struct_described(value, type);
+    }
+
+    return NULL;
 }
 
 // ---- Generic classes of a type known only at run time ---------------------

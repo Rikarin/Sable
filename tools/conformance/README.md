@@ -29,6 +29,8 @@ python3 -I tools/conformance/drawing/svg.py data/resvg-0.50.0/crates/resvg/tests
 python3 -I tools/conformance/drawing/shape.py data/harfbuzz/test/shape/data
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
+python3 -I tools/conformance/time/fetch.py data/cldr
+python3 -I tools/conformance/time/run.py data/cldr [--table]
 python3 -I tools/conformance/http/run.py h2spec path/to/h2spec | redbot path/to/redbot
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
 python3 -I tools/conformance/text/run.py data/bidi
@@ -675,6 +677,18 @@ their use: `iana-ipv4-special-registry/iana-ipv4-special-registry-1.csv` and
 2025-10-09), and `service-names-port-numbers/service-names-port-numbers.csv`.
 `lib/Sable.Net/IpAddress+Classification.sb` says which it was last compared
 with.
+
+## time: CLDR's table of Windows time zone ids
+
+`data/cldr/`, `windowsZones.xml` and `timezone.xml` of CLDR 49 (tag
+`release-49` of https://github.com/unicode-org/cldr, SHA-256 `5f902f94…d378e3913b`
+and `1f63924a…9ad25efcae`), under Unicode's terms of use, which `time/fetch.py`
+downloads and checks. Every `mapZone`'s Windows id is asked for its
+territory's first zone (and for the world's with no territory where that is
+`001`), and every zone it lists, and each alias `timezone.xml` gives that
+zone, for its Windows id: all 1,472 agree. `run.py --table` writes
+`lib/Sable.Time/WindowsZoneTable.sb`, the table the library compiles in,
+from the same two files.
 
 ## text: the Unicode Bidirectional Algorithm's tests
 

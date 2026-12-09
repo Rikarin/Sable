@@ -1,0 +1,198 @@
+module Main
+
+// Globals and statics set each after those it reads, across files and
+// modules; ones that need each other are an error (S3411,
+// SIL/SilGenGlobalOrder.sb). The items of v0.9.3's
+// tests/Sable.SIL.Tests/GlobalOrderTests.cs that #690 lists: those with
+// several files or modules, which a case of tests/compiler cannot have.
+// Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Testing
+
+/// The files, each of module M unless it says its own, with the
+/// library, lowered: the SIL and lowering's diagnostics. None when the
+/// program does not compile.
+fn loweredFiles(_ texts: String[>..]) -> (silModule: SilModule, diagnostics: SableDiagnostic[>..])? {
+    let host = NativeTarget.host
+    let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set<String>(["DEBUG"]))
+    var program: SourceFile[>..] = []
+    for i in 0..<texts.count {
+        let text = texts[i].hasPrefix("module ") ? texts[i] : "module M\n\(texts[i])"
+        program.append(SourceFile("f\(i).sb", ParsedFile.parse(text, options)))
+    }
+
+    var files = program
+    files.append(contentsOf: Library.forProgram(program, options))
+    let compilation = Compilation(files, options)
+    var compiles = true
+    for (diagnostic, _) in compilation.getAllDiagnosticsByFile() where diagnostic.severity == .Error {
+        fail("error[\(diagnostic.id)]: \(diagnostic.message)")
+        compiles = false
+    }
+
+    if !compiles {
+        return none
+    }
+
+    let (silModule, diagnostics) = SilGen.lower(compilation)
+    return (silModule: silModule, diagnostics: diagnostics.filter({ (d: SableDiagnostic) -> Bool in d.severity == .Error }))
+}
+
+/// What M.main prints, run in the interpreter; the files must lower to
+/// valid SIL with no error.
+fn printed(_ texts: String[>..]) -> String {
+    guard let (silModule, diagnostics) = loweredFiles(texts) else {
+        return "(does not compile)"
+    }
+
+    for diagnostic in diagnostics {
+        fail("error[\(diagnostic.id)]: \(diagnostic.message)")
+    }
+
+    let problems = SilVerifier.verify(silModule)
+    if !problems.isEmpty {
+        fail(problems.joined(separator: "\n"))
+        return "(not valid SIL)"
+    }
+
+    let interpreter = SilInterpreter(silModule)
+    do {
+        _ = try interpreter.run("M.main")
+    } catch {
+        fail(error.report)
+    }
+
+    return interpreter.output.build()
+}
+
+/// The one error lowering the files reports, which must be S3411.
+fn cycle(_ texts: String[>..]) -> String {
+    let diagnostics = loweredFiles(texts)?.diagnostics ?? []
+    require(diagnostics.count == 1, diagnostics.map({ (d: SableDiagnostic) -> String in d.message }).joined(separator: "\n"))
+    expect(diagnostics[0].code == .ERR_GlobalInitializationCycle, "\(diagnostics[0].id)")
+    return diagnostics[0].message
+}
+
+@test
+fn theOrderHoldsAcrossFiles() {
+    let said = printed([
+        "let doubled: Int = Limits.most * 2\nfn main() { print(doubled) }",
+        "struct Limits { static let most: Int = five() }\nfn five() -> Int { return 5 }",
+    ])
+    expect(said == "10\n", said)
+}
+
+@test
+fn aCycleAcrossFilesIsAnError() {
+    _ = cycle(["let a: Int = b\nfn main() { print(a) }", "let b: Int = a"])
+}
+
+let madeLibrary = """
+    module Sable.Made
+    public protocol Curve { static fn table() -> Int[>..] }
+    public struct Two: Curve {
+        public static fn table() -> Int[>..] { return numbers }
+    }
+    public struct Holder<C: Curve> {
+        public static fn generate() -> Int[>..] { return C.table() }
+    }
+    public fn through(_ curve: any Reader) -> Int[>..] { return curve.read() }
+    public protocol Reader { fn read() -> Int[>..] }
+    public struct ReadsNumbers: Reader {
+        public init() { }
+        public fn read() -> Int[>..] { return numbers }
+    }
+    let numbers: Int[>..] = [5, 6]
+    """
+
+let madeUses = """
+    module Sable.Made.Uses
+    import Sable.Made
+    public let ready: Int[>..] = [through(ReadsNumbers())[1], 1]
+    """
+
+/// A program's global that calls into the library comes after the
+/// library's constants (#332).
+@test
+fn theLibrarysGlobalsComeBeforeTheProgramsThatCallIt() {
+    let said = printed(["import Sable.Made\nlet mine: Int[>..] = Holder<Two>.generate()\nfn main() { print(mine) }", madeLibrary, madeUses])
+    expect(said == "[5, 6]\n", said)
+}
+
+/// A library's global that calls its own type through a protocol comes
+/// after what that type's member reads.
+@test
+fn aLibrarysGlobalIsSetAfterWhatItsTypesMembersRead() {
+    let said = printed(["import Sable.Made.Uses\nfn main() { print(ready) }", madeUses, madeLibrary])
+    expect(said == "[6, 1]\n", said)
+}
+
+let zed = """
+    module Lib.Zed
+    public final class Box {
+        public let names: String[>..]
+        public init(_ names: String[>..]) { self.names = names }
+    }
+    public enum Palette {
+        public static let light: Box = Box(["light"])
+    }
+    """
+
+let alpha = """
+    module Lib.Alpha
+    import Lib.Zed
+    public enum Wider {
+        public static let light: Box = Wider.light(with: ["more"])
+        public static fn light(with more: String[:]) -> Box {
+            var all = Palette.light.names
+            for name in more {
+                all.append(name)
+            }
+            return Box(all)
+        }
+    }
+    """
+
+/// A static whose initial value calls a function that reads another
+/// module's static comes after that static, whichever module the program
+/// imports first (#522).
+@test(arguments: ["import Lib.Alpha", "import Lib.Alpha\nimport Lib.Zed", "import Lib.Zed\nimport Lib.Alpha"])
+fn aStaticIsSetAfterWhatAFunctionItCallsReadsInAnotherModule(_ imports: String) {
+    let said = printed(["\(imports)\nfn main() {\n    print(Wider.light.names)\n    print(Wider.light(with: [\"mine\"]).names)\n}", alpha, zed])
+    expect(said == "[\"light\", \"more\"]\n[\"light\", \"mine\"]\n", said)
+}
+
+/// Two modules' statics that need each other through the functions they
+/// call are an error (S3411), not a fault (#522).
+@test
+fn staticsOfTwoModulesThatNeedEachOtherThroughCallsAreAnError() {
+    let message = cycle([
+        "import Lib.Ring\nfn main() { print(Ring.first) }",
+        """
+        module Lib.Ring
+        import Lib.Other
+        public enum Ring {
+            public static let first: Int = Ring.next()
+            static fn next() -> Int { return Other.value + 1 }
+        }
+        """,
+        """
+        module Lib.Other
+        import Lib.Ring
+        public enum Other {
+            public static let value: Int = Other.read()
+            static fn read() -> Int { return Ring.first * 2 }
+        }
+        """,
+    ])
+    expect(message.contains("'Ring.first' reads 'Other.value' through 'next()'"), message)
+    expect(message.contains("'Other.value' reads 'Ring.first' through 'read()'"), message)
+}

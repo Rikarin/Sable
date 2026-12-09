@@ -248,6 +248,14 @@ extension FunctionEmitter {
         }
 
         // A headerless array's slot emptied (StackHeaders.FindArrays): its elements released where they are.
+        // One that grows stays in its slot, emptied: appended to again, it is where it was.
+        if let emptying = instruction as? StoreInst, let emptied = frameArrays.destroys[emptying], frameArrays.grown.contains(emptied) {
+            let held = fresh()
+            line("\(held) = load ptr, ptr \(name(emptying.address)), !tbaa \(LlvmEmitter.tbaaReference)")
+            destroyFrameArray(emptied, held, true, emptied: true)
+            return
+        }
+
         if let emptying = instruction as? StoreInst, let emptied = frameArrays.destroys[emptying] {
             let old = fresh()
             line("\(old) = load ptr, ptr \(name(emptying.address)), !tbaa \(LlvmEmitter.tbaaReference)")
@@ -436,6 +444,15 @@ extension FunctionEmitter {
             return
         }
 
+        // A release whose object's memory, if this is its last, the
+        // allocation after it in the block makes its object in (ReuseMemory).
+        if let destroy = instruction as? DestroyValueInst, destroy.reuse && LlvmEmitter.type(destroy.value.type) == "ptr", let alloc = reusingAlloc(destroy) {
+            let token = fresh()
+            line("\(token) = call ptr @sable_release_reuse(ptr \(name(destroy.value)), i64 \(FunctionEmitter.objectSize(alloc.classType)))")
+            reuseTokens[alloc] = token
+            return
+        }
+
         if let destroy = instruction as? DestroyValueInst {
             own(false, destroy.value.type, name(destroy.value))
             return
@@ -443,6 +460,19 @@ extension FunctionEmitter {
 
         // A slot that holds without owning gives nothing back.
         if let destroy = instruction as? DestroyAddrInst, FunctionEmitter.isUnmanagedSlot(destroy.address) {
+            return
+        }
+
+        // A slot's release, as 'destroy_value [reuse]' is, of what it
+        // holds, which may be nothing.
+        if let destroy = instruction as? DestroyAddrInst, destroy.reuse && LlvmEmitter.type((destroy.address.type as! AddressType).pointee) == "ptr", let alloc = reusingAlloc(destroy) {
+            let type = (destroy.address.type as! AddressType).pointee
+            let old = fresh()
+            line("\(old) = load ptr, ptr \(name(destroy.address))\(LlvmEmitter.accessAlign(destroy.address, type))\(LlvmEmitter.tbaaAt(destroy.address, type))")
+            line("store ptr null, ptr \(name(destroy.address))\(LlvmEmitter.accessAlign(destroy.address, type))\(LlvmEmitter.tbaaAt(destroy.address, type))")
+            let token = fresh()
+            line("\(token) = call ptr @sable_release_reuse(ptr \(old), i64 \(FunctionEmitter.objectSize(alloc.classType)))")
+            reuseTokens[alloc] = token
             return
         }
 
@@ -820,12 +850,40 @@ extension FunctionEmitter {
         return false
     }
 
+    /// The bytes of an object of the class, as an LLVM constant.
+    static fn objectSize(_ type: ClassType) -> String => "ptrtoint (ptr getelementptr (\(LlvmEmitter.objectType(type)), ptr null, i32 1) to i64)"
+
+    /// The 'alloc_ref [reuse]' a 'destroy_value [reuse]' keeps its memory
+    /// for: the first after it in its block, before another such destroy,
+    /// made on the heap with its size known here. None leaves the destroy
+    /// a release as any is.
+    fn reusingAlloc(_ destroy: SilInstruction) -> AllocRefInst? {
+        guard let block = destroy.block, let at = block.instructions.firstIndex(of: destroy) else {
+            return none
+        }
+
+        var k = at + 1
+        while k < block.instructions.count {
+            if let alloc = block.instructions[k] as? AllocRefInst, alloc.reuse {
+                return ReuseMemory.isMadeOnTheHeap(alloc) ? alloc : none
+            }
+
+            if ReuseMemory.isPaired(block.instructions[k]) {
+                return none
+            }
+
+            k += 1
+        }
+
+        return none
+    }
+
     /// The C#'s 'case AllocRefInst alloc' of Instruction, a method of its
     /// own here for its local function.
     fn allocRef(_ alloc: AllocRefInst) {
         let name = fresh()
         names[alloc] = name
-        let size = "ptrtoint (ptr getelementptr (\(LlvmEmitter.objectType(alloc.classType)), ptr null, i32 1) to i64)"
+        let size = FunctionEmitter.objectSize(alloc.classType)
 
         // An async function's frame: on its task's slab, never counted (AsyncLowering).
         if alloc.classType.isCoroutineFrame {
@@ -911,6 +969,14 @@ extension FunctionEmitter {
 
             let whole = scratch(LlvmEmitter.objectType(alloc.classType), align: LlvmEmitter.heapAlign)
             names[alloc] = whole
+            // Of the header, only the flags word, where a callee storing
+            // into it looks (share_into): not shared, as it never is.
+            if headerless.flagsLooked.contains(alloc) {
+                let flagsField = fresh()
+                line("\(flagsField) = getelementptr inbounds %SableObjectHeader, ptr \(whole), i32 0, i32 2")
+                line("store i32 0, ptr \(flagsField), align 4")
+            }
+
             let empty = fresh()
             // Past the header, whose size is the target's.
             line("\(empty) = getelementptr inbounds %SableObjectHeader, ptr \(whole), i32 1")
@@ -928,8 +994,14 @@ extension FunctionEmitter {
         }
 
         // Its fields cleared here, where LLVM sees the stores that
-        // follow to them and drops what they make pointless.
-        line("\(name) = call ptr @sable_alloc_uninitialised(ptr \(emitter.classMetadata(alloc.classType)), i64 \(size))")
+        // follow to them and drops what they make pointless. In the
+        // memory of an object released before it, where it can be.
+        if let token = reuseTokens[alloc] {
+            line("\(name) = call ptr @sable_alloc_reusing(ptr \(token), ptr \(emitter.classMetadata(alloc.classType)), i64 \(size))")
+        } else {
+            line("\(name) = call ptr @sable_alloc_uninitialised(ptr \(emitter.classMetadata(alloc.classType)), i64 \(size))")
+        }
+
         let fields = fresh()
         // Past the header, whose size is the target's.
         line("\(fields) = getelementptr inbounds %SableObjectHeader, ptr \(name), i32 1")
@@ -1284,7 +1356,8 @@ extension FunctionEmitter {
         let flags = fresh()
         let bit = fresh()
         let shared = fresh()
-        line("\(at) = getelementptr inbounds i8, ptr \(owner), i64 12")
+        // The header's third word, after the metadata pointer and the strong count: at 12, or 8 on wasm32.
+        line("\(at) = getelementptr inbounds %SableObjectHeader, ptr \(owner), i32 0, i32 2")
         line("\(flags) = load atomic i32, ptr \(at) monotonic, align 4, !tbaa \(LlvmEmitter.tbaaCount)")
         line("\(bit) = and i32 \(flags), 513")
         line("\(shared) = icmp ne i32 \(bit), 0")

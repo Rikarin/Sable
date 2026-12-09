@@ -1,0 +1,595 @@
+module Main
+
+// v0.9.3's tests/Sable.CodeGen.Tests/ProgramGenerator.cs (#692): the
+// programs the differential fuzzers run several ways, which must agree.
+
+import Sable.Collections
+import Sable.Text
+
+/// A function written so far: what a later one may call.
+struct GeneratedFunction {
+    let name: String
+    let parameters: String[>..]
+    let returns: String
+    let throwing: Bool
+}
+
+/// A variable in scope.
+struct GeneratedVariable {
+    let name: String
+    let type: String
+    let mutable: Bool
+}
+
+/// Small programs that type-check, end and print what they worked out, for
+/// differential fuzzing: the same program compiled or run two ways must
+/// print the same and trap the same. A program is what a series of bytes
+/// chooses, so that a fuzzer's input is one and its mutants are programs
+/// too.
+///
+/// A program is a few functions over numbers of several widths, text,
+/// arrays, optionals, a struct, a union, a class with a base class, a
+/// protocol and generics over it. Each function calls only those before
+/// it, and loops are short, so every program ends. Arithmetic wraps or is
+/// kept small most of the time and traps now and then, as a program may.
+public final class ProgramGenerator {
+    let choices: U8[>..]
+    let text = TextBuilder()
+    var functions: GeneratedFunction[>..] = []
+    var scope: GeneratedVariable[>..] = []
+    var at = 0
+    var names = 0
+    var indent = 0
+    var loops = 0
+    var throwing = false
+
+    // How many statements may still be written: a program is small whatever its bytes.
+    var left = 60
+
+    init(_ choices: U8[:]) {
+        self.choices = choices.toArray()
+    }
+
+    /// The program the bytes choose: after the last of them, the simplest
+    /// of everything.
+    public static fn generate(_ choices: U8[:]) -> String => ProgramGenerator(choices).program()
+
+    /// Choices at random: so many, of the seed.
+    public static fn choices(_ seed: U64, _ count: Int = 400) -> U8[>..] {
+        var random = SeededRandomNumberGenerator(seed: seed)
+        var bytes: U8[>..] = []
+        for _ in 0..<count {
+            bytes.append(U8.truncating(random.next()))
+        }
+
+        return bytes
+    }
+
+    fn next(_ below: Int) -> Int {
+        if at >= choices.count {
+            return 0
+        }
+
+        let choice = Int(choices[at]) % below
+        at += 1
+        return choice
+    }
+
+    fn chance(_ outOf: Int) -> Bool => next(outOf) == outOf - 1
+
+    fn pick(_ all: String[>..]) -> String => all[next(all.count)]
+
+    fn fresh(_ kind: String) -> String {
+        let name = "\(kind)\(names)"
+        names += 1
+        return name
+    }
+
+    static let types: String[>..] = ["Int", "Bool", "String", "I32", "U8", "Int[>..]", "Int?", "Pair", "Tree", "Box", "F64", "any Sized", "(Int, String)", "Stack<Int>", "Stack<String>"]
+
+    static let prelude: String = """
+        module Generated
+
+        union Broken: Error { Small(Int), Named(String) }
+
+        protocol Sized {
+            fn size() -> Int
+        }
+
+        extension Sized {
+            fn twice() -> Int { return size() &* 2 }
+        }
+
+        @derive(Equatable)
+        struct Pair: Sized {
+            var a: Int
+            var b: String
+
+            fn size() -> Int { return a &+ b.count }
+            mutating fn grow(_ n: Int) { a = a &+ n }
+        }
+
+        union Tree {
+            Leaf
+            Value(Int)
+            Branch(Tree[>..], String)
+        }
+
+        class Box: Sized {
+            var value: Int
+            var next: Box?
+            init(_ value: Int) { self.value = value; next = none }
+            fn size() -> Int { return value }
+        }
+
+        class Wide: Box {
+            let width: Int
+            init(wide value: Int, _ width: Int) { self.width = width; super.init(value) }
+            override fn size() -> Int { return value &* 3 &+ width }
+        }
+
+        struct Stack<Element> {
+            var items: Element[>..] = []
+
+            mutating fn push(_ item: Element) { items.append(item) }
+            mutating fn pop() -> Element? { return items.isEmpty ? none : items.removeLast() }
+            fn mapped<U>(_ body: (Element) -> U) -> Stack<U> {
+                var made = Stack<U>()
+                for item in items { made.push(body(item)) }
+                return made
+            }
+        }
+
+        fn largest<T: Sized>(_ a: T, _ b: T) -> T { return a.size() >= b.size() ? a : b }
+        fn through<T>(_ value: T, _ body: (T) -> T) -> T { return body(value) }
+        fn with<T>(_ items: T[>..], _ item: T) -> T[>..] {
+            var all = items
+            all.append(item)
+            return all
+        }
+        fn list(_ items: Int[>..]) -> Int[>..] { return items }
+        fn maybe(_ value: Int) -> Int? { return value }
+        fn box(_ value: Box) -> Box { return value }
+        fn sized(_ value: any Sized) -> any Sized { return value }
+        fn firstOr<T>(_ items: T[>..], _ other: T) -> T { return items.isEmpty ? other : items[0] }
+        fn swapped<A, B>(_ a: A, _ b: B) -> (B, A) { return (b, a) }
+
+        fn weight(_ tree: Tree) -> Int {
+            match tree {
+                case .Leaf => { return 1 }
+                case .Value(let n) => { return n }
+                case .Branch(let all, let name) => {
+                    var sum = name.count
+                    for one in all { sum = sum &+ weight(one) }
+                    return sum
+                }
+            }
+        }
+
+        fn shown(_ value: Int) -> String { return "\\(value)" }
+        fn shown(_ value: Bool) -> String { return value ? "yes" : "no" }
+        fn shown(_ value: String) -> String { return value.count > 40 ? "<\\(value.count)>" : value }
+        fn shown(_ value: I32) -> String { return "\\(value)" }
+        fn shown(_ value: U8) -> String { return "\\(value)" }
+        fn shown(_ value: F64) -> String { return "\\(value)" }
+        fn shown(_ value: Int[>..]) -> String { return "\\(value)" }
+        fn shown(_ value: Int?) -> String { return "\\(value ?? -1) \\(value == none)" }
+        fn shown(_ value: Pair) -> String { return "\\(value.a):\\(shown(value.b))" }
+        fn shown(_ value: Tree) -> String { return "t\\(weight(value))" }
+        fn shown(_ value: Box) -> String { return "b\\(value.size()) \\(value.twice()) \\(value.next == none)" }
+        fn shown(_ value: any Sized) -> String { return "s\\(value.size()) \\(value.twice())" }
+        fn shown(_ value: (Int, String)) -> String { return "\\(value.0);\\(shown(value.1))" }
+        fn shown(_ value: Stack<Int>) -> String { return "\\(value.items)" }
+        fn shown(_ value: Stack<String>) -> String { return "\\(value.items.count)" }
+
+
+        """
+
+    fn program() -> String {
+        text.append(ProgramGenerator.prelude)
+        let count = 1 + next(5)
+        for _ in 0..<count {
+            function()
+        }
+
+        text.append("fn main() {\n")
+        indent = 1
+        scope = []
+        for function in functions {
+            var calls = 1 + next(2)
+            while calls > 0 {
+                printed(call(function, 0), function.throwing)
+                calls -= 1
+            }
+        }
+
+        text.append("}\n")
+        return text.build()
+    }
+
+    fn function() {
+        let name = fresh("f")
+        var parameters: String[>..] = []
+        for _ in 0..<next(4) {
+            parameters.append(pick(ProgramGenerator.types))
+        }
+
+        let returns = pick(ProgramGenerator.types)
+        throwing = chance(4)
+        scope = []
+        var written: String[>..] = []
+        for type in parameters {
+            let parameter = fresh("p")
+            scope.append(GeneratedVariable(name: parameter, type: type, mutable: false))
+            written.append("_ \(parameter): \(type)")
+        }
+
+        text.append("fn \(name)(\(written.joined(separator: ", ")))\(throwing ? " throws(Broken)" : "") -> \(returns) {\n")
+        indent = 1
+        statements(2 + next(6))
+        line("return \(expression(returns, 3))")
+        text.append("}\n\n")
+        functions.append(GeneratedFunction(name: name, parameters: parameters, returns: returns, throwing: throwing))
+        throwing = false
+    }
+
+    fn line(_ written: String) {
+        for _ in 0..<indent {
+            text.append("    ")
+        }
+
+        text.append(written)
+        text.append("\n")
+    }
+
+    fn statements(_ count: Int) {
+        let outer = scope.count
+        var count = count
+        while count > 0 && left > 0 {
+            left -= 1
+            statement()
+            count -= 1
+        }
+
+        scope.removeLast(scope.count - outer)
+    }
+
+    fn block(_ head: String, _ count: Int) {
+        line("\(head) {")
+        indent += 1
+        statements(count)
+        indent -= 1
+        line("}")
+    }
+
+    fn forget(_ name: String) {
+        scope = scope.filter({ $0.name != name })
+    }
+
+    fn variables(_ which: (GeneratedVariable) -> Bool) -> GeneratedVariable[>..] => scope.filter(which)
+
+    fn statement() {
+        let choice = next(14)
+        if choice <= 2 {
+            let type = pick(ProgramGenerator.types)
+            let name = fresh("v")
+            let value = expression(type, 3)
+            line("var \(name): \(type) = \(value)")
+            scope.append(GeneratedVariable(name: name, type: type, mutable: true))
+            return
+        }
+
+        if choice <= 4 {
+            let targets = variables({ $0.mutable })
+            if !targets.isEmpty {
+                assign(targets[next(targets.count)])
+                return
+            }
+        } else if choice == 5 {
+            block("if \(expression("Bool", 2))", 1 + next(3))
+            if chance(2) {
+                block("else", 1 + next(2))
+            }
+
+            return
+        } else if choice == 6 && loops < 2 {
+            let name = fresh("i")
+            loops += 1
+            scope.append(GeneratedVariable(name: name, type: "Int", mutable: false))
+            block("for \(name) in 0..<\(1 + next(4))", 1 + next(3))
+            forget(name)
+            loops -= 1
+            return
+        } else if choice == 7 && loops < 2 {
+            let name = fresh("e")
+            loops += 1
+            let all = expression("Int[>..]", 1)
+            scope.append(GeneratedVariable(name: name, type: "Int", mutable: false))
+            block("for \(name) in \(all).prefix(4)", 1 + next(2))
+            forget(name)
+            loops -= 1
+            return
+        } else if choice == 8 {
+            let name = fresh("o")
+            line("if let \(name) = \(expression("Int?", 2)) {")
+            indent += 1
+            scope.append(GeneratedVariable(name: name, type: "Int", mutable: false))
+            statements(1 + next(2))
+            forget(name)
+            indent -= 1
+            line("}")
+            return
+        } else if choice == 9 {
+            let value = fresh("n")
+            let named = fresh("s")
+            line("match \(expression("Tree", 2)) {")
+            indent += 1
+            block("case .Leaf =>", 1)
+            scope.append(GeneratedVariable(name: value, type: "Int", mutable: false))
+            block("case .Value(let \(value)) =>", 1 + next(2))
+            forget(value)
+            scope.append(GeneratedVariable(name: named, type: "String", mutable: false))
+            block("case .Branch(_, let \(named)) =>", 1 + next(2))
+            forget(named)
+            indent -= 1
+            line("}")
+            return
+        } else if choice == 10 {
+            // Caught here, and shown.
+            line("do {")
+            indent += 1
+            let before = throwing
+            throwing = true
+            statements(1 + next(2))
+            line("if \(expression("Bool", 1)) { throw \(error()) }")
+            throwing = before
+            indent -= 1
+            line("} catch {")
+            indent += 1
+            line("match error {")
+            line("    case .Small(let n) => { print(\"small \\(n)\") }")
+            line("    case .Named(let s) => { print(\"named \\(shown(s))\") }")
+            line("}")
+            indent -= 1
+            line("}")
+            return
+        } else if choice == 11 && throwing {
+            line("if \(expression("Bool", 2)) { throw \(error()) }")
+            return
+        } else if choice == 12 {
+            // A closure that keeps what it is made with.
+            let name = fresh("c")
+            let body = expression("Int", 2)
+            line("let \(name): (Int) -> Int = { x in x &+ (\(body)) }")
+            printed("\(name)(\(expression("Int", 1))) &+ \(name)(1)", false)
+            return
+        }
+
+        let type = pick(ProgramGenerator.types)
+        printed(expression(type, 3), false)
+    }
+
+    fn assign(_ target: GeneratedVariable) {
+        let name = target.name
+        let type = target.type
+        if type == "Int[>..]" && chance(2) {
+            line("\(name).append(\(expression("Int", 2)))")
+        } else if type == "Pair" && chance(2) {
+            line("\(name).grow(\(expression("Int", 2)))")
+        } else if type == "Stack<Int>" && chance(2) {
+            line(chance(3) ? "_ = \(name).pop()" : "\(name).push(\(expression("Int", 2)))")
+        } else if type == "Stack<String>" && chance(2) {
+            line("\(name).push(\(expression("String", 2)))")
+        } else if type == "Box" && chance(2) {
+            line("\(name).value = \(expression("Int", 2))")
+        } else if type == "Box" && chance(2) {
+            line("\(name).next = \(pick(["none", "Box(\(expression("Int", 1)))"]))")
+        } else if type == "Int" {
+            line("\(name) = \(name) \(pick(["&+", "&*", "&-", "^"])) (\(expression("Int", 2)))")
+        } else {
+            line("\(name) = \(expression(type, 3))")
+        }
+    }
+
+    fn error() -> String => chance(2) ? "Broken.Named(\(expression("String", 1)))" : "Broken.Small(\(expression("Int", 1)))"
+
+    fn printed(_ value: String, _ throwing: Bool) {
+        if !throwing {
+            line("print(shown(\(value)))")
+            return
+        }
+
+        line("do {")
+        line("    print(shown(try \(value)))")
+        line("} catch {")
+        line("    print(\"threw \\(error)\")")
+        line("}")
+    }
+
+    fn call(_ function: GeneratedFunction, _ depth: Int) -> String {
+        var arguments: String[>..] = []
+        for parameter in function.parameters {
+            arguments.append(expression(parameter, depth))
+        }
+
+        return "\(function.name)(\(arguments.joined(separator: ", ")))"
+    }
+
+    fn expression(_ type: String, _ depth: Int) -> String {
+        // A variable of the type, when there is one; a call of a function of it, outside an inner loop.
+        let known = variables({ $0.type == type })
+        if !known.isEmpty && chance(2) {
+            return known[next(known.count)].name
+        }
+
+        if depth > 1 && loops < 2 {
+            let callable = functions.filter({ $0.returns == type })
+            if !callable.isEmpty && chance(4) {
+                let function = callable[next(callable.count)]
+                let made = call(function, 1)
+                return function.throwing ? "((try? \(made)) ?? \(simple(type)))" : made
+            }
+        }
+
+        if depth > 0 && chance(6) {
+            return "(\(expression("Bool", depth - 1)) ? \(expression(type, depth - 1)) : \(expression(type, depth - 1)))"
+        }
+
+        if depth > 0 && chance(8) && type != "any Sized" && type != "Int?" {
+            return "through(\(expression(type, depth - 1)), { x in x })"
+        }
+
+        return depth == 0 ? simple(type) : compound(type, depth - 1)
+    }
+
+    fn number() -> String => pick(["0", "1", "2", "(-1)", "7", "100", "(-128)", "255", "65536", "9223372036854775807", "(-9223372036854775807)"])
+
+    fn simple(_ type: String) -> String {
+        return match type {
+            case "Int"           => number()
+            case "Bool"          => pick(["true", "false"])
+            case "String"        => pick(["\"\"", "\"a\"", "\"two words\"", "\"\\u{1F600}é\"", "\"a longer piece of text than fits in a few bytes\""])
+            case "I32"           => pick(["0 as I32", "5 as I32", "(-7) as I32", "2147483647 as I32"])
+            case "U8"            => pick(["0 as U8", "1 as U8", "200 as U8", "255 as U8"])
+            case "F64"           => pick(["0.0", "1.5", "(-2.25)", "1e10", "0.1"])
+            case "Int[>..]"      => pick(["list([1, 2, 3])", "list([])", "list([5])", "list([9, -9, 0, 4, 4])"])
+            case "Int?"          => pick(["(none as Int?)", "maybe(3)"])
+            case "Pair"          => pick(["Pair { a: 1, b: \"x\" }", "Pair { a: -4, b: \"\" }"])
+            case "Tree"          => pick(["Tree.Leaf", "Tree.Value(6)", "Tree.Branch([.Leaf, .Value(2)], \"b\")"])
+            case "Box"           => pick(["Box(3)", "box(Wide(wide: 2, 5))"])
+            case "any Sized"     => pick(["sized(Pair { a: 2, b: \"yy\" })", "sized(Wide(wide: 1, 1))"])
+            case "(Int, String)" => "(4, \"t\")"
+            case "Stack<Int>"    => "Stack<Int>()"
+            case "Stack<String>" => "Stack<String>()"
+            default              => fatalError("no simple value of \(type)")
+        }
+    }
+
+    fn compound(_ type: String, _ depth: Int) -> String {
+        let e = { (of: String) -> String in self.expression(of, depth) }
+        if type == "Int" {
+            let choice = next(16)
+            return match choice {
+                case 0, 1 => "(\(e("Int")) \(pick(["&+", "&-", "&*"])) \(e("Int")))"
+                case 2    => "(\(e("Int")) \(pick(["&", "|", "^"])) \(e("Int")))"
+                // Divided by what is never 0, most of the time.
+                case 3  => chance(8) ? "(\(e("Int")) / \(e("Int")))" : "(\(e("Int")) \(pick(["/", "%"])) (\(e("U8")) as Int &+ 1))"
+                case 4  => "(\(e("Int")) >> \(next(64)))"
+                case 5  => "\(e("String")).count"
+                case 6  => "(\(e("Int?")) ?? \(e("Int")))"
+                case 7  => chance(6) ? "(\(e("Int")) + \(e("Int")))" : "weight(\(e("Tree")))"
+                case 8  => "\(e("Pair")).size()"
+                case 9  => "largest(\(e("Box")), \(e("Box"))).size()"
+                case 10 => "\(e("any Sized")).twice()"
+                case 11 => "\(e("Int[>..]")).count"
+                case 12 => chance(6) ? "\(e("Int[>..]"))[\(next(3))]" : "firstOr(\(e("Int[>..]")), \(e("Int")))"
+                case 13 => "\(e("(Int, String)")).0"
+                case 14 => "\(e("Int[>..]")).reduce(0, { a, b in a &+ b })"
+                default => "(\(e("I32")) as Int)"
+            }
+        }
+
+        if type == "Bool" {
+            let choice = next(8)
+            return match choice {
+                case 0  => "(\(e("Int")) \(pick(["<", "<=", ">", ">=", "==", "!="])) \(e("Int")))"
+                case 1  => "(\(e("Bool")) \(pick(["&&", "||"])) \(e("Bool")))"
+                case 2  => "!(\(e("Bool")))"
+                case 3  => "(\(e("String")) \(pick(["==", "<"])) \(e("String")))"
+                case 4  => "(\(e("Pair")) == \(e("Pair")))"
+                case 5  => "(\(e("Int?")) == none)"
+                case 6  => "(\(e("F64")) < \(e("F64")))"
+                default => "\(e("Int[>..]")).isEmpty"
+            }
+        }
+
+        if type == "String" {
+            let choice = next(6)
+            if choice == 1 {
+                // An interpolation, of what has no quote in it.
+                let inner = e("Int")
+                return inner.contains("\"") ? e("String") : "\"<\\(\(inner))>\""
+            }
+
+            return match choice {
+                case 0  => "(\(e("String")) + \(e("String")))"
+                case 2  => "shown(\(e("Bool")))"
+                case 3  => "\(e("Pair")).b"
+                case 4  => "\(e("(Int, String)")).1"
+                default => "shown(\(e("F64")))"
+            }
+        }
+
+        if type == "I32" {
+            let choice = next(3)
+            return match choice {
+                case 0  => "(\(e("I32")) \(pick(["&+", "&*", "&-"])) \(e("I32")))"
+                case 1  => "I32.truncating(\(e("Int")))"
+                default => "(\(e("U8")) as I32)"
+            }
+        }
+
+        if type == "U8" {
+            return next(2) == 0 ? "(\(e("U8")) \(pick(["&+", "^", "&*"])) \(e("U8")))" : "U8.truncating(\(e("Int")))"
+        }
+
+        if type == "F64" {
+            let choice = next(3)
+            return match choice {
+                case 0  => "(\(e("F64")) \(pick(["+", "-", "*"])) \(e("F64")))"
+                case 1  => "F64(\(e("I32")))"
+                default => "-(\(e("F64")))"
+            }
+        }
+
+        if type == "Int[>..]" {
+            let choice = next(5)
+            return match choice {
+                case 0  => "list([\(e("Int")), \(e("Int"))])"
+                case 1  => "with(\(e("Int[>..]")), \(e("Int")))"
+                case 2  => "\(e("Int[>..]")).map({ x in x &* \(next(9)) })"
+                case 3  => "\(e("Int[>..]")).filter({ x in x > \(e("Int")) })"
+                default => "\(e("Int[>..]")).sorted()"
+            }
+        }
+
+        if type == "Int?" {
+            let choice = next(3)
+            return match choice {
+                case 0  => "maybe(\(e("Int")))"
+                case 1  => "\(e("Int[>..]")).first"
+                default => "\(e("Box")).next?.value"
+            }
+        }
+
+        if type == "Pair" {
+            return next(2) == 0 ? "Pair { a: \(e("Int")), b: \(e("String")) }" : "largest(\(e("Pair")), \(e("Pair")))"
+        }
+
+        if type == "Tree" {
+            return next(2) == 0 ? "Tree.Value(\(e("Int")))" : "Tree.Branch([\(e("Tree")), \(e("Tree"))], \(e("String")))"
+        }
+
+        if type == "Box" {
+            return next(2) == 0 ? "Box(\(e("Int")))" : "box(Wide(wide: \(e("Int")), \(e("Int"))))"
+        }
+
+        if type == "any Sized" {
+            return "sized(\(e(pick(["Pair", "Box"]))))"
+        }
+
+        if type == "(Int, String)" {
+            return chance(2) ? "swapped(\(e("String")), \(e("Int")))" : "(\(e("Int")), \(e("String")))"
+        }
+
+        if type == "Stack<Int>" {
+            return "\(e(pick(["Stack<Int>", "Stack<String>"]))).mapped({ x in \(next(9)) })"
+        }
+
+        if type == "Stack<String>" {
+            return "\(e("Stack<Int>")).mapped({ x in \"\(next(9))\" })"
+        }
+
+        return simple(type)
+    }
+}

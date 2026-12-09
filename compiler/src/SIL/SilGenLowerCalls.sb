@@ -76,6 +76,22 @@ extension FunctionLowering {
             return self.compileError(call)
         }
 
+        // 'Runtime.unshare(&array)': its buffer unmarked, if the array is
+        // the only reference to it (#749). Not a '@builtin' but a function
+        // with a body, which a compiler that does not know the builtin
+        // compiles as one that does nothing.
+        if callee.name == "unshare" && call.arguments.count == 1 && FunctionLowering.isNamed(SilGen.owner(callee)?.originalDefinition, "Runtime", inModule: "Sable.Core") {
+            var borrows: SilValue[>..] = []
+            guard let at = address(FunctionLowering.unconverted(call.arguments[0]), &borrows) else {
+                endAll(borrows)
+                return none
+            }
+
+            _ = emit(BuiltinInst("array_unshare", SilType.unit, [at]))
+            endAll(borrows)
+            return UnitValue.instance
+        }
+
         if SilGen.isCompilerWritten(callee) {
             let owner = SilGen.owner(callee)?.originalDefinition
 
@@ -346,19 +362,6 @@ extension FunctionLowering {
             return variadicForeignCall(call, callee, cName)
         }
 
-        // A method that overrides one whose slot is in another convention: called as that one.
-        if SilGen.hasSelf(callee) && !(call.receiver is BoundSuperAccess) && generator.isDynamic(callee), let root = generator.dynamicRoot(callee) {
-            var receiver: BoundExpression = BoundSelfAccess(call.syntax, SilGen.selfType(symbol, substitution), isMutable: false)
-            if let given = call.receiver {
-                receiver = given
-            }
-
-            callee = root
-            let rebuilt = BoundCall(call.syntax, receiver, root, call.arguments, type: call.type)
-            rebuilt.substitution = call.substitution
-            call = rebuilt
-        }
-
         var name = ""
         var resolvedType: FunctionType? = none
         var genericShape: GenericShape? = none
@@ -378,7 +381,16 @@ extension FunctionLowering {
             }
         }
 
-        if SilGen.isGeneric(callee), let shape = callsUnspecialised(callee, bound, call.syntax) {
+        // A call that would ask for one of an endless series of copies
+        // (polymorphic recursion, #650): to the function compiled once,
+        // given the metadata of the type it builds, made at run time.
+        // S7003 when it cannot be compiled once.
+        let recursion = SilGen.isGeneric(callee) && !mentionsMetadata && generator.growsWithoutEnd(callee, callSubstitution(call, callee))
+        if recursion {
+            generator.noteOpening()
+        }
+
+        if SilGen.isGeneric(callee), let shape = callsUnspecialised(callee, bound, call.syntax, recursion: recursion) {
             // One instance for every type (#297): boxes, metadata and witness tables.
             genericShape = shape
             unspecialised = true
@@ -766,7 +778,7 @@ extension FunctionLowering {
                 arguments.append(place.passed)
             }
 
-            guard let hidden = genericHiddenArguments(shape, bound, call.syntax, callee) else {
+            guard let hidden = genericHiddenArguments(shape, bound, call.syntax, callee: callee, growing: recursion) else {
                 endAll(borrows)
                 return none
             }

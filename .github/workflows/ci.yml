@@ -184,8 +184,10 @@ jobs:
   #
   # What the cases need: clang (Linux's from the archive, with clang++ and
   # binutils' ar; macOS's with Xcode, ar beside it; Windows' from LLVM, with
-  # clang++ and llvm-ar). A case whose need a runner lacks is skipped and
-  # named ('requires:'); the browser case's Node and wasi-sdk are the
+  # clang++ and llvm-ar); lldb (Linux's and macOS's; Windows' is skipped,
+  # as it runs no Python), gdb (Linux's) and dwarfdump (macOS's) for the
+  # debugger cases. A case whose need a runner lacks is skipped and named
+  # ('requires:'); the browser case's Node and wasi-sdk are the
   # selfhost-browser job's.
   selfhost-tests:
     name: Compiler tests on the compiler in Sable ${{ matrix.shard }} (${{ matrix.os }})
@@ -220,11 +222,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install clang
+      - name: Install clang, lldb and gdb
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang
+          sudo apt-get install -y -qq clang lldb gdb
 
       - uses: actions/setup-python@v5
         with:
@@ -242,15 +244,14 @@ jobs:
           clang++ --version
           command -v ar || command -v llvm-ar
 
-      # The library's units built once, specialised and not, before the
-      # cases start: nothing makes concurrent builds of a unit wait for the
-      # first, so on a cold cache every case of a shard's start built them
-      # itself, over 100 s each on the dev build, and some timed out.
+      # The library's units built once before the cases start: nothing
+      # makes concurrent builds of a unit wait for the first, so on a cold
+      # cache every case of a shard's start built them itself, over 100 s
+      # each on the dev build, and some timed out.
       - name: Warm the build cache
         run: |
           printf 'module Warm\n\n@main\nfn main() {\n    print("warm")\n}\n' > "$RUNNER_TEMP/warm.sb"
           "$SABLE" run "$RUNNER_TEMP/warm.sb"
-          SABLE_GENERICS=unspecialised "$SABLE" run "$RUNNER_TEMP/warm.sb"
 
       - name: Compiler tests (tests/compiler)
         run: >-
@@ -269,9 +270,8 @@ jobs:
 
   # The standard library's own tests on the compiler in Sable the selfhost
   # job built and uploaded (tools/library-tests.py): every module of
-  # lib/package.sb, its tests (tests/lib/<Module>) in AGENTS.md's two
-  # modes (default, SABLE_GENERICS=unspecialised), and its doc examples
-  # (sable test --doc), each with the shared check on, as sable test runs
+  # lib/package.sb, its tests (tests/lib/<Module>) and its doc
+  # examples (sable test --doc), each with the shared check on, as sable test runs
   # every test, on Linux, macOS and Windows. In
   # shards, each unit (a module in a mode) in one of them (--shard: the same
   # split on every OS, balanced by the units' weights,
@@ -344,6 +344,49 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  # The compiler's unit tests (compiler/tests, #690): '@test' functions in
+  # files of the module they test, built with compiler/src as one program
+  # (not in package mode, whose tests see a library's public API alone),
+  # by the release build the selfhost job uploaded, on Linux, macOS and
+  # Windows. The build is of the whole compiler, unoptimised: about 3.5
+  # minutes on a Windows desktop.
+  compiler-unit-tests:
+    name: The compiler's unit tests (${{ matrix.os }})
+    needs: selfhost
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-${{ runner.os }}
+          path: compiler/target/release
+
+      - name: The compiler in Sable and the C compiler
+        run: |
+          chmod +x "$SABLE"
+          clang --version
+
+      # With compiler/fuzz first, whose directory has the seeds: each of the
+      # compiler's @fuzz targets (#692) runs on its seeds as a test, the
+      # short run of each that the nightly fuzzing (fuzz.yml) makes long.
+      - name: compiler/tests
+        run: '"$SABLE" test compiler/fuzz compiler/src compiler/tests'
+
   # The browser case of tests/compiler (cli/browser-tests.sb) on the compiler
   # in Sable: as the wasi job's, wasi-sdk's clang builds wasm32-browser and
   # Node runs it, which SABLE_WASI_TESTS says this runner has.
@@ -393,8 +436,8 @@ jobs:
   # tools/bootstrap/release.txt pins (stage 1), then by stage 1 (stage 2),
   # then by stage 2 (stage 3). Stages 2 and 3 are one source built by two
   # builds of one compiler, so they must be the same program
-  # (tools/bootstrap/bootstrap.py compare: what the loader maps, the link's
-  # stamps left out).
+  # (tools/bootstrap/bootstrap.py compare: the same bytes, or on macOS what
+  # the loader maps).
   bootstrap:
     name: Bootstrap (${{ matrix.os }})
     strategy:
@@ -430,6 +473,23 @@ jobs:
         with:
           path: target/bootstrap
           key: bootstrap-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/bootstrap/release.txt') }}
+
+      # The pin moves with each release (#705: release.yml's pin job opens
+      # the pull request), so that compiler/ is built from the latest
+      # release and may use what it has. A pin behind it fails a push's run
+      # and warns a pull request's, which a release made meanwhile should
+      # not hold up.
+      - name: The pin is the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          pinned=v$(sed -n 's/^version //p' tools/bootstrap/release.txt)
+          if [ "$pinned" != "$latest" ]; then
+            level=$([ "$GITHUB_EVENT_NAME" = push ] && echo error || echo warning)
+            echo "::$level::tools/bootstrap/release.txt pins $pinned, but the latest release is $latest: move the pin (python -I tools/bootstrap/bootstrap.py pin ${latest#v}, or merge the pull request release.yml opened)"
+            [ "$level" = warning ]
+          fi
 
       - name: The pinned release
         run: python -I tools/bootstrap/bootstrap.py fetch

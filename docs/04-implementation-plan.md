@@ -807,10 +807,18 @@ A value escapes if it, or a copy, may be returned, thrown, stored anywhere
 but a local slot, put inside another value, captured, held weakly, or
 passed to a parameter that escapes or to a callee not known here; which
 parameters escape is a per-function summary computed for the module to a
-fixed point. A class's allocating initialiser is made where it is called,
+fixed point. An optional holding it is followed as it is, and so is an
+object made here that it is stored in, of a class with no deinit (#710):
+the object, and what is loaded from its fields, go where the value goes,
+and the object may not be handed to a call or a builtin, which could take
+the value out, nor be stored in another such object, so that none can come
+round to hold itself. `SABLE_PROMOTE_TRACE=1` writes each allocation left
+on the heap and the first reason it escapes. A class's allocating initialiser is made where it is called,
 so the caller owns the allocation; then `alloc_ref [stack]`,
 `inline_new_stack` and `array_literal_stack` put what does not escape in
-the frame. Made in a loop, it is promoted when it is gone before the loop
+the frame. An empty array appended to or given room where it is kept is
+made there as a literal of no elements: its header in the frame, its
+elements on the heap once it grows past the room it was given. Made in a loop, it is promoted when it is gone before the loop
 comes round, however many blocks the body has: every value holding it is
 made where the allocation's block dominates (or made and gone in one
 block), and each local slot holding it is emptied of it on every path back
@@ -941,6 +949,24 @@ chose by time, over which an operation's instructions are counted; which
 of these was not measured (it was looked at on Windows, whose counters
 give cycles alone). The Benchmarks run of 47447861576 has n-body at 1.01×
 Rust and 0.99× C.
+
+An object that does escape may still give its memory to the next one
+(`ReuseMemory`, #637; Perceus's reuse, limited to a frame as Lorenzen and
+Leijen's "frame-limited reuse" is): a release followed in its block, with
+no call between, by an allocation of an object of the same size class is
+written `destroy_value [reuse]` (or `destroy_addr [reuse]`, of a slot) and
+`alloc_ref [reuse]`. Where the release turns out to be the last, of an
+object only its thread reaches and nothing holds weakly or unowned, the
+runtime destroys it as ever and makes the new object in its block
+(`sable_release_reuse`, `sable_alloc_reusing`); neither counts as an
+allocation. A release just after the allocation, with only the new
+object's fields stored between — `p = Point(p.x + 1, p.y)` — is moved
+before it first. Classes with a deinit of their own are left alone. None of
+the programs above has such a pair (binary-trees' trees are made in one
+function and let go of in another); a loop that rebuilds one object 1000
+times allocates 17 objects rather than 1017 (`reuse-tests`). Dropping a
+value at its last use, which Perceus does and which would pair a tree
+rewrite's nodes, is not done: Sable's values live to the end of their scope.
 
 ### 3.8 Exit criteria
 
@@ -1376,7 +1402,15 @@ The library's calls into its own runtime are builtins too, not `@extern`:
 interpreter runs it (`SilInterpreter.Runtime.cs`: descriptors and handles
 closed and duplicated, libraries opened, closures given to C counted; a
 trap saying so for what only the runtime has) and its declaration is checked
-as any builtin's. `@extern` is the FFI for C that is not the runtime's
+as any builtin's. A name none of `SilBuiltins`' tables has is still the
+runtime's `sable_<name>` when the runtime defines that function and the
+declaration takes and gives only Int, I32 and Bool (#751): a `sable_<name>`
+builtin in SIL, which the emitter calls and declares, of the kinds the
+declaration's own types say, and the interpreter refuses as the runtime's.
+So a runtime call needs no entry in `runtimeCallKinds` unless it passes a
+pointer, and the release that builds compiler/ takes a library that calls a
+function added to the runtime after it; a name the runtime does not define
+is S7001 still. `@extern` is the FFI for C that is not the runtime's
 (`strlen`, `getuid`).
 
 Misuse is caught where it is written: S3081 for `@builtin` outside
@@ -1736,16 +1770,22 @@ inline blocks in the frame, now destroyed uncounted; its time is the
 blocks' building and reading, not their counts, and is unchanged, as are
 shapes', json's and the rest's within run-to-run noise. Allocations are
 unchanged everywhere: these benchmarks' promotable objects were already
-in the frame. Not yet: hoisting a release out of a loop when the value it
-releases is not a `let` the loop borrows (the general case of docs/02
-§2.2's release hoisting and sinking); updating an entry in place rather
+in the frame. A `var` walked through a loop over what a parameter lends
+(`var at: Node? = head; while let n = at { at = n.next }`) holds each value
+unretained when nothing in the function writes a field or runs a deinit
+(BorrowWalks, an optional of a borrow being `enum [borrowed]`, #634). Not
+yet: hoisting a release out of a loop when the value it releases is
+neither a `let` the loop borrows nor such a walk (the general case of
+docs/02 §2.2's release hoisting and sinking, as a pass shortening each
+owned value's life to its last use would make it); updating an entry in place rather
 than copying it out and back (words' remaining 400,000); the header of an
 array in the frame that is grown, sliced or lent to the runtime, which the
 runtime's operations on it read (one lent to a callee that only reads it,
 and an inline block in the frame, are made with no call; one sliced is in
-the frame and one grown a counted number of times grows there, §3.7); a copy of an upcast of an object made
-in the function (shapes' boxes); and devirtualising a speculative call by
-profile rather than by class shape.
+the frame and one grown a counted number of times grows there, §3.7); and a copy of an upcast of an object made
+in the function (shapes' boxes). Where a build is given a profile, a
+speculative call is devirtualised by the profile before the class shape
+(docs/05's profile-guided builds, #636).
 
 ### Vectorisation, as implemented
 
@@ -3722,6 +3762,12 @@ unspecialised, and the library's interface against its source. The self-hosted
 compiler against this one is the pair to add when there are both. The C# fuzz
 jobs (parser, compiler, differential, resolver, coverage-guided) go when the
 compiler they fuzz does.
+They went with it, and came back as the compiler's `@fuzz` targets
+(`compiler/fuzz`, #692): the mutator is `compiler/src/Syntax/SyntaxMutator.sb`,
+and the differential checks compare the interpreter as lowered, through the
+optimising passes, and native code at `-O0` and `-O3`; generics
+unspecialised went with `GenericsMode` (#651), and the port has no compile
+of one file against the library's interface to compare with.
 
 ### Exit criteria
 - [ ] Stage 6 fixed point reached

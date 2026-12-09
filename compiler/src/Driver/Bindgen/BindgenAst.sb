@@ -127,7 +127,7 @@ extension Bindgen {
 
         var asked: String[>..] = []
         for m in macros {
-            if Bindgen.integerLiteral(m.body) == none && Bindgen.stringLiterals(m.body) == none && Bindgen.mayBeExpression(m.body) {
+            if (Bindgen.integerLiteral(m.body) == none || Bindgen.isUnsignedLiteral(m.body)) && Bindgen.stringLiterals(m.body) == none && Bindgen.mayBeExpression(m.body) {
                 asked.append(m.name)
             }
         }
@@ -257,10 +257,40 @@ extension Bindgen {
             }
         }
 
-        for node in own {
+        // Those '--bind' names, of any header read, else the headers' own.
+        var whole = Set<String>()
+        for given in options.bind {
+            let named = given.trimmed()
+            let bytes = named.utf8Bytes()
+            if bytes.count > 3 && (bytes[0] == 0x2D || bytes[0] == 0x2B) && bytes[1] == 0x5B && named.hasSuffix("]"), let space = named.firstIndex(of: " ") {
+                // '-[Class selector]', '+[Class selector]'.
+                let objcClass = named.slice(from: 2, to: space.utf8Offset)
+                var messages = context.objcMessages[objcClass] ?? Set<String>()
+                _ = messages.insert(named.slice(from: 0, to: 1) + named.slice(from: space.utf8Offset + 1, to: bytes.count - 1).trimmed())
+                context.objcMessages[objcClass] = messages
+            } else if let dot = named.firstIndex(of: ".") {
+                // 'Class.name'.
+                let objcClass = named.slice(from: 0, to: dot.utf8Offset)
+                var messages = context.objcMessages[objcClass] ?? Set<String>()
+                _ = messages.insert(named.slice(from: dot.utf8Offset, to: bytes.count))
+                context.objcMessages[objcClass] = messages
+            } else {
+                _ = whole.insert(named)
+            }
+        }
+
+        for name in whole {
+            _ = context.objcMessages.remove(name)
+        }
+
+        for node in options.bind.isEmpty ? own : all {
             let kind = ClangJson.kind(node)
             if kind == "ObjCInterfaceDecl" || kind == "ObjCProtocolDecl" {
                 let name = Bindgen.nameOf(node)
+                if !options.bind.isEmpty && !whole.contains(name) && context.objcMessages[name] == none {
+                    continue
+                }
+
                 if context.objcBound.insert(name) {
                     context.objcBoundOrder.append(name)
                     context.kinds[Bindgen.identifier(name)] = .Handle
@@ -470,6 +500,17 @@ extension Bindgen {
         // The enums, whose constants chained structs' 'sType' defaults are.
         let constants = TextBuilder()
         var constantTypes: [String: String] = [:]
+
+        // An enum declared before it is defined ('typedef enum Shade : NSInteger Shade;', the
+        // shape NS_ENUM is) is one: bound once, where it has its constants.
+        var defined = Set<String>()
+        for node in own {
+            if ClangJson.kind(node) == "EnumDecl", let name = context.enums[ClangJson.id(node)], ClangJson.objects(node, "inner").contains(where: { ClangJson.kind($0) == "EnumConstantDecl" }) {
+                _ = defined.insert(name)
+            }
+        }
+
+        var emitted = Set<String>()
         for node in own {
             if ClangJson.kind(node) != "EnumDecl" {
                 continue
@@ -491,21 +532,29 @@ extension Bindgen {
                 }
 
                 next = value &+ 1
-
-                // An unsigned int's value past CInt's is its bits as a CInt, as C keeps it.
-                let kept = value > 2147483647 && value <= 4294967295 ? ((value unchecked as I32) as Int) : value
-                values.append((Bindgen.nameOf(constant), kept))
+                values.append((Bindgen.nameOf(constant), value))
             }
 
             guard let name = context.enums[id] else {
                 for (constant, value) in values {
                     if bound.insert(constant) {
-                        constants.append("public let \(Bindgen.identifier(constant)): CInt = \(value)\n")
+                        constants.append("public let \(Bindgen.identifier(constant)): CInt = \(Bindgen.asCInt(value))\n")
                         constantTypes[constant] = "CInt"
                     }
                 }
 
                 continue
+            }
+
+            if (values.isEmpty && defined.contains(name)) || !emitted.insert(name) {
+                continue
+            }
+
+            // Its integer: the type it is fixed to ('enum Shade : NSInteger', a CLong), else C's int.
+            var raw = "CInt"
+            let fixed = ClangJson.get(node, "fixedUnderlyingType")
+            if let spelled = ClangJson.string(fixed, "desugaredQualType") ?? ClangJson.string(fixed, "qualType"), let mapped = Bindgen.mapSpelling(Bindgen.strip(spelled), context, unbindable, 0).sable, Bindgen.isInteger(mapped) {
+                raw = mapped
             }
 
             var caseNames: String[>..] = []
@@ -526,10 +575,10 @@ extension Bindgen {
 
             // C's enum may hold a value none of its constants is: a struct of the integer.
             body.append("\n/// C's enum '\(name)': its integer, which may be one of the constants here or another.\n")
-            body.append("public struct \(name): Equatable {\n    public var rawValue: CInt\n\n")
-            body.append("    public init(rawValue: CInt) {\n        self.rawValue = rawValue\n    }\n\n")
+            body.append("public struct \(name): Equatable {\n    public var rawValue: \(raw)\n\n")
+            body.append("    public init(rawValue: \(raw)) {\n        self.rawValue = rawValue\n    }\n\n")
             for (constant, value) in values {
-                body.append("    public static var \(Bindgen.identifier(constant)): \(name) => \(name)(rawValue: \(value))\n")
+                body.append("    public static var \(Bindgen.identifier(constant)): \(name) => \(name)(rawValue: \(raw == "CInt" ? Bindgen.asCInt(value) : value))\n")
             }
 
             body.append("\n    public operator == (lhs: \(name), rhs: \(name)) -> Bool => lhs.rawValue == rhs.rawValue\n}\n")
@@ -664,15 +713,15 @@ extension Bindgen {
             let openXr = typeField == "type" && nextField == "next" && !Bindgen.isBitfield(fields[0])
                 && context.kinds[Bindgen.mapField(fields[0], context, unbindable).sable ?? ""] == .Enum && Bindgen.mapField(fields[1], context, unbindable).sable == "RawPtr<Opaque>"
             let vulkan = typeField == "sType" && nextField == "pNext"
-            let sType = vulkan || openXr ? Bindgen.structureType(name, Bindgen.mapField(fields[0], context, unbindable).sable ?? "", context) : none
+            let sType = vulkan || openXr ? Bindgen.structureTypeValue(name, Bindgen.mapField(fields[0], context, unbindable).sable ?? "", context) : none
             let pNext = (vulkan || openXr) && Bindgen.mapField(fields[1], context, unbindable).sable == "RawPtr<Opaque>"
             var chainable = pNext
 
             // WebGPU's: held by a chain when it starts with a header, starting one when it points at one.
             var held: String? = none
             if !fields.isEmpty && !Bindgen.isBitfield(fields[0]), let header = headers[Bindgen.mapField(fields[0], context, unbindable).sable ?? ""] {
-                let heldType = Bindgen.structureType(name, header.2, context)
-                held = heldType.map { "\(Bindgen.mapField(fields[0], context, unbindable).sable ?? "")(\(header.1): .\($0))" } ?? ""
+                let heldType = Bindgen.structureTypeValue(name, header.2, context)
+                held = heldType.map { "\(Bindgen.mapField(fields[0], context, unbindable).sable ?? "")(\(header.1): \($0))" } ?? ""
                 chainable = true
             }
 
@@ -730,7 +779,7 @@ extension Bindgen {
                 let type = Bindgen.mapField(field, context, unbindable).sable ?? ""
                 var zero = Bindgen.zero(type, context)
                 if f == 0, let constant = sType {
-                    zero = ".\(constant)"
+                    zero = constant
                 } else if f == 0, let start = held, !start.isEmpty {
                     zero = start
                 }
@@ -806,13 +855,14 @@ extension Bindgen {
         }
 
         // The constants: those of anonymous enums, then the header's #defines: a literal integer, a
-        // string, a limit of a type, and what clang works out of the others ('SDL_UINT64_C(0x20)').
+        // string, a limit of a type, and what clang works out of the others ('SDL_UINT64_C(0x20)',
+        // and an unsigned literal, '0x20u', whose type is clang's).
         for macro in macros {
             if bound.contains(macro.name) {
                 continue
             }
 
-            if let text = Bindgen.integerLiteral(macro.body) {
+            if !Bindgen.isUnsignedLiteral(macro.body), let text = Bindgen.integerLiteral(macro.body) {
                 let negative = text.hasPrefix("-")
                 let digits = negative ? text.slice(from: 1, to: text.utf8Count) : text
                 let parsed = digits.hasPrefix("0x") || digits.hasPrefix("0X") ? Bindgen.parseHex(digits.slice(from: 2, to: digits.utf8Count)) : (try? Int.parse(digits))

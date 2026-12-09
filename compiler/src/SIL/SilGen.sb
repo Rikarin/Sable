@@ -37,18 +37,6 @@ import Sable.Concurrency
 import Sable.IO
 import Sable.Syntax
 
-/// How generic functions are compiled (#297).
-public enum GenericsMode {
-    /// A copy of each generic function for each set of type arguments it
-    /// is used with.
-    Specialised
-
-    /// One copy of each generic function that can be compiled once, taking
-    /// its type arguments' metadata and witness tables as hidden
-    /// parameters; the rest are still specialised.
-    Unspecialised
-}
-
 /// A function lowering may lower, where it is declared: its syntax, read
 /// from a library's file when that is first asked for when the library's
 /// declarations came from its interface.
@@ -63,12 +51,40 @@ struct FunctionSource {
         self.model = model
     }
 
-    var syntax: SyntaxNode => declared ?? symbol.declarations[0]
+    /// An initialiser a class inherits has no declaration of its own: it is
+    /// lowered at the class's (InheritedInitializer.declaration), which one
+    /// taken from an interface finds in the library's file only now.
+    var syntax: SyntaxNode {
+        get {
+            if let known = declared {
+                return known
+            }
+
+            let declarations = symbol.declarations
+            if !declarations.isEmpty {
+                return declarations[0]
+            }
+
+            if symbol.functionKind == .Initializer, let type = symbol.containingSymbol as? NamedTypeSymbol, !type.declarations.isEmpty {
+                return type.declarations[0]
+            }
+
+            fatalError("'\(symbol.containingSymbol?.name ?? "").\(symbol.name)' has no declaration to lower")
+        }
+    }
 
     /// The syntax where it is known without reading a library's file for
     /// it, which a place to report something of the library's is not
     /// worth.
     fn syntaxOr(_ other: SyntaxNode) -> SyntaxNode => declared ?? other
+}
+
+/// The declarations of each file a lowering walked its nodes for
+/// (SilGen.declarations), kept for the next to ask.
+final class DeclarationWalks {
+    var byTree: Dictionary<SourceFile, SyntaxNode[>..]> = [:]
+
+    init() { }
 }
 
 /// Lowers bound function bodies to SIL (docs/04 §2.2).
@@ -117,9 +133,6 @@ public final class SilGen {
     var names: Dictionary<FunctionSymbol, String> = [:]
     var types: LoweredTypes = LoweredTypes()
 
-    // SilGen.Unspecialised.cs:101: how this lowering compiles generics.
-    let generics: GenericsMode = SilGen.genericsMode
-
     // SilGen.Decisions.cs:19: whether the source's decisions are marked,
     // for branch coverage.
     var markDecisions: Bool = false
@@ -136,6 +149,10 @@ public final class SilGen {
     /// even with no entry point to set them up, so that a check says what a
     /// build of the same files with one would (S3411).
     var checking: Bool = false
+
+    /// Each file's declarations, when none were gathered ('declarations'):
+    /// shared with the generator that computes the constants.
+    var walked = DeclarationWalks()
 
     var library: Bool = false
 
@@ -227,7 +244,8 @@ public final class SilGen {
     /// through; none when it has none.
     var subscriptModifies: Dictionary<FunctionSymbol, FunctionSymbol> = [:]
 
-    /// The instances that serve every type: for each, the function, and the
+    /// The instances of '@polymorphic' functions, which serve every type:
+    /// for each, the function, and the
     /// existentials its type parameters stand for.
     var polymorphic: Dictionary<String, (symbol: FunctionSymbol, substitution: TypeSubstitution)> = [:]
 
@@ -329,6 +347,10 @@ public final class SilGen {
     /// any other fails quietly, its error already given.
     var soundBuiltins: Set<Symbol> = Set<Symbol>()
 
+    /// Those of them that name no builtin of SilBuiltins' tables but a
+    /// function the runtime defines: each a call to 'sable_<name>' (#751).
+    var runtimeBuiltins: Set<Symbol> = Set<Symbol>()
+
     /// The '@builtin' members of inline arrays, which only an inline layout
     /// lowers.
     var inlineArrayBuiltins: Set<Symbol> = Set<Symbol>()
@@ -362,6 +384,11 @@ public final class SilGen {
     /// The protocols cast to so far ('as? any Q', 'is any Q'): each boxed
     /// type that conforms has a table for each.
     var castTargets: NamedTypeSymbol[>..] = []
+
+    /// Whether code compiled once may write out a value of a type it made
+    /// at run time (SilGen.partDescribers): the runtime then asks the
+    /// registry for the type's Debug table (#719).
+    var describesMadeTypes: Bool = false
 
     /// The tables whose entries are being made, by their key in the module
     /// (SilModule.witnessKey): one asked for again meanwhile is taken as it
@@ -465,17 +492,6 @@ public final class SilGen {
 
     // ---- SilGen.Unspecialised.cs ----------------------------------------
 
-    /// The mode a code path has set ('useGenerics'), over the
-    /// environment's (the C#'s AsyncLocal AmbientGenerics): each thread's,
-    /// as the language server lowers on threads of its own. Unlike an
-    /// AsyncLocal it does not flow into a thread spawned meanwhile; none
-    /// is, between a 'use' and the one that sets it back.
-    static let ambientGenerics: ThreadLocal<GenericsMode?> = ThreadLocal { none }
-
-    /// Whether lowering is for an optimised build ('useOptimised'): each
-    /// thread's (the C#'s AsyncLocal AmbientOptimised).
-    static let ambientOptimised: ThreadLocal<Bool> = ThreadLocal { false }
-
     /// Whether a call has opened a 'Type' (SYNTAX.md "Opening a type"):
     /// from then on, in a specialised build too, generic functions are
     /// compiled once where code that knows a type only by its metadata
@@ -519,12 +535,8 @@ public final class SilGen {
     /// one its fields refer to (the C#'s [ThreadStatic] field).
     static let plainClassesAsked: ThreadLocal<Set<NamedTypeSymbol>?> = ThreadLocal { none }
 
-    var storedFunctions: Dictionary<FieldSymbol, SilType?> = [:]
-
     init(_ compilation: Compilation) {
         self.compilation = compilation
-        silModule.unspecialisedGenerics = generics == .Unspecialised
-
         // What the built-in types declare they conform to: their metadata's
         // conformance records, the same in every unit of a program.
         var primitives: NamedTypeSymbol[>..] = compilation.core.numerics
@@ -681,29 +693,6 @@ public final class SilGen {
         let previous = diagnosticBag.anchoredAt(at)
         diagnosticBag.add(diagnostic)
         diagnosticBag.restore(previous)
-    }
-
-    /// How lowering compiles generics: what this code path has set
-    /// ('useGenerics', SilGenUnspecialised.sb), else 'SABLE_GENERICS'
-    /// ('unspecialised' or 'specialised'), else specialised.
-    public static var genericsMode: GenericsMode => SilGen.ambientGenerics.value ?? SilGen.parseGenerics(Environment.variable("SABLE_GENERICS")) ?? .Specialised
-
-    /// The mode a '-generics=' flag or 'SABLE_GENERICS' names, or none for
-    /// neither.
-    public static fn parseGenerics(_ text: String?) -> GenericsMode? {
-        guard let written = text else {
-            return none
-        }
-
-        if written == "unspecialised" || written == "unspecialized" {
-            return .Unspecialised
-        }
-
-        if written == "specialised" || written == "specialized" {
-            return .Specialised
-        }
-
-        return none
     }
 
     /// Lowers every function the compilation declares, or reports why it
@@ -1102,8 +1091,7 @@ public final class SilGen {
         }
     }
 
-    /// A file's declarations that lowering looks at — and perhaps other
-    /// nodes, which each use filters out.
+    /// A file's declarations that lowering looks at, in document order.
     fn declarations(_ tree: SourceFile) -> SyntaxNode[>..] {
         // Compile-time evaluation's generator looks at the gathered
         // declarations alone of the standard library's files it does not
@@ -1117,11 +1105,22 @@ public final class SilGen {
             return listed
         }
 
-        var all: SyntaxNode[>..] = []
-        for node in tree.root.descendantNodes() {
-            all.append(node)
+        // Walked once for each file: lowering asks four times, and a walk
+        // of every node of a large program's files was a tenth of a check
+        // (#706). Every use looks only at the nodes SilProgram.isDeclaration
+        // picks, as a unit's gathered declarations are.
+        if let known = walked.byTree[tree] {
+            return known
         }
 
+        var all: SyntaxNode[>..] = []
+        for node in tree.root.descendantNodes() {
+            if SilProgram.isDeclaration(node) {
+                all.append(node)
+            }
+        }
+
+        walked.byTree[tree] = all
         return all
     }
 
@@ -1140,7 +1139,7 @@ public final class SilGen {
                 }
 
                 return demanded?(tree) == true
-            }, program)
+            }, program, walked: walked)
 
             constants = table
             for found in table.diagnostics {
@@ -1492,26 +1491,6 @@ public final class SilGen {
             }
         }
 
-        // A library kept as an archive compiles each of its generic
-        // functions that can be compiled once, for the units linked with
-        // it to call rather than lower again (#297 stage 7).
-        if let owner = unit, owner.compilesGenerics, generics == .Unspecialised {
-            for source in functions {
-                let symbol = source.symbol
-                if !SilGen.isGeneric(symbol) || SilGen.isCompilerWritten(symbol) || symbol.foreignName != none || !owner.owns(source.model.tree)
-                    || declarationsBySymbol[symbol] == none || SilGen.insideBody(source.syntax) {
-                    continue
-                }
-
-                let syntax = source.syntax
-                if let shape = unspecialisedShape(symbol) {
-                    _ = unspecialisedInstance(symbol, shape, syntax)
-                } else if SilGen.hierarchiesOnce {
-                    prepare(symbol, syntax)
-                }
-            }
-        }
-
         lowerReached()
 
         // Separately, the globals are set up by the unit the program starts
@@ -1562,48 +1541,6 @@ public final class SilGen {
     /// For a library's unit, the generic functions of its files it compiled
     /// once: each defined here for every unit linked with it, and recorded
     /// for its interface (SilUnitInfo.generics).
-    /// A function a library keeps copied for each type because it works on
-    /// vectors of them, whose layout is the point: made here for every
-    /// type there is one of, each SIMD scalar, as no other type can be
-    /// given to it (SilUnitInfo.prepared).
-    fn prepare(_ symbol: FunctionSymbol, _ at: SyntaxNode) {
-        let parameters = SilGen.typeParametersOf(symbol)
-        guard symbol.hasBody, let info = silModule.unit, parameters.count == 1, !parameters[0].isValue else {
-            return
-        }
-
-        let parameter = parameters[0]
-        var found: NamedTypeSymbol? = none
-        for constraint in parameter.constraints {
-            for part in CompositionTypeSymbol.partsOf(constraint) {
-                if found == none, let named = part as? NamedTypeSymbol, named.name == "SIMDScalar", let owner = named.containingSymbol as? ModuleSymbol,
-                    owner.name == "Sable.Core" {
-                    found = named
-                }
-            }
-        }
-
-        guard let scalar = found else {
-            return
-        }
-
-        for conformer in conformingTypes(scalar) {
-            var meets = true
-            for constraint in parameter.constraints {
-                for part in CompositionTypeSymbol.partsOf(constraint) {
-                    if !Conversions.satisfies(conformer, part) {
-                        meets = false
-                    }
-                }
-            }
-
-            if meets, let made = instance(symbol, TypeSubstitution([parameter: conformer as TypeSymbol]), at) {
-                _ = info.prepared.insert(made.name)
-                _ = info.owned.insert(made.name)
-            }
-        }
-    }
-
     fn recordGenerics(_ info: SilUnitInfo) {
         guard let owner = unit, owner.compilesGenerics else {
             return

@@ -188,15 +188,9 @@ extension SilGen {
     /// What 's.get' calls: a closure whose context is a box holding the
     /// receiver, which it passes as 'self' to the method, through the
     /// vtable when a subclass may override it.
-    public fn boundMethodThunk(_ method: FunctionSymbol, _ name: String, _ type: FunctionType, _ owner: TypeSubstitution? = none) -> (name: String, type: FunctionType) {
-        var target = name
-        var dynamic = isDynamic(method)
-        // Through a slot in another convention: a function of this one that calls it.
-        if dynamic, let substitution = owner, SilGen.hierarchiesOnce && (dynamicRoot(method) != none || isSlotOnce(slotRoot(method))) {
-            target = dispatchShim(method, target, type, substitution)
-            dynamic = false
-        }
-
+    public fn boundMethodThunk(_ method: FunctionSymbol, _ name: String, _ type: FunctionType) -> (name: String, type: FunctionType) {
+        let target = name
+        let dynamic = isDynamic(method)
         let thunkName = "\(target)$bound\(dynamic ? "$dynamic" : "")"
         var closureParameters: SilType[>..] = []
         var i = 1
@@ -663,18 +657,21 @@ extension SilGen {
     }
 
     /// A named function as a closure's code: a thunk that takes the context
-    /// it does not need, and calls the function.
+    /// it does not need, and calls the function. A closure's arguments are
+    /// borrowed: one the function owns (an initialiser's) is a copy of its
+    /// own, as a closure that called the function would make (#739).
     public fn thunk(_ name: String, _ type: FunctionType) -> String {
         let thunkName = name + "$thunk"
         if silModule.find(thunkName) != none {
             return thunkName
         }
 
-        let thunk = SilFunction(thunkName, ThickFunctionType(type).implementation)
+        let thunk = SilFunction(thunkName, ThickFunctionType(type.allBorrowed).implementation)
         let entry = thunk.addBlock()
         var arguments: SilValue[>..] = []
-        for parameter in type.parameters {
-            arguments.append(entry.addArgument(parameter))
+        for (i, parameter) in type.parameters.enumerated() {
+            let argument = entry.addArgument(parameter)
+            arguments.append(type.isOwned(i) && !parameter.isTrivial ? entry.append(CopyValueInst(argument)) : argument)
         }
 
         _ = entry.addArgument(SilType.object)

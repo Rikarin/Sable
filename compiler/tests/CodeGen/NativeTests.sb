@@ -1,0 +1,86 @@
+module Main
+
+// Programs built natively (CodeGen/LlvmEmitter.sb, CodeGen/NativeBuild.sb):
+// hand-written SIL the interpreter and the native build agree on, and the
+// host's attributes on every function the IR defines. The items of v0.9.3's
+// tests/Sable.CodeGen.Tests/NativeTests.cs that #690 lists; its programs
+// built from source are tests/compiler/codegen cases. The native build
+// keeps the runtime it compiles in a cache of the test's own, not
+// '$SABLE_HOME's. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Testing
+
+@test
+fn handWrittenSilWithBlockArgumentsRunsNatively() throws {
+    // cond_br passing arguments needs edge blocks so that each phi has one
+    // value per predecessor; nothing the lowering emits does that yet.
+    let silModule = try SilParser.parse("""
+        sil @sumTo : $(Int) -> Int {
+        bb0(%0 : $Int):
+          %1 = integer_literal $Int, 0
+          br bb1(%1, %1)
+        bb1(%2 : $Int, %3 : $Int):
+          %4 = builtin "cmp_lt_Int"(%2, %0) : $Bool
+          cond_br %4, bb2(%2, %3), bb3(%3)
+        bb2(%5 : $Int, %6 : $Int):
+          %7 = integer_literal $Int, 1
+          %8 = builtin "add_Int"(%5, %7) : $Int
+          %9 = builtin "add_Int"(%6, %8) : $Int
+          br bb1(%8, %9)
+        bb3(%10 : $Int):
+          return %10
+        }
+
+        sil @main : $() -> () {
+        bb0:
+          %0 = function_ref @sumTo : $(Int) -> Int
+          %1 = integer_literal $Int, 100
+          %2 = apply %0(%1) : $Int
+          builtin "print_Int"(%2) : $()
+          return
+        }
+        """)
+    let problems = SilVerifier.verify(silModule)
+    expect(problems.isEmpty, problems.joined(separator: "\n"))
+    silModule.entryPoint = "main"
+
+    let interpreter = SilInterpreter(silModule)
+    _ = try interpreter.run("main")
+    expect(interpreter.output.build() == "5050\n", interpreter.output.build())
+
+    try withTemporaryDirectory({ root in
+        let executable = Path.join(root, PathStyle.native == .Windows ? "sum.exe" : "sum")
+        let cache = BuildCache(Path.join(root, "cache"), identity: "native-tests")
+        let build = NativeBuild.build(LlvmEmitter.emit(silModule), executable, NativeOptions.of(true, false), cache: cache)
+        require(build.succeeded, build.output)
+        let run = try Thread.blockOn {
+            try await Command(executable).stdin(.Null).output()
+        }
+
+        expect(run.output == "5050\n", run.output)
+    })
+}
+
+/// Every function the program defines carries the host's attributes, so
+/// that LTO may inline the runtime into it; quoted names and debug metadata
+/// are kept as they were.
+@test
+fn definitionsTakeTheHostsAttributes() {
+    let ir = """
+        define void @"sable.P.f(x)"(i64 %a) !dbg !5 {
+        define internal { i64, ptr } @g(ptr %p) {
+        declare void @sable_retain(ptr)
+        """
+    let marked = NativeBuild.withHostAttributes(ir, "\"target-cpu\"=\"x\"")
+    expect(marked.contains("define void @\"sable.P.f(x)\"(i64 %a) #9000 !dbg !5 {"), marked)
+    expect(marked.contains("define internal { i64, ptr } @g(ptr %p) #9000 {"), marked)
+    expect(marked.contains("declare void @sable_retain(ptr)\n"), marked)
+    expect(marked.hasSuffix("attributes #9000 = { \"target-cpu\"=\"x\" }\n"), marked)
+}

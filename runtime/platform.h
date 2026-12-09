@@ -570,6 +570,14 @@ static char *user_locale(void);
 // than as a TZif file: Windows's, "<+01>-1<+02>,M3.5.0/2,M10.5.0/3". NULL
 // elsewhere, where /etc/localtime says.
 static char *system_time_zone(void);
+// The Windows id of the zone the system is set to ("Central Europe Standard
+// Time"), where its clocks follow the zone's daylight saving time; NULL
+// elsewhere, and where they are kept to standard time all year.
+static char *system_time_zone_id(void);
+// The region the user is in, apart from the locale, as ISO 3166 writes it
+// ("CZ"): Windows's "Country or region". NULL elsewhere, or where it is
+// not set.
+static char *user_region(void);
 static int64_t page_size(void);
 // The machine's physical memory in bytes; 0 when it is not known.
 static int64_t physical_memory(void);
@@ -656,6 +664,16 @@ static int64_t file_seek(PlatformFile file, int64_t offset, int whence, FileErro
 static bool file_sync(PlatformFile file, FileError *error);
 static bool file_set_length(PlatformFile file, int64_t length, FileError *error);
 static bool file_metadata(PlatformFile file, FileMetadata *metadata, FileError *error);
+// A lock on the file's bytes from 'start', 'length' of them or (0) every one
+// from there on, however long the file grows: let go (FILE_LOCK_NONE),
+// shared or exclusive, and with FILE_LOCK_WAIT waiting while another holds
+// one in the way. 1 done; 0 another's lock in the way, without waiting;
+// -1 failing. A lock is the handle's (an open file description's) where
+// the system has OFD locks (Linux) and on Windows (LockFileEx); elsewhere
+// on POSIX a lock on the whole file is flock's, the handle's, and one on a
+// range fcntl's, the process's. Unsupported on WASI.
+enum { FILE_LOCK_NONE = 0, FILE_LOCK_SHARED = 1, FILE_LOCK_EXCLUSIVE = 2, FILE_LOCK_WAIT = 4 };
+static int file_lock(PlatformFile file, int64_t start, int64_t length, int how, FileError *error);
 static bool file_close(PlatformFile file, FileError *error);
 // The file's bytes from the offset, up to 'count', sent on the connection
 // without passing through the program (sendfile): how many; or

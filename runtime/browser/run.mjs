@@ -1,36 +1,71 @@
 // Runs a Sable program built for the browser under Node, which stands in for
 // the page (`sable run` and `sable test --target wasm32-browser`; DeviceRun).
 //
-//     node run.mjs [--env NAME=value]... program.wasm [argument]...
+//     node run.mjs [--env NAME=value]... [--imports page.mjs]... program.wasm [argument]...
 //
 // The module is loaded with the loader a page imports (sable.mjs, beside
 // this file), its output is this process's, and the process exits with what
-// its `main` returns. A function it imports from JavaScript that no page is
-// here to give stops it, saying which, when it is called.
+// its `main` returns. The functions it imports from JavaScript are what the
+// `--imports` modules give, as a page would (`sable test --imports`): each
+// module's default export is what `load` takes as `imports`, an object of
+// modules of functions or a function given the program that returns one; a
+// later module's function stands over an earlier one's. A function that
+// none gives stops it, saying which, when it is called.
 
 import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { load } from "./sable.mjs";
 
 const given = process.argv.slice(2);
 const env = {};
-while (given[0] === "--env") {
-    const [name, ...value] = given[1].split("=");
-    env[name] = value.join("=");
+const pages = [];
+while (given[0] === "--env" || given[0] === "--imports") {
+    if (given[0] === "--env") {
+        const [name, ...value] = given[1].split("=");
+        env[name] = value.join("=");
+    } else {
+        const file = resolve(given[1]);
+        const made = (await import(pathToFileURL(file).href)).default;
+        if (made === undefined || made === null || (typeof made !== "object" && typeof made !== "function")) {
+            throw new Error(`${file} gives no imports: its default export is an object of modules of functions, or a function given the program that returns one`);
+        }
+
+        pages.push(made);
+    }
+
     given.splice(0, 2);
 }
 
 const [path, ...args] = given;
 const module = await WebAssembly.compile(await readFile(path));
 
-// What the module imports besides WASI, each a function that says no page gave it.
-const imports = {};
+// What the module imports besides WASI, each a function that says no page
+// gave it, unless an imports module does.
+const missing = {};
 for (const { module: from, name, kind } of WebAssembly.Module.imports(module)) {
     if (from !== "wasi_snapshot_preview1" && kind === "function") {
-        (imports[from] ??= {})[name] = () => {
-            throw new Error(`the program called ${from}.${name}, which a page gives it, and Node stands in for no page`);
+        (missing[from] ??= {})[name] = () => {
+            throw new Error(`the program called ${from}.${name}, which a page gives it, and no --imports module gave it`);
         };
     }
 }
+
+const imports = program => {
+    const all = {};
+    for (const [from, functions] of Object.entries(missing)) {
+        all[from] = { ...functions };
+    }
+
+    for (const page of pages) {
+        const made = typeof page === "function" ? page(program) : page;
+        for (const [from, functions] of Object.entries(made ?? {})) {
+            all[from] = { ...(all[from] ?? {}), ...functions };
+        }
+    }
+
+    return all;
+};
 
 const program = await load(module, {
     imports,

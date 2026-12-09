@@ -81,6 +81,31 @@ extension<Element: Sendable> Element[:] {
         }
     }
 
+    /// Runs `left` with the array's first `index` elements and `right` with
+    /// the rest, at once as workers are free to, each changing its half where
+    /// it is: Rust's `split_at_mut` and `rayon::join`, the start of a
+    /// recursive build whose splits are uneven and known only as it runs,
+    /// each half split again with the chunk's `parallelSplit(at:)`. Nothing
+    /// is copied, if the array is this one's alone.
+    ///
+    /// ```sable
+    /// var xs = [5, 1, 4, 2, 3]
+    /// let (low, high) = xs.parallelSplit(at: 2, { half in
+    ///     half.swapAt(0, 1)
+    ///     return half.count
+    /// }, { half in half.count })
+    /// assert(xs == [1, 5, 4, 2, 3] && low == 2 && high == 3)
+    /// ```
+    public mutating fn parallelSplit<A: Sendable, B: Sendable, E: Error>(at index: Int, _ left: @Sendable (ArrayChunk<Element>) throws(E) -> A, _ right: @Sendable (ArrayChunk<Element>) throws(E) -> B) throws(E) -> (A, B) {
+        let total = count
+        return try withMutablePointer { (start: RawPtr<Element>) throws(E) -> (A, B) in
+            shareElements(start, total)
+            return try ArrayChunk.lend(ArrayChunk<Element>(start, 0, total, 1)) { (whole: ArrayChunk<Element>) throws(E) -> (A, B) in
+                return try whole.parallelSplit(at: index, left, right)
+            }
+        }
+    }
+
     /// Makes the element at each of the indices, several at a time and in no
     /// order, and stores it there: what `body` gives for the index, reading
     /// the array as it was before the call — Jacobi's update of the indices,
@@ -334,6 +359,27 @@ fn modifyChunks<A: Sendable, B: Sendable, C: Sendable, D: Sendable, E: Error>(_ 
                     }
                 }
             }
+        }
+    }
+}
+
+/// As the array's `parallelSplit(at:)`, of two arrays at once, each split
+/// at its own place, the halves given to the chunks' `parallelSplit`.
+public fn parallelSplit<A: Sendable, B: Sendable, L: Sendable, R: Sendable, E: Error>(_ a: inout A[:], at i: Int, _ b: inout B[:], at j: Int, _ left: @Sendable (ArrayChunk<A>, ArrayChunk<B>) throws(E) -> L, _ right: @Sendable (ArrayChunk<A>, ArrayChunk<B>) throws(E) -> R) throws(E) -> (L, R) {
+    let countA = a.count
+    let countB = b.count
+    return try a.withMutablePointer { (pa: RawPtr<A>) throws(E) -> (L, R) in
+        return try b.withMutablePointer { (pb: RawPtr<B>) throws(E) -> (L, R) in
+            shareElements(pa, countA)
+            shareElements(pb, countB)
+            let x = ArrayChunk<A>(pa, 0, countA, 1)
+            let y = ArrayChunk<B>(pb, 0, countB, 1)
+            defer {
+                x.end()
+                y.end()
+            }
+
+            return try parallelSplit(x, at: i, y, at: j, left, right)
         }
     }
 }

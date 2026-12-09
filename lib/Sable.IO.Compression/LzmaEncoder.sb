@@ -26,9 +26,8 @@ public final class LzmaEncoder: Compressor {
     var length: Int
 
     /// How many bytes have been written, and where the member began in
-    /// them; what an output's count is less, in this call.
+    /// them: counted as they are, as the output is any writer.
     var written: Int
-    var shift: Int
     var memberStart: Int
     var hasBegun: Bool
     var isFinished: Bool
@@ -64,7 +63,6 @@ public final class LzmaEncoder: Compressor {
         crc = Crc32()
         length = 0
         written = 0
-        shift = 0
         memberStart = 0
         hasBegun = false
         isFinished = false
@@ -87,7 +85,7 @@ public final class LzmaEncoder: Compressor {
     }
 
     /// The header, and the stream begun.
-    fn begin(into output: inout ByteBuffer) {
+    fn begin<W: BufferWriter>(into output: inout W) {
         hasBegun = true
         let core = LzmaEncoderCore(level: level, dictionary: dictionary, expected: expected)
         unsafe {
@@ -97,23 +95,24 @@ public final class LzmaEncoder: Compressor {
         self.core = core
         crc = Crc32()
         length = 0
-        memberStart = output.count + shift
+        memberStart = written
         if format == .Alone {
             output.writeU8(U8(core.properties))
             output.write(bytes: U32(dictionary).littleEndianBytes())
             output.write(bytes: U64.max.littleEndianBytes())
+            written += 13
         } else {
             output.write(bytes: [0x4C, 0x5A, 0x49, 0x50, 0x01, U8(LzmaEncoder.lzipByte(dictionary))])
+            written += 6
         }
     }
 
-    public fn compress(_ source: U8[:], into output: inout ByteBuffer) {
+    public fn compress<W: BufferWriter>(_ source: U8[:], into output: inout W) {
         precondition(!isFinished, "compressing after the end of the stream")
         if source.count == 0 {
             return
         }
 
-        shift = written - output.count
         if core == none {
             self.begin(into: &output)
         }
@@ -145,13 +144,11 @@ public final class LzmaEncoder: Compressor {
         if core.filled - core.position >= (1 << 20) + lzmaMaxMatch {
             self.encode(until: core.filled - lzmaMaxMatch, into: &output)
         }
-
-        written = output.count + shift
     }
 
     /// Symbols encoded up to 'stop', what the range coder has written given
     /// out as it goes.
-    fn encode(until stop: Int, into output: inout ByteBuffer) {
+    fn encode<W: BufferWriter>(until stop: Int, into output: inout W) {
         let core = self.core!
         unsafe {
             while core.position < stop {
@@ -161,28 +158,26 @@ public final class LzmaEncoder: Compressor {
         }
     }
 
-    unsafe fn drain(into output: inout ByteBuffer) {
+    unsafe fn drain<W: BufferWriter>(into output: inout W) {
         let core = self.core!
-        output.append(from: RawPtr<U8>(address: room.address), byteCount: core.rc.written - room.address)
+        output.write(from: RawPtr<U8>(address: room.address), byteCount: core.rc.written - room.address)
+        written += core.rc.written - room.address
         core.rc.written = room.address
     }
 
-    public fn flush(into output: inout ByteBuffer) {
+    public fn flush<W: BufferWriter>(into output: inout W) {
         precondition(!isFinished, "flushing after the end of the stream")
         if let core = self.core {
-            shift = written - output.count
             self.encode(until: core.filled, into: &output)
             if format == .Lzip {
                 self.end(into: &output)
             }
-
-            written = output.count + shift
         }
     }
 
     /// The stream ended: its end marker, the range coder flushed, and lzip's
     /// trailer.
-    fn end(into output: inout ByteBuffer) {
+    fn end<W: BufferWriter>(into output: inout W) {
         let core = self.core!
         self.encode(until: core.filled, into: &output)
         unsafe {
@@ -194,15 +189,16 @@ public final class LzmaEncoder: Compressor {
         if format == .Lzip {
             output.write(bytes: crc.value.littleEndianBytes())
             output.write(bytes: U64(length).littleEndianBytes())
-            output.write(bytes: U64(output.count + shift - memberStart + 8).littleEndianBytes())
+            written += 12
+            output.write(bytes: U64(written - memberStart + 8).littleEndianBytes())
+            written += 8
         }
 
         self.core = none
     }
 
-    public fn finish(into output: inout ByteBuffer) {
+    public fn finish<W: BufferWriter>(into output: inout W) {
         precondition(!isFinished, "the stream is finished already")
-        shift = written - output.count
         if !hasBegun {
             self.begin(into: &output)
         }

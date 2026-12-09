@@ -133,7 +133,11 @@ reference the value holds — through structs, tuples, unions and closure
 contexts, as the visitor finds them — and sets the flag, and the global is
 not destroyed as the program ends. Only those objects become immortal; what
 they hold is counted as before, so an object an immortal one lets go of is
-released as any other is. The leak check's rule: an immortal object is not
+released as any other is. Every thread can reach them, as it reaches a
+global, but the walk that shares (tasks.c) stops at an immortal object:
+what each holds is shared on its own, by the walk from `immortals` as the
+first thread but the main one starts, or as the object is made immortal
+after that. The leak check's rule: an immortal object is not
 a live object, and neither is any object reachable from an immortal one
 through strong references when the program ends — the check walks from the
 immortal objects with the same visitors before it counts what is left, so
@@ -223,8 +227,8 @@ accessors.
   field types: the leak report names fields by them. Everything else's, and
   the field types, are emitted only in a program that reads them
   (`Type.fieldCount` and the like; `SilModule.FieldDescriptors`),
-  the switch unspecialised generic code will also turn on where it reads a
-  generic type's field offsets. A program that never asks pays for none.
+  the switch code compiled once for every type will also turn on where it
+  reads a generic type's field offsets. A program that never asks pays for none.
 - **Type arguments**: a generic type's instance lists its arguments'
   metadata — what metadata made at run time is cached by (#297 stage 6):
   an instance code compiled once makes for a type known only at run time
@@ -427,10 +431,15 @@ type of the program in turn, with its own table. `any Error` put in `any
 Debug` holds the tables of `any Error`'s own conformances, whose entries
 call the slots of the error object's vtable.
 
-**Unspecialised generic code** (#297 stage 4). With `-generics=unspecialised`
-(or `SABLE_GENERICS=unspecialised`), a generic function whose body uses its
-type parameters only in the ways below is compiled once for every type, as
-Swift compiles generic code. A value of a type parameter's type is
+**Generic code compiled once** (#297 stage 4). Every build specialises a
+generic function for each set of type arguments it is used with. Where a
+call opens a `Type` (stage 6, below) or a function recurses polymorphically
+(#650, below), a generic function whose body uses its type parameters only
+in the ways below is compiled once for every type instead, as Swift
+compiles generic code, and so is what it calls with its type parameters.
+(Until #651 a switch, `-generics=unspecialised`, compiled every such
+function of a program once; it lost as the debug default, docs/05, and
+went.) A value of a type parameter's type is
 **opaque** (SIL's `@opaque(T)`): its size is known only from the metadata,
 so it is held indirectly, and nothing is allocated on the heap for it.
 
@@ -499,32 +508,20 @@ The interpreter runs the same SIL: an opaque value is held as a value of the
 type it is, and copied and destroyed as the metadata the running function
 was given says.
 
-**A library's generic code, compiled once into its archive** (#297 stage
-7). Built unspecialised, the standard library's unit — and a registry or git
-dependency's — compiles every generic function of its files that can be
-compiled once, whether or not its own code calls it, defines each for every
-unit linked with it, and records them in its interface (`.sbi`): each
-function's name, and whether it writes out a value of a type it is given
-(which tells a caller to register the type's describer). A unit compiled
-against the library — the program's, a dependency's after the library — takes
-that record as the library's decision: it calls those functions in the
-archive, binding and lowering none of their bodies, and lowers again only
-the generic functions the library left to be specialised
-(`SilUnit.Libraries`, `CompiledGenerics`). The interface's SIL is the
-library's code other units may copy: its **inlinable** generic functions —
-marked `@inlinable` or `@inline(always)`, or of at most
-`SilGen.InlinableSize` (120) SIL instructions and not `@inline(never)` —
-with the closures, thunks and instances they refer to, and the code of the
-classes they name. An optimised build copies the ones it calls into its
-unit (`LibraryInterface.LinkInlinable`) before the specialisation pass,
-which makes its copies of them for the unit's types, as it does of the
-unit's own generic code; a larger one is called in the archive, generic,
-as Swift calls a library's code that is not `@inlinable`. An optimised
-single-file build is compiled whole, the library with it, and specialises
-everything. The build cache keys a library's entry, a project's objects and
-the record that the library checks cleanly by the generics mode, and an
-interface records it, so a specialised build never links an unspecialised
-archive.
+**A library's generic code in its interface** (#297 stage 7). A library's
+unit records in its interface (`.sbi`) the generic functions of its files
+it compiled once — for its own opened calls — each with whether it writes
+out a value of a type it is given. The interface's SIL is the library's
+code other units may copy: its **inlinable** generic functions — marked
+`@inlinable` or `@inline(always)`, or of at most `SilGen.InlinableSize`
+(120) SIL instructions and not `@inline(never)` — with the closures, thunks
+and instances they refer to, and the code of the classes they name. An
+optimised build copies the ones it calls into its unit
+(`LibraryInterface.LinkInlinable`) before the specialisation pass. Until
+#651 an unspecialised build compiled every generic function of the
+library's files into its archive for other units to call; with the switch
+gone, a unit lowers what it uses of a library's generic code, as it does
+any other unit's.
 
 A protocol extension's member is generic over `Self`: it takes `Self`'s
 metadata and the protocol's table, and `self` where its caller holds it.
@@ -550,8 +547,15 @@ element's value witnesses. Such an array can be made, indexed, walked with
 the type, which sees it as the array it is. Its type's own metadata, `[T]`,
 is made the same way (`sable_array_type`), so that an array of one can be a
 type argument: **polymorphic recursion** — `nest<T>` calling `nest([x])` —
-is one function, where a specialised build makes it the one instance over
-existentials (its arrays then hold `any Any`).
+is one function. A specialised build makes the copies the program's calls
+ask for, until one would ask for a copy that is one of an endless series
+(`SilGen.growsWithoutEnd`): that call goes to the function compiled once,
+its `$generic` instance, given the metadata of the type it built, made at
+run time, as a call that opens a `Type` does (#650). So `type(of:)` there
+says `[[[Int]]]`, and a parameter that holds the type parameter (`T[]`), or
+a generic type's method that calls itself on `Nest<Nest<T>>`, is served
+too. S7003 is left for a function that cannot be compiled once at all (the
+list below).
 
 A slice of them (`T[:]`) is a view of such a buffer, laid out as any
 slice is — the buffer, the start, the count — its elements where the
@@ -616,7 +620,7 @@ that go through each field's value witnesses — and its **initialisers** are
 compiled once with it: the allocating half makes the object from that
 metadata, and is called, never made where it is called. So that an object
 unspecialised code makes is of the same class as one made where its types
-are known, a program built unspecialised registers each generic class's
+are known, a program with code compiled once registers each generic class's
 metadata it writes as it starts (`sable_register_generic_class`), and the
 runtime gives that record for those arguments: a class's metadata is its
 identity to `is` and `as?`. A **deinit** is compiled once too: a program
@@ -624,15 +628,9 @@ registers, by the class's name, a function that reads the type arguments
 from an object's class and calls it (`$template$deinit$…`,
 `sable_register_generic_deinit`), which a class made at run time runs before
 its fields go. A class
-in a **hierarchy** — with a superclass, or one a program inherits from
-(compiler/src/SIL/SilGenHierarchies.sb) — is too: its superclass is made from
-its own type arguments (`sil_superclass`, an accessor the class's shape
-names), and its vtable's slots are in the convention of the class that
-declares the method, so that a call through the base, whatever it knows of
-the types, passes what any override takes; an override whose types are
-fixed (`class Names: Box<String>`) has a thunk in its slot that converts, as
-a reabstraction thunk does. A method generic over its own parameters that a
-subclass may override is not (below). An
+in a **hierarchy** — with a superclass, or one a program inherits a generic
+method of — is not compiled once (below): its vtable holds its methods'
+instances for each class's arguments. An
 **operator** a generic type declares is a static member of it. A
 **subscript**'s getter and setter, of a generic struct,
 union or class, are compiled once as methods are (a dictionary's `d[key]` and
@@ -708,19 +706,12 @@ gives back a closure over its type parameters gives it in the convention of
 its own, which a caller that knows the types converts. An async closure's
 parameter and result go as an async function's do.
 
-A function **stored** in a field of a generic struct or class is kept, in an
-unspecialised build, in the generic convention of the type's own parameters
-(`@thick (@opaque(__Element)) -> …`), whatever the instance's arguments, so
-that code that knows them and code that does not agree on the field: what
-reads it makes of it the function the code has there — a cast, where only
-the parameters' names differ, or a reabstraction thunk — and what writes it
-converts likewise (`SilGen.StoredFunctionType`). So the Lazy adapters and
-`PriorityQueue` are compiled once. A specialised build keeps such a function
-in the convention of the instance's types, and calls it directly; so does an
-optimised unspecialised one (`SilGen.UseOptimised`), where those types' code
-is copied for each instance, as the specialisation pass would leave a
-conversion at every use. A payload that is a function, and an optional
-function, are kept and converted likewise.
+A function **stored** in a field of a generic struct or class, or a
+payload of a union's, is kept in the convention of the instance's types and
+called directly; such a type's code is copied for each instance (the list
+below). Until #651 an unspecialised build kept one in the generic
+convention of the type's own parameters, converting it at each read and
+write, so that the Lazy adapters and `PriorityQueue` were compiled once.
 
 A **requirement generic over its own parameters** (`relative<C:
 Collection>(to: C)`) has an entry that takes, before `Self`'s metadata, the
@@ -861,13 +852,12 @@ the member's metadata (`union_inject`, `union_case_metadata`,
 given where a conformance is required (`xs.map` of a `T[>..]`) has the
 template table of the extension that conforms it ("Arrays, slices and
 optionals", above); so has a structural union of errors, known by `|`, whose
-entries ask which case a value holds and call the case's own. **`Task<T>`** is one class whatever its
-result (compiler/src/SIL/SilGenTasks.sb): its body writes the result where the
-task object keeps it, as its metadata lays it out.
+entries ask which case a value holds and call the case's own.
 
-**What is compiled for each type in both modes, and why.** These are
-decisions, not gaps: a generic function that meets one is specialised for
-its type arguments in the same program, so a program builds either way, and
+**What is compiled for each type, and why.** These are decisions, not
+gaps: a generic function that meets one is specialised for its type
+arguments, and a call that opens a `Type` for it is S3164 (polymorphic
+recursion through it, S7003); and
 `SABLE_GENERICS_TRACE=1` says, for each, which way it went and which of
 these it met (`2` also says each instance a unit makes).
 
@@ -906,9 +896,11 @@ these it met (`2` also says each instance a unit makes).
   requirement that takes an array or a generic type of `Self` `inout`: each
   would need a part of the runtime of its own, for what is seldom written
   and compiled once per type at no loss but that.
-- *In an optimised build*, stored functions, tasks and class hierarchies: its
-  types' code is copied for each instance and specialised, and one kept in
-  the generic convention would be converted at every use.
+- *Stored functions, tasks and class hierarchies* (a generic class with a
+  superclass, or one a subclass overrides a generic method of): their
+  types' code is copied for each instance and specialised. Until #651 an
+  unoptimised unspecialised build compiled them once too, with slot thunks
+  in the vtables and one task class for every result.
 
 Measured on the standard library as a debug build's archive: 1324 generic
 functions compiled once and 119 for each type (346 and 418, with some that
@@ -1285,7 +1277,8 @@ Sable.Math.Sparse   SparseMatrix<T> (CSR; F32, F64, Complex),
                     AMD, COLAMD and reverse Cuthill–McKee (below)
 Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
                     OpenOptions (positional reads and writes, metadata,
-                    setLength, sync), BufferedReader BufferedWriter
+                    setLength, sync, shared and exclusive locks on the
+                    file or a range: FileLockKind, below), BufferedReader BufferedWriter
                     MemoryStream TextReader EncodingWriter, File (bytes, text,
                     lazy lines, copied, renamed, moved, linked, metadata,
                     permissions and times), Directory (create, list, lazy
@@ -1580,7 +1573,7 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     Thread (spawn, scope, park, blockOn), JoinHandle,
                     ThreadLocal, TaskLocal, parallelFor parallelInvoke
                     parallelForEach, an array's and a range's parallel,
-                    parallelModify parallelSort (§6.7),
+                    parallelModify parallelSplit parallelSort (§6.7),
                     ConcurrentDictionary (sharded)
                     ConcurrentQueue (lock-free) ConcurrentStack,
                     CancellationTokenSource/CancellationToken (handlers,
@@ -1614,7 +1607,9 @@ Sable.Hosting       ApplicationBuilder and Host (services started in order,
 Sable.CommandLine   ArgumentParser (options, flags, arguments by position,
                     subcommands; environment fallbacks, defaults, choices,
                     response files; help, usage, --version; errors that
-                    suggest what was meant), ParsedArguments, ArgumentToken
+                    suggest what was meant), ParsedArguments, ArgumentToken;
+                    ProgressBar, ProgressGroup, ProgressTarget (bars redrawn
+                    in place on a terminal, nothing elsewhere)
 Sable.Configuration ConfigurationBuilder and Configuration (providers layered,
                     case-insensitive keys, reload, changes, watch, debugView),
                     ConfigurationSection.bind (Serializable), providers of
@@ -1788,7 +1783,7 @@ Sable.Interop       C's types by name (CInt, CLong, CChar, CSize, CWChar),
                     CStr, CString, withCString, withWideCString,
                     withCStrings, CFunction and cFunction, CCallback,
                     withCallback, DynamicLibrary (open, symbol, function,
-                    variable), OwnedFd, OwnedHandle (Windows)
+                    variable, address), OwnedFd, OwnedHandle (Windows)
 Sable.Reflect       the reflection surface described above
 ```
 
@@ -1801,6 +1796,81 @@ Web.Server, Web, Collections.Archetypes, Audio and Web.Grpc. A core module never
 through another (S3239), so a conformance joining the two lives in the
 extension:
 Sable.DependencyInjection makes `Logger.Of` `Injectable`.
+
+### Naming a type at a call
+
+A library function whose type parameter no other argument fixes takes it
+as a metatype, `_ type: T.Type`, not as an explicit type argument
+(`f<T>()`, which the language allows, SYNTAX.md §12) nor from the result
+alone. A metatype costs nothing (a constant in a specialised instance, the
+metadata the callee needs anyway in an unspecialised one) and does what a
+type argument cannot: it opens a `Type` known only at run time
+(`Json.decode(t, from: text)` with `t: Type`), it names one parameter and
+leaves the others to be inferred (`withThrowingTaskGroup(of: Int.self) {...}`
+infers the group's result), and it is an argument like any other, labelled
+and placed where it reads.
+
+Its label says what the type is to the call:
+
+- `_` where the type is what the call is about: `Json.decode(_:from:)`,
+  `container.resolve(_:)`, `TypeInfo.of(_:)`, `body.json(_:)`,
+  `table.column(_:)`.
+- `as:` for a value read, reinterpreted or looked up as the type:
+  `RawPtr.load(as:)`, `Array.reinterpreted(as:)`, `reader.integer(as:)`,
+  `arguments.value(_:as:)`, `library.variable(_:as:)`,
+  `client.getJson(_:as:)`, `any.unpack(as:)`.
+- `of:` for the type of the elements or children: `withTaskGroup(of:_:)`,
+  `TypeInfo.attributes(of:)`, `meter.counter(_:of:)`,
+  `Json.elements(of:reading:)`, `quantizer.image(of:)`.
+- `to:` for a conversion: `RawPtr.cast(to:)`, `Image.converted(to:)`.
+- The role, where a function takes the types of a closure's parts:
+  `withContinuation(returning:throwing:_:)`, `factory(_:taking:)`.
+
+Inference from the result alone is kept for `StringProtocol.parse()`, whose
+result is nearly always annotated (`let port: Int = try text.parse()`), and
+for code inside a module; anywhere else the result's type is a metatype
+argument. Where `parse()`'s result is not annotated, `text.parse<Int>()`
+names it.
+
+### Errors, progress, events and randomness
+
+What Sable.Core has, and has decided not to have, of .NET's `System`
+beside the collections (#598):
+
+- **Several errors as one:** `AggregateError`, whose `errors` are every
+  one and whose `source` is the first; `flattened()` takes the groups in
+  it apart. The parallel loops and task groups still throw their first
+  error: they are typed (`throws(E)`), and an AggregateError of them would
+  make every caller's error `any Error`. Work that goes on past failures
+  gathers them and throws one AggregateError itself.
+- **Progress:** `Progress<T>`, a closure behind `report(_:)`, run on the
+  thread that reports. There is no synchronisation context for it to post
+  to, as .NET's has: the closure hands the value on where it must.
+- **Ignore-case comparers:** `Comparator<String>.ignoringCase()` and
+  `Hashing<String>.ignoringCase()` (Sable.Collections), both by
+  `compare(_:options: .IgnoringCase)`'s simple case folding. The hash
+  folds as it goes and allocates nothing for a key.
+- **The default random source:** `ThreadRandomNumberGenerator`, each
+  thread's xoshiro256** (.NET's `Random.Shared`'s algorithm), seeded from
+  the system the first time the thread draws: every `random` function
+  given no generator draws from it, with no system call and no lock.
+  `SystemRandomNumberGenerator` stays what secrets come from, and the
+  library's own secrets ask it by name (UUID, temporary file names).
+  `randomElements(count:)` is .NET's `GetItems`.
+- **Decided: no synchronous event type.** .NET's `event` is multicast
+  delegates in the language; Sable's equal is a closure, and a list of
+  them is an array. The library's few lists of listeners
+  (`CancellationToken.register`, `Events.addListener`, the host's
+  `onStopped`) each need what a general type would not give them — a
+  lock, a registration that removes itself, an order across tasks — and
+  UI (#359) has reactive state of its own, not events. A type is added
+  when a second user needs the same list as another.
+- **Decided: errors capture no backtrace.** A throw is a return (§6.6):
+  nothing walks the stack, and capturing one at every throw would cost
+  every error, caught or not, what .NET pays only because its throw
+  unwinds anyway. An error that wants its place stores a `Backtrace`
+  (Sable.Diagnostics) it captures where it is made; a panic and an error
+  that leaves `main` print one with `SABLE_BACKTRACE` set.
 
 ### Benchmarks
 
@@ -2699,8 +2769,8 @@ default: it is uploaded as it is. .NET's Matrix4x4 is the same bytes.
   (`reinterpreted(as:)`, docs/02 §2.5); `simd` and `init(_: SIMD)` go to and
   from a register.
 - **Scalars, and F64.** The types are of `F32`, not generic: generics cost
-  nothing specialised, but a build compiled once for every type
-  (`SABLE_GENERICS=unspecialised`) would call an addition through a witness,
+  nothing specialised, but code compiled once for every type (an opened
+  call's) would call an addition through a witness,
   and every signature and message would say `Vector3<F32>`. What an engine
   wants in `F64` is positions in a large world, which is `Vector3D`, and
   `relative(to:)` makes them `F32`s from a camera; rotations, scales and the
@@ -2736,7 +2806,7 @@ order; threads split only work whose writes are apart: the rows of a product,
 and the rows of one colour of a multicolour Gauss–Seidel sweep. Sable does not
 contract `a * b + c` to a fused multiply-add on its own, which this relies on.
 `degree` and `grain` therefore change how long a solve takes and never its
-answer, on every target and with unspecialised generics;
+answer, on every target;
 `SolverDeterminismTests` and each solver's tests hold every solver to it.
 
 A solve starts from what the solution vector holds (a warm start), runs at most
@@ -2935,19 +3005,53 @@ the last change): `TZDIR`, then `/usr/share/zoneinfo` and the other places
 Unix systems keep them; `TimeZone.system()` is `TZ`'s zone, then
 `/etc/localtime`'s (by the id its link names), then `/etc/timezone`'s.
 Windows has no TZif database. Its own zones, in the registry, have
-Windows' names and at most one rule a year, not the IANA history; the
-IANA data it does carry is inside ICU (`icu.dll`, Windows 10 1903 on),
-reachable only through ICU's calendar API, one transition at a time —
-and that is a runtime layer of its own that could not be tested here.
-Embedding a database in the library would put a few hundred kilobytes
-in every program that uses a zone, and go stale with the compiler. So on
-Windows `find` reads `TZDIR`, then a `zoneinfo` directory beside the
-executable (a program that wants IANA zones ships one, as Python's
-`tzdata` and Go's `time/tzdata` do), and without either has UTC and fixed
-offsets only. `system()` is `TZ`'s zone, else the rule Windows' clocks
-keep this year (`GetDynamicTimeZoneInformation`), as a POSIX rule that is
-also its id, `<+01>-1<+02>-2,M3.5.0/2,M10.5.0/3`: the right offsets now,
-not the zone's history. ICU is where to go when that is not enough.
+Windows' names and at most one rule a year, not the IANA history; the IANA
+data it does carry is ICU's, which Windows (10 1703 on) keeps as a file of
+its own, `%SystemRoot%\Globalization\ICU\zoneinfo64.res`, an ICU resource
+bundle that Windows Update replaces when the database changes. The library
+reads that file itself, as it reads TZif files (`TimeZone+Icu.sb`: the
+bundle's tables, arrays, strings and integer vectors, each zone's changes,
+offsets and the SimpleTimeZone rule it keeps after them, made a POSIX rule
+with two more kinds of day, a weekday on or after a date and on or before
+it), rather than calling `icu.dll`, which would need a runtime call of its
+own for each of ICU's functions and could be tested only on Windows; a
+bundle written by the tests is read on every system through
+`ICU_TIMEZONE_FILES_DIR`, which ICU reads too. So on Windows `find` reads
+`TZDIR`, then a `zoneinfo` directory beside the executable, then ICU's
+data; it costs a program nothing, where embedding the database would put a
+few hundred kilobytes in every program that uses a zone and go stale with
+the compiler. ICU's data has the database's changes and rules but not its
+abbreviations, so a zone read from it names each offset by its number,
+`+01`, as the database does where it has no name; and it is the
+database's rearguard form, whose daylight saving time is never negative
+(Europe/Dublin's winter is standard time), as .NET has it. Against
+tzdata 2026f's TZif files, ICU's 2022g on Windows 11 agrees on every
+change of offset since 1970 of every zone but the eight that tzdata
+changed after 2022g (Bogota, Cancun, Merida, Casey, Tehran, Chisinau and
+two of their aliases) and on the whole history of 399 of the 593 zones;
+the rest differ before 1970, where Linux builds the database with its
+`backzone` file and ICU does not, or after 2022. `system()` is `TZ`'s
+zone, else the IANA zone of the Windows id it is set to
+(`GetDynamicTimeZoneInformation`'s key name, by CLDR's table below, in
+the user's "Country or region"), else, where there is no data or its
+clocks keep standard time all year, the rule they keep this year, as a
+POSIX rule that is also its id, `<+01>-1<+02>-2,M3.5.0/2,M10.5.0/3`.
+
+**Windows' zone ids.** Windows names a zone by an id of its own ("Central
+Europe Standard Time"), one for each rule its registry keeps, which several
+IANA zones share. `TimeZone.ianaId(ofWindows:territory:)` and
+`windowsId(ofIana:)` convert between them on every system, as .NET's
+`TryConvertWindowsIdToIanaId` and `TryConvertIanaIdToWindowsId` do, by
+CLDR's windowsZones table, which the library compiles in
+(`WindowsZoneTable.sb`, about 20 kB of text, two string constants searched
+where they are, nothing built from them): a territory picks among a Windows
+id's zones, the world's (`001`) where it has none of its own, and an IANA
+id is looked up by any of its aliases (CLDR's `timezone.xml`). What
+converts to an IANA id is the name the database has the zone under now,
+`Asia/Kolkata`, where .NET gives CLDR's older one, `Asia/Calcutta`.
+`tools/conformance/time/fetch.py` downloads the two files of CLDR 49,
+`run.py --table` writes the table from them, and `run.py` asks every line
+of them of the library: all 1,472 answers agree.
 
 **Patterns.** `format(pattern:)` is .NET's custom and standard date and
 time format strings, in the invariant culture, and
@@ -3351,7 +3455,7 @@ a reference-counted runtime (#244):
   (`sable-diagnostics-<pid>.sock`, mode 0700, removed at exit) or a named pipe
   (`\\.\pipe\sable-diagnostics-<pid>`, local clients only), answered by a
   thread of its own, one command a connection: `counters`, `trace-start`,
-  `trace-stop`, `heap`. It is the standard runtime's (not the minimal one's),
+  `trace-take`, `trace-stop`, `heap`. It is the standard runtime's (not the minimal one's),
   and WASI has none: the program says so. `sable diag counters <pid>`
   prints the counters (and `--refresh`), `sable diag trace <pid>` records the
   events with samples of the counters into a file Perfetto and speedscope
@@ -3359,7 +3463,11 @@ a reference-counted runtime (#244):
   file: a thread of the program's own takes them while the trace runs
   (`each_thread_frames`, the watchdog's: a signal to each thread on macOS
   and Linux, a suspension on Windows), keeps their addresses, and names each
-  once as the trace stops; the samples of threads blocked in a wait are
+  once as the trace takes them. The trace takes the events and the stacks
+  as it samples the counters (`trace-take`), so a program that exits during
+  it leaves what it gave until then written, and the trace says it exited;
+  an endpoint busy answering another tool costs a sample, and is said to be
+  busy, not missing. The samples of threads blocked in a wait are
   left out of the flame graph unless `--all-threads`, `sable diag heap <pid>` the objects alive by type and their bytes —
   kept only under `SABLE_CHECK_LEAKS`, the leak check's set — and with
   `--retained` the objects that keep the most alive (`Heap.snapshot`), and
@@ -3416,6 +3524,18 @@ throws `Unsupported`.
   `Stdio.Pipe` gives the child a copy (`STDIO_HANDLE`), and this program
   closes its own, or the other end never reads to its end. `betweenChildren`
   is an anonymous pipe, as a shell's `|`.
+- **File locks.** `FileHandle.lock`/`tryLock`/`unlock`, on the whole file or
+  a range (`runtime/io.c`'s `sable_file_lock`, called by `@extern` until the
+  pinned release takes `@builtin("file_lock")`, #751). Linux, macOS and iOS
+  have open file description locks (`F_OFD_SETLK`; Apple's kernels since
+  macOS 12, its SDKs declaring them since macOS 14, so the runtime gives an
+  older SDK the numbers), the handle's as Windows' `LockFileEx` locks are,
+  so two handles of one process conflict as two processes do; where there
+  are none the whole file is `flock`'s, the handle's, and a range
+  `fcntl`'s, the process's. POSIX's locks are advisory, Windows'
+  mandatory (another handle's read or write of a locked range fails). A
+  waiting `lock` blocks its thread, as a file handle's reads do. WASI throws
+  `Unsupported`.
 - **Fifo.** A writer waits for a reader by looking again (an open for writing
   fails with ENXIO until there is one). A reader is opened at once; reading
   nothing before any writer has come is no end, which macOS's poll cannot
@@ -3838,10 +3958,10 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   the host is built, with .NET's sources: `appsettings.toml` and
   `appsettings.<environment>.toml` if they are there, the environment's
   variables, and the arguments the builder is given. `logging` is the
-  settings (`HostLogging`) each task makes its own `Logger` from, as a
-  Logger is mutable and not Sendable: its filters and sinks, its filters set
-  from configuration's `Logging` section as the host is built, and the
-  `LoggerFactory` it registers. All the host
+  settings (`HostLogging`) each part makes its own `Logger` from (a Logger
+  is Sendable, so one may also be shared): its filters and sinks, its
+  filters set from configuration's `Logging` section as the host is built,
+  and the `LoggerFactory` it registers. All the host
   knows of time is a `HostClock`, which holds any `Clock` of `UtcDateTime`
   (#61) — a test's `TestClock` — and is the system's otherwise, with a
   sleep that a clock set back does not lengthen.
@@ -4118,6 +4238,17 @@ the usage and a pointer to `--help` to the standard error with 2.
   within a third of its length.
 - **Response files.** With `responseFiles()`, `@path` is the file's words,
   split at spaces outside quotes, `#` lines left out, as .NET reads them.
+- **Progress.** `ProgressBar` is indicatif's (#711): a line redrawn in
+  place at most ten times a second (a `Clock`'s time, `TestClock` in a
+  test), its label, a bar of block characters where the locale is UTF-8
+  (else ASCII), the steps, a message cut to the terminal's width (never the
+  counts), the time and, once enough is done, how long is left; a spinner
+  for a total not known. `ProgressGroup` draws several, one a line;
+  `println` and `suspend` write above them. They draw on a
+  `ProgressTarget`: `standardError()` is the terminal's (a Windows
+  console's escape sequences turned on), or `hidden`, which writes
+  nothing, outside a terminal, with `TERM=dumb` or in CI. A bar dropped
+  while drawn is erased; one left by a panic or Ctrl-C is not yet.
 - **Not yet.** A declarative form (a generator over a struct's fields, as
   the issue sketches with `@derive(CommandLine)`), shell completion
   scripts, and styling the help when it is written to a terminal.
@@ -4264,10 +4395,15 @@ by limbs: no table is indexed by a secret anywhere.
   one. DER is read by its own rules alone. Encrypted PKCS #8 is not read, nor
   curves by their parameters, nor RSA keys of more than two primes or without
   them.
-- **Randomness** is one source, `random_bytes` of the platform layer, for
+- **Randomness** is one source, `sable_random_fill` of the runtime, for
   `SecureRandom`, `SystemRandomNumberGenerator` and UUIDs: arc4random_buf on
-  Apple's systems, getrandom on Linux (again on EINTR), BCryptGenRandom, or
-  WASI's random_get. When it fails the program traps.
+  Apple's systems, BCryptGenRandom, WASI's random_get, and on Linux a
+  generator of each thread's in the process, as OpenSSL's is for .NET
+  (#598): AES-256 in counter mode, its key and counter from getrandom,
+  a new key taken from the stream after each request, seeded again after
+  each mebibyte and in a child after a fork (pthread_atfork, and a page
+  MADV_WIPEONFORK wipes). Without AES in the processor, getrandom each time
+  (again on EINTR). When the system's source fails the program traps.
 - **Verifying** a code (`isValid` of `Hmac` and the KMACs) takes the bytes,
   what was given to `update` so far, or a reader's bytes to its end, where
   the task may suspend; `.NET`'s `...AndReset` is a copy kept of the value.
@@ -5052,7 +5188,13 @@ closure runs and a panic in it is reported as not caught.
   `array.parallelModify`, `parallelModifyChunks(of:)` and `parallelSort` change
   the elements where they are, with no copy of an array that is no one else's;
   a chunk is a class whose every access is checked, and which is empty once
-  its body returns. `parallelForEach` is the loop of an async body, with so
+  its body returns. `parallelSplit(at:)`, of an array, a chunk, or two of
+  each at their own places, is Rust's `split_at_mut` and `rayon::join`: the
+  two halves, uneven and decided as the program runs, changed in two tasks
+  and split again, for a recursive build (a BVH's) that writes disjoint
+  ranges of the same arrays without copying them; with `SABLE_CHECK_SHARED`
+  set, two chunks of one array whose halves overlap across the tasks stop
+  the program (#641). `parallelForEach` is the loop of an async body, with so
   many children of a task group at once.
 - **The interpreter** has one thread: a spawned one runs to its end as it is
   spawned, and a wait that another thread would have to end is a trap.

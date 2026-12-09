@@ -22,15 +22,34 @@ extension ArgumentParser {
         var levels: ArgumentParser[>..] = [self]
         var parsed = ParsedArguments(command: [name])
         var position = 0
+        var separated = false
+        // The trailing argument reached, which takes the rest as it is.
+        var trailing: String? = none
         var i = 0
         while i < tokens.count {
             let token = tokens[i]
             i += 1
+            if let rest = trailing {
+                parsed.add(rest, token.text)
+                continue
+            }
+
             let level = levels.last!
             match token {
-                case .Separator => continue
+                case .Separator => {
+                    separated = true
+                    if let passed = level.passedName {
+                        parsed.mark(passed)
+                    } else if let kept = level.keptName {
+                        parsed.add(kept, "--")
+                    }
+                }
                 case .Value(let text) => {
-                    if !level.commands.isEmpty && position == 0 {
+                    if separated && level.passedName != none {
+                        parsed.add(level.passedName!, text)
+                    } else if separated && level.keptName != none {
+                        parsed.add(level.keptName!, text)
+                    } else if !level.commands.isEmpty && position == 0 {
                         guard let command = level.command(named: text) else {
                             throw .UnknownCommand(command: text, suggestion: ArgumentParser.nearest(text, among: level.commands.map { $0.name }))
                         }
@@ -40,14 +59,16 @@ extension ArgumentParser {
                         path.append(command.name)
                         parsed = ParsedArguments(command: path, from: parsed)
                     } else {
-                        try ArgumentParser.place(text, in: level, at: &position, into: &parsed)
+                        trailing = try ArgumentParser.place(text, in: level, at: &position, into: &parsed)
                     }
                 }
                 case .Switch(let dashes, let name, let value) => {
                     if dashes == "--" {
                         try readLong(name, value, levels, tokens, &i, &parsed)
                     } else if ArgumentParser.isNumber(name) && ArgumentParser.find(short: name.first!, in: levels) == none {
-                        try ArgumentParser.place(token.text, in: level, at: &position, into: &parsed)
+                        trailing = try ArgumentParser.place(token.text, in: level, at: &position, into: &parsed)
+                    } else if let kept = level.keptName, isUnknown(short: name.first!, levels) {
+                        parsed.add(kept, token.text)
                     } else {
                         try readShort(name, value, levels, tokens, &i, &parsed)
                     }
@@ -91,6 +112,11 @@ extension ArgumentParser {
         }
 
         guard let option = ArgumentParser.find(long: name, in: levels) else {
+            if let kept = level.keptName {
+                parsed.add(kept, inline == none ? "--" + name : "--" + name + "=" + inline!)
+                return
+            }
+
             var names: String[>..] = ["--help"]
             for each in levels {
                 for option in each.options {
@@ -107,10 +133,19 @@ extension ArgumentParser {
             }
 
             parsed.count(flag: option.name)
+            parsed.note(option.name, none)
             return
         }
 
-        let value = try inline ?? ArgumentParser.next(for: "--" + name, tokens, &i)
+        var value = ""
+        if let given = inline {
+            value = given
+        } else if let implicit = option.implicitValue {
+            value = option.takesFollowingValue ? ArgumentParser.following(tokens, &i) ?? implicit : implicit
+        } else {
+            value = try ArgumentParser.next(for: "--" + name, tokens, &i)
+        }
+
         try ArgumentParser.store(value, of: option, tokens, &i, into: &parsed)
     }
 
@@ -125,12 +160,17 @@ extension ArgumentParser {
                 throw .HelpRequested(text: levels.last!.help(path: parsed.command))
             }
 
+            if letter == versionShort && ArgumentParser.find(short: letter, in: levels) == none {
+                throw .VersionRequested(text: versionText! + "\n")
+            }
+
             guard let option = ArgumentParser.find(short: letter, in: levels) else {
                 throw .UnknownOption(option: "-\(letter)", suggestion: none)
             }
 
             if option.isFlag {
                 parsed.count(flag: option.name)
+                parsed.note(option.name, none)
                 continue
             }
 
@@ -146,6 +186,8 @@ extension ArgumentParser {
                 }
             } else if let given = inline {
                 value = given
+            } else if let implicit = option.implicitValue {
+                value = option.takesFollowingValue ? ArgumentParser.following(tokens, &i) ?? implicit : implicit
             } else {
                 value = try ArgumentParser.next(for: "-\(letter)", tokens, &i)
             }
@@ -157,6 +199,13 @@ extension ArgumentParser {
         if inline != none {
             throw .InvalidValue(option: "-" + name, value: inline, reason: "a flag takes no value")
         }
+    }
+
+    // Whether a short switch's first letter is no option's, nor `-h`'s or
+    // the version's, which a command that keeps what it does not know keeps
+    // whole.
+    fn isUnknown(short letter: Char, _ levels: ArgumentParser[>..]) -> Bool {
+        return letter != 'h' && letter != versionShort && ArgumentParser.find(short: letter, in: levels) == none
     }
 
     // The argument after an option, as its value: a value, or what looks
@@ -192,16 +241,21 @@ extension ArgumentParser {
     }
 
     // An occurrence's value, then, for an option that takes several, every
-    // value after it up to the next option or `--`.
+    // value after it up to the next option or `--`: each noted in the
+    // order given.
     static fn store(_ value: String, of option: OptionSpec, _ tokens: ArgumentToken[>..], _ i: inout Int, into parsed: inout ParsedArguments) throws(ArgumentParseError) {
-        try store(value, of: option, into: &parsed)
+        for piece in try store(value, of: option, into: &parsed) {
+            parsed.note(option.name, piece)
+        }
+
         if !option.takesSeveral {
             return
         }
 
         while let more = following(tokens, &i) {
-            try check(more, of: option)
-            parsed.add(option.name, more)
+            for piece in try store(more, of: option, into: &parsed, adding: true) {
+                parsed.note(option.name, piece)
+            }
         }
     }
 
@@ -211,13 +265,52 @@ extension ArgumentParser {
         return name.first?.isAsciiDigit ?? false
     }
 
-    static fn store(_ value: String, of option: OptionSpec, into parsed: inout ParsedArguments) throws(ArgumentParseError) {
-        try check(value, of: option)
-        if option.repeats {
-            parsed.add(option.name, value)
-        } else {
-            parsed.set(option.name, value)
+    // A value of the option: split at its delimiters, if it has them, and
+    // added to its values when it repeats or more are `adding`, otherwise
+    // replacing them. The values stored.
+    static fn store(_ value: String, of option: OptionSpec, into parsed: inout ParsedArguments, adding: Bool = false) throws(ArgumentParseError) -> String[>..] {
+        let pieces = option.delimiters.isEmpty ? [value] : ArgumentParser.pieces(of: value, at: option.delimiters)
+        for piece in pieces {
+            try check(piece, of: option)
         }
+
+        if !option.repeats && !adding {
+            parsed.clear(option.name)
+        }
+
+        parsed.mark(option.name)
+        for piece in pieces {
+            parsed.add(option.name, piece)
+        }
+
+        return pieces
+    }
+
+    // A list in one value: split at any of the characters, each piece
+    // trimmed, the empty ones dropped.
+    static fn pieces(of text: String, at delimiters: String) -> String[>..] {
+        let splitting = delimiters.toArray()
+        var pieces: String[>..] = []
+        var piece = ""
+        for c in text {
+            if splitting.contains(c) {
+                let trimmed = piece.trimmed()
+                if !trimmed.isEmpty {
+                    pieces.append(trimmed)
+                }
+
+                piece = ""
+            } else {
+                piece += "\(c)"
+            }
+        }
+
+        let trimmed = piece.trimmed()
+        if !trimmed.isEmpty {
+            pieces.append(trimmed)
+        }
+
+        return pieces
     }
 
     // That the value is one of the option's choices, if it has them.
@@ -228,8 +321,9 @@ extension ArgumentParser {
     }
 
     // An argument by position: the next of the command's, or the last again
-    // when it repeats.
-    static fn place(_ text: String, in level: ArgumentParser, at position: inout Int, into parsed: inout ParsedArguments) throws(ArgumentParseError) {
+    // when it repeats. The name of the trailing one, when it is reached,
+    // which takes the rest; otherwise none.
+    static fn place(_ text: String, in level: ArgumentParser, at position: inout Int, into parsed: inout ParsedArguments) throws(ArgumentParseError) -> String? {
         if position < level.positionals.count {
             let positional = level.positionals[position]
             parsed.add(positional.name, text)
@@ -237,7 +331,16 @@ extension ArgumentParser {
                 position += 1
             }
 
-            return
+            if position < level.positionals.count && level.positionals[position].trailing {
+                return level.positionals[position].name
+            }
+
+            return none
+        }
+
+        if let kept = level.keptName {
+            parsed.add(kept, text)
+            return none
         }
 
         throw .UnexpectedArgument(argument: text)
@@ -259,7 +362,7 @@ extension ArgumentParser {
                 return
             }
 
-            try store(value, of: option, into: &parsed)
+            _ = try store(value, of: option, into: &parsed)
             return
         }
 

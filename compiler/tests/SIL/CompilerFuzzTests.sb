@@ -1,0 +1,68 @@
+module Main
+
+// The whole front end under mutated programs (#692):
+// CompilerFuzzTests.MutatedProgramsNeverCrashTheCompiler and
+// CorpusLoweringTests.WhatTheFuzzersAskHolds of v0.9.3's
+// tests/Sable.SIL.Tests, a fixed few cases each, which every run of the
+// unit tests makes. The long runs are 'sable fuzz''s, of the target
+// Main.frontEnd (compiler/fuzz/Compiler.sb), which is coverage-guided
+// and has the time limit and the pool of inputs that showed something new
+// that the C#'s test kept itself. Run from the repository's root with
+//
+//     sable test compiler/fuzz compiler/src compiler/tests
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Testing
+
+/// Mutants of the corpus's programs through every stage: each ends with
+/// diagnostics or with none, and what lowers holds to FrontEndCheck.
+@test
+fn mutatedProgramsNeverCrashTheCompiler() {
+    let seeds = FuzzSeeds.corpus
+    var random = SeededRandomNumberGenerator(seed: 20261121)
+    for i in 0..<24 {
+        let parent = Int.random(in: 0..<seeds.count, using: &random)
+        let seed = random.next()
+        // Half by the fragments of every seed, half by the program's own.
+        // Few of either type-check (a fragment's names are rarely in scope
+        // where it lands): the C#'s pool of mutants that did, which steered
+        // it to lowering, is the coverage-guided target's corpus now.
+        let mutator = i % 2 == 0 ? FuzzSeeds.mutator : SyntaxMutator([seeds[parent]])
+        let mutant = mutator.mutate(seeds[parent], seed)
+        if let problem = FrontEndCheck.compile(mutant).broken {
+            fail("\(problem)\nmutant \(i + 1) of 24, of corpus program \(parent + 1) by seed \(seed); input:\n\(mutant)")
+            return
+        }
+    }
+}
+
+/// What the fuzzers hold every input to, which the corpus is the seeds of:
+/// a corpus program and a whole one reach the end; an example, which
+/// imports library modules a single file may not have, stops where it
+/// stops, but breaks nothing.
+@test
+fn whatTheFuzzersAskHolds() {
+    for (path, text) in FuzzSeeds.files where !path.hasPrefix("tests/negative") {
+        let (features, broken) = FrontEndCheck.compile(text)
+        expect(broken == none, "\(path): \(broken ?? "")")
+        if !path.hasPrefix("examples") {
+            expect(features.contains("stage:optimised"), "\(path) does not reach the optimising passes")
+        }
+    }
+}
+
+/// What the mutation fuzzer found the front end let through to lowering,
+/// made smaller: each is an error now, said before lowering is reached.
+@test(arguments: [
+    // A record literal of a static field: lowering looked for its place in the value.
+    ("module M\nstruct Circle {\n    static radius: F64\n}\nfn grow() -> Circle {\n    return Circle { radius: 2.0 }\n}\n", "S2002"),
+    // An operator with no body: called, with no function to call.
+    ("module M\nstruct Money {\n    var cents: I64\n    operator == (a: Money, b: Money) -> Bool\n}\nfn same(a: Money, b: Money) -> Bool {\n    return a == b\n}\n", "S3112"),
+])
+fn whatTheMutationFuzzerFoundIsAnError(_ source: String, _ code: String) {
+    let (features, broken) = FrontEndCheck.compile(source)
+    expect(broken == none)
+    expect(features.contains(code), "\(code) is not reported")
+    expect(!features.contains("stage:lowered"))
+}

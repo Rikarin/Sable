@@ -168,6 +168,49 @@ public struct SilBuiltins {
         (name: "diagnostics_tracing", kinds: "b:"),
     ]
 
+    /// What a '@builtin' no table here has is named in SIL when the runtime
+    /// defines the C function 'sable_<name>' (#751): that function, called
+    /// as it is, its kinds those of the declaration's own scalars ('i' an
+    /// Int, 'w' an I32, 'b' a Bool, 'v' nothing). So a runtime call needs
+    /// no entry in runtimeCallKinds, and a release that builds compiler/
+    /// takes a library that calls one added after it; one that takes or
+    /// gives a pointer, whose width the target says, still needs an entry.
+    public static let runtimePrefix: String = "sable_"
+
+    /// A scalar's kind as a runtime call passes it, or none for a type
+    /// that is not one of them.
+    public static fn runtimeKind(_ type: SilType) -> Char? {
+        if type == SilType.int {
+            return 'i'
+        }
+
+        if type == SilType.i32 {
+            return 'w'
+        }
+
+        if type == SilType.bool {
+            return 'b'
+        }
+
+        return type == SilType.unit ? 'v' : none
+    }
+
+    /// The signature of a call to the runtime's own function, of these
+    /// operands and this result: none unless each is a scalar it can take.
+    public static fn runtimeSignature(_ operands: SilType[>..], _ result: SilType) -> Signature? {
+        for operand in operands {
+            guard let kind = SilBuiltins.runtimeKind(operand), kind != 'v' else {
+                return none
+            }
+        }
+
+        if SilBuiltins.runtimeKind(result) == none {
+            return none
+        }
+
+        return Signature(operands, result)
+    }
+
     /// The kinds of a runtime call's result and parameters
     /// (runtimeCallKinds), or none for a builtin that is not one.
     public static fn runtimeCall(_ name: String) -> (result: Char, parameters: String)? {
@@ -212,7 +255,7 @@ public struct SilBuiltins {
         "array_make_unique", "array_set", "array_remove_last", "array_clear", "array_truncate", "array_slice", "array_slice_borrowed", "slice_of", "slice_of_borrowed", "array_of_slice",
         "slice_of_take", "array_of_slice_take", "array_capacity", "array_reserve", "array_rotate", "array_store_slice", "array_lend_range", "array_return_range", "slice_lend_range",
         "slice_return_range", "array_append_utf8", "array_append_repeating", "array_append_holes", "array_take", "array_append_all", "array_mismatch", "array_shares", "array_init_once",
-        "region_alloc", "fixed_repeating", "fixed_lend", "fixed_lend_slice", "fixed_lend_mut", "fixed_lend_mut_copy", "fixed_restore",
+        "array_unshare", "region_alloc", "fixed_repeating", "fixed_lend", "fixed_lend_slice", "fixed_lend_mut", "fixed_lend_mut_copy", "fixed_restore",
     ]
 
     /// The prefix of the wrapping forms of integer arithmetic
@@ -255,6 +298,10 @@ public struct SilBuiltins {
             return SimdBuiltins.resolve(name, operands, result)
         }
 
+        if name.hasPrefix(SilBuiltins.runtimePrefix), let given = result {
+            return SilBuiltins.runtimeSignature(operands, given)
+        }
+
         let count = operands.count
 
         // A slice's bytes seen as another plain type's (Array+Views.sb): the
@@ -290,7 +337,8 @@ public struct SilBuiltins {
         // write copies before it is changed (#265). An inline one holds them
         // where it is: a fixed one exactly its count, a bounded one up to it.
         if name == "array_literal" || name == "array_literal_stack" {
-            if let literal = result as? ArrayType, count > 0, operands.allSatisfy({ $0 == literal.element }) {
+            // One of no elements is an empty array made in the frame (PromoteToStack).
+            if let literal = result as? ArrayType, count > 0 || name == "array_literal_stack", operands.allSatisfy({ $0 == literal.element }) {
                 return Signature(operands, literal, consumed: SilBuiltins.range(count))
             }
 
@@ -499,6 +547,20 @@ public struct SilBuiltins {
             return none
         }
 
+        // The array at the address no longer marked shared, if it is the
+        // only reference to its buffer (runtime/arrays.c): what a pool that
+        // other threads reach calls on a buffer it has just taken out (#749).
+        // An array operation, so that a library's '@builtin("array_unshare")
+        // mutating fn' on an array resolves to it; until a release has it,
+        // Runtime.unshare stands in, lowered by name (SilGenLowerCalls).
+        if name == "array_unshare" {
+            if count == 1, let address = operands[0] as? AddressType, address.pointee is ArrayType {
+                return Signature([operands[0]], SilType.unit)
+            }
+
+            return none
+        }
+
         // A value crossing from one task to another — a task's result, an
         // actor call's argument or result: every object it holds shared,
         // counted atomically from then on (runtime/tasks.c's sable_share).
@@ -584,6 +646,14 @@ public struct SilBuiltins {
         // another's to release (SilGen.Foreign.cs).
         if name == "forget" {
             return count == 1 ? Signature([operands[0]], SilType.unit, consumed: [0]) : none
+        }
+
+        // An object made in the frame whose fields were taken into one on
+        // the heap, where it escaped on a path that does not return
+        // (PromoteToStack.moveOut, #638): gone, with neither its deinit nor
+        // its fields' releases, which are the new object's now.
+        if name == "object_moved_out" {
+            return count == 1 && operands[0] is ClassType ? Signature([operands[0]], SilType.unit, consumed: [0]) : none
         }
 
         // An enum's payload, borrowed out of it by a 'switch_enum', made the
@@ -1311,8 +1381,11 @@ public struct SilBuiltins {
                     return Signature([operands[0]], viewed)
                 }
             }
+            // Or a closure as one of a type it is a subtype of, which only
+            // the classes of its parameters and result tell apart.
             case "opaque_take_as" => {
-                if count == 1, let taken = result, taken != operands[0], SilType.sameErasingOpaque(operands[0], taken, opaqueOnly: true) {
+                if count == 1, let taken = result, taken != operands[0],
+                    SilType.sameErasingOpaque(operands[0], taken, opaqueOnly: true) || operands[0] is ThickFunctionType && SilType.sameErasingClasses(operands[0], taken) {
                     return Signature([operands[0]], taken, consumed: [0])
                 }
             }

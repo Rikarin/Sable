@@ -158,6 +158,9 @@ public struct SilAssociatedMetadata {
 /// One SIL instruction. An instruction that produces a value is itself the
 /// value, as in Swift's SIL, so a use names the instruction.
 public abstract class SilInstruction: SilValue {
+    // The values it uses, instructions among them: a cycle S3460 reports,
+    // which runs through a branch's target block; SilFunction's deinit
+    // empties each block, and nothing holds the instructions round.
     var operandList: SilValue[>..]
 
     init(_ operands: SilValue[>..] = []) {
@@ -617,6 +620,12 @@ public final class EnumInst: SilInstruction {
     public let enumType: EnumType
     public let caseIndex: Int
 
+    /// 'enum [borrowed]': of a payload it borrows, and itself borrowed, as
+    /// long as that is — consuming nothing, never destroyed: what an
+    /// unmanaged slot holds of an optional of borrowed storage, 'var at:
+    /// Node? = head' walked through a list (BorrowLets, #634).
+    public var borrowed: Bool = false
+
     public init(_ type: EnumType, _ caseIndex: Int, _ payload: SilValue?) {
         enumType = type
         self.caseIndex = caseIndex
@@ -633,7 +642,11 @@ public final class EnumInst: SilInstruction {
 
     public override var opcode: String => "enum"
 
-    override fn copied() -> SilInstruction => EnumInst(enumType, caseIndex, payload)
+    override fn copied() -> SilInstruction {
+        let copy = EnumInst(enumType, caseIndex, payload)
+        copy.borrowed = borrowed
+        return copy
+    }
 }
 
 /// 'cond_fail %0, "message"': stops the program with the message when the condition is true.
@@ -1051,6 +1064,11 @@ public final class DestroyValueInst: SilInstruction {
     /// any is.
     public var uncounted: Bool = false
 
+    /// 'destroy_value [reuse]' (ReuseMemory): where this is the object's
+    /// last release, its memory is kept for the 'alloc_ref [reuse]' after
+    /// it in its block, the first before another such destroy.
+    public var reuse: Bool = false
+
     public init(_ value: SilValue) {
         super.init([value])
     }
@@ -1064,6 +1082,7 @@ public final class DestroyValueInst: SilInstruction {
     override fn copied() -> SilInstruction {
         let copy = DestroyValueInst(value)
         copy.uncounted = uncounted
+        copy.reuse = reuse
         return copy
     }
 }
@@ -1073,6 +1092,10 @@ public final class DestroyAddrInst: SilInstruction {
     /// 'destroy_addr [uncounted]': the storage holds only uncounted
     /// objects; see DestroyValueInst.uncounted.
     public var uncounted: Bool = false
+
+    /// 'destroy_addr [reuse]': as 'destroy_value [reuse]', of what the
+    /// storage holds, which may be nothing.
+    public var reuse: Bool = false
 
     public init(_ address: SilValue) {
         super.init([address])
@@ -1087,6 +1110,7 @@ public final class DestroyAddrInst: SilInstruction {
     override fn copied() -> SilInstruction {
         let copy = DestroyAddrInst(address)
         copy.uncounted = uncounted
+        copy.reuse = reuse
         return copy
     }
 }
@@ -1105,6 +1129,10 @@ public final class AllocRefInst: SilInstruction {
     /// keeps it from being read.
     public var unassigned: Bool = false
 
+    /// 'alloc_ref [reuse]' (ReuseMemory): made in the memory the last
+    /// 'destroy_value [reuse]' before it in its block kept, where it kept any.
+    public var reuse: Bool = false
+
     public init(_ type: ClassType) {
         classType = type
         super.init()
@@ -1118,6 +1146,7 @@ public final class AllocRefInst: SilInstruction {
         let copy = AllocRefInst(classType)
         copy.onStack = onStack
         copy.unassigned = unassigned
+        copy.reuse = reuse
         return copy
     }
 }

@@ -1,0 +1,205 @@
+module Main
+
+// A program compiled against the standard library's declarations as its
+// symbols have them (LibrarySymbols, docs/05 §5.4, #182). What only the
+// compiler's API can tell: that the symbols are made — the guard that
+// breaks when lib/ gains what they cannot hold (a generator, 'lazy',
+// 'comptime', an inline layout, a hidden 'some', an attribute of its own),
+// which would make every build declare the library from source — that a
+// compilation is against them, and how they are read. That a program says
+// and makes the same against them as from source is
+// tests/compiler/cli/library-interface.sb. LibrarySymbolsTests of v0.9.3's
+// tests/Sable.CodeGen.Tests (#691). Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Testing
+
+/// What the symbols tests share.
+struct SymbolsTesting {
+    static fn parse(_ text: String, _ path: String = "test.sb") -> SourceFile => SourceFile(path, ParsedFile.parse(text, ParseOptions.host))
+
+    /// The symbols of the library a program imports, written and read back
+    /// as a build keeps them; none, with a failure, when they cannot be.
+    static fn symbolsFor(_ program: SourceFile) -> LibrarySymbols? {
+        let library = Library.forProgram([program], ParseOptions.host)
+        guard let made = LibrarySymbols.of(library, ParseOptions.host) else {
+            fail("the library's declarations have no symbols: it has what they cannot hold (LibrarySymbols.notHeld), or does not declare cleanly")
+            return none
+        }
+
+        guard let read = LibrarySymbols.read(made.write(), made.trees) else {
+            fail("the library's symbols, written, do not read back")
+            return none
+        }
+
+        return read
+    }
+
+    /// The program and the library it imports, against the library's symbols.
+    static fn against(_ program: SourceFile) -> Compilation? {
+        guard let symbols = SymbolsTesting.symbolsFor(program) else {
+            return none
+        }
+
+        return Compilation.create(SymbolsTesting.withLibrary(program), ParseOptions.host, libraries: [symbols])
+    }
+
+    static fn fromSource(_ program: SourceFile) -> Compilation => Compilation.create(SymbolsTesting.withLibrary(program), ParseOptions.host)
+
+    static fn withLibrary(_ program: SourceFile) -> SourceFile[>..] {
+        var all: SourceFile[>..] = [program]
+        all.append(contentsOf: Library.forProgram([program], ParseOptions.host))
+        return all
+    }
+
+    /// The errors, each with its file and place.
+    static fn errors(_ compilation: Compilation) -> String[>..] {
+        var said: String[>..] = []
+        for (diagnostic, tree) in compilation.getAllDiagnosticsByFile() {
+            if diagnostic.severity == .Error {
+                said.append("\(tree?.path ?? "-"):\(diagnostic.span.start) \(diagnostic.code) \(diagnostic.message)")
+            }
+        }
+
+        return said
+    }
+
+    static fn importNames(_ scope: FileScope) -> String[>..] => scope.imports.map({ $0.name })
+}
+
+/// Every module of the library, imported at once: its declarations have
+/// symbols, and every body of it binds against them, in its file's scope,
+/// as cleanly as from source. What lib/ must stay to be built from its
+/// interface (AGENTS.md, "The library's interface").
+@test
+fn theWholeLibraryHasSymbolsAndItsBodiesBindAgainstThem() {
+    var text = ""
+    for name in Library.moduleNames() {
+        text += "import \(name)\n"
+    }
+
+    guard let compilation = SymbolsTesting.against(SymbolsTesting.parse(text)) else {
+        return
+    }
+
+    expect(compilation.isAgainstInterface, "the library's symbols were made, but the compilation declared it from source")
+    let errors = SymbolsTesting.errors(compilation)
+    expect(errors.isEmpty, "against its symbols, the library's bodies say:\n\(errors.joined(separator: "\n"))")
+}
+
+/// Whether a compilation is against the symbols: it is, unless the program
+/// extends a type of the library's (its members would be missing from the
+/// symbols); a program extending its own types is.
+@test(arguments: [
+    ("module M\n\nfn main() {\n    let name = \"world\"\n    print(\"hi \\(name) \\(1 + 2)\")\n}\n", true),
+    ("module M\n\nimport Sable.Validation\n\n@derive(Validatable)\nstruct Point {\n    @range(1...)\n    var x: Int\n}\n\nfn main() {}\n", true),
+    ("module M\n\nextension Int {\n    fn twice() -> Int => self * 2\n}\n\nfn main() { print(2.twice()) }\n", false),
+    ("module M\n\nextension<T> T[:] {\n    fn second() -> T? => self.count > 1 ? self[1] : none\n}\n\nfn main() { print([1, 2].second() ?? 0) }\n", false),
+    ("module M\n\nprotocol Named { fn name() -> String }\n\nextension String: Named {\n    fn name() -> String => self\n}\n\nfn main() { print(\"a\".name()) }\n", false),
+    ("module M\n\nstruct Box { n: Int }\n\nextension Box: Equatable {\n    operator ==(a: Box, b: Box) -> Bool => a.n == b.n\n}\n\nfn main() { print(Box(n: 1) == Box(n: 1)) }\n", true),
+])
+fn aProgramIsCompiledAgainstTheSymbolsUnlessItExtendsTheLibrarysTypes(_ text: String, _ againstInterface: Bool) {
+    let program = SymbolsTesting.parse(text)
+    guard let against = SymbolsTesting.against(program) else {
+        return
+    }
+
+    expect(against.isAgainstInterface == againstInterface)
+    expect(SymbolsTesting.errors(against) == SymbolsTesting.errors(SymbolsTesting.fromSource(program)))
+}
+
+/// A program that brings a file of the library's own (as 'sable check
+/// lib/Sable.Core/…' does), or declares in a module of the library's, is
+/// compiled from source.
+@test
+fn aProgramBringingAFileOfTheLibraryIsCompiledFromSource() {
+    guard let symbols = SymbolsTesting.symbolsFor(SymbolsTesting.parse("")) else {
+        return
+    }
+
+    for path in ["lib/Sable.Core/Ordering.sb", "test.sb"] {
+        let program = SymbolsTesting.parse("module Sable.Core\n\npublic enum Bit { zero; one }\n", path)
+        expect(!Compilation.create([program], ParseOptions.host, libraries: [symbols]).isAgainstInterface, "\(path) was compiled against the symbols")
+    }
+}
+
+/// Each declaration taken from the symbols is its file's: the node it was
+/// declared by gives it back, in the file it came from, and the file's
+/// imports are those it has declared from source.
+@test
+fn everyDeclarationIsItsFilesOwn() {
+    let program = SymbolsTesting.parse("module M\n")
+    guard let compilation = SymbolsTesting.against(program) else {
+        return
+    }
+
+    let source = SymbolsTesting.fromSource(program)
+    _ = source.getDiagnostics()
+    var checked = 0
+    for tree in compilation.syntaxTrees {
+        if !compilation.isFromInterface(tree) {
+            continue
+        }
+
+        for symbol in compilation.interfaceDeclarations(tree) {
+            guard let at = symbol.source else {
+                fail("\(tree.path): '\(symbol.name)' has no declaration")
+                continue
+            }
+
+            let node = at.find()
+            expect(at.tree === tree, "\(tree.path): '\(symbol.name)' is declared in \(at.tree.path)")
+            expect(compilation.getDeclaredSymbol(node) === symbol, "\(tree.path): '\(symbol.name)''s declaration gives another symbol")
+            expect(compilation.treeOf(node) === tree)
+            expect(source.getDeclaredSymbol(node)?.name == symbol.name, "\(tree.path): from source, '\(symbol.name)''s declaration declares \(source.getDeclaredSymbol(node)?.name ?? "nothing")")
+            checked += 1
+        }
+
+        expect(SymbolsTesting.importNames(compilation.getFileScope(tree)) == SymbolsTesting.importNames(source.getFileScope(tree)), "\(tree.path) imports other modules")
+    }
+
+    expect(checked > 1000, "only \(checked) declarations were taken from the symbols")
+}
+
+/// Symbols cut short, changed, or of other files are not read; read, they
+/// write the same bytes.
+@test
+fn damagedSymbolsAreNotRead() {
+    guard let symbols = SymbolsTesting.symbolsFor(SymbolsTesting.parse("")) else {
+        return
+    }
+
+    let bytes = symbols.write()
+    var half: U8[>..] = []
+    for k in 0..<(bytes.count / 2) {
+        half.append(bytes[k])
+    }
+
+    expect(LibrarySymbols.read(half, symbols.trees) == none)
+    expect(LibrarySymbols.read([], symbols.trees) == none)
+    var changed = bytes
+    changed[bytes.count / 2] ^= 0xFF
+    expect(LibrarySymbols.read(changed, symbols.trees) == none)
+    var fewer: SourceFile[>..] = []
+    for k in 1..<symbols.trees.count {
+        fewer.append(symbols.trees[k])
+    }
+
+    expect(LibrarySymbols.read(bytes, fewer) == none)
+    expect(LibrarySymbols.read(bytes, symbols.trees)?.write() == bytes)
+}
+
+/// A dependency that declares in a module another library also declares in
+/// has no symbols: they could not tell its declarations from the other's.
+@test
+fn aDependencyDeclaringInAnotherLibrarysModuleHasNone() {
+    let first = SourceFile("deps/first/src/one.sb", ParsedFile.parse("module Shared\n\npublic struct One {}\n", ParseOptions.host))
+    let second = SourceFile("deps/second/src/two.sb", ParsedFile.parse("module Shared\n\npublic struct Two {}\n", ParseOptions.host))
+    var all: SourceFile[>..] = [second, first]
+    all.append(contentsOf: Library.module(CoreLibrary.moduleName, ParseOptions.host))
+    expect(LibrarySymbols.of(Compilation(all, ParseOptions.host), [second]) == none)
+}

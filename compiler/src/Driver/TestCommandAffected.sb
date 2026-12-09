@@ -5,13 +5,17 @@ module Main
 
 import Compiler.CodeGen
 import Sable.Collections
+import Sable.CommandLine
 import Sable.IO
 
 /// What one run of the selection builds: a package's harness, filtered, or a
-/// directory of files.
+/// directory of files; and for a package, the generator snapshot cases run
+/// (none: every one), and whether its harness is run after them.
 struct AffectedRun {
     let label: String
     let arguments: String[>..]
+    var generatorCases: Set<String>? = none
+    var harness: Bool = true
 }
 
 extension TestCommand {
@@ -20,187 +24,37 @@ extension TestCommand {
     /// the user's filter and options share it.
     static var affectedFilterBudget: Int => 8192
 
-    /// The arguments with an '--affected' run's '--json' taken out where it
-    /// asks for the selection as JSON: bare, or '-' beside '--list'. A
-    /// '--json' with a path is the results'. Whether it was taken out.
-    static fn affectedListing(_ arguments: String[>..]) -> (arguments: String[>..], json: Bool) {
-        var end = arguments.count
-        for i in 0..<arguments.count {
-            if arguments[i] == "--" {
-                end = i
-                break
-            }
-        }
-
-        var own: String[>..] = []
-        for k in 0..<end {
-            own.append(arguments[k])
-        }
-
-        if !own.contains("--affected") || !own.contains("--list") {
-            return (arguments: arguments, json: false)
-        }
-
-        var json = false
-        var kept: String[>..] = []
-        var i = 0
-        while i < own.count {
-            if own[i] == "--json" && (i + 1 == own.count || own[i + 1] == "-" || own[i + 1].hasPrefix("-")) {
-                json = true
-                if i + 1 < own.count && own[i + 1] == "-" {
-                    i += 1
-                }
-            } else {
-                kept.append(own[i])
-            }
-
-            i += 1
-        }
-
-        for k in end..<arguments.count {
-            kept.append(arguments[k])
-        }
-
-        return (arguments: kept, json: json)
-    }
-
-    /// The runner's own options taken out of the arguments, as
-    /// TestCommand.Run takes them before it looks for '--affected': those
-    /// options, the rest, and the exit code of a usage it refuses, having
-    /// said why. Only 'reporting' says anything: without it, a usage
-    /// refused ends the rest where it is, and nothing is checked.
-    static fn runnerOptions(_ arguments: String[>..], reporting: Bool) -> (runner: String[>..], rest: String[>..], refused: Int?) {
-        var runner: String[>..] = []
-        var rest: String[>..] = []
-        var i = 0
-        while i < arguments.count {
-            let argument = arguments[i]
-            let hasValue = i + 1 < arguments.count
-            if (argument == "-j" || argument == "--jobs" || argument == "--max-parallel") && hasValue, let jobs = arguments[i + 1].toInt(), jobs > 0 {
-                runner.append(argument)
-                runner.append(arguments[i + 1])
-                i += 1
-            } else if argument == "--timeout" && hasValue, let seconds = try? F64.parse(arguments[i + 1]), seconds > 0 {
-                runner.append(argument)
-                runner.append(arguments[i + 1])
-                i += 1
-            } else if argument == "--coverage" {
-                runner.append(argument)
-            } else if argument == "--cover" && hasValue {
-                if reporting && TestCommand.libraryFiles(arguments[i + 1]) == none {
-                    return (runner: runner, rest: rest, refused: 2)
-                }
-
-                runner.append(argument)
-                runner.append(arguments[i + 1])
-                i += 1
-            } else if (argument == "--lcov" || argument == "--cobertura" || argument == "--attachments") && hasValue {
-                runner.append(argument)
-                runner.append(arguments[i + 1])
-                i += 1
-            } else if (argument == "--json" || argument == "--junit" || argument == "--trx") && hasValue {
-                runner.append(argument)
-                runner.append(arguments[i + 1])
-                i += 1
-            } else if argument == "-j" || argument == "--jobs" || argument == "--max-parallel" || argument == "--timeout" || argument == "--cover" || argument == "--lcov" || argument == "--cobertura" || argument == "--attachments" || argument == "--junit" || argument == "--trx" || argument == "--json" {
-                return (runner: runner, rest: rest, refused: reporting ? TestCommand.badUsage() : 2)
-            } else if argument == "--" {
-                while i < arguments.count {
-                    rest.append(arguments[i])
-                    i += 1
-                }
-
-                break
-            } else {
-                rest.append(argument)
-            }
-
-            i += 1
-        }
-
-        return (runner: runner, rest: rest, refused: none)
-    }
-
-    /// Whether the arguments ask for '--affected': before any '--' (after
-    /// it, the harness's own).
-    static fn asksAffected(_ arguments: String[>..]) -> Bool {
-        for argument in arguments {
-            if argument == "--" {
-                return false
-            }
-
-            if argument == "--affected" {
-                return true
-            }
-        }
-
-        return false
-    }
-
-    /// 'sable test --affected <base> ...': the runner's options taken out,
-    /// then the selection listed or run, each run with them.
-    static fn affected(_ arguments: String[>..], json: Bool) -> Int {
-        let (runner, rest, refused) = TestCommand.runnerOptions(arguments, reporting: true)
-        if let code = refused {
+    /// 'sable test --affected <base> ...': the runner's options read, then
+    /// the selection listed ('--list'; with '--json' or '--json -', as
+    /// JSON) or run, each run with them.
+    static fn affected(_ parsed: ParsedArguments, _ base: String) -> Int {
+        var checked = TestOptions()
+        if let code = TestCommand.readRunner(parsed, &checked) {
             return code
         }
 
-        var since: String? = none
-        var packageName: String? = none
-        var filter: String? = none
-        var list = false
-        var doc = false
-        var passed: String[>..] = []
-        var i = 0
-        while i < rest.count {
-            let argument = rest[i]
-            if argument == "--" {
-                while i < rest.count {
-                    passed.append(rest[i])
-                    i += 1
-                }
-
-                break
-            }
-
-            if (argument == "--affected" || argument == "-p" || argument == "--package" || argument == "--filter") && i + 1 >= rest.count {
-                return TestCommand.badUsage()
-            }
-
-            if argument == "--affected" {
-                i += 1
-                since = rest[i]
-            } else if argument == "-p" || argument == "--package" {
-                i += 1
-                packageName = rest[i]
-            } else if argument == "--filter" {
-                i += 1
-                filter = rest[i]
-            } else if argument == "--list" {
-                list = true
-            } else if argument == "--doc" {
-                doc = true
-            } else if argument.hasSuffix(".sb") || Directory.exists(argument) {
+        let packageName = parsed.value("package")
+        let filter = parsed.value("filter")
+        let list = parsed.flag("list")
+        let doc = parsed.flag("doc")
+        let json = list && parsed.occurrences(["json"]).contains(where: { $0.value == "-" })
+        let runner = TestCommand.written(parsed, TestCommand.runnerNames)
+        var passed = TestCommand.written(parsed, TestCommand.passedNames)
+        for argument in parsed.values("inputs") {
+            if argument.hasSuffix(".sb") || Directory.exists(argument) {
                 var errors = StandardError()
                 errors.write("sable: --affected selects from the package's tests, not from files named ('\(argument)')\(Platform.newline)")
                 return 2
-            } else {
-                passed.append(argument)
-                // An option's value goes with it.
-                if let option = TestCommand.harnessOptions.first(where: { $0.0 == argument }), option.1 && i + 1 < rest.count {
-                    i += 1
-                    passed.append(rest[i])
-                }
             }
 
-            i += 1
+            passed.append(argument)
         }
 
-        if json && !list {
-            return TestCommand.badUsage()
+        if parsed.contains("harness") {
+            passed.append("--")
+            passed.append(contentsOf: parsed.values("harness"))
         }
 
-        let base = since!
         var selection: AffectedSelection
         var every: AffectedSelection
         var members: LocalPackage[>..]
@@ -257,18 +111,8 @@ extension TestCommand {
 
         // The run as JSON events ('--json -') holds nothing else; a file of
         // the results is of one run.
-        var events = false
-        var reports = 0
-        for k in 0..<runner.count {
-            if (runner[k] == "--json" || runner[k] == "--junit" || runner[k] == "--trx") && k + 1 < runner.count {
-                if runner[k] == "--json" && runner[k + 1] == "-" {
-                    events = true
-                } else {
-                    reports += 1
-                }
-            }
-        }
-
+        let events = checked.events
+        let reports = checked.reports.count
         TestCommand.writeAffected(base, changes, selection, tests, doc, briefly: true, events: events)
         if runs.isEmpty {
             return 0
@@ -285,7 +129,7 @@ extension TestCommand {
             TestCommand.say(TestOptions(events: events), "\(Platform.newline)\(run.label):\(Platform.newline)")
             var arguments = runner
             arguments.append(contentsOf: run.arguments)
-            let ran = TestCommand.run(arguments)
+            let ran = TestCommand.run(arguments, generatorCases: run.generatorCases, harness: run.harness)
             if ran > code {
                 code = ran
             }
@@ -295,8 +139,10 @@ extension TestCommand {
     }
 
     /// The runs that test the selection: each member's harness, filtered to
-    /// the files of its selected units; each program's directory; each
-    /// module of a package of many, by its directory. A harness whose units
+    /// the files of its selected units, with its generator snapshot cases
+    /// selected (alone, when no unit of the harness is); each program's
+    /// directory; each module of a package of many, by its directory. A
+    /// harness whose units
     /// are all selected runs with no file filter. Otherwise the filter names
     /// the selected files or, where shorter, excludes those not selected;
     /// where even that is past 'budget' characters, the harness runs every
@@ -308,6 +154,19 @@ extension TestCommand {
         for member in members {
             let own = tests.filter { $0.unit.packageName == member.name }
             let selected = own.filter { $0.unit.directory == none }.map { $0.unit }
+            var cases = Set<String>()
+            for entry in own {
+                if entry.unit.kind == .GeneratorCase, let caseDirectory = entry.unit.directory {
+                    cases.insert(Path.fileName(caseDirectory))
+                }
+            }
+
+            if selected.isEmpty && !cases.isEmpty {
+                var arguments: String[>..] = ["-p", member.name]
+                arguments.append(contentsOf: passed)
+                runs.append(AffectedRun(label: "\(member.name): \(cases.count) generator snapshot case\(cases.count == 1 ? "" : "s") selected", arguments: arguments, generatorCases: cases, harness: false))
+            }
+
             if !selected.isEmpty {
                 // A unit is known by its name within its package.
                 var chosen = Set<String>()
@@ -337,11 +196,11 @@ extension TestCommand {
                 arguments.append(contentsOf: ["-p", member.name])
                 arguments.append(contentsOf: TestCommand.affectedFilter(files, filter))
                 arguments.append(contentsOf: passed)
-                runs.append(AffectedRun(label: label, arguments: arguments))
+                runs.append(AffectedRun(label: label, arguments: arguments, generatorCases: cases))
             }
 
             for entry in own {
-                guard let unitDirectory = entry.unit.directory else {
+                guard let unitDirectory = entry.unit.directory, entry.unit.kind != .GeneratorCase else {
                     continue
                 }
 
@@ -407,6 +266,10 @@ extension TestCommand {
 
         if unit.kind == .Tests {
             return "test module"
+        }
+
+        if unit.kind == .GeneratorCase {
+            return "generator snapshot case"
         }
 
         if unit.hasTests && doc && unit.hasExamples {
@@ -498,7 +361,7 @@ extension TestCommand {
             json.startObject()
             json.string("name", unit.name)
             json.string("package", unit.packageName)
-            json.string("kind", unit.kind == .Program ? "program" : unit.kind == .Tests ? "tests" : "library")
+            json.string("kind", unit.kind == .Program ? "program" : unit.kind == .Tests ? "tests" : unit.kind == .GeneratorCase ? "generator" : "library")
             if let directory = unit.directory {
                 json.string("directory", directory)
             } else {

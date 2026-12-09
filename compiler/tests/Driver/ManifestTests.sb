@@ -1,0 +1,520 @@
+module Main
+
+// 'sable.toml' (Driver/Packages/Manifest.sb): what a manifest says, and how
+// it says what is wrong with one. The items of v0.9.3's
+// tests/Sable.CodeGen.Tests/ManifestTests.cs that #690 lists, test for
+// test. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+import Sable.Testing
+
+fn parsedManifest(_ text: String) -> Manifest {
+    do {
+        return try Manifest.parse(text, "pkg/sable.toml")
+    } catch {
+        fail("the manifest is refused: \(error.reported)")
+        return Manifest("pkg/sable.toml")
+    }
+}
+
+/// Why a manifest is refused; empty, and a failure, when it is not.
+fn manifestErrors(_ text: String) -> ManifestError[>..] {
+    do {
+        _ = try Manifest.parse(text, "pkg/sable.toml")
+    } catch {
+        return error.errors
+    }
+
+    fail("the manifest is not refused:\n\(text)")
+    return []
+}
+
+fn hasError(_ errors: ManifestError[>..], _ key: String, line: Int? = none, saying fragment: String = "") -> Bool {
+    let wanted = line ?? -1
+    return errors.contains(where: { $0.key == key && (wanted < 0 || $0.line == wanted) && $0.message.contains(fragment) })
+}
+
+fn errorList(_ errors: ManifestError[>..]) -> String => errors.map({ (e: ManifestError) -> String in e.description }).joined(separator: "\n")
+
+let packageHeader = "[package]\nname = \"a\"\nversion = \"1.0.0\"\n"
+
+@test
+fn theDesignDocumentsManifestReads() {
+    let manifest = parsedManifest("""
+        [package]
+        name        = "render-engine"
+        version     = "0.4.2"
+        edition     = "2027"
+        authors     = ["A. Person"]
+        license     = "MIT OR Apache-2.0"
+        description = "A small forward renderer"
+        repository  = "https://example.com/render-engine"
+
+        [lib]
+        path = "src/lib.sb"
+
+        [[bin]]
+        name = "render"
+        path = "src/main.sb"
+
+        [dependencies]
+        sable-math  = "1.2"
+        image       = { version = "0.6", features = ["png", "jpeg"], default-features = false }
+        platform    = { path = "../platform" }
+        vulkan-sys  = { version = "1", optional = true }
+        metal-sys   = { version = "1", optional = true }
+
+        [dev-dependencies]
+        bench-harness = "0.3"
+
+        [build-dependencies]
+        shader-compiler = "1.0"
+
+        [features]
+        default   = ["vulkan"]
+        vulkan    = ["dep:vulkan-sys"]
+        metal     = ["dep:metal-sys"]
+        debug-gpu = ["vulkan-sys?/validation"]
+
+        [profile.release]
+        opt-level        = 3
+        lto              = "fat"
+        codegen-units    = 1
+        panic            = "abort"
+        strip            = "debuginfo"
+        arc-checks       = false
+        exclusivity      = "unchecked"
+        overflow-checks  = true
+
+        [profile.dev]
+        opt-level        = 0
+        debug            = true
+        exclusivity      = "checked"
+        leak-check       = true
+
+        [workspace]
+        members = ["crates/*", "tools/shader-tool"]
+        exclude = ["experiments"]
+        """)
+
+    let info = require(manifest.pkg)
+    expect(info.name == "render-engine")
+    expect(info.version == version("0.4.2"))
+    expect(info.edition == "2027")
+    expect(info.authors == ["A. Person"])
+    expect(manifest.libPath == "src/lib.sb")
+    expect(manifest.bins.count == 1 && manifest.bins[0].name == "render" && manifest.bins[0].path == "src/main.sb")
+
+    let image = require(manifest.dependencies.first(where: { $0.name == "image" }))
+    expect(image.version?.text == "0.6")
+    expect(!image.defaultFeatures)
+    expect(image.features == ["png", "jpeg"])
+    expect(manifest.dependencies.first(where: { $0.name == "platform" })?.path == "../platform")
+    expect(manifest.dependencies.first(where: { $0.name == "vulkan-sys" })?.optional == true)
+    expect(manifest.devDependencies.count == 1 && manifest.devDependencies[0].name == "bench-harness")
+    expect(manifest.buildDependencies.count == 1 && manifest.buildDependencies[0].name == "shader-compiler")
+    expect(manifest.features["vulkan"] == ["dep:vulkan-sys"])
+
+    expect(manifest.release.optimise)
+    expect(!manifest.release.exclusivity)
+    expect(!manifest.release.arcChecks)
+    expect(manifest.release.recorded["lto"] == "fat")
+    expect(manifest.release.recorded["codegen-units"] == "1")
+    expect(!manifest.dev.optimise)
+    expect(manifest.dev.debug)
+    expect(manifest.dev.leakCheck)
+
+    let workspace = require(manifest.workspace)
+    expect(workspace.members == ["crates/*", "tools/shader-tool"])
+    expect(workspace.exclude == ["experiments"])
+}
+
+/// Whether two profiles have the same settings, as the C# record compares.
+fn sameProfile(_ a: Profile, _ b: Profile) -> Bool {
+    return a.name == b.name && a.optLevel == b.optLevel && a.debug == b.debug && a.exclusivity == b.exclusivity && a.overflowChecks == b.overflowChecks
+        && a.arcChecks == b.arcChecks && a.leakCheck == b.leakCheck && a.recorded == b.recorded && a.lto == b.lto && a.codegenUnits == b.codegenUnits
+        && a.strip == b.strip && a.rpath == b.rpath && a.incremental == b.incremental && a.debugAssertionsSetting == b.debugAssertionsSetting
+}
+
+@test
+fn profilesDefaultToDebugAndOptimised() {
+    let manifest = parsedManifest(packageHeader)
+    expect(sameProfile(manifest.dev, Profile.dev))
+    expect(manifest.release.optimise)
+    expect(!manifest.release.debug)
+    expect(!manifest.release.exclusivity)
+    expect(manifest.dev.exclusivity)
+}
+
+@test
+fn everyErrorNamesTheFileLineAndKey() {
+    let errors = manifestErrors("""
+        [package]
+        name = "Bad Name"
+        version = "1.0"
+        edition = "twenty"
+
+        [dependencies]
+        good = "1.0"
+        bad = "not a version"
+        weird = 3
+
+        [features]
+        on = ["dep:good", "nothing"]
+
+        [profile.release]
+        opt-level = 9
+        exclusivity = "sometimes"
+
+        [profile.fast]
+        opt-level = 3
+        """)
+
+    let list = errorList(errors)
+    expect(errors.contains(where: { $0.file == "pkg/sable.toml" && $0.line == 2 && $0.key == "package.name" && $0.message.contains("'Bad Name' is not a package name") }), list)
+    expect(hasError(errors, "package.version", line: 3, saying: "not a semantic version"), list)
+    expect(hasError(errors, "package.edition", line: 4), list)
+    expect(hasError(errors, "dependencies.bad", line: 8), list)
+    expect(hasError(errors, "dependencies.weird", line: 9, saying: "not an integer"), list)
+    expect(hasError(errors, "features.on", line: 12, saying: "'dep:good' names a dependency that is not optional"), list)
+    expect(hasError(errors, "features.on", line: 12, saying: "'nothing' is neither a feature nor an optional dependency"), list)
+    expect(hasError(errors, "profile.release.opt-level", line: 15), list)
+    expect(hasError(errors, "profile.release.exclusivity", line: 16), list)
+    expect(hasError(errors, "profile.fast", line: 18), list)
+
+    do {
+        _ = try Manifest.parse("[package]\nname = \"Bad Name\"\nversion = \"1.0.0\"\n", "pkg/sable.toml")
+        fail("a bad name is taken")
+    } catch {
+        expect(error.reported.hasPrefix("error: pkg/sable.toml:2: package.name: "), error.reported)
+    }
+}
+
+@test
+fn aSyntaxErrorIsAManifestErrorToo() {
+    let errors = manifestErrors("[package]\nname = \"a\nversion = \"1.0.0\"\n")
+    require(errors.count == 1, errorList(errors))
+    expect(errors[0].line == 2)
+    expect(errors[0].message.contains("not closed"), errors[0].message)
+}
+
+@test
+fn aPackageNeedsANameAndAVersion() {
+    let errors = manifestErrors("[package]\nedition = \"2027\"\n")
+    expect(hasError(errors, "package.name") && hasError(errors, "package.version"), errorList(errors))
+    let noPackage = manifestErrors("[dependencies]\n")
+    expect(noPackage.contains(where: { $0.message.contains("needs a [package] table") }), errorList(noPackage))
+}
+
+@test
+fn aDependencyNeedsSomewhereToComeFrom() {
+    let nowhere = manifestErrors(packageHeader + "[dependencies]\nb = { features = [\"x\"] }\n")
+    expect(hasError(nowhere, "dependencies.b", line: 5, saying: "needs a version, a path"), errorList(nowhere))
+    let colour = manifestErrors(packageHeader + "[dependencies]\nb = { version = \"1\", colour = \"red\" }\n")
+    expect(hasError(colour, "dependencies.b.colour"), errorList(colour))
+}
+
+@test
+fn unknownKeysAreWarnedAboutNotRefused() {
+    let manifest = parsedManifest(packageHeader + "flavour = \"mint\"\n[badges]\nx = 1\n[profile.dev]\nturbo = true\n")
+    let warnings = manifest.warnings
+    expect(hasError(warnings, "package.flavour", line: 4), errorList(warnings))
+    expect(hasError(warnings, "badges"), errorList(warnings))
+    expect(hasError(warnings, "profile.dev.turbo"), errorList(warnings))
+}
+
+fn nativeOf(_ profile: Profile) -> String {
+    let native = profile.native
+    return "\(native.optLevel) \(native.debugInfo) \(native.lto) \(native.strip) \(native.rpath)"
+}
+
+/// Every profile setting means what it says: each opt-level its own clang
+/// level, and lto, codegen-units, strip, rpath, arc-checks,
+/// debug-assertions and incremental acted on. What cannot be acted on —
+/// unwinding, a count of codegen units — is warned about.
+@test
+fn profileSettingsReachTheNativeBuild() {
+    let manifest = parsedManifest("""
+        [package]
+        name = "a"
+        version = "1.0.0"
+
+        [profile.release]
+        opt-level = "z"
+        debug = true
+        lto = "thin"
+        codegen-units = 1
+        strip = "debuginfo"
+        rpath = true
+        panic = "unwind"
+        arc-checks = true
+        debug-assertions = true
+
+        [profile.dev]
+        opt-level = 1
+        lto = false
+        strip = true
+        codegen-units = 16
+        incremental = false
+        arc-checks = false
+        """)
+
+    expect(nativeOf(manifest.release) == "z true Thin DebugInfo true", nativeOf(manifest.release))
+    expect(manifest.release.codegenUnits == 1)
+    expect(nativeOf(manifest.dev) == "1 true Off Symbols false", nativeOf(manifest.dev))
+    expect(manifest.dev.optimise)
+    expect(hasError(manifest.warnings, "profile.release.panic", line: 12), errorList(manifest.warnings))
+    expect(manifest.release.arcChecks)
+    expect(manifest.release.debugAssertions)
+    expect(!manifest.dev.arcChecks)
+    expect(!manifest.dev.debugAssertions)
+    expect(!manifest.dev.incremental)
+    expect(Profile.dev.debugAssertions)
+    expect(!Profile.release.debugAssertions)
+    let profileWarnings = manifest.warnings.filter({ $0.key.hasPrefix("profile.") }).map({ (w: ManifestError) -> String in w.key })
+    expect(profileWarnings == ["profile.release.panic", "profile.dev.codegen-units"], "\(profileWarnings)")
+
+    for (level, expected) in [("0", "0"), ("2", "2"), ("3", "3"), ("\"s\"", "s")] {
+        expect(parsedManifest(packageHeader + "[profile.release]\nopt-level = \(level)\n").release.optLevel == expected, level)
+    }
+
+    let errors = manifestErrors(packageHeader + "[profile.release]\nlto = \"medium\"\ncodegen-units = 0\nstrip = 3\npanic = \"retry\"\nrpath = \"yes\"\n")
+    let keys = errors.map({ (e: ManifestError) -> String in e.key })
+    expect(keys == ["profile.release.lto", "profile.release.codegen-units", "profile.release.strip", "profile.release.panic", "profile.release.rpath"], "\(keys)")
+}
+
+@test
+fn settingsNothingActsOnAreRefusedOrWarnedAbout() {
+    // Refused: building without them would build something else than asked.
+    let renamed = manifestErrors(packageHeader + "[dependencies]\nb = { version = \"1\", package = \"c\" }\n")
+    expect(hasError(renamed, "dependencies.b.package", saying: "cannot be renamed"), errorList(renamed))
+    let registry = manifestErrors(packageHeader + "[dependencies]\nb = { version = \"1\", registry = \"other\" }\n")
+    expect(hasError(registry, "dependencies.b.registry"), errorList(registry))
+    // Taken from a workspace there is none of.
+    let fromWorkspace = manifestErrors(packageHeader + "[dependencies]\nb = { workspace = true }\n")
+    expect(hasError(fromWorkspace, "dependencies.b", saying: "no workspace above"), errorList(fromWorkspace))
+    let versionFromWorkspace = manifestErrors("[package]\nname = \"a\"\nversion.workspace = true\n")
+    expect(hasError(versionFromWorkspace, "package.version", saying: "no workspace above"), errorList(versionFromWorkspace))
+    let cfg = manifestErrors(packageHeader + "[target.'cfg(unix)'.dependencies]\nb = \"1\"\n")
+    expect(hasError(cfg, "target", saying: "when"), errorList(cfg))
+
+    // Not part of the format: [reflect] is said in code. A runtime profile is one of three.
+    let reflect = manifestErrors(packageHeader + "[reflect]\ninclude = [\"Scene\"]\n")
+    expect(hasError(reflect, "reflect", saying: "@reflectable"), errorList(reflect))
+    let tiny = manifestErrors(packageHeader + "[targets.wasm32-wasi]\nruntime = \"tiny\"\n")
+    expect(hasError(tiny, "targets.wasm32-wasi.runtime", saying: "\"minimal\""), errorList(tiny))
+    let number = manifestErrors(packageHeader + "[targets.wasm32-wasi]\nruntime = 1\n")
+    expect(hasError(number, "targets.wasm32-wasi.runtime"), errorList(number))
+    let minimal = parsedManifest(packageHeader + "[targets.wasm32-wasi]\nruntime = \"minimal\"\n").targetSettingsFor(NativeTarget.of("wasm32-wasi"))
+    expect(minimal?.runtime == .Minimal)
+
+    // Warned about: accepted, with a word that nothing uses them.
+    let manifest = parsedManifest(
+        packageHeader + "categories = [\"x\"]\nhomepage = \"https://a\"\n[build-dependencies]\nb = \"1\"\n[targets.wasm32-wasi]\nx = 1\n"
+        + "[registry]\npath = \"r\"\nurl = \"u\"\n[generators]\ninputs = []\nmore = 1\n[profile.dev]\ndebug = \"line-tables-only\"\n"
+    )
+    let warnings = manifest.warnings
+    let list = errorList(warnings)
+    expect(hasError(warnings, "build-dependencies"), list)
+    expect(hasError(warnings, "targets.wasm32-wasi.x"), list)
+    expect(hasError(warnings, "package.categories", saying: "keywords"), list)
+    expect(hasError(warnings, "package.homepage"), list)
+    expect(hasError(warnings, "registry.url"), list)
+    expect(hasError(warnings, "generators.more"), list)
+    expect(hasError(warnings, "profile.dev.debug"), list)
+    expect(hasError(parsedManifest(packageHeader + "[build]\nscript = \"build.sb\"\nallow-everything = true\n").warnings, "build.allow-everything"))
+    expect(hasError(parsedManifest("[workspace]\nmembers = [\"a\"]\n[workspace.metadata]\nb = 1\n").warnings, "workspace.metadata"))
+    expect(hasError(parsedManifest("[workspace]\nmembers = [\"a\"]\nresolver = \"2\"\n").warnings, "workspace.resolver", saying: "one resolver"))
+}
+
+@test
+fn thePackagesPublishingSettingsAreReadAndChecked() {
+    let info = require(parsedManifest(packageHeader + "readme = \"README.md\"\nkeywords = [\"render\", \"gpu\"]\ninclude = [\"src/**\", \"*.md\"]\nexclude = [\"*.png\"]\npublish = false\n").pkg)
+    expect(info.readme == "README.md")
+    expect(info.keywords == ["render", "gpu"])
+    expect(info.include == ["src/**", "*.md"])
+    expect(info.exclude == ["*.png"])
+    expect(!info.publish)
+    expect(require(parsedManifest(packageHeader).pkg).publish)
+
+    expect(hasError(manifestErrors(packageHeader + "keywords = [\"Not A Keyword\"]\n"), "package.keywords"))
+    expect(hasError(manifestErrors(packageHeader + "keywords = [\"a\", \"b\", \"c\", \"d\", \"e\", \"f\"]\n"), "package.keywords", saying: "at most 5"))
+    expect(hasError(manifestErrors(packageHeader + "include = [\"../outside\"]\n"), "package.include"))
+    expect(hasError(manifestErrors(packageHeader + "exclude = [\"\"]\n"), "package.exclude"))
+    expect(hasError(manifestErrors(packageHeader + "readme = \"../README.md\"\n"), "package.readme"))
+    expect(hasError(manifestErrors(packageHeader + "publish = \"no\"\n"), "package.publish"))
+}
+
+@test(arguments: [
+    ("*.png", "logo.png", true),
+    ("*.png", "assets/logo.png", true),
+    ("assets/*.png", "assets/logo.png", true),
+    ("assets/*.png", "assets/big/logo.png", false),
+    ("assets/**/*.png", "assets/big/logo.png", true),
+    ("assets/**/*.png", "assets/logo.png", true),
+    ("/README.md", "README.md", true),
+    ("/README.md", "docs/README.md", false),
+    ("tests", "tests/a/b.sb", true),
+    ("tests/", "tests/b.sb", true),
+    ("src/**", "src/a/b.sb", true),
+    ("src/**", "srcs/a.sb", false),
+    ("?.sb", "a.sb", true),
+    ("?.sb", "ab.sb", false),
+])
+fn anIncludeOrExcludePatternMatchesFilesAndDirectories(_ pattern: String, _ path: String, _ matches: Bool) {
+    expect(FileGlob.matches(pattern, path) == matches)
+}
+
+@test
+fn aPackageMayHaveProfilesOfItsOwn() throws {
+    let manifest = parsedManifest("""
+        [package]
+        name = "a"
+        version = "1.0.0"
+
+        [profile.release]
+        lto = "thin"
+
+        [profile.profiling]
+        inherits = "release"
+        debug = true
+
+        [profile.fast-dev]
+        inherits = "dev"
+        opt-level = 1
+        """)
+    let profiling = try manifest.profileNamed("profiling")
+    expect(profiling.name == "profiling")
+    expect(profiling.optLevel == "3")
+    expect(profiling.debug)
+    // As the manifest has release, not as release is by default.
+    expect(profiling.lto == .Thin)
+    expect(profiling.recorded["lto"] == "thin")
+    let fast = try manifest.profileNamed("fast-dev")
+    expect(fast.optLevel == "1")
+    expect(fast.exclusivity)
+    expect(sameProfile(try manifest.profileNamed("release"), manifest.release))
+    expect(packageErrorOf({ () throws(PackageError) -> Bool in
+        _ = try manifest.profileNamed("nope")
+        return true
+    }).contains("there is no profile 'nope'"))
+
+    expect(hasError(manifestErrors(packageHeader + "[profile.bench-fast]\nopt-level = 3\n"), "profile.bench-fast", saying: "inherits"))
+    expect(hasError(manifestErrors(packageHeader + "[profile.x]\ninherits = \"x\"\n"), "profile.x.inherits"))
+    expect(hasError(manifestErrors(packageHeader + "[profile.release]\ninherits = \"dev\"\n"), "profile.release.inherits"))
+    expect(hasError(manifestErrors(packageHeader + "[profile.Fast]\ninherits = \"dev\"\n"), "profile.Fast"))
+    expect(hasError(manifestErrors(packageHeader + "[profile.doc]\ninherits = \"dev\"\n"), "profile.doc"))
+}
+
+/// Writes a file under 'root', making its directories.
+fn writeUnder(_ root: String, _ path: String, _ text: String) throws {
+    var parts: String[>..] = [root]
+    parts.append(contentsOf: path.split("/"))
+    let full = joinedPath(parts)
+    try Directory.create(Path.directory(full), recursive: true)
+    try File.write(full, text)
+}
+
+@test
+fn aMemberTakesSettingsAndDependenciesFromItsWorkspace() throws {
+    let temporary = try Temp.directory(startingWith: "sable-manifest-test-")
+    defer {
+        _ = try? temporary.remove()
+    }
+
+    let root = "\(temporary.path)"
+    try writeUnder(root, "ws/sable.toml", """
+        [workspace]
+        members = ["crates/*"]
+
+        [workspace.package]
+        version = "0.4.2"
+        edition = "2027"
+        authors = ["A. Person"]
+
+        [workspace.dependencies]
+        image = { version = "0.6", features = ["png"] }
+        shared = { path = "libs/shared" }
+        """)
+    try writeUnder(root, "ws/crates/app/sable.toml", """
+        [package]
+        name = "app"
+        version.workspace = true
+        edition = { workspace = true }
+        authors.workspace = true
+
+        [dependencies]
+        image = { workspace = true, features = ["jpeg"], optional = true }
+        shared.workspace = true
+        """)
+
+    let app = joinedPath([root, "ws", "crates", "app"])
+    let manifest = try ManifestFiles.load(app)
+    expect(manifest.inheritsFromWorkspace)
+    let info = require(manifest.pkg)
+    expect(info.version.description == "0.4.2")
+    expect(info.edition == "2027")
+    expect(info.authors == ["A. Person"])
+
+    let image = require(manifest.dependencies.first(where: { $0.name == "image" }))
+    expect(image.features == ["png", "jpeg"])
+    expect(image.optional)
+    expect(image.version?.text == "0.6", image.version?.text ?? "none")
+
+    // A path is the workspace's, written from the member.
+    expect(manifest.dependencies.first(where: { $0.name == "shared" })?.path == "../../libs/shared")
+
+    // A published package has no workspace to take them from.
+    let refused = packageErrorOf({ () throws(PackageError) -> Bool in
+        _ = try PackageOperations.published(app)
+        return true
+    })
+
+    expect(refused.contains("write them out"), refused)
+
+    // What the workspace does not have is said, with where it looked.
+    try writeUnder(root, "ws/crates/other/sable.toml", "[package]\nname = \"other\"\nversion = \"1.0.0\"\nlicense.workspace = true\n\n[dependencies]\nmissing = { workspace = true }\n")
+    var errors: ManifestError[>..] = []
+    do {
+        _ = try ManifestFiles.load(joinedPath([root, "ws", "crates", "other"]))
+    } catch {
+        errors = error.errors
+    }
+
+    expect(hasError(errors, "package.license", saying: "no 'license' under [workspace.package]"), errorList(errors))
+    expect(hasError(errors, "dependencies.missing", saying: "no 'missing' under [workspace.dependencies]"), errorList(errors))
+}
+
+@test
+fn aWorkspacesSharedSettingsAreChecked() {
+    let errors = manifestErrors("[workspace]\nmembers = []\n[workspace.package]\nname = \"x\"\nversion = \"one\"\n[workspace.dependencies]\nb = { version = \"1\", optional = true }\n")
+    let list = errorList(errors)
+    expect(hasError(errors, "workspace.package.name"), list)
+    expect(hasError(errors, "workspace.package.version"), list)
+    expect(hasError(errors, "workspace.dependencies.b"), list)
+}
+
+@test
+fn aVirtualWorkspaceHasNoPackage() {
+    let manifest = parsedManifest("[workspace]\nmembers = [\"a\", \"b\"]\n")
+    expect(manifest.pkg == none)
+    expect(manifest.workspace?.members == ["a", "b"])
+}
+
+@test
+fn buildScriptsAreReadButNotRun() {
+    let manifest = parsedManifest(packageHeader + "[build]\nscript = \"build.sb\"\nallow-exec = [\"pkg-config\"]\n")
+    let build = require(manifest.build)
+    expect(build.script == "build.sb")
+    expect(build.allowExec == ["pkg-config"])
+    expect(!build.allowNet)
+}
+
+@test(arguments: [("a", true), ("render-engine", true), ("org/name_2", true), ("Upper", false), ("2fast", false), ("a/b/c", false), ("", false)])
+fn packageNames(_ name: String, _ valid: Bool) {
+    expect(Manifest.isValidPackageName(name) == valid)
+}

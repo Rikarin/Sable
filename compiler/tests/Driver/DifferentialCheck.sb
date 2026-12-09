@@ -1,0 +1,158 @@
+module Main
+
+// v0.9.3's tests/Sable.CodeGen.Tests/DifferentialCheck.cs and the native
+// half of DifferentialFuzzTests.cs (#692): one program run several ways
+// that must agree. Shared by the differential tests (DifferentialTests.sb)
+// and the fuzz target Main.differentialRun (compiler/fuzz/Driver.sb).
+//
+// Of the C#'s ways, these are not here: generics unspecialised, which the
+// port does not have (GenericsMode, #651); in the interpreter against the
+// library's interface rather than its source, which the port compiles only
+// as a package build's units do (IncrementalBuild), with no compile of one
+// file against an interface to call; and natively compiled separately
+// (Programs.BuildSeparatelyAndRun), for the same reason.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+
+/// What a run printed and, if it trapped, what the trap said; or that it
+/// ran too long to be told.
+public struct DifferentialOutcome: Equatable {
+    public let output: String
+    public let trap: String?
+    public var tooLong: Bool = false
+
+    public operator == (lhs: DifferentialOutcome, rhs: DifferentialOutcome) -> Bool {
+        return lhs.output == rhs.output && lhs.trap == rhs.trap && lhs.tooLong == rhs.tooLong
+    }
+
+    public var description: String => tooLong ? "ran too long" : "\(trap == none ? "ended" : "trapped: \(trap!)"), having printed\n\(output)"
+}
+
+public struct DifferentialCheck {
+    static let stepLimit: Int = 20_000_000
+
+    /// The program as a file of the host.
+    static fn parsed(_ source: String, _ optLevel: String) -> SourceFile {
+        let host = NativeTarget.host
+        let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set<String>([optLevel != "0" ? "RELEASE" : "DEBUG"]))
+        return SourceFile("generated.sb", ParsedFile.parse(source, options))
+    }
+
+    /// The program compiled at the level and interpreted: its outcome, or
+    /// what is wrong when it does not compile, which every generated
+    /// program should, or leaks.
+    public static fn interpreted(_ source: String, _ optLevel: String, _ how: String) -> (outcome: DifferentialOutcome?, problem: String?) {
+        let (compiled, _, errors) = Pipeline.compileCollected([DifferentialCheck.parsed(source, optLevel)], optLevel: optLevel)
+        guard let silModule = compiled, let entry = silModule.entryPoint else {
+            return (outcome: none, problem: "a generated program does not compile \(how):\n\(errors.joined(separator: "\n"))")
+        }
+
+        let interpreter = SilInterpreter(silModule, DifferentialCheck.stepLimit)
+        do {
+            _ = try interpreter.run(entry)
+        } catch {
+            if error.message.lowercased().contains("step limit") {
+                return (outcome: DifferentialOutcome(output: "", trap: none, tooLong: true), problem: none)
+            }
+
+            return (outcome: DifferentialOutcome(output: interpreter.output.build(), trap: error.message), problem: none)
+        }
+
+        if interpreter.liveObjects != 0 {
+            return (outcome: none, problem: "\(interpreter.liveObjects) object(s) leaked \(how)")
+        }
+
+        return (outcome: DifferentialOutcome(output: interpreter.output.build(), trap: none), problem: none)
+    }
+
+    /// The program as it is lowered, unoptimised: what the others are held to.
+    public static fn reference(_ source: String) -> (outcome: DifferentialOutcome?, problem: String?) => DifferentialCheck.interpreted(source, "0", "as it is lowered")
+
+    /// The program run every way in the interpreter: what is wrong, if a
+    /// way disagrees with the first; and the outcome, none for a program
+    /// that ran too long to compare.
+    public static fn check(_ source: String) -> (outcome: DifferentialOutcome?, problem: String?) {
+        let (reference, wrong) = DifferentialCheck.reference(source)
+        guard let first = reference else {
+            return (outcome: none, problem: wrong)
+        }
+
+        if first.tooLong {
+            return (outcome: none, problem: none)
+        }
+
+        let (other, broken) = DifferentialCheck.interpreted(source, "2", "through the optimising passes")
+        if let problem = broken {
+            return (outcome: none, problem: problem)
+        }
+
+        if let optimised = other, !optimised.tooLong, optimised != first {
+            return (outcome: none, problem: "the optimising passes disagree: the reference \(first.description)\nthe optimising passes \(optimised.description)\nthe program:\n\(source)")
+        }
+
+        return (outcome: first, problem: none)
+    }
+
+    /// The program built natively and run at -O0 and at -O3, against the
+    /// interpreter: what is wrong, if one disagrees. Needs a C compiler.
+    public static fn checkNative(_ source: String) -> (outcome: DifferentialOutcome?, problem: String?) {
+        let (reference, wrong) = DifferentialCheck.reference(source)
+        guard let first = reference else {
+            return (outcome: none, problem: wrong)
+        }
+
+        if first.tooLong {
+            return (outcome: none, problem: none)
+        }
+
+        for (way, level) in [("-O0", "0"), ("-O3", "3")] {
+            if let problem = DifferentialCheck.agrees(first, way, DifferentialCheck.built(source, level), source) {
+                return (outcome: none, problem: problem)
+            }
+        }
+
+        return (outcome: first, problem: none)
+    }
+
+    /// What is wrong if the native run does not agree with the interpreter's.
+    static fn agrees(_ reference: DifferentialOutcome, _ way: String, _ native: (output: String, errors: String, status: Int, problem: String?), _ source: String) -> String? {
+        if let problem = native.problem {
+            return "\(way): \(problem)\nthe program:\n\(source)"
+        }
+
+        let agreed = native.output == reference.output
+            && (reference.trap == none ? native.status == 0 && native.errors.isEmpty : native.status != 0 && native.errors.contains("fatal error: \(reference.trap!)"))
+        return agreed ? none : "\(way) disagrees: the interpreter \(reference.description)\n\(way) exited with \(native.status), having printed\n\(native.output)\n\(native.errors)\nthe program:\n\(source)"
+    }
+
+    /// The program built at the level and run with leaks checked: what it
+    /// wrote and how it ended, or why it could not be run.
+    static fn built(_ source: String, _ level: String) -> (output: String, errors: String, status: Int, problem: String?) {
+        do {
+            let directory = try Temp.directory(startingWith: "sable-differential-")
+            let input = Path.join(directory.path.string ?? "", "generated.sb")
+            let executable = Path.join(directory.path.string ?? "", PathStyle.native == .Windows ? "generated.exe" : "generated")
+            try File.write(input, source)
+            let options = BuildOptions(input: input, output: executable, emit: none, optLevel: level, debug: false, exclusivity: none, programArguments: [])
+            if let code = BuildCommand.build(options, executable), code != 0 {
+                return (output: "", errors: "", status: code, problem: "a generated program does not build at -O\(level)")
+            }
+
+            let run = try Thread.blockOn {
+                try await Command(executable).environment("SABLE_CHECK_LEAKS", "1").stdin(.Null).output()
+            }
+
+            try directory.remove()
+            return (output: run.output, errors: run.errors, status: run.status.shellStatus, problem: none)
+        } catch {
+            return (output: "", errors: "", status: -1, problem: "cannot build or run at -O\(level): \(error)")
+        }
+    }
+}

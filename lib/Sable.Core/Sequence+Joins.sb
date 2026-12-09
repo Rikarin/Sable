@@ -1,0 +1,302 @@
+module Sable.Core
+
+// Two sequences matched by key, as LINQ's joins and its set operations by
+// key match them. One side is hashed once, into a dictionary of its keys,
+// and the other gone through once, each of its elements' keys looked up
+// there: a join of n and m elements is n + m steps and the pairs it makes,
+// not n × m. A join's hashed side is kept as one array of its elements,
+// each key with the last of its own and each element with the next of its
+// key's (KeyChains), not as an array a key; the pairs are counted before
+// they are made (Matched), and each array is made once where a side's
+// count is known (`underestimatedCount`), so that nothing doubles as it
+// fills (#593). What comes out is in the order of the side gone through,
+// and each element's matches in the order of the hashed side, as .NET
+// gives them. Every closure may throw, and then so does the call, as
+// anywhere in Sequence+Algorithms.sb.
+
+extension Sequence {
+    // ---- Joins --------------------------------------------------------------
+
+    /// Each element with each of the other's whose key is the same: an
+    /// element with no match is left out (LINQ's Join). The pairs come in
+    /// this sequence's order, and an element's in the other's.
+    ///
+    /// ```sable
+    /// let people: (Int, String)[>..] = [(1, "Ann"), (2, "Bo"), (3, "Cy")]
+    /// let pets: (Int, String)[>..] = [(1, "Rex"), (3, "Tom"), (1, "Fin")]
+    /// let owned = people.join(pets, on: { $0.0 }, equals: { $0.0 }).map { "\($0.0.1) \($0.1.1)" }
+    /// assert(owned == ["Ann Rex", "Ann Fin", "Cy Tom"])
+    /// ```
+    public fn join<S: Sequence, K: Hashable>(_ other: S, on key: (Element) throws -> K, equals otherKey: (S.Element) throws -> K) rethrows(Failure | S.Failure) -> (Element, S.Element)[>..] {
+        let matches = try KeyChains.of(other, otherKey)
+        let found = try Matched.of(self, matches, key, keepingUnmatched: false)
+        var pairs: (Element, S.Element)[>..] = []
+        pairs.reserveCapacity(found.pairs)
+        for i in 0..<found.elements.count {
+            var at = found.firsts[i]
+            while at >= 0 {
+                pairs.append((found.elements[i], matches.items[at]))
+                at = matches.after(at)
+            }
+        }
+
+        return pairs
+    }
+
+    /// Each element with all of the other's whose key is the same, in the
+    /// other's order; an element with none has an empty array (LINQ's
+    /// GroupJoin).
+    ///
+    /// ```sable
+    /// let people: (Int, String)[>..] = [(1, "Ann"), (2, "Bo")]
+    /// let pets: (Int, String)[>..] = [(1, "Rex"), (1, "Fin")]
+    /// let groups = people.groupJoin(pets, on: { $0.0 }, equals: { $0.0 })
+    /// assert(groups[0].1.count == 2 && groups[1].1.isEmpty)
+    /// ```
+    public fn groupJoin<S: Sequence, K: Hashable>(_ other: S, on key: (Element) throws -> K, equals otherKey: (S.Element) throws -> K) rethrows(Failure | S.Failure) -> (Element, S.Element[>..])[>..] {
+        let matches = try KeyChains.of(other, otherKey)
+        var groups: (Element, S.Element[>..])[>..] = []
+        groups.reserveCapacity(underestimatedCount())
+        for try element in self {
+            var group: S.Element[>..] = []
+            var at = matches.first(try key(element))
+            group.reserveCapacity(matches.length(at))
+            while at >= 0 {
+                group.append(matches.items[at])
+                at = matches.after(at)
+            }
+
+            groups.append((element, group))
+        }
+
+        return groups
+    }
+
+    /// Each element with each of the other's whose key is the same, as
+    /// 'join' pairs them, and an element with no match once, with none
+    /// (LINQ's LeftJoin).
+    ///
+    /// ```sable
+    /// let people: (Int, String)[>..] = [(1, "Ann"), (2, "Bo")]
+    /// let pets: (Int, String)[>..] = [(1, "Rex")]
+    /// let rows = people.leftJoin(pets, on: { $0.0 }, equals: { $0.0 }).map { "\($0.0.1) \($0.1?.1 ?? "-")" }
+    /// assert(rows == ["Ann Rex", "Bo -"])
+    /// ```
+    public fn leftJoin<S: Sequence, K: Hashable>(_ other: S, on key: (Element) throws -> K, equals otherKey: (S.Element) throws -> K) rethrows(Failure | S.Failure) -> (Element, S.Element?)[>..] {
+        let matches = try KeyChains.of(other, otherKey)
+        let found = try Matched.of(self, matches, key, keepingUnmatched: true)
+        var pairs: (Element, S.Element?)[>..] = []
+        pairs.reserveCapacity(found.pairs)
+        for i in 0..<found.elements.count {
+            var at = found.firsts[i]
+            if at < 0 {
+                pairs.append((found.elements[i], none))
+            }
+
+            while at >= 0 {
+                pairs.append((found.elements[i], matches.items[at]))
+                at = matches.after(at)
+            }
+        }
+
+        return pairs
+    }
+
+    /// Each of the other's elements with each of these whose key is the
+    /// same, and one with no match once, with none (LINQ's RightJoin): the
+    /// pairs in the other's order, and its element's matches in this
+    /// sequence's, which is the side hashed.
+    ///
+    /// ```sable
+    /// let people: (Int, String)[>..] = [(1, "Ann")]
+    /// let pets: (Int, String)[>..] = [(1, "Rex"), (4, "Zed")]
+    /// let rows = people.rightJoin(pets, on: { $0.0 }, equals: { $0.0 }).map { "\($0.0?.1 ?? "-") \($0.1.1)" }
+    /// assert(rows == ["Ann Rex", "- Zed"])
+    /// ```
+    public fn rightJoin<S: Sequence, K: Hashable>(_ other: S, on key: (Element) throws -> K, equals otherKey: (S.Element) throws -> K) rethrows(Failure | S.Failure) -> (Element?, S.Element)[>..] {
+        let matches = try KeyChains.of(self, key)
+        let found = try Matched.of(other, matches, otherKey, keepingUnmatched: true)
+        var pairs: (Element?, S.Element)[>..] = []
+        pairs.reserveCapacity(found.pairs)
+        for i in 0..<found.elements.count {
+            var at = found.firsts[i]
+            if at < 0 {
+                pairs.append((none, found.elements[i]))
+            }
+
+            while at >= 0 {
+                pairs.append((matches.items[at], found.elements[i]))
+                at = matches.after(at)
+            }
+        }
+
+        return pairs
+    }
+
+    // ---- Sets by key ------------------------------------------------------
+
+    /// These elements and then the other's, each kept the first time its
+    /// key comes and left out after (LINQ's UnionBy).
+    ///
+    /// ```sable
+    /// let a = ["apple", "avocado", "bean"]
+    /// let b = ["blueberry", "cherry"]
+    /// assert(a.union(b, byKey: { $0.first! }) == ["apple", "bean", "cherry"])
+    /// ```
+    public fn union<S: Sequence, K: Hashable>(_ other: S, byKey key: (Element) throws -> K) rethrows(Failure | S.Failure) -> Element[>..] where S.Element == Element {
+        var seen: [K: Bool] = [:]
+        var result: Element[>..] = []
+        for try element in self {
+            if seen.insert(true, forKey: try key(element)) {
+                result.append(element)
+            }
+        }
+
+        for try element in other {
+            if seen.insert(true, forKey: try key(element)) {
+                result.append(element)
+            }
+        }
+
+        return result
+    }
+
+    /// The elements whose key is one of those given, each kept the first
+    /// time its key comes (LINQ's IntersectBy, which is given keys, not
+    /// elements). The keys are hashed once.
+    ///
+    /// ```sable
+    /// let words = ["fig", "pear", "plum", "kiwi"]
+    /// assert(words.intersection([4, 7], byKey: { $0.count }) == ["pear"])
+    /// ```
+    public fn intersection<S: Sequence, K: Hashable>(_ keys: S, byKey key: (Element) throws -> K) rethrows(Failure | S.Failure) -> Element[>..] where S.Element == K {
+        var wanted = [K: Bool](minimumCapacity: keys.underestimatedCount())
+        for try k in keys {
+            wanted[k] = true
+        }
+
+        var result: Element[>..] = []
+        for try element in self {
+            if wanted.remove(try key(element)) != none {
+                result.append(element)
+            }
+        }
+
+        return result
+    }
+
+    /// The elements whose key is none of those given, each kept the first
+    /// time its key comes (LINQ's ExceptBy, which is given keys). The keys
+    /// are hashed once.
+    ///
+    /// ```sable
+    /// let words = ["fig", "pear", "plum", "kiwi", "lime"]
+    /// assert(words.subtracting([4], byKey: { $0.count }) == ["fig"])
+    /// assert(words.subtracting([3], byKey: { $0.count }) == ["pear"])
+    /// ```
+    public fn subtracting<S: Sequence, K: Hashable>(_ keys: S, byKey key: (Element) throws -> K) rethrows(Failure | S.Failure) -> Element[>..] where S.Element == K {
+        // Room for the keys given and every one of these, the most it holds.
+        var seen = [K: Bool](minimumCapacity: keys.underestimatedCount() + underestimatedCount())
+        for try k in keys {
+            seen[k] = true
+        }
+
+        var result: Element[>..] = []
+        for try element in self {
+            if seen.insert(true, forKey: try key(element)) {
+                result.append(element)
+            }
+        }
+
+        return result
+    }
+}
+
+// A join's hashed side: its elements in one array, in order, each key with
+// the index of its last element, and each element with the index of the
+// next of its key, the last with the first: a ring a key, which a key's
+// last element enters at its first. Two arrays and a dictionary, however
+// many keys, each made once where the side's count is known.
+struct KeyChains<T, K: Hashable> {
+    let items: T[>..]
+    let lasts: [K: Int]
+    let next: Int[>..]
+
+    static fn of<S: Sequence>(_ elements: S, _ key: (T) throws -> K) rethrows(S.Failure) -> KeyChains<T, K> where S.Element == T {
+        let known = elements.underestimatedCount()
+        var items: T[>..] = []
+        var next: Int[>..] = []
+        var lasts = [K: Int](minimumCapacity: known)
+        items.reserveCapacity(known)
+        next.reserveCapacity(known)
+        for try element in elements {
+            let i = items.count
+            items.append(element)
+            if let last = lasts.updateValue(i, forKey: try key(element)) {
+                next.append(next[last])
+                next[last] = i
+            } else {
+                next.append(i)
+            }
+        }
+
+        return KeyChains<T, K> { items: items, lasts: lasts, next: next }
+    }
+
+    // The index of the key's first element, or -1.
+    fn first(_ key: K) -> Int {
+        guard let last = lasts[key] else {
+            return -1
+        }
+
+        return next[last]
+    }
+
+    // The index of the element of the same key after this one, or -1 after
+    // the last: the ring's next, unless it is back at the first.
+    fn after(_ at: Int) -> Int {
+        let following = next[at]
+        return following <= at ? -1 : following
+    }
+
+    // How many elements a chain has, from its first; 0 from -1.
+    fn length(_ first: Int) -> Int {
+        var count = 0
+        var at = first
+        while at >= 0 {
+            count += 1
+            at = after(at)
+        }
+
+        return count
+    }
+}
+
+// The elements of the side gone through, each with the first of its matches
+// on the hashed side (-1 for none), and how many pairs they make: so that
+// the pairs are given room for all of them at once, rather than an array
+// that doubles as they come. Unmatched elements are kept only where they
+// make a pair of their own.
+struct Matched<T> {
+    let elements: T[>..]
+    let firsts: Int[>..]
+    let pairs: Int
+
+    static fn of<S: Sequence, U, K: Hashable>(_ side: S, _ matches: KeyChains<U, K>, _ key: (T) throws -> K, keepingUnmatched: Bool) rethrows(S.Failure) -> Matched<T> where S.Element == T {
+        var elements: T[>..] = []
+        var firsts: Int[>..] = []
+        elements.reserveCapacity(side.underestimatedCount())
+        firsts.reserveCapacity(side.underestimatedCount())
+        var pairs = 0
+        for try element in side {
+            let at = matches.first(try key(element))
+            if at >= 0 || keepingUnmatched {
+                elements.append(element)
+                firsts.append(at)
+                pairs += at < 0 ? 1 : matches.length(at)
+            }
+        }
+
+        return Matched<T> { elements: elements, firsts: firsts, pairs: pairs }
+    }
+}

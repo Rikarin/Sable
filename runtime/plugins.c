@@ -129,7 +129,7 @@ static bool same_value(const char *a, size_t a_length, const char *b, size_t b_l
 
 // Whether a plugin built as its manifest says runs in this program; why not in plugin_message.
 static bool plugin_compatible(const char *path, const char *manifest) {
-    static const char *const header[] = { "sable-plugin", "toolchain", "target", "generics" };
+    static const char *const header[] = { "sable-plugin", "toolchain", "target" };
     for (size_t i = 0; i < sizeof header / sizeof header[0]; i++) {
         size_t mine_length = 0, its_length = 0;
         const char *mine = manifest_value(host_manifest, header[i], &mine_length);

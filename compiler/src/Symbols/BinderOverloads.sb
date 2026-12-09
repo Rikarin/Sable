@@ -301,7 +301,7 @@ extension Binder {
 
     /// Of two overloads that differ in whether a closure's parameter is
     /// async, the one the closure is written for: the async one when it
-    /// awaits. None when they do not differ so.
+    /// awaits or its header says 'async'. None when they do not differ so.
     static fn byAwaiting(_ first: FunctionSymbol, _ second: FunctionSymbol, _ arguments: BoundExpression[>..], _ labels: String?[>..]) -> FunctionSymbol? {
         let firstSlots = Binder.align(first, labels, arguments.count)
         let secondSlots = Binder.align(second, labels, arguments.count)
@@ -318,7 +318,7 @@ extension Binder {
                 continue
             }
 
-            return a.isAsync == Binder.awaits(written.node) ? first : second
+            return a.isAsync == Binder.isAsyncClosure(written.node) ? first : second
         }
 
         return none
@@ -326,6 +326,19 @@ extension Binder {
 
     static fn takenBy(_ function: FunctionSymbol, _ slot: Int) -> FunctionTypeSymbol? {
         return slot < function.parameters.count ? function.parameters[slot].type as? FunctionTypeSymbol : none
+    }
+
+    /// Whether a closure's header says 'async', or its body awaits.
+    static fn isAsyncClosure(_ node: SyntaxNode) -> Bool {
+        if let arrow = ClosureExpressionSyntax.cast(node), arrow.signature.asyncKeyword != none {
+            return true
+        }
+
+        if let brace = BraceClosureExpressionSyntax.cast(node), let header = brace.header, header.asyncKeyword != none {
+            return true
+        }
+
+        return Binder.awaits(node)
     }
 
     /// What a closure within it awaits is that closure's.
@@ -1589,6 +1602,14 @@ extension Binder {
                 }
             }
 
+            // A tuple whose parts wait for their type, '(true, none)', for a
+            // type parameter the arguments leave open: the type the call's
+            // context wants may settle it, and the tuple is then bound to
+            // that (#664).
+            if let pending = wanted as? TypeParameterSymbol, Binder.containsUninferred(pending, candidate), arguments[i] is BoundTuple, Binder.waitsForItsType(arguments[i]) {
+                continue
+            }
+
             let byContext = classifyByContext(arguments[i], wanted)
             // '[ShaderStage.Vertex, .Fragment]' is the flags of the enum its
             // elements are of, and of no other.
@@ -1636,6 +1657,13 @@ extension Binder {
             }
 
             cost += Conversions.cost(kind)
+
+            // A tuple whose labels are the parameter's costs less than one
+            // that gains or loses them: of 'f(_: (a: Int, b: Int))' and
+            // 'f(_: (Int, Int))', '(a: 1, b: 2)' calls the first.
+            if kind == .Identity && !arguments[i].type.equals(wanted) && Conversions.relabels(arguments[i].type, wanted) {
+                cost += 1
+            }
 
             // '[1, 2]' is an array of Int before it is one of F64, as '1' is
             // an Int: one of its own elements costs less.

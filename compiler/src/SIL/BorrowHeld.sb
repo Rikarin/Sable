@@ -80,7 +80,7 @@ public final class BorrowHeld: SilPass {
                     continue
                 }
 
-                guard let keepers = BorrowHeld.keepers(source, function, switches), BorrowHeld.lives(copy, i, field, destroys, keepers) else {
+                if !BorrowHeld.held(copy, i, source, field, destroys, function, switches) {
                     i += 1
                     continue
                 }
@@ -113,6 +113,26 @@ public final class BorrowHeld: SilPass {
                 i += 1
             }
         }
+    }
+
+    /// What the copy is of lasts until each of its destroys: for a load,
+    /// through the borrows of 'let' fields that lead to it, or else from
+    /// the nearest. Only a load may look through: it becomes a borrow of
+    /// its own, where a copy's value or a view stays one borrowed from what
+    /// it was taken from, to last no longer than that.
+    static fn held(_ copy: SilInstruction, _ index: Int, _ source: SilValue, _ field: RefElementAddrInst?, _ destroys: Set<SilInstruction>, _ function: SilFunction, _ switches: BlockSwitches) -> Bool {
+        for throughLets in [copy is LoadInst, false] {
+            var fields: RefElementAddrInst[>..] = []
+            if let own = field {
+                fields.append(own)
+            }
+
+            if let keepers = BorrowHeld.keepers(source, function, switches, throughLets: throughLets, &fields), BorrowHeld.lives(copy, index, fields, destroys, keepers) {
+                return true
+            }
+        }
+
+        return false
     }
 
     /// What must last for the instruction's copy to be borrowed: the object a field is of, what is copied, the array viewed; none for any other.
@@ -175,6 +195,16 @@ public final class BorrowHeld: SilPass {
     /// the caller lends holds; none at all when what keeps it alive is not
     /// known.
     static fn keepers(_ value: SilValue, _ function: SilFunction, _ switches: BlockSwitches) -> SilValue[>..]? {
+        var fields: RefElementAddrInst[>..] = []
+        return BorrowHeld.keepers(value, function, switches, throughLets: false, &fields)
+    }
+
+    /// The keepers; 'throughLets', looking through a borrow of an object's
+    /// 'let' field to what keeps the object (#659): 'rules.index' stays
+    /// while 'self' does, whenever the borrow of 'rules' ends. Each such
+    /// field is added to 'fields', which nothing may write or take while
+    /// the copy lasts.
+    static fn keepers(_ value: SilValue, _ function: SilFunction, _ switches: BlockSwitches, throughLets: Bool, _ fields: inout RefElementAddrInst[>..]) -> SilValue[>..]? {
         var current = value
         var depth = 0
         while depth < 16 {
@@ -218,7 +248,13 @@ public final class BorrowHeld: SilPass {
                 continue
             }
 
-            if current is LoadBorrowInst {
+            if let borrow = current as? LoadBorrowInst {
+                if throughLets, let held = BorrowHeld.letField(borrow.address) {
+                    fields.append(held)
+                    current = held.reference
+                    continue
+                }
+
                 return [current]
             }
 
@@ -233,8 +269,8 @@ public final class BorrowHeld: SilPass {
     }
 
     /// Along every path from the copy to a destroy of it, what it is of
-    /// stays, and no instruction writes the field or takes it.
-    static fn lives(_ copy: SilInstruction, _ index: Int, _ field: RefElementAddrInst?, _ destroys: Set<SilInstruction>, _ keepers: SilValue[>..]) -> Bool {
+    /// stays, and no instruction writes one of the fields or takes it.
+    static fn lives(_ copy: SilInstruction, _ index: Int, _ fields: RefElementAddrInst[>..], _ destroys: Set<SilInstruction>, _ keepers: SilValue[>..]) -> Bool {
         fn ends(_ instruction: SilInstruction) -> Bool {
             for keeper in keepers {
                 if let end = instruction as? EndBorrowInst {
@@ -246,7 +282,7 @@ public final class BorrowHeld: SilPass {
                 }
             }
 
-            guard let written = field else {
+            if fields.isEmpty {
                 return false
             }
 
@@ -264,7 +300,7 @@ public final class BorrowHeld: SilPass {
                 }
 
                 if let other = BorrowHeld.letField(o) {
-                    return other.fieldIndex == written.fieldIndex
+                    return fields.contains(where: { f in f.fieldIndex == other.fieldIndex })
                 }
 
                 return false

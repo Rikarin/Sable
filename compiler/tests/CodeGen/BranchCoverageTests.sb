@@ -1,0 +1,235 @@
+module Main
+
+// Branch coverage (SIL/Coverage.sb, Driver/TestHarness.sb): the counters
+// of each decision's outcomes, kept through the passes, none in a build
+// that does not measure, and LCOV's lines for them. The items of v0.9.3's
+// tests/Sable.CodeGen.Tests/BranchCoverageTests.cs that #690 lists; what a
+// run counts is tests/compiler/cli's 'sable test --coverage' cases. Run
+// from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Testing
+
+let branchesProgram = """
+    module Branches
+
+    import Sable.Testing
+
+    public union Shape {
+        Circle(r: Int)
+        Square(w: Int)
+        Dot
+    }
+
+    public fn sign(_ n: Int) -> Int {
+        if n < 0 {
+            return -1
+        } else if n == 0 {
+            return 0
+        }
+        return 1
+    }
+
+    public fn both(_ a: Bool, _ b: Bool) -> Bool {
+        return a && b
+    }
+
+    public fn either(_ a: Bool, _ b: Bool) -> Bool {
+        return a || b
+    }
+
+    public fn pick(_ c: Bool) -> Int {
+        return c ? 1 : 2
+    }
+
+    public fn orZero(_ x: Int?) -> Int {
+        return x ?? 0
+    }
+
+    public fn unwrap(_ x: Int?) -> Int {
+        if let y = x {
+            return y
+        }
+        return -1
+    }
+
+    public fn guarded(_ x: Int?) -> Int {
+        guard let y = x else {
+            return 0
+        }
+        return y
+    }
+
+    public fn countDown(_ n: Int) -> Int {
+        var i = n
+        var steps = 0
+        while i > 0 {
+            i -= 1
+            steps += 1
+        }
+        return steps
+    }
+
+    // A condition that is a literal is no decision: it has one outcome.
+    public fn untilLeft(_ n: Int) -> Int {
+        var i = 0
+        while true {
+            i += 1
+            if i >= n {
+                break
+            }
+        }
+        repeat {
+            i += 1
+        } while false
+        return i
+    }
+
+    public fn area(_ s: Shape) -> Int {
+        return match s {
+            case .Circle(let r) => r * 3
+            case .Square(let w) where w > 10 => 100
+            case .Square(let w) => w * w
+            case .Dot => 0
+        }
+    }
+
+    public fn name(_ n: Int) -> String {
+        switch n {
+            case 1:
+                return "one"
+            case 2, 3:
+                return "few"
+            default:
+                return "many"
+        }
+    }
+
+    public fn word(_ n: Int) -> String {
+        var s = "none"
+        switch n {
+            case 1:
+                s = "one"
+            case 2:
+                s = "two"
+        }
+        return s
+    }
+
+    public union Big {
+        Big
+    }
+
+    fn fails(_ x: Int) throws(Big) -> Int {
+        if x > 5 {
+            throw Big.Big
+        }
+        return x
+    }
+
+    public fn attempt(_ x: Int) -> Int {
+        return (try? fails(x)) ?? -1
+    }
+
+    @test
+    fn exercise() {
+        assertEqual(sign(5), 1)
+        assertEqual(sign(0), 0)
+        assertEqual(both(true, false), false)
+        assertEqual(either(true, false), true)
+        assertEqual(pick(true), 1)
+        assertEqual(orZero(none), 0)
+        assertEqual(unwrap(3), 3)
+        assertEqual(guarded(4), 4)
+        assertEqual(countDown(2), 2)
+        assertEqual(untilLeft(2), 3)
+        assertEqual(area(Shape.Circle(r: 2)), 6)
+        assertEqual(area(Shape.Square(w: 3)), 9)
+        assertEqual(name(2), "few")
+        assertEqual(word(7), "none")
+        assertEqual(attempt(1), 1)
+        assertEqual(attempt(9), -1)
+    }
+    """
+
+/// The program's test harness, compiled; with coverage of every file when
+/// 'measured'.
+fn branchesHarness(measured: Bool) -> HarnessResult {
+    let host = NativeTarget.host
+    let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set<String>(["DEBUG"]))
+    let files: SourceFile[>..] = [SourceFile("branches.sb", ParsedFile.parse(branchesProgram, options))]
+    let coverage: CoverageRequest? = measured ? CoverageRequest(measured: { _ in true }, library: none) : none
+    let result = TestHarness.compile(files, kind: .Test, coverage: coverage)
+    require(result.succeeded, result.errors.joined(separator: "\n"))
+    return result
+}
+
+/// No pass drops or merges a counter: every outcome's is still in the
+/// module the passes leave, once each. Nothing in this program is dead, so
+/// none may go.
+@test
+fn everyOutcomesCounterSurvivesThePasses() {
+    let result = branchesHarness(measured: true)
+    let silModule = require(result.silModule)
+    var left = Set<Int>()
+    for function in silModule.functions {
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let builtin = instruction as? BuiltinInst, builtin.name == Coverage.builtin, let literal = builtin.operands[0] as? IntegerLiteralInst {
+                    left.insert(literal.value)
+                }
+            }
+        }
+    }
+
+    let map = require(result.coverage)
+    var outcomes: Int[>..] = []
+    for decision in map.decisions {
+        for outcome in decision.outcomes {
+            outcomes.append(contentsOf: outcome.counters)
+        }
+    }
+
+    expect(!outcomes.isEmpty)
+    for id in outcomes {
+        expect(left.contains(id), "counter \(id) is gone")
+    }
+}
+
+/// Without coverage, lowering marks nothing: an ordinary build is as it
+/// was.
+@test
+fn anUnmeasuredBuildMarksNoDecisions() {
+    let result = branchesHarness(measured: false)
+    let silModule = require(result.silModule)
+    for function in silModule.functions {
+        expect(function.decisions.isEmpty, function.name)
+        for block in function.blocks {
+            expect(block.outcome == none, function.name)
+        }
+    }
+}
+
+@test
+fn lcovHasEachOutcomeOfEachDecision() {
+    let map = CoverageMap(
+        [CoverageCounter("a.sb", [3]), CoverageCounter("a.sb", []), CoverageCounter("a.sb", []), CoverageCounter("a.sb", []), CoverageCounter("a.sb", [])],
+        [
+            CoverageDecision("a.sb", 3, 5, "if", [CoverageOutcome("true", [1]), CoverageOutcome("false", [2])]),
+            CoverageDecision("a.sb", 3, 9, "&&", [CoverageOutcome("right side run", [3]), CoverageOutcome("right side skipped", [4])]),
+            // The same decision lowered twice, as a generic's is: its
+            // counts added.
+            CoverageDecision("a.sb", 3, 5, "if", [CoverageOutcome("true", []), CoverageOutcome("false", [2])]),
+            CoverageDecision("a.sb", 7, 5, "while", [CoverageOutcome("true", []), CoverageOutcome("false", [])]),
+        ])
+    let counts: Dictionary<Int, Int> = [0: 4, 1: 3, 2: 1, 4: 1]
+    let written = Coverage.lcov(map.lines(counts), map.branches(counts))
+    expect(written == "SF:a.sb\nDA:3,4\nLF:1\nLH:1\n"
+        + "BRDA:3,0,0,3\nBRDA:3,0,1,2\nBRDA:3,1,0,0\nBRDA:3,1,1,1\nBRDA:7,0,0,-\nBRDA:7,0,1,-\nBRF:6\nBRH:3\nend_of_record\n", written)
+}

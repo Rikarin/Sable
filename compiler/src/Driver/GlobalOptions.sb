@@ -2,7 +2,8 @@ module Main
 
 // src/Sable.Driver/GlobalOptions.cs: the options every command takes
 // (docs/05 §5.1), '-q', '-v', '--color', '--message-format', '-j' and
-// '--offline', from anywhere before a '--', as Cargo takes them. None of
+// '--offline', from anywhere before a '--', as Cargo takes them: options of
+// the 'sable' parser (Commands.sb), which its commands take too. None of
 // them changes what a build produces.
 //
 // What '--color' and '--message-format json' do to the output is
@@ -11,6 +12,7 @@ module Main
 
 import Compiler.CodeGen
 import Compiler.SIL
+import Sable.CommandLine
 import Sable.Concurrency
 import Sable.IO
 
@@ -36,131 +38,78 @@ struct GlobalOptions {
     /// '--offline': never reach the registry.
     var offline: Bool = false
 
-    /// The options of this process, as 'parse' found them.
+    /// The options of this process, as 'read' found them.
     static var current = GlobalOptions()
 
-    /// The global options in 'arguments', and the arguments without them;
-    /// none, with the reason, for one that is malformed ('-j' without a
-    /// number, an unknown colour).
-    static fn parse(_ arguments: String[>..]) -> (options: GlobalOptions?, rest: String[>..], error: String?) {
+    /// The parser with the options every command takes, which its
+    /// subcommands take too, before or after their names.
+    static fn declare(_ parser: ArgumentParser) -> ArgumentParser {
+        return parser
+            .flag("quiet", short: 'q')
+            .flag("verbose", short: 'v')
+            .option("color")
+            .option("message-format")
+            .option("jobs", short: 'j')
+            .flag("offline")
+    }
+
+    /// The global options of a command line parsed; none, with the reason,
+    /// for one that is malformed ('-j' without a number, an unknown
+    /// colour). '-v' given with '-q' is '-v'.
+    static fn read(_ parsed: ParsedArguments) -> (options: GlobalOptions?, error: String?) {
         var options = GlobalOptions()
-        var rest: String[>..] = []
-        var i = 0
-        while i < arguments.count {
-            let argument = arguments[i]
-            if argument == "--" {
-                // What follows is the program's, or the harness's.
-                while i < arguments.count {
-                    rest.append(arguments[i])
-                    i += 1
-                }
-
-                break
-            }
-
-            if argument == "-q" || argument == "--quiet" {
-                options.verbosity = .Quiet
-            } else if argument == "-v" || argument == "--verbose" {
-                options.verbosity = .Verbose
-            } else if argument == "--offline" {
-                options.offline = true
-            } else if argument == "--color" || argument.hasPrefix("--color=") {
-                let value = GlobalOptions.value(arguments, &i, "--color")
-                if value != "auto" && value != "always" && value != "never" {
-                    return (options: none, rest: [], error: "--color takes auto, always or never, not '\(value ?? "")'")
-                }
-
-                options.color = value ?? "auto"
-            } else if argument == "--message-format" || argument.hasPrefix("--message-format=") {
-                let value = GlobalOptions.value(arguments, &i, "--message-format")
-                if value != "human" && value != "json" {
-                    return (options: none, rest: [], error: "--message-format takes human or json, not '\(value ?? "")'")
-                }
-
-                options.messageFormat = value ?? "human"
-            } else if argument == "-j" || argument == "--jobs" || argument.hasPrefix("--jobs=") || GlobalOptions.isJobsJoined(argument) {
-                let text = GlobalOptions.isJobsJoined(argument) ? argument.slice(from: 2, to: argument.count) : GlobalOptions.value(arguments, &i, "--jobs")
-                guard let written = text, let jobs = try? Int.parse(written), jobs >= 1 else {
-                    return (options: none, rest: [], error: "-j takes a number of jobs, at least 1, not '\(text ?? "")'")
-                }
-
-                options.jobs = jobs
-            } else {
-                rest.append(argument)
-            }
-
-            i += 1
+        if parsed.flag("verbose") {
+            options.verbosity = .Verbose
+        } else if parsed.flag("quiet") {
+            options.verbosity = .Quiet
         }
 
-        return (options: options, rest: rest, error: none)
-    }
+        options.offline = parsed.flag("offline")
+        if let color = parsed.value("color") {
+            if let problem = GlobalOptions.problem("--color", color) {
+                return (options: none, error: problem)
+            }
 
-    /// '-j8': '-j' and its number in one argument.
-    static fn isJobsJoined(_ argument: String) -> Bool {
-        let bytes = argument.utf8Bytes()
-        return argument.hasPrefix("-j") && bytes.count > 2 && bytes[2] >= 0x30 && bytes[2] <= 0x39
-    }
-
-    /// An option's value: after its '=', or the next argument; none when
-    /// there is none.
-    static fn value(_ arguments: String[>..], _ i: inout Int, _ name: String) -> String? {
-        let argument = arguments[i]
-        if argument.hasPrefix(name + "=") {
-            return argument.slice(from: name.count + 1, to: argument.count)
+            options.color = color
         }
 
-        if i + 1 < arguments.count {
-            i += 1
-            return arguments[i]
+        if let format = parsed.value("message-format") {
+            if let problem = GlobalOptions.problem("--message-format", format) {
+                return (options: none, error: problem)
+            }
+
+            options.messageFormat = format
+        }
+
+        if let text = parsed.value("jobs") {
+            if let problem = GlobalOptions.problem("--jobs", text) {
+                return (options: none, error: problem)
+            }
+
+            options.jobs = text.toInt()
+        }
+
+        return (options: options, error: none)
+    }
+
+    /// What is wrong with a global option's value, as 'sable' says it;
+    /// none for a value it takes, or an option that is not global.
+    static fn problem(_ option: String, _ value: String) -> String? {
+        if option == "--color" && value != "auto" && value != "always" && value != "never" {
+            return "sable: --color takes auto, always or never, not '\(value)'"
+        }
+
+        if option == "--message-format" && value != "human" && value != "json" {
+            return "sable: --message-format takes human or json, not '\(value)'"
+        }
+
+        if option == "--jobs" || option == "-j" {
+            guard let jobs = value.toInt(), jobs >= 1 else {
+                return "sable: -j takes a number of jobs, at least 1, not '\(value)'"
+            }
         }
 
         return none
-    }
-
-    /// '-generics=unspecialised|specialised' (#297), from anywhere before
-    /// '--': how generic functions are compiled. It changes what a build
-    /// produces, so it is not one of the global options; it is the
-    /// process's, and what the process runs inherits it. The arguments
-    /// without it, or why it is malformed.
-    static fn takeGenerics(_ arguments: String[>..]) -> (arguments: String[>..], error: String?) {
-        var left: String[>..] = []
-        var i = 0
-        while i < arguments.count {
-            let argument = arguments[i]
-            if argument == "--" {
-                while i < arguments.count {
-                    left.append(arguments[i])
-                    i += 1
-                }
-
-                break
-            }
-
-            if argument.hasPrefix("-generics=") || argument.hasPrefix("--generics=") {
-                let bytes = argument.utf8Bytes()
-                var at = 0
-                while bytes[at] != 0x3D {
-                    at += 1
-                }
-
-                let mode = String.fromUtf8Lossy(bytes[(at + 1)...])
-                if SilGen.parseGenerics(mode) == none {
-                    return (arguments: [], error: "-generics takes unspecialised or specialised, not '\(mode)'")
-                }
-
-                unsafe {
-                    Environment.set("SABLE_GENERICS", mode)
-                }
-
-                i += 1
-                continue
-            }
-
-            left.append(argument)
-            i += 1
-        }
-
-        return (arguments: left, error: none)
     }
 
     /// Whether to colour what goes to standard error: asked for, or a
@@ -184,6 +133,7 @@ struct GlobalOptions {
     /// run.
     static fn apply(_ options: GlobalOptions) {
         GlobalOptions.current = options
+        NativeBuild.jobs = options.jobs
         if options.verbosity == .Verbose {
             NativeBuild.commandLog = { Lines.error($0) }
         }

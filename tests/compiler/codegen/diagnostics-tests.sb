@@ -111,3 +111,159 @@ fn main() {
 
     print(fixed.description())
 }
+//=== the-endpoint-answers-counters-events-and-the-heap
+//@ steps
+// A program run with SABLE_DIAGNOSTICS answers 'sable diag' by its process
+// id: its counters, its heap by type and what keeps the most alive (with
+// SABLE_CHECK_LEAKS), and a trace of no time, one sample of the counters in
+// a Chrome trace file. Ended, it listens no more.
+sable build server.sb -o server | -
+env SABLE_DIAGNOSTICS=1
+start app $ ./server
+wait app ^ready$
+sable diag counters {app.pid} | grep -o memory\.(allocations|live_objects|resident_bytes|peak_resident_bytes)|tasks\.(spawned|queued)
+send app "one\n"
+wait app ^served one$
+sable diag heap {app.pid} | grep -o Server\.Session
+sable diag heap {app.pid} --retained | grep -c \[Server\.Session\]
+sable diag trace {app.pid} --duration 0 --sample-every 0 -o trace.json | -
+file trace.json | grep -o "ph": ?"C"|"name": ?"memory"|"live_objects"
+sable diag counters {app.pid} --duration 1 | -
+send app "quit\n"
+end app
+sable diag counters {app.pid} | grep -c .
+//--- server.sb
+module Server
+
+import Sable.Diagnostics
+
+let source = EventSource("Test.Server")
+
+class Session {
+    var id: Int = 0
+}
+
+@main
+fn main() {
+    var sessions: Session[>..] = []
+    print("ready")
+    while let line = Runtime.readLine() {
+        if line == "quit" {
+            break
+        }
+
+        source.write("Request", [KeyValue("line", line), KeyValue("length", line.count)])
+        sessions.append(Session())
+        print("served \(line)")
+    }
+}
+//=== the-endpoint-lists-the-tasks-and-what-each-awaits
+//@ steps
+// The tasks of a running program, as a tree: under the main task, a task
+// waiting for the task it spawned, which waits to be woken in
+// 'Tasks.waitFor' (named from the program's debug information, -g). The
+// tasks reach their awaits in the pool's own time, so 'tasks' is asked
+// again until both wait. A dump holds it all and is read
+// again ('analyze'); one that is not there is said to be missing.
+sable build tasks.sb -g -o tasks | -
+env SABLE_DIAGNOSTICS=1
+start app $ ./tasks
+wait app ^ready$
+until (?s)waiting for a task.*waiting to be woken|waiting to be woken.*waiting for a task -- sable diag tasks {app.pid} | grep -o main: running|waiting for a task|waiting to be woken|Tasks\.waitFor
+sable diag dump {app.pid} -o state.sabledump | -
+file state.sabledump | grep -o (?m)^sable-dump \d+|^== \S+|^memory\.allocations(?= )
+file state.sabledump | grep -c ^task\t
+sable diag analyze state.sabledump | grep -o main: running|waiting for a task on task|waiting to be woken|Tasks\.waitFor, at await \d+|\d+ task\(s\) alive
+delete state.sabledump
+sable diag analyze state.sabledump | -
+send app "\n"
+end app
+//--- tasks.sb
+module Tasks
+
+import Sable.Concurrency
+
+fn waitFor(_ gate: Oneshot<Int>) async -> Int {
+    return (await gate.receive()) ?? 0
+}
+
+@main
+fn main() async {
+    let gate = Oneshot<Int>()
+    let waiting = Task.spawn {
+        let inner = Task.spawn { await waitFor(gate) }
+        return await inner.value
+    }
+
+    print("ready")
+    _ = Runtime.readLine()
+    _ = gate.send(7)
+    print(await waiting.value)
+}
+//=== a-trace-samples-where-the-program-spends-its-time
+//@ steps
+// A trace with samples finds where a busy program spends its time: the
+// function it spins in is at the top of its thread's stack. The samples are
+// taken by the program's own clock, so the trace is taken again until one
+// has landed there (sample.py runs 'sable diag trace' and reads its
+// speedscope file, every frame named).
+sable build busy.sb -g -o busy | -
+env SABLE_DIAGNOSTICS=1
+start app $ ./busy
+wait app ^ready$
+until ^churn at the top -- $ {python} -I sample.py {sable} {app.pid}
+send app "\n"
+end app
+//--- busy.sb
+module Busy
+
+import Sable.Concurrency
+import Sable.IO
+
+@inline(never)
+fn churn(_ seed: Int) -> Int {
+    var x = seed
+    for i in 0..<10_000 {
+        x = (x &* 6364136223846793005 &+ i) ^ (x >> 7)
+    }
+
+    return x
+}
+
+@main
+fn main() {
+    let stop = Atomic<Bool>(false)
+    let reader = Thread.spawn {
+        _ = Runtime.readLine()
+        stop.store(true)
+    }
+
+    print("ready")
+    Console.flush()
+    var total = 0
+    var round = 0
+    while !stop.load() {
+        total = total ^ churn(round)
+        round += 1
+    }
+
+    reader.join()
+    print(round > 0)
+}
+//--- sample.py
+import json, subprocess, sys
+
+# One trace of a fifth of a second, sampled every millisecond: whether a
+# sample of it has 'churn' at the top of its stack.
+sable, pid = sys.argv[1], sys.argv[2]
+done = subprocess.run([sable, "diag", "trace", pid, "--duration", "0.2", "--sample-every", "1", "-o", "trace.json", "--samples", "samples.json"],
+                      capture_output=True, text=True)
+if done.returncode != 0:
+    sys.exit(done.stderr)
+with open("samples.json", encoding="utf-8") as f:
+    scope = json.load(f)
+frames = [frame["name"] for frame in scope["shared"]["frames"]]
+profile = scope["profiles"][0]
+print("type:", profile["type"])
+tops = [frames[stack[-1]] for stack in profile["samples"] if stack]
+print("churn at the top" if any("churn" in top for top in tops) else f"not yet: {len(tops)} samples")

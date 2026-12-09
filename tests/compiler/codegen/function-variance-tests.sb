@@ -1,0 +1,260 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A function used where a function type it is a subtype of is wanted
+// (docs/03 §3.8, #633): the same closure where only classes differ, and a
+// thunk that converts each argument and the result where a value changes
+// how it is held. Each prints what the converted function gives.
+//=== a-result-and-a-parameter-upcast
+module Test
+open class Animal {
+    let name: String
+    init(name: String) { self.name = name }
+}
+
+final class Dog: Animal {
+    init() { super.init(name: "dog") }
+}
+
+fn takeAnimal(_ a: Animal) -> Dog {
+    print("took \(a.name)")
+    return Dog()
+}
+
+fn use(_ f: (Dog) -> Animal) -> String {
+    return f(Dog()).name
+}
+
+fn pick(_ a: Animal) -> Dog {
+    print("picked the one that converts")
+    return Dog()
+}
+
+fn pick(_ d: Dog) -> Animal {
+    print("picked the one of the type wanted")
+    return d
+}
+
+@main
+fn main() {
+    let k: () -> Dog = { Dog() }
+    let r: () -> Animal = k
+    print(r().name)
+
+    let h: (Animal) -> () = { a in print("handled \(a.name)") }
+    let h2: (Dog) -> () = h
+    h2(Dog())
+
+    print(use(takeAnimal))
+    print(use(pick))
+
+    let nested: (() -> Animal) -> String = { f in f().name }
+    let nested2: (() -> Dog) -> String = nested
+    print(nested2(k))
+}
+
+//=== a-result-is-promoted-to-an-optional-or-a-union
+module Test
+fn three() -> Int {
+    return 3
+}
+
+fn show(_ value: Int | String) -> String {
+    return match value {
+        case let s as String => "string \(s)"
+        case let i => "int \(i)"
+    }
+}
+
+@main
+fn main() {
+    let o: () -> Int? = three
+    print(o() ?? 0)
+
+    let word: () -> String = { "hello" }
+    let maybe: () -> String? = word
+    print(maybe() ?? "none")
+
+    let u: () -> Int | String = three
+    print(show(u()))
+    let w: () -> Int | String = word
+    print(show(w()))
+}
+
+//=== a-parameter-takes-an-optional
+module Test
+@main
+fn main() {
+    let p: (Int?) -> () = { x in print(x ?? -1) }
+    let p2: (Int) -> () = p
+    p2(7)
+
+    let s: (String?) -> Int = { x in (x ?? "").count }
+    let s2: (String) -> Int = s
+    print(s2("four"))
+}
+
+//=== a-result-is-boxed-as-an-existential
+module Test
+protocol Pet {
+    fn greet() -> String
+}
+
+final class Dog: Pet {
+    fn greet() -> String => "woof"
+}
+
+struct Fish: Pet {
+    let name: String
+    fn greet() -> String => "blub from \(name)"
+}
+
+fn byPet(_ greet: @escaping (any Pet) -> String) -> (Fish) -> String {
+    return greet
+}
+
+@main
+fn main() {
+    let k: () -> Dog = { Dog() }
+    let e: () -> any Pet = k
+    print(e().greet())
+
+    let f: () -> Fish = { Fish(name: "nemo") }
+    let g: () -> any Pet = f
+    print(g().greet())
+
+    let speak = byPet({ $0.greet() })
+    print(speak(Fish(name: "dory")))
+}
+
+//=== a-never-result-is-any-result
+module Test
+fn stop() -> Never {
+    fatalError("stopped")
+}
+
+fn pick(_ go: Bool, _ f: () -> Int) -> Int {
+    return go ? f() : 0
+}
+
+@main
+fn main() {
+    let s: () -> Int = stop
+    print(pick(false, s))
+}
+
+//=== effects-change-with-the-result
+module Test
+open class Animal {
+    let name: String
+    init(name: String) { self.name = name }
+}
+
+final class Dog: Animal {
+    init() { super.init(name: "dog") }
+}
+
+union Failure: Error {
+    Bad
+}
+
+fn run(_ f: async () throws -> Animal?) async -> String {
+    do {
+        return try await f()?.name ?? "none"
+    } catch {
+        return "caught"
+    }
+}
+
+@main
+fn main() async {
+    let fine: () throws(Failure) -> Dog = { Dog() }
+    print(await run(fine))
+    let bad: () throws(Failure) -> Dog = { throw Failure.Bad }
+    print(await run(bad))
+    let erased: () throws -> Animal = fine
+    do {
+        print(try erased().name)
+    } catch {
+        print("caught")
+    }
+}
+
+//=== a-generic-function-converts
+module Test
+open class Animal {
+    let name: String
+    init(name: String) { self.name = name }
+}
+
+final class Dog: Animal {
+    init() { super.init(name: "dog") }
+}
+
+fn erase<T>(_ make: @escaping () -> T) -> () -> any Any {
+    return make
+}
+
+fn wrap<T>(_ make: @escaping () -> T) -> () -> T? {
+    return make
+}
+
+@main
+fn main() {
+    let erased = erase({ 42 })
+    if let n = erased() as? Int {
+        print(n)
+    }
+
+    let maybe = wrap({ Dog() })
+    print(maybe()?.name ?? "none")
+
+    let animal: () -> Animal? = wrap({ Dog() })
+    print(animal()?.name ?? "none")
+}
+
+//=== a-thunk-holds-the-function-it-wraps
+module Test
+final class Tracker {
+    let label: String
+    init(_ label: String) { self.label = label }
+    deinit { print("freed \(label)") }
+}
+
+fn make(_ tracker: Tracker) -> () -> Int {
+    return { tracker.label.count }
+}
+
+fn keep(_ f: @escaping () -> Int?) -> () -> Int? {
+    return f
+}
+
+@main
+fn main() {
+    do {
+        let kept = keep(make(Tracker("three")))
+        print(kept() ?? 0)
+        print(kept() ?? 0)
+    }
+    print("after")
+}
+
+//=== a-thunk-converts-a-function-it-is-given
+module Test
+fn describe(_ f: () -> Int?) -> String {
+    return "\(f() ?? -1)"
+}
+
+fn later(_ f: @escaping () -> Int?) -> () -> String {
+    return { "later \(f() ?? -1)" }
+}
+
+@main
+fn main() {
+    let d: (() -> Int) -> String = describe
+    print(d({ 5 }))
+
+    let l: (@escaping () -> Int) -> () -> String? = later
+    let kept = l({ 6 })
+    print(kept() ?? "none")
+}

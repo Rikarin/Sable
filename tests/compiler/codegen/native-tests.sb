@@ -312,3 +312,154 @@ module M
 //@ run: run -O0
 //@ skip: needs a view of standard error: the frames' order (inner before outer) under SABLE_BACKTRACE=1, with addresses
 module M
+//=== a-hello-world-binary-is-small
+//@ steps
+//@ timeout: 1200
+// docs/04 §2.5: an optimised hello world is under 400 KB.
+sable build h.sb -O2 -o h | -
+$ {python} -I -c "import os; size = os.path.getsize('h.exe' if os.path.exists('h.exe') else 'h'); print('under 400 KB' if size < 400 * 1024 else f'{size} bytes')"
+//--- h.sb
+module H
+@main
+fn main() { print("hi") }
+//=== the-runtime-is-compiled-once-and-kept
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// The runtime is compiled once for each set of options that changes it, and
+// kept as an archive in the cache: a second program built the same way
+// links the archive the first one left (written once: stamp.py compares its
+// time), and a build with other options makes and keeps another. A copy of
+// the compiler (copy.py) is used, as the one under test may carry the
+// runtime prebuilt beside it.
+$ {python} -I copy.py {sable} compiler
+$ compiler/sable build kept.sb -O2 -o program | -
+$ compiler/sable cache list | grep -c sable-runtime
+$ {python} -I stamp.py home keep
+delete program
+$ compiler/sable build kept.sb -O2 -o program | -
+$ compiler/sable cache list | grep -c sable-runtime
+$ {python} -I stamp.py home compare
+$ ./program
+$ compiler/sable build kept.sb -O0 -o program | -
+$ compiler/sable cache list | grep -c sable-runtime
+$ ./program
+//--- kept.sb
+module Kept
+
+@main
+fn main() {
+    print("kept")
+}
+//--- copy.py
+import os, shutil, sys
+
+# The compiler, copied alone into a directory of its own.
+source, directory = sys.argv[1], sys.argv[2]
+os.makedirs(directory, exist_ok=True)
+# Named 'sable' whatever the one under test is called.
+name = "sable.exe" if os.name == "nt" else "sable"
+shutil.copy2(source, os.path.join(directory, name))
+print("copied")
+//--- stamp.py
+import json, os, sys
+
+# The runtime's archives in the cache and when each was written: kept, then
+# compared with what is there now.
+home, command = sys.argv[1], sys.argv[2]
+archives = {}
+for top, _, names in os.walk(os.path.join(home, "cache")):
+    for name in names:
+        if name.startswith(("sable_runtime.", "libsable_runtime.")) and name.endswith((".a", ".lib")):
+            path = os.path.join(top, name)
+            archives[path] = os.stat(path).st_mtime_ns
+if command == "keep":
+    with open("stamps.json", "w", encoding="utf-8") as f:
+        json.dump(archives, f)
+    print(f"{len(archives)} runtime archive(s)")
+else:
+    with open("stamps.json", encoding="utf-8") as f:
+        kept = json.load(f)
+    print("the same archive, not written again" if kept == archives else f"changed: {kept} then {archives}")
+//=== a-program-split-into-parts-runs-as-it-did-whole
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//@ env: SABLE_LLVM_PARTS=4
+// The module split into four parts compiled side by side (#742), as a big
+// program's is: functions call one another across parts, a part reads a
+// global and a type's metadata the first part defines, and each inlines its
+// own copy of the retain and release.
+module Parts
+
+protocol Shape {
+    fn area() -> Int
+}
+
+final class Square: Shape {
+    let side: Int
+    init(_ side: Int) {
+        self.side = side
+    }
+
+    fn area() -> Int => side * side
+
+    deinit {
+        print("square \(side) gone")
+    }
+}
+
+struct Strip: Shape {
+    let width: Int
+    let height: Int
+    fn area() -> Int => width * height
+}
+
+let names: String[>..] = ["one", "two", "three"]
+var calls = 0
+
+@inline(never)
+fn total(_ shapes: (any Shape)[>..]) -> Int {
+    calls += 1
+    var sum = 0
+    for shape in shapes {
+        sum += shape.area()
+    }
+
+    return sum
+}
+
+@inline(never)
+fn apply(_ values: Int[>..], _ body: (Int) -> Int) -> Int[>..] {
+    calls += 1
+    var made: Int[>..] = []
+    for value in values {
+        made.append(body(value))
+    }
+
+    return made
+}
+
+@inline(never)
+fn describe<T>(_ value: T) -> String {
+    calls += 1
+    return "\(value)"
+}
+
+fn main() {
+    let shapes: (any Shape)[>..] = [Square(3), Strip(width: 2, height: 5), Square(4)]
+    print(total(shapes))
+    let offset = names.count
+    print(apply([1, 2, 3]) { $0 * 10 + offset })
+    print(describe(names[1]) + " " + describe(4.5))
+    print(calls)
+}
+//=== a-big-programs-module-is-compiled-in-parts
+//@ requires: os:windows|macos
+//@ source: a-program-split-into-parts-runs-as-it-did-whole
+//@ env: SABLE_LLVM_PARTS=4
+//@ run: -v build -O2
+//@ stderr: grep -o -x ir program\.3\.ll
+// Each part is a clang of its own (#742), run side by side, and the link
+// takes them all: the fourth part's compile shows that there are four, in
+// whatever order they start. Where the link optimises the whole program (lld on
+// Windows, Apple's linker): Linux's may have no lld.

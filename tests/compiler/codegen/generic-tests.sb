@@ -666,6 +666,56 @@ fn main() {
     print("--")
     aGenericsParametersComeFromTheContext()
 }
+//=== polymorphic-recursion-sees-the-types-it-builds
+// Polymorphic recursion (#650): the copy that would ask for an endless
+// series of copies calls the function compiled once, given the metadata of
+// the type it builds, made at run time, so 'type(of:)' says that type; a
+// parameter that holds the type parameter ('T[]') and a generic type's
+// method one level deeper are compiled once too. [[[Int]]], 1, 3, then a
+// tuple's and a class's.
+module Test
+fn nest<T>(_ value: T, _ depth: Int) -> String {
+    if depth == 0 { return "\(type(of: value))" }
+    return nest([value], depth - 1)
+}
+
+fn spread<T>(_ xs: T[], _ n: Int) -> Int {
+    if n == 0 { return xs.count }
+    return spread([xs], n - 1)
+}
+
+struct Nest<T> {
+    let inner: T
+    fn depth(_ n: Int) -> Int {
+        if n == 0 { return 0 }
+        let next = Nest<Nest<T>> { inner: Nest<T> { inner: inner } }
+        return 1 + next.depth(n - 1)
+    }
+}
+
+final class Node {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+fn pairs<T>(_ value: T, _ depth: Int) -> String {
+    if depth == 0 { return "\(type(of: value))" }
+    return pairs((value, depth), depth - 1)
+}
+
+fn held<T>(_ value: T, _ depth: Int) -> Int {
+    if depth == 0 { return 0 }
+    return 1 + held([value, value], depth - 1)
+}
+
+@main
+fn main() {
+    print(nest(1, 3))
+    print(spread([1, 2], 3))
+    print(Nest<Int> { inner: 1 }.depth(3))
+    print(pairs("a", 2))
+    print(held(Node(4), 3))
+}
 //=== mixed-operators-defaults-and-a-closure-over-a-generic-object
 module Test
 protocol Scalable: AdditiveArithmetic {
@@ -767,26 +817,6 @@ fn main() {
     aDefaultNamesTheGenericParametersItsCallGives()
     print("--")
     aClosureCapturesAGenericObjectOverAnAssociatedType()
-}
-//=== explicit-type-arguments-bind-a-functions-type-parameters-unspecialised
-//@ env: SABLE_GENERICS=unspecialised
-module Test
-protocol Named { fn name() -> String }
-struct A: Named { fn name() -> String { return "A" } }
-fn width<T>() -> Int { return MemoryLayout<T>.size }
-fn named<T>() -> String { return "\(T.self)" }
-fn twice<T: Numeric>(_ value: T) -> T { return value + value }
-fn nameOf<T: Named>(_ value: T) -> String { return value.name() }
-struct Sizes {
-    static fn of<T>() -> Int { return MemoryLayout<T>.size }
-    fn pair<T, U>(_ u: U) -> String { return "\(T.self) \(U.self)" }
-}
-@main
-fn main() {
-    print("\(width<Int>()) \(width<U8>()) \(named<String>())")
-    print("\(Sizes.of<I32>()) \(twice<F64>(7)) \(named<Int>())")
-    print("\(Sizes.of<U16>()) \(Sizes.of<Int>()) \(Sizes().pair<Int, String>("x"))")
-    print(nameOf<A>(A()))
 }
 //=== a-polymorphic-function-is-compiled-once
 // '@polymorphic' compiles a generic function once: each value of a type
@@ -923,3 +953,125 @@ fn main() {
 //@ source: a-polymorphic-function-is-compiled-once
 //@ run: dump sil
 //@ view: grep ^sil @Test\.(describe|larger)\$
+//=== a-protocols-static-member-or-initialiser-through-a-type-parameter-is-a-value
+// #717: the conforming type's own, specialised and compiled once (an
+// opened call), of the type wanted where it converts.
+module Test
+protocol Maker {
+    static fn make() -> Self
+    static fn make(times n: Int, _ suffix: String) -> Self
+    static fn parse(_ text: String) throws -> Self
+    init(seed: Int)
+    fn name() -> String
+}
+
+extension Maker {
+    static fn twice() -> String => make().name() + make().name()
+}
+
+struct Refused: Error {}
+
+struct Thing: Maker {
+    var text: String
+    static fn make() -> Thing => Thing { text: "thing" }
+    static fn make(times n: Int, _ suffix: String) -> Thing => Thing { text: "thing\(n)\(suffix)" }
+    static fn parse(_ text: String) throws -> Thing {
+        if text.isEmpty {
+            throw Refused()
+        }
+
+        return Thing { text: text }
+    }
+
+    init(text: String) {
+        self.text = text
+    }
+
+    init(seed: Int) {
+        text = "seed\(seed)"
+    }
+
+    fn name() -> String => text
+}
+
+final class Holder<U>: Maker {
+    var items: U[>..] = []
+    var label: String
+    init(label: String) {
+        self.label = label
+    }
+
+    static fn make() -> Holder<U> => Holder<U>(label: "holder of \(U.self)")
+    static fn make(times n: Int, _ suffix: String) -> Holder<U> => Holder<U>(label: "holder\(n)\(suffix)")
+    static fn parse(_ text: String) throws -> Holder<U> => Holder<U>(label: text)
+    init(seed: Int) {
+        label = "holder seed\(seed)"
+    }
+
+    fn name() -> String => label
+}
+
+fn build<T: Maker>(_ type: T.Type) -> String {
+    let made: () -> T = T.make
+    let many: (Int, String) -> T = T.make
+    let parsed: (String) throws -> T = T.parse
+    let seeded: (Int) -> T = T.init
+    let twice: () -> String = T.twice
+    var failed = "no error"
+    do {
+        _ = try parsed("")
+    } catch {
+        failed = "refused"
+    }
+
+    return "\(made().name()) \(many(2, "!").name()) \((try? parsed("parsed"))?.name() ?? "none") \(failed) \(seeded(7).name()) \(twice())"
+}
+
+fn named<T: Maker>(_ type: T.Type) -> String {
+    let made: () -> any Maker = T.make
+    let seeded: (Int) -> any Maker = T.init
+    return made().name() + " " + seeded(3).name()
+}
+
+@main
+fn main() {
+    print(build(Thing.self))
+    print(build(Holder<Int>.self))
+    print(named(Thing.self))
+    let types: [String: Type] = ["thing": Thing.self, "holder": Holder<String>.self]
+    for key in ["thing", "holder"] {
+        print(build(types[key]!))
+        print(named(types[key]!))
+    }
+}
+//=== explicit-type-arguments-in-code-compiled-once
+// #565: 'name<T>()' and 'zeroOf<T>()' where T is a Type opened when the
+// program runs, so the function that names them is compiled once, and
+// in a '@polymorphic' function, where N stands for 'any Named'.
+module Test
+protocol Zero { static fn zero() -> Self }
+extension Int: Zero { static fn zero() -> Int { return 0 } }
+extension F64: Zero { static fn zero() -> F64 { return 0.5 } }
+protocol Named { fn name() -> String }
+struct A: Named { fn name() -> String { return "A" } }
+
+fn name<T>() -> String { return "\(T.self)" }
+fn zeroOf<T: Zero>() -> T { return T.zero() }
+
+fn shown<T: Zero>(_ type: T.Type) -> String {
+    return "\(name<T>()) \(zeroOf<T>())"
+}
+
+@polymorphic
+fn labelled<N: Named>(_ n: N) -> String {
+    return "\(name<N>()):\(n.name())"
+}
+
+fn main() {
+    let types: Type[>..] = [Int.self, F64.self]
+    for t in types {
+        print(shown(t))
+    }
+    print(labelled(A()))
+    print("\(name<Int>()) \(zeroOf<F64>())")
+}

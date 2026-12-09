@@ -4,9 +4,9 @@ module Main
 // of 'sable test' around a package's harness: a workspace's members tested
 // one after another and what each came to (Run, StartingMember,
 // FinishedMembers), the harness kept in 'target/harness/<member>/' with the
-// key of what it was built from (Build, ResultCache), '--vectorize-report',
-// a harness run on a simulator or device (ExecuteOnDevice), and where what
-// is said besides the tests' results goes (Said).
+// key of what it was built from (Build, ResultCache), a harness run on a
+// simulator or device (ExecuteOnDevice), and where what is said besides
+// the tests' results goes (Said).
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -41,9 +41,9 @@ extension TestCommand {
         do {
             let workspace = try PackageCommand.loadWorkspace()
             members = try PackageBuilder.selected(workspace, options.packageName)
-            if members.count > 1 && (options.output != none || options.vectorizeReport) {
+            if members.count > 1 && options.output != none {
                 let names = workspace.members.map { $0.name }.joined(separator: ", ")
-                throw PackageError("this is a workspace of several packages (\(names)): say which with -p <package>, or run it in the member's directory")
+                throw PackageError("this is a workspace of several packages (\(names)): say which with -p <member>, or run it in the member's directory")
             }
 
             found = workspace
@@ -87,19 +87,20 @@ extension TestCommand {
 
     /// Builds and runs one member's harness; the exit code, or none for a
     /// member with nothing to test when 'passOverEmpty'. Its generator
-    /// snapshots run first; a package of generators alone has nothing else
-    /// to test. HarnessCommand.Run(Options, LocalPackage).
+    /// snapshots run first (those 'options' names); a package of generators
+    /// alone has nothing else to test, nor one whose harness 'options' does
+    /// not ask for. HarnessCommand.Run(Options, LocalPackage).
     static fn runMember(_ options: TestOptions, _ workspace: Workspace, _ member: LocalPackage, passOverEmpty: Bool) -> Int? {
-        let snapshots = GeneratorSnapshots.run(member.name, member.directory, options.bless)
+        let snapshots = GeneratorSnapshots.run(member.name, member.directory, options.bless, only: options.generatorCases, library: {
+            TestCommand.libraryOf(workspace, member)
+        })
+        if !options.harness {
+            return (snapshots?.failed ?? 0) == 0 ? 0 : 1
+        }
+
         let hasFiles = TestCommand.hasFilesToTest(member)
         if let outcome = snapshots, !hasFiles {
             return outcome.failed == 0 ? 0 : 1
-        }
-
-        if options.target != none {
-            var errors = StandardError()
-            errors.write("sable: --target builds the harness of the files or directories named, not yet of a package\(Platform.newline)")
-            return 1
         }
 
         if passOverEmpty && !hasFiles {
@@ -118,6 +119,26 @@ extension TestCommand {
         }
 
         return code
+    }
+
+    /// The member's library and its dependencies', with what their
+    /// generators write, which its generator snapshot cases are compiled
+    /// with; none for a member without one, or whose packages cannot be
+    /// resolved or generated (the harness reports why).
+    static fn libraryOf(_ workspace: Workspace, _ member: LocalPackage) -> SourceFile[>..] {
+        var request = BuildRequest()
+        request.packageName = member.name
+        do {
+            let graph = try PackageBuilder.resolve(workspace, request)
+            let generated = PackageGenerators.run(graph, member.name, optimise: false)
+            if !generated.errors.isEmpty {
+                return []
+            }
+
+            return try PackageBuilder.program(graph, member.name, none, generated)
+        } catch {
+            return []
+        }
     }
 
     /// A line for each member, what its tests came to, then the reports
@@ -217,12 +238,17 @@ extension TestCommand {
     /// information, which names the executable's own path, a vectorisation
     /// report, or coverage, whose counters are the build's). HarnessCommand.Build.
     static fn keptHarness(_ options: TestOptions, _ trees: SourceFile[>..], _ cache: String?) -> (path: String, key: String)? {
-        guard let directory = cache, !options.debug, !options.vectorizeReport, !options.coverage else {
+        guard let directory = cache, !options.debug, !options.coverage else {
             return none
         }
 
         let exclusivity = options.exclusivity == none ? "" : options.exclusivity! ? "True" : "False"
-        let settings = "test|Test|doc=\(options.docExamples ? "True" : "False")|opt=\(options.optimise ? "True" : "False")|exclusivity=\(exclusivity)|link=|"
+        var target = ""
+        if let on = options.target {
+            target = "|target=\(on.triple)|min-os=\(on.minimumOs == none ? "" : OsVersions.display(on.minimumOs!))"
+        }
+
+        let settings = "test|Test|doc=\(options.docExamples ? "True" : "False")|opt=\(options.optimise ? "True" : "False")|exclusivity=\(exclusivity)|link=|\(target)"
         return (path: Path.join(directory, "test"), key: ResultCache.key(trees, settings))
     }
 
@@ -235,6 +261,7 @@ extension TestCommand {
 
         do {
             try File.copy(from: harness.path, to: executable, overwrite: true)
+            HarnessPrograms.copyDebugInfo(harness.path, executable)
         } catch {
             return false
         }
@@ -256,6 +283,7 @@ extension TestCommand {
         do {
             try Directory.create(Path.directory(harness.path), recursive: true)
             try File.copy(from: executable, to: harness.path, overwrite: true)
+            HarnessPrograms.copyDebugInfo(executable, harness.path)
         } catch {
             return
         }
@@ -263,30 +291,13 @@ extension TestCommand {
         ResultCache.write(harness.path + ".json", harness.key, [], warnings)
     }
 
-    /// What LLVM's loop vectoriser made of the harness's loops, the
-    /// library's among them, as 'sable build --vectorize-report' says it;
-    /// nothing run. HarnessCommand.Build.
-    static fn vectorizeReport(_ llvmIr: String, _ given: NativeOptions) -> Int {
-        var native = given
-        native.debugInfo = false
-        let remarks = NativeBuild.remarks(llvmIr, native, VectorizationReport.flags)
-        if !remarks.succeeded {
-            var errors = StandardError()
-            errors.write("internal error: the native build failed:\(Platform.newline)")
-            errors.write(remarks.output)
-            return 1
-        }
-
-        Lines.write(VectorizationReport.format(VectorizationReport.parse(remarks.output)))
-        return 0
-    }
-
     /// Runs the harness on the simulator or device found for the target,
     /// its output this command's. An iOS app and a WebAssembly module start
     /// no other program, so their tests run in the one process
     /// ('--in-process'); Android's harness starts itself again for each.
+    /// A browser's is given the page's imports the modules 'imports' name.
     /// HarnessCommand.ExecuteOnDevice.
-    static fn executeOnDevice(_ target: NativeTarget, _ executable: String, _ arguments: String[>..]) -> Int {
+    static fn executeOnDevice(_ target: NativeTarget, _ executable: String, _ arguments: String[>..], imports: String[>..] = []) -> Int {
         let platform = target.platform
         let oneProcess = platform == .IOS || platform == .Wasi || platform == .Browser
         var passed = arguments
@@ -294,7 +305,7 @@ extension TestCommand {
             passed.append("--in-process")
         }
 
-        let (outcome, error) = DeviceRun.run(target, executable, passed, [], capture: false)
+        let (outcome, error) = DeviceRun.run(target, executable, passed, [], capture: false, imports: imports)
         guard let ran = outcome else {
             var errors = StandardError()
             errors.write("sable: \(error ?? "")\(Platform.newline)")

@@ -93,6 +93,7 @@ let x = 42                 // immutable, type inferred as Int
 let y: F64 = 3.14          // explicit type
 var count = 0              // mutable
 var total: I64             // declared, must be assigned before use
+let limit: Int             // declared, assigned exactly once before use
 
 let (a, b) = pair          // tuple destructuring
 let { name, age } = person // record destructuring by field name
@@ -104,6 +105,25 @@ const Pi: F64 = 3.14159265358979  // compile-time constant, inlined
 
 Definite-assignment analysis is enforced: reading `total` before assignment is
 an error, not a zero.
+
+A `let` declared with a type and no value is given its value later, by a plain
+`=` in the body that declares it, exactly once on every path before it is
+read:
+
+```sable
+let limit: Int
+if strict {
+    limit = 10
+} else {
+    limit = 100
+}
+```
+
+Reading it on a path that has not assigned it is an error (S6008), and so is
+assigning it where some path may already have (S3010): twice on one path, or
+in a loop that may run the assignment again. A `let` declared inside a loop is
+a new one each turn. A closure or local function cannot assign it, and a
+compound assignment (`+=`) is refused, as for any `let`.
 
 Module-level `let`s and `var`s, and types' static stored properties, are given
 their initial values once, on one thread, before `main` begins (and before a
@@ -172,6 +192,13 @@ any P.Type          // a type that conforms to P
 P & Q               // protocol composition
 Foo<T, U>           // generic instantiation
 ```
+
+A tuple's labels name its elements and change nothing else: a tuple converts
+to one of the same element types, in the same order, with labels added or
+taken away, so `let p: (from: Int, to: Int) = (1, 3)` holds, `(Int, Int)` takes
+`p` back, and `p == (1, 3)` compares them. Labels never reorder: where both
+tuples name an element, the names must be the same, so `(a: 1, b: 2)` is no
+`(b: Int, a: Int)`. The same holds of tuples within tuples.
 
 ### Type aliases
 
@@ -522,8 +549,9 @@ is a worse match than no label: `find(x)` is `find(_ x: Int)` rather than
 `find(x: Int)`.
 
 Two overloads that differ only in whether a closure they take is async are
-told apart by the closure: one that awaits is passed to the async one,
-`await measure { await work() }`, and any other to the one that is not.
+told apart by the closure: one that awaits or says `async` is passed to the
+async one, `await measure { await work() }`, and any other to the one that is
+not.
 
 ---
 
@@ -836,18 +864,28 @@ starting from 1. The type is the integer the base list names, or `Int`.
 Outside `@flags` no two cases share a value (S3142).
 
 - `Status.Closed as U8` is the integer a case is; `9 as Status` is the case
-  an integer is, and traps when no case is it.
+  an integer is, and traps when no case is it; `n as? Status` is that case,
+  or `none` when no case is it. Of a `@flags` enum, `n as? Permissions` is
+  the set, or `none` when a bit of `n` is no case's.
 - `"\(direction)"` is the case's name, `East`.
 - A `@flags` enum's value is any set of its cases: `[.Read, .Write]` is the
   two together, `[]` none of them; `|`, `&`, `^` and `~` combine values,
   `==` compares them, and `p.contains(.Write)` is true when every flag of the
   argument is set. Interpolated, a value is the name of the case it is
-  exactly, or else its integer. A `match` on one needs a `default`.
+  exactly, or else the names of the cases it is made of, least value first,
+  between ", " (`Read, Write`), with the integer its other bits are last
+  (`Read, 8`), or its integer when it has no case's bits. A `match` on one
+  needs a `default`.
 - `@derive(Equatable, Hashable, Comparable, Debug)` on an enum compares cases,
   orders them as they are declared, and describes one as `Direction.East`.
   A `@flags` enum derives `Equatable`, `Hashable` and `Debug` by the
   integer its value is, described as the case it is exactly,
   `Permissions.Read`, or else as `Permissions(3)`; it is never ordered.
+- `@derive(CaseIterable)` lists an enum's cases: `Direction.cases()` is every
+  case, in declaration order, a `@flags` enum's too. `@derive(Parsable)` reads
+  a case back from its name, `try Direction.parse("East")`, and a `@flags`
+  value from what interpolation writes of it, `"Read, Write"` or `"Read, 8"`
+  (a piece may be a number), throwing `ParseError` for anything else.
 
 `enum` is a distinct declaration from `union` deliberately: an enum is a named
 integer, a union is a tagged sum. Conflating them (as Rust and Swift do) makes
@@ -1021,6 +1059,16 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   same-type (`where S.Element == T`), `Sized`, `Copyable`, `Sendable`.
 - A method's `where Self: P` is asked of each call of it, and known in its
   body: `fn resolve<T>(_: T.Type) -> T where Self: Provides<T>`.
+- **Explicit type arguments** name a generic function's or method's type
+  parameters at a call, as they do a generic type's: `name<Int>()`,
+  `zeroOf<F64>()`, `Sizes().pair<String, Int>(1)`, `"12".parse<Int>()`. All of
+  them are given, in order (S3000 counts them; a function that is not generic
+  takes none, S3001), and each is checked against its constraints like an
+  inferred one (S3007). The arguments must then agree with them: a `T.Type`
+  argument given as well is of that `T`. Where an argument or the result's
+  context already says what `T` is, none are written; the library names a
+  type at a call by a metatype parameter (docs/06 §6.4, "Naming a type at a
+  call").
 - Variance: generic types are invariant. Protocol existentials are covariant in
   their associated types only when declared `out`:
 
@@ -1234,7 +1282,27 @@ calls `f`, and stores where it read.
 
 `_ = f()` drops what `f` gives: the value is made and destroyed, and the
 expression gives nothing. It is how the result of a function that is not
-`@discardable` is left unused on purpose. `_` is no expression anywhere else.
+`@discardable` is left unused on purpose.
+
+A tuple of places on the left of `=` takes the right side apart, as Swift's
+does: `(a, b) = f()` gives `a` the first element and `b` the second.
+
+```sable
+(a, b) = (b, a)                 // swaps
+(p.x, xs[i]) = pair()           // any place an assignment could write
+((a, b), _) = nested()          // nested; '_' drops its element
+```
+
+Each element is a place a plain `=` could write, a `_`, or a tuple of them
+(written with parentheses, or not). The right side is evaluated whole first,
+then each place is given its element, left to right, as by an assignment of
+its own: an element is converted to its place's type, and what the places
+are typed tells a tuple written out what its literals are (`(small, _) = (1,
+2)` with `small: U8`). The right side must be a tuple of the same shape
+(S3004), and only `=` takes a tuple apart (S3010). An element that is not
+such a place is named (S3010). A `let` declared with no value may be one of
+the places, and the rule of §3 holds: each place counts as its assignment.
+`_` is no expression anywhere else.
 
 Custom operators are **not** supported. Precedence is fixed by the grammar.
 
@@ -1419,6 +1487,22 @@ is written with a space: `a & -b`.
 Any keyword may be used as a member name after `.`, because the name is
 resolved against the receiver's members rather than against the grammar:
 `super.init()`, `Type.self`, `File.open(p)`, `x.default`.
+
+### Functions named by their labels
+
+A function, method or initialiser named alone is a value where its type
+says which overload is meant (`let h: (Int) -> Thing = Thing.init`), or
+where it has only one. Its argument labels, each with its `:` and nothing
+after, name the overload without a type: `Thing.init(seed:)`,
+`move(from:to:)`, `join(_:with:)` (`_:` for a parameter with no label),
+`point.moved(by:)`. Every parameter is written, defaulted or not. No
+overload of those labels is S3007; a name that is no function's is S3020.
+
+```sable
+let make = Thing.init(seed:)             // (Int) -> Thing, of several inits
+let scale = shape.scaled(by:)            // the method, bound to shape
+print(join(_:with:)("a", "b"))
+```
 
 ### Key paths
 
@@ -1673,6 +1757,29 @@ closure?()
 value!                    // force-unwrap; traps on None
 ```
 
+A `.` or a `[...]` after a link of a chain goes on the chain: `c?.items[0]`
+indexes the array `c` holds, when it holds one, as `c?.items.count` counts
+it, and `xs?[0].count` and `grid?[0][1]` go on from the element. A link
+that is optional of its own, a field of type `T?` or a dictionary's
+element, is reached through with `?` again: `c?.next?.items[0]`,
+`c?.table["k"]?.count`.
+
+A chain is a place too. `c?.count = 1`, `c?.count += 1`, `box?.point.x -= 2`
+and `xs?[i] *= 3` (any assignment operator) store when the chain has a value
+and do nothing when it has none: the right side, the indices on the way and,
+for a compound operator, the read of the place are evaluated only when it
+has. An object reached is written where it is; a value is written in the
+optional's payload, so an optional struct variable keeps the change (it must
+be a `var`). Used as a value, the assignment is what was stored, wrapped:
+none when nothing was.
+
+```sable
+weak var owner: Counter?
+owner?.count += 1          // nothing when the owner is gone
+var p: Point? = Point { x: 1, y: 2 }
+p?.x *= 10                 // p is Point { x: 10, y: 2 }
+```
+
 ### Casts and tests
 
 ```sable
@@ -1697,6 +1804,16 @@ name, a built-in one's too: `grid[.All]` is the subscript of a union with an
 `All`, not one of an Int. Of two members of extensions of one type that fit
 alike, the one whose extension says what a type parameter is (`where T == F32`)
 is chosen over one that says what it conforms to (`where T: Numeric`).
+
+Where an optional is wanted, a leading dot names a member of the type it
+wraps, as where that type is wanted: `let m: Mode? = .All`. Optional's own
+cases, `.Some(x)` and `.None`, are meant only when the wrapped type has no
+member of that name. Cases are capitalised, so a union of one's own with a
+`None` is common, and `let m: Mode? = .None` is its `None`, not an absent
+value; `none` is always the absent one, and a value is wrapped where an
+optional is wanted without `.Some`. (Swift, whose cases are lowercase, picks
+Optional's `.none` there and warns.) `.some` and `.none` are no members of an
+optional: S2002 says to write `.Some` and `.None`.
 
 Of an optional, `is`, `as?`, `as!` and the patterns `is T` and `let x as T` ask
 of the value it holds: `none` is no `T`, and `as!` of it traps.
@@ -1890,6 +2007,12 @@ withLock(mutex) {
 // 'rethrows': a closure's type says what it throws.
 let parse = { (s: String) throws(ParseError) -> Int in try Int.parse(s) }
 let check = (s: String) throws(ParseError) => try validate(s)
+
+// A closure is async where the context wants an async function, or where it
+// says 'async' before 'throws', as a function type does: then it is async
+// even if it never awaits, and converts to no function type that is not.
+let next  = { (x: Int) async throws(E) -> Int in try await step(x) }
+let ready = () async => true
 
 // After the first trailing closure, more, each with its parameter's label,
 // starting on the line the one before ends on
@@ -2363,6 +2486,7 @@ left out when its value is an `#embed`, as for any literal.
 | `@reflectable(callable)` | type | Conforms it to `Callable` too: its public initialisers, methods and operators are called with boxed arguments, and it is listed among the types that conform to a protocol (docs/06 §6.3). Not for a move-only type (S3080) |
 | `@immutable` | class | Deeply immutable; implies `Sendable` |
 | `@immortal` | static let | Skip refcounting |
+| `@sideways` | stored property of a class | A single strong reference of the class's own kind that points across, not back up (a YAML alias's node): S3460 does not take it for a way back up beside the class's children |
 | `@flags` | enum | Bitset semantics |
 | `@escaping` | type of a param of function type, or of a function type's parameter | Closure may outlive the call (§17): part of the function type. Written on the type, `f: @escaping () -> Int`; before the parameter it is S1014 |
 | `@autoclosure` | type of a param of type `() -> T` | The argument, written as a `T`, is the body of a closure the callee calls when it wants the value (§5, S3515) |
@@ -2639,4 +2763,14 @@ public fn add(_ a: Int, _ b: Int) throws(MathError) -> Int { }
 
 Doc comments are Markdown. `sable doc` emits HTML and a JSON symbol graph.
 Fenced `sable` blocks inside doc comments are extracted, compiled and executed
-as tests.
+as tests. The info string after `sable` may say what an example needs, as a
+test's `@test` does: `os(macos, linux)` compiles it only for those systems and
+`!os(windows)` for every other, the test being skipped elsewhere; `skip(if:
+condition, "why")` (or `skip: "why"`) skips it where the condition holds when
+the tests are listed. `ignore` makes the block no example at all.
+
+```sable
+/// ```sable skip(if: TimeZone.identifiers().isEmpty, "there is no time zone database")
+/// assert(try! TimeZone.find("Asia/Kolkata").id == "Asia/Kolkata")
+/// ```
+```

@@ -1,0 +1,99 @@
+module Compiler.Symbols
+
+// The runtime's C source, carried inside the compiler (NativeBuild compiles
+// it into every program), and the functions it gives the library: a
+// '@builtin' no table of SilBuiltins has is a call to the runtime's
+// 'sable_<name>' when the runtime defines one (#751), so that a runtime call
+// added after the release that builds compiler/ is not refused by it.
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Text
+
+public struct RuntimeSource {
+    /// Each file of 'runtime/' that is C, by its name: what the compiler
+    /// carries, which LibrarySource reads from a checkout instead under
+    /// SABLE_LIBRARY_SOURCE.
+    public static let embedded: (path: String, text: String)[>..] = #embed(directory: "../../../runtime", matching: "*.c")
+
+    /// The C files, from where LibrarySource says.
+    public static var files: (path: String, text: String)[>..] => LibrarySource.files(RuntimeSource.embedded, "runtime", matching: "*.c")
+
+    static let defined: OnceCell<Set<String>> = OnceCell()
+
+    /// Whether the runtime defines a function of this name that a program
+    /// can call: one not 'static', its name at the start of a line's
+    /// declarator ('int64_t sable_file_lock(int64_t file, …) {').
+    public static fn defines(_ symbol: String) -> Bool {
+        return RuntimeSource.defined.getOrInit({ RuntimeSource.functions(RuntimeSource.files) }).contains(symbol)
+    }
+
+    /// The names of the 'sable_' functions the files declare at their top
+    /// level, not 'static'.
+    public static fn functions(_ files: (path: String, text: String)[>..]) -> Set<String> {
+        var found = Set<String>()
+        for file in files {
+            for line in file.text.split("\n", maxSplits: Int.max, omittingEmpty: true) {
+                if let name = RuntimeSource.declared(String(line)) {
+                    _ = found.insert(name)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The function a line declares at the top level, when it is a
+    /// 'sable_' one that is not 'static': 'bool sable_x(int64_t a) {' is
+    /// 'sable_x'.
+    static fn declared(_ line: String) -> String? {
+        let chars = line.toArray()
+        if chars.isEmpty || !(chars[0].isLetter || chars[0] == '_') {
+            return none
+        }
+
+        for word in ["static ", "typedef ", "extern ", "return ", "else ", "case "] {
+            if line.hasPrefix(word) {
+                return none
+            }
+        }
+
+        let wanted: Char[>..] = ['s', 'a', 'b', 'l', 'e', '_']
+        var i = 1
+        while i + wanted.count < chars.count {
+            let c = chars[i]
+            if c == '(' || c == '=' || c == ';' || c == '"' {
+                return none
+            }
+
+            var matches = chars[i - 1] == ' ' || chars[i - 1] == '*'
+            var k = 0
+            while matches && k < wanted.count {
+                matches = chars[i + k] == wanted[k]
+                k += 1
+            }
+
+            if matches {
+                var end = i + wanted.count
+                while end < chars.count && (chars[end].isLetter || chars[end].isDigit || chars[end] == '_') {
+                    end += 1
+                }
+
+                if end < chars.count && chars[end] == '(' {
+                    let name = TextBuilder()
+                    for at in i..<end {
+                        name.append(chars[at])
+                    }
+
+                    return name.build()
+                }
+
+                return none
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+}

@@ -1,0 +1,117 @@
+module Main
+
+// The units' clangs of a build compiled separately (#703): each unit's IR
+// handed to clang as soon as it is emitted, so that clang runs while the
+// next unit is lowered, rather than after all of them.
+
+import Compiler.CodeGen
+import Sable.Concurrency
+import Sable.Time
+
+/// What compiling one unit came to, and how long it took on its thread.
+struct UnitCompiled {
+    let result: NativeBuildResult
+    let nanoseconds: Int
+}
+
+/// The clangs of a build's units, each started as its unit is handed over,
+/// on a thread of its own, at most '-j' at once (one a core by default): a
+/// unit handed over while that many run waits for one to end. What each
+/// gave is kept in the order the units were handed over, so that what the
+/// build says, and what it links, does not depend on which ended first.
+///
+/// Work that waits for a task (a library unit's archive: NativeBuild.run's
+/// 'in:' runs its archiver in one) is done on the calling thread where
+/// there is no pool of workers (`SABLE_WORKERS=0`): the main thread runs
+/// every task then, and a thread that waited for one while the main thread
+/// waits for it would wait for ever.
+final class ClangPool {
+    let slots: Semaphore
+    let pooled: Bool
+    let timings: BuildTimings?
+
+    // The build's progress line, where one is drawn: told of each clang
+    // begun and ended.
+    let progress: BuildProgress?
+    var units: (name: String, library: Bool, handle: JoinHandle<UnitCompiled, Never>?, done: UnitCompiled?)[>..] = []
+
+    init(_ timings: BuildTimings?, _ progress: BuildProgress? = none) {
+        // What clang's flags ask of the compiler is found once, here,
+        // before any thread asks.
+        _ = NativeBuild.compilerPath
+        _ = NativeBuild.compilerVersion
+        let jobs = GlobalOptions.current.jobs ?? Thread.availableParallelism
+        slots = Semaphore(permits: jobs.max(other: 1))
+        pooled = WorkerPool.count > 0
+        self.timings = timings
+        self.progress = progress
+    }
+
+    /// Starts 'work', the unit's clang, once fewer than '-j' run; on this
+    /// thread when it 'waitsForTasks' and there is no pool. How long this
+    /// thread waited for a clang to end is 'clang (units, waited for)'.
+    fn start(_ name: String, library: Bool, waitsForTasks: Bool = false, _ work: @Sendable () -> NativeBuildResult) {
+        let waiting = BuildTimings.start(timings)
+        slots.acquire()
+        BuildTimings.end(timings, "clang (units, waited for)", waiting)
+        let free = slots
+        let progress = self.progress
+        progress?.clangStarted()
+        if waitsForTasks && !pooled {
+            let started = MonotonicClock().now()
+            let result = work()
+            free.release()
+            progress?.clangEnded()
+            units.append((name: name, library: library, handle: none, done: UnitCompiled(result: result, nanoseconds: MonotonicClock().now().durationSince(started).totalNanoseconds)))
+            return
+        }
+
+        let handle = Thread.spawn(name: "clang") {
+            let started = MonotonicClock().now()
+            let result = work()
+            free.release()
+            progress?.clangEnded()
+            return UnitCompiled(result: result, nanoseconds: MonotonicClock().now().durationSince(started).totalNanoseconds)
+        }
+
+        units.append((name: name, library: library, handle: handle, done: none))
+    }
+
+    /// Waits for every unit's clang: the first library unit, in the order
+    /// they were handed over, that failed, else the first other one, and
+    /// what it said. The time each took on its thread is summed under
+    /// 'clang (units, summed)', with no processor time: this process's is
+    /// counted in the phases the clangs ran beside.
+    fn finish() -> (String, String)? {
+        let waiting = BuildTimings.start(timings)
+        let started = units
+        units = []
+        var results: NativeBuildResult[>..] = []
+        var summed = 0
+        for unit in started {
+            let done = unit.done ?? unit.handle!.join()
+            results.append(done.result)
+            summed += done.nanoseconds
+        }
+
+        BuildTimings.end(timings, "clang (units, waited for)", waiting)
+        if let owner = timings, !started.isEmpty {
+            owner.add("clang (units, summed)", nanoseconds: summed)
+        }
+
+        var failed: (String, String)? = none
+        for i in 0..<started.count {
+            if !results[i].succeeded {
+                if started[i].library {
+                    return (started[i].name, results[i].output)
+                }
+
+                if failed == none {
+                    failed = (started[i].name, results[i].output)
+                }
+            }
+        }
+
+        return failed
+    }
+}

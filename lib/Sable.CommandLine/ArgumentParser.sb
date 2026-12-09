@@ -32,6 +32,10 @@ public struct ArgumentParser {
     /// What it does, in a sentence, for its help.
     public let about: String
     var versionText: String?
+    var versionShort: Char?
+    var writtenHelp: String?
+    var passedName: String?
+    var keptName: String?
     var readsResponseFiles: Bool
     var options: OptionSpec[>..]
     var positionals: PositionalSpec[>..]
@@ -42,18 +46,87 @@ public struct ArgumentParser {
         self.name = name
         self.about = about
         versionText = none
+        versionShort = none
+        writtenHelp = none
+        passedName = none
+        keptName = none
         readsResponseFiles = false
         options = []
         positionals = []
         commands = []
     }
 
-    /// With `--version`, which gives the text.
-    public fn version(_ text: String) -> ArgumentParser {
+    /// With `--version`, which gives the text, and the short name for it
+    /// if one is given (`-V`).
+    public fn version(_ text: String, short: Char? = none) -> ArgumentParser {
         var parser = self
         parser.versionText = text
+        parser.versionShort = short
         return parser
     }
+
+    /// With the help `--help` gives written out, instead of the one made
+    /// from the command's options and arguments: for a command whose help
+    /// says more than they do, or says it in a form of its own.
+    ///
+    /// ```sable
+    /// let parser = ArgumentParser("fmt").helpText("usage: fmt [paths...]").flag("check")
+    /// assert(parser.help() == "usage: fmt [paths...]")
+    /// do {
+    ///     _ = try parser.parse(["--help"])
+    /// } catch {
+    ///     assert(error == .HelpRequested(text: "usage: fmt [paths...]"))
+    /// }
+    /// ```
+    public fn helpText(_ text: String) -> ArgumentParser {
+        var parser = self
+        parser.writtenHelp = text
+        return parser
+    }
+
+    /// With what follows `--` kept whole under the name, for the program
+    /// the command runs or another tool it passes them to, rather than
+    /// taken as arguments by position. Whether `--` was given is whether
+    /// the parsed arguments `contains` the name.
+    ///
+    /// ```sable
+    /// let parser = ArgumentParser("run").argument("file").passThrough("arguments")
+    /// let parsed = try! parser.parse(["main.sb", "--", "-v", "data"])
+    /// assert(parsed.value("file") == "main.sb" && parsed.values("arguments") == ["-v", "data"])
+    /// assert(try! parser.parse(["main.sb", "--"]).contains("arguments"))
+    /// assert(!(try! parser.parse(["main.sb"]).contains("arguments")))
+    /// ```
+    public fn passThrough(_ name: String) -> ArgumentParser {
+        var parser = self
+        parser.passedName = name
+        return parser
+    }
+
+    /// With what the command does not know kept under the name, as it was
+    /// written and in its order, instead of being an error, as Python's
+    /// `parse_known_args`: a switch no option is (`-x` whole, when its
+    /// first letter is no option's), an argument by position after those
+    /// the command takes, and, unless it `passThrough`s them, `--` and what
+    /// follows. An unknown option's value is kept as an argument after it.
+    /// For a command that parses some of its arguments itself, or hands
+    /// them on, while its parents' options are taken from among them.
+    ///
+    /// ```sable
+    /// let parser = ArgumentParser("sable")
+    ///     .flag("verbose", short: 'v')
+    ///     .subcommand(ArgumentParser("build").keepingUnknown("arguments"))
+    /// let parsed = try! parser.parse(["build", "-v", "--target", "wasm", "-g", "main.sb", "--", "-v"])
+    /// assert(parsed.flag("verbose"))
+    /// assert(parsed.values("arguments") == ["--target", "wasm", "-g", "main.sb", "--", "-v"])
+    /// ```
+    public fn keepingUnknown(_ name: String) -> ArgumentParser {
+        var parser = self
+        parser.keptName = name
+        return parser
+    }
+
+    /// Its subcommands, in the order they were added.
+    public var subcommands: ArgumentParser[>..] => commands
 
     /// With an option that takes a value: `--name value`, `--name=value`,
     /// or `-s value` and `-svalue` with a short name. Given more than once,
@@ -65,7 +138,16 @@ public struct ArgumentParser {
     /// not. One not given is read from the environment variable, if it
     /// names one that is set, and is otherwise the default; with neither,
     /// `isRequired` makes it an error. With `choices`, a value must be one
-    /// of them.
+    /// of them. With an `implicitValue`, the value is optional and is
+    /// given only joined to the option (`-O2`, `--opt-level=2`): the option
+    /// alone (`-O`) is that value, and what follows it is not its value, as
+    /// clap's `default_missing_value` with `require_equals`; one that
+    /// `takesFollowingValue` takes the argument after it as its value too,
+    /// when that is a value rather than an option or `--`, as clap's
+    /// `num_args(0..=1)`: `--json out.json`, or `--json` alone. With
+    /// `delimiters`, one value is a list: it is split at each of those
+    /// characters, each piece trimmed, the empty ones dropped (`--features
+    /// a,b`), as clap's `value_delimiter`.
     ///
     /// ```sable
     /// let parser = ArgumentParser("cc")
@@ -77,6 +159,17 @@ public struct ArgumentParser {
     /// assert(parsed.values("include") == ["include", "vendor"])
     /// assert(parsed.values("define") == ["A=1", "B", "C"])
     /// assert(parsed.value("level") == "2" && parsed.value("file") == "main.c")
+    /// let optimiser = ArgumentParser("cc").option("opt-level", short: 'O', implicitValue: "2").argument("file")
+    /// assert(try! optimiser.parse(["-O", "main.c"]).value("opt-level") == "2")
+    /// assert(try! optimiser.parse(["-Os", "main.c"]).value("opt-level") == "s")
+    /// assert(try! optimiser.parse(["--opt-level=0", "main.c"]).value("opt-level") == "0")
+    /// let tests = ArgumentParser("test")
+    ///     .option("features", short: 'F', repeats: true, delimiters: ", ")
+    ///     .option("json", implicitValue: "-", takesFollowingValue: true)
+    ///     .flag("list")
+    /// let listed = try! tests.parse(["--features", "a,b", "-F", "c d", "--json", "--list"])
+    /// assert(listed.values("features") == ["a", "b", "c", "d"] && listed.value("json") == "-")
+    /// assert(try! tests.parse(["--json", "out.json"]).value("json") == "out.json")
     /// ```
     public fn option(
         _ name: String,
@@ -88,7 +181,10 @@ public struct ArgumentParser {
         defaultValue: String? = none,
         isRequired: Bool = false,
         repeats: Bool = false,
-        takesSeveral: Bool = false
+        takesSeveral: Bool = false,
+        implicitValue: String? = none,
+        takesFollowingValue: Bool = false,
+        delimiters: String = ""
     ) -> ArgumentParser {
         var parser = self
         parser.options.append(OptionSpec(
@@ -102,6 +198,9 @@ public struct ArgumentParser {
             isRequired: isRequired,
             repeats: repeats,
             takesSeveral: takesSeveral,
+            implicitValue: implicitValue,
+            takesFollowingValue: takesFollowingValue,
+            delimiters: delimiters,
             isFlag: false
         ))
         return parser
@@ -124,6 +223,9 @@ public struct ArgumentParser {
             isRequired: false,
             repeats: true,
             takesSeveral: false,
+            implicitValue: none,
+            takesFollowingValue: false,
+            delimiters: "",
             isFlag: true
         ))
         return parser
@@ -131,10 +233,23 @@ public struct ArgumentParser {
 
     /// With an argument by position, after those it has: one value, or,
     /// when it `repeats`, every value left. One that is not `isRequired` may
-    /// be missing, and is then its default, if it has one.
-    public fn argument(_ name: String, help: String = "", defaultValue: String? = none, isRequired: Bool = true, repeats: Bool = false) -> ArgumentParser {
+    /// be missing, and is then its default, if it has one. One that is
+    /// `trailing` takes, once those before it are given, every argument after
+    /// them as it was written, options and `--` too, as clap's
+    /// `trailing_var_arg`: what a command hands on to a program it runs.
+    ///
+    /// ```sable
+    /// let parser = ArgumentParser("tool")
+    ///     .flag("verbose", short: 'v')
+    ///     .argument("name")
+    ///     .argument("arguments", isRequired: false, trailing: true)
+    /// let parsed = try! parser.parse(["-v", "fmt", "--check", "-v", "--", "x"])
+    /// assert(parsed.count("verbose") == 1 && parsed.value("name") == "fmt")
+    /// assert(parsed.values("arguments") == ["--check", "-v", "--", "x"])
+    /// ```
+    public fn argument(_ name: String, help: String = "", defaultValue: String? = none, isRequired: Bool = true, repeats: Bool = false, trailing: Bool = false) -> ArgumentParser {
         var parser = self
-        parser.positionals.append(PositionalSpec(name: name, help: help, defaultValue: defaultValue, isRequired: isRequired && defaultValue == none, repeats: repeats))
+        parser.positionals.append(PositionalSpec(name: name, help: help, defaultValue: defaultValue, isRequired: isRequired && defaultValue == none, repeats: repeats || trailing, trailing: trailing))
         return parser
     }
 
@@ -218,6 +333,9 @@ struct OptionSpec {
     let isRequired: Bool
     let repeats: Bool
     let takesSeveral: Bool
+    let implicitValue: String?
+    let takesFollowingValue: Bool
+    let delimiters: String
     let isFlag: Bool
 }
 
@@ -228,4 +346,5 @@ struct PositionalSpec {
     let defaultValue: String?
     let isRequired: Bool
     let repeats: Bool
+    let trailing: Bool
 }

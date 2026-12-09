@@ -1,0 +1,959 @@
+module Compiler.SIL
+
+// SilVerifier's rules, each broken on purpose by a small hand-written
+// function, and SilParser's errors: tests/Sable.SIL.Tests/VerifierTests.cs
+// of v0.9.3, test for test (#690). The SIL is text SilParser reads, as a
+// 'sil' test of the C# compiler wrote it; what the verifier says is
+// checked by a part of its message, as the C# did. Run from the
+// repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.Collections
+import Sable.IO
+import Sable.Testing
+
+/// The problems the verifier finds in the module the text reads as.
+fn problems(_ sil: String) throws(SilParseError) -> String[>..] {
+    return SilVerifier.verify(try SilParser.parse(sil))
+}
+
+/// The text reads, and the verifier finds a problem that says 'complaint'.
+fn expectRejected(_ sil: String, _ complaint: String, file: String = #file, line: Int = #line) throws(SilParseError) {
+    let found = try problems(sil)
+    expect(found.contains(where: { $0.contains(complaint) }), "expected a complaint containing \"\(complaint)\", got:\n\(found.joined(separator: "\n"))", file: file, line: line)
+}
+
+/// The text reads, and the verifier finds nothing wrong.
+fn expectVerifies(_ sil: String, file: String = #file, line: Int = #line) throws(SilParseError) {
+    let found = try problems(sil)
+    expect(found.isEmpty, "expected no problems, got:\n\(found.joined(separator: "\n"))", file: file, line: line)
+}
+
+/// The module printed, read back and printed again, is the same text.
+fn expectRoundTrips(_ silModule: SilModule, file: String = #file, line: Int = #line) throws(SilParseError) {
+    let printed = SilPrinter.print(silModule)
+    expect(SilPrinter.print(try SilParser.parse(printed)) == printed, "the SIL printed does not read back as printed:\n\(printed)", file: file, line: line)
+}
+
+@test
+fn aValidFunctionVerifies() throws(SilParseError) {
+    try expectVerifies("""
+        sil @inc : $(Int) -> Int {
+        bb0(%0 : $Int):
+          %1 = integer_literal $Int, 1
+          %2 = builtin "add_Int"(%0, %1) : $Int
+          return %2
+        }
+        """)
+}
+
+@test
+fn aBlockMustEndInATerminator() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $() -> Int {
+        bb0:
+          %0 = integer_literal $Int, 1
+        }
+        """, "does not end in a terminator")
+}
+
+@test
+fn aTerminatorMustBeLast() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $() -> () {
+        bb0:
+          return
+          return
+        }
+        """, "before its end")
+}
+
+@test
+fn theEntryBlockTakesTheParameters() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $(Int) -> () {
+        bb0:
+          return
+        }
+        """, "the entry block's arguments must be the parameters")
+}
+
+@test
+fn aDefinitionMustDominateItsUses() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $(Bool) -> Int {
+        bb0(%0 : $Bool):
+          cond_br %0, bb1, bb2
+        bb1:
+          %1 = integer_literal $Int, 1
+          br bb2
+        bb2:
+          return %1
+        }
+        """, "does not dominate")
+}
+
+@test
+fn aBuiltinChecksItsOperands() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $(Int, Bool) -> Int {
+        bb0(%0 : $Int, %1 : $Bool):
+          %2 = builtin "add_Int"(%0, %1) : $Int
+          return %2
+        }
+        """, "takes (Int, Int)")
+}
+
+@test
+fn anUnknownBuiltinIsRejected() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $(Int) -> Int {
+        bb0(%0 : $Int):
+          %1 = builtin "frobnicate_Int"(%0) : $Int
+          return %1
+        }
+        """, "no builtin named")
+}
+
+/// A slice is read and written in place, as an array is, and viewed from
+/// one; its count never changes.
+@test
+fn aSliceIsReadAndWrittenButNeverGrown() throws(SilParseError) {
+    try expectVerifies("""
+        sil @f : $([Int], Int) -> Int {
+        bb0(%0 : $[Int], %1 : $Int):
+          %2 = builtin "slice_of"(%0) : $[Int:]
+          %3 = builtin "array_slice"(%2, %1, %1) : $[Int:]
+          %4 = builtin "array_count"(%3) : $Int
+          %5 = builtin "array_get"(%2, %4) : $Int
+          destroy_value %3
+          destroy_value %2
+          return %5
+        }
+        """)
+
+    try expectRejected("""
+        sil @f : $([Int:], Int) -> () {
+        bb0(%0 : $[Int:], %1 : $Int):
+          %2 = alloc_stack $[Int:]
+          %3 = copy_value %0
+          store %3 to [init] %2
+          builtin "array_append"(%2, %1) : $()
+          destroy_addr %2
+          dealloc_stack %2
+          return
+        }
+        """, "builtin \"array_append\" cannot take (*[Int:], Int)")
+
+    try expectRejected("""
+        sil @f : $([Int:]) -> [Int:] {
+        bb0(%0 : $[Int:]):
+          %1 = builtin "slice_of"(%0) : $[Int:]
+          return %1
+        }
+        """, "builtin \"slice_of\" cannot take ([Int:])")
+}
+
+@test
+fn aReturnMatchesTheSignature() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $() -> Int {
+        bb0:
+          %0 = integer_literal $Bool, 1
+          return %0
+        }
+        """, "returns Bool from a function returning Int")
+}
+
+@test
+fn aBranchPassesWhatTheTargetTakes() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $() -> Int {
+        bb0:
+          br bb1
+        bb1(%0 : $Int):
+          return %0
+        }
+        """, "branch passes () to a block taking (Int)")
+}
+
+@test
+fn aCondBranchNeedsABool() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $(Int) -> () {
+        bb0(%0 : $Int):
+          cond_br %0, bb1, bb1
+        bb1:
+          return
+        }
+        """, "cond_br needs a Bool")
+}
+
+@test
+fn aStoreMatchesItsAddress() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $() -> () {
+        bb0:
+          %0 = alloc_stack $Int
+          %1 = integer_literal $Bool, 0
+          store %1 to [init] %0
+          dealloc_stack %0
+          return
+        }
+        """, "store of Bool to *Int")
+}
+
+@test
+fn stackAllocationsAreFreedInReverse() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $() -> () {
+        bb0:
+          %0 = alloc_stack $Int
+          %1 = alloc_stack $Int
+          dealloc_stack %0
+          dealloc_stack %1
+          return
+        }
+        """, "does not free the most recent")
+}
+
+@test
+fn nothingIsLiveAtAReturn() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $() -> () {
+        bb0:
+          %0 = alloc_stack $Int
+          return
+        }
+        """, "still live")
+}
+
+@test
+fn pathsMustAgreeOnTheStack() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $(Bool) -> () {
+        bb0(%0 : $Bool):
+          cond_br %0, bb1, bb2
+        bb1:
+          %1 = alloc_stack $Int
+          br bb2
+        bb2:
+          return
+        }
+        """, "different stack allocations")
+}
+
+@test
+fn aCallMatchesTheCallee() throws(SilParseError) {
+    try expectRejected("""
+        sil @g : $(Int) -> Int {
+        bb0(%0 : $Int):
+          return %0
+        }
+
+        sil @f : $() -> Int {
+        bb0:
+          %0 = function_ref @g : $(Int) -> Int
+          %1 = integer_literal $Bool, 1
+          %2 = apply %0(%1) : $Int
+          return %2
+        }
+        """, "apply passes (Bool)")
+}
+
+@test
+fn aFunctionRefMustNameAFunction() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $() -> Int {
+        bb0:
+          %0 = function_ref @missing : $() -> Int
+          %1 = apply %0() : $Int
+          return %1
+        }
+        """, "does not define")
+}
+
+// ---- The parser -----------------------------------------------------------
+
+// The last two: what the SIL fuzz target found, a class its own
+// superclass, which the verifier then walked up for ever.
+@test(arguments: [
+    ("sil @f : $() -> () {\nbb0:\n  frobnicate\n}", "unknown instruction"),
+    ("sil @f : $() -> Int {\nbb0:\n  return %7\n}", "%7 is used but never defined"),
+    ("sil @f : $() -> () {\nbb0:\n  br bb9\n}", "bb9 is used but never defined"),
+    ("sil @f : $() -> () {\nbb0:\n  %0 = alloc_stack $Bogus\n}", "unknown type"),
+    ("sil @f : $() -> () {\nbb0:\n  %0 = return\n}", "produces no value"),
+    ("sil @f : $() -> () loc \"a.sb\":2sil {\nbb0:\n  return\n}", "expected a line but found '2sil'"),
+    ("sil @f : $() -> () {\nbb0:\n  return loc 2:44try\n}", "expected a column but found '44try'"),
+    ("sil @f : $() -> () {\nbb0:\n  return loc 99999999999:1\n}", "expected a line but found '99999999999'"),
+    ("sil @f : $() -> () {\nbb0:\n  return loc -1:1\n}", "expected a line but found '-1'"),
+    ("sil @f : $() -> Int {\nbb0:\n  %0 = load [trivial] %0\n  return %0\n}", "load needs its operand defined"),
+    ("sil @f : $() -> Int {\nbb0:\n  br bb2\nbb1:\n  %0 = load [trivial] %1\n  return %0\nbb2:\n  %1 = load [trivial] %0\n  br bb1\n}", "load needs its operand defined"),
+    ("sil_class M.Shape : M.Shape {}\nsil @f : $(M.Shape) -> () {\nbb0(%0 : $M.Shape):\n  return\n}", "the class M.Shape inherits from itself"),
+    ("sil_class A : B {}\nsil_class B : A {}", "the class B inherits from itself"),
+])
+fn malformedTextIsReportedWithItsLine(_ sil: String, _ complaint: String) {
+    do {
+        _ = try SilParser.parse(sil)
+        fail("expected an error containing \"\(complaint)\"")
+    } catch {
+        expect(error.message.contains(complaint), "expected \"\(complaint)\" in \"\(error.message)\"")
+        expect(error.line >= 1)
+    }
+}
+
+@test(arguments: ["add_\"Int", "add_\\nt", "add_\nInt"])
+fn aBuiltinNamedWithWhatMustBeEscapedPrintsAsItReads(_ name: String) throws(SilParseError) {
+    let sil = "sil @f : $(Int) -> Int {\nbb0(%0 : $Int):\n  %1 = builtin \(SilPrinter.quote(name))(%0, %0) : $Int\n  return %1\n}\n"
+    let printed = SilPrinter.print(try SilParser.parse(sil))
+    expect(SilPrinter.print(try SilParser.parse(printed)) == printed)
+    expect(printed.contains(SilPrinter.quote(name)))
+}
+
+/// bb1 is written first but runs second: %0 is defined in bb2, which
+/// dominates it.
+@test
+fn aUseMayComeBeforeItsDefinitionInTheText() throws {
+    let silModule = try SilParser.parse("""
+        sil @f : $() -> Int {
+        bb0:
+          br bb2
+        bb1:
+          return %0
+        bb2:
+          %0 = integer_literal $Int, 5
+          br bb1
+        }
+        """)
+
+    expect(SilVerifier.verify(silModule).isEmpty)
+    let result = try SilInterpreter(silModule).run("f")
+    expect((result as? Int) == 5)
+}
+
+// ---- The .sil corpus ------------------------------------------------------
+
+// Hand-written SIL of each kind the interpreter and the native build were
+// first held to (tests/sil of v0.9.3, kept here).
+@test(arguments: ["01-arithmetic.sil", "02-loops-and-stack.sil", "03-block-arguments.sil", "04-simd.sil"])
+fn aCorpusFileParsesVerifiesAndRoundTrips(_ name: String) throws {
+    let text = try File.read("compiler/tests/SIL/corpus/\(name)")
+    let silModule = try SilParser.parse(text)
+    let found = SilVerifier.verify(silModule)
+    expect(found.isEmpty, "\(name): \(found.joined(separator: "\n"))")
+    try expectRoundTrips(silModule)
+}
+
+// ---- Borrows and the reference kinds --------------------------------------
+
+@test
+fn storageCannotBeWrittenWhileItIsBorrowed() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $(String) -> () {
+        bb0(%0 : $String):
+          %1 = alloc_stack $String
+          %2 = copy_value %0
+          store %2 to [assign] %1
+          %3 = load_borrow %1
+          %4 = copy_value %0
+          store %4 to [assign] %1
+          end_borrow %3
+          destroy_addr %1
+          dealloc_stack %1
+          return
+        }
+        """, "'store' writes storage that %3 (load_borrow) borrows")
+}
+
+@test
+fn aBorrowMustEndOnEveryPath() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $(*String) -> () {
+        bb0(%0 : $*String):
+          %1 = load_borrow %0
+          return
+        }
+        """, "never consumed: %1 (load_borrow)")
+}
+
+@test
+fn ownedParametersWeakAndUnownedStorageRoundTrip() throws(SilParseError) {
+    let silModule = try SilParser.parse("""
+        sil_class M.Node { next: $@sil_weak Optional$M.Node, parent: $@sil_unowned M.Node }
+        sil_enum Optional$M.Node { Some($M.Node), None }
+
+        sil @M.Node.link : $(@owned M.Node, M.Node) -> () {
+        bb0(%0 : $M.Node, %1 : $M.Node):
+          %2 = ref_element_addr %0, #next
+          %3 = load_weak %2
+          store_weak %3 to %2
+          destroy_value %3
+          %4 = ref_element_addr %0, #parent
+          store_unowned %1 to %4
+          %5 = load_unowned %4
+          destroy_value %5
+          destroy_value %0
+          return
+        }
+
+        """)
+    expect(SilVerifier.verify(silModule).isEmpty)
+    try expectRoundTrips(silModule)
+    expect(SilPrinter.print(silModule).contains("(@owned M.Node, M.Node) -> ()"))
+}
+
+/// A load_weak or load_unowned of other storage is the verifier's to
+/// reject, not a crash on its type.
+@test(arguments: [
+    ("load_weak %1", "load_weak needs the address of weak storage"),
+    ("load_weak %2", "load_weak needs the address of weak storage"),
+    ("load_unowned %1", "load_unowned needs the address of unowned storage"),
+    ("load_unowned %2", "load_unowned needs the address of unowned storage"),
+])
+fn aWeakOrUnownedLoadNeedsItsKindOfStorage(_ load: String, _ complaint: String) throws(SilParseError) {
+    let text = """
+        sil_class M.Node { next: $@sil_weak Optional$M.Node, parent: $M.Node }
+        sil_enum Optional$M.Node { Some($M.Node), None }
+
+        sil @f : $(@owned M.Node, M.Node) -> () {
+        bb0(%0 : $M.Node, %1 : $M.Node):
+          %2 = ref_element_addr %0, #parent
+          %3 = \(load)
+          store_weak %3 to %2
+          destroy_value %3
+          destroy_value %0
+          return
+        }
+
+        """
+    expect(SilPrinter.print(try SilParser.parse(text)).contains("%3 = " + load))
+    try expectRejected(text, complaint)
+}
+
+/// A switch that takes its enum gives each case its payload owned and
+/// consumes the enum, which must be owned. An empty complaint: none.
+@test(arguments: [
+    ("%2 : $M.Node", "destroy_value %2", "", ""),
+    ("%2 : @guaranteed $M.Node", "", "", "must take its payload owned"),
+    ("%2 : $M.Node", "destroy_value %2", "destroy_value %0", "not live"),
+])
+fn aSwitchThatTakesItsEnumOwnsThePayload(_ argument: String, _ inSome: String, _ after: String, _ complaint: String) throws(SilParseError) {
+    let text = """
+        sil_class M.Node {  }
+        sil_enum Optional$M.Node { Some($M.Node), None }
+
+        sil @f : $(@owned Optional$M.Node) -> () {
+        bb0(%0 : $Optional$M.Node):
+          switch_enum [take] %0, case #Some: bb1, default bb2
+        bb1(\(argument)):
+          \(inSome)
+          br bb3
+        bb2:
+          br bb3
+        bb3:
+          \(after)
+          return
+        }
+
+        """
+    expect(SilPrinter.print(try SilParser.parse(text)).contains("switch_enum [take] %0"))
+    if complaint.isEmpty {
+        try expectVerifies(text)
+    } else {
+        try expectRejected(text, complaint)
+    }
+}
+
+/// A taking switch's default may stand only for cases with nothing to destroy.
+@test
+fn aTakingSwitchsDefaultCannotStandForAPayload() throws(SilParseError) {
+    try expectRejected("""
+        sil_class M.Node {  }
+        sil_enum Optional$M.Node { Some($M.Node), None }
+
+        sil @f : $(@owned Optional$M.Node) -> () {
+        bb0(%0 : $Optional$M.Node):
+          switch_enum [take] %0, case #None: bb1, default bb2
+        bb1:
+          return
+        bb2:
+          return
+        }
+        """, "whose payload it would leak")
+}
+
+/// An owned upcast consumes the object it is given, which must be owned.
+/// An empty complaint: none.
+@test(arguments: [
+    ("@owned M.Dog", "", ""),
+    ("M.Dog", "", "borrowed"),
+    ("@owned M.Dog", "destroy_value %0\n  ", "not live"),
+])
+fn anOwnedUpcastTakesTheObject(_ parameter: String, _ after: String, _ complaint: String) throws(SilParseError) {
+    let text = """
+        sil_class M.Animal {  }
+        sil_class M.Dog : M.Animal {  }
+
+        sil @f : $(\(parameter)) -> M.Animal {
+        bb0(%0 : $M.Dog):
+          %1 = upcast [owned] %0 : $M.Animal
+          \(after)return %1
+        }
+
+        """
+    expect(SilPrinter.print(try SilParser.parse(text)).contains("upcast [owned] %0 : $M.Animal"))
+    if complaint.isEmpty {
+        try expectVerifies(text)
+    } else {
+        try expectRejected(text, complaint)
+    }
+}
+
+@test
+fn anEnumsPayloadAddressNeedsACaseWithAPayload() throws(SilParseError) {
+    try expectRejected("""
+        sil_enum Optional$Int { Some($Int), None }
+
+        sil @f : $(*Optional$Int) -> () {
+        bb0(%0 : $*Optional$Int):
+          %1 = enum_payload_addr %0, #None
+          return
+        }
+        """, "enum_payload_addr needs an enum's address and a case with a payload")
+}
+
+/// A struct's weak and unowned fields as values: made from the object,
+/// read back as it, each its own owned value.
+@test
+fn weakAndUnownedValuesOfAStructRoundTrip() throws(SilParseError) {
+    let silModule = try SilParser.parse("""
+        sil_class M.Node {  }
+        sil_enum Optional$M.Node { Some($M.Node), None }
+        sil_struct M.Link { target: $@sil_weak Optional$M.Node, owner: $@sil_unowned M.Node }
+
+        sil @M.link : $(Optional$M.Node, M.Node) -> M.Link {
+        bb0(%0 : $Optional$M.Node, %1 : $M.Node):
+          %2 = weak_copy_value %0
+          %3 = unowned_copy_value %1
+          %4 = struct $M.Link (%2, %3)
+          %5 = struct_extract %4, #target
+          %6 = strong_copy_weak_value %5
+          destroy_value %6
+          %7 = struct_extract %4, #owner
+          %8 = strong_copy_unowned_value %7
+          destroy_value %8
+          return %4
+        }
+
+        """)
+    expect(SilVerifier.verify(silModule).isEmpty)
+    try expectRoundTrips(silModule)
+    expect(SilPrinter.print(silModule).contains("strong_copy_weak_value %5"))
+}
+
+@test
+fn aWeakValueIsMadeFromAnOptionalClassReference() throws(SilParseError) {
+    try expectRejected("""
+        sil_class M.Node {  }
+
+        sil @f : $(M.Node) -> () {
+        bb0(%0 : $M.Node):
+          %1 = weak_copy_value %0
+          destroy_value %1
+          return
+        }
+        """, "which is no optional class reference")
+}
+
+/// A type named for a function the compiler made starts with '$', as the
+/// coroutine frame of '$task.run' does: declared, extended and named in a
+/// field, it reads back. The fuzzers' round trip of the SIL after async
+/// lowering found it.
+@test
+fn aTypeNamedWithADollarRoundTrips() throws(SilParseError) {
+    let silModule = try SilParser.parse("""
+        sil_class AsyncHead$of$$$ { $state: $Int }
+        sil_class $task.run$frame : AsyncHead$of$$$ { $state: $Int, $next: $Optional$$task.run$frame }
+        sil_enum Optional$$task.run$frame { Some($$task.run$frame), None }
+
+        """)
+    let frame = require(silModule.findType("$task.run$frame") as? ClassType)
+    expect(frame.superclass?.name == "AsyncHead$of$$$")
+    try expectRoundTrips(silModule)
+}
+
+/// A declaration after a deinit named '@$' is still a declaration: the
+/// global's name is not the '$' that starts a type's name. The 'sil' fuzzer
+/// found the second class left undeclared.
+@test
+fn aDeclarationAfterADeinitNamedDollarReads() throws(SilParseError) {
+    let silModule = try SilParser.parse("""
+        sil_class A { } deinit @$
+        sil_class B { } deinit @$
+        sil_struct S { } deinit @$
+        sil_enum E { a }
+
+        """)
+    expect(require(silModule.findType("A") as? ClassType).deinitFunction == "$")
+    expect(silModule.findType("B") is ClassType)
+    expect(silModule.findType("S") is StructType)
+    expect(silModule.findType("E") is EnumType)
+    try expectRoundTrips(silModule)
+}
+
+/// A 'return' with no value, then an instruction: the printer names the
+/// instruction's result on the next line, and '%3 =' there is that result,
+/// not the value returned. Two terminators in a block read, for the
+/// verifier to reject. The 'sil' fuzzer found it.
+@test(arguments: [
+    "return apply %1(%0) : $Int",
+    "return\n  %3 = apply %1(%0) : $Int",
+    "return %3 = apply %1(%0) : $Int",
+])
+fn aReturnWithNoValueBeforeAnInstructionReadsBackAsPrinted(_ instructions: String) throws(SilParseError) {
+    let silModule = try SilParser.parse("""
+        sil @f : $(Int) -> Int {
+        bb0(%0 : $Int):
+          %1 = function_ref @f : $(Int) -> Int
+          \(instructions)
+          return %0
+        }
+
+        """)
+    let block = silModule.functions[0].blocks[0]
+    expect(require(block.instructions[1] as? ReturnInst).value == none)
+    expect(block.instructions[2] is ApplyInst)
+    expect(SilVerifier.verify(silModule).contains(where: { $0.contains("before its end") }))
+    try expectRoundTrips(silModule)
+}
+
+/// An instruction that needs its operand's type reads only after the
+/// operand is defined in the text. Here bb2 dominates bb1, so printing
+/// blocks in dominance order would put the use in bb2 before the definition
+/// in bb1 — SIL the verifier rejects but the parser reads, so it is printed
+/// in the order it was read. The 'sil' fuzzer found it.
+@test(arguments: [
+    "%3 = load [trivial] %0",
+    "%3 = load_borrow %0",
+    "%3 = struct_extract %2, #x",
+    "%3 = struct_element_addr %0, #x",
+    "%3 = copy_value %2",
+    "%3 = tuple_extract %4, 0",
+    "%3 = ref_element_addr %5, #x",
+])
+fn aUseItsDefinitionDoesNotDominateReadsBackAsPrinted(_ use: String) throws(SilParseError) {
+    try expectRoundTrips(try SilParser.parse("""
+        sil_struct S { x: $Int }
+        sil_class C { x: $Int }
+
+        sil @f : $() -> () {
+        bb0:
+          br bb2
+        bb1:
+          %0 = alloc_stack $S
+          %1 = integer_literal $Int, 0
+          %2 = struct $S (%1)
+          %4 = tuple $(Int, Int) (%1, %1)
+          %5 = alloc_ref $C
+          return
+        bb2:
+          \(use)
+          br bb1
+        }
+
+        """))
+}
+
+@test
+fn anOwnedParameterMustBeConsumed() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $(@owned String) -> () {
+        bb0(%0 : $String):
+          return
+        }
+        """, "never consumed: %0 (argument)")
+}
+
+// ---- Blind spots: unreachable blocks, accesses, objects, vtables ----------
+
+@test
+fn aBlockNothingReachesIsRejected() throws(SilParseError) {
+    try expectRejected("""
+        sil @f : $() -> () {
+        bb0:
+          return
+        bb1:
+          %0 = builtin "add_Int"(%0, %0) : $Int
+          return
+        }
+        """, "bb1: cannot be reached from the entry block")
+}
+
+let node = """
+    sil_class M.Node { value: $Int, next: $Optional$M.Node }
+    sil_enum Optional$M.Node { Some($M.Node), None }
+
+    """
+
+@test
+fn anAccessMustEndBeforeTheFunctionDoes() throws(SilParseError) {
+    try expectRejected(node + """
+        sil @f : $(M.Node) -> () {
+        bb0(%0 : $M.Node):
+          %1 = ref_element_addr %0, #value
+          builtin "access_begin_modify"(%1) : $()
+          return
+        }
+        """, "leaves the function with 1 access(es) still in progress")
+}
+
+@test
+fn anAccessEndNeedsAnAccessInProgress() throws(SilParseError) {
+    try expectRejected(node + """
+        sil @f : $(M.Node) -> () {
+        bb0(%0 : $M.Node):
+          %1 = ref_element_addr %0, #value
+          builtin "access_end"(%1) : $()
+          return
+        }
+        """, "access_end ends an access that is not in progress")
+}
+
+@test
+fn pathsMustAgreeOnTheAccessesInProgress() throws(SilParseError) {
+    try expectRejected(node + """
+        sil @f : $(M.Node, Bool) -> () {
+        bb0(%0 : $M.Node, %1 : $Bool):
+          %2 = ref_element_addr %0, #value
+          builtin "access_begin_read"(%2) : $()
+          cond_br %1, bb1, bb2
+        bb1:
+          builtin "access_end"(%2) : $()
+          br bb2
+        bb2:
+          return
+        }
+        """, "is entered with different accesses in progress on different paths")
+}
+
+@test
+fn aNewObjectsReferencesAreStoredBeforeItIsUsed() throws(SilParseError) {
+    try expectRejected(node + """
+        sil @make : $() -> M.Node {
+        bb0:
+          %0 = alloc_ref $M.Node
+          %1 = integer_literal $Int, 1
+          %2 = ref_element_addr %0, #value
+          store %1 to [init] %2
+          return %0
+        }
+        """, "'return' uses %0 (alloc_ref $M.Node) before its field #next is stored")
+}
+
+@test
+fn aFieldIsNotReadBeforeItIsStored() throws(SilParseError) {
+    try expectRejected(node + """
+        sil @make : $() -> M.Node {
+        bb0:
+          %0 = alloc_ref $M.Node
+          %1 = ref_element_addr %0, #next
+          %2 = load [copy] %1
+          store %2 to [init] %1
+          return %0
+        }
+        """, "'load' uses %0 (alloc_ref $M.Node) before its field #next is stored")
+}
+
+/// The bug this check exists for: an initialiser that forgot a field, its
+/// object handed back zeroed. 'onOtherPath' is what the second way does
+/// with the field's value.
+fn initialiser(_ onOtherPath: String) -> String {
+    return node + """
+        sil @M.Node.init$initialize : $(M.Node, Int, @owned Optional$M.Node) -> () {
+        bb0(%0 : $M.Node, %1 : $Int, %2 : $Optional$M.Node):
+          %3 = ref_element_addr %0, #value
+          store %1 to [assign] %3
+          %4 = ref_element_addr %0, #next
+          %5 = builtin "cmp_eq_Int"(%1, %1) : $Bool
+          cond_br %5, bb1, bb2
+        bb1:
+          store %2 to [assign] %4
+          br bb3
+        bb2:
+          \(onOtherPath)
+          br bb3
+        bb3:
+          return
+        }
+
+        sil @M.Node.init : $(Int, @owned Optional$M.Node) -> M.Node {
+        bb0(%0 : $Int, %1 : $Optional$M.Node):
+          %2 = alloc_ref $M.Node
+          %3 = function_ref @M.Node.init$initialize : $(M.Node, Int, @owned Optional$M.Node) -> ()
+          apply %3(%2, %0, %1) : $()
+          return %2
+        }
+        """
+}
+
+@test
+fn anInitialiserThatStoresEveryFieldOnEveryPathVerifies() throws(SilParseError) {
+    try expectVerifies(initialiser("store %2 to [assign] %4"))
+}
+
+@test
+fn anInitialiserThatMissesAFieldOnOnePathIsCaughtWhereTheObjectIsUsed() throws(SilParseError) {
+    try expectRejected(initialiser("destroy_value %2"), "@M.Node.init bb0: 'return' uses %2 (alloc_ref $M.Node) before its field #next is stored")
+}
+
+@test
+fn aVTableNamesFunctionsThatExist() throws(SilParseError) {
+    try expectRejected("""
+        sil_class M.Shape { } vtable { area: @M.Shape.area }
+
+        sil @f : $() -> () {
+        bb0:
+          return
+        }
+        """, "vtable slot #area names @M.Shape.area, which the module does not define")
+}
+
+@test
+fn anOverrideHasItsSlotsSignature() throws(SilParseError) {
+    try expectRejected("""
+        sil_class M.Shape { } vtable { area: @M.Shape.area }
+        sil_class M.Circle : M.Shape { } vtable { area: @M.Circle.area }
+
+        sil @M.Shape.area : $(M.Shape) -> F64 {
+        bb0(%0 : $M.Shape):
+          %1 = float_literal $F64, 0.0
+          return %1
+        }
+
+        sil @M.Circle.area : $(M.Circle) -> Int {
+        bb0(%0 : $M.Circle):
+          %1 = integer_literal $Int, 0
+          return %1
+        }
+        """, "M.Circle: vtable slot #area names @M.Circle.area : (M.Circle) -> Int, which does not match")
+}
+
+@test
+fn aVTableKeepsItsSuperclasssSlots() throws(SilParseError) {
+    try expectRejected("""
+        sil_class M.Shape { } vtable { area: @M.Shape.area }
+        sil_class M.Circle : M.Shape { }
+
+        sil @M.Shape.area : $(M.Shape) -> F64 {
+        bb0(%0 : $M.Shape):
+          %1 = float_literal $F64, 0.0
+          return %1
+        }
+        """, "M.Circle: vtable slot 0 must be #area, as in M.Shape")
+}
+
+@test
+fn aDeinitTakesItsType() throws(SilParseError) {
+    let text = """
+        sil_class M.File { } deinit @M.File.deinit
+        sil_class M.Other { } deinit @M.Missing
+
+        sil @M.File.deinit : $(Int) -> () {
+        bb0(%0 : $Int):
+          return
+        }
+        """
+    try expectRejected(text, "M.File: its deinit @M.File.deinit is (Int) -> (), not (M.File) -> ()")
+    try expectRejected(text, "M.Other: its deinit @M.Missing is not a function the module defines")
+}
+
+/// The blocks reached from the entry, leaving 'without' out.
+fn reached(_ entry: SilBlock, without: SilBlock?) -> Set<SilBlock> {
+    var seen = Set<SilBlock>()
+    var pending: SilBlock[>..] = [entry]
+    while !pending.isEmpty {
+        let block = pending.removeLast()
+        if block === without || !seen.insert(block) {
+            continue
+        }
+
+        for successor in block.successors {
+            pending.append(successor)
+        }
+    }
+
+    return seen
+}
+
+/// The dominators, worked out on random control flow, are those of the
+/// definition: a block dominates another when, without it, the other cannot
+/// be reached from the entry. Unreachable blocks have none. The flow is
+/// drawn from a fixed seed, by a generator of the test's own.
+@test
+fn dominatorsAreThoseOfTheDefinition() {
+    var state: U64 = 7
+    fn next(_ bound: Int) -> Int {
+        // SplitMix64.
+        state &+= 0x9E3779B97F4A7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        z = z ^ (z >> 31)
+        return Int(z % U64(bound))
+    }
+
+    for trial in 0..<300 {
+        let function = SilFunction("f", FunctionType([SilType.bool], SilType.unit))
+        let count = 1 + next(24)
+        var blocks: SilBlock[>..] = []
+        for _ in 0..<count {
+            blocks.append(function.addBlock())
+        }
+
+        let condition = blocks[0].addArgument(SilType.bool)
+        for block in blocks {
+            // Never back to the entry, which the verifier forbids.
+            if count == 1 || next(5) == 0 {
+                _ = block.append(ReturnInst(none))
+            } else if next(2) == 0 {
+                _ = block.append(BranchInst(blocks[1 + next(count - 1)]))
+            } else {
+                let whenTrue = blocks[1 + next(count - 1)]
+                let whenFalse = blocks[1 + next(count - 1)]
+                _ = block.append(CondBranchInst(condition, whenTrue, [], whenFalse, []))
+            }
+        }
+
+        let dominators = SilVerifier.dominators(function)
+        let reachable = reached(blocks[0], without: none)
+        require(dominators.count == reachable.count, "trial \(trial): \(dominators.count) blocks have dominators, \(reachable.count) are reached")
+        for (index, block) in blocks.enumerated() {
+            if !reachable.contains(block) {
+                continue
+            }
+
+            var expected = Set<SilBlock>()
+            for d in blocks {
+                if d === block || !reached(blocks[0], without: d).contains(block) {
+                    _ = expected.insert(d)
+                }
+            }
+
+            expect(dominators[block] == expected, "trial \(trial): bb\(index)'s dominators")
+        }
+    }
+}
+
+/// HeapLoweringTests.TheLoweredSilIsWhatTheVerifierChecks of v0.9.3: a
+/// leak, written by hand, which the verifier rejects by the value.
+@test
+fn aLeakWrittenByHandIsRejectedByTheValue() throws {
+    try expectRejected("""
+        sil @leak : $(String) -> () {
+        bb0(%0 : $String):
+          %1 = copy_value %0
+          return
+        }
+        """, "never consumed: %1 (copy_value)")
+}

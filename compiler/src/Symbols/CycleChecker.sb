@@ -20,11 +20,13 @@ struct StrongStep {
 }
 
 /// A field of a kind of class's, or of a subclass's, that holds the kind;
-/// 'many' when in an array.
+/// 'many' when in an array; 'mutable' when it can be given another later: a
+/// 'var', or a 'let' of a generic class's object, which can change.
 struct OwnKindField {
     let from: NamedTypeSymbol
     let field: FieldSymbol
     let many: Bool
+    let mutable: Bool
 }
 
 /// The stored field of a class's 'self' a closure is stored in.
@@ -55,13 +57,22 @@ struct ClosureField {
 /// run time is what decides — but it catches the parent that holds its
 /// children and the child that holds its parent strongly every time.
 ///
+/// A way round of 'let' fields alone is no cycle: an object's 'let' can only
+/// be given an object made before it, as 'self' is not used before every
+/// field is initialised, so such objects are made in the order they hold one
+/// another — a tree built from its leaves up. One 'var' on the way is what
+/// lets an object made earlier be pointed at one made later; the way round
+/// reported is the shortest through one.
+///
 /// A field of a class's own kind — of the class or a superclass of it, a
 /// list's 'next', a tree's children, or a generic class's object of them —
 /// is no edge: such a link alone runs one way, and the objects it makes form
 /// no cycle. Two of them in a kind and its subclasses, one a single
 /// reference, are a way down and a way back up — a parent and its children,
-/// a 'prev' and a 'next' — and are reported at the kind; several arrays
-/// alone are a tree's children.
+/// a 'prev' and a 'next' — and are reported at the kind, unless both are
+/// 'let'; several arrays alone are a tree's children. A field marked
+/// '@sideways' is neither: a link across, to an object that is not an
+/// ancestor (a YAML alias's node), which its kind owns on purpose.
 ///
 /// A closure that captures 'self' strongly, stored in a field of 'self' by
 /// one of the class's own methods, keeps the object alive as the object
@@ -105,12 +116,14 @@ public final class CycleChecker {
             return
         }
 
-        if let cycle = wayRound(type) ?? ownKindBothWays(type) {
-            CycleChecker.report(cycle, diagnostics)
+        if let cycle = wayRound(type) {
+            CycleChecker.report(cycle, diagnostics, ownKind: false)
+        } else if let cycle = ownKindBothWays(type) {
+            CycleChecker.report(cycle, diagnostics, ownKind: true)
         }
     }
 
-    static fn report(_ cycle: StrongStep[>..], _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+    static fn report(_ cycle: StrongStep[>..], _ diagnostics: Compiler.Syntax.DiagnosticBag, ownKind: Bool) {
         let type = cycle[0].from.originalDefinition
         var steps: String[>..] = []
         for step in cycle {
@@ -132,6 +145,7 @@ public final class CycleChecker {
             at.location ?? TextSpan(start: 0, length: 0),
             "'\(type.name)' is in a strong reference cycle (\(path)): objects linked this way keep one another alive "
             + "and are never freed; make one of these references 'weak' or 'unowned'"
+            + (ownKind ? ", or mark '@sideways' the single one if it points across, not back up" : "")
         ))
         diagnostics.restore(previous)
     }
@@ -158,7 +172,79 @@ public final class CycleChecker {
             return none
         }
 
-        return shortestWayRound(start)
+        if let way = shortestWayRound(start), way.contains(where: { $0.field.isMutable }) {
+            return way
+        }
+
+        // Only a 'var' closes a way round: the shortest through one.
+        var group: NamedTypeSymbol[>..] = [start]
+        group.append(contentsOf: members)
+        var best: StrongStep[>..]? = none
+        for from in group {
+            for edge in edges(from) {
+                if !edge.field.isMutable || !group.contains(where: { $0.equals(edge.target) }) {
+                    continue
+                }
+
+                guard let there = shortestPath(start, from), let back = shortestPath(edge.target, start) else {
+                    continue
+                }
+
+                var way = there
+                way.append(StrongStep(from: from, field: edge.field))
+                way.append(contentsOf: back)
+                if let known = best, known.count <= way.count {
+                    continue
+                }
+
+                best = way
+            }
+        }
+
+        return best
+    }
+
+    /// The fewest fields that lead from one class to another; none when
+    /// none do, and none needed from a class to itself.
+    fn shortestPath(_ from: NamedTypeSymbol, _ to: NamedTypeSymbol) -> StrongStep[>..]? {
+        if from.equals(to) {
+            return []
+        }
+
+        var reached = ClassSet()
+        var cameFrom: StrongStep[>..] = []
+        var pending: NamedTypeSymbol[>..] = [from]
+        var next = 0
+        while next < pending.count {
+            let current = pending[next]
+            next += 1
+            for edge in edges(current) {
+                if edge.target.equals(from) || !reached.add(edge.target) {
+                    continue
+                }
+
+                cameFrom.append(StrongStep(from: current, field: edge.field))
+                if edge.target.equals(to) {
+                    var path: StrongStep[>..] = []
+                    var at = edge.target
+                    while !at.equals(from) {
+                        guard let index = reached.index(at) else {
+                            fatalError("a class reached has a step it was reached by")
+                        }
+
+                        let step = cameFrom[index]
+                        path.insert(step, at: 0)
+                        at = step.from
+                    }
+
+                    return path
+                }
+
+                pending.append(edge.target)
+            }
+        }
+
+        return none
     }
 
     /// A way down and a way back up among the fields of a kind and its
@@ -172,7 +258,9 @@ public final class CycleChecker {
         var fields: OwnKindField[>..] = []
         for holder in holders {
             for field in CycleChecker.storedFields(holder) {
-                if field.referenceKind != .Strong {
+                // A '@sideways' link points across, to an object no ancestor
+                // of this one: neither a way down nor a way back up.
+                if field.referenceKind != .Strong || field.hasAttribute("sideways") {
                     continue
                 }
 
@@ -183,6 +271,7 @@ public final class CycleChecker {
                 // as an array does.
                 var ofKind = false
                 var many = false
+                var inObject = false
                 for i in 0..<held.items.count {
                     if held.items[i].originalDefinition === kind {
                         ofKind = true
@@ -193,44 +282,38 @@ public final class CycleChecker {
                         if CycleChecker.mentions(argument, kind) {
                             ofKind = true
                             many = true
+                            inObject = true
                         }
                     }
                 }
 
                 if ofKind {
-                    fields.append(OwnKindField(from: holder, field: field, many: many))
+                    fields.append(OwnKindField(from: holder, field: field, many: many, mutable: field.isMutable || inObject))
                 }
             }
         }
 
         // The way back up is a single reference; arrays alone are children.
-        var up = -1
-        var down = -1
-        for i in 0..<fields.count {
-            if !fields[i].many && up < 0 {
-                up = i
-            }
+        // A way down an array first, else down a single reference; one of
+        // the two a 'var', or the objects are made in the order they hold
+        // one another and never come round.
+        for many in [true, false] {
+            for down in 0..<fields.count {
+                if fields[down].many != many {
+                    continue
+                }
 
-            if fields[i].many && down < 0 {
-                down = i
-            }
-        }
+                for up in 0..<fields.count {
+                    if up == down || fields[up].many || !(fields[down].mutable || fields[up].mutable) {
+                        continue
+                    }
 
-        if fields.count < 2 || up < 0 {
-            return none
-        }
-
-        if down < 0 {
-            down = up
-            up = -1
-            for i in (down + 1)..<fields.count {
-                if !fields[i].many && up < 0 {
-                    up = i
+                    return [StrongStep(from: fields[down].from, field: fields[down].field), StrongStep(from: fields[up].from, field: fields[up].field)]
                 }
             }
         }
 
-        return [StrongStep(from: fields[down].from, field: fields[down].field), StrongStep(from: fields[up].from, field: fields[up].field)]
+        return none
     }
 
     static fn isClass(_ type: TypeSymbol) -> Bool {

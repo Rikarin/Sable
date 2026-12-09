@@ -33,10 +33,9 @@ whatever the machine, the time, the cache or the order anything ran in:
 | `sil <file> [--each-pass]` | the program's SIL after the passes, or after lowering and each pass | `SilPrinter` |
 | `ir <file>` | the program's LLVM IR, as `sable build --emit llvm-ir` prints it | `LlvmEmitter` |
 
-All take `-O` (or `-O0` … `-Oz` for `sil` and `ir`) and `--target <triple>`;
-`SABLE_GENERICS` picks the generics mode as for a build. A directory stands
-for every `.sb` file under it, in ordinal order, and several files' dumps are
-each headed `=== <file>`. Output is UTF-8 with `\n`.
+All take `-O` (or `-O0` … `-Oz` for `sil` and `ir`) and `--target <triple>`.
+A directory stands for every `.sb` file under it, in ordinal order, and
+several files' dumps are each headed `=== <file>`. Output is UTF-8 with `\n`.
 
 ### The tree
 
@@ -375,9 +374,13 @@ sil` and `dump ir` take `-O<level>`, and lower for an optimised build
 above `-O0`. At `-O1` and `-O2`, in the specialised generics mode, every
 program of `tests/corpus`, `tests/programs` and `examples` gives the C#'s
 SIL after each pass and its IR, `examples/08-traceroute.sb`'s error
-included (neither compiled it then). `examples/10-chat.sb` and `10-orders-controllers.sb` are held
-to the C#'s IR only: the C# driver runs out of memory writing their SIL
-after every pass.
+included (neither compiled it then). `examples/10-chat.sb` and
+`10-orders-controllers.sb` were held to the C#'s IR only: the C# driver ran
+out of memory writing their SIL after every pass, which it built as one
+string. The port writes each pass's SIL as the pass ends (#676): `dump sil
+examples/10-chat.sb -O2 --each-pass` writes its 1.1 GB in under six minutes
+on Windows x86_64, at most 1.7 GB in memory. With the C# gone, the two are
+not compared after each pass.
 
 Without `--each-pass` the C#'s SIL of a program with async functions
 carries more than the port's (1,181 more functions at `-O0` for 10-chat):
@@ -1050,7 +1053,7 @@ files or the package a harness is built from) builds the `@bench`
 functions into a harness at the level asked (`-O2` by default), keeps a
 package's in `target/harness/<package>/bench` (`ResultCache`), and runs
 it; `--job`, `--compare <ref>` (`git archive`, read with
-Sable.IO.Archives' tar), `--history`'s stamp and `--sil`/`--asm`
+Sable.IO.Archives' tar), `--history`'s stamp and `--emit sil|asm`
 (`CodeGen/NativeAssembly.sb`) are the driver's. `sable fuzz`
 (`Driver/FuzzCommand.sb`, `CodeGen/FuzzBuild.sb`,
 `Syntax/TokenDictionary.sb`) builds the `@fuzz` targets as a library
@@ -1195,7 +1198,19 @@ GitHub release into `target/bootstrap/` and checks it; `bootstrap.py
 stages` builds compiler/ with it (stage 1, a dev build), then with stage 1
 (stage 2), then with stage 2 (stage 3), and fails unless stages 2 and 3
 are the same program. ci.yml's `bootstrap` job runs it on Linux, macOS and
-Windows.
+Windows, after checking that the pin is the latest release (a push fails
+when it is not, a pull request warns).
+
+A release is built the same way, each stage with `--release`
+(`bootstrap.py stages --release`, release.yml, #705): stage 2, built
+by stage 1, both optimised, is the compiler shipped, and stage 3, built
+optimised by stage 2, must be the same program, so that an optimisation
+that miscompiles the compiler fails the release instead of shipping; a
+slice of the tests runs on stage 2 before it is packaged. Once the
+release is published, release.yml's `pin` job opens a pull request moving
+`release.txt` to it: compiler/ may use what a release adds to the
+language only once it is pinned, and each release moves the pin to itself
+(CONTRIBUTING.md, "Releasing").
 
 The released compiler carries its own library and runtime (the C#'s as
 .NET resources, the port's as `#embed` constants). Up to 0.9.2 neither can
@@ -1224,23 +1239,31 @@ change to the C# that compiler/ and lib/ need: it can when, with it,
 Stages 2 and 3 run without it: stage 1 embeds the checkout's lib/ and
 runtime/, and builds with them.
 
-Stages 2 and 3 are not compared byte for byte, because two builds of one
-program never are, nor as LLVM IR, which a package's build does not keep
-(each unit's `.ll` is a temporary file, compiled and deleted;
-`--emit llvm-ir` is for a file). What differs is the linker's record of
-the link, measured on Windows by building one package twice with one
-compiler: the link's time, the PDB's GUID and its path, which holds the
-linking process's id (`hello.exe.<pid>.pdb`); a path of another length
-moves what follows it in `.rdata`, and the code referring to it, so
-`stages` links with `LINK=/PDBALTPATH:sable.pdb` (lld-link reads `LINK`).
-On Linux the ELF symbol table names each unit by its temporary `.ll` file
-(the IR has no `source_filename`) and the build ID hashes that; on macOS
-the debug map names each object by its path in the build cache, which is
-keyed by the compiler that built it, and its time, and the UUID and code
-signature hash those. `bootstrap.py compare` therefore compares what the
-loader maps: every loaded section, at its address, with the debug
-directory zeroed (PE) or outside it (ELF's notes, Mach-O's load commands
-and `__LINKEDIT`). Debug information is not compared.
+Stages 2 and 3 are compared byte for byte on Linux and Windows: two
+builds of one program by one compiler are the same bytes there (#686).
+What used to differ was the link's record of where and when it ran and of
+the names its inputs had: the link's time, the PDB's GUID and its path,
+which held the linking process's id (`hello.exe.<pid>.pdb`); the name of
+each unit's temporary `.ll` file, which the IR, having no
+`source_filename`, was named by (an ELF or COFF file symbol, a bitcode
+module's name, the GUIDs ThinLTO gives local functions); the temporary
+paths CodeView names the object and clang's directory by, and the time in
+a COFF object's header; an archive's members, named by their temporary
+paths; and the objects' paths in the build cache, which hash the compiler
+that made them and which ThinLTO orders what it imports by, so that a
+release build's code moved. Now the IR names itself by its unit, the
+runtime is compiled where its source is by its path from there, objects
+are archived by their own names, and a link runs in a directory of its
+own with each input there under a name that is its place among the
+inputs (`NativeBuild.linkIn`), lld-link with `/Brepro`, `/PDBALTPATH`
+and `/PDBSOURCEPATH`. On macOS the debug map still names each object by
+its path in the build cache, which is keyed by the compiler that built
+it, with its time, and the UUID and code signature hash those, so
+`bootstrap.py compare` compares what the loader maps there: every loaded
+section, at its address, outside the load commands and `__LINKEDIT`.
+A build with debug information names its source files where they are, for
+a debugger to find: it is the same bytes when built again in the same
+place, and a build without (`--release`) wherever it is built.
 
 Where it stands, on Windows x86_64: 0.9.2 stops in 30 s at stage 1, on
 `@syntax`'s S3232 for every slot of `SyntaxNode` (nodes made by `@syntax`'s
@@ -1561,7 +1584,7 @@ are these):
 - **Fuzzers**: the syntax mutator and random soups, the compiler on
   mutated programs, the differential fuzzer, the resolver's (5).
 - **Whole classes with no file in tests/compiler** when first sorted
-  (DebuggerTests, HostingTests and HotReloadTests have one since):
+  (DebuggerTests, GdbTests, HostingTests and HotReloadTests have one since):
   GdbTests (7), InterfaceCompileTests (5), LibrarySymbolsTests (11), LibrarySourceTests
   (3), LibraryTierTests (7), LineEditorTests (6), NativeModeTests (4),
   ProfileGuidedTests (1), TestRunnerStopTests (3), and those above.
@@ -1593,7 +1616,10 @@ To be done after the deletion, each in its issue:
    command wrote) and `check: absent <path>`, and a stderr grep for
    output with addresses. The registry tests then run `sable registry
    serve` (the port has it) as a `before:` in the background, on
-   loopback.
+   loopback. Done in #687 with `steps`: `file`/`files` show what a
+   command wrote or left, `start`, `send`, `signal`, `wait` and `end`
+   drive a program in the background, and `sable dump ir --after-llvm`
+   shows the IR after clang's passes, which item 5 no longer drops.
 3. **Keep as cases, newly written** what guards the library's interface
    (AGENTS.md "The library's interface"): `LibrarySymbolsTests` and
    `LibrarySourceTests` as `cli/` cases of a build with
@@ -1602,14 +1628,24 @@ To be done after the deletion, each in its issue:
    second build's `-v` output; `LibraryTierTests` as `sable check lib`
    (S3239). And `sable dump reparse` (the port's own, which the C# lacks)
    over tests/corpus in place of the C#'s incremental-reparse tests.
+   Done in #691: `tests/compiler/cli/library-interface.sb` (`dump sil`
+   with `SABLE_LIBRARY_SYMBOLS=interface`, and the runner's `agree-env:`
+   for `source`), `library-tiers.sb` (S3239 of a core module's import),
+   `tests/compiler/syntax/reparse.sb`; what only the API tells (the
+   symbols made, a compilation against them, damaged symbols, the
+   headers, the tiers' list and import chains, the named incremental
+   edits) as `compiler/tests/Driver/LibrarySymbolsTests.sb` and
+   `LibraryTierTests.sb`, `compiler/tests/Symbols/LibrarySourceTests.sb`
+   and `compiler/tests/Syntax/IncrementalTests.sb`. The warm build's
+   guard was already `build-cache-tests.sb`'s
+   `a-warm-build-parses-no-file-of-the-standard-library`.
 4. **Port the fuzzers as `@fuzz` targets** of the compiler (the mutator,
    the parser's round trip, the resolver), run by `sable fuzz` from
    fuzz.yml: with item 1's file mode, `sable fuzz compiler/src
    compiler/fuzz`.
 5. **Drop**: timing and throughput (no test may depend on the clock),
    harness internals (the port's harness is tested by its output),
-   interpreter and SABLE_STATS counters, IR after clang -O2, red-node
-   identity, the C# lint plugins and the visualiser (gone). The debugger
+   interpreter and SABLE_STATS counters, red-node identity, the C# lint plugins and the visualiser (gone). The debugger
    tests (DebuggerTests, GdbTests) are not dropped: they become
    `requires: lldb` (or `gdb`) cases where what they check is a command's
    output (the test job installs lldb; `cli/gdb-scripts-tests.sb` is one
@@ -1648,16 +1684,30 @@ the compiler's release build (`compiler/target/release/sable`, recorded as
 `benchmarks/selfhost/history.tsv`, where its rows are compared with the C#
 one's of the same platform (`csharp-r2r`, the C# as it was released, up to
 0.9.3, kept as the bar). The *Benchmarks* workflow's `compiler` job records
-the compiler's on each run.
+the compiler's on each run, and the C#'s where `history.tsv` has none for
+the runner's platform (or on request, `-f csharp=true`): the last C#
+release, which `tools/selfhost/csharp-release.txt` pins (`bootstrap.py
+fetch --pin`), on a checkout of its own tag `v0.9.3` (`baseline.py
+--tree`), since it cannot check today's library. Its rows, with that
+tag's commit, are in the job's artifact, and are committed by hand.
 
 ### The port's release build (#666)
 
 CI tests the port as `sable build --release` builds it in `compiler/` (-O3,
-ThinLTO): its dev build, unoptimised and checked, took 3 to 8 times the C#
-driver's time on the tests. The dev build is still built, beside it, for the
-comparisons with the C# (ci.yml's `selfhost-dev` and `selfhost-compare`),
-where its checks (exclusivity, ARC, the SIL verifier after every pass,
-`#if DEBUG`) run on the corpus.
+ThinLTO; `.github/actions/build-port`'s default profile): its dev build,
+unoptimised and checked, took 3 to 8 times the C# driver's time on the
+tests. Every job that runs the compiler (ci.yml's tests, the nightly
+`compiler-tests.yml`, coverage, fuzz, the benchmarks) takes that build. The
+dev build, which adds the checks (exclusivity, ARC, the SIL verifier after
+every pass, `#if DEBUG`), was built beside it for the comparisons with the
+C# (ci.yml's `selfhost-dev` and `selfhost-compare`) until the C# was
+deleted; no job builds it now, and `build-port` builds it only when asked
+(`profile: dev`). The shards were cut to match: `selfhost-tests` three on
+Linux and Windows and six on macOS (from 8 to 10), `library-tests` four and
+five (from 28 and 35), balanced by `tools/ci/compiler-test-weights.txt` and
+`tools/ci/library-test-weights.txt`, which `tools/compiler-tests.py
+--weigh` and `tools/library-tests.py --weigh` rewrite from the times a
+run's shards upload.
 
 Measured on Windows (24 cores, 32 GB, shared with other agents), each run
 twice, the faster kept; the C# is its Release build (JIT, not ReadyToRun),
@@ -1695,8 +1745,280 @@ edit took 772 ms at p50 against 333 ms: two places where the port is not
 yet "no slower, no bigger". On Linux and macOS that run measured the C#'s
 compile rows (Linux: 1.2 to 1.4 times Windows') and then hung in
 `tools/lsp-bench.py`, which waited without end for diagnostics; it now
-gives up after five minutes, saying on what, so their rows are to come
-from the next run.
+gives up after five minutes, saying on what. No C# rows of theirs were
+kept before the C# was deleted, and that job no longer builds the C#: it
+now measures the C# release 0.9.3 on its tag where `history.tsv` has no
+`csharp-r2r` rows for the runner's platform (above), so Linux's and
+macOS's come from its next run, to be committed from its artifact. They
+are of the library at v0.9.3, not of today's, which the C# cannot check:
+of the same workloads, but not the same files as the port's rows.
+
+### Where a release build of `compiler/` spends its time (#703)
+
+`sable build --timings` breaks a build into phases, each in wall and
+processor time (this process's; on Windows not its clangs', which the
+system does not report to it), every SIL pass a phase of its own
+(`pass: <name>`, summed over the units; `pass: verify` is the verifier the
+passes end with), then the most memory the build held. `passes` is the sum
+of the `pass:` rows; `bind` holds `bind: declare` and `bind: signatures`.
+
+Measured on Windows (24 cores, shared with seven other agents' builds and
+tests, so the wall times move by 10–30% between runs) on 9 Dec 2026:
+`sable -j 2 build --release --timings` in a copy of `compiler/` at 0391f861
+with this change, each cold build with an empty `SABLE_HOME` and no
+`target/`, the warm one the same command just after it. "Tree" is the
+processor time of the build and every process it started, clang and lld
+among them, and "peak commit" the most memory the whole tree had committed
+(both from a Windows job object); "own" is the compiler's process alone.
+
+| Builder | cold: wall | own CPU | tree CPU | own peak | peak commit | warm: wall | own CPU | peak |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0.10.0 (released) | 911 s | 403 s | 1,249 s | 3,515 MB | 7,305 MB | 47 s | 4.3 s | 752 MB |
+| 0391f861 (baseline) | 685 s | 369 s | 1,130 s | 3,734 MB | 7,280 MB | 28 s | 4.0 s | 762 MB |
+| 0391f861 + `--timings` phases, run 1 | 885 s | 425 s | 1,292 s | 2,885 MB | 7,257 MB | 38 s | 4.4 s | 733 MB |
+| the same, run 2 | 772 s | 411 s | 1,215 s | 3,201 MB | 7,337 MB | 28 s | 3.3 s | 733 MB |
+
+The builders do the same work (8 units compiled, 567 MB of IR); the
+spread between them is the machine's load, not the compiler: the own CPU
+of every cold build is 370–425 s, and the rest of the tree's 760–870 s is
+clang's and lld's. A build of `compiler/` is a third the compiler's work
+and two thirds LLVM's.
+
+The cold build by phase (the instrumented build; seconds of wall time, run
+1 / run 2, and the share of run 2's 771 s):
+
+| Phase | Time | Share | What it is |
+|---|---:|---:|---|
+| generate | 16.6 / 21.6 s | 2.8% | the package's generators, run on its 386 files (PackageGenerators) |
+| fingerprint, parse, interface, unit graph | 3.5 / 3.1 s | 0.4% | reading and hashing the files, parsing them, writing each unit's `.sbi` |
+| bind | 15.1 / 18.6 s | 2.4% | declaring (0.9–1.1 s), signatures (0.5 s), checking every unit's bodies |
+| sil | 38.5 / 36.5 s | 4.7% | lowering each unit to SIL (SilGen.lowerUnit) |
+| verify | 12.1 / 12.3 s | 1.6% | the verifier on each unit as lowered, before the passes |
+| passes | 295.3 / 289.4 s | 37.6% | the `-O3` SIL passes on the 8 units, on one thread (below) |
+| emit | 66.8 / 65.3 s | 8.5% | LLVM IR as text, 567 MB of it (LlvmEmitter) |
+| clang (units, summed) | 238.0 / 202.6 s | 26.3% | clang on each unit's IR to ThinLTO bitcode, two at a time (`-j 2`) |
+| clang (wait) | 4.8 / 2.9 s | 0.4% | the runtime's archive |
+| link | 160.8 / 109.9 s | 14.3% | lld-link: the ThinLTO backend over every unit, and the link |
+
+The phases add up to 99% of the build; in-process phases took as much
+processor time as wall time (one thread), but for `sil`, `bind` and the
+generators, which waited a little on the machine.
+
+The SIL passes, the heaviest 15 (both runs; a pass the list runs twice is
+summed):
+
+| Pass | Time | Pass | Time |
+|---|---:|---|---:|
+| simplify (twice) | 53.8 / 50.7 s | promote-to-stack | 17.8 / 16.5 s |
+| forward-copies (twice) | 25.5 / 29.4 s | verify (after the passes) | 16.8 / 16.7 s |
+| version-loops | 26.5 / 29.1 s | inline | 10.3 / 9.9 s |
+| promote-slots | 27.6 / 27.3 s | take-payloads | 8.3 / 9.3 s |
+| specialise-closures | 27.6 / 24.9 s | borrow-lets | 8.2 / 7.7 s |
+| borrow-loads (twice) | 21.3 / 21.1 s | borrow-held | 6.5 / 7.6 s |
+| | | borrow-walks, canonical-loops, borrow-fields | 5–8 s each |
+
+The other seventeen took under 5 s each, 22 s together. The verifier, before
+and after the passes, is 29 s (3.8%) of a release build.
+
+A warm build with nothing changed (`fresh, 0 unit(s) compiled, 8 reused`)
+took 3.3–4.4 s of processor time: the generators 1.2–1.9 s of it (run again
+though their files are kept), hashing the files 0.3–0.6 s. Its wall time
+was 28–47 s with the machine loaded and 3.7–7.2 s when it was not, and it
+peaked at 733–762 MB, which a build that compiles nothing should not need.
+
+One file (`examples/09-todo-api.sb`, the same binary): at `-O2`, compiled
+whole, 145 s: compile 48 s (`bind: check` 6.6, `sil` 12.7, passes 25.5 of
+which simplify 6.5), emit 11 s, clang 85 s (one clang, the whole program
+and the library). At `-O0` the standard library's unit (`-Os`, 200 MB of
+IR) is built once into the cache: its passes took 73 s, simplify 33 s of
+them (45%), emit 29 s and clang 139 s.
+
+#### The three hot spots
+
+1. **The SIL passes, 34–38% of the build, on one thread.** Every unit is
+   lowered, verified, optimised and emitted in turn in one loop
+   (compiler/src/Driver/Build/IncrementalBuild.sb:1218, `lower` at :1230):
+   sil + verify + passes + emit are 404–413 s on one core while 23 more wait.
+   Within them Simplify is the heaviest pass, and in an `-Os` library unit
+   nearly half: its loop (compiler/src/SIL/Simplify.sb:55–68) runs all
+   thirteen of its rewrites over a function again after any one of them
+   changed it, and `directCalls` and `directWitnesses` build the
+   function's uses and dominators again on each run (Simplify.sb:84, 95,
+   147, 157). *Ideas:* lower and optimise the units on `-j` threads, as
+   their bodies are independent once bound (the library units first, whose
+   interfaces the rest read); and make Simplify a worklist that runs again
+   only the rewrites the last change can enable, and skips a function no
+   pass has changed since its last run.
+2. **clang on the units, 26–27%, never overlapping the compiler.** The
+   standard library's unit was compiled to its archive inside the lowering
+   loop, before the next unit started, and the workspace's units only after
+   all of them were lowered, in lock-step batches of `-j` that waited for
+   the slowest of each. *Done:* each unit's IR goes to clang as soon as it
+   is emitted, on a thread of its own, at most `-j` at once (`ClangPool`,
+   compiler/src/Driver/Build/ClangPool.sb), while the next unit is lowered;
+   the build waits only for the clangs still running when the last unit is
+   emitted, and each unit's IR is freed once its clang is done. What each
+   gave is read in the order the units were handed over, and the link's
+   inputs are in the units' order, so the program is the same bytes (a
+   build of `compiler/` by the builder before and after the change, in two
+   places, gave the same `sable.exe` and PDB). `clang (units, summed)` is
+   now the time the clangs took on their threads, beside the other phases,
+   and `clang (units, waited for)` the time the build stood waiting for
+   them. With no pool of workers (`SABLE_WORKERS=0`) a library unit's
+   clang and archive are run in turn on the build's thread, since the
+   archiver is run in a task that only that thread could run.
+
+   Measured as above (`-j 2`, cold, an empty `SABLE_HOME`), the build
+   before and after the change run at once, each in a copy of the
+   repository, twice; the second pair ran with the machine at 100%:
+
+   | Builder | wall | own CPU | tree CPU | own peak | peak commit |
+   |---|---:|---:|---:|---:|---:|
+   | before, run 1 | 695 s | 357 s | 1,144 s | 2,627 MB | 7,272 MB |
+   | after, run 1 | 499 s | 353 s | 1,072 s | 3,664 MB | 7,358 MB |
+   | before, run 2 | 1,389 s | 476 s | 1,301 s | 2,851 MB | 7,232 MB |
+   | after, run 2 | 1,134 s | 461 s | 1,303 s | 2,853 MB | 7,012 MB |
+
+   The build waited 15 s (run 1) and 21 s (run 2) for the units' clangs,
+   where it waited 199 s and 293 s before. The compiler's own peak moves
+   by a gigabyte between runs of the same build (the table above); a clang
+   running while the next unit is lowered holds up to three copies of its
+   unit's IR (as given, for the target, as written), which the build did
+   not hold beside a unit's lowering before.
+3. **The ThinLTO link, 14–19%.** lld-link runs the LTO backend over every
+   unit's bitcode, `-O3` again, in one process
+   (compiler/src/CodeGen/NativeObjects.sb:178, its cache at :192 helps only
+   a later build). Its input is 567 MB of IR, which each of the units
+   inflates by specialising again the generics it uses that another unit
+   has specialised too (about 14% more IR than one unit, #703's lead; the
+   units are cut at 2 MB of source, compiler/src/Driver/Build/PackageUnits.sb:38).
+   *Idea:* emit each specialisation in one unit, `linkonce_odr`, and
+   declare it in the others, so that neither clang nor the link compiles it
+   twice; and check how many threads the backend takes (lld-link's
+   `/opt:lldltojobs`; the tree's processor time suggests about four on
+   average, from what clang's two at a time leave).
+
+Smaller: the pre-pass verifier (IncrementalBuild.sb:1648) is 12 s of a
+release build, which the verifier after the passes would also catch,
+naming no pass; and the generators take 17–22 s of a cold build and 1–2 s
+of a warm one that keeps their files.
+
+Not measured: Linux and macOS; peak memory phase by phase (only the
+build's peak); clang's and lld's processor time phase by phase (Windows
+does not report a child's time to its parent; the tree's total is from the
+job object); the time before the build's clock starts (loading the
+workspace) and after it stops, which the warm builds' wall time, 2–3 times
+their `Finished` time, suggests is not nothing on a loaded machine.
+
+### Where `sable check` of `compiler/` spends its time (#706)
+
+`sable check --timings` writes the table `sable build --timings` does, for
+each target the check reads (PackageCheck.sb, PipelineCheck.sb): `generate`
+(the package's generators), `read` (its files), `library source`, `parse`,
+`bind: declare`, `library checked` (whether the library's bodies need
+binding, LibraryCheck), `bind: signatures`, `bind: bodies`, `sil checks`
+(SilGen.check: lowering for the moves, accesses and roots), `constants`,
+`warnings`, `lints` (and each lint as `lint: <name>`), `result cache` and
+`output`. The checks each body is given are timed apart from binding it,
+through Compilation.phaseSink: `bind: flow` (the control-flow graph and
+unreachable code), `bind: definite assignment`, `bind: escapes` (the
+escape, scope and cycle checks) and `bind: exits` (the reachability that
+binding an `if`, a `guard`, a `match` and a closure asks);
+`bind: bodies` is what is left of binding.
+
+Measured on Windows (24 cores, 32 GB, at 86% load from other agents' builds
+and tests, 4 GB free), 9 Dec 2026: the release port of 0391f861 + 39 with
+`--timings` added ("before") and with the fixes below ("after"), `sable
+check --timings` in a copy of `compiler/` at 9158273b (385 files, 9.6 MB)
+with `SABLE_LIBRARY_SOURCE` its copy of the repository, `target/check`
+removed before each run (else the result cache answers). "Cold" is an
+empty `SABLE_HOME`, "warm" the same `SABLE_HOME` just after. Each was run
+twice, interleaved; seconds of processor time, run 1 / run 2:
+
+| Phase | before, cold | after, cold | before, warm | after, warm |
+|---|---:|---:|---:|---:|
+| generate | 31.1 / 20.7 | 23.0 / 19.8 | 1.3 / 1.3 | 1.4 / 1.4 |
+| read | 2.7 / 2.7 | 2.8 / 2.8 | 2.7 / 2.5 | 3.0 / 2.5 |
+| parse | 0.0 / 0.0 | 0.0 / 0.0 | 3.0 / 1.3 | 2.9 / 3.0 |
+| bind: declare | 3.8 / 2.9 | 3.2 / 2.9 | 3.5 / 2.8 | 3.5 / 2.6 |
+| library checked | 0.8 / 0.8 | 1.1 / 1.0 | 0.7 / 0.8 | 0.8 / 0.7 |
+| bind: signatures | 1.2 / 1.1 | 1.2 / 1.1 | 1.1 / 1.1 | 1.0 / 1.0 |
+| bind: flow, definite assignment, escapes, exits | 2.6 / 2.8 | 2.2 / 2.5 | 2.6 / 2.5 | 2.5 / 2.3 |
+| bind: bodies | 29.1 / 29.3 | 25.0 / 24.1 | 27.8 / 28.9 | 25.3 / 21.3 |
+| sil checks | 62.3 / 65.1 | 51.1 / 51.1 | 62.0 / 64.6 | 53.0 / 41.6 |
+| lints | 33.1 / 36.7 | 5.7 / 5.9 | 33.7 / 35.7 | 6.7 / 5.4 |
+| constants, warnings, output, resolve, cache | < 0.1 | < 0.1 | < 0.1 | < 0.1 |
+| **the process** (wall) | 172 / 166 (194 / 205) | 120 / 115 (124 / 134) | 143 / 145 (163 / 162) | 104 / 84 (138 / 83) |
+
+The diagnostics of every run, and of `sable check lib`, were byte for byte
+those of the release port without `--timings` (47 warnings in `compiler/`,
+none in `lib`). A cold check differs from a warm one in `generate` alone:
+it compiles the generators the package can see, which a warm one finds in
+`SABLE_HOME`; `parse` is the library's files, parsed in parallel (its
+processor time is more than its wall time), which in a cold check the
+generators have already parsed.
+
+Threads: but for `parse`, every phase took as much processor time as wall
+time, less where the machine made it wait: a check binds and lowers on one
+thread, as the C#'s did (its GetAllDiagnosticsByFile was serial too).
+
+Where the time went before, by a sampling profile of a warm check (the
+Visual Studio collector, `VSDiagnostics start /attach`, 1 kHz, no
+elevation needed, on a `release(debug: true)` build of the same source,
+symbolised with `llvm-symbolizer` against its PDB; 153,000 samples):
+
+1. **The `unused_import` lint, 20%.** `UnusedImportLint.namesFrom` walked
+   every member of every type of every module, asking each for the file
+   scope of its declaration (a walk to the root of its tree,
+   Compilation.treeOf), once for each import of each file. The names a
+   module gives are now worked out once per run of the lints
+   (`ImportNames`): the lints went from 33–37 s to 5–7 s.
+2. **Walking every node of every file, 8%.** `SilGen.declarations`, with
+   no unit's gathered declarations, walked a file's nodes each time it was
+   asked: twice in `lowerAll`, once each for the builtins and the globals,
+   and as often again in the constants' generator. A file is now walked
+   once, its declarations kept and shared with the constants' generator
+   (`DeclarationWalks`).
+3. **`Conversions.supertypes`, 3%.** It compared each type it reached with
+   every type visited (`NamedTypeSymbol.equals`); it now compares it only
+   with those of its definition.
+
+What is left is the work itself, spread thin: lowering and its checks
+(the root checker 8% of the samples, the move checker, `FunctionLowering`),
+binding (overload resolution, member lookup), deallocation
+(`sable_release_last`, 7%), and smaller walks of every node
+(`checkAttributes` in declaring, the declaration statements and test
+functions each file's model looks for, `reachesIntoLibrary`), each 1–2%.
+`FunctionLowering.locate` finds a node's file by walking to its root for
+each statement and call (Compilation.treeOf, 1%); `Generators.yields` walks
+each body twice, once for its own binding and once for the calls to it
+(1%).
+
+So a check of `compiler/` takes about two thirds of the processor time it
+did cold, and three fifths warm. Against the C#'s 56 s (#666's table, the
+C# now deleted, so not measured again here): at the 0.69 of the cold
+runs, #666's 82 s would be about 57 s, which is an estimate, from a machine
+under a different load, not a measurement.
+
+What would make it faster still, and was not done:
+
+- **Binding files' bodies on `-j` threads.** The binder's state is not
+  safe to share: the compilation's tables (`semanticModels`,
+  `symbolsBySyntax`, the derived and inherited bodies, the generators'
+  tables, `equivalences`) are plain dictionaries filled as bodies bind;
+  binding writes into the symbols it reads (`isGeneratorKnown`,
+  `hiddenResultType`, a function's thrown type, a type's members by name)
+  and binds signatures lazily (TypeBinder); and lowering asks the semantic
+  models for bodies it has not bound. It would need those made eager before
+  the bodies (signatures, members, derived and inherited bodies), the rest
+  locked or kept per thread, and each file's diagnostics gathered in the
+  files' order, as now. Lowering for the checks has the same obstacle in
+  SilGen's tables.
+- **The generators of a cold check** (20–31 s): compiled anew in each
+  `SABLE_HOME`, as a build's are.
+
+Not measured: Linux and macOS; a quiet machine (the runs moved by 20–40%
+between one another); the C# compiler, deleted.
 
 ## What the C# compiler uses from .NET
 
@@ -1813,9 +2135,7 @@ casts: in Sable a `union` of value kinds.
    as one does (8.5 GB before), and leaves nothing behind
    (`SABLE_CHECK_LEAKS`).
 7. Smaller: regexes compiled at build time, an enum's cases listed,
-   redirecting the console, socket readiness (the interpreter polls), a
-   dynamic library's symbol as an address (`DynamicLibrary` calls it but
-   does not give it).
+   redirecting the console, socket readiness (the interpreter polls).
 
 ### What the C# leans on in the language
 

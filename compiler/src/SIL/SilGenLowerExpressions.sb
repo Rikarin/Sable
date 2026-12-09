@@ -105,15 +105,6 @@ extension FunctionLowering {
         return cast.questionOrBangToken != none
     }
 
-    /// True for 'x?[i]'.
-    static fn isChainedIndex(_ syntax: SyntaxNode) -> Bool {
-        guard let access = ElementAccessExpressionSyntax.cast(syntax) else {
-            return false
-        }
-
-        return access.questionToken != none
-    }
-
     fn expressionHere(_ bound: BoundExpression) -> SilValue? {
         if evaluated.count > 0, let once = evaluated[bound] {
             if once.type.isTrivial {
@@ -213,11 +204,10 @@ extension FunctionLowering {
 
         // 'd?[k]' of a dictionary, whose indexing gives an optional
         // already: that one, when there is a d.
-        if let flatIndex = bound as? BoundIndexAccess, flatIndex.type is OptionalTypeSymbol, let unwrapped = flatIndex.receiver as? BoundConversion, unwrapped.conversionKind == .Explicit,
-            unwrapped.operand.type is OptionalTypeSymbol, FunctionLowering.isChainedIndex(flatIndex.syntax) {
+        if let flatIndex = bound as? BoundIndexAccess, flatIndex.type is OptionalTypeSymbol, let chainedFrom = Binder.chainedIndexReceiver(flatIndex, core.optional) {
             return optionalChain(
                 bound,
-                unwrapped.operand,
+                chainedFrom,
                 { (through: BoundExpression) -> BoundExpression in
                     let made = BoundIndexAccess(flatIndex.syntax, flatIndex.type, through, flatIndex.indices)
                     made.subscriptFunction = flatIndex.subscriptFunction
@@ -607,11 +597,10 @@ extension FunctionLowering {
 
         // 'x?[i]': the binder unwraps x to index it, and wraps what it
         // gives; indexed only when there is an x, and none when not.
-        if kind == .OptionalWrap, let chainedIndex = conversion.operand as? BoundIndexAccess, let unwrapped = chainedIndex.receiver as? BoundConversion, unwrapped.conversionKind == .Explicit,
-            unwrapped.operand.type is OptionalTypeSymbol, FunctionLowering.isChainedIndex(chainedIndex.syntax) {
+        if kind == .OptionalWrap, let chainedIndex = conversion.operand as? BoundIndexAccess, let chainedFrom = Binder.chainedIndexReceiver(chainedIndex, core.optional) {
             return ExpressionCase(optionalChain(
                 conversion,
-                unwrapped.operand,
+                chainedFrom,
                 { (through: BoundExpression) -> BoundExpression in
                     let made = BoundIndexAccess(chainedIndex.syntax, chainedIndex.type, through, chainedIndex.indices)
                     made.subscriptFunction = chainedIndex.subscriptFunction
@@ -725,6 +714,11 @@ extension FunctionLowering {
         // 'error as? IoError', of any error: the one it boxes.
         if marked && isAnyError(conversion.operand.type) && !(castTarget(SilGen.asked(conversion, conversion.type)) is ExistentialTypeSymbol) {
             return ExpressionCase(errorCast(conversion))
+        }
+
+        // 'n as? Status': the case an integer is, or none.
+        if marked, let to = castTo(conversion) as? NamedTypeSymbol, to.typeKind == .Enum, core.isInteger(sub(conversion.operand.type)) {
+            return ExpressionCase(caseOfInteger(conversion, to))
         }
 
         // 'x as? Dog' and 'x as! Dog': a downcast, checked as the program runs.
@@ -875,7 +869,7 @@ extension FunctionLowering {
         }
 
         if let receiver = access.receiver, !fieldSymbol.isComputed, !fieldSymbol.isStatic {
-            return ExpressionCase(asRead(fieldAccess(access, receiver, fieldSymbol), access))
+            return ExpressionCase(fieldAccess(access, receiver, fieldSymbol))
         }
 
         return none
@@ -1055,8 +1049,8 @@ extension FunctionLowering {
     fn assignmentValueOf(_ assigning: BoundAssignment) -> SilValue? {
         // 'a.next?.v = 9' stores only when there is a next, evaluating the
         // value only then: its value is optional.
-        if let chainedTarget = assigning.target as? BoundFieldAccess, let chainedFrom = chainedTarget.receiver, isChainedThrough(chainedFrom, chainedTarget.field) {
-            return chainedAssignment(assigning, chainedTarget, chainedFrom, asValue: true)
+        if let root = Binder.chainRoot(assigning.target, core.optional) {
+            return chainedAssignment(assigning, root, asValue: true)
         }
 
         guard let type = lowerType(assigning.value.type) else {
@@ -1089,6 +1083,12 @@ extension FunctionLowering {
     /// not be.
     fn evaluateTargetOnce(_ assigning: BoundAssignment, _ heldNodes: inout BoundExpression[>..]) -> Bool {
         guard let written = AssignmentExpressionSyntax.cast(assigning.syntax), written.operatorToken.kind != SableKind.EqualsToken.raw else {
+            return true
+        }
+
+        // Through a chain, what the place is reached by is evaluated once
+        // the chain has a value, and only then (chainedAssignment).
+        if Binder.chainRoot(assigning.target, core.optional) != none {
             return true
         }
 
@@ -1330,8 +1330,8 @@ extension FunctionLowering {
     }
 
     fn assignmentHere(_ assigning: BoundAssignment) -> SilValue? {
-        if let chainedTarget = assigning.target as? BoundFieldAccess, let chainedFrom = chainedTarget.receiver, isChainedThrough(chainedFrom, chainedTarget.field) {
-            return chainedAssignment(assigning, chainedTarget, chainedFrom)
+        if let root = Binder.chainRoot(assigning.target, core.optional) {
+            return chainedAssignment(assigning, root)
         }
 
         if isInlineMember(assigning.target) {

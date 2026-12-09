@@ -1,0 +1,138 @@
+module Main
+
+// 'sable repl''s line editor (Driver/Repl/LineEditor.sb): editing, history
+// and completion, driven by keys given in turn. The items of v0.9.3's
+// tests/Sable.CodeGen.Tests/LineEditorTests.cs that #690 lists. Run from
+// the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.IO
+import Sable.Testing
+import Sable.Text
+
+/// Keys given one at a time, and what the editor wrote.
+final class KeyScript {
+    var keys: KeyEvent[>..]
+    var next = 0
+    let written = TextBuilder()
+
+    init(_ keys: KeyEvent[>..]) {
+        self.keys = keys
+    }
+
+    fn read() -> KeyEvent? {
+        if next >= keys.count {
+            return none
+        }
+
+        next += 1
+        return keys[next - 1]
+    }
+}
+
+fn typed(_ text: String) -> KeyEvent[>..] {
+    var keys: KeyEvent[>..] = []
+    for c in text {
+        keys.append(KeyEvent(.Character(c)))
+    }
+
+    return keys
+}
+
+fn pressed(_ key: Key) -> KeyEvent => KeyEvent(key)
+
+fn withControl(_ c: Char) -> KeyEvent => KeyEvent(.Character(c), modifiers: .control)
+
+fn lineEditor(_ script: KeyScript, _ complete: @escaping (String) -> String[>..] = { _ in [] }) -> LineEditor =>
+    LineEditor({ script.read() }, { script.written.append($0) }, complete)
+
+fn readLineOf(_ editor: LineEditor) -> String? => editor.readLine("> ").line
+
+@test
+fn typesMovesAndDeletesWithinTheLine() {
+    // "lt x": Home, Right, insert 'e' gives "let x"; End, Backspace, 'y'.
+    var keys = typed("lt x")
+    keys.append(contentsOf: [pressed(.Home), pressed(.Right)])
+    keys.append(contentsOf: typed("e"))
+    keys.append(contentsOf: [pressed(.End), pressed(.Backspace)])
+    keys.append(contentsOf: typed("y"))
+    keys.append(pressed(.Enter))
+    expect(readLineOf(lineEditor(KeyScript(keys))) == "let y")
+}
+
+@test
+fn cutsToEitherEnd() {
+    // "abcd|ef" cut to the end gives "abcd"; "abc|d" cut to the start, "d".
+    var keys = typed("abcdef")
+    keys.append(contentsOf: [pressed(.Left), pressed(.Left), withControl('k'), pressed(.Left), withControl('u'), pressed(.Enter)])
+    expect(readLineOf(lineEditor(KeyScript(keys))) == "d")
+
+    var start = typed("ab")
+    start.append(contentsOf: [withControl('a'), pressed(.Delete), pressed(.Enter)])
+    expect(readLineOf(lineEditor(KeyScript(start))) == "b")
+}
+
+@test
+fn recallsEarlierLinesAndTheOneBeingWritten() {
+    var keys = typed("first")
+    keys.append(pressed(.Enter))
+    keys.append(contentsOf: typed("second"))
+    keys.append(pressed(.Enter))
+    keys.append(contentsOf: typed("draft"))
+    keys.append(contentsOf: [pressed(.Up), pressed(.Up), pressed(.Enter), pressed(.Up), pressed(.Down)])
+    keys.append(contentsOf: typed("new"))
+    keys.append(pressed(.Enter))
+    let editor = lineEditor(KeyScript(keys))
+    expect(readLineOf(editor) == "first")
+    expect(readLineOf(editor) == "second")
+    expect(readLineOf(editor) == "first")
+    expect(readLineOf(editor) == "new")
+    expect(editor.history == ["first", "second", "first", "new"], "\(editor.history)")
+}
+
+@test
+fn tabCompletesAName() {
+    let names: String[>..] = ["total", "twice", "print"]
+    let complete = { (start: String) -> String[>..] in
+        names.filter({ $0.hasPrefix(start) })
+    }
+
+    var keys = typed("pr")
+    keys.append(contentsOf: [pressed(.Tab), pressed(.Backspace)])
+    keys.append(contentsOf: typed("("))
+    keys.append(pressed(.Enter))
+    expect(readLineOf(lineEditor(KeyScript(keys), complete)) == "print(")
+
+    // Several fit: as far as they agree, then the list.
+    var several = typed("t")
+    several.append(contentsOf: [pressed(.Tab), pressed(.Enter)])
+    let script = KeyScript(several)
+    expect(readLineOf(lineEditor(script, complete)) == "t")
+    let written = script.written.build()
+    expect(written.contains("total  twice"), written)
+}
+
+@test
+fn ctrlCDropsTheLineAndCtrlDEndsInput() {
+    var keys = typed("oops")
+    keys.append(contentsOf: [withControl('c'), withControl('d')])
+    let editor = lineEditor(KeyScript(keys))
+    let dropped = editor.readLine("> ")
+    expect(dropped.line == "" && dropped.cancelled)
+    let ended = editor.readLine("> ")
+    expect(ended.line == none && !ended.cancelled)
+}
+
+@test
+fn theSessionCompletesWhatItKnows() {
+    let session = ReplSession([])
+    _ = session.submit("var total = 0")
+    _ = session.submit("fn twice(_ n: Int) -> Int { return n * 2 }")
+    _ = session.submit("1")
+    expect(session.completions("to").contains("total"))
+    expect(session.completions("tw").contains("twice"))
+    expect(session.completions("re").contains("res0"))
+    expect(session.completions("re").contains("return"))
+    expect(session.completions(":t").filter({ $0.hasPrefix(":t") }) == [":type"], "\(session.completions(":t"))")
+}

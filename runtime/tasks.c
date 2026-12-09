@@ -445,6 +445,28 @@ void sable_threads_begin(void) {
     for (SableGlobals *globals = all_globals; globals != NULL; globals = globals->next) {
         globals->share();
     }
+
+    spin_lock(&tracked_lock);
+    for (int64_t i = 0; i < immortal_count; i++) {
+        share_held(immortals[i]);
+    }
+
+    spin_unlock(&tracked_lock);
+}
+
+// What an immortal object holds, shared: every thread can reach it, as it
+// reaches a global, but the walk that shares stops at the immortal object,
+// which is never counted. What it holds is counted, as any other object is.
+static void share_held(SableObject *object) {
+    void (*saved)(void *) = visit_hook;
+    visit_hook = share_push;
+    int64_t base = share_count;
+    visit_object(object);
+    while (share_count > base) {
+        visit_object(share_stack[--share_count]);
+    }
+
+    visit_hook = saved;
 }
 
 // What an unowned reference names, for a walk that comes to one: with the

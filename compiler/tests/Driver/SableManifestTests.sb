@@ -1,0 +1,343 @@
+module Main
+
+// 'package.sb' and 'workspace.sb' (docs/05 §5.2;
+// Driver/Packages/ManifestEvaluator.sb, SableManifestEditor.sb): evaluated
+// to the manifest a 'sable.toml' would give, and edited by 'sable add' and
+// 'remove'. The items of v0.9.3's tests/Sable.CodeGen.Tests/SableManifestTests.cs
+// that #690 lists; its others are tests/compiler/packages cases. Run from
+// the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.Collections
+import Sable.IO
+import Sable.Testing
+
+/// A directory of its own for a test, removed when 'body' is done.
+fn withTemporaryDirectory(_ body: (String) throws -> Void) throws {
+    let temporary = try Temp.directory(startingWith: "sable-package-test-")
+    defer {
+        _ = try? temporary.remove()
+    }
+
+    try body("\(temporary.path)")
+}
+
+/// The manifest of 'text' as 'package.sb' in 'directory' under 'root'.
+fn loadedPackageSb(_ root: String, _ text: String, _ directory: String = "pkg") throws -> Manifest {
+    try writeUnder(root, "\(directory)/package.sb", text)
+    return try ManifestFiles.load(Path.join(root, directory))
+}
+
+@test
+fn aProfileSetsSizeStripRpathAndOverflowChecks() throws {
+    try withTemporaryDirectory({ root in
+        let manifest = try loadedPackageSb(root, """
+            import Sable.Build
+
+            let manifest = Package {
+                name: "small",
+                version: "1.0.0",
+                profiles: [
+                    .release(optLevel: 3, overflowChecks: false, optSize: .minSize, strip: .symbols, rpath: true),
+                    .dev(arcChecks: false, optSize: .size, strip: .debuginfo, debugAssertions: false, incremental: false),
+                ],
+            }
+            """)
+        expect(manifest.release.optLevel == "z")
+        expect(manifest.release.strip == .Symbols)
+        expect(manifest.release.rpath)
+        expect(!manifest.release.overflowChecks)
+        expect(manifest.dev.optLevel == "s")
+        expect(manifest.dev.strip == .DebugInfo)
+        expect(!manifest.dev.rpath)
+        expect(manifest.dev.overflowChecks)
+        expect(!manifest.dev.arcChecks)
+        expect(!manifest.dev.debugAssertions)
+        expect(!manifest.dev.incremental)
+        expect(manifest.release.incremental)
+    })
+}
+
+@test
+fn aPackageSbHasPublishingSettingsAndProfilesOfItsOwn() throws {
+    try withTemporaryDirectory({ root in
+        let manifest = try loadedPackageSb(root, """
+            import Sable.Build
+
+            let manifest = Package {
+                name: "shown",
+                version: "1.0.0",
+                readme: "README.md",
+                keywords: ["render", "gpu"],
+                include: ["src/**", "*.md"],
+                exclude: ["*.png"],
+                publish: false,
+                profiles: [
+                    .release(lto: .thin),
+                    .named("profiling", inherits: .release, debug: true),
+                ],
+            }
+            """)
+        let info = require(manifest.pkg)
+        expect(info.readme == "README.md")
+        expect(info.keywords == ["render", "gpu"])
+        expect(info.include == ["src/**", "*.md"])
+        expect(info.exclude == ["*.png"])
+        expect(!info.publish)
+        let profiling = try manifest.profileNamed("profiling")
+        expect(profiling.debug)
+        expect(profiling.optLevel == "3")
+        expect(profiling.lto == .Thin)
+    })
+}
+
+let designManifest = """
+    import Sable.Build
+
+    // The design document's example.
+    let manifest = Package {
+        name: "render-engine",
+        version: "0.4.2",
+        authors: ["A. \\"Quoted\\" Person"],
+        license: "MIT OR Apache-2.0",
+        targets: [.library(path: "src/lib.sb"), .executable("render", path: "src/main.sb")],
+        dependencies: [
+            .registry("sable-math", "1.2"),
+            .registry("image", "0.6", features: ["png", "jpeg"], defaultFeatures: false),
+            .path("platform", "../platform"),
+            .registry("vulkan-sys", "1", optional: true),
+            .registry("metal-sys", "1", optional: true, when: .os(.MacOS)),
+        ],
+        devDependencies: [.registry("bench-harness", "0.3")],
+        features: [
+            "default": ["vulkan"],
+            "vulkan": ["dep:vulkan-sys"],
+            "metal": ["dep:metal-sys"],
+        ],
+        profiles: [.release(optLevel: 3, lto: .fat, exclusivity: .off), .dev(leakCheck: true)],
+        lints: ["unused_import": "deny"],
+        build: .script("build.sb", allowExec: ["pkg-config"], allowWrite: ["$OUT_DIR"]),
+    }
+    """
+
+fn dependencyNames(_ dependencies: DependencySpec[>..]) -> String[>..] => dependencies.map({ (d: DependencySpec) -> String in d.name })
+
+@test
+fn theDesignDocumentsManifestEvaluates() throws {
+    try withTemporaryDirectory({ root in
+        let manifest = try loadedPackageSb(root, designManifest)
+        let info = require(manifest.pkg)
+        expect(info.name == "render-engine")
+        expect(info.version.description == "0.4.2")
+        expect(info.authors == ["A. \"Quoted\" Person"], "\(info.authors)")
+        expect(manifest.libPath == "src/lib.sb")
+        expect(manifest.bins.count == 1 && manifest.bins[0].name == "render" && manifest.bins[0].path == "src/main.sb")
+
+        expect(dependencyNames(manifest.dependencies) == ["sable-math", "image", "platform", "vulkan-sys", "metal-sys"], "\(dependencyNames(manifest.dependencies))")
+        let image = manifest.dependencies[1]
+        expect(!image.defaultFeatures)
+        expect(image.features == ["png", "jpeg"])
+        expect(manifest.dependencies[2].path == "../platform")
+        expect(manifest.dependencies[4].when == "os(macos)", manifest.dependencies[4].when ?? "none")
+        expect(dependencyNames(manifest.devDependencies) == ["bench-harness"])
+
+        expect(manifest.features["vulkan"] == ["dep:vulkan-sys"])
+        expect(manifest.release.optLevel == "3")
+        expect(manifest.release.lto == .Fat)
+        expect(!manifest.release.exclusivity)
+        expect(manifest.release.recorded["lto"] == "fat")
+        expect(manifest.dev.leakCheck)
+        let build = require(manifest.build)
+        expect(build.script == "build.sb")
+        expect(build.allowExec == ["pkg-config"])
+        expect(manifest.file.hasSuffix("package.sb"), manifest.file)
+    })
+}
+
+@test
+fn aManifestMayComputeWithFunctionsAndLoops() throws {
+    try withTemporaryDirectory({ root in
+        let manifest = try loadedPackageSb(root, """
+            import Sable.Build
+
+            let backends = ["vulkan", "metal"]
+
+            fn featureMap() -> [String: String[>..]] {
+                var map: [String: String[>..]] = ["default": [backends[0]]]
+                for backend in backends {
+                    let enables: String[>..] = ["dep:\\(backend)-sys"]
+                    map[backend] = enables
+                }
+                return map
+            }
+
+            fn optionalBackends() -> Dependency[>..] {
+                var all: Dependency[>..] = []
+                for backend in backends {
+                    all.append(.registry("\\(backend)-sys", "1", optional: true))
+                }
+                return all
+            }
+
+            let manifest = Package {
+                name: "renderer",
+                version: "1.0.0",
+                dependencies: optionalBackends(),
+                features: featureMap(),
+            }
+            """)
+        expect(dependencyNames(manifest.dependencies) == ["vulkan-sys", "metal-sys"], "\(dependencyNames(manifest.dependencies))")
+        expect(manifest.features["metal"] == ["dep:metal-sys"])
+        expect(manifest.features["default"] == ["vulkan"])
+    })
+}
+
+/// A workspace.sb's members, found from a member. The C# also checked the
+/// workspace whole (PackageBuilder.Check), which is a build: not here.
+@test
+fn aWorkspaceIsDeclaredInWorkspaceSb() throws {
+    try withTemporaryDirectory({ root in
+        try writeUnder(root, "ws/workspace.sb", """
+            import Sable.Build
+
+            let workspace = Workspace {
+                members: ["crates/*"],
+                exclude: ["crates/scratch"],
+            }
+            """)
+        try writeUnder(root, "ws/crates/a/package.sb", "import Sable.Build\nlet manifest = Package { name: \"a\", version: \"0.1.0\" }")
+        try writeUnder(root, "ws/crates/a/src/lib.sb", "module A\n\npublic fn one() -> Int {\n    return 1\n}")
+        try writeUnder(root, "ws/crates/b/package.sb", "import Sable.Build\nlet manifest = Package { name: \"b\", version: \"0.1.0\", dependencies: [.path(\"a\", \"../a\")] }")
+        try writeUnder(root, "ws/crates/b/src/lib.sb", "module B\n\nimport A\n\npublic fn two() -> Int {\n    return one() + 1\n}")
+        try writeUnder(root, "ws/crates/scratch/package.sb", "import Sable.Build\nlet manifest = Package { name: \"scratch\", version: \"0.1.0\" }")
+
+        let workspace = try Workspace.load(joinedPath([root, "ws", "crates", "b"]))
+        expect(workspace.isWorkspace)
+        var names = workspace.members.map({ (m: LocalPackage) -> String in m.name })
+        names.sort()
+        expect(names == ["a", "b"], "\(names)")
+        expect(workspace.current?.name == "b")
+    })
+}
+
+@test
+fn aGitDependencyTakesATagABranchOrARev() throws {
+    try withTemporaryDirectory({ root in
+        try writeUnder(root, "app/package.sb", """
+            import Sable.Build
+
+            let manifest = Package {
+                name: "app",
+                version: "0.1.0",
+                dependencies: [
+                    .git("a", "https://example.com/a", tag: "v1.0.0"),
+                    .git("b", "https://example.com/b", branch: "main", version: "0.3"),
+                    .git("c", "https://example.com/c", rev: "0123abcd"),
+                    .git("d", "https://example.com/d"),
+                ],
+            }
+            """)
+        let workspace = try Workspace.load(Path.join(root, "app"))
+        let dependencies = workspace.members[0].manifest.dependencies
+        fn named(_ name: String) -> DependencySpec => require(dependencies.first(where: { $0.name == name }))
+        expect(named("a").reference?.description == "tag=v1.0.0")
+        expect(named("b").reference?.description == "branch=main")
+        expect(named("b").version?.text == "0.3")
+        expect(named("c").reference?.description == "rev=0123abcd")
+        expect(named("d").git == "https://example.com/d")
+        expect(named("d").reference == none)
+    })
+}
+
+@test
+fn publishingCarriesTheEvaluatedManifestNotTheSable() throws {
+    try withTemporaryDirectory({ root in
+        try writeUnder(root, "lib/package.sb", "import Sable.Build\n// a comment\nlet manifest = Package { name: \"lib\", version: \"0.1.0\" }")
+        try writeUnder(root, "lib/src/lib.sb", "module Lib\n\npublic fn one() -> Int {\n    return 1\n}")
+        let files = try PackageOperations.published(Path.join(root, "lib"))
+        expect(files["package.sb"] == none)
+        let toml = String.fromUtf8Lossy(require(files["sable.toml"]))
+        expect(toml.contains("name = \"lib\""), toml)
+        expect(try Manifest.parse(toml).pkg?.name == "lib")
+    })
+}
+
+// ---- sable add / remove ----------------------------------------------------
+
+let multilineManifest = """
+    import Sable.Build
+
+    let manifest = Package {
+        name: "app",
+        version: "0.1.0",
+        dependencies: [
+            // the maths
+            .registry("sable-math", "1.2"),
+        ],
+    }
+    """
+
+@test
+fn addingToAListOfLinesKeepsItsLayoutAndComments() throws {
+    let edited = try SableManifestEditor.set(multilineManifest, "package.sb", "dependencies", "image", SableManifestEditor.element("image", "0.6", none))
+    expect(edited == """
+        import Sable.Build
+
+        let manifest = Package {
+            name: "app",
+            version: "0.1.0",
+            dependencies: [
+                // the maths
+                .registry("sable-math", "1.2"),
+                .registry("image", "0.6"),
+            ],
+        }
+        """, edited)
+}
+
+@test(arguments: [
+    ("dependencies: [],", "dependencies: [.path(\"util\", \"../util\")],"),
+    ("dependencies: [.registry(\"a\", \"1\")],", "dependencies: [.registry(\"a\", \"1\"), .path(\"util\", \"../util\")],"),
+    ("dependencies: [.path(\"util\", \"../old\")],", "dependencies: [.path(\"util\", \"../util\")],"),
+])
+fn addingToAOneLineListStaysOnOneLine(_ before: String, _ after: String) throws {
+    let text = "import Sable.Build\nlet manifest = Package {\n    name: \"app\",\n    version: \"0.1.0\",\n    \(before)\n}\n"
+    let edited = try SableManifestEditor.set(text, "package.sb", "dependencies", "util", SableManifestEditor.element("util", none, "../util"))
+    expect(edited == text.replacing(before, with: after), edited)
+}
+
+@test
+fn addingAKindOfDependencyTheManifestDoesNotHaveAddsTheField() throws {
+    let edited = try SableManifestEditor.set(multilineManifest, "package.sb", "devDependencies", "bench", SableManifestEditor.element("bench", "0.3", none))
+    expect(edited.contains("""
+            ],
+            devDependencies: [
+                .registry("bench", "0.3"),
+            ],
+        }
+        """), edited)
+}
+
+@test
+fn aComputedListIsNotGuessedAt() {
+    let text = "import Sable.Build\nfn all() -> Dependency[>..] { return [] }\nlet manifest = Package { name: \"app\", version: \"0.1.0\", dependencies: all() }\n"
+    let message = packageErrorOf({ () throws(PackageError) -> Bool in
+        _ = try SableManifestEditor.set(text, "package.sb", "dependencies", "a", ".registry(\"a\", \"1\")")
+        return true
+    })
+
+    expect(message.contains("computed, not a list"), message)
+    expect(message.contains(".registry(\"a\", \"1\")"), message)
+}
+
+@test
+fn removingTakesTheEntryAndItsLine() throws {
+    let added = try SableManifestEditor.set(multilineManifest, "package.sb", "dependencies", "image", SableManifestEditor.element("image", "0.6", none))
+    expect(try SableManifestEditor.remove(added, "package.sb", "image") == multilineManifest)
+    expect(try SableManifestEditor.remove(multilineManifest, "package.sb", "nothing") == none)
+
+    let oneLine = "import Sable.Build\nlet manifest = Package { name: \"a\", version: \"1.0.0\", dependencies: [.registry(\"x\", \"1\"), .registry(\"y\", \"2\")] }\n"
+    expect(try SableManifestEditor.remove(oneLine, "package.sb", "x") == oneLine.replacing(".registry(\"x\", \"1\"), ", with: ""))
+    expect(try SableManifestEditor.remove(oneLine, "package.sb", "y") == oneLine.replacing(", .registry(\"y\", \"2\")", with: ""))
+}

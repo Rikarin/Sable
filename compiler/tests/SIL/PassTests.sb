@@ -1,0 +1,528 @@
+module Compiler.SIL
+
+// Passes run alone on SIL written as text, and the pass manager's promise
+// to verify after every pass: the items of v0.9.3's
+// tests/Sable.SIL.Tests/PassTests.cs that tests/compiler's cases cannot
+// express (#690), test for test. Those that lower Sable source first are
+// in LoweredPassTests.sb, of module Main, where the library is. Run from
+// the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.Testing
+
+/// The module the text reads as, which must be SIL.
+fn sil(_ text: String) -> SilModule {
+    do {
+        return try SilParser.parse(text)
+    } catch {
+        fail("does not read: \(error.description())")
+        return SilModule()
+    }
+}
+
+/// The passes run over the module, which must stay valid SIL.
+fn run(_ silModule: SilModule, _ passes: (any SilPass)[>..]) {
+    do {
+        try SilPassManager.run(silModule, passes)
+    } catch {
+        fail(error.message)
+    }
+}
+
+/// Every instruction of the function, block after block.
+public fn instructions(_ function: SilFunction) -> SilInstruction[>..] {
+    var all: SilInstruction[>..] = []
+    for block in function.blocks {
+        all.append(contentsOf: block.instructions)
+    }
+
+    return all
+}
+
+/// How many of the function's instructions 'test' holds for.
+fn count(_ function: SilFunction, _ test: (SilInstruction) -> Bool) -> Int {
+    return instructions(function).filter(test).count
+}
+
+/// 'instruction' put first in 'block', as a test's change to what a pass
+/// left: a block's instructions say their block, which Compiler.SIL alone
+/// may set.
+public fn prepend(_ instruction: SilInstruction, to block: SilBlock) {
+    instruction.block = block
+    block.instructions.insert(instruction, at: 0)
+}
+
+/// What the interpreter returns from the function, which must be an Int.
+fn interpreted(_ silModule: SilModule, _ function: String) -> Int? {
+    guard let result = try? SilInterpreter(silModule).run(function) else {
+        fail("\(function) traps")
+        return none
+    }
+
+    return result as? Int
+}
+
+@test
+fn aSlotThatCouldBeReadUnsetIsLeftAlone() {
+    // Stored on one path only, then read after the join: there is no value
+    // to give the other path, so the slot stays.
+    let silModule = sil("""
+        sil @f : $(Bool) -> Int {
+        bb0(%0 : $Bool):
+          %1 = alloc_stack $Int
+          cond_br %0, bb1, bb2
+        bb1:
+          %2 = integer_literal $Int, 7
+          store %2 to [init] %1
+          br bb2
+        bb2:
+          %3 = load [trivial] %1
+          dealloc_stack %1
+          return %3
+        }
+        """)
+
+    run(silModule, SilPassManager.defaultPasses)
+    expect(count(require(silModule.find("f")), { $0 is AllocStackInst }) == 1)
+}
+
+/// Drops every terminator: blocks that no longer end.
+final class Vandal: SilPass {
+    var name: String => "vandal"
+
+    fn run(_ function: SilFunction) {
+        for block in function.blocks {
+            _ = block.instructions.removeLast()
+        }
+    }
+}
+
+/// The C# lowered 'fn one() -> Int { return 1 }'; this is its SIL.
+@test
+fn aPassThatBreaksSilIsCaughtAndNamed() {
+    let silModule = sil("""
+        sil @M.one : $() -> Int {
+        bb0:
+          %0 = integer_literal $Int, 1
+          return %0
+        }
+        """)
+    do {
+        try SilPassManager.run(silModule, [Vandal()])
+        fail("the broken SIL was not caught")
+    } catch {
+        expect(error.message.contains("'vandal'"), error.message)
+        expect(error.message.contains("does not end in a terminator"), error.message)
+    }
+}
+
+/// A temporary's slot of a struct reached a field at a time is a slot a
+/// field — but not in an async function where a suspension comes between
+/// its uses: its slots are its frame's fields, and a field promoted to a
+/// value is then one more, stored and loaded across every suspension.
+@test(arguments: [
+    ("", "", 3),
+    ("async ", "", 3),
+    ("async ", "apply %11() : $()", 1),
+])
+fn aTemporarysSlotIsSplitByFieldUnlessHeldAcrossASuspension(_ asyncness: String, _ between: String, _ slots: Int) {
+    let silModule = sil("""
+        sil_struct P { position: $Int, end: $Int, items: $[Int] }
+        sil @wait : $() async -> () {
+        bb0:
+          %0 = tuple $() ()
+          return %0
+        }
+        sil @f : $([Int]) \(asyncness)-> Int {
+        bb0(%0 : $[Int]):
+          %11 = function_ref @wait : $() async -> ()
+          %1 = alloc_stack $P, var "$iterator"
+          %2 = integer_literal $Int, 1
+          %3 = integer_literal $Int, 2
+          %10 = copy_value %0
+          %4 = struct $P (%2, %3, %10)
+          store %4 to [init] %1
+          %5 = struct_element_addr %1, #position
+          %6 = load [trivial] %5
+          \(between)
+          %7 = struct_element_addr %1, #end
+          %8 = load [trivial] %7
+          %9 = builtin "add_Int"(%6, %8) : $Int
+          destroy_addr %1
+          dealloc_stack %1
+          return %9
+        }
+        """)
+
+    run(silModule, [SplitSlots()])
+    expect(count(require(silModule.find("f")), { $0 is AllocStackInst }) == slots)
+}
+
+/// A slot whose fields are none of them trivial is split in an async
+/// function even where a suspension comes between its uses: no field of it
+/// can be promoted to a value, so its fields stay fields of the frame, one
+/// each — a task group's 'for await' iterator keeps the borrow of its group
+/// so.
+@test
+fn aSlotOfNoTrivialFieldIsSplitAcrossASuspension() {
+    let silModule = sil("""
+        sil_struct Q { first: $[Int], second: $[Int] }
+        sil @wait : $() async -> () {
+        bb0:
+          %0 = tuple $() ()
+          return %0
+        }
+        sil @f : $([Int]) async -> () {
+        bb0(%0 : $[Int]):
+          %1 = function_ref @wait : $() async -> ()
+          %2 = alloc_stack $Q, var "$iterator"
+          %3 = copy_value %0
+          %4 = copy_value %0
+          %5 = struct $Q (%3, %4)
+          store %5 to [init] %2
+          %6 = struct_element_addr %2, #first
+          %7 = load_borrow %6
+          end_borrow %7
+          apply %1() : $()
+          %9 = struct_element_addr %2, #second
+          %10 = load_borrow %9
+          end_borrow %10
+          destroy_addr %2
+          dealloc_stack %2
+          %11 = tuple $() ()
+          return %11
+        }
+        """)
+
+    run(silModule, [SplitSlots()])
+    expect(count(require(silModule.find("f")), { $0 is AllocStackInst }) == 2)
+}
+
+/// 'results[i].ring[k]': an entry of an inline array in an element is read
+/// where the array holds it, its borrow carried past the read, not the
+/// whole inline array copied out first (#486).
+@test
+fn anEntryOfAnInlineArrayInAnElementIsReadWhereItIs() {
+    let silModule = sil("""
+        sil_struct Entry { width: $F32, a: $Int, b: $Int, c: $Int }
+        sil_struct Result { count: $Int, ring: $@fixed_array(Entry, 8) }
+        sil_class Tree { results: $[Result] }
+        sil @note : $(Tree) -> () {
+        bb0(%0 : $Tree):
+          %1 = tuple $() ()
+          return %1
+        }
+        sil @f : $(Tree, Int, Int) -> F32 {
+        bb0(%0 : $Tree, %1 : $Int, %2 : $Int):
+          %3 = ref_element_addr %0, #results
+          %4 = load_borrow %3
+          %5 = builtin "array_get_borrowed"(%4, %1) : $Result
+          %6 = struct_extract %5, #ring
+          %7 = copy_value %6
+          end_borrow %4
+          %8 = builtin "array_get"(%7, %2) : $Entry
+          destroy_value %7
+          %9 = struct_extract %8, #width
+          %10 = function_ref @note : $(Tree) -> ()
+          apply %10(%0) : $()
+          return %9
+        }
+        """)
+
+    run(silModule, [ForwardCopies()])
+    let body = instructions(require(silModule.find("f")))
+    expect(!body.contains(where: { $0 is CopyValueInst || $0 is DestroyValueInst }), SilPrinter.print(silModule))
+    let reads = body.filter({ ($0 as? BuiltinInst)?.name == "array_get" })
+    require(reads.count == 1, SilPrinter.print(silModule))
+    expect(reads[0].operands[0] is StructExtractInst)
+    let readAt = require(body.firstIndex(where: { $0 === reads[0] }))
+    let endAt = require(body.firstIndex(where: { $0 is EndBorrowInst }))
+    expect(readAt < endAt, SilPrinter.print(silModule))
+}
+
+/// An element that holds an inline array, read out of an object's array to
+/// be passed to a call that could change the array, holds the array for
+/// the call (one retain) and is passed where it is, not copied whole
+/// (#486). A small one of plain data is still copied: that is cheaper than
+/// the retain and release.
+@test(arguments: [
+    ("$@fixed_array(F32, 9), b: $@fixed_array(F32, 9), w: $Int", true),
+    ("$@fixed_array(F32, 9), tag: $Tree", true),
+    ("$@fixed_array(F32, 2), w: $Int", false),
+])
+fn anElementPassedToACallIsPassedWhereItIsWhileItsArrayIsHeld(_ fields: String, _ inPlace: Bool) {
+    let silModule = sil("""
+        sil_struct Style { a: \(fields) }
+        sil_class Tree { styles: $[Style] }
+        sil @size : $(Style, Tree) -> F32 {
+        bb0(%0 : $Style, %1 : $Tree):
+          %2 = float_literal $F32, 1
+          return %2
+        }
+        sil @f : $(Tree, Int) -> F32 {
+        bb0(%0 : $Tree, %1 : $Int):
+          %2 = ref_element_addr %0, #styles
+          %3 = load_borrow %2
+          %4 = builtin "array_get"(%3, %1) : $Style
+          end_borrow %3
+          %5 = function_ref @size : $(Style, Tree) -> F32
+          %6 = apply %5(%4, %0) : $F32
+          destroy_value %4
+          return %6
+        }
+        """)
+
+    run(silModule, [ForwardCopies()])
+    let body = instructions(require(silModule.find("f")))
+    let reads = body.filter({ ($0 as? BuiltinInst)?.name.hasPrefix("array_get") ?? false })
+    require(reads.count == 1, SilPrinter.print(silModule))
+    let read = require(reads[0] as? BuiltinInst)
+    if !inPlace {
+        expect(read.name == "array_get")
+        return
+    }
+
+    expect(read.name == "array_get_borrowed", SilPrinter.print(silModule))
+    let held = require(read.operands[0] as? LoadInst, "the element is not read from a load")
+    expect(held.kind == .Copy)
+    expect(!body.contains(where: { $0 is LoadBorrowInst || $0 is EndBorrowInst }), SilPrinter.print(silModule))
+    let destroys = body.filter({ $0 is DestroyValueInst })
+    require(destroys.count == 1, SilPrinter.print(silModule))
+    expect(require(destroys[0] as? DestroyValueInst).value === held)
+    let destroyAt = require(body.firstIndex(where: { $0 === destroys[0] }))
+    let applyAt = require(body.firstIndex(where: { $0 is ApplyInst }))
+    expect(destroyAt > applyAt, SilPrinter.print(silModule))
+}
+
+let contexts = """
+    sil_class Read { s: $String }
+    sil_class Taken { s: $String }
+    sil_class Twice { s: $String }
+    sil_class Gone { s: $String }
+
+    sil @read : $(Object) -> Int {
+    bb0(%0 : $Object):
+      %1 = unchecked_ref_cast %0 : $Read
+      %2 = ref_element_addr %1, #s
+      %3 = load_borrow %2
+      end_borrow %3
+      %4 = integer_literal $Int, 1
+      return %4
+    }
+
+    sil @take : $(Object) -> Int {
+    bb0(%0 : $Object):
+      %1 = unchecked_ref_cast %0 : $Taken
+      %2 = ref_element_addr %1, #s
+      %3 = load [take] %2
+      destroy_value %3
+      %4 = integer_literal $Int, 2
+      return %4
+    }
+
+    sil @twice : $(Object) -> Int {
+    bb0(%0 : $Object):
+      %1 = integer_literal $Int, 3
+      return %1
+    }
+
+    sil @gone : $(Object) -> Int {
+    bb0(%0 : $Object):
+      %1 = integer_literal $Int, 4
+      return %1
+    }
+
+    sil @made : $() -> String {
+    bb0:
+      %0 = string_literal "made"
+      return %0
+    }
+
+    sil @f : $(String) -> Int {
+    bb0(%0 : $String):
+      %1 = function_ref @read : $(Object) -> Int
+      %2 = alloc_ref [stack] $Read
+      %3 = copy_value %0
+      %4 = ref_element_addr %2, #s
+      store %3 to [init] %4
+      %5 = partial_apply %1(%2) : $@thick () -> Int
+      %6 = apply %5() : $Int
+      destroy_value [uncounted] %5
+      %7 = function_ref @take : $(Object) -> Int
+      %8 = alloc_ref [stack] $Taken
+      %9 = copy_value %0
+      %10 = ref_element_addr %8, #s
+      store %9 to [init] %10
+      %11 = partial_apply %7(%8) : $@thick () -> Int
+      %12 = apply %11() : $Int
+      destroy_value [uncounted] %11
+      %13 = function_ref @twice : $(Object) -> Int
+      %14 = alloc_ref [stack] $Twice
+      %15 = copy_value %0
+      %16 = ref_element_addr %14, #s
+      store %15 to [init] %16
+      %17 = partial_apply %13(%14) : $@thick () -> Int
+      %18 = apply %17() : $Int
+      destroy_value [uncounted] %17
+      %19 = alloc_ref $Twice
+      %20 = copy_value %0
+      %21 = ref_element_addr %19, #s
+      store %20 to [init] %21
+      %22 = partial_apply %13(%19) : $@thick () -> Int
+      %23 = apply %22() : $Int
+      destroy_value %22
+      %24 = function_ref @made : $() -> String
+      %25 = apply %24() : $String
+      %26 = function_ref @gone : $(Object) -> Int
+      %27 = alloc_ref [stack] $Gone
+      %28 = copy_value %25
+      %29 = ref_element_addr %27, #s
+      store %28 to [init] %29
+      %30 = partial_apply %26(%27) : $@thick () -> Int
+      destroy_value %25
+      %31 = apply %30() : $Int
+      destroy_value [uncounted] %30
+      %32 = builtin "add_Int"(%6, %12) : $Int
+      %33 = builtin "add_Int"(%32, %18) : $Int
+      %34 = builtin "add_Int"(%33, %23) : $Int
+      %35 = builtin "add_Int"(%34, %31) : $Int
+      return %35
+    }
+    """
+
+/// The field is the context class's: it is held unowned only where every
+/// context of the class made is in the frame and captures so, and every
+/// function that reaches the field only reads it. One taken out by the
+/// closure's code, one class also made on the heap, and a value its
+/// function lets go before the closure goes keep their copies.
+@test
+fn aCaptureIsHeldUnownedOnlyWhereEveryContextOfItsClassMayHoldItSo() {
+    let silModule = sil(contexts)
+    BorrowCaptures().runModule(silModule)
+    expect(SilVerifier.verify(silModule).isEmpty)
+    let read = require(silModule.findType("Read") as? ClassType).unmanagedFields
+    expect(read.count == 1 && read.contains(0))
+    for name in ["Taken", "Twice", "Gone"] {
+        expect(require(silModule.findType(name) as? ClassType).unmanagedFields.isEmpty, name)
+    }
+
+    // Read's capture stored as it was lent; the others' copies stay.
+    expect(count(require(silModule.find("f")), { $0 is CopyValueInst }) == 4)
+
+    // In a unit, a closure's code another unit may have as well — not one
+    // of this unit's own functions — may be built there without the field
+    // unowned.
+    let unit = sil(contexts)
+    let info = SilUnitInfo()
+    for owned in ["f", "take", "twice", "gone", "made"] {
+        _ = info.owned.insert(owned)
+    }
+
+    unit.unit = info
+    BorrowCaptures().runModule(unit)
+    expect(require(unit.findType("Read") as? ClassType).unmanagedFields.isEmpty)
+    expect(count(require(unit.find("f")), { $0 is CopyValueInst }) == 5)
+}
+
+/// A 'let' in a loop that borrows what stays put is held in an unmanaged
+/// slot, stored each turn and never destroyed: the slot owns nothing, so
+/// the store of the next turn, '[init]' as the slot was managed, writes
+/// over the last turn's borrow and leaks nothing.
+@test
+fn aLetBorrowedInALoopIsStoredEachTurnOverTheLastTurnsBorrow() {
+    let silModule = sil("""
+        sil @f : $() -> Int {
+        bb0:
+          %0 = alloc_stack $String
+          %1 = alloc_stack $String
+          %2 = string_literal "abc"
+          store %2 to [init] %0
+          %3 = integer_literal $Int, 0
+          %4 = integer_literal $Int, 3
+          %5 = integer_literal $Int, 1
+          br bb1(%3)
+        bb1(%6 : $Int):
+          %7 = builtin "cmp_lt_Int"(%6, %4) : $Bool
+          cond_br %7, bb2, bb3
+        bb2:
+          %8 = load [copy] %0
+          store %8 to [init] %1
+          %9 = load_borrow %1
+          end_borrow %9
+          destroy_addr %1
+          %10 = builtin "add_Int"(%6, %5) : $Int
+          br bb1(%10)
+        bb3:
+          destroy_addr %0
+          dealloc_stack %1
+          dealloc_stack %0
+          return %6
+        }
+        """)
+
+    run(silModule, [BorrowLets()])
+    let function = require(silModule.find("f"))
+    let slots = instructions(function).filter({ $0 is AllocStackInst })
+    require(slots.count >= 2, SilPrinter.print(function))
+    expect(require(slots[1] as? AllocStackInst).unmanaged, SilPrinter.print(function))
+    expect(!instructions(function).contains(where: { ($0 as? LoadInst)?.kind == .Copy }), SilPrinter.print(function))
+    expect(interpreted(silModule, "f") == 3)
+}
+
+/// A '()' made before a suspension and used after it is made again where
+/// it is used, as a constant is: it holds nothing for the frame to keep.
+/// AsyncLowering refused one (#673), which the C# compiler's optimiser left
+/// in unspecialised code; a specialised build has none to give it, so the
+/// SIL is written here.
+@test
+fn aUnitLiveAcrossASuspensionIsMadeAgainWhereItIsUsed() {
+    let silModule = sil("""
+        sil @wait : $() async -> () {
+        bb0:
+          builtin "task_yield"() : $()
+          %0 = tuple $() ()
+          return %0
+        }
+        sil @keep : $(()) -> Int {
+        bb0(%0 : $()):
+          %1 = integer_literal $Int, 7
+          return %1
+        }
+        sil @f : $() async -> Int {
+        bb0:
+          %0 = tuple $() ()
+          br bb1(%0)
+        bb1(%1 : $()):
+          %2 = function_ref @wait : $() async -> ()
+          apply %2() : $()
+          %3 = function_ref @keep : $(()) -> Int
+          %4 = apply %3(%1) : $Int
+          return %4
+        }
+        """)
+
+    AsyncLowering.run(silModule)
+    let problems = SilVerifier.verify(silModule)
+    expect(problems.isEmpty, problems.joined(separator: "; "))
+}
+
+/// A profile is read from its text, and text that is not one is refused,
+/// saying why.
+@test
+fn aProfileIsReadFromItsText() {
+    let (read, problem) = ProfileData.parse("sable-profile 1\nsite\tM.f#0@ab\t12\ntarget\t10\tM.g\ntarget\t2\tM.h\n\nsite\tM.k#1@cd\t3\n")
+    expect(problem == none, problem ?? "")
+    let profile = require(read)
+    let f = require(profile.sites["M.f#0@ab"])
+    expect(f.total == 12)
+    expect(f.targets.map({ "\($0.function) \($0.count)" }) == ["M.g 10", "M.h 2"])
+    expect(require(profile.sites["M.k#1@cd"]).targets.isEmpty)
+
+    let (notOne, why) = ProfileData.parse("not a profile")
+    expect(notOne == none)
+    expect((why ?? "").contains("sable-profile 1"), why ?? "")
+    let (broken, whereNot) = ProfileData.parse("sable-profile 1\ntarget\t1\tM.g\n")
+    expect(broken == none)
+    expect((whereNot ?? "").contains("line 2"), whereNot ?? "")
+}

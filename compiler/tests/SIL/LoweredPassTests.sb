@@ -1,0 +1,305 @@
+module Main
+
+// The items of v0.9.3's tests/Sable.SIL.Tests/PassTests.cs that lower
+// Sable source before running passes on it (#690). They are in module
+// Main, where the library is: Library.forProgram gives a program the
+// library's files, as a build script's interpretation does
+// (BuildScripts.interpret). The SIL-text items are in PassTests.sb. Run
+// from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Testing
+
+/// 'source', as the file of module M, lowered with the library to SIL.
+fn lowered(_ source: String) -> SilModule {
+    let host = NativeTarget.host
+    let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set<String>(["DEBUG"]))
+    let tree = SourceFile("M.sb", ParsedFile.parse("module M\n\(source)", options))
+    var files: SourceFile[>..] = [tree]
+    files.append(contentsOf: Library.forProgram([tree], options))
+    let compilation = Compilation(files, options)
+    for (diagnostic, _) in compilation.getAllDiagnosticsByFile() where diagnostic.severity == .Error {
+        fail("error[\(diagnostic.id)]: \(diagnostic.message)")
+    }
+
+    let (silModule, lowering) = SilGen.lower(compilation)
+    for diagnostic in lowering where diagnostic.severity == .Error {
+        fail("error[\(diagnostic.id)]: \(diagnostic.message)")
+    }
+
+    return silModule
+}
+
+/// The passes run over the module, which must stay valid SIL.
+fn runPasses(_ silModule: SilModule, _ passes: (any SilPass)[>..]) {
+    do {
+        try SilPassManager.run(silModule, passes)
+    } catch {
+        fail(error.message)
+    }
+}
+
+/// What the interpreter returns from the function given 'arguments', or
+/// none when it traps.
+fn interpretedInt(_ silModule: SilModule, _ function: String, _ arguments: AnyValue[>..] = []) -> Int? {
+    guard let result = try? SilInterpreter(silModule).run(function, arguments) else {
+        return none
+    }
+
+    return result as? Int
+}
+
+/// How many copies the function makes: 'copy_value' and 'load [copy]'.
+fn copies(_ silModule: SilModule, _ function: String) -> Int {
+    return instructions(require(silModule.find(function))).filter({ $0 is CopyValueInst || ($0 as? LoadInst)?.kind == .Copy }).count
+}
+
+let shapes = """
+    open class Shape { open fn area() -> Int { return 0 } }
+    final class Square: Shape { override fn area() -> Int { return 4 } }
+    final class Circle: Shape { override fn area() -> Int { return 3 } }
+    final class Dot: Shape { override fn area() -> Int { return 1 } }
+    fn sum(_ shapes: Shape[>..]) -> Int {
+        var total = 0
+        for shape in shapes {
+            total = total + shape.area()
+        }
+        return total
+    }
+    fn each(_ values: Int[>..], _ f: (Int) -> Int) -> Int {
+        var total = 0
+        for value in values {
+            total = total + f(value)
+        }
+        return total
+    }
+    fn squares(_ n: Int) -> Int {
+        var shapes: Shape[>..] = []
+        for _ in 0..<n {
+            shapes.append(Square())
+        }
+        return sum(shapes)
+    }
+    fn mixed(_ n: Int) -> Int {
+        var shapes: Shape[>..] = []
+        for i in 0..<n {
+            if i % 2 == 0 {
+                shapes.append(Circle())
+            } else {
+                shapes.append(Square())
+            }
+        }
+        return sum(shapes)
+    }
+    fn scaled(_ k: Int) -> Int { return each([1, 2, 3]) { $0 * k } }
+    """
+
+/// A call through a vtable or a closure that a profile says nearly always
+/// reached one function tests for it and calls it directly: the guess is
+/// what runs when it is right — the call left for anything else is not
+/// reached — and the call is made as before when it is wrong. A profile of
+/// a function since changed is not used.
+@test
+fn aProfileGuessIsTestedForAndCalledDirectly() {
+    // The keys of the indirect call sites, as a build that counts them names them.
+    let counted = lowered(shapes)
+    runPasses(counted, SilPassManager.forLevel("2", InstrumentProfile("unused")))
+    let keys = require(counted.profileSites)
+    let sums = keys.filter({ $0.hasPrefix("M.sum#0@") })
+    let eaches = keys.filter({ $0.hasPrefix("M.each#0@") })
+    require(sums.count == 1 && eaches.count == 1, "the sites: \(keys)")
+    let sum = sums[0]
+    let each = eaches[0]
+    let profile = ProfileData([
+        sum: ProfileSite(1000, [(function: "M.Square.area", count: 990), (function: "M.Circle.area", count: 10)]),
+        each: ProfileSite(300, [(function: "M.scaled$closure0", count: 300)]),
+    ])
+
+    let silModule = lowered(shapes)
+    let use = UseProfile(profile)
+    runPasses(silModule, SilPassManager.forLevel("2", use))
+    expect(use.guessed == 2)
+    expect(interpretedInt(silModule, "M.squares", [10]) == 40)
+    expect(interpretedInt(silModule, "M.mixed", [10]) == 35)
+    expect(interpretedInt(silModule, "M.scaled", [2]) == 12)
+
+    // With the call left for anything else made a trap, the guess alone
+    // runs where it is right.
+    let guessed = lowered(shapes)
+    runPasses(guessed, SilPassManager.forLevel("2", UseProfile(profile)))
+    for name in ["M.sum", "M.each"] {
+        let tests = instructions(require(guessed.find(name))).filter({ (($0 as? CondBranchInst)?.condition as? BuiltinInst)?.name == "function_is" })
+        require(tests.count == 1, "\(name) tests \(tests.count) times")
+        let fallback = require(tests[0] as? CondBranchInst).whenFalse
+        let always = IntegerLiteralInst(SilType.bool, 1)
+        prepend(CondFailInst(always, "the call left for anything else"), to: fallback)
+        prepend(always, to: fallback)
+    }
+
+    expect(interpretedInt(guessed, "M.squares", [10]) == 40)
+    expect(interpretedInt(guessed, "M.scaled", [2]) == 12)
+    expect((try? SilInterpreter(guessed).run("M.mixed", [10])) == none, "the call left for anything else was reached")
+
+    // Too few calls, no function dominant enough, or a fingerprint of other
+    // SIL: no guess.
+    let (front, _) = require(sum.splitOnce("@"))
+    let unused = ProfileData([
+        sum: ProfileSite(10, [(function: "M.Square.area", count: 10)]),
+        each: ProfileSite(300, [(function: "M.scaled$closure0", count: 150)]),
+        front + "@0000000000000000": ProfileSite(1000, [(function: "M.Square.area", count: 1000)]),
+    ])
+    let stale = UseProfile(unused)
+    runPasses(lowered(shapes), SilPassManager.forLevel("2", stale))
+    expect(stale.guessed == 0)
+}
+
+/// The key of the one indirect call in the function 'name' of 'source', as
+/// a build that counts the calls names it.
+fn siteKey(_ source: String, _ name: String) -> String {
+    let counted = lowered(source)
+    runPasses(counted, SilPassManager.forLevel("2", InstrumentProfile("unused")))
+    let keys = require(counted.profileSites).filter({ $0.hasPrefix("\(name)#0@") })
+    require(keys.count == 1, "the sites: \(keys)")
+    return keys[0]
+}
+
+/// The 'function_is' and 'class_is' tests the function makes, and the
+/// functions it calls directly.
+fn guards(_ function: SilFunction) -> (functionIs: Int, classIs: Int, calls: String[>..]) {
+    var functionIs = 0
+    var classIs = 0
+    var calls: String[>..] = []
+    for instruction in instructions(function) {
+        if let builtin = instruction as? BuiltinInst {
+            if builtin.name == "function_is" {
+                functionIs += 1
+            } else if builtin.name.hasPrefix("class_is:") {
+                classIs += 1
+            }
+        } else if let apply = instruction as? ApplyInst, let callee = apply.operands[0] as? FunctionRefInst {
+            calls.append(callee.function)
+        }
+    }
+
+    return (functionIs: functionIs, classIs: classIs, calls: calls)
+}
+
+/// A call whose class has many overrides, and so no guess from the class
+/// shape, is guessed at from the profile where one function, or two
+/// together, took most of its calls: the guess tested for and inlined, the
+/// vtable left for anything else (#636).
+@test
+fn aProfileGuessesTheDominantFunctionsWhateverTheClassShape() {
+    let sum = siteKey(shapes, "M.sum")
+    let unguessed = lowered(shapes)
+    runPasses(unguessed, SilPassManager.forLevel("2"))
+    let shaped = guards(require(unguessed.find("M.sum")))
+    require(shaped.functionIs == 0 && shaped.classIs == 0, "four overrides, no guess from the shape: \(shaped)")
+
+    // One dominant: tested for and inlined.
+    let one = lowered(shapes)
+    let dominant = UseProfile(ProfileData([sum: ProfileSite(1000, [(function: "M.Square.area", count: 700), (function: "M.Circle.area", count: 200), (function: "M.Dot.area", count: 100)])]))
+    runPasses(one, SilPassManager.forLevel("2", dominant))
+    expect(dominant.guessed == 1)
+    let guessedOne = guards(require(one.find("M.sum")))
+    expect(guessedOne.functionIs == 1 && guessedOne.classIs == 0, "\(guessedOne)")
+    expect(!guessedOne.calls.contains("M.Square.area"), "the guess is inlined: \(guessedOne.calls)")
+    expect(interpretedInt(one, "M.squares", [10]) == 40)
+    expect(interpretedInt(one, "M.mixed", [10]) == 35)
+
+    // Two that together are dominant: both tested for, the most reached first.
+    let two = lowered(shapes)
+    let pair = UseProfile(ProfileData([sum: ProfileSite(1000, [(function: "M.Circle.area", count: 400), (function: "M.Square.area", count: 500), (function: "M.Dot.area", count: 100)])]))
+    runPasses(two, SilPassManager.forLevel("2", pair))
+    expect(pair.guessed == 1)
+    let guessedTwo = guards(require(two.find("M.sum")))
+    expect(guessedTwo.functionIs == 2 && guessedTwo.classIs == 0, "\(guessedTwo)")
+    let tests = instructions(require(two.find("M.sum"))).compactMap({ ($0 as? BuiltinInst)?.name == "function_is" ? ($0.operands[1] as? FunctionRefInst)?.function : none })
+    expect(tests == ["M.Square.area", "M.Circle.area"], "\(tests)")
+    expect(interpretedInt(two, "M.squares", [10]) == 40)
+    expect(interpretedInt(two, "M.mixed", [10]) == 35)
+
+    // Four reached as often: two are not enough, so no guess.
+    let even = UseProfile(ProfileData([sum: ProfileSite(1000, [(function: "M.Shape.area", count: 250), (function: "M.Square.area", count: 250), (function: "M.Circle.area", count: 250), (function: "M.Dot.area", count: 250)])]))
+    runPasses(lowered(shapes), SilPassManager.forLevel("2", even))
+    expect(even.guessed == 0)
+}
+
+/// A call the profile guessed at is not guessed at again from the class
+/// shape; one it does not know is, as without a profile.
+@test
+fn theProfilesGuessComesBeforeTheClassShapes() {
+    let source = """
+        open class Animal { open fn weight() -> Int { return 0 } }
+        final class Bird: Animal { override fn weight() -> Int { return 1 } }
+        final class Dog: Animal { override fn weight() -> Int { return 20 } }
+        fn total(_ animals: Animal[>..]) -> Int {
+            var sum = 0
+            for animal in animals {
+                sum = sum + animal.weight()
+            }
+            return sum
+        }
+        fn flock(_ n: Int) -> Int {
+            var animals: Animal[>..] = []
+            for i in 0..<n {
+                if i % 4 == 0 {
+                    animals.append(Dog())
+                } else {
+                    animals.append(Bird())
+                }
+            }
+            return total(animals)
+        }
+        """
+    let total = siteKey(source, "M.total")
+    let unknown = lowered(source)
+    runPasses(unknown, SilPassManager.forLevel("2", UseProfile(ProfileData([:]))))
+    let shaped = guards(require(unknown.find("M.total")))
+    expect(shaped.functionIs == 0 && shaped.classIs == 2, "\(shaped)")
+
+    let known = lowered(source)
+    runPasses(known, SilPassManager.forLevel("2", UseProfile(ProfileData([total: ProfileSite(1000, [(function: "M.Bird.weight", count: 750), (function: "M.Dog.weight", count: 250)])]))))
+    let guessed = guards(require(known.find("M.total")))
+    expect(guessed.functionIs == 1 && guessed.classIs == 0, "\(guessed)")
+    expect(interpretedInt(known, "M.flock", [8]) == 46)
+}
+
+/// What a callee may write is summarised again each time the pass runs: a
+/// store into a field a pass between two runs took out of the callee no
+/// longer keeps its caller's array from being lent, and one put into it
+/// would not be missed.
+@test
+fn whatACalleeWritesIsSummarisedForEachRun() {
+    let silModule = lowered("""
+        class Pool {
+            var bytes: U8[>..] = []
+            var seen = 0
+        }
+        @inline(never)
+        fn count(_ a: U8[>..], _ pool: Pool) -> Int {
+            pool.seen = 1
+            return a.count
+        }
+        @inline(never)
+        fn lent(_ pool: Pool) -> Int { return count(pool.bytes, pool) }
+        """)
+    let pass = BorrowLoads()
+    pass.runModule(silModule)
+    expect(copies(silModule, "M.lent") == 1)
+
+    // As a later pass might: the store goes, and with it what 'count' writes.
+    for block in require(silModule.find("M.count")).blocks {
+        block.instructions = block.instructions.filter({ (instruction: SilInstruction) -> Bool in !((instruction as? StoreInst)?.address is RefElementAddrInst) })
+    }
+
+    pass.runModule(silModule)
+    expect(copies(silModule, "M.lent") == 0)
+}

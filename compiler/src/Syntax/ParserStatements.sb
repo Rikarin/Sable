@@ -70,11 +70,14 @@ extension Parser {
             let reported = diagnostics.count
             items.append(parseStatement())
 
-            // Nothing could start here: the rest of the line is skipped with it.
+            // Nothing could start here: the rest of the line is skipped with
+            // it. The line ends at its newline even where the token before
+            // cannot end a statement ('let x = _'), so the next line is
+            // parsed, and its errors reported.
             if index == before {
                 repeat {
                     skipCurrentToken()
-                } while !atStatementStart && !at(.EndOfFile) && !at(.SemicolonToken) && !Parser.isAny(currentKind, terminators)
+                } while !atStatementStart && !hasNewLineBeforeCurrent && !at(.EndOfFile) && !at(.SemicolonToken) && !Parser.isAny(currentKind, terminators)
 
                 continue
             }
@@ -85,7 +88,7 @@ extension Parser {
                 let last = tokenAt(index - 1).syntaxKind
                 if last != .CloseBraceToken && last != .SemicolonToken {
                     reportUnexpected(.ERR_ExpectedStatementEnd, "expected a new line or ';' before '\(describeCurrent())'")
-                    statementEndReportedAt = index
+                    reportedAt = index
                 }
             }
         }
@@ -212,7 +215,7 @@ extension Parser {
         // What cannot start an expression cannot start a statement either;
         // this consumes nothing, and the statement list skips the line.
         if !canStartExpressionStatement() {
-            if statementEndReportedAt != index {
+            if reportedAt != index {
                 reportUnexpected(.ERR_ExpectedExpression, "expected an expression but found '\(describeCurrent())'")
             }
 
@@ -582,6 +585,9 @@ extension Parser {
     fn parseMembers(_ leading: GreenNode, _ parseMember: (GreenNode) -> GreenNode, _ terminator: SableKind, _ context: MemberContext) -> GreenNode {
         var items: GreenNode[>..] = []
         var pending = leading
+        // Where the last member's parse reported a token it stopped at
+        // ('let a = _'): the next member does not report that token again.
+        var lastReportedAt = -1
         while !at(terminator) && !at(.EndOfFile) {
             // Whether this member's parse starts from nothing but tokens: not
             // from attributes already read, text skipped after a member that
@@ -615,10 +621,10 @@ extension Parser {
             let tooDeepBefore = tooDeepCount
             let outerLowest = lowestRead
             let outerHighest = highestRead
-            let outerStatementEnd = statementEndReportedAt
+            let outerReportedAt = reportedAt
             lowestRead = Int.max
             highestRead = -1
-            statementEndReportedAt = -1
+            reportedAt = lastReportedAt == index ? index : -1
 
             let before = index
             let outerMember = member
@@ -626,6 +632,7 @@ extension Parser {
             member = memberCount
             items.append(parseMember(pending))
             member = outerMember
+            lastReportedAt = reportedAt
             // One that took no token has no width, and is never reused.
             if clean && tooDeepCount == tooDeepBefore && highestRead >= 0 && index > before {
                 memberExtents[before] = TokenExtent(lowest: lowestRead, highest: highestRead, nesting: nesting)
@@ -633,7 +640,7 @@ extension Parser {
 
             lowestRead = outerLowest < lowestRead ? outerLowest : lowestRead
             highestRead = outerHighest > highestRead ? outerHighest : highestRead
-            statementEndReportedAt = outerStatementEnd
+            reportedAt = outerReportedAt
 
             pending = GreenNode.list([])
             if index == before {
@@ -731,7 +738,10 @@ extension Parser {
             return IncompleteDeclarationSyntax.make(attributes: attributes, modifiers: modifiers)
         }
 
-        diagnostics.error(.ERR_ExpectedDeclaration, currentSpan, "expected a declaration but found '\(describeCurrent())'")
+        if reportedAt != index {
+            diagnostics.error(.ERR_ExpectedDeclaration, currentSpan, "expected a declaration but found '\(describeCurrent())'")
+        }
+
         return IncompleteDeclarationSyntax.make(attributes: GreenNode.list([]), modifiers: GreenNode.list([]))
     }
 

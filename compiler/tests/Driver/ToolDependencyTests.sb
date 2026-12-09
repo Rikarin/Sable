@@ -5,13 +5,15 @@ module Main
 // manifest, and '[targets.<triple>]''s reflection setting. The items of
 // v0.9.3's tests/Sable.CodeGen.Tests/ToolDependencyTests.cs and
 // TypeMetadataTests.cs (TargetSettingsTests) that #690 lists; tools built
-// and run are tests/compiler/packages/tool-tests.sb's. Run from the
-// repository's root with
+// and run are tests/compiler/packages/tool-tests.sb's, and of a cross
+// build only its plan is here (the C# built and ran it on macOS alone).
+// Run from the repository's root with
 //
 //     sable test compiler/src compiler/tests
 
 import Compiler.CodeGen
 import Sable.Collections
+import Sable.IO
 import Sable.Testing
 
 fn toolsByName(_ manifest: Manifest) -> Dictionary<String, DependencySpec> {
@@ -93,5 +95,37 @@ fn aManifestSaysWhatABuildForATargetCarries() throws {
             }
             """, "r")
         expect(fromSable.targetSettingsFor(NativeTarget.of("wasm32-wasi"))?.reflection == false)
+    })
+}
+
+/// '--target': the tool is built for this machine (the graph it is built
+/// from resolved for this machine) and the package for the target.
+@test
+fn aCrossBuildBuildsTheToolForThisMachineAndThePackageForTheTarget() throws {
+    try withTemporaryDirectory({ root in
+        try writeUnder(root, "gen/sable.toml", "[package]\nname = \"gen\"\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"gen\"\npath = \"src/main.sb\"\n")
+        try writeUnder(root, "gen/src/main.sb", "module Main\n\nfn main() {}\n")
+        try writeUnder(root, "app/sable.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[tools]\ngen = { path = \"../gen\" }\n")
+        try writeUnder(root, "app/src/main.sb", "module Main\n\nfn main() {}\n")
+        let other = NativeTarget.host.triple.hasPrefix("x86_64") ? "aarch64-apple-darwin" : "x86_64-apple-darwin"
+        let target = NativeTarget.of(other)
+
+        let workspace = try Workspace.load(Path.join(root, "app"))
+        var options = ResolveOptions()
+        options.target = BuildTargetName(os: target.os, arch: target.arch)
+        let graph = try PackageGraph.resolve(workspace, options)
+        let tools = ToolBuilder(graph, Profile.dev)
+        expect(!ToolBuilder.isForHost(graph))
+        let host = try tools.hostGraph()
+        expect(host !== graph)
+        expect(ToolBuilder.isForHost(host))
+        expect(try ToolBuilder(host, Profile.dev).hostGraph() === host)
+
+        let offered = try tools.toolsOf("app").offered
+        require(offered.count == 1, "\(offered.count) tools")
+        for (_, tool) in offered {
+            let directory = ToolBuilder.directoryOf(host.workspace, tool.pkg)
+            expect(directory == Path.join(Path.join(workspace.targetDirectory, "tools"), "gen-0.1.0"), directory)
+        }
     })
 }

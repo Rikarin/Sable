@@ -964,9 +964,21 @@ object's fields stored between — `p = Point(p.x + 1, p.y)` — is moved
 before it first. Classes with a deinit of their own are left alone. None of
 the programs above has such a pair (binary-trees' trees are made in one
 function and let go of in another); a loop that rebuilds one object 1000
-times allocates 17 objects rather than 1017 (`reuse-tests`). Dropping a
-value at its last use, which Perceus does and which would pair a tree
-rewrite's nodes, is not done: Sable's values live to the end of their scope.
+times allocates 8 objects rather than 1017 (`reuse-tests`).
+
+For the release to be the last, the object must reach the callee that
+rebuilds it alone. `tree = bump(tree)`, `bump` taking `consuming Node?`,
+moves the tree into the call where the slot's value is dead after it — the
+store that follows overwrites it — rather than copying it (#753;
+`ForwardCopies.tryMoveToConsumer`, Swift's copy propagation), where the
+move cannot be seen: no deinit runs as the value or anything it holds
+goes, and no weak or unowned reference may be to them. `BorrowParameters`
+leaves such a parameter owned when its function makes an object of its
+size class, whose memory its release may give. A tree rewrite then
+rebuilds each root in the old root's memory; the nodes below are still
+copied out of a parent that holds them until its rebuilt node is made, so
+they are not reused: that needs Perceus's taking of a unique node's fields
+and its reuse token kept across the recursive calls, neither done.
 
 ### 3.8 Exit criteria
 

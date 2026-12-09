@@ -622,7 +622,8 @@ def string_summary(valobj, internal_dict):
 # variable's type, so an Int is a 'long long' there (DWARF has the typedef
 # 'Int' over it). The C names are named back. Two Sable types are one C
 # type, and so one to lldb on Windows: Int and I64 are both 'long long',
-# shown as Int; UInt and U64 'unsigned long long', shown as UInt. lldb's own
+# shown as Int; UInt and U64 'unsigned long long', shown as UInt. A Char is
+# C's char32_t, shown as Sable writes it ('x'). lldb's own
 # expressions still see C's types, and compute with them as C does.
 SCALAR_NAMES = {
     "long long": "Int",
@@ -638,6 +639,7 @@ SCALAR_NAMES = {
     "bool": "Bool",
     "double": "F64",
     "float": "F32",
+    "char32_t": "Char",
 }
 
 SCALARS = "^(%s)$" % "|".join(SCALAR_NAMES)
@@ -1771,6 +1773,8 @@ def _register(debugger, module):
         synthetics.append((SCALARS, "ScalarProvider"))
         run('type format add -w %s -f decimal "signed char"' % CATEGORY)
         run('type format add -w %s -f unsigned "unsigned char"' % CATEGORY)
+        # A Char is C's char32_t there, which lldb shows as U+0078 U'x'.
+        run('type summary add -w %s -p -r -v -x "^char32_t$" -F %s.char_summary' % (CATEGORY, module))
     for regex, function, flags in summaries:
         run('type summary add -w %s -p -r %s -x "%s" -F %s.%s' % (CATEGORY, flags, regex, module, function))
     for regex, provider in synthetics:

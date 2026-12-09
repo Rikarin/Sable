@@ -3,8 +3,9 @@
 
     python -I tools/bootstrap/bootstrap.py fetch [--into <directory>] [--pin <file>]
     python -I tools/bootstrap/bootstrap.py pin <version> [--pin <file>]
-    python -I tools/bootstrap/bootstrap.py stages [--bootstrap <sable>] [--stages <n>]
-                                                  [--into <directory>] [--lock <command>] [--clean]
+    python -I tools/bootstrap/bootstrap.py stages [--bootstrap <sable>] [--stages <n>] [--release]
+                                                  [--jobs <n>] [--into <directory>] [--lock <command>]
+                                                  [--clean]
     python -I tools/bootstrap/bootstrap.py compare <sable> <sable>
 
 fetch    downloads the release tools/bootstrap/release.txt pins, for this
@@ -45,7 +46,16 @@ stages   builds compiler/ with the bootstrap compiler (stage 1; by default
          anything is built: against its own library compiler/ cannot
          build. --lock runs each build through a command that takes the
          build's command line after it (e.g. a machine-wide build lock; its
-         paths written with forward slashes).
+         paths written with forward slashes). --jobs passes -j <n> to each
+         build.
+
+         --release builds every stage with --release, as a release is
+         built (.github/workflows/release.yml, #705): stage 1, built by the
+         pinned release, builds stage 2, the compiler shipped, compiled by
+         its own source (and quickly, by a compiler that is optimised);
+         stage 2 builds stage 3 the same way, and the two must be the same
+         program, so an optimisation that miscompiles the compiler fails
+         the release rather than ships.
 
 compare  whether two builds of a program are the same program: the same
          bytes, or on macOS the same sections where the loader maps them
@@ -301,10 +311,9 @@ def reads_library_source(bootstrap):
     return result.returncode != 0 and "SABLE_LIBRARY_SOURCE" in result.stderr
 
 
-def stages(bootstrap, count, into, lock, clean):
+def stages(bootstrap, count, into, lock, clean, release=False, jobs=None):
     compiler = os.path.join(ROOT, "compiler")
     target = os.path.join(compiler, "target")
-    built = os.path.join(target, "dev", "sable" + EXE)
     if not reads_library_source(bootstrap):
         fail(f"{bootstrap} does not read SABLE_LIBRARY_SOURCE (0.9.2 and before do not): it would build compiler/ against its own library, which lacks what compiler/ uses; pin a release that reads it (bootstrap.py pin <version>) or pass --bootstrap")
     if os.path.exists(target) and not clean:
@@ -321,7 +330,9 @@ def stages(bootstrap, count, into, lock, clean):
         # keyed by the compiler, so an earlier stage's entries are never
         # used, only kept (gigabytes of them).
         shutil.rmtree(target, ignore_errors=True)
-        command = shlex.split(lock) + [previous, "build"] if lock else [previous, "build"]
+        built = os.path.join(target, "release" if release else "dev", "sable" + EXE)
+        build = [previous, *(["-j", str(jobs)] if jobs else []), "build", *(["--release"] if release else [])]
+        command = shlex.split(lock) + build if lock else build
         say(f"stage {stage}: {' '.join(command)} (in compiler/)")
         started = time.monotonic()
         run_with = dict(environment)
@@ -362,6 +373,8 @@ def main():
     staging.add_argument("--into", default=os.path.join(ROOT, "target", "stages"))
     staging.add_argument("--lock", default="")
     staging.add_argument("--clean", action="store_true")
+    staging.add_argument("--release", action="store_true")
+    staging.add_argument("--jobs", type=int)
     comparing = commands.add_parser("compare")
     comparing.add_argument("first")
     comparing.add_argument("second")
@@ -378,7 +391,7 @@ def main():
         say(f"{arguments.first} and {arguments.second} are the same program")
     else:
         bootstrap = os.path.abspath(arguments.bootstrap or fetch(DEFAULT_INTO))
-        stages(bootstrap, arguments.stages, os.path.abspath(arguments.into), arguments.lock, arguments.clean)
+        stages(bootstrap, arguments.stages, os.path.abspath(arguments.into), arguments.lock, arguments.clean, arguments.release, arguments.jobs)
 
 
 if __name__ == "__main__":

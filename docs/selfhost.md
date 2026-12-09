@@ -1194,7 +1194,19 @@ GitHub release into `target/bootstrap/` and checks it; `bootstrap.py
 stages` builds compiler/ with it (stage 1, a dev build), then with stage 1
 (stage 2), then with stage 2 (stage 3), and fails unless stages 2 and 3
 are the same program. ci.yml's `bootstrap` job runs it on Linux, macOS and
-Windows.
+Windows, after checking that the pin is the latest release (a push fails
+when it is not, a pull request warns).
+
+A release is built the same way, each stage with `--release`
+(`bootstrap.py stages --release`, release.yml, #705): stage 2, built
+by stage 1, both optimised, is the compiler shipped, and stage 3, built
+optimised by stage 2, must be the same program, so that an optimisation
+that miscompiles the compiler fails the release instead of shipping; a
+slice of the tests runs on stage 2 before it is packaged. Once the
+release is published, release.yml's `pin` job opens a pull request moving
+`release.txt` to it: compiler/ may use what a release adds to the
+language only once it is pinned, and each release moves the pin to itself
+(CONTRIBUTING.md, "Releasing").
 
 The released compiler carries its own library and runtime (the C#'s as
 .NET resources, the port's as `#embed` constants). Up to 0.9.2 neither can

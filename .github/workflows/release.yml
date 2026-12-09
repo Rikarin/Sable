@@ -15,9 +15,13 @@
 # release.yml --ref v0.5.0` runs it for that tag.
 #
 # The release is the compiler (compiler/, #496), built by the released
-# compiler tools/bootstrap/release.txt pins (stage 1), which then builds
-# compiler/ with --release, the program shipped: built by this commit's
-# compiler, not the pinned one. The tag must be its version,
+# compiler tools/bootstrap/release.txt pins with --release (stage 1), which
+# then builds compiler/ with --release (stage 2), the program shipped: built by this
+# commit's compiler, not the pinned one. Stage 2 builds compiler/ again with
+# --release (stage 3), which must be the same program, and a slice of the
+# tests runs on stage 2 before anything is packaged (#705). Once published,
+# the pin job opens a pull request moving tools/bootstrap/release.txt to
+# the release. The tag must be its version,
 # CompilerIdentity.version in compiler/src/CodeGen/BuildCache.sb, which is
 # what `sable --version` prints.
 #
@@ -84,8 +88,9 @@ jobs:
           # Visual Studio's C runtime and Windows SDK, as ci.yml's Windows jobs use.
           - { os: windows-2025, rid: win-x64 }
     runs-on: ${{ matrix.os }}
-    # Two builds of compiler/, one of them optimised.
-    timeout-minutes: 240
+    # Three optimised builds of compiler/ and the tests on the second:
+    # GitHub's longest job.
+    timeout-minutes: 360
     env:
       ARCHIVE: sable-${{ needs.version.outputs.version }}-${{ matrix.rid }}.tar.gz
     steps:
@@ -100,8 +105,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld
 
-      # compiler/ built by the pinned release (stage 1, as ci.yml's
-      # bootstrap job builds it), then by stage 1 with --release. A build
+      # compiler/ built with --release by the pinned release (stage 1, as
+      # ci.yml's selfhost job builds it), then by stage 1. A build
       # holds the compiler and clang on its largest unit at once: more than
       # Linux's 4 GB of swap allows (.github/actions/build-port).
       - uses: actions/setup-python@v5
@@ -121,15 +126,34 @@ jobs:
           sudo mkswap /mnt/more-swap
           sudo swapon /mnt/more-swap
 
-      - name: Build the compiler
+      # Stage 2, built optimised by stage 1 (itself optimised, so quickly),
+      # is what ships; stage 3, built
+      # the same way by stage 2, must be the same program (bootstrap.py
+      # stages --release compares them, #705): an optimisation that
+      # miscompiles the compiler fails the release rather than ships.
+      - name: Build the compiler, and build it again with itself
+        run: python -I tools/bootstrap/bootstrap.py stages --stages 3 --release --into target/stages
+
+      # A slice of the tests on the binary shipped, which CI never tests
+      # (CI's is built optimised by the pinned release, not by itself): the
+      # code generation's cases of ARC, classes, closures, generics, async,
+      # layout and strings, and three library modules.
+      - name: Test the compiler shipped
+        env:
+          SHIPPED: target/stages/stage2/sable${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
-          python -I tools/bootstrap/bootstrap.py stages --stages 1 --into target/stages
-          cd compiler
-          ../target/stages/stage1/sable build --release
+          # The library's units built before the cases start, as ci.yml's
+          # selfhost-tests warms them: concurrent cases on a cold cache
+          # each build them.
+          printf 'module Warm\n\n@main\nfn main() {\n    print("warm")\n}\n' > "$RUNNER_TEMP/warm.sb"
+          "$SHIPPED" run "$RUNNER_TEMP/warm.sb"
+          python -I tools/compiler-tests.py --sable "$SHIPPED" --nightly skip \
+            tests/compiler/codegen/{arc,class,closure,generic,generic-program,async,inline-layout,string-unicode}-tests.sb
+          python -I tools/library-tests.py --sable "$SHIPPED" --modes default Sable.Core Sable.Collections Sable.Text
 
       - name: Package
         env:
-          BUILT: compiler/target/release/sable${{ runner.os == 'Windows' && '.exe' || '' }}
+          BUILT: target/stages/stage2/sable${{ runner.os == 'Windows' && '.exe' || '' }}
         run: tools/release/package.sh "$RUNNER_TEMP/sable" --sable "$BUILT" --rid ${{ matrix.rid }} --archive "dist/$ARCHIVE"
 
       # From the archive alone, as a user would: the install script given the
@@ -227,6 +251,48 @@ jobs:
             gh release create "$GITHUB_REF_NAME" "${files[@]}" \
               --title "Sable $VERSION" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag
           fi
+
+  # The pin moves with the release (#705): compiler/ may use what this
+  # release adds to the language and the compiler only once
+  # tools/bootstrap/release.txt pins it, and ci.yml's bootstrap job fails a
+  # push whose pin is behind the latest release. A pull request moving it
+  # (bootstrap.py pin, which reads the published SHA256SUMS). One opened
+  # with the workflow's token starts no workflow: CI runs on it when it is
+  # closed and opened again, or pushed to.
+  pin:
+    name: Move the bootstrap pin
+    needs: [version, publish]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          python3 -I tools/bootstrap/bootstrap.py pin "$VERSION"
+          if git diff --quiet; then
+            echo "tools/bootstrap/release.txt already pins $VERSION"
+            exit 0
+          fi
+          branch="release/pin-$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -q -a -m "The bootstrap pin is $VERSION, the release just made: compiler/ is built by it and may use what it has" \
+            -m "Written by release.yml's pin job (bootstrap.py pin $VERSION, #705)."
+          git push origin "$branch"
+          gh pr create --base "$BASE" --head "$branch" \
+            --title "The bootstrap pin is $VERSION" \
+            --body "release.yml moved tools/bootstrap/release.txt to $VERSION, the release just made, with its SHA256SUMS (#705). A pull request opened by the workflow's token starts no workflow: close and reopen it for CI to build compiler/ with $VERSION before it merges."
 
   # The published release as a user gets it: through the action (action.yml),
   # which downloads it with install.sh and checks it against SHA256SUMS.

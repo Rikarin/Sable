@@ -103,9 +103,12 @@ git tag v<version> && git push origin v<version>
 ```
 
 [release.yml](.github/workflows/release.yml) then builds the compiler on
-Linux x64, Linux arm64, macOS arm64 and Windows x64: stage 1 by the pinned
-release, as above, and the shipped compiler by stage 1 with `--release`.
-It packages it (`tools/release/package.sh`, with the standard library's
+Linux x64, Linux arm64, macOS arm64 and Windows x64, each stage with
+`--release`: stage 1 by the pinned release, as above, and the shipped
+compiler by stage 1 (stage 2). Stage 2 builds compiler/ again with `--release` (stage 3), which
+must be the same program (`bootstrap.py stages --release`), and a slice of
+`tests/compiler` and of the library's tests runs on stage 2; either failing
+fails the release. It packages it (`tools/release/package.sh`, with the standard library's
 build cache prewarmed), installs each package with `tools/release/install.sh`
 (`install.ps1` on Windows) and builds a program with it, and puts the
 archives, `SHA256SUMS`, `install.sh` and `install.ps1` on the GitHub release
@@ -114,8 +117,16 @@ The tag must match the version, or nothing is published. Dispatched on a
 branch (`gh workflow run release.yml --ref <branch>`), it does everything but
 publish.
 
-Once a release is out, the bootstrap can move to it, so that the next one is
-built by a compiler with the latest optimisations (#705):
+Moving the pin to the release is the release's last step (#705): compiler/
+can use what a release adds to the language and the compiler only once
+`tools/bootstrap/release.txt` pins it. Once the release is published,
+release.yml's `pin` job opens a pull request `The bootstrap pin is
+<version>` that writes it (`bootstrap.py pin <version>`, from the
+release's `SHA256SUMS`). A pull request opened by the workflow's token
+starts no workflow: close and reopen it so that CI builds compiler/ with
+the new release, then merge it. ci.yml's `bootstrap` job fails a push to
+master whose pin is not the latest release (a pull request only warns). By
+hand, should the job not have run:
 
 ```bash
 python -I tools/bootstrap/bootstrap.py pin <version>   # writes tools/bootstrap/release.txt

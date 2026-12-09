@@ -782,6 +782,28 @@ extension FunctionEmitter {
 
         if name == "array_append" {
             let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
+            // In the copy of a loop VersionLoops checked the room of before
+            // it: where it goes, with no check and no call, so that LLVM
+            // keeps the count in a register for the loop.
+            if builtin.inBounds && arrayType.element.isTrivial {
+                let loaded = fresh()
+                let countField = fresh()
+                let elementsField = fresh()
+                let elements = fresh()
+                let direct = fresh()
+                let grown = fresh()
+                line("\(loaded) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+                let count = countOf(loaded)
+                line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(loaded), i32 0, i32 1")
+                line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(loaded), i32 0, i32 3")
+                line("\(elements) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
+                line("\(direct) = \(elementAt(arrayType.element, elements, count))")
+                line("\(grown) = add nuw i64 \(count), 1")
+                line("store i64 \(grown), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
+                storeElement(arrayType.element, operands[1], direct)
+                return true
+            }
+
             let place: (String) -> () = { at in
                 self.shareIntoArray(operands[0], arrayType.element, operands[1])
                 self.storeElement(arrayType.element, operands[1], at)
@@ -1156,6 +1178,44 @@ extension FunctionEmitter {
         if name == "array_append_utf8" {
             let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
             line("call void @sable_array_append_utf8(ptr \(operands[0]), ptr \(arrayMetadataOf(arrayType)), ptr \(operands[1]), i64 \(operands[2]), i64 \(operands[3]))")
+            return true
+        }
+
+        // The room an append has with no check (SilBuiltins): none for an
+        // array in the frame, whose appends are its own.
+        if name == "array_append_room" {
+            if frameArray(builtin.operands[0]) != none {
+                line("\(result()) = add i64 0, 0")
+                return true
+            }
+
+            let loaded = fresh()
+            line("\(loaded) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+            let array = headed(loaded)
+            let count = countOf(array)
+            let capacityField = fresh()
+            let capacity = fresh()
+            let left = fresh()
+            let strongField = fresh()
+            let strong = fresh()
+            let one = fresh()
+            let flagsField = fresh()
+            let flags = fresh()
+            let bit = fresh()
+            let alone = fresh()
+            let sole = fresh()
+            line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 2")
+            line("\(capacity) = load i64, ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmEmitter.lengthFacts)")
+            line("\(left) = sub i64 \(capacity), \(count)")
+            line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(array), i32 0, i32 1")
+            line("\(strong) = load atomic i32, ptr \(strongField) unordered, align 4, !tbaa \(LlvmEmitter.tbaaCount)")
+            line("\(one) = icmp eq i32 \(strong), 1")
+            line("\(flagsField) = getelementptr inbounds i8, ptr \(strongField), i64 4")
+            line("\(flags) = load atomic i32, ptr \(flagsField) unordered, align 4, !tbaa \(LlvmEmitter.tbaaCount)")
+            line("\(bit) = and i32 \(flags), 512")
+            line("\(alone) = icmp eq i32 \(bit), 0")
+            line("\(sole) = and i1 \(one), \(alone)")
+            line("\(result()) = select i1 \(sole), i64 \(left), i64 0")
             return true
         }
 

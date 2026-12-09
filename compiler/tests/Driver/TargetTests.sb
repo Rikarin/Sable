@@ -1,0 +1,201 @@
+module Main
+
+// Building for another machine (docs/04 §2.3, docs/05 §5.1): target
+// triples, clang's flags for each, where a sysroot is looked for, and a
+// dependency's condition (CodeGen/NativeTarget.sb, CodeGen/NativeBuild.sb,
+// Driver/Packages/Manifest.sb). The items of v0.9.3's
+// tests/Sable.CodeGen.Tests/TargetTests.cs that #690 lists, test for test.
+// Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Sable.IO
+import Sable.Process
+import Sable.Testing
+
+/// The parts joined into one path, as the system writes paths.
+fn joinedPath(_ parts: String[>..]) -> String {
+    var joined = parts[0]
+    for i in 1..<parts.count {
+        joined = Path.join(joined, parts[i])
+    }
+
+    return joined
+}
+
+@test(arguments: [
+    ("aarch64-unknown-linux-gnu", "arm64", "linux", 64, ""),
+    ("arm64-apple-darwin", "arm64", "macos", 64, ""),
+    ("x86_64-apple-macosx14.0", "x86_64", "macos", 64, ""),
+    ("x86_64-unknown-linux-gnu", "x86_64", "linux", 64, ""),
+    ("x86_64-pc-windows-msvc", "x86_64", "windows", 64, ".exe"),
+    ("wasm32-wasi", "wasm32", "wasi", 32, ".wasm"),
+    ("wasm32-unknown-wasip1", "wasm32", "wasi", 32, ".wasm"),
+    ("wasm32-wasip1-threads", "wasm32", "wasi", 32, ".wasm"),
+    ("wasm32-wasip2", "wasm32", "wasi", 32, ".wasm"),
+    ("wasm32-browser", "wasm32", "browser", 32, ".wasm"),
+    ("wasm32-unknown-browser", "wasm32", "browser", 32, ".wasm"),
+])
+fn aTripleNamesItsArchitectureAndSystem(_ triple: String, _ arch: String, _ os: String, _ pointerBits: Int, _ suffix: String) {
+    let (parsed, error) = NativeTarget.parse(triple)
+    let target = require(parsed, error ?? "no target")
+    expect(target.arch == arch, target.arch)
+    expect(target.os == os, target.os)
+    expect(target.pointerBits == pointerBits)
+    expect(target.executableSuffix == suffix, target.executableSuffix)
+    expect(target.hasRuntime)
+}
+
+/// But for macOS, whose triple says the oldest version to build for
+/// (MinimumOsTests).
+@test
+fn theHostIsBuiltWithoutATargetFlag() {
+    let host = NativeTarget.host
+    expect(host.isHost)
+    if host.platform != .MacOS {
+        expect(!host.clangFlags.contains(where: { $0.hasPrefix("--target") }), "\(host.clangFlags)")
+    }
+
+    expect(host.os == Library.hostOs(), host.os)
+    expect(host.arch == Library.hostArch(), host.arch)
+    expect(NativeTarget.of("x86_64-unknown-linux-gnu").clangFlags == ["--target=x86_64-unknown-linux-gnu"])
+    expect(NativeTarget.of("aarch64-pc-windows-msvc").clangFlags == ["--target=aarch64-pc-windows-msvc", "-fms-runtime-lib=dll"], "\(NativeTarget.of("aarch64-pc-windows-msvc").clangFlags)")
+}
+
+/// WASI has threads where its triple says so (wasi-threads): compiled with
+/// atomics, as clang's '-pthread' has it, and linked with a shared memory
+/// the module imports, for the engine to give each thread's instance; every
+/// other system has them.
+@test(arguments: [
+    ("wasm32-wasi", false),
+    ("wasm32-unknown-wasip1", false),
+    ("wasm32-wasip1-threads", true),
+    ("wasm32-unknown-wasip1-threads", true),
+    ("wasm32-wasip2", false),
+    ("x86_64-unknown-linux-gnu", true),
+])
+fn wasiHasThreadsWhereItsTripleSaysSo(_ triple: String, _ threads: Bool) {
+    let target = NativeTarget.of(triple)
+    expect(target.hasThreads == threads)
+    let wasiThreads = threads && target.platform == .Wasi
+    expect(target.clangFlags.contains("-pthread") == wasiThreads, "\(target.clangFlags)")
+    var options = NativeOptions.of(true, false)
+    options.target = target
+    let link = NativeBuild.crossLinkFlags(target, options)
+    expect(link.contains("-Wl,--import-memory") == wasiThreads, "\(link)")
+    expect(link.contains("-Wl,--max-memory=4294967296") == wasiThreads, "\(link)")
+    if target.platform == .Wasi && NativeBuild.isAvailable(), let attributes = target.describe()?.functionAttributes {
+        expect(attributes.contains("+atomics") == threads, attributes)
+    }
+}
+
+/// A sysroot not given is looked for: first under
+/// '$SABLE_HOME/sysroots/<triple>', then, for WASI, where wasi-sdk and
+/// wasi-libc install theirs. The host needs none, and a build's key holds
+/// the one it uses.
+@test
+fn aSysrootIsLookedForWhereTheTargetsAreKept() {
+    let wasi = NativeTarget.of("wasm32-wasi")
+    let candidates = wasi.sysrootCandidates()
+    require(!candidates.isEmpty)
+    expect(candidates[0] == Path.join(Path.join(NativeBuild.sableHome, "sysroots"), "wasm32-wasi"), candidates[0])
+    expect(candidates.contains("/opt/wasi-sdk/share/wasi-sysroot"), "\(candidates)")
+    expect(candidates.contains("/usr/share/wasi-sysroot"), "\(candidates)")
+
+    let linux = NativeTarget.of("aarch64-unknown-linux-gnu")
+    expect(linux.sysrootCandidates() == [linux.sysrootHome], "\(linux.sysrootCandidates())")
+    expect(NativeTarget.host.findSysroot() == none)
+
+    var given = NativeOptions.of(true, false)
+    given.target = wasi
+    given.sysroot = "/somewhere"
+    expect(NativeBuild.sysrootFlags(given) == ["--sysroot=/somewhere"], "\(NativeBuild.sysrootFlags(given))")
+    expect(given.key.contains("|/somewhere|"), given.key)
+}
+
+/// A build for Windows from another machine (#397, docs/05 §5.2.15): its
+/// sysroot is Microsoft's C runtime and Windows SDK as xwin's winsysroot
+/// style lays them out, which clang takes as '/winsysroot'; the link is
+/// lld-link's, against the sysroot's libraries, with the target's
+/// compiler-rt builtins. Checked on clang's command line ('-###') against a
+/// sysroot of empty directories: nothing is downloaded, compiled or linked.
+@test
+fn aWindowsSysrootIsLinkedThroughLldLink() throws {
+    let target = NativeTarget.of("x86_64-pc-windows-msvc")
+    let temporary = try Temp.directory(startingWith: "sable-winsysroot-")
+    defer {
+        _ = try? temporary.remove()
+    }
+
+    let root = "\(temporary.path)"
+    let msvc = joinedPath([root, "VC", "Tools", "MSVC", "14.44.35207"])
+    let kits = joinedPath([root, "Windows Kits", "10"])
+    for directory in [
+        Path.join(msvc, "include"), joinedPath([msvc, "lib", "x64"]),
+        joinedPath([kits, "Include", "10.0.26100.0", "ucrt"]), joinedPath([kits, "Include", "10.0.26100.0", "um"]), joinedPath([kits, "Include", "10.0.26100.0", "shared"]),
+        joinedPath([kits, "Lib", "10.0.26100.0", "ucrt", "x64"]), joinedPath([kits, "Lib", "10.0.26100.0", "um", "x64"]),
+        Path.join(root, "clang_rt"),
+    ] {
+        try Directory.create(directory, recursive: true)
+    }
+
+    let builtins = joinedPath([root, "clang_rt", "clang_rt.builtins-x86_64.lib"])
+    try File.write(builtins, "")
+    var options = NativeOptions.of(true, false)
+    options.target = target
+    options.sysroot = root
+    expect(NativeBuild.sysrootFlags(options) == ["-Xmicrosoft-windows-sys-root", root], "\(NativeBuild.sysrootFlags(options))")
+    expect(options.key.contains("|" + root + "|"), options.key)
+    expect(NativeBuild.linksBitcodeFor(target))
+    expect(NativeBuild.windowsBuiltins(target, root) == builtins, NativeBuild.windowsBuiltins(target, root) ?? "none")
+    let cross = NativeBuild.crossLinkFlags(target, options)
+    if NativeTarget.host.platform != .Windows {
+        // This machine's builtins are not Windows's: the target's alone.
+        expect(cross == [builtins], "\(cross)")
+        expect(!NativeBuild.linkFlags(options, target.platform).contains(where: { $0.contains("clang_rt") }))
+    }
+
+    expect(NativeBuild.noLinker(target).contains("lld-link"), NativeBuild.noLinker(target))
+    expect(NativeBuild.noSysroot(target, root).contains("winsysroot"), NativeBuild.noSysroot(target, root))
+    if !NativeBuild.isAvailable() {
+        return
+    }
+
+    let program = Path.join(root, "program.obj")
+    try File.write(program, "")
+    // -### says the commands on its standard error, and nothing else.
+    var arguments: String[>..] = ["-###"]
+    arguments.append(contentsOf: target.clangFlags)
+    arguments.append(contentsOf: NativeBuild.sysrootFlags(options))
+    arguments.append(contentsOf: [program, "-o", Path.join(root, "program.exe")])
+    arguments.append(contentsOf: NativeBuild.linkFlags(options, target.platform))
+    arguments.append(contentsOf: cross)
+    let clang = try Process.run(NativeBuild.compilerPath, arguments)
+    let said = String.fromUtf8Lossy(clang.errorBytes)
+    // The flag is newer than some runners' clang (Ubuntu 24.04's 18):
+    // there is nothing to check.
+    if said.contains("unknown argument: '-Xmicrosoft-windows-sys-root'") {
+        return
+    }
+
+    require(clang.succeeded, said)
+    // -### quotes each argument, its backslashes doubled.
+    let links = said.split("\n").filter({ $0.contains("-out:") })
+    require(links.count == 1, said)
+    let link = links[0].replacing("\\\\", with: "\\")
+    expect(link.contains("lld-link"), link)
+    expect(link.contains("-libpath:" + joinedPath([msvc, "lib", "x64"])), link)
+    expect(link.contains("-libpath:" + joinedPath([kits, "Lib", "10.0.26100.0", "ucrt", "x64"])), link)
+    expect(link.contains("-libpath:" + joinedPath([kits, "Lib", "10.0.26100.0", "um", "x64"])), link)
+    expect(link.contains("/STACK:8388608"), link)
+    expect(link.contains(NativeTarget.host.platform == .Windows ? "clang_rt.builtins" : builtins), link)
+}
+
+@test
+fn aDependencysConditionIsTestedAgainstTheTarget() {
+    expect(DependencyCondition.holds("os(linux)", "linux", "arm64"))
+    expect(!DependencyCondition.holds("os(linux)", "macos", "arm64"))
+    expect(DependencyCondition.holds("arch(x64)", "linux", "x86_64"))
+    expect(!DependencyCondition.holds("arch(arm64)", "linux", "x86_64"))
+}

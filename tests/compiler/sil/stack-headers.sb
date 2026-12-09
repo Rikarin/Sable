@@ -48,3 +48,271 @@ fn main() {
 //@ source: values
 //@ run: interpret -O2
 //@ check: clean
+//=== an-object-handed-to-callees-that-only-reach-its-fields-is-in-the-frame
+//@ source: values
+//@ run: dump ir --function M.lent
+//@ view: grep -o sable_stack_object|sable_alloc\w*|alloca \{[^}]*\}|sable\.headerless\.\S+|sable_destroy_uncounted
+// ACalleeThatOnlyReachesTheFieldsReadsNoHeader and
+// AnObjectHandedToCalleesThatOnlyReachItsFieldsKeepsItsLayoutWithNoHeader,
+// in the IR the decision is written in: at -O0, 'lent' hands its Point to
+// its initialiser and to 'read', which only reach its fields. It is made in
+// the frame and destroyed uncounted, not allocated; but with its header
+// (sable_stack_object), where the C# test, after its Default passes, found
+// it headerless ('sable.headerless.M.Point.whole' and no header written).
+// What the port's -O0 keeps that reads the header is not known yet (#687).
+//=== an-object-no-callee-is-handed-is-its-fields-alone
+//@ source: values
+//@ run: dump ir -O2 --function M.loop
+//@ view: grep -o sable_stack_object|sable_alloc\w*|alloca \{[^}]*\}|sable\.headerless\.\S+|sable_destroy_uncounted
+// AnObjectNoCalleeIsHandedIsItsFieldsAlone: optimised, 'read' and the
+// initialiser are inlined, and the Point in the loop is its fields alone,
+// with no header, destroyed field by field.
+//=== a-callee-that-keeps-it-reads-the-header
+//@ run: dump ir --function M.kept
+//@ view: grep -o sable_stack_object|sable_alloc\w*|alloca \{[^}]*\}|sable\.headerless\.\S+|sable_destroy_uncounted
+// 'keep' returns what it is handed, so the header may be read (the object
+// counted): 'kept' allocates its Point with a header.
+module M
+class Point {
+    var x: Int
+    var name: String
+    init(_ x: Int, _ name: String) {
+        self.x = x
+        self.name = name
+    }
+}
+
+fn keep(_ p: Point) -> Point {
+    return p
+}
+
+fn kept(_ i: Int) -> Int {
+    let p = Point(i, "p")
+    return keep(p).x
+}
+
+fn main() {
+    print(kept(1))
+}
+//=== a-call-through-the-vtable-keeps-the-header
+//@ run: dump ir --function M.local
+//@ view: grep -o sable_stack_object|sable_alloc\w*|alloca \{[^}]*\}|sable\.headerless\.\S+|sable_destroy_uncounted
+// WhatReadsTheHeaderKeepsIt: a call through the vtable finds the method in
+// the header's metadata, so the object keeps its header.
+module M
+open class Point {
+    var x: Int
+    var name: String
+    fn describe() -> String { return "point" }
+    init(_ x: Int, _ name: String) {
+        self.x = x
+        self.name = name
+    }
+}
+
+class Named: Point {
+    override fn describe() -> String { return "named" }
+}
+
+fn local() -> Int {
+    let p = Point(1, "p")
+    return p.describe().count
+}
+
+fn main() {
+    print(local())
+}
+//=== a-store-over-a-held-object-keeps-the-header
+//@ run: dump ir --function M.local
+//@ view: grep -o sable_stack_object|sable_alloc\w*|alloca \{[^}]*\}|sable\.headerless\.\S+|sable_destroy_uncounted
+// WhatReadsTheHeaderKeepsIt: a store over an object still held counts its
+// release, so neither object loses its header.
+module M
+open class Point {
+    var x: Int
+    var name: String
+    fn describe() -> String { return "point" }
+    init(_ x: Int, _ name: String) {
+        self.x = x
+        self.name = name
+    }
+}
+
+fn read(_ p: Point) -> Int {
+    return p.x + p.name.count
+}
+
+fn local() -> Int {
+    var p = Point(1, "p")
+    p = Point(2, "q")
+    return read(p)
+}
+
+fn main() {
+    print(local())
+}
+//=== a-deinit-that-reads-a-field-reads-no-header
+//@ run: dump ir --function M.local
+//@ view: grep -o sable_stack_object|sable_alloc\w*|alloca \{[^}]*\}|sable\.headerless\.\S+|sable_destroy_uncounted
+// ADeinitIsACalleeOfItsObject: a deinit is handed its object; one that only
+// reads a field reads no header ...
+module M
+class Noisy {
+    var x: Int
+    init(_ x: Int) {
+        self.x = x
+    }
+    deinit {
+        print(x)
+    }
+}
+
+fn keep(_ n: Noisy) -> Noisy {
+    return n
+}
+
+fn local() -> Int {
+    let n = Noisy(1)
+    return n.x
+}
+
+fn main() {
+    print(local())
+}
+//=== a-deinit-that-hands-it-on-may-read-the-header
+//@ run: dump ir --function M.local
+//@ view: grep -o sable_stack_object|sable_alloc\w*|alloca \{[^}]*\}|sable\.headerless\.\S+|sable_destroy_uncounted
+// ... one that hands it on may.
+module M
+class Noisy {
+    var x: Int
+    init(_ x: Int) {
+        self.x = x
+    }
+    deinit {
+        _ = keep(self)
+    }
+}
+
+fn keep(_ n: Noisy) -> Noisy {
+    return n
+}
+
+fn local() -> Int {
+    let n = Noisy(1)
+    return n.x
+}
+
+fn main() {
+    print(local())
+}
+//=== an-array-literal-only-read-is-its-elements-alone
+//@ run: dump ir --function M.read
+//@ view: grep -o alloca \[\d+ x [^\]]+\]|alloca \{ (?:%SableArrayHeader|i64)|@sable_stack_array\(|@sable_array_append_slot\(
+// AnArrayLiteralOnlyReadAndWrittenInPlaceHasNoHeader, for each of its
+// functions: an array literal in the frame that is only counted and read
+// is its elements alone ...
+module M
+@inline(never)
+fn total(_ values: Int[>..]) -> Int {
+    var sum = 0
+    for v in values {
+        sum = sum + v
+    }
+    return sum
+}
+
+fn read(_ i: Int) -> Int {
+    let a = [i, i + 1, i + 2]
+    return a.count + a[i % 3]
+}
+
+fn written(_ i: Int) -> Int {
+    var b: Int[>..] = [i, 2, 3, 4]
+    b[i % 4] = 7
+    return b[0] + b[3]
+}
+
+fn grown(_ i: Int) -> Int {
+    var c: Int[>..] = [i, 2]
+    c.append(i)
+    return c.count
+}
+
+fn lent(_ i: Int) -> Int {
+    let d: Int[>..] = [i, i]
+    return total(d)
+}
+
+fn iterated(_ i: Int) -> Int {
+    let f = [i, 1, 2]
+    var sum = 0
+    for x in f {
+        sum = sum + x
+    }
+    return sum
+}
+
+fn names(_ s: String) -> Int {
+    let e = [s, s]
+    return e.count
+}
+
+fn grownInALoop(_ i: Int) -> Int {
+    var g: Int[>..] = [i, 2]
+    for k in 0..<i {
+        g.append(k)
+    }
+    return g.count
+}
+
+fn grownAndLent(_ i: Int) -> Int {
+    var h: Int[>..] = [i, 2]
+    h.append(i)
+    if i > 2 {
+        h.append(i)
+    }
+    return total(h)
+}
+
+
+fn main() {
+    print(read(1) + written(1) + grown(1) + lent(1) + iterated(1) + names("s") + grownInALoop(3) + grownAndLent(3))
+}
+//=== an-array-literal-written-in-place-is-its-elements-alone
+//@ source: an-array-literal-only-read-is-its-elements-alone
+//@ run: dump ir --function M.written
+//@ view: grep -o alloca \[\d+ x [^\]]+\]|alloca \{ (?:%SableArrayHeader|i64)|@sable_stack_array\(|@sable_array_append_slot\(
+// ... written in place ...
+//=== an-array-literal-iterated-is-its-elements-alone
+//@ source: an-array-literal-only-read-is-its-elements-alone
+//@ run: dump ir --function M.iterated
+//@ view: grep -o alloca \[\d+ x [^\]]+\]|alloca \{ (?:%SableArrayHeader|i64)|@sable_stack_array\(|@sable_array_append_slot\(
+// ... or iterated (the loop borrows it) ...
+//=== an-array-literal-of-strings-is-its-elements-alone
+//@ source: an-array-literal-only-read-is-its-elements-alone
+//@ run: dump ir --function M.names
+//@ view: grep -o alloca \[\d+ x [^\]]+\]|alloca \{ (?:%SableArrayHeader|i64)|@sable_stack_array\(|@sable_array_append_slot\(
+// ... though they be strings;
+//=== an-array-literal-grown-once-is-its-count-and-room
+//@ source: an-array-literal-only-read-is-its-elements-alone
+//@ run: dump ir --function M.grown
+//@ view: grep -o alloca \[\d+ x [^\]]+\]|alloca \{ (?:%SableArrayHeader|i64)|@sable_stack_array\(|@sable_array_append_slot\(
+// one grown a counted number of times, none in a loop, is its count and
+// room for the appends;
+//=== an-array-literal-grown-in-a-loop-keeps-its-header
+//@ source: an-array-literal-only-read-is-its-elements-alone
+//@ run: dump ir --function M.grownInALoop
+//@ view: grep -o alloca \[\d+ x [^\]]+\]|alloca \{ (?:%SableArrayHeader|i64)|@sable_stack_array\(|@sable_array_append_slot\(
+// one grown in a loop keeps its header, made in the frame;
+//=== an-array-literal-lent-has-a-header-written-in-the-frame
+//@ source: an-array-literal-only-read-is-its-elements-alone
+//@ run: dump ir --function M.lent
+//@ view: grep -o alloca \[\d+ x [^\]]+\]|alloca \{ (?:%SableArrayHeader|i64)|@sable_stack_array\(|@sable_array_append_slot\(
+// one lent to a callee that only reads it has a header written in the
+// frame, with no call ...
+//=== an-array-literal-grown-and-lent-has-a-header-and-room
+//@ source: an-array-literal-only-read-is-its-elements-alone
+//@ run: dump ir --function M.grownAndLent
+//@ view: grep -o alloca \[\d+ x [^\]]+\]|alloca \{ (?:%SableArrayHeader|i64)|@sable_stack_array\(|@sable_array_append_slot\(
+// ... and room for its appends when it is grown too.

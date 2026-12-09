@@ -1,0 +1,106 @@
+module Main
+
+// SIL lowered from Sable, printed and read back as it was written
+// (SilPrinter, SilParser): the items of v0.9.3's tests/Sable.SIL.Tests that
+// #690 lists for EscapeTests (inline layout and promotion to the stack)
+// and InteropLoweringTests (@extern and @export), which no case of
+// tests/compiler can check. In module Main, where the library is
+// (LoweredPassTests.sb's 'lowered'). Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.SIL
+import Sable.Testing
+
+/// The module's text reads back as the same text, and as valid SIL; the
+/// module read back.
+fn readBack(_ silModule: SilModule) throws(SilParseError) -> SilModule {
+    let text = SilPrinter.print(silModule)
+    let reparsed = try SilParser.parse(text)
+    let again = SilPrinter.print(reparsed)
+    expect(again == text, "the text read back prints otherwise")
+    let problems = SilVerifier.verify(reparsed)
+    expect(problems.isEmpty, problems.joined(separator: "\n"))
+    return reparsed
+}
+
+/// EscapeTests.InlineAndStackSilReadsBackAsWritten.
+@test
+fn inlineAndStackSilReadsBackAsWritten() throws {
+    let silModule = lowered("""
+        @inline_layout
+        struct Node { var value: I32, var parent: Node&<u16>?, var tag: U8[..4] }
+
+        @inline_layout
+        struct Tree { var nodes: Node[>..], var weight: F32 }
+
+        class Counter {
+            var count: U16
+            init(_ count: U16) { self.count = count }
+        }
+
+        fn build() -> Int {
+            var tree = Tree { nodes: [], weight: 1.5 }
+            tree.nodes.append(Node { value: -1, parent: none, tag: "a" })
+            let c = Counter(3)
+            var total = Int(c.count)
+            for node in tree.nodes {
+                total = total + Int(node.value) + node.tag.count
+            }
+            return total
+        }
+        """)
+    runPasses(silModule, SilPassManager.defaultPasses)
+    let text = SilPrinter.print(silModule)
+    expect(text.contains("alloc_ref [stack]"))
+    expect(text.contains("@inline"))
+    expect(text.contains("$@relative_optional(M.Node, 2)"))
+    let reparsed = try readBack(silModule)
+    expect(interpretedInt(reparsed, "M.build") == 3)
+}
+
+let externAndExport = """
+    @extern("c", "abs")
+    fn cAbs(_ x: I32) -> I32
+
+    @export("c", "sable_twice")
+    fn twice(_ x: I32) -> I32 => x * 2
+
+    fn main() {
+        print(cAbs(-5))
+    }
+    """
+
+/// InteropLoweringTests.BothRoundTripThroughText.
+@test
+fn anExternAndAnExportRoundTripThroughText() throws {
+    let silModule = lowered(externAndExport)
+    let text = SilPrinter.print(silModule)
+    expect(text.contains("sil_extern @M.cAbs : $(I32) -> I32 = \"abs\""))
+    expect(text.contains("sil_export @M.twice = \"sable_twice\""))
+    _ = try readBack(silModule)
+}
+
+/// InteropLoweringTests.AVariadicCallAndAnExportedVariableRoundTripThroughText:
+/// a variadic C function is declared for each call's types after the fixed
+/// ones, and says how many are fixed; an exported variable's storage is
+/// named for C.
+@test
+fn aVariadicCallAndAnExportedVariableRoundTripThroughText() throws {
+    let silModule = lowered("""
+        @extern("c")
+        fn add(_ n: I32, _ values: CVarArg...) -> Int
+
+        @export("sable_count")
+        var count: Int = 0
+
+        fn main() {
+            let small: I8 = 1
+            count = add(2, 10, small)
+        }
+        """)
+    let text = SilPrinter.print(silModule)
+    expect(text.contains("sil_extern @M.add$va$Int$I8 : $(I32, Int, I8) -> Int = \"add\" variadic 1"))
+    expect(text.contains("sil_export @M.count = \"sable_count\""))
+    _ = try readBack(silModule)
+}

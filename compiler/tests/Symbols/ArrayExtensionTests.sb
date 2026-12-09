@@ -1,0 +1,103 @@
+module Main
+
+// 'extension<Element> Element[>..] { … }': members for every array of a
+// kind, which is how lib/Sable.Core/Array.sb declares the array family's.
+// The items of v0.9.3's tests/Sable.Symbols.Tests/ArrayExtensionTests.cs
+// that #690 lists, both of SemanticModel.getMembersOf on an array type. In
+// module Main, where the library is (SilProgramTests.sb's helpers). Run
+// from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Testing
+
+/// A model of a small file of module M, compiled with the library.
+fn arrayModel() -> (compilation: Compilation, model: SemanticModel) {
+    let tree = parsedFile("m.sb", "module M\nfn f() { }\n")
+    let compilation = kept(compiledWithLibrary([tree]))
+    return (compilation: compilation, model: compilation.getSemanticModel(tree))
+}
+
+@test
+fn theArrayMembersAreSableCoresNotTheCompilers() {
+    let (compilation, model) = arrayModel()
+    let members = model.getMembersOf(ArrayTypeSymbol(compilation.core.int, .Grow))
+    let coreModule = compilation.getModule(CoreLibrary.moduleName)
+    for name in ["count", "isEmpty", "contains", "slice", "append", "removeLast", "clear", "sort", "firstIndex"] {
+        expect(members.contains(where: { $0.name == name }), "no '\(name)'")
+        for member in members where member.name == name {
+            expect(!member.declarations.isEmpty, "'\(name)' has no declaration")
+            guard let declaredIn = member.containingSymbol as? ExtensionSymbol else {
+                fail("'\(name)' is not an extension's")
+                continue
+            }
+
+            expect(declaredIn.extendedType.extendedArray != none, "'\(name)'")
+            expect(declaredIn.extendedType.containingSymbol === coreModule, "'\(name)'")
+        }
+    }
+
+    // 'append' is three builtins; 'contains' is Sable.
+    var counts: String[>..] = []
+    for member in members where member.name == "count" {
+        if let field = member as? FieldSymbol {
+            counts.append(field.builtin ?? "none")
+        }
+    }
+
+    expect(counts == ["array_count"], "\(counts)")
+    var appends: String[>..] = []
+    for member in members where member.name == "append" && member.declaredAccessibility == .Public {
+        appends.append((member as? FunctionSymbol)?.builtin ?? "none")
+    }
+
+    appends.sort(by: { a, b in InterfaceDump.ordinalLess(a, b) })
+    expect(appends == ["array_append", "array_append_all", "array_append_repeating"], "\(appends)")
+    for member in members where member.name == "contains" {
+        let function = member as? FunctionSymbol
+        expect(function != none && function?.builtin == none, "a 'contains' that is not Sable")
+    }
+}
+
+/// The public members' names, sorted, of the array of a kind and element.
+fn arrayMemberNames(_ model: SemanticModel, _ kind: ArrayKind, _ element: TypeSymbol) -> String[>..] {
+    var names: String[>..] = []
+    for member in model.getMembersOf(ArrayTypeSymbol(element, kind)) where member.declaredAccessibility == .Public {
+        names.append(member.name)
+    }
+
+    names.sort(by: { a, b in InterfaceDump.ordinalLess(a, b) })
+    return names
+}
+
+/// A slice's members are every kind's; the growable kinds add their own,
+/// an Int's numeric ones ('sum', 'product') among the first; and 'T[>..]'
+/// and 'T[>..<]' have the same (docs/03 §3.9).
+@test
+fn eachKindHasItsOwnAndEverySlicesMembers() {
+    let (compilation, model) = arrayModel()
+    let int = compilation.core.int
+    let everyArray = arrayMemberNames(model, .Slice, int)
+    // Every array is a RandomAccessCollection, by the slice's extension.
+    for name in ["contains", "count", "isEmpty", "slice", "sort", "swapAt", "chunks", "toArray", "makeIterator", "startIndex", "endIndex", "index", "distance"] {
+        expect(everyArray.contains(name), "a slice has no '\(name)'")
+    }
+
+    expect(arrayMemberNames(model, .Fixed, int) == everyArray)
+    let grow = arrayMemberNames(model, .Grow, int)
+    expect(grow == arrayMemberNames(model, .GrowShrink, int))
+    let own = grow.filter({ !everyArray.contains($0) })
+    expect(own == ["append", "append", "append", "capacity", "clear", "init", "init", "init", "insert", "merge", "merge", "remove", "removeAll", "removeLast", "removeLast", "reserveCapacity"], "\(own)")
+    let inline = arrayMemberNames(model, .Inline, int)
+    for name in ["append", "clear", "removeLast"] {
+        expect(inline.contains(name), "an inline array has no '\(name)'")
+    }
+
+    // Bytes read as text; and 'contains' is only where the element is Equatable.
+    expect(arrayMemberNames(model, .Grow, compilation.core.u8).contains("toString"))
+    expect(!grow.contains("toString"))
+    expect(!arrayMemberNames(model, .Grow, compilation.core.regionType).contains("contains"))
+    expect(!arrayMemberNames(model, .Grow, compilation.core.string).contains("sum"))
+}

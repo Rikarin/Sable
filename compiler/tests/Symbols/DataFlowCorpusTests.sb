@@ -1,0 +1,350 @@
+module Main
+
+// A table of statements and what the semantic model's data-flow analysis
+// (SemanticModel.analyzeDataFlow) should say about each, per docs/04 §1.4,
+// and straight-line programs generated with their answer worked out by an
+// oracle that knows nothing of the compiler: v0.9.3's
+// tests/Sable.Symbols.Tests/DataFlowCorpusTests.cs, its two theories. The
+// table's rows are the C#'s, as written; the generated programs are drawn
+// by SplitMix64 rather than .NET's Random, so they are other programs of
+// the same shape. In module Main, where the library is (SilProgramTests.sb's
+// helpers). Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Testing
+
+/// One case: a body, which statement to analyse (through which, for a
+/// range), and the answer, each as names separated by commas in no order.
+struct DataFlowCase {
+    let body: String
+    let statement: Int
+    let declared: String
+    let read: String
+    let written: String
+    let flowsIn: String
+    let flowsOut: String
+    let captured: String
+    let through: Int
+
+    init(
+        _ body: String, _ statement: Int, declared: String = "", read: String = "", written: String = "", flowsIn: String = "", flowsOut: String = "",
+        captured: String = "", through: Int = -1
+    ) {
+        self.body = body
+        self.statement = statement
+        self.declared = declared
+        self.read = read
+        self.written = written
+        self.flowsIn = flowsIn
+        self.flowsOut = flowsOut
+        self.captured = captured
+        self.through = through
+    }
+}
+
+let dataFlowPreamble = """
+    struct Point { var x: Int, var y: Int }
+    fn use(_ n: Int) -> Int { return n }
+    fn pair() -> (Int, Int) { return (1, 2) }
+    union Oops { Bad }
+    fn risky() throws(Oops) -> Int { return 1 }
+    """
+
+/// The C#'s rows, in its order.
+let dataFlowCases: DataFlowCase[>..] = [
+    DataFlowCase("let a = 1\nlet b = 2", 0, declared: "a", written: "a"),
+    DataFlowCase("let a = 1\nlet b = a", 1, declared: "b", read: "a", written: "b", flowsIn: "a"),
+    DataFlowCase("var a: Int\na = 1\nlet b = a", 0, declared: "a"),
+    DataFlowCase("var a: Int\na = 1\nlet b = a", 1, written: "a", flowsOut: "a"),
+    DataFlowCase("let a = n + 1", 0, declared: "a", read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("var a = 0\na = n", 1, read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("var a = 0\na = a + 1", 1, read: "a", written: "a", flowsIn: "a"),
+    DataFlowCase("var a = 0\na += n", 1, read: "a,n", written: "a", flowsIn: "a,n"),
+    DataFlowCase("var a = 0\na = n\nlet b = a", 1, read: "n", written: "a", flowsIn: "n", flowsOut: "a"),
+    DataFlowCase("let a = use(n)", 0, declared: "a", read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("let a = use(use(n))", 0, declared: "a", read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("let a = p.x", 0, declared: "a", read: "p", written: "a", flowsIn: "p"),
+    DataFlowCase("let a = pair().0", 0, declared: "a", written: "a"),
+    DataFlowCase("var a = 0\nif n > 0 { a = 1 }", 1, read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("var a = 0\nif n > 0 { a = 1 } else { a = 2 }\nlet b = a", 1, read: "n", written: "a", flowsIn: "n", flowsOut: "a"),
+    DataFlowCase("var a = 0\nif a > 0 { a = 1 }", 1, read: "a", written: "a", flowsIn: "a"),
+    DataFlowCase("var total = 0\nwhile total < n { total = total + 1 }", 1, read: "total,n", written: "total", flowsIn: "total,n"),
+    DataFlowCase("var total = 0\nfor i in xs { total = total + i }", 1, declared: "i", read: "xs,total,i", written: "total,i", flowsIn: "xs,total"),
+    DataFlowCase("let f = () => { return n }", 0, declared: "f", read: "n", written: "f", flowsIn: "n", captured: "n"),
+    DataFlowCase("var a = 0\nlet f = () => { a = 1 }", 1, declared: "f", written: "f,a", flowsIn: "", captured: "a"),
+    DataFlowCase("let f = [copied = n] () => { return copied }", 0, declared: "f,copied", read: "n,copied", written: "f,copied", flowsIn: "n", captured: "copied"),
+    DataFlowCase("var a = 0\nmatch n { case 1 => { a = 1 } default => { a = 2 } }", 1, read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("let a = match n { case 1 => n default => 0 }", 0, declared: "a", read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("let a = n + n", 0, declared: "a", read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("let a = -n", 0, declared: "a", read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("let a = !(n > 0)", 0, declared: "a", read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("let a = n > 0 && n < 9", 0, declared: "a", read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("let a = n > 0 ? n : 0", 0, declared: "a", read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("let a = n as I64", 0, declared: "a", read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("let a = n is Int", 0, declared: "a", read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("let a = (n, n)", 0, declared: "a", read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("let a = [n, n]", 0, declared: "a", read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("let a = [\"k\": n]", 0, declared: "a", read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("let a = Point { x: n, y: n }", 0, declared: "a", read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("let a = 0..<n", 0, declared: "a", read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("let a = \"v: \\(n)\"", 0, declared: "a", read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("let a = p.x + p.y", 0, declared: "a", read: "p", written: "a", flowsIn: "p"),
+    DataFlowCase("let a = xs[n]", 0, declared: "a", read: "xs,n", written: "a", flowsIn: "xs,n"),
+    DataFlowCase("var q = p\nq.x = n", 1, read: "n", written: "q", flowsIn: "n"),
+    DataFlowCase("var a = 0\nvar b = 0\na = b", 2, read: "b", written: "a", flowsIn: "b"),
+    DataFlowCase("var a = 0\nvar b = 0\nb = a\nlet c = b", 2, read: "a", written: "b", flowsIn: "a", flowsOut: "b"),
+    DataFlowCase("var a = 0\nif n > 0 { a = 1 } else { a = 2 }", 1, read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("var a = 0\nfor i in 0..<n { a = a + i }", 1, declared: "i", read: "n,a,i", written: "a,i", flowsIn: "n,a"),
+    DataFlowCase("var a = 0\nfor i in xs where i > 0 { a = a + i }", 1, declared: "i", read: "xs,a,i", written: "a,i", flowsIn: "xs,a"),
+    DataFlowCase("var a = 0\nrepeat { a = a + 1 } while a < n", 1, read: "a,n", written: "a", flowsIn: "a,n"),
+    DataFlowCase("var a = 0\nwhile a < n { a = a + 1 }\nlet b = a", 1, read: "a,n", written: "a", flowsIn: "a,n", flowsOut: "a"),
+    DataFlowCase("let m: Int? = n\nif let v = m { use(v) }", 1, declared: "v", read: "m,v", written: "v", flowsIn: "m"),
+    DataFlowCase("let m: Int? = n\nguard let v = m else { return 0 }", 1, declared: "v", read: "m", written: "v", flowsIn: "m"),
+    DataFlowCase("match n { case let k => { use(k) } }", 0, declared: "k", read: "n,k", written: "k", flowsIn: "n"),
+    DataFlowCase("let t = pair()\nmatch t { case (let a, let b) => { use(a) } }", 1, declared: "a,b", read: "t,a", written: "a,b", flowsIn: "t"),
+    DataFlowCase("let f = (k: Int) => { return k + n }", 0, declared: "f,k", read: "n,k", written: "f,k", flowsIn: "n", captured: "n"),
+    DataFlowCase("let f = () => { let inner = n\nreturn inner }", 0, declared: "f,inner", read: "n,inner", written: "f,inner", flowsIn: "n", captured: "n"),
+    DataFlowCase("var a = 0\nlet f = () => { return a + n }", 1, declared: "f", read: "a,n", written: "f", flowsIn: "a,n", captured: "a,n"),
+    DataFlowCase("fn inner() -> Int { return n }", 0, read: "n", flowsIn: "n"),
+    DataFlowCase("var a = 0\ndefer { a = 1 }", 1, written: "a"),
+    DataFlowCase("var a = 0\ndo { a = 1 } catch { a = 2 }", 1, written: "a"),
+    DataFlowCase("var a = 0\na = 5\nlet b = a", 2, declared: "b", read: "a", written: "b", flowsIn: "a"),
+    DataFlowCase("var a = 0\nif n > 0 {\n    a = 1\n    use(a)\n}", 1, read: "n,a", written: "a", flowsIn: "n"),
+    DataFlowCase("var a = 0\nif n > 0 {\n    a = 1\n}\nlet b = a", 1, read: "n", written: "a", flowsIn: "n", flowsOut: "a"),
+    DataFlowCase("var a = 0\nif n > 0 {\n    a = 1\n}\nuse(a)", 2, read: "a", flowsIn: "a"),
+    DataFlowCase("var a = 0\na = n\na = 2\nuse(a)", 1, read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("var a = 0\na = n\na = 2\nuse(a)", 2, written: "a", flowsOut: "a"),
+    DataFlowCase("var a = n\nlet b = a\na = 3\nuse(a)", 1, declared: "b", read: "a", written: "b", flowsIn: "a"),
+    DataFlowCase("var a = n\nlet b = a\na = 3\nuse(a)", 2, written: "a", flowsOut: "a"),
+    DataFlowCase("var a = 0\na = n\nif n > 0 {\n    a = 1\n} else {\n    a = 2\n}\nuse(a)", 1, read: "n", written: "a", flowsIn: "n"),
+    DataFlowCase("var a = 0\na = n\nif n > 0 {\n    a = 1\n}\nuse(a)", 1, read: "n", written: "a", flowsIn: "n", flowsOut: "a"),
+    DataFlowCase("var a = 0\nif n > 0 {\n    a = 1\n} else {\n    a = 2\n}\nuse(a)", 1, read: "n", written: "a", flowsIn: "n", flowsOut: "a"),
+    DataFlowCase("var a = 0\nif n > 0 {\n    a = 1\n} else {\n    a = 2\n}\nuse(a)", 2, read: "a", flowsIn: "a"),
+    DataFlowCase("var a = 0\nif n > 0 {\n    a = 1\n    return a\n}\nuse(a)", 1, read: "n,a", written: "a", flowsIn: "n"),
+    DataFlowCase("var a = 0\nif n > 0 {\n    return a\n}\na = 1\nuse(a)", 1, read: "n,a", flowsIn: "n,a"),
+    DataFlowCase("var a = 0\nfor x in xs {\n    use(a)\n    a = x\n}", 1, declared: "x", read: "xs,a,x", written: "x,a", flowsIn: "xs,a"),
+    DataFlowCase("var i = 0\nwhile i < n {\n    i = i + 1\n}\nuse(i)", 1, read: "i,n", written: "i", flowsIn: "i,n", flowsOut: "i"),
+    DataFlowCase("var i = 0\nrepeat {\n    i = i + 1\n} while i < n\nuse(i)", 1, read: "i,n", written: "i", flowsIn: "i,n", flowsOut: "i"),
+    DataFlowCase("var total = 0\nfor x in xs {\n    total += x\n}\nuse(total)", 1, declared: "x", read: "xs,total,x", written: "x,total", flowsIn: "xs,total", flowsOut: "total"),
+    DataFlowCase("var found = 0\nfor x in xs {\n    if x == n {\n        found = x\n        break\n    }\n}\nuse(found)", 1, declared: "x", read: "xs,x,n", written: "x,found", flowsIn: "xs,n", flowsOut: "found"),
+    DataFlowCase("for x in xs where x > n {\n    use(x)\n}", 0, declared: "x", read: "xs,x,n", written: "x", flowsIn: "xs,n"),
+    DataFlowCase("var a = 0\nwhile n > a {\n    a = a + 1\n}", 1, read: "n,a", written: "a", flowsIn: "n,a"),
+    DataFlowCase("var last = 0\nfor x in xs {\n    last = x\n}\nuse(last)", 1, declared: "x", read: "xs,x", written: "x,last", flowsIn: "xs", flowsOut: "last"),
+    DataFlowCase("var a = 0\nfor x in xs {\n    a = x\n}\na = 1\nuse(a)", 1, declared: "x", read: "xs,x", written: "x,a", flowsIn: "xs"),
+    DataFlowCase("guard n > 0 else { return 1 }\nuse(n)", 0, read: "n", flowsIn: "n"),
+    DataFlowCase("let o: Int? = n\nguard let v = o else { return 1 }\nuse(v)", 1, declared: "v", read: "o", written: "v", flowsIn: "o", flowsOut: "v"),
+    DataFlowCase("let o: Int? = n\nif let v = o {\n    use(v)\n}", 1, declared: "v", read: "o,v", written: "v", flowsIn: "o"),
+    DataFlowCase("var a = 0\nlet b = n > 0 ? a : n", 1, declared: "b", read: "n,a", written: "b", flowsIn: "n,a"),
+    DataFlowCase("var a = 0\nmatch n {\n    case 0 => { a = 1 }\n    default => { a = 2 }\n}\nuse(a)", 1, read: "n", written: "a", flowsIn: "n", flowsOut: "a"),
+    DataFlowCase("var a = 0\nmatch n {\n    case 0 => { a = 1 }\n    default => { }\n}\nuse(a)", 2, read: "a", flowsIn: "a"),
+    DataFlowCase("match n {\n    case let k where k > 0 => { use(k) }\n    default => { }\n}", 0, declared: "k", read: "n,k", written: "k", flowsIn: "n"),
+    DataFlowCase("let o: Int? = none\nlet v = o ?? n", 1, declared: "v", read: "o,n", written: "v", flowsIn: "o,n"),
+    DataFlowCase("var a = 0\ndo {\n    a = try risky()\n} catch {\n    a = 2\n}\nuse(a)", 1, written: "a", flowsOut: "a"),
+    DataFlowCase("var a = 0\ndo {\n    let t = try risky()\n    a = t\n} catch {\n    use(a)\n}", 1, declared: "t", read: "t,a", written: "t,a", flowsIn: "a"),
+    DataFlowCase("let v = try risky() catch { n }", 0, declared: "v", read: "n", written: "v", flowsIn: "n"),
+    DataFlowCase("var a = n\ndefer { use(a) }\na = 1", 1, read: "a", flowsIn: "a"),
+    DataFlowCase("let (a, b) = pair()\nuse(a)", 0, declared: "a,b", written: "a,b", flowsOut: "a"),
+    DataFlowCase("let { x, y } = p\nuse(x)", 0, declared: "x,y", read: "p", written: "x,y", flowsIn: "p", flowsOut: "x"),
+    DataFlowCase("var q = p\nq.x = n\nuse(q.y)", 1, read: "n", written: "q", flowsIn: "n", flowsOut: "q"),
+    DataFlowCase("var q = p\nq.x = n\nq = p\nuse(q.y)", 1, read: "n", written: "q", flowsIn: "n"),
+    DataFlowCase("var a = 0\nlet f = () => { a = n }\nf()\nuse(a)", 1, declared: "f", read: "n", written: "f,a", flowsIn: "n", flowsOut: "f,a", captured: "a,n"),
+    DataFlowCase("let a = n\nlet f = () => a + 1\nuse(f())", 1, declared: "f", read: "a", written: "f", flowsIn: "a", flowsOut: "f", captured: "a"),
+    DataFlowCase("let f = (k: Int) => k + n\nuse(f(1))", 0, declared: "f,k", read: "k,n", written: "f,k", flowsIn: "n", flowsOut: "f", captured: "n"),
+    DataFlowCase("fn twice(_ k: Int) -> Int { return k * 2 }\nuse(twice(n))", 0, read: "k", flowsIn: ""),
+    DataFlowCase("var a = 0\na = n\nlet b = a\nuse(b)", 1, declared: "b", read: "n,a", written: "a,b", flowsIn: "n", flowsOut: "b", through: 2),
+    DataFlowCase("var a = n\nlet b = a + 1\na = b\nuse(a)", 1, declared: "b", read: "a,b", written: "b,a", flowsIn: "a", flowsOut: "a", through: 2),
+    DataFlowCase("var a = 0\nvar b = 0\na = n\nb = a\nuse(a)\nuse(b)", 2, read: "n,a", written: "a,b", flowsIn: "n", flowsOut: "a,b", through: 3),
+    DataFlowCase("let a = 1", 0, declared: "a", written: "a"),
+    DataFlowCase("use(1)", 0),
+    DataFlowCase("return 0", 0),
+]
+
+/// The names, sorted, of a list the case writes with commas.
+fn namesOf(_ list: String) -> String[>..] {
+    var names: String[>..] = []
+    for part in list.split(",") {
+        let name = part.trimmed()
+        if !name.isEmpty {
+            names.append(name)
+        }
+    }
+
+    names.sort(by: { a, b in InterfaceDump.ordinalLess(a, b) })
+    return names
+}
+
+/// What is wrong with the analysis of a case, a line for each part that is
+/// not as the case says; empty when it is right.
+fn dataFlowMisses(_ testCase: DataFlowCase) -> String[>..] {
+    let source = "module M\n\(dataFlowPreamble)\nfn probe(_ n: Int, _ p: Point, _ xs: Int[]) -> Int {\n\(testCase.body)\nreturn 0\n}\n"
+    let tree = parsedFile("m.sb", source)
+    let compilation = kept(compiledWithLibrary([tree]))
+    var misses: String[>..] = []
+    for (diagnostic, _) in compilation.getAllDiagnosticsByFile(bodiesOf: { $0 === tree }) where diagnostic.severity == .Error {
+        misses.append("\(diagnostic.id): \(diagnostic.message)")
+    }
+
+    if !misses.isEmpty {
+        return misses
+    }
+
+    var found: FunctionDeclarationSyntax? = none
+    for node in tree.root.descendantNodes() {
+        if let function = FunctionDeclarationSyntax.cast(node), function.identifier.text == "probe" {
+            found = function
+            break
+        }
+    }
+
+    guard let function = found, let body = function.body else {
+        return ["no probe"]
+    }
+
+    let statements = body.statements
+    let last = testCase.through < 0 ? testCase.statement : testCase.through
+    let flow = compilation.getSemanticModel(tree).analyzeDataFlow(statements[testCase.statement], statements[last])
+    if !flow.succeeded {
+        misses.append("the analysis did not succeed")
+    }
+
+    let parts: (what: String, expected: String, actual: Symbol[>..])[>..] = [
+        (what: "declared", expected: testCase.declared, actual: flow.variablesDeclared),
+        (what: "read", expected: testCase.read, actual: flow.readInside),
+        (what: "written", expected: testCase.written, actual: flow.writtenInside),
+        (what: "flows in", expected: testCase.flowsIn, actual: flow.dataFlowsIn),
+        (what: "flows out", expected: testCase.flowsOut, actual: flow.dataFlowsOut),
+        (what: "captured", expected: testCase.captured, actual: flow.captured),
+    ]
+    for part in parts {
+        let wanted = namesOf(part.expected)
+        let got = sortedNames(part.actual)
+        if wanted != got {
+            misses.append("\(part.what): expected \(wanted) but found \(got)")
+        }
+    }
+
+    return misses
+}
+
+fn expectFlows(_ testCase: DataFlowCase) {
+    let misses = dataFlowMisses(testCase)
+    expect(misses.isEmpty, "statement \(testCase.statement) of\n\(testCase.body)\n\(misses.joined(separator: "\n"))")
+}
+
+@test
+fn theAnalysisSaysWhatTheCaseClaims() {
+    for testCase in dataFlowCases {
+        expectFlows(testCase)
+    }
+}
+
+/// Four variables are declared, then a random run of statements reads and
+/// writes them, and a random range of those statements is the region. With
+/// no branches the answer is a scan: a variable flows in when a read inside
+/// sees a write from before the region, and flows out when a read after the
+/// region sees a write from inside it. The cases are fixed by the seed, so
+/// a failure always reproduces.
+fn generatedDataFlowCases() -> DataFlowCase[>..] {
+    var random = SplitMix64(seed: 20261122)
+    let names = ["v0", "v1", "v2", "v3"]
+    var cases: DataFlowCase[>..] = []
+    while cases.count < 195 {
+        // Each statement: what it reads, in order, then what it writes.
+        var statements: (text: String, reads: String[>..], write: String?)[>..] = []
+        let length = 3 + Int(random.next() % 6)
+        for _ in 0..<length {
+            let target = names[Int(random.next() % 4)]
+            let a = names[Int(random.next() % 4)]
+            let b = names[Int(random.next() % 4)]
+            switch random.next() % 5 {
+                case 0:
+                    statements.append((text: "\(target) = \(a) + \(b)", reads: [a, b], write: target))
+                case 1:
+                    statements.append((text: "\(target) = n", reads: ["n"], write: target))
+                case 2:
+                    statements.append((text: "use(\(a))", reads: [a], write: none))
+                case 3:
+                    statements.append((text: "\(target) += \(a)", reads: [a, target], write: target))
+                default:
+                    statements.append((text: "\(target) = \(a)", reads: [a], write: target))
+            }
+        }
+
+        let first = Int(random.next() % U64(length))
+        let span = length < first + 3 ? length - first : 3
+        let last = first + Int(random.next() % U64(span))
+        var lines = names.map({ (name: String) -> String in "var \(name) = 0" })
+        for statement in statements {
+            lines.append(statement.text)
+        }
+
+        // The oracle: where each variable was last written, by index; the
+        // declarations count as writes before everything.
+        var lastWrite: Dictionary<String, Int> = [:]
+        for name in names {
+            lastWrite[name] = -1
+        }
+
+        var read: String[>..] = []
+        var written: String[>..] = []
+        var flowsIn: String[>..] = []
+        var flowsOut: String[>..] = []
+        for i in 0..<length {
+            let inside = i >= first && i <= last
+            for name in statements[i].reads {
+                if name == "n" {
+                    if inside {
+                        read.append(name)
+                        if !flowsIn.contains(name) {
+                            flowsIn.append(name)
+                        }
+                    }
+
+                    continue
+                }
+
+                let writer = lastWrite[name] ?? -1
+                let writerInside = writer >= first && writer <= last
+                if inside {
+                    read.append(name)
+                    if !writerInside && !flowsIn.contains(name) {
+                        flowsIn.append(name)
+                    }
+                } else if i > last && writerInside && !flowsOut.contains(name) {
+                    flowsOut.append(name)
+                }
+            }
+
+            if let target = statements[i].write {
+                lastWrite[target] = i
+                if inside {
+                    written.append(target)
+                }
+            }
+        }
+
+        cases.append(DataFlowCase(
+            lines.joined(separator: "\n"),
+            names.count + first,
+            read: Set<String>(read).sorted().joined(separator: ","),
+            written: Set<String>(written).sorted().joined(separator: ","),
+            flowsIn: flowsIn.joined(separator: ","),
+            flowsOut: flowsOut.joined(separator: ","),
+            through: names.count + last
+        ))
+    }
+
+    return cases
+}
+
+@test
+fn aGeneratedStraightLineCaseFlowsAsTheOracleSays() {
+    for testCase in generatedDataFlowCases() {
+        expectFlows(testCase)
+    }
+}

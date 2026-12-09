@@ -1,0 +1,147 @@
+module Main
+
+// The single items #690 lists of v0.9.3's tests/Sable.Symbols.Tests, each
+// of a class whose other tests are tests/compiler cases: what the core
+// declares in Sable (CoreIntrinsicTests, RangeTests), the data-flow
+// analysis of a destructuring (DestructuringTests), a local type's symbol
+// (LocalTypeTests), a diagnostic's fixes and its equality (MoreLintTests),
+// an attribute's arguments (SymbolFactTests), the symbol table's text
+// against its bytes (SymbolTextTests) and a bound node of another file in
+// 'dump bound' (BoundDumpTests). In module Main, where the library is
+// (SilProgramTests.sb's helpers). Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Syntax
+import Sable.Testing
+
+/// A compilation of the files, with the library, each of module M unless
+/// it says another; its program's diagnostics bound.
+fn compiledFiles(_ files: (path: String, text: String)[>..]) -> (compilation: Compilation, trees: SourceFile[>..]) {
+    let trees = files.map({ (file: (path: String, text: String)) -> SourceFile in parsedFile(file.path, file.text) })
+    let compilation = kept(compiledWithLibrary(trees))
+    return (compilation: compilation, trees: trees)
+}
+
+/// The errors of the program's files.
+fn programErrors(_ compilation: Compilation, _ trees: SourceFile[>..]) -> String[>..] {
+    var errors: String[>..] = []
+    for (diagnostic, _) in compilation.getAllDiagnosticsByFile(bodiesOf: { tree in
+        trees.contains(where: { $0 === tree })
+    }) where diagnostic.severity == .Error {
+        errors.append("\(diagnostic.id): \(diagnostic.message)")
+    }
+
+    return errors
+}
+
+/// Task, Region.alloc, Decoded, Bytes and InlineLayout: declared in Sable
+/// (lib/Sable.Core), their bodies the compiler's.
+@test
+fn theCoreIntrinsicsAreDeclaredInSable() {
+    let (compilation, _) = compiledFiles([(path: "m.sb", text: "module M\n")])
+    let core = compilation.core
+    let task = require(core.task)
+    for type in [task, require(core.decoded), require(core.bytes), require(core.inlineLayout)] {
+        expect(!type.declarations.isEmpty, type.name)
+    }
+
+    let alloc = core.regionType.members(named: "alloc")
+    expect(alloc.count == 1 && !alloc[0].declarations.isEmpty)
+    let value = task.members(named: "value").compactMap({ $0 as? FieldSymbol })
+    expect(value.count == 1 && value[0].isAsyncGetter)
+    expect(task.members(named: "yield").count == 1)
+}
+
+/// Counting from the end (#291): FromEnd and RelativeRange are structs and
+/// RangeExpression a protocol, all declared in Sable.
+@test
+fn theTypesOfCountingFromTheEndAreDeclaredInSable() {
+    let (compilation, _) = compiledFiles([(path: "m.sb", text: "module M\n")])
+    let core = compilation.core
+    expect(require(core.fromEnd).typeKind == .Struct)
+    expect(require(core.relativeRange).typeKind == .Struct)
+    expect(require(core.rangeExpression).typeKind == .Protocol)
+}
+
+/// 'let (n, label) = pair()' declares both names, for the data flow.
+@test
+fn theDataFlowSeesTheDestructuredNames() {
+    let source = "module M\nstruct Person { var name: String, var age: Int }\nunion Shape { Circle(r: Int), Square(side: Int) }\nfn pair() -> (Int, String) { return (1, \"a\") }\nfn probe() -> Int {\n    let (n, label) = pair()\n    return n\n}\n"
+    let (compilation, trees) = compiledFiles([(path: "m.sb", text: source)])
+    expect(programErrors(compilation, trees).isEmpty, "\(programErrors(compilation, trees))")
+    var probe: FunctionDeclarationSyntax? = none
+    for node in trees[0].root.descendantNodes() {
+        if let function = FunctionDeclarationSyntax.cast(node), function.identifier.text == "probe" {
+            probe = function
+        }
+    }
+
+    let body = require(require(probe).body)
+    let flow = compilation.getSemanticModel(trees[0]).analyzeDataFlow(body.statements[0])
+    expect(sortedNames(flow.variablesDeclared) == ["label", "n"], "\(sortedNames(flow.variablesDeclared))")
+}
+
+/// A type declared in a function body is the function's.
+@test
+fn theSemanticModelFindsTheLocalType() {
+    let (compilation, trees) = compiledFiles([(path: "m.sb", text: "module M\nfn probe() { struct Pair { var a: Int } }\n")])
+    _ = programErrors(compilation, trees)
+    var declaration: SyntaxNode? = none
+    for node in trees[0].root.descendantNodes() where StructDeclarationSyntax.cast(node) != none {
+        declaration = node
+    }
+
+    let symbol = require(compilation.getDeclaredSymbol(require(declaration)) as? NamedTypeSymbol)
+    expect(symbol.name == "Pair")
+    expect(symbol.containingSymbol is FunctionSymbol)
+}
+
+/// A fix does not make a diagnostic another: the server compares and
+/// leaves out repeats by code, severity, span and message.
+@test
+fn aFixDoesNotMakeDiagnosticsUnequal() {
+    let plain = SableDiagnostic.warning(.LNT_UnusedLocal, TextSpan(start: 1, length: 2), "m")
+    let withFix = plain.withFixes([LintContext.fix("f", [TextChange(TextSpan(start: 1, length: 0), "_")])])
+    expect(withFix.fixes.count == 1)
+    expect(sameDiagnostic(plain, withFix))
+    expect(distinctDiagnostics([plain, withFix]).count == 1)
+}
+
+/// An attribute's arguments are split at its own commas, not those in a
+/// string or in parentheses.
+@test
+fn argumentsAreSplitAtTheirOwnCommasOnly() {
+    expect(SymbolAttribute("extern", "(\"c\", \"a, b\", (1, 2))").arguments == ["\"c\"", "\"a, b\"", "(1, 2)"])
+}
+
+/// The text has a line for each declaration the bytes hold: the bytes
+/// start with the version and the table's length.
+@test
+fn theSymbolTextHasALineForEachDeclarationTheBytesHold() {
+    let (compilation, _) = compiledFiles([(path: "m.sb", text: "module Main\n\npublic fn f(_ x: Int) -> Int { return x }\n\npublic struct S { var a: Int }\n")])
+    let unit = require(compilation.getModule("Main"))
+    let text = SymbolWriter.write([unit], context: compilation.modules)
+    let bytes = SymbolWriter.writeBytes([unit], context: compilation.modules)
+    let length = Int(bytes[4]) | Int(bytes[5]) << 8 | Int(bytes[6]) << 16 | Int(bytes[7]) << 24
+    var lines = 0
+    for c in text where c.codePoint == 0x0A {
+        lines += 1
+    }
+
+    expect(lines > 2 && length == lines, "\(length) declarations, \(lines) lines")
+}
+
+/// A default bound where it is declared, in another file, is placed in that
+/// file's bytes, where 'é' before it is two bytes; not in the file dumped.
+@test
+fn aBoundNodeFromAnotherFileIsPlacedInThatFilesBytes() {
+    let (compilation, trees) = compiledFiles([
+        (path: "other.sb", text: "module Probe\n// é\nfn f(_ n: Int = 12345) {\n}\n"),
+        (path: "probe.sb", text: "module Probe\nfn g() {\n    f()\n}\n"),
+    ])
+    let dump = BoundDump.of(compilation.getSemanticModel(trees[1]))
+    expect(dump.contains(" Literal 35..40 : Int integer 12345\n"), dump)
+}

@@ -1637,7 +1637,7 @@ extension FunctionEmitter {
         }
 
         let body = TextBuilder()
-        for block in function.blocks {
+        for block in debug == none ? function.blocks : FunctionEmitter.scopeOrder(function) {
             body.append(labels[block]!)
             body.append(":\n")
             if block == function.entry {
@@ -1862,6 +1862,118 @@ extension FunctionEmitter {
         }
 
         return none
+    }
+
+    /// The function's blocks with each lexical scope's together: a scope's
+    /// code is then one run of addresses, which CodeView needs to describe
+    /// it as a block (S_BLOCK32) with its own variables at all, and which
+    /// keeps DWARF's ranges to one. Lowering adds a loop's exit block before
+    /// the blocks its body and its step make, which then come after the
+    /// exit, out of the loop's run. Without debug information, the
+    /// function's own order.
+    ///
+    /// A block is in the innermost scope that holds all its code; one with
+    /// no place of its own is in its predecessor's in that order. Each
+    /// scope's blocks go where its first block was, in their order, with
+    /// those of a scope inside it where that one's first was: so a block is
+    /// sorted by the first block of each scope on the way down to its own,
+    /// then by where it was.
+    static fn scopeOrder(_ function: SilFunction) -> SilBlock[>..] {
+        let count = function.scopes.count
+        if count == 0 {
+            return function.blocks
+        }
+
+        fn parent(_ scope: Int) -> Int => function.scopes[scope - 1].parent
+
+        fn depth(_ scope: Int) -> Int {
+            var levels = 0
+            var at = scope
+            while at > 0 {
+                levels += 1
+                at = parent(at)
+            }
+
+            return levels
+        }
+
+        fn common(_ a: Int, _ b: Int) -> Int {
+            var x = a
+            var y = b
+            var dx = depth(x)
+            var dy = depth(y)
+            while dx > dy {
+                x = parent(x)
+                dx -= 1
+            }
+
+            while dy > dx {
+                y = parent(y)
+                dy -= 1
+            }
+
+            while x != y {
+                x = parent(x)
+                y = parent(y)
+            }
+
+            return x
+        }
+
+        var scopeOf: Int[>..] = []
+        var first: Int[>..] = []
+        for _ in 0...count {
+            first.append(Int.max)
+        }
+
+        for i in 0..<function.blocks.count {
+            var held: Int? = none
+            for instruction in function.blocks[i].instructions {
+                guard let place = instruction.location else {
+                    continue
+                }
+
+                // One a pass cloned from elsewhere is the function's.
+                let scope = place.scope > 0 && place.scope <= count ? place.scope : 0
+                held = held == none ? scope : common(held!, scope)
+            }
+
+            let scope = held ?? (i == 0 ? 0 : scopeOf[i - 1])
+            scopeOf.append(scope)
+            var at = scope
+            while true {
+                first[at] = first[at].min(other: i)
+                if at == 0 {
+                    break
+                }
+
+                at = parent(at)
+            }
+        }
+
+        // Each block's key: the first block of each scope on the way down
+        // from the function's to its own, then itself.
+        var keys: Int[>..][>..] = []
+        for i in 0..<function.blocks.count {
+            var path: Int[>..] = []
+            var at = scopeOf[i]
+            while at > 0 {
+                path.append(first[at])
+                at = parent(at)
+            }
+
+            path.reverse()
+            path.append(i)
+            keys.append(path)
+        }
+
+        var order: Int[>..] = []
+        for i in 0..<function.blocks.count {
+            order.append(i)
+        }
+
+        order.sort(by: { a, b in keys[a].lexicographicallyPrecedes(keys[b]) })
+        return order.map { function.blocks[$0] }
     }
 
     static fn reversePostorder(_ function: SilFunction) -> SilBlock[>..] {

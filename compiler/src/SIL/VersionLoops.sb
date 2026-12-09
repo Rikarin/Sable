@@ -37,7 +37,12 @@ import Sable.Collections
 /// An index may also be at an offset the loop does not change,
 /// 'a[from + j]' or 'a[i - 1]', checked or wrapping ('&+', '&-'): the check
 /// before then takes in the offset, and in the copy the index is worked out
-/// without an overflow check, as it lies in range. The check puts every
+/// without an overflow check, as it lies in range. Or it may be a second
+/// variable that goes up by one with the first, from where it starts
+/// outside the loop ('k = r + j' before, 'k = k + 1' each turn, as a
+/// product's limbs are walked beside a factor's, #770): it is the index at
+/// the offset 'k0 - start', which the check before takes to be at least 0
+/// ('k0 >= start'), and in the copy its step does not check. The check puts every
 /// such index between 0 and the count with nothing wrapping, so there a
 /// wrapping index is the checked one. An index may also be a U8 or U16
 /// made an Int, whatever it is, as a palette is indexed by a pixel's byte
@@ -125,6 +130,9 @@ public final class VersionLoops: SilPass {
         let below: Bool
         let scale: Int
         let span: Int
+
+        /// The variable that goes up with the index, where it is the index.
+        let shadow: SilArgument?
     }
 
     /// A counted loop to version: what was found about it.
@@ -144,6 +152,10 @@ public final class VersionLoops: SilPass {
         /// local array they append to with how many of them a turn makes.
         var appends: BuiltinInst[>..] = []
         var appended: (slot: AllocStackInst, perTurn: Int)[>..] = []
+
+        /// The steps of the variables that go up with the index and are
+        /// indexed by: in the copy they cannot overflow.
+        var shadowSteps: BuiltinInst[>..] = []
 
         init(
             _ header: SilBlock,
@@ -403,6 +415,34 @@ public final class VersionLoops: SilPass {
             }
         }
 
+        // Variables that go up by one with it, each way round: the index at an offset (#770).
+        var shadows: (argument: SilArgument, steps: BuiltinInst[>..])[>..] = []
+        for argument in header.arguments {
+            if argument === index || argument.type != SilType.int {
+                continue
+            }
+
+            let at = CanonicalLoops.argumentIndex(header.arguments, argument)
+            var steps: BuiltinInst[>..] = []
+            for latch in predecessors[header]! {
+                if !body.contains(latch) {
+                    continue
+                }
+
+                if let back = latch.terminator as? BranchInst, let step = back.operands[at] as? BuiltinInst, step.name == "add_Int" || step.name == "wrapping_add_Int",
+                    step.operands[0] === argument, let one = step.operands[1] as? IntegerLiteralInst, one.wideValue == I128(1) {
+                    steps.append(step)
+                } else {
+                    steps = []
+                    break
+                }
+            }
+
+            if !steps.isEmpty {
+                shadows.append((argument: argument, steps: steps))
+            }
+        }
+
         // Whether the body may write a field, asked once, and only of a loop that reads one.
         var writes: Bool? = none
         let fieldWrites: () -> Bool = {
@@ -442,6 +482,7 @@ public final class VersionLoops: SilPass {
                 var below = false
                 var scale = 1
                 var span = 0
+                var shadow: SilArgument? = none
                 let at = access.operands[1]
                 // Scaled: 'a[i * m]' or 'a[i * m + k]', m a literal and 0 <= k < m (a pixel's channels).
                 if let scaled = VersionLoops.scaled(at, index) {
@@ -461,6 +502,8 @@ public final class VersionLoops: SilPass {
                 } else if let narrow = at as? BuiltinInst, narrow.name == "convert_U8_Int" || narrow.name == "convert_U16_Int" {
                     // A U8 or U16 made an index, whatever it is ('colours[Int(indices[i])]'): below 2^8 or 2^16.
                     span = narrow.name == "convert_U8_Int" ? 1 << 8 : 1 << 16
+                } else if let found = shadows.first(where: { $0.argument === at }) {
+                    shadow = found.argument
                 } else if at !== index {
                     continue
                 }
@@ -481,11 +524,12 @@ public final class VersionLoops: SilPass {
                     offsets.append(at as! BuiltinInst)
                 }
 
-                extended = extended || offset != none || scale != 1 || span != 0 || indexed is RefElementAddrInst
+                extended = extended || offset != none || scale != 1 || span != 0 || shadow != none || indexed is RefElementAddrInst
                 if !arrays.contains(where: { a in
                     VersionLoops.same(a.array, indexed) && VersionLoops.sameOptional(a.offset, offset) && a.below == below && a.scale == scale && a.span == span
+                        && VersionLoops.sameOptional(a.shadow as SilValue?, shadow as SilValue?)
                 }) {
-                    arrays.append(Indexed(array: indexed, offset: offset, below: below, scale: scale, span: span))
+                    arrays.append(Indexed(array: indexed, offset: offset, below: below, scale: scale, span: span, shadow: shadow))
                 }
             }
         }
@@ -567,6 +611,12 @@ public final class VersionLoops: SilPass {
         let loop = Loop(header, body, preheader, test, index, bound, accesses, arrays, offsets, liveOut)
         loop.appends = appends
         loop.appended = appended
+        for each in shadows {
+            if arrays.contains(where: { a in a.shadow != none && a.shadow! === each.argument }) {
+                loop.shadowSteps.append(contentsOf: each.steps)
+            }
+        }
+
         return loop
     }
 
@@ -1526,6 +1576,11 @@ public final class VersionLoops: SilPass {
                     }
                 }
 
+                // A variable that goes up with the index and is indexed by stays in range there too.
+                if let stepped = copy as? BuiltinInst, VersionLoops.holds(loop.shadowSteps, instruction) {
+                    stepped.rename("wrapping_add_Int")
+                }
+
                 // An index at an offset is in range there, so cannot have overflowed.
                 if let added = copy as? BuiltinInst, let offset = instruction as? BuiltinInst, VersionLoops.holds(offsets, offset) {
                     match offset.name {
@@ -1657,6 +1712,16 @@ public final class VersionLoops: SilPass {
             // At an offset above: 'offset >= 0' and 'n <= count - offset', which with 'start >= 0' puts every
             // index in range, and leaves no room for 'i + offset' to overflow. Below: 'offset >= 0',
             // 'start >= offset' and 'n <= count', and 'i - offset' lies between 0 and 'i'.
+            // A variable that goes up with the index from 'k0': 'k0 >= start', so that it is the index at the offset
+            // 'k0 - start', which cannot overflow, and 'n <= count - (k0 - start)'.
+            if let shadow = each.shadow {
+                let first = entry.operands[CanonicalLoops.argumentIndex(header.arguments, shadow)]
+                let after = add(BuiltinInst("cmp_ge_Int", SilType.bool, [first, start]))
+                ok = add(BuiltinInst("and_Bool", SilType.bool, [ok, after]))
+                let offset = add(BuiltinInst("wrapping_sub_Int", SilType.int, [first, start]))
+                count = add(BuiltinInst("wrapping_sub_Int", SilType.int, [count, offset]))
+            }
+
             if let offset = each.offset {
                 let positive = add(BuiltinInst("cmp_ge_Int", SilType.bool, [offset, zero]))
                 ok = add(BuiltinInst("and_Bool", SilType.bool, [ok, positive]))

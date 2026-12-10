@@ -29,9 +29,16 @@ import Sable.IO
 /// neither (SilModule.mayRunDeinit, ForwardCopies.movesUnseen).
 ///
 /// Copies the same, types and all — a generic type's static helper that
-/// does not use its type parameters — are left to LLVM, which merges
-/// what is the same after its inliner has had it: shared here, they
-/// would change what it inlines, and not always for the smaller.
+/// does not use its type parameters, 'Dictionary.placeEntries' for every
+/// 'Key' and 'Value' — share too, but only where it is sure to save: LLVM
+/// inlines a function called once wherever it is, so two copies of a
+/// small or middling body, each inlined into its one caller, become one
+/// called from both, which costs a call each and a function besides.
+/// Such a copy goes only where it is not tiny ('sameAtLeast'
+/// instructions) and the body the copies of its kind save is big
+/// ('sameSaves': its instructions times the copies that go). LLVM merges
+/// what is the same in its IR besides (-fmerge-functions), after its
+/// inliner has had it, which leaves out what this finds before.
 ///
 /// Of copies alike, the first in the module is kept; a call of another
 /// calls it instead, each argument of another class seen as the class it
@@ -54,6 +61,15 @@ import Sable.IO
 public final class ShareLayouts: SilPass {
     /// The most rounds: each may share the callers of what the last shared.
     static let rounds: Int = 8
+
+    /// The fewest instructions a copy the same as another has to go.
+    static let sameAtLeast: Int = 12
+
+    /// The fewest instructions the copies the same as one kept must save,
+    /// their instructions times their number, for them to go: fewer, and
+    /// the calls of the one kept, no longer inlined, cost more (measured on
+    /// the examples and benchmarks, #639).
+    static let sameSaves: Int = 200
 
     /// Whether the SIL inliner runs after: what it would inline is left.
     let inlining: Bool
@@ -111,6 +127,10 @@ final class LayoutSharing {
 
     /// The order in which copies were shared, for a stable rewrite.
     var order: String[>..] = []
+
+    /// The copies of 'shared' the same as the kept one but for the copies
+    /// they call, shared too: no class of theirs is another's.
+    var same = Set<String>()
 
     init(_ silModule: SilModule) {
         self.silModule = silModule
@@ -195,7 +215,12 @@ final class LayoutSharing {
                             continue
                         }
 
-                        if LayoutComparison(self, keptOne, function).alike() {
+                        let comparison = LayoutComparison(self, keptOne, function)
+                        if comparison.alike() {
+                            if !comparison.byClass {
+                                same.insert(function.name)
+                            }
+
                             shared[function.name] = keptOne.name
                             order.append(function.name)
                             changed = true
@@ -231,18 +256,46 @@ final class LayoutSharing {
         return Inliner.hotCost(function, most, false) > most
     }
 
+    /// Instructions in a function.
+    static fn size(_ function: SilFunction) -> Int {
+        var count = 0
+        for block in function.blocks {
+            count += block.instructions.count
+        }
+
+        return count
+    }
+
     /// Calls each copy shared's kept one instead; what is then named only
     /// by calls goes, and the rest become a call of the kept one. With
-    /// 'inlining', only the copies the inliner would leave a call.
+    /// 'inlining', only the copies the inliner would leave a call; of the
+    /// copies the same as their kept one, only those that save enough
+    /// (ShareLayouts.sameSaves).
     fn rewrite(_ inlining: Bool) {
         let tracing = Environment.variable("SABLE_SHARE_LAYOUTS_TRACE") != none
+        var going: String[>..] = []
+        var sameGoing: Dictionary<String, Int> = [:]
         for name in order {
             if let function = silModule.find(name), !inlining || LayoutSharing.staysACall(function) {
-                moved.insert(name)
-                if tracing {
-                    var standardError = StandardError()
-                    standardError.write("shared \(name): \(kept(name))\n")
+                going.append(name)
+                if same.contains(name) {
+                    sameGoing[kept(name)] = (sameGoing[kept(name)] ?? 0) + 1
                 }
+            }
+        }
+
+        for name in going {
+            if same.contains(name), let function = silModule.find(name) {
+                let size = LayoutSharing.size(function)
+                if size < ShareLayouts.sameAtLeast || size * sameGoing[kept(name)]! < ShareLayouts.sameSaves {
+                    continue
+                }
+            }
+
+            moved.insert(name)
+            if tracing {
+                var standardError = StandardError()
+                standardError.write("shared \(name): \(kept(name))\n")
             }
         }
 
@@ -494,10 +547,10 @@ final class LayoutComparison {
     /// Each block of 'other', the block of 'kept' it stands for.
     var blocks: Dictionary<SilBlock, SilBlock> = [:]
 
-    /// Whether a pair of classes told apart was found alike, or a call of
-    /// copies shared: two copies the same but for neither are LLVM's to
-    /// merge (-fmerge-functions), after its inliner has had them.
-    var differs: Bool = false
+    /// Whether a pair of classes told apart was found alike: two copies
+    /// alike but for none are the same, and go only where that saves
+    /// (LayoutSharing.rewrite).
+    var byClass: Bool = false
 
     init(_ sharing: LayoutSharing, _ kept: SilFunction, _ other: SilFunction) {
         self.sharing = sharing
@@ -554,7 +607,7 @@ final class LayoutComparison {
             }
         }
 
-        return differs
+        return true
     }
 
     static fn sameRoots(_ a: Int[>..]?, _ b: Int[>..]?) -> Bool {
@@ -616,7 +669,7 @@ final class LayoutComparison {
         }
 
         let known = sharing.silModule
-        differs = true
+        byClass = true
         return known.mayRunDeinit(a) == known.mayRunDeinit(b) && ForwardCopies.movesUnseen(kept, a) == ForwardCopies.movesUnseen(other, b)
     }
 
@@ -824,7 +877,6 @@ final class LayoutComparison {
             }
 
             if sharing.kept(x.function) == sharing.kept(y.function) {
-                differs = true
                 return true
             }
 

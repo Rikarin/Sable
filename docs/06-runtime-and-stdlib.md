@@ -523,12 +523,16 @@ so it is held indirectly, and nothing is allocated on the heap for it.
   that are classes may differ: a copy taking or returning an optional, a
   tuple or a struct of its `T` keeps its own. Copies whose code is the
   same, types and all (a generic type's static helper that does not use
-  its `Value`), are left to LLVM, which merges them after its inliner has
-  had them: shared before, they change what it inlines, and the programs
-  that showed it grew. At `-Os`, whose SIL inliner runs after, a copy
+  its `Value`, as `Dictionary.placeEntries`), share where that surely
+  saves: a copy of twelve instructions or more, whose kind's copies that
+  go save 200 instructions or more (its instructions times their
+  number). Fewer, and LLVM, which inlines a function called once, would
+  have inlined each copy into its caller, where the one kept, called
+  twice, becomes a function of its own and its calls cost more than
+  they save. At `-Os`, whose SIL inliner runs after, a copy
   it would inline is left to it: inlined, the ARC passes tidy it with its
   caller, which a call would keep from them. LLVM merges what is the same in its IR besides
-  (`-fmerge-functions`).
+  (`-fmerge-functions`), after its inliner has had it.
   `SABLE_SHARE_LAYOUTS=0` turns the pass off, and
   `SABLE_SHARE_LAYOUTS_TRACE=1` names each copy shared.
 

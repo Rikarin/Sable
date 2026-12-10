@@ -2073,6 +2073,12 @@ let c = [weak self, count = localCount] (x: Int) => {
 }
 ```
 
+The list goes before the closure, before its parameters or its `{`:
+`[n = n] { n + 1 }`. A trailing closure has nowhere to write one, so a
+closure that needs it is passed in the parentheses:
+`Task.spawn([n = n] { n })`. Swift's place for it, after the `{`
+(`{ [n = n] in n }`), is an error (S1015).
+
 `[weak x]` and `[unowned x]` capture a class instance without keeping it
 alive, under a name of the closure's own — `self` included. A weak capture is
 optional, and reads as `none` once the object is gone, so the body unwraps

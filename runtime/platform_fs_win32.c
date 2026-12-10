@@ -55,6 +55,12 @@ static bool handle_metadata(HANDLE handle, FileMetadata *metadata, FileError *er
     time_of(info.ftLastAccessTime, metadata->accessed);
     time_of(info.ftCreationTime, metadata->created);
     metadata->has_created = 1;
+    metadata->attributes = (int64_t)info.dwFileAttributes;
+    metadata->inode = (int64_t)(((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow);
+    metadata->device = (int64_t)info.dwVolumeSerialNumber;
+    metadata->links = (int64_t)info.nNumberOfLinks;
+    metadata->has_identity = 1;
+    metadata->uid = metadata->gid = metadata->has_owner = 0;
     return true;
 }
 
@@ -145,12 +151,25 @@ static bool fs_set_time(const char *name, int which, int64_t seconds, int64_t na
 
     uint64_t ticks = (uint64_t)(seconds * 10000000 + nanoseconds / 100 + FILETIME_EPOCH);
     FILETIME time = { (DWORD)(ticks & 0xFFFFFFFF), (DWORD)(ticks >> 32) };
-    bool set = SetFileTime(handle, NULL, which == FILE_TIME_ACCESSED ? &time : NULL, which == FILE_TIME_MODIFIED ? &time : NULL) != FALSE;
+    bool set = SetFileTime(handle, which == FILE_TIME_CREATED ? &time : NULL, which == FILE_TIME_ACCESSED ? &time : NULL, which == FILE_TIME_MODIFIED ? &time : NULL) != FALSE;
     if (!set) {
         file_failed(error);
     }
 
     CloseHandle(handle);
+    return set;
+}
+
+static bool fs_set_attributes(const char *name, int64_t attributes, FileError *error) {
+    wchar_t *wide = to_wide_path(name);
+    DWORD before = GetFileAttributesW(wide);
+    DWORD after = (before & ~(DWORD)FILE_ATTRIBUTES_SETTABLE) | ((DWORD)attributes & FILE_ATTRIBUTES_SETTABLE);
+    bool set = before != INVALID_FILE_ATTRIBUTES && (after == before || SetFileAttributesW(wide, after == 0 ? FILE_ATTRIBUTE_NORMAL : after));
+    free(wide);
+    if (!set) {
+        file_failed(error);
+    }
+
     return set;
 }
 
@@ -574,6 +593,95 @@ static bool file_copy(const char *from, const char *to, bool replace, FileError 
     return copied;
 }
 
+// ---- Drives --------------------------------------------------------------------
+
+static bool fs_space(const char *name, DriveSpace *space, FileError *error) {
+    wchar_t *wide = to_wide_path(name);
+    size_t room = wcslen(wide) + 64;
+    wchar_t *root = malloc(room * sizeof(wchar_t));
+    if (root == NULL) {
+        sable_trap("out of memory");
+    }
+
+    ULARGE_INTEGER available, total, free_bytes;
+    // The volume of a path is found by its text alone: what is not there is
+    // an error, as it is on POSIX.
+    bool found = GetFileAttributesW(wide) != INVALID_FILE_ATTRIBUTES && GetVolumePathNameW(wide, root, (DWORD)room) && GetDiskFreeSpaceExW(root, &available, &total, &free_bytes);
+    free(wide);
+    if (!found) {
+        file_failed(error);
+        free(root);
+        return false;
+    }
+
+    space->total = (int64_t)total.QuadPart;
+    space->free = (int64_t)free_bytes.QuadPart;
+    space->available = (int64_t)available.QuadPart;
+    switch (GetDriveTypeW(root)) {
+        case 2: space->kind = DRIVE_KIND_REMOVABLE; break; // DRIVE_REMOVABLE
+        case 3: space->kind = DRIVE_KIND_FIXED; break; // DRIVE_FIXED
+        case 4: space->kind = DRIVE_KIND_NETWORK; break; // DRIVE_REMOTE
+        case 5: space->kind = DRIVE_KIND_OPTICAL; break; // DRIVE_CDROM
+        case 6: space->kind = DRIVE_KIND_RAM; break; // DRIVE_RAMDISK
+        default: space->kind = DRIVE_KIND_UNKNOWN; break;
+    }
+
+    wchar_t format[MAX_PATH + 1];
+    if (!GetVolumeInformationW(root, NULL, 0, NULL, NULL, NULL, format, MAX_PATH + 1)) {
+        format[0] = L'\0';
+    }
+
+    // The root as it was asked for, not as the system takes a long path.
+    const wchar_t *shown = root;
+    if (wcsncmp(root, L"\\\\?\\UNC\\", 8) == 0) {
+        shown = root + 6;
+        root[6] = L'\\';
+    } else if (wcsncmp(root, L"\\\\?\\", 4) == 0 && root[4] != L'\0' && root[5] == L':') {
+        shown = root + 4;
+    }
+
+    space->root = from_wide(shown);
+    space->format = from_wide(format);
+    free(root);
+    return true;
+}
+
+static char *fs_drives(size_t *length, FileError *error) {
+    DWORD room = GetLogicalDriveStringsW(0, NULL);
+    wchar_t *drives = room == 0 ? NULL : malloc(((size_t)room + 1) * sizeof(wchar_t));
+    if (drives == NULL || GetLogicalDriveStringsW(room, drives) == 0) {
+        file_failed(error);
+        free(drives);
+        return NULL;
+    }
+
+    // "C:\", NUL, "D:\", NUL, NUL: each made UTF-8, its NUL kept.
+    char *roots = NULL;
+    *length = 0;
+    for (wchar_t *drive = drives; *drive != L'\0'; drive += wcslen(drive) + 1) {
+        char *root = from_wide(drive);
+        size_t size = strlen(root) + 1;
+        roots = realloc(roots, *length + size);
+        if (roots == NULL) {
+            sable_trap("out of memory");
+        }
+
+        memcpy(roots + *length, root, size);
+        *length += size;
+        free(root);
+    }
+
+    free(drives);
+    if (roots == NULL) {
+        roots = malloc(1);
+        if (roots == NULL) {
+            sable_trap("out of memory");
+        }
+    }
+
+    return roots;
+}
+
 // ---- Directories, an entry at a time --------------------------------------------
 
 typedef struct DirectoryReader {
@@ -668,6 +776,7 @@ typedef struct WatchState {
     wchar_t *path;  // the directory's
     wchar_t *only;  // the one name in it watched, or NULL
     bool recursive;
+    char *renamed; // the old name of a rename, until its new one is read
     volatile LONG closing;
     HANDLE finished; // set once nothing is asked, nor will be
     _Alignas(DWORD) char changes[65536]; // the most a network's takes
@@ -688,12 +797,47 @@ static bool watch_ask(WatchState *state) {
     return false;
 }
 
+// An old name with no new one after it: renamed out of what is watched.
+static void watch_renamed_out(WatchState *state) {
+    if (state->renamed != NULL) {
+        watch_report(state->watch, WATCH_REMOVED, state->renamed, strlen(state->renamed));
+        free(state->renamed);
+        state->renamed = NULL;
+    }
+}
+
 static void watch_change(WatchState *state, const FILE_NOTIFY_INFORMATION *change) {
     size_t units = change->FileNameLength / sizeof(wchar_t);
     if (state->only != NULL && (wcslen(state->only) != units || _wcsnicmp(state->only, change->FileName, units) != 0)) {
         return;
     }
 
+    if (state->only == NULL && (change->Action == FILE_ACTION_RENAMED_OLD_NAME || change->Action == FILE_ACTION_RENAMED_NEW_NAME)) {
+        wchar_t *wide = malloc((units + 1) * sizeof(wchar_t));
+        if (wide == NULL) {
+            sable_trap("out of memory");
+        }
+
+        memcpy(wide, change->FileName, units * sizeof(wchar_t));
+        wide[units] = L'\0';
+        char *name = from_wide(wide);
+        free(wide);
+        if (change->Action == FILE_ACTION_RENAMED_OLD_NAME) {
+            watch_renamed_out(state);
+            state->renamed = name;
+        } else if (state->renamed != NULL) {
+            watch_report_renamed(state->watch, state->renamed, name);
+            free(state->renamed);
+            state->renamed = NULL;
+            free(name);
+        } else {
+            watch_report(state->watch, WATCH_CREATED, name, strlen(name));
+            free(name);
+        }
+        return;
+    }
+
+    watch_renamed_out(state);
     int kind = change->Action == FILE_ACTION_ADDED || change->Action == FILE_ACTION_RENAMED_NEW_NAME     ? WATCH_CREATED
              : change->Action == FILE_ACTION_REMOVED || change->Action == FILE_ACTION_RENAMED_OLD_NAME ? WATCH_REMOVED
                                                                                                        : WATCH_MODIFIED;
@@ -754,6 +898,9 @@ static void CALLBACK watch_changed(PTP_CALLBACK_INSTANCE instance, PVOID context
             }
             at += change->NextEntryOffset;
         }
+
+        // The system gives a rename's two names together.
+        watch_renamed_out(state);
     }
 
     if (!watch_ask(state)) {
@@ -774,6 +921,7 @@ static void watch_state_free(WatchState *state) {
     CloseHandle(state->directory);
     free(state->path);
     free(state->only);
+    free(state->renamed);
     free(state);
 }
 

@@ -24,6 +24,27 @@ fn comes(_ watcher: FileWatcher, _ kind: FileEventKind, _ path: FilePath) async 
     return found ?? false
 }
 
+// The rename from one path to the other, what comes before it passed over:
+// one event where the system pairs the two, and on macOS a removal and a
+// making; false if it does not come in ten seconds.
+fn renameComes(_ watcher: FileWatcher, from: FilePath, to: FilePath) async -> Bool {
+    #if os(macos)
+    return await comes(watcher, .Created, to)
+    #else
+    let found = try? await withTimeout(Duration.seconds(10)) {
+        for await event in watcher {
+            if event.kind == .Renamed {
+                return event.path == to && event.oldPath == from
+            }
+        }
+
+        return false
+    }
+
+    return found ?? false
+    #endif
+}
+
 @test
 fn whatHappensInADirectoryComes(temp: TemporaryFiles) async throws {
     let watcher = try FileWatcher.watch(temp.path)
@@ -34,19 +55,73 @@ fn whatHappensInADirectoryComes(temp: TemporaryFiles) async throws {
     try await Task.sleep(for: Duration.milliseconds(100))
     try File.append(path, "two")
     expect(await comes(watcher, .Modified, path))
-    try File.rename(from: path, to: temp.path.appending("other"))
+    try File.remove(path)
     expect(await comes(watcher, .Removed, path))
 }
 
 @test
-fn aRenameIsARemovalAndAMaking(temp: TemporaryFiles) async throws {
+fn aRenameInsideComesAsOne(temp: TemporaryFiles) async throws {
     let path = temp.path.appending("file")
     try File.write(path, "one")
+    try Directory.create(temp.path.appending("deeper"))
     let watcher = try FileWatcher.watch(temp.path)
     try File.rename(from: path, to: temp.path.appending("other"))
-    expect(await comes(watcher, .Created, temp.path.appending("other")))
-    try File.remove(temp.path.appending("other"))
-    expect(await comes(watcher, .Removed, temp.path.appending("other")))
+    expect(await renameComes(watcher, from: path, to: temp.path.appending("other")))
+
+    // Into a directory inside: Windows says a removal and a making.
+    try File.rename(from: temp.path.appending("other"), to: temp.path.appending("deeper/moved"))
+    #if os(windows)
+    expect(await comes(watcher, .Created, temp.path.appending("deeper/moved")))
+    #else
+    expect(await renameComes(watcher, from: temp.path.appending("other"), to: temp.path.appending("deeper/moved")))
+    #endif
+
+    // A directory renamed: what is in it is watched by its new name.
+    try File.rename(from: temp.path.appending("deeper"), to: temp.path.appending("renamed"))
+    expect(await renameComes(watcher, from: temp.path.appending("deeper"), to: temp.path.appending("renamed")))
+    try File.write(temp.path.appending("renamed/new"), "x")
+    expect(await comes(watcher, .Created, temp.path.appending("renamed/new")))
+    try File.remove(temp.path.appending("renamed/moved"))
+    expect(await comes(watcher, .Removed, temp.path.appending("renamed/moved")))
+}
+
+@test
+fn aRenameOutOrInIsARemovalOrAMaking(temp: TemporaryFiles) async throws {
+    let watched = temp.path.appending("watched")
+    try Directory.create(watched)
+    try File.write(watched.appending("leaving"), "a")
+    try File.write(temp.path.appending("coming"), "b")
+    let watcher = try FileWatcher.watch(watched)
+    try File.rename(from: watched.appending("leaving"), to: temp.path.appending("left"))
+    expect(await comes(watcher, .Removed, watched.appending("leaving")))
+    try File.rename(from: temp.path.appending("coming"), to: watched.appending("came"))
+    expect(await comes(watcher, .Created, watched.appending("came")))
+}
+
+@test
+fn onlyWhatTheFilterAndTheKindsLetThroughComes(temp: TemporaryFiles) async throws {
+    let watcher = try FileWatcher.watch(temp.path, filter: try Glob("*.txt"), kinds: [.Created, .Renamed])
+    expect(watcher.kinds == [.Created, .Renamed] && watcher.filter?.pattern == "*.txt")
+    try File.write(temp.path.appending("a.md"), "no")
+    try File.write(temp.path.appending("b.txt"), "yes")
+    var iterator = watcher.makeAsyncIterator()
+    let first = require(await iterator.next())
+    expect(first.kind == .Created && first.path == temp.path.appending("b.txt"))
+
+    // Written to, removed, or not matched: none of it comes. A rename
+    // comes where either name is matched.
+    try File.append(temp.path.appending("b.txt"), "more")
+    try File.remove(temp.path.appending("a.md"))
+    try File.rename(from: temp.path.appending("b.txt"), to: temp.path.appending("c.log"))
+    try File.write(temp.path.appending("d.txt"), "last")
+    while true {
+        let event = require(await iterator.next())
+        expect(event.kind == .Created || event.kind == .Renamed || event.kind == .Rescan, "\(event:?)")
+        expect(event.path.fileName != "a.md")
+        if event.path == temp.path.appending("d.txt") {
+            break
+        }
+    }
 }
 
 @test
@@ -123,8 +198,8 @@ fn twoWatchersBothHear(temp: TemporaryFiles) async throws {
     try File.write(path, "x")
     expect(await comes(one, .Created, path))
     expect(await comes(two, .Created, path))
-    let event = FileEvent { kind: .Created, path: path }
-    expect(event == FileEvent { kind: .Created, path: path } && event != FileEvent { kind: .Rescan, path: path })
+    let event = FileEvent { kind: .Created, path: path, oldPath: none }
+    expect(event == FileEvent { kind: .Created, path: path, oldPath: none } && event != FileEvent { kind: .Rescan, path: path, oldPath: none })
 }
 
 @test
@@ -168,7 +243,7 @@ fn whatIsMovedIsWatchedByItsNewName(temp: TemporaryFiles) async throws {
     try Directory.create(inside.appending("a/deep"))
     expect(await comes(watcher, .Created, inside.appending("a/deep")))
     try File.rename(from: inside.appending("a"), to: inside.appending("b"))
-    expect(await comes(watcher, .Created, inside.appending("b")))
+    expect(await renameComes(watcher, from: inside.appending("a"), to: inside.appending("b")))
     try File.write(inside.appending("b/deep/x"), "x")
     expect(await comes(watcher, .Created, inside.appending("b/deep/x")))
 

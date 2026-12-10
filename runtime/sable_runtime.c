@@ -179,6 +179,10 @@ static void watch_report(void *watch, int kind, const char *path, size_t length)
     (void)watch, (void)kind, (void)path, (void)length;
 }
 
+static void watch_report_renamed(void *watch, const char *from, const char *to) {
+    (void)watch, (void)from, (void)to;
+}
+
 static void signal_arrived(int signal) {
     (void)signal;
 }

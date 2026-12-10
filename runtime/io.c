@@ -563,7 +563,7 @@ int64_t sable_file_lock(int64_t file, int64_t start, int64_t length, int64_t how
     return file_lock(file, start, length, (int)how, error);
 }
 
-// What the file is, as the ten integers of platform.h's FileMetadata: none
+// What the file is, as the integers of platform.h's FileMetadata: none
 // on failure.
 static SableArray *metadata_array(const FileMetadata *metadata, const SableMetadata *type) {
     SableArray *array = sable_alloc(type, (int64_t)sizeof(SableArray));
@@ -585,6 +585,26 @@ bool sable_file_close(int64_t file) {
 
 int64_t sable_file_standard(int64_t which) {
     return file_standard((int)which);
+}
+
+// Standard output (1) or error (2) made the file, what C's stdio holds back
+// written first where it was: what it was, for sable_io_restore; 0 on
+// failure.
+int64_t sable_io_redirect(int64_t which, int64_t file) {
+    FileError *error = file_error_cleared();
+    if (which != 1 && which != 2) {
+        error->kind = FILE_ERROR_INVALID;
+        return 0;
+    }
+
+    fflush(which == 1 ? stdout : stderr);
+    return stream_redirect((int)which, file, error);
+}
+
+// The stream put back as it was before sable_io_redirect gave 'saved'.
+bool sable_io_restore(int64_t which, int64_t saved) {
+    fflush(which == 1 ? stdout : stderr);
+    return stream_restore((int)which, saved, file_error_cleared());
 }
 
 bool sable_file_copy(const SableString *from, const SableString *to, bool replace) {

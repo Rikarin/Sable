@@ -169,6 +169,43 @@ public struct File {
         }
     }
 
+    /// The file at 'target' replaced by the one at 'source', which is renamed
+    /// there, and what was there kept at 'backup' (what is at the backup's
+    /// path replaced), or, with none, gone: .NET's `File.Replace`. Each step
+    /// is a rename, so all three are on one file system; the target must be
+    /// there (`.NotFound`). Where the source cannot be renamed, the backup
+    /// is renamed back.
+    ///
+    /// ```sable
+    /// let temp = try! Temp.directory()
+    /// let config = temp.path.appending("config")
+    /// try! File.write(config, "old")
+    /// try! File.write(temp.path.appending("config.new"), "new")
+    /// try! File.replace(config, with: temp.path.appending("config.new"), backup: temp.path.appending("config.bak"))
+    /// assert(try! File.read(config) == "new")
+    /// assert(try! File.read(temp.path.appending("config.bak")) == "old")
+    /// ```
+    public static fn replace<Target: PathLike, Source: PathLike>(_ target: Target, with source: Source, backup: FilePath? = none) throws(IoError) {
+        let to = target.filePath
+        let from = source.filePath
+        if FileMetadata.kind(of: to) == none {
+            throw IoError.NotFound(path: Path.text(to))
+        }
+
+        guard let kept = backup else {
+            try File.rename(from: from, to: to)
+            return
+        }
+
+        try File.rename(from: to, to: kept)
+        do {
+            try File.rename(from: from, to: to)
+        } catch {
+            _ = try? File.rename(from: kept, to: to)
+            throw error
+        }
+    }
+
     static fn moveByCopy(_ from: FilePath, _ to: FilePath, _ overwrite: Bool) throws(IoError) {
         let metadata = try FileMetadata.of(from, followLinks: false)
         let beside = Temp.path(".sable-move-", "", to.absolute().parent)
@@ -227,6 +264,49 @@ public struct File {
     /// When the file was last read, set.
     public static fn setAccessed(_ path: some PathLike, _ time: UtcDateTime) throws(IoError) {
         try File.setTime(path.filePath, 1, time)
+    }
+
+    /// When the file was made, set: on macOS and Windows. Linux keeps the
+    /// time and lets nothing set it: `.Unsupported` there.
+    ///
+    /// ```sable
+    /// let file = try! Temp.file()
+    /// #if os(linux)
+    /// #else
+    /// try! File.setCreated(file.path, UtcDateTime.fromUnix(1000000000))
+    /// assert((try! File.metadata(file.path)).created == UtcDateTime.fromUnix(1000000000))
+    /// #endif
+    /// ```
+    public static fn setCreated(_ path: some PathLike, _ time: UtcDateTime) throws(IoError) {
+        try File.setTime(path.filePath, 2, time)
+    }
+
+    /// The attributes of the file, or of what a link there leads to, set
+    /// (.NET's `File.SetAttributes`): those a file can be given — read-only,
+    /// hidden, system, archive, temporary, offline, not indexed — on
+    /// Windows. Elsewhere read-only takes away everyone's writing, or gives
+    /// the owner it back; hidden is the Finder's flag on macOS; the rest
+    /// are not kept, as a name is what hides a file on Linux.
+    ///
+    /// ```sable
+    /// let file = try! Temp.file()
+    /// try! File.setAttributes(file.path, .readOnly)
+    /// assert((try! File.metadata(file.path)).attributes.contains(.readOnly))
+    /// try! File.setAttributes(file.path, .empty)
+    /// assert(!(try! File.metadata(file.path)).permissions.isReadOnly)
+    /// ```
+    public static fn setAttributes(_ path: some PathLike, _ attributes: FileAttributes) throws(IoError) {
+        let file = path.filePath
+        let name = try file.given()
+        let set = withBytes(name) { (at: RawPtr<U8>, count: Int) -> Bool in
+            unsafe {
+                return setPathAttributes(at.address, count, attributes.bits)
+            }
+        }
+
+        if !set {
+            throw IoError.lastFileError(Path.text(file))
+        }
     }
 
     static fn setTime(_ path: FilePath, _ which: Int, _ time: UtcDateTime) throws(IoError) {
@@ -295,3 +375,8 @@ public struct File {
         }
     }
 }
+
+// The runtime's sable_fs_set_attributes (runtime/fs.c): the path's bytes
+// passed by their address and count.
+@builtin("fs_set_attributes")
+unsafe fn setPathAttributes(_ path: Int, _ length: Int, _ attributes: Int) -> Bool

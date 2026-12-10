@@ -3,8 +3,9 @@ module Sable.IO
 import Sable.Time
 
 /// What something in the file system is, how long it is, when it was made,
-/// read and written, and who may do so: Rust's `fs::Metadata`, .NET's
-/// `FileInfo`. As it was when asked: it does not change.
+/// read and written, who may do so, its attributes, and which file it is:
+/// Rust's `fs::Metadata` with its `MetadataExt`, .NET's `FileInfo`. As it
+/// was when asked: it does not change.
 ///
 /// ```sable
 /// let file = try! Temp.file()
@@ -32,14 +33,80 @@ public struct FileMetadata {
     /// Who may read, write and execute it.
     public let permissions: FilePermissions
 
-    // From the runtime's integers (platform.h's FileMetadata).
-    init(parts: Int[>..]) {
+    /// What the system marks it with (`FileAttributes`): Windows' own; on
+    /// other systems read-only, hidden and directory as they say there.
+    public let attributes: FileAttributes
+
+    /// Which file it is on its device: the inode, or on Windows the file's
+    /// index. Two paths with the same `inode` and `device` are one file.
+    public let inode: Int?
+
+    /// The device, or on Windows the volume's serial number, it is on.
+    public let device: Int?
+
+    /// How many names (hard links) the file has.
+    public let linkCount: Int?
+
+    /// The user who owns it, by number; none on Windows and WASI.
+    public let uid: Int?
+
+    /// The group that owns it, by number; none on Windows and WASI.
+    public let gid: Int?
+
+    // From the runtime's integers (platform.h's FileMetadata), for what has
+    // the name; an older runtime's (the interpreter's) has the first ten.
+    init(parts: Int[>..], name: String?) {
         size = parts[0]
         kind = FileKind.of(parts[1])
         permissions = FilePermissions(mode: parts[2])
         modified = UtcDateTime { secondsSinceEpoch: parts[3], nanosecond: parts[4] }
         accessed = UtcDateTime { secondsSinceEpoch: parts[5], nanosecond: parts[6] }
         created = parts[9] != 0 ? UtcDateTime { secondsSinceEpoch: parts[7], nanosecond: parts[8] } : none
+        let all = parts.count >= 18
+        var bits = all ? parts[10] : 0
+        #if os(windows)
+        #else
+        if permissions.isReadOnly {
+            bits = bits | 0x1
+        }
+
+        if let named = name, named.hasPrefix("."), named != ".", named != ".." {
+            bits = bits | 0x2
+        }
+
+        if kind == .Directory {
+            bits = bits | 0x10
+        }
+        #endif
+        attributes = FileAttributes(bits: bits)
+        inode = all && parts[14] != 0 ? parts[11] : none
+        device = all && parts[14] != 0 ? parts[12] : none
+        linkCount = all && parts[14] != 0 ? parts[13] : none
+        uid = all && parts[17] != 0 ? parts[15] : none
+        gid = all && parts[17] != 0 ? parts[16] : none
+    }
+
+    /// Whether the system hides it from a listing (`FileAttributes.hidden`).
+    public var isHidden: Bool => attributes.contains(.hidden)
+
+    /// Whether it is the same file as the other's: the same inode on the same
+    /// device. False where either does not say.
+    ///
+    /// ```sable
+    /// let temp = try! Temp.directory()
+    /// let path = temp.path.appending("a.txt")
+    /// try! File.write(path, "a")
+    /// try! File.createHardLink(at: temp.path.appending("b.txt"), to: path)
+    /// let a = try! File.metadata(path)
+    /// assert(a.isSameFile(as: try! File.metadata(temp.path.appending("b.txt"))))
+    /// assert(a.linkCount == 2)
+    /// ```
+    public fn isSameFile(as other: FileMetadata) -> Bool {
+        if let here = inode, let there = other.inode {
+            return here == there && device == other.device
+        }
+
+        return false
     }
 
     // What kind of thing is at the path, or at what a link there leads to:
@@ -60,7 +127,7 @@ public struct FileMetadata {
             throw IoError.lastFileError(Path.text(path))
         }
 
-        return FileMetadata(parts: parts)
+        return FileMetadata(parts: parts, name: path.fileName)
     }
 
     /// Whether it is an ordinary file.

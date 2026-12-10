@@ -1282,13 +1282,22 @@ Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
                     OpenOptions (positional reads and writes, metadata,
                     setLength, sync, shared and exclusive locks on the
                     file or a range: FileLockKind, below), BufferedReader BufferedWriter
-                    MemoryStream TextReader EncodingWriter, File (bytes, text,
-                    lazy lines, copied, renamed, moved, linked, metadata,
-                    permissions and times), Directory (create, list, lazy
-                    entries, walk, glob, copy, remove, recursively too),
+                    MemoryStream TextReader EncodingWriter, NullStream,
+                    TakeReader and ChainReader (take, chain), BinaryReader
+                    and BinaryWriter (typed values over a stream, as
+                    ByteReader and ByteBuffer over memory), File (bytes, text,
+                    lazy lines, copied, renamed, moved, replaced with a
+                    backup, linked, metadata — FileAttributes, inode,
+                    device, links, owner — permissions, attributes and
+                    times, made time too), DriveInfo (a path's file
+                    system, or all of them: space, root, format and
+                    DriveKind), Directory (create, list, lazy entries,
+                    walk with attributes to skip, glob, copy, remove,
+                    recursively too),
                     Glob, Temp (files and directories removed as they are
                     let go), FileSystem (DiskFileSystem, InMemoryFileSystem
-                    for tests), FileWatcher (below), PathLike (a String or a
+                    for tests), FileWatcher (below; renames, filters),
+                    PathLike (a String or a
                     FilePath), FilePath (platform bytes, POSIX and Windows rules:
                     drives, UNC, verbatim; components, lexical
                     normalization, relative paths, canonical) and Path
@@ -1296,7 +1305,9 @@ Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
                     copy-on-write mappings as a U8 array, flush, advise,
                     resize), Pipe with PipeReader PipeWriter (pooled
                     segments, ByteSequence views, consumed/examined,
-                    backpressure), the standard streams as handles,
+                    backpressure, copied to and from streams), the
+                    standard streams as handles and redirected to files
+                    (ConsoleRedirection),
                     OsString and OsStr (the system's own text, whether or
                     not it is UTF-8), Environment (variables and arguments
                     as text and as OsString, set and removed under
@@ -3112,7 +3123,10 @@ imports nothing and reads its zones through `Sable.Core`'s `Runtime`.
   of the reactor's (§6.7), and `ReadDirectoryChangesW` on Windows, heard by
   the thread pool. FSEvents says only where something happened, so the paths
   there are remembered to say what. A file is watched by the directory it is
-  in, so that one that takes its place is watched too. What the system drops,
+  in, so that one that takes its place is watched too. A rename within it is
+  one `.Renamed` where the system pairs its two names: inotify's moves by
+  their cookie, Windows' old and new names in one notification; FSEvents
+  does not, so on macOS it is a removal and a making. What the system drops,
   or 16384 events not taken, is one `.Rescan`. A task waiting does not keep a program
   going once main has returned.
 - **The interpreter** makes the same calls on POSIX, through the C library;

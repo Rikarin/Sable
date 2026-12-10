@@ -1,0 +1,83 @@
+module DriveInfoTests
+
+// DriveInfo and DriveKind (Sable.IO): the file system a directory the tests
+// make is on. Its space is another program's to change, so it is held to
+// what is always so of it, not to numbers.
+
+import IoSupport
+import Sable.IO
+import Sable.Testing
+
+@test
+fn aDirectorysDriveHasItsSpaceAndItsRoot(temp: TemporaryFiles) throws {
+    try skip(if: Platform.os == "wasi", "WASI says nothing of a file system's space")
+    let drive = try DriveInfo.of(temp.path)
+    expect(drive.totalBytes > 0)
+    expect(drive.freeBytes >= 0 && drive.freeBytes <= drive.totalBytes)
+    expect(drive.availableBytes >= 0 && drive.availableBytes <= drive.freeBytes)
+    expect(drive.usedBytes == drive.totalBytes - drive.freeBytes)
+
+    // The root holds the directory (on macOS not by its text: the system's
+    // volume and the data's are joined by firmlinks), and is the drive's
+    // too.
+    require(!drive.root.isEmpty)
+    #if os(windows)
+    let path = temp.path.absolute()
+    expect(path.starts(with: drive.root), "\(path) under \(drive.root)")
+    #elseif os(linux)
+    let path = try temp.path.canonical()
+    expect(path.starts(with: drive.root), "\(path) under \(drive.root)")
+    #endif
+    let again = try DriveInfo.of(drive.root)
+    expect(again.root == drive.root && again.format == drive.format && again.kind == drive.kind)
+    expect(again.totalBytes == drive.totalBytes)
+
+    // A file is on its directory's drive.
+    let file = temp.path.appending("a.txt")
+    try File.write(file, "a")
+    expect((try DriveInfo.of(file)).root == drive.root)
+    #if os(windows)
+    expect(!drive.format.isEmpty && drive.kind != .Unknown)
+    #endif
+}
+
+@test
+fn everyDriveIsListedOnce(temp: TemporaryFiles) throws {
+    if Platform.os == "wasi" {
+        expectIoError("Unsupported") { _ = try DriveInfo.all() }
+        return
+    }
+
+    let drives = try DriveInfo.all()
+    require(!drives.isEmpty)
+    let here = try DriveInfo.of(temp.path)
+    expect(drives.contains { $0.root == here.root }, "\(here.root) among \(drives.count) drives")
+    for (i, drive) in drives.enumerated() {
+        expect(!drive.root.isEmpty && drive.freeBytes <= drive.totalBytes)
+        for other in drives[(i + 1)...] {
+            expect(other.root != drive.root, "\(drive.root) twice")
+        }
+    }
+}
+
+@test
+fn nothingAtThePathIsNotFound(temp: TemporaryFiles) {
+    let missing = temp.path.appending("missing")
+    expectIoError(Platform.os == "wasi" ? "Unsupported" : "NotFound") { _ = try DriveInfo.of(missing) }
+}
+
+@test
+fn anEmptyPathOrOneWithANulIsInvalid() {
+    expectIoError("InvalidInput") { _ = try DriveInfo.of("") }
+    expectIoError("InvalidInput") { _ = try DriveInfo.of("a\u{0}b") }
+}
+
+@test
+fn eachDriveKindIsItself() {
+    let kinds: DriveKind[>..] = [.Unknown, .Fixed, .Removable, .Network, .Optical, .Ram]
+    for (i, kind) in kinds.enumerated() {
+        for (j, other) in kinds.enumerated() {
+            expect((kind == other) == (i == j))
+        }
+    }
+}

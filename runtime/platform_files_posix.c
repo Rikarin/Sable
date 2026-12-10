@@ -241,6 +241,54 @@ static PlatformFile file_standard(int which) {
     return which;
 }
 
+// What was there is kept as a descriptor of its own, one more than it, so
+// that 0 is never one.
+static int64_t stream_redirect(int which, PlatformFile file, FileError *error) {
+#ifdef __wasi__
+    (void)which, (void)file;
+    error->kind = FILE_ERROR_UNSUPPORTED;
+    error->code = ENOTSUP;
+    return 0;
+#else
+    int saved = fcntl(which, F_DUPFD_CLOEXEC, 0);
+    if (saved < 0) {
+        file_failed(error);
+        return 0;
+    }
+
+    int made;
+    do {
+        made = dup2((int)file, which);
+    } while (made < 0 && errno == EINTR);
+    if (made < 0) {
+        file_failed(error);
+        close(saved);
+        return 0;
+    }
+
+    return (int64_t)saved + 1;
+#endif
+}
+
+static bool stream_restore(int which, int64_t saved, FileError *error) {
+#ifdef __wasi__
+    (void)which, (void)saved;
+    error->kind = FILE_ERROR_UNSUPPORTED;
+    return false;
+#else
+    int made;
+    do {
+        made = dup2((int)saved - 1, which);
+    } while (made < 0 && errno == EINTR);
+    if (made < 0) {
+        file_failed(error);
+    }
+
+    close((int)saved - 1);
+    return made >= 0;
+#endif
+}
+
 static char *file_canonical(const char *name, FileError *error) {
 #if defined(__wasi__)
     // WASI has no links to resolve past what the host hands it: the path

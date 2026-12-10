@@ -92,6 +92,21 @@ static void watch_report(void *watched, int kind, const char *path, size_t lengt
     }
 }
 
+static void watch_report_renamed(void *watched, const char *from, const char *to) {
+    size_t before = strlen(from);
+    size_t after = strlen(to);
+    char *both = malloc(before + after + 1);
+    if (both == NULL) {
+        sable_trap("out of memory");
+    }
+
+    memcpy(both, from, before);
+    both[before] = '\0';
+    memcpy(both + before + 1, to, after);
+    watch_report(watched, WATCH_RENAMED, both, before + after + 1);
+    free(both);
+}
+
 static bool watch_empty(FileWatch *watch) {
     spin_lock(&watch->lock);
     bool empty = watch->first == NULL;

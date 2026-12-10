@@ -634,9 +634,21 @@ enum {
     FILE_KIND_OTHER = 7,
 };
 
-// Given to the library as it is, an array of ten integers (Sable.IO's
-// FileMetadata reads it). A time is seconds since 1970, UTC, and the
-// nanoseconds into that second.
+// Windows' attributes, by its FILE_ATTRIBUTE_ numbers, as Sable.IO's
+// FileAttributes has them: what other systems have of them is said in these.
+enum {
+    FILE_ATTRIBUTES_READ_ONLY = 0x1,
+    FILE_ATTRIBUTES_HIDDEN = 0x2,
+    FILE_ATTRIBUTES_SYSTEM = 0x4,
+    FILE_ATTRIBUTES_ARCHIVE = 0x20,
+    // What a file's attributes may be set to (SetFileAttributes).
+    FILE_ATTRIBUTES_SETTABLE = 0x1 | 0x2 | 0x4 | 0x20 | 0x100 | 0x1000 | 0x2000,
+};
+
+// Given to the library as it is, an array of its eighteen integers
+// (Sable.IO's FileMetadata reads it; one of the first ten alone is an older
+// runtime's). A time is seconds since 1970, UTC, and the nanoseconds into
+// that second.
 typedef struct FileMetadata {
     int64_t size;
     int64_t kind;
@@ -646,6 +658,18 @@ typedef struct FileMetadata {
     int64_t accessed[2];
     int64_t created[2];
     int64_t has_created;
+    // Windows' attributes; macOS's hidden flag (UF_HIDDEN); none elsewhere.
+    int64_t attributes;
+    // Which file it is on which device, and how many names it has: the
+    // inode, or on Windows the file's index and the volume's serial number.
+    int64_t inode;
+    int64_t device;
+    int64_t links;
+    int64_t has_identity;
+    // Who owns it, on POSIX.
+    int64_t uid;
+    int64_t gid;
+    int64_t has_owner;
 } FileMetadata;
 
 // Opened as the flags say, a file made with the permissions (POSIX's mode
@@ -690,6 +714,13 @@ static bool descriptor_close(int descriptor, FileError *error);
 static int descriptor_duplicate(int descriptor, FileError *error);
 // Standard input (0), output (1) or error (2), as a file.
 static PlatformFile file_standard(int which);
+// Standard output (1) or error (2) made the file, for every write to it,
+// by any part of the program and a program it starts (dup2; on Windows the
+// C library's descriptor and SetStdHandle): what it was, to be given back to
+// stream_restore; 0, with why, where it cannot be (WASI).
+static int64_t stream_redirect(int which, PlatformFile file, FileError *error);
+// The stream made what it was again; 'saved' let go.
+static bool stream_restore(int which, int64_t saved, FileError *error);
 // The whole file copied, its permissions with it, at the system's fastest;
 // a file at 'to' written over, or an error. One copied to itself is an error.
 static bool file_copy(const char *from, const char *to, bool replace, FileError *error);
@@ -703,7 +734,8 @@ static char *file_canonical(const char *name, FileError *error);
 // By path (Sable.IO's File, Directory, Temp): each call that fails says why
 // as a file handle's does.
 
-enum { FILE_TIME_MODIFIED = 0, FILE_TIME_ACCESSED = 1 };
+// Which time is set: when it was made, macOS and Windows alone can set.
+enum { FILE_TIME_MODIFIED = 0, FILE_TIME_ACCESSED = 1, FILE_TIME_CREATED = 2 };
 // A hard link; or a symbolic one, to a file or to a directory, which
 // Windows tells apart.
 enum { FILE_LINK_HARD = 0, FILE_LINK_FILE = 1, FILE_LINK_DIRECTORY = 2 };
@@ -713,6 +745,10 @@ static bool fs_metadata(const char *name, bool follow, FileMetadata *metadata, F
 // The mode bits; on Windows a file no one may write is made read-only.
 static bool fs_set_permissions(const char *name, int permissions, FileError *error);
 static bool fs_set_time(const char *name, int which, int64_t seconds, int64_t nanoseconds, FileError *error);
+// The attributes set, those of FILE_ATTRIBUTES_SETTABLE: on Windows any;
+// elsewhere read-only, which is the write bits, and on macOS hidden; the
+// others are not kept there (as .NET has it). Of what a link leads to.
+static bool fs_set_attributes(const char *name, int64_t attributes, FileError *error);
 // Made, with the mode bits less the umask; an error if anything is there.
 static bool fs_make_directory(const char *name, int permissions, FileError *error);
 // A file or a link itself, or an empty directory.
@@ -727,6 +763,29 @@ static bool fs_link(const char *target, const char *name, int kind, FileError *e
 // Where the symbolic link leads, as it says it; the caller frees it.
 static char *fs_read_link(const char *name, FileError *error);
 
+// What kind of drive a file system is on: Sable.IO's DriveKind, by number.
+enum { DRIVE_KIND_UNKNOWN = 0, DRIVE_KIND_FIXED = 1, DRIVE_KIND_REMOVABLE = 2, DRIVE_KIND_NETWORK = 3, DRIVE_KIND_OPTICAL = 4, DRIVE_KIND_RAM = 5 };
+
+// The file system a path is on: its bytes in all, free, and free to this
+// user (a quota, or what is kept for the administrator, left out); its
+// drive's kind; where it is mounted (a volume's root on Windows) and its
+// format's name ("apfs", "ext4", "NTFS"), which the caller frees, "" where
+// the system does not say. WASI has none of it (unsupported).
+typedef struct DriveSpace {
+    int64_t total;
+    int64_t free;
+    int64_t available;
+    int64_t kind;
+    char *root;
+    char *format;
+} DriveSpace;
+
+static bool fs_space(const char *name, DriveSpace *space, FileError *error);
+// Every drive's root, or every file system's mount point, each ended by a
+// NUL, in a buffer the caller frees, '*length' bytes of it; NULL, with why,
+// where they cannot be listed (WASI).
+static char *fs_drives(size_t *length, FileError *error);
+
 // A directory's entries, one at a time and in no order, '.' and '..' left
 // out: the next one's name, which the caller frees, and its kind, -1 where
 // the directory does not say; NULL at the end, or with why.
@@ -737,11 +796,15 @@ static void directory_close(void *directory);
 // ---- Watching ----------------------------------------------------------------
 
 // What happened to a path being watched: Sable.IO's FileEvent, by number.
-enum { WATCH_CREATED = 1, WATCH_MODIFIED = 2, WATCH_REMOVED = 3, WATCH_RESCAN = 4 };
+// A rename's path is the old one, a NUL, and the new one.
+enum { WATCH_CREATED = 1, WATCH_MODIFIED = 2, WATCH_REMOVED = 3, WATCH_RESCAN = 4, WATCH_RENAMED = 5 };
 
 // Told by the platform of what happened, the path inside the one watched
 // ("" for it itself): watch.c gives it, any thread calls it.
 static void watch_report(void *watch, int kind, const char *path, size_t length);
+// Told that what was at one path inside the one watched was renamed to
+// another inside it, where the system says the two are one rename.
+static void watch_report_renamed(void *watch, const char *from, const char *to);
 
 // The path watched, what happens there reported to 'watch' (FSEvents on
 // macOS, inotify on Linux, ReadDirectoryChangesW on Windows) until it is

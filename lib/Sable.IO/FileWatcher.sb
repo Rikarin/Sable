@@ -7,13 +7,20 @@ module Sable.IO
 /// `.Unsupported`.
 ///
 /// What comes is enough to keep up with the files, and not a log: a rename
-/// is a `.Removed` and a `.Created`; changes close together may come as
-/// one; one may come twice, or of a change just before the watching began;
+/// inside the path is `.Renamed`, with the old path and the new, on Linux
+/// and Windows, and a `.Removed` and a `.Created` on macOS, whose FSEvents
+/// does not pair them, on Windows for a move to another directory, or where
+/// one of the two paths is outside; changes
+/// close together may come as one; one may come twice, or of a change just before the watching began;
 /// a file replaced may be `.Modified` or `.Created`; a directory renamed to
 /// inside the path, or out of it, may come without what is in it. Links are
 /// not followed, but the path itself when it is one. A file is watched by
 /// its path, whatever file comes to be there; a directory that is renamed
 /// itself is `.Removed`, but on Windows, where it is watched on.
+///
+/// Only the events wanted come: of the kinds asked for, at a path whose
+/// name the filter matches (either name of a rename); `.Rescan` always
+/// comes. .NET's `NotifyFilter` and `Filter`.
 ///
 /// Watching lasts as long as the watcher is held. One task at a time may
 /// wait for the next event, and one waiting keeps no program going once its
@@ -38,9 +45,17 @@ public final class FileWatcher: AsyncSequence {
     /// The path watched, as it was given.
     public let path: FilePath
 
-    init(handle: Int, path: FilePath) {
+    /// What a name is to match for its event to come; none for any.
+    public let filter: Glob?
+
+    /// The kinds of event that come; none for every kind.
+    public let kinds: FileEventKind[>..]?
+
+    init(handle: Int, path: FilePath, filter: Glob?, kinds: FileEventKind[>..]?) {
         self.handle = handle
         self.path = path
+        self.filter = filter
+        self.kinds = kinds
     }
 
     deinit {
@@ -48,15 +63,52 @@ public final class FileWatcher: AsyncSequence {
     }
 
     /// The file, or the directory and, unless not 'recursive', all the
-    /// directories in it, watched from now on.
-    public static fn watch(_ path: some PathLike, recursive: Bool = true) throws(IoError) -> FileWatcher {
+    /// directories in it, watched from now on: what happens to a name the
+    /// filter matches ("*.txt"), of the kinds asked for.
+    ///
+    /// ```sable
+    /// let directory = try! Temp.directory()
+    /// let watcher = try! FileWatcher.watch(directory.path, filter: try! Glob("*.txt"), kinds: [.Created])
+    /// try! File.write(directory.path.appending("skipped.md"), "no")
+    /// try! File.write(directory.path.appending("kept.txt"), "yes")
+    /// for await event in watcher {
+    ///     assert(event.path.fileName == "kept.txt")
+    ///     break
+    /// }
+    /// ```
+    public static fn watch(_ path: some PathLike, recursive: Bool = true, filter: Glob? = none, kinds: FileEventKind[>..]? = none) throws(IoError) -> FileWatcher {
         let watched = path.filePath
         let handle = Runtime.watchPath(try watched.given(), recursive)
         if handle == 0 {
             throw IoError.lastFileError(Path.text(watched))
         }
 
-        return FileWatcher(handle: handle, path: watched)
+        return FileWatcher(handle: handle, path: watched, filter: filter, kinds: kinds)
+    }
+
+    // Whether the event is one asked for.
+    fn wants(_ event: FileEvent) -> Bool {
+        if event.kind == .Rescan {
+            return true
+        }
+
+        if let wanted = kinds, !wanted.contains(event.kind) {
+            return false
+        }
+
+        if let glob = filter {
+            return FileWatcher.matches(glob, event.path) || (event.oldPath != none && FileWatcher.matches(glob, event.oldPath!))
+        }
+
+        return true
+    }
+
+    static fn matches(_ glob: Glob, _ path: FilePath) -> Bool {
+        if let name = path.fileName {
+            return glob.matches(name)
+        }
+
+        return false
     }
 
     /// What goes through the events: those not yet taken first.
@@ -75,20 +127,18 @@ public struct FileWatcherIterator: AsyncIterator {
         self.watcher = watcher
     }
 
-    /// The next event, waiting for it; none once the task is cancelled.
+    /// The next event wanted, waiting for it; none once the task is
+    /// cancelled.
     public mutating fn next() async -> FileEvent? {
         while true {
             let taken = Runtime.takeWatched(watcher.handle)
             if !taken.isEmpty {
-                let kind: FileEventKind = match taken[0] {
-                    case 1 => .Created
-                    case 2 => .Modified
-                    case 3 => .Removed
-                    case _ => .Rescan
+                let event = FileWatcherIterator.event(taken, watcher.path)
+                if watcher.wants(event) {
+                    return event
                 }
 
-                let path = taken.count == 1 ? watcher.path : watcher.path.inside(taken[1...])
-                return FileEvent { kind: kind, path: path }
+                continue
             }
 
             if Task.isCancelled {
@@ -97,5 +147,29 @@ public struct FileWatcherIterator: AsyncIterator {
 
             await Runtime.waitForSocket(Runtime.watchEvent(watcher.handle), writable: false)
         }
+    }
+
+    // What the runtime took: a byte for what (platform.h's WATCH_), then
+    // where, inside the path watched; a rename's old path, a NUL, and its
+    // new one.
+    static fn event(_ taken: U8[>..], _ root: FilePath) -> FileEvent {
+        if taken[0] == 5 {
+            var nul = 1
+            while taken[nul] != 0 {
+                nul += 1
+            }
+
+            return FileEvent { kind: .Renamed, path: root.inside(taken[nul + 1...]), oldPath: root.inside(taken[1..<nul]) }
+        }
+
+        let kind: FileEventKind = match taken[0] {
+            case 1 => .Created
+            case 2 => .Modified
+            case 3 => .Removed
+            case _ => .Rescan
+        }
+
+        let path = taken.count == 1 ? root : root.inside(taken[1...])
+        return FileEvent { kind: kind, path: path, oldPath: none }
     }
 }

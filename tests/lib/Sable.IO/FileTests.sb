@@ -133,6 +133,143 @@ fn aMoveIsARename(temp: TemporaryFiles) throws {
 }
 
 @test
+fn aReplacedFileIsKeptAsTheBackup(temp: TemporaryFiles) throws {
+    let target = temp.path.appending("target")
+    let source = temp.path.appending("source")
+    let backup = temp.path.appending("backup")
+    try File.write(target, "old")
+    try File.write(source, "new")
+    try File.write(backup, "an older backup, replaced")
+    try File.replace(target, with: source, backup: backup)
+    assertEqual(text(target), "new")
+    assertEqual(text(backup), "old")
+    expect(!File.exists(source))
+
+    // With no backup, what was there is gone.
+    try File.write(source, "newer")
+    try File.replace(target, with: source)
+    assertEqual(text(target), "newer")
+    assertEqual(text(backup), "old")
+    expect(!File.exists(source))
+}
+
+@test
+fn aReplaceNeedsTheTargetAndTheSource(temp: TemporaryFiles) throws {
+    let target = temp.path.appending("target")
+    let source = temp.path.appending("source")
+    let backup = temp.path.appending("backup")
+    try File.write(source, "new")
+    expectIoError("NotFound", "it replaced nothing") {
+        try File.replace(target, with: source, backup: backup)
+    }
+    expect(File.exists(source) && !File.exists(backup))
+
+    // No source: the target is put back from the backup.
+    try File.remove(source)
+    try File.write(target, "old")
+    expectIoError("NotFound", "it replaced the target with nothing") {
+        try File.replace(target, with: source, backup: backup)
+    }
+    assertEqual(text(target), "old")
+    expect(!File.exists(backup))
+}
+
+@test
+fn metadataSaysWhichFileItIsAndWhoOwnsIt(temp: TemporaryFiles) throws {
+    let a = temp.path.appending("a")
+    let b = temp.path.appending("b")
+    try File.write(a, "a")
+    let first = try File.metadata(a)
+    require(first.inode != none && first.device != none)
+    expect(first.linkCount == 1)
+    try File.createHardLink(at: b, to: a)
+    let linked = try File.metadata(b)
+    expect(linked.isSameFile(as: try File.metadata(a)))
+    expect(linked.linkCount == 2)
+
+    let other = temp.path.appending("c")
+    try File.write(other, "c")
+    expect(!first.isSameFile(as: try File.metadata(other)))
+
+    // Through a handle, the same.
+    let handle = try File.open(a)
+    expect((try handle.metadata()).isSameFile(as: first))
+    handle.close()
+
+    #if os(windows)
+    expect(first.uid == none && first.gid == none)
+    #else
+    expect(first.uid != none && first.gid != none)
+    #endif
+}
+
+@test
+fn attributesAreReadAndSet(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("plain")
+    try File.write(path, "a")
+    let plain = try File.metadata(path)
+    expect(!plain.attributes.contains(.readOnly) && !plain.isHidden && !plain.attributes.contains(.directory))
+    expect((try File.metadata(temp.path)).attributes.contains(.directory))
+
+    try File.setAttributes(path, .readOnly)
+    expect((try File.metadata(path)).attributes.contains(.readOnly))
+    expect((try File.metadata(path)).permissions.isReadOnly)
+    try File.setAttributes(path, .empty)
+    expect(!(try File.metadata(path)).attributes.contains(.readOnly))
+    expect(!(try File.metadata(path)).permissions.isReadOnly)
+
+    let dotted = temp.path.appending(".dotted")
+    try File.write(dotted, "a")
+    #if os(windows)
+    // A dot hides nothing on Windows; the attributes are its own.
+    expect(!(try File.metadata(dotted)).isHidden)
+    try File.setAttributes(path, FileAttributes.hidden | .system | .archive)
+    let marked = try File.metadata(path)
+    expect(marked.attributes.contains(FileAttributes.hidden | .system | .archive) && marked.isHidden)
+    try File.setAttributes(path, .empty)
+    expect(!(try File.metadata(path)).attributes.intersects(FileAttributes.hidden | .system))
+    #else
+    expect((try File.metadata(dotted)).isHidden)
+    let handle = try File.open(dotted)
+    expect((try handle.metadata()).isHidden)
+    handle.close()
+
+    // What no file here keeps is not kept.
+    try File.setAttributes(path, FileAttributes.system | .archive)
+    expect(!(try File.metadata(path)).attributes.intersects(FileAttributes.system | .archive))
+    #endif
+
+    expectIoError("NotFound") { try File.setAttributes(temp.path.appending("missing"), .readOnly) }
+    expectIoError("InvalidInput") { try File.setAttributes("a\u{0}b", .readOnly) }
+}
+
+@test
+fn whenAFileWasMadeIsSetWhereTheSystemLetsIt(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("made")
+    try File.write(path, "a")
+    let time = UtcDateTime.fromUnix(1_000_000_000)
+    #if os(linux)
+    expectIoError("Unsupported") { try File.setCreated(path, time) }
+    #else
+    try File.setCreated(path, time)
+    expect((try File.metadata(path)).created == time)
+    #endif
+}
+
+@test
+fn fileAttributesAreCombinedAndNamed() {
+    let both = FileAttributes.hidden | .readOnly
+    expect(both.contains(.hidden) && both.contains(.readOnly) && !both.contains(.system))
+    expect(both.intersects(FileAttributes.readOnly | .archive) && !both.intersects(.system))
+    expect(both.subtracting(.hidden) == .readOnly)
+    expect(FileAttributes.empty.isEmpty && !both.isEmpty)
+    assertEqual("\(both:?)", "FileAttributes(readOnly, hidden)")
+    let all = FileAttributes.system | .directory | .archive | .temporary | .sparse | .reparsePoint | .compressed | .offline | .notContentIndexed | .encrypted
+    assertEqual("\(all:?)", "FileAttributes(system, directory, archive, temporary, sparse, reparsePoint, compressed, offline, notContentIndexed, encrypted)")
+    assertEqual("\(FileAttributes(bits: 0x80001):?)", "FileAttributes(readOnly, 0x80000)")
+}
+
+@test
 fn metadataSaysWhatIsThere(temp: TemporaryFiles) throws {
     let path = temp.path.appending("file")
     let before = UtcDateTime.now().secondsSinceEpoch - 5

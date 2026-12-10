@@ -1,0 +1,139 @@
+module Sable.IO
+
+// Streams made of others, or of nothing: .NET's Stream.Null, Rust's
+// io::empty and io::sink, Read::take and Read::chain.
+
+/// A stream with nothing in it, that takes whatever is written and keeps
+/// none of it: every read is at the end, every write and flush done.
+/// .NET's `Stream.Null`, Rust's `io::empty()` and `io::sink()`.
+///
+/// ```sable
+/// var null = NullStream()
+/// try! null.write([1, 2, 3])
+/// assert(try! null.readToEnd().isEmpty)
+/// ```
+public struct NullStream: Reader, Writer, Seekable {
+    public init() { }
+
+    public mutating fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
+        return 0
+    }
+
+    public mutating fn readToEnd() throws(IoError) -> U8[>..] {
+        return []
+    }
+
+    public mutating fn write(_ bytes: U8[:]) throws(IoError) { }
+
+    public mutating fn flush() throws(IoError) { }
+
+    /// Always at 0: there is nothing to move through.
+    @discardable
+    public mutating fn seek(_ offset: Int, from origin: SeekOrigin) throws(IoError) -> Int {
+        return 0
+    }
+}
+
+/// The first so many bytes of a reader, which then reads as if it ended
+/// there: Rust's `Read::take`. The reader is read no further than that, and
+/// is given back by `intoInner` to read on.
+///
+/// ```sable
+/// var first = MemoryStream([1, 2, 3, 4]).take(3)
+/// assert(try! first.readToEnd() == [1, 2, 3])
+/// var rest = first.intoInner()
+/// assert(try! rest.readToEnd() == [4])
+/// ```
+public struct TakeReader<Inner: Reader>: Reader {
+    var inner: Inner
+    var left: Int
+
+    /// The reader's first 'limit' bytes; none for a limit below one.
+    public init(_ inner: Inner, limit: Int) {
+        self.inner = inner
+        self.left = limit > 0 ? limit : 0
+    }
+
+    /// How many bytes it may read yet.
+    public var limit: Int => left
+
+    /// The reader it reads, given back, where it was left.
+    public fn intoInner() -> Inner {
+        return inner
+    }
+
+    public mutating fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
+        if left == 0 || bytes.isEmpty {
+            return 0
+        }
+
+        let most = bytes.count < left ? bytes.count : left
+        let got = try inner.read(into: &bytes[0..<most])
+        left -= got
+        return got
+    }
+
+    public mutating fn readToEnd() throws(IoError) -> U8[>..] {
+        return try self.readAll(expecting: left < 8192 ? left : 8192)
+    }
+}
+
+/// One reader read to its end, then another: Rust's `Read::chain`.
+///
+/// ```sable
+/// var both = MemoryStream([1, 2]).chain(MemoryStream([3]))
+/// assert(try! both.readToEnd() == [1, 2, 3])
+/// ```
+public struct ChainReader<First: Reader, Second: Reader>: Reader {
+    var first: First
+    var second: Second
+    var firstDone: Bool
+
+    /// The first reader's bytes, then the second's.
+    public init(_ first: First, _ second: Second) {
+        self.first = first
+        self.second = second
+        self.firstDone = false
+    }
+
+    /// The two readers, given back, where they were left.
+    public fn intoInner() -> (First, Second) {
+        return (first, second)
+    }
+
+    /// Bytes of the first reader while it has any; a read that finds its
+    /// end goes on to the second, so that none but the last read is empty.
+    public mutating fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
+        if bytes.isEmpty {
+            return 0
+        }
+
+        if !firstDone {
+            let got = try first.read(into: &bytes)
+            if got > 0 {
+                return got
+            }
+
+            firstDone = true
+        }
+
+        return try second.read(into: &bytes)
+    }
+}
+
+extension Reader {
+    /// The reader's first 'count' bytes, as a reader of its own (`TakeReader`).
+    ///
+    /// ```sable
+    /// var header = MemoryStream([7, 8, 9]).take(2)
+    /// assert(try! header.readToEnd() == [7, 8])
+    /// ```
+    public fn take(_ count: Int) -> TakeReader<Self> {
+        return TakeReader(self, limit: count)
+    }
+
+    /// The reader's bytes, then the other's (`ChainReader`).
+    public fn chain<Next: Reader>(_ next: Next) -> ChainReader<Self, Next> {
+        return ChainReader(self, next)
+    }
+}

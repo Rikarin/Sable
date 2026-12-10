@@ -1212,6 +1212,24 @@ release is published, release.yml's `pin` job opens a pull request moving
 language only once it is pinned, and each release moves the pin to itself
 (CONTRIBUTING.md, "Releasing").
 
+0.12.0 (release.yml run 48497822596) is the first release made all this
+way: on each of its four platforms stage 2 and stage 3 were the same
+program, and the slice of tests passed on stage 2 (244 cases of
+`tests/compiler`, then Sable.Core, Sable.Collections and Sable.Text). Each
+`--release` stage took 490–810 s (stage 3: 619 s on Linux x64, 742 s on
+Linux arm64, 490 s on macOS, 789 s on Windows), the whole job about 47
+minutes at most. Its pin job opened the pull request that moved the pin
+(#781). 0.11.0's pin job pushed its branch but could not open the pull
+request, the repository not yet letting workflows open one: the pin was
+moved by hand.
+
+The program is the same bytes only with the same C compiler, whose code it
+is: 0.12.0's v0.12.0 source, built on Windows by the 0.12.0 it shipped
+with clang 23.1.6, is a program of other bytes (66,233,856 against
+66,531,840, every section), which built that source again to itself byte
+for byte (958 s). `bootstrap.py stages` says which C compiler it builds
+with, so that a release's log records it.
+
 The released compiler carries its own library and runtime (the C#'s as
 .NET resources, the port's as `#embed` constants). Up to 0.9.2 neither can
 be told to read the repository's instead, and against its own lib/ 0.9.2

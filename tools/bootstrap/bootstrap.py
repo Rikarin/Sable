@@ -577,11 +577,26 @@ def reads_library_source(bootstrap):
     return result.returncode != 0 and "SABLE_LIBRARY_SOURCE" in result.stderr
 
 
+def c_compiler():
+    """The C compiler every stage builds with ('$CC', or 'clang', as
+    NativeBuild.compilerPath picks it) and the first line of its --version:
+    its code is the program's, so two machines' stages are the same bytes
+    only with the same one."""
+    cc = os.environ.get("CC") or "clang"
+    try:
+        result = subprocess.run([cc, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except OSError:
+        return f"{cc} (not found)"
+    lines = result.stdout.splitlines()
+    return f"{cc}: {lines[0] if lines else 'no version'}"
+
+
 def stages(bootstrap, count, into, lock, clean, release=False, jobs=None):
     compiler = os.path.join(ROOT, "compiler")
     target = os.path.join(compiler, "target")
     if not reads_library_source(bootstrap):
         fail(f"{bootstrap} does not read SABLE_LIBRARY_SOURCE (0.9.2 and before do not): it would build compiler/ against its own library, which lacks what compiler/ uses; pin a release that reads it (bootstrap.py pin <version>) or pass --bootstrap")
+    say(f"C compiler: {c_compiler()}")
     if os.path.exists(target) and not clean:
         fail(f"{target} exists: each stage is built from nothing, which deletes it; pass --clean to let it")
     os.makedirs(into, exist_ok=True)

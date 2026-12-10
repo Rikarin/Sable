@@ -126,7 +126,11 @@ release.yml's `pin` job opens a pull request `The bootstrap pin is
 <version>` that writes it (`bootstrap.py pin <version>`, from the
 release's `SHA256SUMS`). A pull request opened by the workflow's token
 starts no workflow: close and reopen it so that CI builds compiler/ with
-the new release, then merge it. ci.yml's `bootstrap` job fails a push to
+the new release, then merge it. The job can open it only while the
+repository allows it (Settings, Actions, General: "Allow GitHub Actions to
+create and approve pull requests"); without that, as for 0.11.0, it pushes
+the branch `release/pin-<version>` and fails, and the pull request is opened
+from that branch by hand. ci.yml's `bootstrap` job fails a push to
 master whose pin is not the latest release (a pull request only warns). By
 hand, should the job not have run:
 

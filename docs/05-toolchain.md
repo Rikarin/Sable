@@ -391,7 +391,9 @@ takes `Vulkan.VkInstance`; without it, `RawPtr<VkInstance_T>` of its own);
 `--dynamic <Table>`, for a library opened as the program runs, writes no
 `@extern` function but a struct `Table` of every function, looked up in a
 `DynamicLibrary` as it is made, or by a context's loader of a name alone
-(`Table(loader:)`, for GL's `eglGetProcAddress`); `--internal` makes the declarations the
+(`Table(loader:)`, for GL's `eglGetProcAddress`), and none where the headers
+declare no C function (an Objective-C header's messages are sent through
+`ObjCRuntime` already); `--internal` makes the declarations the
 module's own. A header two modules both include (`khrplatform.h`) is
 bound by the one that binds from its directory, the other mapping its
 typedefs to what they name. What cannot cross (`va_list`, a block, a macro of a type Sable

@@ -71,7 +71,7 @@ fn arange(_ shape: Int[:], from start: Int = 0) -> Tensor<Int> {{
         elements.append(start + i)
     }}
 
-    return Tensor<Int>(shape: shape, elements: elements)
+    return Tensor(shape: shape, elements: elements)
 }}
 
 fn expectTensor<T: Equatable>(_ actual: Tensor<T>, _ shape: Int[:], _ elements: T[:], file: String = #file, line: Int = #line) {{
@@ -101,7 +101,7 @@ for n, (sa, sb) in enumerate(pairs):
     b = arange(sb, 10)
     for op, name in (("+", "plus"), ("-", "minus"), ("*", "times")):
         result = {"+": a + b, "-": a - b, "*": a * b}[op]
-        a_make = f"arange({shape_text(sa)})" if sa else "Tensor<Int>(shape: [], elements: [5])"
+        a_make = f"arange({shape_text(sa)})" if sa else "Tensor(shape: [], elements: [5])"
         emit(f"""@test
 fn broadcast{n}{name.capitalize()}() {{
     expectTensor({a_make} {op} arange({shape_text(sb)}, from: 10), {shape_text(result.shape)}, {elements_text(result)})
@@ -168,7 +168,7 @@ fn aViewOfATransposedView() {{
 
 # ---- Reductions ----------------------------------------------------------------
 values = np.array([[3, 1, 4, 1], [5, 9, 2, 6], [5, 3, 5, 8]], dtype=np.int64)
-emit(f"""fn values() -> Tensor<Int> => Tensor<Int>(shape: [3, 4], elements: {elements_text(values)})
+emit(f"""fn values() -> Tensor<Int> => Tensor(shape: [3, 4], elements: {elements_text(values)})
 """)
 for axis in (0, 1, -1):
     for op in ("sum", "max", "min", "argmax", "argmin"):
@@ -195,7 +195,7 @@ e = np.exp(floats - floats.max(axis=1, keepdims=True))
 soft = e / e.sum(axis=1, keepdims=True)
 e0 = np.exp(floats - floats.max(axis=0, keepdims=True))
 soft0 = e0 / e0.sum(axis=0, keepdims=True)
-emit(f"""fn floats() -> Tensor<F64> => Tensor<F64>(shape: [3, 4], elements: {elements_text(floats)})
+emit(f"""fn floats() -> Tensor<F64> => Tensor(shape: [3, 4], elements: {elements_text(floats)})
 
 @test
 fn meansAndSoftmax() {{

@@ -44,7 +44,7 @@ struct ServerStream {
 }
 
 struct Http2ServerState {
-    var streams: Dictionary<Int, ServerStream> = Dictionary<Int, ServerStream>()
+    var streams: Dictionary<Int, ServerStream> = Dictionary()
 
     /// The streams closed lately, both ends done, to tell a frame of a
     /// closed stream from one of a stream never opened.
@@ -139,7 +139,7 @@ final class Http2ServerConnection: ServerConnection {
     }
 
     fn close() {
-        fail(HttpError.Io(IoError.Cancelled))
+        fail(.Io(.Cancelled))
     }
 
     fn drain() {
@@ -157,7 +157,7 @@ final class Http2ServerConnection: ServerConnection {
             }
 
             let live = all.streams
-            all.streams = Dictionary<Int, ServerStream>()
+            all.streams = Dictionary()
             all.wake()
             return live
         }
@@ -235,7 +235,7 @@ final class Http2ServerConnection: ServerConnection {
         do {
             try await send(bytes)
             try await readFrames()
-            fail(HttpError.Io(IoError.UnexpectedEof))
+            fail(.Io(.UnexpectedEof))
         } catch {
             if case .Protocol(let code, let why) = error {
                 let last = state.withLock { $0.lastStreamId }
@@ -290,17 +290,17 @@ final class Http2ServerConnection: ServerConnection {
             }
 
             if first && (frame.type != .settings || frame.has(Http2Frame.ack)) {
-                throw HttpError.Protocol(.protocolError, "the client's first frame is not SETTINGS")
+                throw .Protocol(.protocolError, "the client's first frame is not SETTINGS")
             }
 
             first = false
             if blockStream != 0 && (frame.type != .continuation || frame.streamId != blockStream) {
-                throw HttpError.Protocol(.protocolError, "a header block is broken off by another frame")
+                throw .Protocol(.protocolError, "a header block is broken off by another frame")
             }
 
             flood = Http2ServerConnection.isEmpty(frame) ? flood + 1 : 0
             if flood > limits.maxControlFrameFlood {
-                throw HttpError.Protocol(.enhanceYourCalm, "too many frames that carry nothing")
+                throw .Protocol(.enhanceYourCalm, "too many frames that carry nothing")
             }
 
             match frame.type.code {
@@ -309,7 +309,7 @@ final class Http2ServerConnection: ServerConnection {
                 }
                 case 1 => {
                     if frame.streamId == 0 || frame.streamId % 2 == 0 {
-                        throw HttpError.Protocol(.protocolError, "HEADERS on stream \(frame.streamId)")
+                        throw .Protocol(.protocolError, "HEADERS on stream \(frame.streamId)")
                     }
 
                     block = try frame.headerBlock()
@@ -337,15 +337,15 @@ final class Http2ServerConnection: ServerConnection {
                     try await received(settings: frame)
                 }
                 case 5 => {
-                    throw HttpError.Protocol(.protocolError, "a client may not push")
+                    throw .Protocol(.protocolError, "a client may not push")
                 }
                 case 6 => {
                     if frame.streamId != 0 {
-                        throw HttpError.Protocol(.protocolError, "PING on stream \(frame.streamId)")
+                        throw .Protocol(.protocolError, "PING on stream \(frame.streamId)")
                     }
 
                     if frame.payload.count != 8 {
-                        throw HttpError.Protocol(.frameSizeError, "a PING is not 8 bytes")
+                        throw .Protocol(.frameSizeError, "a PING is not 8 bytes")
                     }
 
                     if !frame.has(Http2Frame.ack) {
@@ -354,7 +354,7 @@ final class Http2ServerConnection: ServerConnection {
                 }
                 case 7 => {
                     if frame.streamId != 0 {
-                        throw HttpError.Protocol(.protocolError, "GOAWAY on stream \(frame.streamId)")
+                        throw .Protocol(.protocolError, "GOAWAY on stream \(frame.streamId)")
                     }
                 }
                 case 8 => {
@@ -362,12 +362,12 @@ final class Http2ServerConnection: ServerConnection {
                 }
                 case 9 => {
                     if blockStream == 0 {
-                        throw HttpError.Protocol(.protocolError, "a CONTINUATION frame follows no header block")
+                        throw .Protocol(.protocolError, "a CONTINUATION frame follows no header block")
                     }
 
                     block.append(contentsOf: frame.payload)
                     if block.count > limits.maxRequestHeadSize * 2 {
-                        throw HttpError.Protocol(.enhanceYourCalm, "a header block of more than \(limits.maxRequestHeadSize * 2) bytes")
+                        throw .Protocol(.enhanceYourCalm, "a header block of more than \(limits.maxRequestHeadSize * 2) bytes")
                     }
 
                     if frame.has(Http2Frame.endHeaders) {
@@ -396,7 +396,7 @@ final class Http2ServerConnection: ServerConnection {
         do {
             try await write(bytes)
         } catch {
-            throw HttpError.Io(error)
+            throw .Io(error)
         }
     }
 
@@ -410,7 +410,7 @@ final class Http2ServerConnection: ServerConnection {
         }
 
         if let live = stream {
-            live.events.close(error: HttpError.Protocol(code, "the stream was reset"))
+            live.events.close(error: .Protocol(code, "the stream was reset"))
             live.abort.cancel()
         }
 
@@ -419,7 +419,7 @@ final class Http2ServerConnection: ServerConnection {
 
     fn received(data frame: Http2Frame) async throws(HttpError) {
         if frame.streamId == 0 {
-            throw HttpError.Protocol(.protocolError, "DATA on stream 0")
+            throw .Protocol(.protocolError, "DATA on stream 0")
         }
 
         let length = frame.payload.count
@@ -431,39 +431,39 @@ final class Http2ServerConnection: ServerConnection {
         let outcome = try state.withLock { (all: inout Http2ServerState) throws(HttpError) -> Http2ErrorCode? in
             all.receiveWindow -= length
             if all.receiveWindow < 0 {
-                throw HttpError.Protocol(.flowControlError, "DATA past the connection's window")
+                throw .Protocol(.flowControlError, "DATA past the connection's window")
             }
 
             guard var stream = all.streams[id] else {
                 if id > all.lastStreamId {
-                    throw HttpError.Protocol(.protocolError, "DATA on idle stream \(id)")
+                    throw .Protocol(.protocolError, "DATA on idle stream \(id)")
                 }
 
                 if all.closed.contains(id) {
-                    throw HttpError.Protocol(.streamClosed, "DATA on closed stream \(id)")
+                    throw .Protocol(.streamClosed, "DATA on closed stream \(id)")
                 }
 
                 // Sent before the client knew the stream was let go: dropped.
                 if all.abandoned.contains(id) {
-                    return Http2ErrorCode.noError
+                    return .noError
                 }
 
-                return Http2ErrorCode.streamClosed
+                return .streamClosed
             }
 
             if stream.remoteClosed {
-                return Http2ErrorCode.streamClosed
+                return .streamClosed
             }
 
             stream.receiveWindow -= length
             if stream.receiveWindow < 0 {
-                return Http2ErrorCode.flowControlError
+                return .flowControlError
             }
 
             stream.received += data.count
             if let declared = stream.declared {
                 if stream.received > declared || (end && stream.received != declared) {
-                    return Http2ErrorCode.protocolError
+                    return .protocolError
                 }
             }
 
@@ -472,7 +472,7 @@ final class Http2ServerConnection: ServerConnection {
             }
 
             all.streams[id] = stream
-            stream.events.trySend(Http2BodyEvent.Data(data, end))
+            stream.events.trySend(.Data(data, end))
             if end {
                 stream.events.close()
             }
@@ -500,7 +500,7 @@ final class Http2ServerConnection: ServerConnection {
     fn credit(_ id: Int?, connectionCount: Int, streamCount: Int) async {
         let connectionWindow = limits.http2ConnectionWindow
         let streamWindow = limits.http2StreamWindow
-        let due = state.withLock { (all: inout Http2ServerState) -> (Int, Int) in
+        let due = state.withLock { (all: inout Http2ServerState) in
             all.uncredited += connectionCount
             var forConnection = 0
             if all.uncredited >= connectionWindow / 2 {
@@ -542,7 +542,7 @@ final class Http2ServerConnection: ServerConnection {
         do {
             fields = try decoder.decode(block)
         } catch {
-            throw HttpError.Protocol(.compressionError, "a header block HPACK cannot read")
+            throw .Protocol(.compressionError, "a header block HPACK cannot read")
         }
 
         if dependsOnItself {
@@ -556,7 +556,7 @@ final class Http2ServerConnection: ServerConnection {
             return
         }
 
-        let known = state.withLock { (all: inout Http2ServerState) -> Int in
+        let known = state.withLock { (all: inout Http2ServerState) in
             if all.closed.contains(id) {
                 return 1
             }
@@ -574,7 +574,7 @@ final class Http2ServerConnection: ServerConnection {
         }
 
         if known == 1 {
-            throw HttpError.Protocol(.streamClosed, "HEADERS on closed stream \(id)")
+            throw .Protocol(.streamClosed, "HEADERS on closed stream \(id)")
         }
 
         // Trailers of a stream let go before they came: dropped.
@@ -583,7 +583,7 @@ final class Http2ServerConnection: ServerConnection {
         }
 
         if known == 2 {
-            throw HttpError.Protocol(.protocolError, "stream \(id) after a higher one")
+            throw .Protocol(.protocolError, "stream \(id) after a higher one")
         }
 
         let (going, streamCount) = state.withLock { all in (all.goaway, all.streams.count) }
@@ -652,7 +652,7 @@ final class Http2ServerConnection: ServerConnection {
             return
         }
 
-        let short = state.withLock { (all: inout Http2ServerState) -> Bool in
+        let short = state.withLock { (all: inout Http2ServerState) in
             guard var live = all.streams[id] else {
                 return false
             }
@@ -673,7 +673,7 @@ final class Http2ServerConnection: ServerConnection {
             return
         }
 
-        stream.events.trySend(Http2BodyEvent.Trailers(fields))
+        stream.events.trySend(.Trailers(fields))
         stream.events.close()
     }
 
@@ -773,7 +773,7 @@ final class Http2ServerConnection: ServerConnection {
         let bodyState = BodyState(limit: tunnel ? none : limits.maxRequestBodySize, rate: tunnel ? none : limits.minRequestBodyDataRate)
         bodyState.declared = declared
         let timer = self.timer
-        let length: Int? = ended ? 0 : declared
+        let length = ended ? 0 : declared
         let stream = Http2RequestStream(self, id, events, ended: ended)
         let body = RequestBodyReader(HttpBody(stream: stream, length: length), bodyState, progress: { count, end in
             if !tunnel {
@@ -811,7 +811,7 @@ final class Http2ServerConnection: ServerConnection {
     /// The stream's request answered: a body still coming is told to stop
     /// (§8.1), and the connection told whether anything is left.
     fn finish(_ id: Int) async {
-        let ending = state.withLock { (all: inout Http2ServerState) -> (Bool, Oneshot<Bool>?) in
+        let ending = state.withLock { (all: inout Http2ServerState) in
             var unfinished = false
             if let live = all.streams[id] {
                 unfinished = !live.remoteClosed
@@ -1014,7 +1014,7 @@ final class Http2ServerConnection: ServerConnection {
             try await transport.write(bytes)
         } catch {
             writeLock.unlock()
-            throw HttpError.Io(error)
+            throw .Io(error)
         }
 
         writeLock.unlock()
@@ -1052,7 +1052,7 @@ final class Http2ServerConnection: ServerConnection {
     fn reserve(_ id: Int, _ wanted: Int) async throws(HttpError) -> Int {
         while true {
             let waiter = Oneshot<Bool>()
-            let granted = try state.withLock { (all: inout Http2ServerState) throws(HttpError) -> Int in
+            let granted = try state.withLock { (all: inout Http2ServerState) throws(HttpError) in
                 if let failure = all.failure {
                     throw failure
                 }
@@ -1085,7 +1085,7 @@ final class Http2ServerConnection: ServerConnection {
 
     fn received(priority frame: Http2Frame) async throws(HttpError) {
         if frame.streamId == 0 {
-            throw HttpError.Protocol(.protocolError, "PRIORITY on stream 0")
+            throw .Protocol(.protocolError, "PRIORITY on stream 0")
         }
 
         if frame.payload.count != 5 {
@@ -1100,11 +1100,11 @@ final class Http2ServerConnection: ServerConnection {
 
     fn received(rstStream frame: Http2Frame) throws(HttpError) {
         if frame.streamId == 0 {
-            throw HttpError.Protocol(.protocolError, "RST_STREAM on stream 0")
+            throw .Protocol(.protocolError, "RST_STREAM on stream 0")
         }
 
         if frame.payload.count != 4 {
-            throw HttpError.Protocol(.frameSizeError, "a RST_STREAM is not 4 bytes")
+            throw .Protocol(.frameSizeError, "a RST_STREAM is not 4 bytes")
         }
 
         let id = frame.streamId
@@ -1112,7 +1112,7 @@ final class Http2ServerConnection: ServerConnection {
         let stream = try state.withLock { (all: inout Http2ServerState) throws(HttpError) -> ServerStream? in
             guard let found = all.streams[id] else {
                 if id > all.lastStreamId {
-                    throw HttpError.Protocol(.protocolError, "RST_STREAM on idle stream \(id)")
+                    throw .Protocol(.protocolError, "RST_STREAM on idle stream \(id)")
                 }
 
                 return none
@@ -1123,7 +1123,7 @@ final class Http2ServerConnection: ServerConnection {
             if !found.responded {
                 all.resets += 1
                 if all.resets > most {
-                    throw HttpError.Protocol(.enhanceYourCalm, "too many streams reset")
+                    throw .Protocol(.enhanceYourCalm, "too many streams reset")
                 }
             }
 
@@ -1131,25 +1131,25 @@ final class Http2ServerConnection: ServerConnection {
         }
 
         if let live = stream {
-            live.events.close(error: HttpError.Protocol(frame.errorCode, "the client reset the stream"))
+            live.events.close(error: .Protocol(frame.errorCode, "the client reset the stream"))
             live.abort.cancel()
         }
     }
 
     fn received(settings frame: Http2Frame) async throws(HttpError) {
         if frame.streamId != 0 {
-            throw HttpError.Protocol(.protocolError, "SETTINGS on stream \(frame.streamId)")
+            throw .Protocol(.protocolError, "SETTINGS on stream \(frame.streamId)")
         }
 
         if frame.has(Http2Frame.ack) {
             if !frame.payload.isEmpty {
-                throw HttpError.Protocol(.frameSizeError, "a SETTINGS acknowledgement with a payload")
+                throw .Protocol(.frameSizeError, "a SETTINGS acknowledgement with a payload")
             }
 
             return
         }
 
-        let tableSize = try state.withLock { (all: inout Http2ServerState) throws(HttpError) -> Int in
+        let tableSize = try state.withLock { (all: inout Http2ServerState) throws(HttpError) in
             let before = all.peer.initialWindowSize
             try all.peer.apply(frame.payload)
             let delta = all.peer.initialWindowSize - before
@@ -1157,7 +1157,7 @@ final class Http2ServerConnection: ServerConnection {
                 for (id, var stream) in all.streams {
                     stream.sendWindow += delta
                     if stream.sendWindow > 0x7FFFFFFF {
-                        throw HttpError.Protocol(.flowControlError, "SETTINGS_INITIAL_WINDOW_SIZE takes a window past 2^31-1")
+                        throw .Protocol(.flowControlError, "SETTINGS_INITIAL_WINDOW_SIZE takes a window past 2^31-1")
                     }
 
                     all.streams[id] = stream
@@ -1174,7 +1174,7 @@ final class Http2ServerConnection: ServerConnection {
             try await transport.write(Http2Frame(.settings, flags: Http2Frame.ack).encoded())
         } catch {
             writeLock.unlock()
-            throw HttpError.Io(error)
+            throw .Io(error)
         }
 
         writeLock.unlock()
@@ -1182,25 +1182,25 @@ final class Http2ServerConnection: ServerConnection {
 
     fn received(windowUpdate frame: Http2Frame) async throws(HttpError) {
         if frame.payload.count != 4 {
-            throw HttpError.Protocol(.frameSizeError, "a WINDOW_UPDATE is not 4 bytes")
+            throw .Protocol(.frameSizeError, "a WINDOW_UPDATE is not 4 bytes")
         }
 
         let id = frame.streamId
         let increment = Http2ServerConnection.dependency(frame.payload)
         if increment == 0 {
             if id == 0 {
-                throw HttpError.Protocol(.protocolError, "a WINDOW_UPDATE of 0")
+                throw .Protocol(.protocolError, "a WINDOW_UPDATE of 0")
             }
 
             try await reset(id, .protocolError)
             return
         }
 
-        let overflow = try state.withLock { (all: inout Http2ServerState) throws(HttpError) -> Bool in
+        let overflow = try state.withLock { (all: inout Http2ServerState) throws(HttpError) in
             if id == 0 {
                 all.sendWindow += increment
                 if all.sendWindow > 0x7FFFFFFF {
-                    throw HttpError.Protocol(.flowControlError, "the connection's window is past 2^31-1")
+                    throw .Protocol(.flowControlError, "the connection's window is past 2^31-1")
                 }
             } else if var stream = all.streams[id] {
                 stream.sendWindow += increment
@@ -1210,7 +1210,7 @@ final class Http2ServerConnection: ServerConnection {
 
                 all.streams[id] = stream
             } else if id > all.lastStreamId {
-                throw HttpError.Protocol(.protocolError, "WINDOW_UPDATE on idle stream \(id)")
+                throw .Protocol(.protocolError, "WINDOW_UPDATE on idle stream \(id)")
             }
 
             all.wake()

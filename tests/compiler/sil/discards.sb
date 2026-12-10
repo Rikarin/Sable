@@ -1,0 +1,210 @@
+//@ env: SABLE_VERIFY_PASSES=1
+// '_ = f()' and 'f()' as a statement are one program, and '@discardable'
+// changes only the S3308 lint (#804): each pair of cases below dumps the
+// optimised SIL of the same function written both ways, and the two must
+// read the same, but for the case's name in the function's header.
+//
+// discard-*-inlined: a '_ =' made a '()' the inliner counted, so a callee of
+// discards cost it more than one of statements: 'four' below, four calls
+// and an add, went from 24 to 28, over the threshold, and stayed a call.
+// Written either way it is inlined into M.caller.
+//
+// discard-*-match: a 'match' written as a statement whose arms each gave a
+// String was a String, carried to the end of the match to be destroyed
+// there, where '_ =' in each arm destroyed it in the arm; arms of different
+// types were an error. Now each arm drops its own value, either way.
+
+//=== discard-statement-inlined
+//@ run: dump sil -O2
+//@ view: sil sil:M.caller
+module M
+
+final class Node {
+    var count = 0
+    init() {}
+
+    @inline(never) @discardable
+    fn tick(_ n: Int) -> Int {
+        count += n
+        return count
+    }
+}
+
+fn four(_ n: Node, _ k: Int) {
+    n.tick(k &+ 1)
+    n.tick(k)
+    n.tick(k)
+    n.tick(k)
+}
+
+@inline(never)
+fn caller(_ n: Node, _ k: Int) {
+    four(n, k)
+    four(n, k + 1)
+}
+
+fn main() {
+    let n = Node()
+    caller(n, 1)
+    print(n.count)
+}
+
+//=== discard-assignment-inlined
+//@ run: dump sil -O2
+//@ view: sil sil:M.caller
+module M
+
+final class Node {
+    var count = 0
+    init() {}
+
+    @inline(never)
+    fn tick(_ n: Int) -> Int {
+        count += n
+        return count
+    }
+}
+
+fn four(_ n: Node, _ k: Int) {
+    _ = n.tick(k &+ 1)
+    _ = n.tick(k)
+    _ = n.tick(k)
+    _ = n.tick(k)
+}
+
+@inline(never)
+fn caller(_ n: Node, _ k: Int) {
+    four(n, k)
+    four(n, k + 1)
+}
+
+fn main() {
+    let n = Node()
+    caller(n, 1)
+    print(n.count)
+}
+
+//=== discard-statement-match
+//@ run: dump sil -O2
+//@ view: sil sil:M.pick
+module M
+
+final class Node {
+    var count = 0
+    init() {}
+
+    @inline(never) @discardable
+    fn label(_ name: String) -> String {
+        count += 1
+        return name + "!"
+    }
+
+    @inline(never) @discardable
+    fn flag() -> Bool {
+        count += 1
+        return true
+    }
+}
+
+enum Kind { A, B, C }
+
+@inline(never)
+fn pick(_ n: Node, _ k: Kind) {
+    match k {
+        case .A => n.label("a")
+        case .B => n.label("b")
+        case .C => n.flag()
+    }
+}
+
+fn main() {
+    let n = Node()
+    pick(n, .A)
+    pick(n, .C)
+    print(n.count)
+}
+
+//=== discard-assignment-match
+//@ run: dump sil -O2
+//@ view: sil sil:M.pick
+module M
+
+final class Node {
+    var count = 0
+    init() {}
+
+    @inline(never)
+    fn label(_ name: String) -> String {
+        count += 1
+        return name + "!"
+    }
+
+    @inline(never)
+    fn flag() -> Bool {
+        count += 1
+        return true
+    }
+}
+
+enum Kind { A, B, C }
+
+@inline(never)
+fn pick(_ n: Node, _ k: Kind) {
+    match k {
+        case .A => _ = n.label("a")
+        case .B => _ = n.label("b")
+        case .C => _ = n.flag()
+    }
+}
+
+fn main() {
+    let n = Node()
+    pick(n, .A)
+    pick(n, .C)
+    print(n.count)
+}
+
+//=== discard-match-runs
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A match statement's arms may give values of different types, each
+// dropped where it is made; one that leaves still leaves.
+module M
+
+final class Box {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("gone \(n)") }
+}
+
+@discardable
+fn make(_ n: Int) -> Box {
+    print("make \(n)")
+    return Box(n)
+}
+
+@discardable
+fn count(_ n: Int) -> Int {
+    print("count \(n)")
+    return n
+}
+
+fn each(_ k: Int) {
+    match k {
+        case 0 => make(k)
+        case 1 => count(k)
+        case 2 => match k &+ 1 {
+            case 3 => make(30)
+            case _ => count(-1)
+        }
+        case _ => return
+    }
+    print("after \(k)")
+}
+
+fn main() {
+    for k in 0..<4 {
+        each(k)
+    }
+}

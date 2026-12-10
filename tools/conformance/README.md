@@ -12,6 +12,8 @@ python3 -I tools/conformance/crypto/run.py data/
 python3 -I tools/conformance/ciphers/run.py data/
 python3 -I tools/conformance/publickey/run.py data/wycheproof
 python3 -I tools/conformance/x509/run.py data/limbo.json
+python3 -I tools/conformance/jose/run.py fetch data/jose
+python3 -I tools/conformance/jose/run.py write data/jose [--check]
 python3 -I tools/conformance/toml/run.py data/toml-test
 python3 -I tools/conformance/csv/run.py data/csv-spectrum
 python3 -I tools/conformance/protobuf/run.py data/protobuf
@@ -130,6 +132,17 @@ profile it is of: `rfc5280`, `crl`, `pathlen` and `pathological` by
 `CertificateProfile.Rfc5280`, `webpki` by `.WebPki`, and `bettertls`, `cve` and
 `online`, whose certificates are made by neither's rules, by `.Compatible`;
 `--profile` runs all by one.
+
+## jose: RFC 7520's cookbook and the COSE Working Group's examples
+
+`jose/run.py fetch` downloads the JSON files of https://github.com/ietf-jose/cookbook
+(RFC 7520's examples and RFC 8037's) and https://github.com/cose-wg/Examples at
+the commits it names; `write` makes of every case the library can run
+`tests/lib/Sable.Crypto.Jose/Cookbook.sb` and `CoseExamples.sb`, which are in the
+repository and which `sable test tests/lib/Sable.Crypto.Jose` checks, and prints
+what it left out and why (RSA encryption, COSE messages of several signers or
+recipients, Ed448, AES-MAC, Partial IVs). `--check` writes nothing and fails if
+either file is not what it would write.
 
 ## compression: brotli's, zstd's, xz's, bzip2's and snappy's own, zlib, 7-Zip and snzip
 

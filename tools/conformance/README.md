@@ -37,6 +37,8 @@ python3 -I tools/conformance/text/run.py data/bidi
 python3 -I tools/conformance/text/scripts.py data/ucd
 python3 -I tools/conformance/text/codepages.py fetch data/whatwg-encoding
 python3 -I tools/conformance/text/codepages.py run data/whatwg-encoding
+python3 -I tools/conformance/text/html.py fetch data/whatwg-html
+python3 -I tools/conformance/text/html.py run data/whatwg-html
 python3 -I tools/conformance/semver/run.py fetch data/node-semver
 python3 -I tools/conformance/semver/run.py run data/node-semver
 python3 -I tools/conformance/audio/run.py data/flac-test-files/subset --opus data/opus_newvectors --mp3 data/mp3-reference --vorbis data/vorbis-ogg data/vorbis-ref
@@ -745,6 +747,16 @@ it reads in the files itself (not as `tools/unicode-tables.py` reads them):
 all 1,112,064 scalars agree on both. Script runs have no such data: ICU's
 TestUScriptRunAPI case and others of the kinds Chromium's ScriptRunIterator
 tests are in `tests/lib/Sable.Text/ScriptTests.sb`.
+
+## text: HTML's named character references
+
+`data/whatwg-html/entities.json`, https://html.spec.whatwg.org/entities.json
+(fetched 2026-12-10, SHA-256 `d741d877…bb9f362e6`), the table
+`tools/web-encoding-tables.py` generates `lib/Sable.Text/HtmlEntities.sb`
+from. `html.py run` asks `html.sb` to read each of its 2,231 names with
+`Html.unescape`, alone and followed by 'x' (and the 106 legacy names, those
+without their ';', by '=' too), in text and in an attribute's value, where a
+legacy name before '=' or a letter is no reference: all 9,136 cases pass.
 
 ## random: PractRand
 

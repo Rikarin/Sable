@@ -174,16 +174,59 @@ public struct TextEncoder {
     // ---- Encoding ----------------------------------------------------------
 
     /// The text with what is to be escaped escaped; the text itself, with
-    /// nothing allocated, when nothing is.
+    /// nothing allocated, when nothing is. The escaped text is one
+    /// allocation, of the room it takes.
     public fn encode(_ text: String) -> String {
         guard let first = firstToEncode(text) else {
             return text
         }
 
         unsafe {
-            var writer = StringWriter.allocate(capacity: text.utf8Count + 16)
-            _ = write(text, from: first, into: &writer)
-            return writer.finish()
+            var writer = StringWriter.allocate(capacity: encodedCount(text, from: first))
+            let scalars = write(text, from: first, into: &writer)
+            return writer.finish(scalars: scalars)
+        }
+    }
+
+    /// How many bytes the text takes encoded, its bytes before the offset
+    /// written as they are.
+    fn encodedCount(_ text: String, from start: Int) -> Int {
+        let bytes = text.utf8
+        let end = text.utf8Count
+        var count = start
+        var i = start
+        while i < end {
+            let byte = bytes[i]
+            if byte < 0x80 {
+                count += allows(byte: byte) ? 1 : escapedCount(Int(byte))
+                i += 1
+            } else {
+                let width = byte < 0xE0 ? 2 : byte < 0xF0 ? 3 : 4
+                let code = scalarCode(text, i, width)
+                count += allows(code: code) ? width : escapedCount(code)
+                i += width
+            }
+        }
+
+        return count
+    }
+
+    /// How many bytes the code point takes escaped, as `escape` writes it.
+    fn escapedCount(_ code: Int) -> Int {
+        match context {
+            case .Html => {
+                return code == 0x26 ? 5 : code == 0x3C || code == 0x3E ? 4 : code == 0x22 ? 6 : 4 + hexDigitCount(code)
+            }
+            case .JavaScript => {
+                let short = code == 0x08 || code == 0x09 || code == 0x0A || code == 0x0C || code == 0x0D || code == 0x5C || (code == 0x22 && shortQuote)
+                return short ? 2 : code >= 0x10000 ? 12 : 6
+            }
+            case .Url => {
+                return code < 0x80 ? 3 : code < 0x800 ? 6 : code < 0x10000 ? 9 : 12
+            }
+            case .Css => {
+                return 2 + hexDigitCount(code)
+            }
         }
     }
 
@@ -332,16 +375,17 @@ public struct TextEncoder {
         var escaped = EscapeBytes()
         match context {
             case .Html => {
+                // Each name's bytes as a word, the first lowest.
                 if code == 0x26 {
-                    escaped.put("&amp;")
+                    escaped.put(word: 0x3B_706D_6126, count: 5)
                 } else if code == 0x3C {
-                    escaped.put("&lt;")
+                    escaped.put(word: 0x3B74_6C26, count: 4)
                 } else if code == 0x3E {
-                    escaped.put("&gt;")
+                    escaped.put(word: 0x3B74_6726, count: 4)
                 } else if code == 0x22 {
-                    escaped.put("&quot;")
+                    escaped.put(word: 0x3B74_6F75_7126, count: 6)
                 } else {
-                    escaped.put("&#x")
+                    escaped.put(word: 0x78_2326, count: 3)
                     escaped.putHex(code, uppercase: true)
                     escaped.put(byte: 0x3B)
                 }
@@ -500,10 +544,10 @@ struct EscapeBytes {
         count += 1
     }
 
-    mutating fn put(_ ascii: String) {
-        for byte in ascii.utf8 {
-            put(byte: byte)
-        }
+    // The word's lowest bytes, the first of none put yet.
+    mutating fn put(word: U64, count: Int) {
+        first = word
+        self.count = count
     }
 
     // The value in hexadecimal, with no leading zeros.
@@ -547,6 +591,17 @@ struct EscapeBytes {
             output.append(U8.truncating((k < 8 ? first >> U64(k * 8) : second >> U64((k - 8) * 8)) & 0xFF))
         }
     }
+}
+
+// How many hexadecimal digits the value takes with no leading zeros, as
+// EscapeBytes.putHex writes it: one at least.
+fn hexDigitCount(_ value: Int) -> Int {
+    var count = 1
+    while count < 6 && (value >> (count * 4)) != 0 {
+        count += 1
+    }
+
+    return count
 }
 
 @inline(always)

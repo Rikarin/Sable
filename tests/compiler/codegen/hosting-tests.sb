@@ -148,3 +148,159 @@ async fn main() {
     let _ = host.lifetime.stopped.register { Runtime.writeError("stopped\n") }
     await host.runToExit()
 }
+//=== systemd-is-told-over-its-socket
+//@ steps
+//@ requires: os:linux|macos
+//@ timeout: 1200
+// A host built with useSystemd() tells the service manager over
+// NOTIFY_SOCKET (a datagram socket, here the listener's, on a short path of
+// its own under /tmp) that it is ready, what its service says, the
+// watchdog's beat (at least twice), that it reloads at a hangup and is ready
+// again, and that it stops at TERM; then it ends with status 0. Unix sockets
+// and these signals are not Windows'.
+sable build worker.sb -o worker | -
+start listener $ {python} -I -u listen.py path | -
+wait listener ^listening on (?P<socket>\S+)$
+env NOTIFY_SOCKET={socket} WATCHDOG_USEC=200000
+start worker $ ./worker | grep ^(true|false|started|reloaded|stopping|stopped)$|host: asked to stop.*
+wait listener ^READY=1$
+wait listener ^STATUS=Serving$
+wait listener ^WATCHDOG=1$
+wait listener ^WATCHDOG=1$
+signal worker HUP
+wait listener ^RELOADING=1\\nMONOTONIC_USEC=(?P<usec>\d+)$
+wait listener ^READY=1$
+signal worker TERM
+wait listener ^STOPPING=1$
+end worker
+end listener
+//--- listen.py
+# Systemd's end of NOTIFY_SOCKET: a datagram socket bound on a short path
+# (a socket's holds about a hundred bytes) or, given 'abstract', in Linux's
+# abstract namespace; says where, then each message it is sent, a line each
+# with its newlines written '\n', the watchdog's beat only twice, and ends
+# at STOPPING=1, its path removed.
+import os
+import shutil
+import socket
+import sys
+import tempfile
+
+sys.stdout.reconfigure(encoding="utf-8")
+listener = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+listener.settimeout(120)
+directory = None
+if sys.argv[1] == "abstract":
+    name = "sable-" + os.urandom(8).hex()
+    listener.bind("\0" + name)
+    address = "@" + name
+else:
+    directory = tempfile.mkdtemp(prefix="sable-", dir="/tmp")
+    address = os.path.join(directory, "notify")
+    listener.bind(address)
+try:
+    print("listening on", address)
+    beats = 0
+    while True:
+        message = listener.recv(4096).decode("utf-8")
+        if message == "WATCHDOG=1":
+            beats += 1
+            if beats > 2:
+                continue
+        print(message.replace("\n", "\\n"))
+        if message == "STOPPING=1":
+            break
+finally:
+    listener.close()
+    if directory:
+        shutil.rmtree(directory, ignore_errors=True)
+//--- worker.sb
+module P
+import Sable.Hosting
+
+@main
+async fn main() {
+    let builder = ApplicationBuilder()
+    builder.useSystemd()
+    builder.services.addWorker("worker") { context, cancellation in
+        _ = await cancellation.cancellationRequested()
+    }
+    builder.services.addWorker("told") { _context, _cancellation in print(Systemd.notify("STATUS=Serving")) }
+    let host = try! await builder.build()
+    host.lifetime.onReload { Runtime.writeError("reloaded\n") }
+    _ = host.lifetime.started.register { Runtime.writeError("started\n") }
+    _ = host.lifetime.stopping.register { Runtime.writeError("stopping\n") }
+    _ = host.lifetime.stopped.register { Runtime.writeError("stopped\n") }
+    await host.runToExit()
+}
+//=== systemd-is-told-over-an-abstract-socket
+//@ source: systemd-is-told-over-its-socket
+//@ steps
+//@ requires: os:linux
+//@ timeout: 1200
+// As over its socket, the socket in Linux's abstract namespace ('@name').
+sable build worker.sb -o worker | -
+start listener $ {python} -I -u listen.py abstract | -
+wait listener ^listening on (?P<socket>\S+)$
+env NOTIFY_SOCKET={socket} WATCHDOG_USEC=200000
+start worker $ ./worker | grep ^(true|false|started|reloaded|stopping|stopped)$|host: asked to stop.*
+wait listener ^READY=1$
+wait listener ^STATUS=Serving$
+wait listener ^WATCHDOG=1$
+wait listener ^WATCHDOG=1$
+signal worker HUP
+wait listener ^RELOADING=1\\nMONOTONIC_USEC=(?P<usec>\d+)$
+wait listener ^READY=1$
+signal worker TERM
+wait listener ^STOPPING=1$
+end worker
+end listener
+//=== a-datagram-is-sent-both-ways
+//@ steps
+//@ requires: os:linux|macos
+//@ timeout: 1200
+// What the interpreter sends is what the runtime does: a datagram to the
+// socket's path, UTF-8 as it is; none to a path where no socket is, nor to
+// a relative path. The listener's socket is on a short path under /tmp.
+start listener $ {python} -I -u listen.py | -
+wait listener ^listening on (?P<socket>\S+)$
+env LISTENER={socket}
+sable run datagram.sb
+wait listener ^READY=1\\nSTATUS=žluťoučký$
+sable interpret datagram.sb
+wait listener ^READY=1\\nSTATUS=žluťoučký$
+end listener
+//--- listen.py
+# A datagram socket bound on a short path (a socket's holds about a hundred
+# bytes): says where, then the two messages it is sent, a line each with
+# their newlines written '\n', and ends, its path removed.
+import os
+import shutil
+import socket
+import sys
+import tempfile
+
+sys.stdout.reconfigure(encoding="utf-8")
+listener = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+listener.settimeout(120)
+directory = tempfile.mkdtemp(prefix="sable-", dir="/tmp")
+address = os.path.join(directory, "notify")
+listener.bind(address)
+try:
+    print("listening on", address)
+    for _ in range(2):
+        print(listener.recv(4096).decode("utf-8").replace("\n", "\\n"))
+finally:
+    listener.close()
+    shutil.rmtree(directory, ignore_errors=True)
+//--- datagram.sb
+module P
+import Sable.Hosting
+import Sable.IO
+
+@main
+fn main() {
+    let socket = Environment.variable("LISTENER") ?? ""
+    let sent = Systemd.notify("READY=1\nSTATUS=žluťoučký", socket: socket)
+    print("\(sent) \(Systemd.notify("READY=1", socket: socket + "x")) \(Systemd.notify("READY=1", socket: "relative"))")
+}

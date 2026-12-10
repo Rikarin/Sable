@@ -1625,7 +1625,11 @@ To be done after the deletion, each in its issue:
    loopback. Done in #687 with `steps`: `file`/`files` show what a
    command wrote or left, `start`, `send`, `signal`, `wait` and `end`
    drive a program in the background, and `sable dump ir --after-llvm`
-   shows the IR after clang's passes, which item 5 no longer drops.
+   shows the IR after clang's passes, which item 5 no longer drops; the
+   frame sizes of SlotLifetimesTests are read from the assembly clang
+   writes of the optimised IR (a `$ clang` step), and the backtraces,
+   with their addresses, through `stderr: grep -o`. The runner's own
+   steps and views are cases of `tests/compiler/cli/runner-tests.sb`.
 3. **Keep as cases, newly written** what guards the library's interface
    (AGENTS.md "The library's interface"): `LibrarySymbolsTests` and
    `LibrarySourceTests` as `cli/` cases of a build with

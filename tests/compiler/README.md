@@ -341,6 +341,10 @@ is one): other steps on a scenario written once. What a `wait` named is written 
 wherever the output says it (a port the system chose, a token): it is the
 run's own.
 
+The runner's own behaviour, each of these steps and the `file` and `files`
+views among it, is held by the cases of `tests/compiler/cli/runner-tests.sb`,
+whose programs are Python's: a change to the runner runs them.
+
 Nothing waits for a time: a step that needs a program to be ready waits for
 the line it prints when it is. A program still running when the steps end
 fails the case (each is ended or killed, and killed anyway). On Windows a

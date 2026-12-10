@@ -98,6 +98,63 @@ fn anEmptyOrNegativeRangeIsRefused() throws {
     try File.remove(path)
 }
 
+// Windows keeps another handle's reads and writes off an exclusive range,
+// and its writes off a shared one; POSIX's locks keep out only a lock.
+@test(skip(if: interpreted(), "the interpreter has no file locks"))
+fn aLockedRangeIsMandatoryOnlyOnWindows() throws {
+    let path = unique("mandatory")
+    let first = try made(path)
+    let second = try made(path)
+    try first.lock(range: 8..<16)
+    try first.lock(.Shared, range: 32..<40)
+    expect(try second.read(at: 0, upTo: 8).count == 8)
+    expect(try second.read(at: 32, upTo: 8).count == 8)
+    #if os(windows)
+    expectThrows(saying: IoError.PermissionDenied(path: path).description()) {
+        _ = try second.read(at: 12, upTo: 4)
+    }
+    expectThrows(saying: IoError.PermissionDenied(path: path).description()) {
+        try second.write(at: 32, U8[>..](repeating: 1, count: 4))
+    }
+    #else
+    expect(try second.read(at: 12, upTo: 4).count == 4)
+    try second.write(at: 32, U8[>..](repeating: 1, count: 4))
+    #endif
+
+    // The lock's own handle reads and writes what it locked.
+    try first.write(at: 8, U8[>..](repeating: 2, count: 8))
+    expect(try first.read(at: 8, upTo: 8) == U8[>..](repeating: 2, count: 8))
+    try first.unlock(range: 8..<16)
+    expect(try second.read(at: 8, upTo: 8) == U8[>..](repeating: 2, count: 8))
+    first.close()
+    second.close()
+    try File.remove(path)
+}
+
+// A handle opened only to read takes a shared lock everywhere, but an
+// exclusive one only on Windows: POSIX's fcntl wants it opened to write.
+@test(skip(if: interpreted(), "the interpreter has no file locks"))
+fn aHandleOnlyToReadLocksExclusivelyOnlyOnWindows() throws {
+    let path = unique("read-only")
+    try File.writeBytes(path, U8[>..](repeating: 0, count: 64))
+    let reader = try File.open(path)
+    expect(try reader.tryLock(.Shared))
+    try reader.unlock()
+    #if os(windows)
+    expect(try reader.tryLock())
+    try reader.unlock()
+    #else
+    expectThrows(saying: IoError.InvalidInput(path: path).description()) {
+        _ = try reader.tryLock()
+    }
+    expectThrows(saying: IoError.InvalidInput(path: path).description()) {
+        try reader.lock(range: 0..<8)
+    }
+    #endif
+    reader.close()
+    try File.remove(path)
+}
+
 // ---- Two processes ------------------------------------------------------------------
 
 // The test run again holds the lock its environment says, says so, and
@@ -184,7 +241,10 @@ fn sharedLocksOfTwoProcessesAgree() async throws {
     expect(!(try file.tryLock()))
     try await child.stdin!.write("\n")
     expect((try await child.wait()).success)
-    expect(try file.tryLock())
+
+    // Windows lets an ended process's locks go when it gets to it, not
+    // always by the time the process is waited for: lock() waits for that.
+    try file.lock()
     file.close()
     try File.remove(path)
 }

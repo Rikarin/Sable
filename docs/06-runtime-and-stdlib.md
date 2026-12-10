@@ -3636,10 +3636,14 @@ throws `Unsupported`.
   the runtime gives an older SDK the numbers), the handle's as Windows'
   `LockFileEx` locks are, so two handles of one process conflict as two
   processes do; where there are none the whole file is `flock`'s, the
-  handle's, and a range `fcntl`'s, the process's. POSIX's locks are advisory, Windows'
-  mandatory (another handle's read or write of a locked range fails). A
-  waiting `lock` blocks its thread, as a file handle's reads do. WASI throws
-  `Unsupported`.
+  handle's, and a range `fcntl`'s, the process's. POSIX's locks are
+  advisory, Windows' mandatory (another handle's read or write of an
+  exclusively locked range fails, and its write of a shared one). POSIX's
+  `fcntl` wants a handle opened to write for an exclusive lock (`EBADF`,
+  `.InvalidInput`), Windows either kind of handle. Windows lets an ended
+  process's locks go when it gets to it, so a test waits in `lock` for
+  them rather than trying once. A waiting `lock` blocks its thread, as a
+  file handle's reads do. WASI throws `Unsupported`.
 - **Fifo.** A writer waits for a reader by looking again (an open for writing
   fails with ENXIO until there is one). A reader is opened at once; reading
   nothing before any writer has come is no end, which macOS's poll cannot

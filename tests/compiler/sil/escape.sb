@@ -196,8 +196,9 @@ fn main() {
 //   inlined, so that the store is seen): M.pair's two alloc_refs are both
 //   '[stack]'; M.innerKept's inner one is not, its field read out and
 //   stored in a global; nor is M.handedOn's, its holder handed to a call,
-//   which could take it out; nor M.withDeinit's, whose holder's deinit
-//   could. pair = 3, innerKept = 2, handedOn = 6, withDeinit = 8.
+//   which could take it out. M.withDeinit's is, its holder's deinit doing
+//   nothing with 'self'. pair = 3, innerKept = 2, handedOn = 6,
+//   withDeinit = 8.
 // - An empty array filled where it is kept is made in the frame, as a
 //   literal of no elements is, its header there: M.filled's and M.counted's
 //   'array_empty' are 'array_literal_stack'; M.returnedFilled's is not.
@@ -665,17 +666,17 @@ async fn main() {
 //@ env: SABLE_CHECK_LEAKS=1
 //@ check: clean
 // #710: an array the runtime reads and keeps not is made in the frame:
-// joined into one string (string_join), its slice made an array first
-// ('toArray()', array_of_slice: the buffer itself, retained, which is
-// followed as a view of it is), or its bytes copied into a string
-// (string_from_utf8_unchecked).
+// joined into one string (string_join, after 'toArray()' of its slice,
+// array_of_slice, which is followed as a view only so), or its bytes
+// copied into a string (string_from_utf8_unchecked).
 // - M.joined's and M.decoded's 'array_empty' are 'array_literal_stack';
-//   M.keptCopy's, whose slice made an array is kept in a global, is not.
-// - M.mostlyEmpty's is not either: made a string of where nothing may have
-//   been appended yet, it would be a header retained and released for
-//   nothing, where an empty array of the heap is no buffer at all.
+//   M.keptCopy's, whose slice is made an array again and kept, is not.
+// - M.mostlyEmpty's and M.reserved's are not either: made a string of where
+//   nothing may have been appended yet (room given may be none), each would
+//   be a header retained and released for nothing, where an empty array of
+//   the heap is no buffer at all.
 // joined(3) = w-w0-w1-w2, decoded = hey, keptCopy = 2,
-// mostlyEmpty(1) = 0, mostlyEmpty(3) = 1.
+// mostlyEmpty(1) = 0, mostlyEmpty(3) = 1, reserved(0) = 0, reserved(2) = 2.
 module M
 import Sable.Text
 
@@ -716,12 +717,23 @@ fn mostlyEmpty(_ n: Int) -> Int {
     return unsafe { String.fromUtf8Unchecked(bytes) }.utf8.count
 }
 
+fn reserved(_ n: Int) -> Int {
+    var bytes: U8[>..] = []
+    bytes.reserveCapacity(n)
+    for _ in 0..<n {
+        bytes.append(0x61)
+    }
+
+    return unsafe { String.fromUtf8Unchecked(bytes) }.utf8.count
+}
+
 fn main() {
     print("joined(3) = \(joined(3))")
     print("decoded = \(decoded())")
     print("keptCopy = \(keptCopy())")
     kept = []
     print("mostlyEmpty(1) = \(mostlyEmpty(1)), mostlyEmpty(3) = \(mostlyEmpty(3))")
+    print("reserved(0) = \(reserved(0)), reserved(2) = \(reserved(2))")
 }
 //=== read-by-the-runtime-sil
 //@ source: read-by-the-runtime
@@ -730,6 +742,189 @@ fn main() {
 //@ check: clean
 //=== read-by-the-runtime-trace
 //@ source: read-by-the-runtime
+//@ run: dump sil -O
+//@ env: SABLE_PROMOTE_TRACE=1
+//@ view: grep not.promoted
+//=== chains-and-deinits
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//@ check: clean
+// #710: an object stored in one made here, itself stored in another, is
+// followed link by link; and through a class whose deinit reads only
+// fields of a trivial type. All of M.chain's three, and M.counted's two,
+// are made in the frame. Not M.ring's, whose two links hold each other,
+// nor M.leaky's payload, whose holder's deinit reads it and could keep it.
+// chain(4) = 4, counted(5) = 6, ring(2) = 2, leaky(7) = 7; closed = 1,
+// kept = 7.
+module M
+
+var closed = 0
+var kept: Leaf? = none
+
+final class Leaf {
+    let n: Int
+    init(_ n: Int) {
+        self.n = n
+    }
+}
+
+final class Branch {
+    var leaf: Leaf
+    init(_ leaf: Leaf) {
+        self.leaf = leaf
+    }
+}
+
+final class Root {
+    var branch: Branch
+    init(_ branch: Branch) {
+        self.branch = branch
+    }
+}
+
+final class Link {
+    var next: Link?
+    let n: Int
+    init(_ n: Int) {
+        self.next = none
+        self.n = n
+    }
+}
+
+final class Counted {
+    var leaf: Leaf
+    let tag: Int
+    init(_ leaf: Leaf, _ tag: Int) {
+        self.leaf = leaf
+        self.tag = tag
+    }
+
+    deinit {
+        closed += tag
+    }
+}
+
+final class Leaky {
+    var leaf: Leaf
+    init(_ leaf: Leaf) {
+        self.leaf = leaf
+    }
+
+    deinit {
+        kept = leaf
+    }
+}
+
+fn chain(_ n: Int) -> Int {
+    let root = Root(Branch(Leaf(n)))
+    return root.branch.leaf.n
+}
+
+fn counted(_ n: Int) -> Int {
+    let holder = Counted(Leaf(n), 1)
+    return holder.leaf.n + holder.tag
+}
+
+fn ring(_ n: Int) -> Int {
+    let a = Link(n)
+    let b = Link(0)
+    a.next = b
+    b.next = a
+    let total = a.n + (a.next?.n ?? 0)
+    b.next = none
+    return total
+}
+
+fn leaky(_ n: Int) -> Int {
+    let holder = Leaky(Leaf(n))
+    return holder.leaf.n
+}
+
+fn main() {
+    print("chain(4) = \(chain(4)), counted(5) = \(counted(5)), ring(2) = \(ring(2)), leaky(7) = \(leaky(7))")
+    print("closed = \(closed), kept = \(kept?.n ?? -1)")
+    kept = none
+}
+//=== chains-and-deinits-sil
+//@ source: chains-and-deinits
+//@ run: dump sil -O
+//@ view: grep ^sil @M\.(chain|counted|ring|leaky) |alloc_ref
+//@ check: clean
+//=== chains-and-deinits-trace
+//@ source: chains-and-deinits
+//@ run: dump sil -O
+//@ env: SABLE_PROMOTE_TRACE=1
+//@ view: grep not.promoted
+//=== lent-to-its-slice
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//@ check: clean
+// #710: an array lent to a mutating member of its slice (slice_of_take,
+// array_of_slice_take) is made in the frame: M.bumped's. M.trimmed's
+// member puts another slice in its place, which the array is taken back
+// from. M.lent's slice is kept by its member, so its array is not.
+// bumped(3) = 12, trimmed(4) = 3, lent(2) = 2.
+module M
+
+var keptSlice: U8[:] = []
+
+extension U8[:] {
+    mutating fn bump() {
+        var i = 0
+        while i < self.count {
+            self[i] = self[i] &+ 1
+            i += 1
+        }
+    }
+
+    mutating fn dropOne() {
+        self = self[1...]
+    }
+
+    mutating fn keep() {
+        keptSlice = self
+    }
+}
+
+fn bumped(_ n: Int) -> Int {
+    var bytes: U8[>..] = []
+    bytes.append(repeating: 3, count: n)
+    bytes.bump()
+    var t = 0
+    for b in bytes {
+        t += Int(b)
+    }
+
+    return t
+}
+
+fn trimmed(_ n: Int) -> Int {
+    var bytes: U8[>..] = []
+    bytes.append(repeating: 1, count: n)
+    bytes.dropOne()
+    return bytes.count
+}
+
+fn lent(_ n: Int) -> Int {
+    var bytes: U8[>..] = []
+    bytes.append(repeating: 1, count: n)
+    bytes.keep()
+    return bytes.count
+}
+
+fn main() {
+    print("bumped(3) = \(bumped(3)), trimmed(4) = \(trimmed(4)), lent(2) = \(lent(2))")
+    keptSlice = []
+}
+//=== lent-to-its-slice-sil
+//@ source: lent-to-its-slice
+//@ run: dump sil -O
+//@ view: grep ^sil @M\.(bumped|trimmed|lent) |"array_empty"|"array_literal_stack"
+//@ check: clean
+//=== lent-to-its-slice-trace
+//@ source: lent-to-its-slice
 //@ run: dump sil -O
 //@ env: SABLE_PROMOTE_TRACE=1
 //@ view: grep not.promoted

@@ -811,14 +811,21 @@ but a local slot, put inside another value, captured, held weakly, or
 passed to a parameter that escapes or to a callee not known here; which
 parameters escape is a per-function summary computed for the module to a
 fixed point. An optional holding it is followed as it is, and so is an
-object made here that it is stored in, of a class with no deinit (#710):
-the object, and what is loaded from its fields, go where the value goes,
-and the object may not be handed to a call or a builtin, which could take
-the value out, nor be stored in another such object, so that none can come
-round to hold itself. A slice made an array again (`toArray()`, its
-buffer retained when it is the whole of it) is followed as a view is, and
-the runtime's joining of strings and making of one from bytes read an
-array and keep it not. `SABLE_PROMOTE_TRACE=1` writes each allocation left
+object made here that it is stored in (#710): the object, and what is
+loaded from its fields, go where the value goes, and the object may not
+be handed to a call or a builtin, which could take the value out. It may
+be stored in another such object in turn, a chain followed link by link;
+one reached twice as a container, where the chain comes round or two of
+its links meet, escapes, so that none can hold itself. Its class has no
+deinit, or one, of a class with no superclass, that does nothing with
+`self` but read fields of a trivial type: a deinit that reads a reference
+could hand it on. A `Task`'s, whose object outlives the frame anyway, is
+not followed, and what it holds stays on the heap. The runtime's joining of strings and making of one
+from bytes read an array and keep it not. A slice made an array again
+(`toArray()`) is followed as a view only where the runtime reads it so and
+lets it go (`joined(separator:)`): one kept or changed would be, of the
+whole of an array in the frame, its header retained and released for as
+long as it is kept, more than the allocation saved. `SABLE_PROMOTE_TRACE=1` writes each allocation left
 on the heap and the first reason it escapes; one stored in a field of
 another object, why that object is not followed (not made here, a deinit,
 a second link of a chain). A class's allocating initialiser is made where it is called,
@@ -827,8 +834,8 @@ so the caller owns the allocation; then `alloc_ref [stack]`,
 the frame. An empty array appended to or given room where it is kept is
 made there as a literal of no elements: its header in the frame, its
 elements on the heap once it grows past the room it was given. Not one
-made an array again, joined or made a string of where nothing may have
-been appended yet: an empty array of the heap is no buffer, which costs
+joined or made a string of where nothing may have been appended yet (room
+given is not enough, as it may be none): an empty array of the heap is no buffer, which costs
 nothing to retain, and one of the frame a header retained, released and
 let go of for nothing. A number's
 text (`string_from_Int` and the like, an integer of up to 64 bits or any

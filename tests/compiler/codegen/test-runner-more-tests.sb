@@ -469,3 +469,48 @@ fn trapsWhenNotSkipped() throws {
 @test(traps: "out of range")
 fn returnsWithoutSkipping() {
 }
+//=== a-harness-of-many-async-tests-keeps-its-entrys-locals-few
+//@ steps
+//@ timeout: 1200
+// The harness's entry point is async, and an async function's resumption
+// holds what it makes: a case made there for each test gave the WASI
+// harness of Sable.Concurrency's tests a resume function past the 50,000
+// locals WebAssembly lets a function have. The cases are made by functions
+// that are not async, 64 tests each, and the entry only calls them. Three
+// hundred async tests in two modules, each split across
+// those functions: they all run, and in the IR of the harness built for
+// wasm32-wasip1-threads, the entry's resume function has under 200 values
+// and each of those functions under 5,000 (locals.py: some 50 a test),
+// however many tests there are (the entry once had some 50 a test).
+$ {python} -I make.py
+sable test many.sb more.sb -- --in-process | grep -o test result: \w+\. \d+ passed; \d+ failed
+sable test many.sb more.sb --target wasm32-wasip1-threads --emit llvm-ir --harness-out harness.ll | -
+$ {python} -I locals.py harness.ll
+//--- make.py
+for name, module, count in (("many.sb", "Many", 100), ("more.sb", "More", 200)):
+    with open(name, "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"module {module}\n\nimport Sable.Testing\n\nasync fn twice(_ n: Int) -> Int {{ return n * 2 }}\n")
+        for i in range(count):
+            f.write(f"\n@test\nasync fn test{i}() {{\n    assertEqual(await twice({i}), {2 * i})\n}}\n")
+//--- locals.py
+import re, sys
+
+# Each function the IR defines whose name says it is the entry's resume
+# function or one that makes cases: how many values it names ('%x = ').
+with open(sys.argv[1], encoding="utf-8") as f:
+    text = f.read()
+counts = {}
+for match in re.finditer(r'^define [^\n]*@"?([^"(\s]+)"?\((?s:.*?)^}$', text, re.M):
+    name = match.group(1)
+    if "sableHarnessMain" in name and "resume" in name:
+        kind = "the entry's resume function"
+    elif "sableHarnessCases" in name:
+        kind = "a function making cases"
+    else:
+        continue
+    values = len(re.findall(r"^\s+%[\w.$\"-]+ = ", match.group(0), re.M))
+    counts.setdefault(kind, []).append(values)
+for kind, limit in (("the entry's resume function", 200), ("a function making cases", 5000)):
+    found = counts.get(kind, [])
+    most = max(found) if found else 0
+    print(f"{kind}: {len(found)} found, " + (f"under {limit} values each" if found and most < limit else f"{most} values"))

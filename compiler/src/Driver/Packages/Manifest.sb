@@ -17,17 +17,29 @@ import Sable.IO
 import Sable.Process
 import Sable.Text
 
-/// One thing wrong with a manifest: where, which key, and why.
+/// One thing wrong with a manifest: where, which key, and why. 'line' and
+/// 'column' count from 1; a line of 0 is an error of the file as a whole,
+/// written with no place, and a column of 0 one placed by its line alone.
 struct ManifestError: Equatable {
     var file: String
     var line: Int
+    var column: Int = 0
     let key: String
     let message: String
 
-    var description: String => "\(file):\(line): \(key): \(message)"
+    var description: String => "\(ManifestError.place(file, line, column)): \(key): \(message)"
+
+    /// 'file:line:column', 'file:line' or 'file': as much as is known.
+    static fn place(_ file: String, _ line: Int, _ column: Int) -> String {
+        if line <= 0 {
+            return file
+        }
+
+        return column <= 0 ? "\(file):\(line)" : "\(file):\(line):\(column)"
+    }
 
     operator == (lhs: ManifestError, rhs: ManifestError) -> Bool =>
-        lhs.file == rhs.file && lhs.line == rhs.line && lhs.key == rhs.key && lhs.message == rhs.message
+        lhs.file == rhs.file && lhs.line == rhs.line && lhs.column == rhs.column && lhs.key == rhs.key && lhs.message == rhs.message
 }
 
 /// What a package command cannot do, and why: the C#'s ManifestException
@@ -88,10 +100,17 @@ struct DependencySpec {
     var optional: Bool
     var defaultFeatures: Bool
     var features: String[>..]
+
+    /// Where the manifest writes it: in a package.sb, the expression that
+    /// made it (ManifestPlaces); 0 where no file does.
     var line: Int
+    var column: Int = 0
     var when: String? = none
     var reference: GitReference? = none
     var executables: String[>..]? = none
+
+    /// Where 'file' writes it, as an error names it.
+    fn place(_ file: String) -> String => ManifestError.place(file, line, column)
 
     /// What a resolver holds it to: the version written, or any version of a
     /// path dependency.
@@ -461,17 +480,18 @@ final class Manifest {
     }
 
     /// This manifest, read from the canonical TOML a 'package.sb' evaluated
-    /// to, as the file it came from: its warnings name that file.
-    fn relocated(_ to: String) -> Manifest {
+    /// to, as the file it came from: its warnings and dependencies placed
+    /// where that file writes them.
+    fn relocated(_ to: String, _ places: ManifestPlaces) -> Manifest {
         let made = Manifest(to)
         made.pkg = pkg
         made.libPath = libPath
         made.libKind = libKind
         made.bins = bins
-        made.dependencies = dependencies
-        made.devDependencies = devDependencies
-        made.buildDependencies = buildDependencies
-        made.tools = tools
+        made.dependencies = dependencies.map { places.relocate($0) }
+        made.devDependencies = devDependencies.map { places.relocate($0) }
+        made.buildDependencies = buildDependencies.map { places.relocate($0) }
+        made.tools = tools.map { places.relocate($0) }
         made.features = features
         made.dev = dev
         made.release = release
@@ -485,7 +505,7 @@ final class Manifest {
         made.modules = modules
         made.targets = targets
         made.platforms = platforms
-        made.warnings = warnings.map { ManifestError(file: to, line: 1, key: $0.key, message: $0.message) }
+        made.warnings = warnings.map { places.relocate($0) }
         made.inheritsFromWorkspace = inheritsFromWorkspace
         return made
     }
@@ -551,7 +571,7 @@ final class Manifest {
         do {
             root = try Toml.parse(text, file)
         } catch {
-            throw .manifest([ManifestError(file: file, line: error.position.line, key: "(syntax)", message: error.reason)])
+            throw .manifest([ManifestError(file: file, line: error.position.line, column: error.position.column, key: "(syntax)", message: error.reason)])
         }
 
         let reader = ManifestReader(file, inheritance)
@@ -576,15 +596,17 @@ final class ManifestReader {
     }
 
     fn error(_ table: TomlValue, _ key: String, _ path: String, _ message: String) {
-        errors.append(ManifestError(file: file, line: table.keyPosition(key).line, key: path, message: message))
+        let at = table.keyPosition(key)
+        errors.append(ManifestError(file: file, line: at.line, column: at.column, key: path, message: message))
     }
 
     fn errorAt(_ value: TomlValue, _ path: String, _ message: String) {
-        errors.append(ManifestError(file: file, line: value.position.line, key: path, message: message))
+        errors.append(ManifestError(file: file, line: value.position.line, column: value.position.column, key: path, message: message))
     }
 
     fn warn(_ table: TomlValue, _ key: String, _ path: String, _ message: String) {
-        warnings.append(ManifestError(file: file, line: table.keyPosition(key).line, key: path, message: message))
+        let at = table.keyPosition(key)
+        warnings.append(ManifestError(file: file, line: at.line, column: at.column, key: path, message: message))
     }
 
     /// Warns about each key of 'table' that is not one of 'known'.
@@ -680,7 +702,7 @@ final class ManifestReader {
         }
 
         if pkg == none && workspace == none && errors.isEmpty {
-            errors.append(ManifestError(file: file, line: 1, key: "package", message: "a manifest needs a [package] table, or a [workspace] one"))
+            errors.append(ManifestError(file: file, line: 0, key: "package", message: "a manifest needs a [package] table, or a [workspace] one"))
         }
 
         var libPath: String? = none
@@ -1055,11 +1077,11 @@ final class ManifestReader {
             }
 
             if !ManifestLints.names.contains(key) {
-                errors.append(ManifestError(file: file, line: lintTable.position.line, key: path, message: ManifestLints.unknown(key)))
+                error(lintTable, key, path, ManifestLints.unknown(key))
             } else if let parsed = ManifestLints.level(level) {
                 lints.levels.append((name: key, level: parsed))
             } else {
-                errors.append(ManifestError(file: file, line: lintTable.position.line, key: path, message: ManifestLints.notALevel(key, level)))
+                error(lintTable, key, path, ManifestLints.notALevel(key, level))
             }
         }
 
@@ -1133,7 +1155,7 @@ final class ManifestReader {
         for name in dependencyTable.keys {
             let value = dependencyTable.get(name)!
             let path = "\(fullName).\(name)"
-            let line = dependencyTable.keyPosition(name).line
+            let at = dependencyTable.keyPosition(name)
             if !Manifest.isValidPackageName(name) {
                 error(dependencyTable, name, path, "'\(name)' is not a package name")
                 continue
@@ -1141,7 +1163,7 @@ final class ManifestReader {
 
             if value.isString {
                 if let requirement = self.requirement(value.text, value, path) {
-                    result.append(DependencySpec(name: name, version: requirement, path: none, git: none, optional: false, defaultFeatures: true, features: [], line: line, executables: tools ? [] : none))
+                    result.append(DependencySpec(name: name, version: requirement, path: none, git: none, optional: false, defaultFeatures: true, features: [], line: at.line, column: at.column, executables: tools ? [] : none))
                 }
 
                 continue
@@ -1154,7 +1176,7 @@ final class ManifestReader {
 
             let detail = value
             if let flag = detail.get("workspace"), flag.isBoolean && flag.boolean && fullName != "workspace.dependencies" {
-                if let inherited = inherit(dependencyTable, name, path, detail, line) {
+                if let inherited = inherit(dependencyTable, name, path, detail, at) {
                     result.append(inherited)
                 }
 
@@ -1231,7 +1253,7 @@ final class ManifestReader {
             let defaultFeatures = bool(detail, "default-features", "\(path).default-features") ?? true
             let features = strings(detail, "features", "\(path).features") ?? []
             let executables = tools ? strings(detail, "executables", "\(path).executables") ?? [] : none
-            result.append(DependencySpec(name: name, version: version, path: dependencyPath, git: git, optional: optional, defaultFeatures: defaultFeatures, features: features, line: line, when: when, reference: reference, executables: executables))
+            result.append(DependencySpec(name: name, version: version, path: dependencyPath, git: git, optional: optional, defaultFeatures: defaultFeatures, features: features, line: at.line, column: at.column, when: when, reference: reference, executables: executables))
         }
 
         return result
@@ -1240,7 +1262,7 @@ final class ManifestReader {
     /// 'name = { workspace = true }': the workspace's dependency of that
     /// name, its path made relative to this manifest. The member may add
     /// features, say it is optional, and say when it applies.
-    fn inherit(_ table: TomlValue, _ name: String, _ path: String, _ detail: TomlValue, _ line: Int) -> DependencySpec? {
+    fn inherit(_ table: TomlValue, _ name: String, _ path: String, _ detail: TomlValue, _ at: TomlPosition) -> DependencySpec? {
         inherits = true
         for key in detail.keys {
             if key != "workspace" && key != "features" && key != "optional" && key != "when" {
@@ -1281,7 +1303,8 @@ final class ManifestReader {
         }
 
         made.features = features
-        made.line = line
+        made.line = at.line
+        made.column = at.column
         made.when = when
         return made
     }

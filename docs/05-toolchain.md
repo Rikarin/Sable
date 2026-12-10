@@ -802,24 +802,30 @@ top-level functions, closures, string interpolation, the collections.
 
 ### 5.2.5 Errors
 
-A manifest's errors are compiler diagnostics with the file and line, shown by
-every command and by the editor as it is typed:
+A manifest's errors are compiler diagnostics with the file, line and column,
+shown by every command and by the editor as it is typed:
 
 ```
-error: package.sb:2: import: a manifest cannot import 'Sable.IO': it imports
+error: package.sb:2:1: import: a manifest cannot import 'Sable.IO': it imports
        only Sable.Build, and may not read or write anything (docs/05 §5.2.4)
-error: package.sb:3: #if: a manifest has no conditional compilation: what
+error: package.sb:3:1: #if: a manifest has no conditional compilation: what
        depends on the platform is data the build applies, such as
        `when: .os(.Linux)` on a dependency (docs/05 §5.2.4)
-error: package.sb:2: effect: a manifest cannot use 'Runtime': it may not read,
+error: package.sb:2:5: effect: a manifest cannot use 'Runtime': it may not read,
        write or wait, so that it means the same on every machine
-error: package.sb:11: manifest: evaluating it took more than 20,000,000 steps:
+error: package.sb:11:1: manifest: evaluating it took more than 20,000,000 steps:
        a manifest is data, and should be quick to compute
 ```
 
-Type errors are the compiler's own, at their line; a value the package model
-refuses (a version that is not semver, a feature naming nothing) is reported
-against the manifest with the setting's path (`package.version`).
+Type errors are the compiler's own, at their place; a value the package
+model refuses (a version that is not semver, a feature naming nothing, a
+setting no target has) is reported with the setting's path
+(`package.version`) at the expression that wrote it: the field
+(`version: "1.x"`), the argument (`branch: "main"` of a `.git(...)`), the
+element of a list (`.path("utils", "util")`). A value the manifest computes
+is placed at the nearest expression it writes: the field that holds it, else
+`let manifest`. An error of the file as a whole has no line:
+`error: package.sb: manifest: ...`.
 
 ### 5.2.6 Evaluation, caching and what other tools read
 

@@ -1139,6 +1139,14 @@ static bool process_record_linux(int64_t id, ProcessFound *found, void *context,
     }
 
     char *arguments = proc_file(id, "cmdline", &record.arguments_length);
+    if (arguments != NULL && record.arguments_length == 0 && linked > 0) {
+        // A program's, not the kernel's (which has no exe), mid-exec: its
+        // new image is in place, its arguments not yet. Not said: none,
+        // rather than the kernel's empty list.
+        free(arguments);
+        arguments = NULL;
+    }
+
     record.arguments = arguments;
     // The kernel keeps 15 bytes of a name: the program's own, where that
     // is longer and begins with them.

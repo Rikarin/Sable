@@ -1,0 +1,180 @@
+module MultipartUploadTests
+
+// Forms of Sable.Net.Http's MultipartBody posted by an HttpClient to an
+// application in memory (TestServer), and read back there by Sable.Web's
+// MultipartReader and FormData: what one writes the other reads exactly.
+
+import Sable.IO
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Text
+import Sable.Web
+import Sable.Web.Server
+
+/// An application of the routes below, in memory.
+fn echo() -> WebApplication {
+    let app = WebApplication()
+    echoRoutes(app)
+    return app
+}
+
+/// Routes that say of each part of a multipart body they are sent its
+/// name, file name, type and bytes (in hexadecimal), a line each, after
+/// the body's Content-Length, or "-"; and of a form its fields and files.
+fn echoRoutes(_ app: WebApplication) {
+    app.post("/parts") { (context: RequestContext) in
+        let boundary = MultipartReader.boundary(of: context.request.headers["Content-Type"] ?? "") ?? ""
+        let reader = MultipartReader(context.request.body, boundary: boundary)
+        var lines: String[>..] = [context.request.headers["Content-Length"] ?? "-"]
+        while let part = try await reader.nextPart() {
+            let bytes = try await part.bytes()
+            lines.append("\(part.name ?? "-")|\(part.fileName ?? "-")|\(part.contentType ?? "-")|\(Hex.encode(bytes))")
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
+    app.post("/form") { (form: FormData) in
+        var lines: String[>..] = []
+        for field in form.fields {
+            lines.append("\(field.name)=\(field.value)")
+        }
+
+        for file in form.files {
+            lines.append("\(file.name)|\(file.fileName)|\(file.contentType)|\(String.fromUtf8Lossy(file.bytes))")
+        }
+
+        return lines.joined(separator: "\n")
+    }
+}
+
+@test
+fn textAndFilePartsAreReadBackExactly() async throws {
+    let temp = try Temp.directory()
+    let path = temp.path.appending("notes.txt")
+    try File.write(path, "line one\r\n--not a boundary\r\n")
+    // Bytes of every value, and some like a delimiter's.
+    var binary: U8[>..] = []
+    for i in 0..<256 {
+        binary.append(U8(i))
+    }
+
+    binary.append(contentsOf: "\r\n--sable-\r\n--".utf8Bytes())
+    var form = MultipartBody()
+    form.add(name: "title", text: "Notes ü 語")
+    form.add(name: "empty", text: "")
+    form.add(name: "notes", body: try HttpBody.file(path.string!, contentType: "text/plain"), fileName: "notes.txt")
+    form.add(name: "photo", body: HttpBody(bytes: binary, contentType: "image/png"), fileName: "été \"1\" 📷.png")
+    form.add(name: "odd \"name\"\\", body: HttpBody(bytes: [1, 2, 3]), fileName: "C:\\dir\\a;b.bin")
+    let length = form.length!
+    let client = TestServer(echo()).client()
+    let response = try await client.post("/parts", body: .multipart(form))
+    expect(response.status == .ok)
+    let lines = try await response.body.text()
+    let expected: String[>..] = [
+        "\(length)",
+        "title|-|-|\(Hex.encode("Notes ü 語".utf8Bytes()))",
+        "empty|-|-|",
+        "notes|notes.txt|text/plain|\(Hex.encode("line one\r\n--not a boundary\r\n".utf8Bytes()))",
+        "photo|été \"1\" 📷.png|image/png|\(Hex.encode(binary))",
+        "odd \"name\"\\|C:\\dir\\a;b.bin|application/octet-stream|010203",
+    ]
+    expect(lines == expected.joined(separator: "\n"), lines)
+}
+
+@test
+fn aStreamOfNoLengthIsSentInChunksAndReadBack() async throws {
+    let pipe = Pipe()
+    try await pipe.writer.write("as it comes".utf8Bytes())
+    await pipe.writer.complete()
+    var form = MultipartBody()
+    form.add(name: "log", body: HttpBody(stream: pipe.reader, contentType: "text/plain"), fileName: "log.txt")
+    let client = TestServer(echo()).client()
+    let text = try await (try await client.post("/parts", body: .multipart(form))).body.text()
+    expect(text == "-\nlog|log.txt|text/plain|\(Hex.encode("as it comes".utf8Bytes()))", text)
+}
+
+@test
+fn aFormIsBoundFromWhatTheClientPosts() async throws {
+    var form = MultipartBody()
+    form.add(name: "a", text: "1")
+    form.add(name: "b", text: "x y")
+    form.add(name: "upload", body: HttpBody(text: "hello"), fileName: "ж.txt")
+    let client = TestServer(echo()).client()
+    let text = try await (try await client.post("/form", body: .multipart(form))).body.text()
+    expect(text == "a=1\nb=x y\nupload|ж.txt|text/plain; charset=utf-8|hello", text)
+}
+
+@test
+fn aLargeFileIsSentAndReadWithoutBeingHeld() async throws {
+    // A file of 16 MiB, posted and read part by part as it comes: neither
+    // side holds it, so the process never grows by as much.
+    let temp = try Temp.directory()
+    let path = temp.path.appending("large.bin")
+    let size = 16 << 20
+    let file = try File.open(path, options: .writing)
+    var chunk = U8[>..](repeating: 0x61, count: 1 << 20)
+    for i in 0..<16 {
+        chunk[0] = U8(i)
+        try file.write(chunk)
+    }
+
+    file.close()
+    let app = WebApplication()
+    app.post("/count") { (context: RequestContext) in
+        let reader = MultipartReader(context.request.body, boundary: MultipartReader.boundary(of: context.request.headers["Content-Type"] ?? "") ?? "")
+        var counts: String[>..] = []
+        while let part = try await reader.nextPart() {
+            var count = 0
+            var most = 0
+            while true {
+                let step = try await part.read(upTo: 65536)
+                if step.isEmpty {
+                    break
+                }
+
+                count += step.count
+                most = step.count > most ? step.count : most
+            }
+
+            counts.append("\(part.fileName ?? "-") \(count) \(most <= 65536)")
+        }
+
+        return counts.joined(separator: ",")
+    }
+
+    var form = MultipartBody()
+    form.add(name: "large", body: try HttpBody.file(path.string!), fileName: "large.bin")
+    let before = MemoryStatistics.current()
+    let response = try await TestServer(app).client().post("/count", body: .multipart(form))
+    expect(try await response.body.text() == "large.bin \(size) true")
+    let after = MemoryStatistics.current()
+    if before.residentBytes > 0 {
+        expect(after.peakResidentBytes - before.residentBytes < 8 << 20, "the process grew from \(before.residentBytes) to a peak of \(after.peakResidentBytes) bytes")
+    }
+}
+
+@test
+fn aFormIsPostedOverLoopbackWithItsLengthOrInChunks() async throws {
+    let test = try await TestApplication.build(routes: echoRoutes)
+    let base = try await test.listen()
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    let connections = HttpClientHandler(options: options)
+    let client = HttpClient(connections)
+    var known = MultipartBody()
+    known.add(name: "a", text: "1")
+    known.add(name: "f", body: HttpBody(bytes: [0, 13, 10, 45, 45]), fileName: "f.bin")
+    let length = known.length!
+    let sized = try await (try await client.post(base + "/parts", body: .multipart(known))).body.text()
+    expect(sized == "\(length)\na|-|-|31\nf|f.bin|application/octet-stream|000d0a2d2d", sized)
+    let pipe = Pipe()
+    try await pipe.writer.write("piped".utf8Bytes())
+    await pipe.writer.complete()
+    var streamed = MultipartBody()
+    streamed.add(name: "p", body: HttpBody(stream: pipe.reader), fileName: "p")
+    let chunked = try await (try await client.post(base + "/parts", body: .multipart(streamed))).body.text()
+    expect(chunked == "-\np|p|application/octet-stream|7069706564", chunked)
+    connections.closeConnections()
+    test.stop()
+}

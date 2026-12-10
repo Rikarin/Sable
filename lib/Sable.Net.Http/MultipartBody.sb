@@ -1,0 +1,343 @@
+module Sable.Net.Http
+
+import Sable.Crypto
+import Sable.IO
+import Sable.Text
+
+/// A body of parts, each with its own header fields (RFC 2046 §5.1):
+/// `multipart/form-data` (RFC 7578) for a form's fields and files, as a
+/// browser posts them, or another subtype, `multipart/mixed` and the like.
+/// .NET's `MultipartFormDataContent` and `MultipartContent`.
+///
+/// `HttpBody.multipart` sends it, reading each part's body as it is sent:
+/// a part of a file or a stream is not loaded first. Its length is known
+/// when every part's is, so that a request sends it with a Content-Length
+/// rather than in chunks. Its parts' bodies are read once, as it is sent.
+///
+/// ```sable
+/// var form = MultipartBody(boundary: "b")
+/// form.add(name: "title", text: "notes")
+/// form.add(name: "upload", body: HttpBody(text: "line one"), fileName: "notes.txt")
+/// let body = HttpBody.multipart(form)
+/// assert(body.contentType == "multipart/form-data; boundary=b")
+/// let text = try! await body.text()
+/// assert(text == "--b\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nnotes\r\n--b\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"notes.txt\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nline one\r\n--b--\r\n")
+/// assert(body.length == text.utf8Count)
+/// ```
+public struct MultipartBody {
+    /// What follows `multipart/` in its media type: `form-data`, `mixed`…
+    public let subtype: String
+
+    /// The text that sets the parts apart, not in any of them.
+    public let boundary: String
+
+    /// The parts' header fields, written, and their bodies.
+    var heads: String[>..] = []
+    var bodies: HttpBody[>..] = []
+
+    /// A body of the subtype, set apart by a random boundary.
+    ///
+    /// ```sable
+    /// let mixed = MultipartBody(subtype: "mixed")
+    /// assert(mixed.boundary.utf8Count == 38 && mixed.contentType.hasPrefix("multipart/mixed; boundary=sable-"))
+    /// assert(MultipartBody().boundary != MultipartBody().boundary)
+    /// ```
+    public init(subtype: String = "form-data") {
+        self.subtype = subtype
+        self.boundary = "sable-\(Hex.encode(SecureRandom.bytes(16)))"
+    }
+
+    /// A body of the subtype set apart by the boundary given, which must
+    /// be 1 to 70 of RFC 2046's characters (letters, digits, space and
+    /// `'()+_,-./:=?`), not ending in a space.
+    ///
+    /// ```sable
+    /// let quoted = MultipartBody(boundary: "a b")
+    /// assert(quoted.contentType == "multipart/form-data; boundary=\"a b\"")
+    /// ```
+    public init(subtype: String = "form-data", boundary: String) {
+        precondition(MultipartBody.isBoundary(boundary), "'\(boundary)' is not a multipart boundary (RFC 2046 §5.1.1)")
+        self.subtype = subtype
+        self.boundary = boundary
+    }
+
+    /// Whether the text can be a boundary (RFC 2046 §5.1.1).
+    static fn isBoundary(_ text: String) -> Bool {
+        let bytes = text.utf8Bytes()
+        if bytes.isEmpty || bytes.count > 70 || bytes[bytes.count - 1] == 0x20 {
+            return false
+        }
+
+        for byte in bytes {
+            let letterOrDigit = (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+            // ' ( ) + _ , - . / : = ? and space.
+            if !letterOrDigit && !(byte >= 0x27 && byte <= 0x29) && !(byte >= 0x2B && byte <= 0x2F) && byte != 0x3A && byte != 0x3D && byte != 0x3F && byte != 0x5F && byte != 0x20 {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Its media type, which a request sends as its `Content-Type`: the
+    /// boundary quoted only where it must be.
+    public var contentType: String {
+        get {
+            for byte in boundary.utf8Bytes() {
+                // Of a boundary's characters, these are not a token's.
+                if byte == 0x20 || byte == 0x28 || byte == 0x29 || byte == 0x2C || byte == 0x2F || byte == 0x3A || byte == 0x3D || byte == 0x3F {
+                    return "multipart/\(subtype); boundary=\"\(boundary)\""
+                }
+            }
+
+            return "multipart/\(subtype); boundary=\(boundary)"
+        }
+    }
+
+    /// How many parts it has.
+    public var count: Int => bodies.count
+
+    /// How many bytes it has, delimiters and parts' fields among them; none
+    /// if a part's length is not known.
+    public var length: Int? {
+        get {
+            // Each part: CRLF (not before the first), "--", the boundary,
+            // CRLF, its fields, CRLF; then "--" boundary "--" CRLF.
+            var total = boundary.utf8Count + 6 + (bodies.isEmpty ? 0 : 2)
+            for (i, body) in bodies.enumerated() {
+                guard let known = body.length else {
+                    return none
+                }
+
+                total += (i == 0 ? 0 : 2) + 2 + boundary.utf8Count + 2 + heads[i].utf8Count + 2 + known
+            }
+
+            return total
+        }
+    }
+
+    /// A part of the body with the header fields, and a `Content-Type` of
+    /// the body's type where they have none. A CR or LF in a field's value
+    /// is written as a space.
+    ///
+    /// ```sable
+    /// var mixed = MultipartBody(subtype: "mixed", boundary: "b")
+    /// mixed.add(HttpBody(text: "{}", contentType: "application/json"), headers: HttpHeaders([HttpField("Content-ID", "<a>")]))
+    /// assert(try! await HttpBody.multipart(mixed).text() == "--b\r\nContent-ID: <a>\r\nContent-Type: application/json\r\n\r\n{}\r\n--b--\r\n")
+    /// ```
+    public mutating fn add(_ body: HttpBody, headers: HttpHeaders = HttpHeaders()) {
+        var head = ""
+        for field in headers {
+            head += "\(field.name): \(MultipartBody.oneLine(field.value))\r\n"
+        }
+
+        if !headers.contains("Content-Type") {
+            if let type = body.contentType {
+                head += "Content-Type: \(MultipartBody.oneLine(type))\r\n"
+            }
+        }
+
+        heads.append(head)
+        bodies.append(body)
+    }
+
+    /// A form's field of the text, sent as UTF-8 with no `Content-Type`
+    /// (RFC 7578 §4.4: text/plain), as a browser sends one.
+    public mutating fn add(name: String, text: String) {
+        add(HttpBody(bytes: text.utf8Bytes()), headers: HttpHeaders([HttpField("Content-Disposition", "form-data; name=\(MultipartBody.quoted(name))")]))
+    }
+
+    /// A form's field of the body — bytes, a stream, a file — and, with a
+    /// file's name, a file: of the body's `Content-Type`, else
+    /// `application/octet-stream`. A name that is not ASCII is also written
+    /// as `filename*` (RFC 8187), as .NET writes it, for a server that
+    /// reads that form alone.
+    ///
+    /// ```sable
+    /// var form = MultipartBody(boundary: "b")
+    /// form.add(name: "photo", body: HttpBody(bytes: [1, 2]), fileName: "été.png")
+    /// let text = String.fromUtf8Lossy(try! await HttpBody.multipart(form).bytes())
+    /// assert(text.contains("name=\"photo\"; filename=\"été.png\"; filename*=utf-8''%C3%A9t%C3%A9.png\r\nContent-Type: application/octet-stream\r\n"))
+    /// ```
+    public mutating fn add(name: String, body: HttpBody, fileName: String? = none) {
+        var disposition = "form-data; name=\(MultipartBody.quoted(name))"
+        if let file = fileName {
+            disposition += "; filename=\(MultipartBody.quoted(file))"
+            if MultipartBody.hasNonAscii(file) {
+                disposition += "; filename*=utf-8''\(MultipartBody.extended(file))"
+            }
+        }
+
+        var headers = HttpHeaders([HttpField("Content-Disposition", disposition)])
+        if fileName != none && body.contentType == none {
+            headers.add("Content-Type", "application/octet-stream")
+        }
+
+        add(body, headers: headers)
+    }
+
+    /// The text as a quoted string (RFC 9110 §5.6.4): '"' and '\' after a
+    /// '\', CR and LF as %0D and %0A (as a browser writes them), any other
+    /// byte as it is, UTF-8 among them (RFC 7578 §5.1.1).
+    static fn quoted(_ text: String) -> String {
+        var bytes: U8[>..] = [0x22]
+        for byte in text.utf8Bytes() {
+            if byte == 0x22 || byte == 0x5C {
+                bytes.append(0x5C)
+                bytes.append(byte)
+            } else if byte == 0x0D {
+                bytes.append(contentsOf: "%0D".utf8Bytes())
+            } else if byte == 0x0A {
+                bytes.append(contentsOf: "%0A".utf8Bytes())
+            } else {
+                bytes.append(byte)
+            }
+        }
+
+        bytes.append(0x22)
+        return String.fromUtf8Lossy(bytes)
+    }
+
+    /// The text's UTF-8, each byte not an RFC 8187 attr-char percent-encoded.
+    static fn extended(_ text: String) -> String {
+        let digits = "0123456789ABCDEF".utf8Bytes()
+        var bytes: U8[>..] = []
+        for byte in text.utf8Bytes() {
+            let letterOrDigit = (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+            // ! # $ & + - . ^ _ ` | ~
+            if letterOrDigit || byte == 0x21 || byte == 0x23 || byte == 0x24 || byte == 0x26 || byte == 0x2B || byte == 0x2D || byte == 0x2E || byte == 0x5E || byte == 0x5F || byte == 0x60 || byte == 0x7C || byte == 0x7E {
+                bytes.append(byte)
+            } else {
+                bytes.append(0x25)
+                bytes.append(digits[Int(byte >> 4)])
+                bytes.append(digits[Int(byte & 0x0F)])
+            }
+        }
+
+        return String.fromUtf8Lossy(bytes)
+    }
+
+    /// The value with each CR and LF a space, so that it stays one field.
+    static fn oneLine(_ value: String) -> String {
+        var bytes = value.utf8Bytes()
+        var changed = false
+        for i in 0..<bytes.count {
+            if bytes[i] == 0x0D || bytes[i] == 0x0A {
+                bytes[i] = 0x20
+                changed = true
+            }
+        }
+
+        return changed ? String.fromUtf8Lossy(bytes) : value
+    }
+
+    /// Whether a byte of the text's UTF-8 is not ASCII.
+    static fn hasNonAscii(_ text: String) -> Bool {
+        for byte in text.utf8Bytes() {
+            if byte >= 0x80 {
+                return true
+            }
+        }
+
+        return false
+    }
+}
+
+extension HttpBody {
+    /// A body of the multipart body's parts, of its media type and, if
+    /// every part's is known, its length. Each part's body is read as it
+    /// is sent; one that gives more or fewer bytes than its length says
+    /// fails the read with InvalidData.
+    ///
+    /// ```sable
+    /// var form = MultipartBody()
+    /// form.add(name: "q", text: "sable")
+    /// let body = HttpBody.multipart(form)
+    /// assert(body.contentType == form.contentType && body.length == form.length)
+    /// ```
+    public static fn multipart(_ multipart: MultipartBody) -> HttpBody {
+        return HttpBody(stream: MultipartStream(multipart), length: multipart.length, contentType: multipart.contentType)
+    }
+}
+
+/// A multipart body's bytes as they are read: each part's delimiter and
+/// fields, then its body's bytes as its body gives them.
+final class MultipartStream: AsyncReader {
+    /// Each part's delimiter and fields, and the closing delimiter last.
+    var heads: U8[>..][>..] = []
+    let bodies: HttpBody[>..]
+
+    /// The part being read, whether its head is, and how many bytes of the
+    /// head or the body have been.
+    var part: Int = 0
+    var inHead: Bool = true
+    var offset: Int = 0
+
+    init(_ multipart: MultipartBody) {
+        bodies = multipart.bodies
+        for i in 0..<bodies.count {
+            var head = i == 0 ? "--" : "\r\n--"
+            head += "\(multipart.boundary)\r\n\(multipart.heads[i])\r\n"
+            heads.append(head.utf8Bytes())
+        }
+
+        heads.append("\(bodies.isEmpty ? "" : "\r\n")--\(multipart.boundary)--\r\n".utf8Bytes())
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if count <= 0 {
+            return []
+        }
+
+        while part <= bodies.count {
+            if inHead {
+                let head = heads[part]
+                if offset < head.count {
+                    let end = head.count - offset < count ? head.count : offset + count
+                    let taken = head[offset..<end].toArray()
+                    offset = end
+                    return taken
+                }
+
+                if part == bodies.count {
+                    part += 1
+                    return []
+                }
+
+                inHead = false
+                offset = 0
+            }
+
+            let body = bodies[part]
+            let got = try await body.read(upTo: count)
+            if !got.isEmpty {
+                offset += got.count
+                if let known = body.length {
+                    if offset > known {
+                        throw .InvalidData(what: "part \(part + 1) of a multipart body gave more than its \(known) bytes")
+                    }
+                }
+
+                return got
+            }
+
+            if let known = body.length {
+                if offset != known {
+                    throw .InvalidData(what: "part \(part + 1) of a multipart body gave \(offset) of its \(known) bytes")
+                }
+            }
+
+            part += 1
+            inHead = true
+            offset = 0
+        }
+
+        return []
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        let got = try await read(upTo: bytes.count)
+        bytes[0..<got.count] = got
+        return got.count
+    }
+}

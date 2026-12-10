@@ -1,5 +1,8 @@
 module Sable.Net.Http
 
+import Sable.Net
+import Sable.Text
+
 /// A header field: its name, as it was written, and its value.
 @derive(Equatable, Hashable, Debug)
 public struct HttpField: Sendable {
@@ -209,5 +212,143 @@ public struct HttpHeaders: Sequence, Sendable {
     /// Every field of the other headers added after these.
     public mutating fn append(contentsOf other: HttpHeaders) {
         fields.append(contentsOf: other.fields)
+    }
+
+    /// The parameter of the name (whatever its case) of a field's value
+    /// that has them after its first ';' — a media type's `boundary` or
+    /// `charset`, a `Content-Disposition`'s `filename`: unquoted, its
+    /// quoted pairs (`\"`) undone (RFC 9110 §5.6.6). The extended form
+    /// `name*=utf-8''%E2%82%AC` (RFC 8187), UTF-8 or ISO-8859-1, is taken
+    /// before the plain one where both are there; none if neither is.
+    ///
+    /// ```sable
+    /// let disposition = "form-data; name=\"a;b\"; filename=\"x \\\"y\\\".txt\""
+    /// assert(HttpHeaders.parameter("name", in: disposition) == "a;b")
+    /// assert(HttpHeaders.parameter("FileName", in: disposition) == "x \"y\".txt")
+    /// assert(HttpHeaders.parameter("filename", in: "attachment; filename=e.txt; filename*=UTF-8''%E2%82%AC.txt") == "€.txt")
+    /// assert(HttpHeaders.parameter("boundary", in: "multipart/mixed") == none)
+    /// ```
+    public static fn parameter(_ name: String, in value: String) -> String? {
+        let bytes = value.utf8Bytes()
+        let count = bytes.count
+        var plain: String? = none
+        var i = 0
+        // Past the value before the parameters: a quoted ';' is not one.
+        var quoted = false
+        while i < count && (quoted || bytes[i] != 0x3B) {
+            if bytes[i] == 0x22 {
+                quoted = !quoted
+            } else if quoted && bytes[i] == 0x5C {
+                i += 1
+            }
+
+            i += 1
+        }
+
+        while i < count {
+            // At a ';': the parameter's name up to '=', its value after.
+            i += 1
+            while i < count && (bytes[i] == 0x20 || bytes[i] == 0x09) {
+                i += 1
+            }
+
+            let nameStart = i
+            while i < count && bytes[i] != 0x3D && bytes[i] != 0x3B {
+                i += 1
+            }
+
+            var nameEnd = i
+            while nameEnd > nameStart && (bytes[nameEnd - 1] == 0x20 || bytes[nameEnd - 1] == 0x09) {
+                nameEnd -= 1
+            }
+
+            if i >= count || bytes[i] == 0x3B {
+                continue
+            }
+
+            i += 1
+            while i < count && (bytes[i] == 0x20 || bytes[i] == 0x09) {
+                i += 1
+            }
+
+            var given: U8[>..] = []
+            if i < count && bytes[i] == 0x22 {
+                i += 1
+                while i < count && bytes[i] != 0x22 {
+                    if bytes[i] == 0x5C && i + 1 < count {
+                        i += 1
+                    }
+
+                    given.append(bytes[i])
+                    i += 1
+                }
+
+                // Past the closing quote, to the next ';'.
+                while i < count && bytes[i] != 0x3B {
+                    i += 1
+                }
+            } else {
+                let start = i
+                while i < count && bytes[i] != 0x3B {
+                    i += 1
+                }
+
+                var end = i
+                while end > start && (bytes[end - 1] == 0x20 || bytes[end - 1] == 0x09) {
+                    end -= 1
+                }
+
+                given.append(contentsOf: bytes[start..<end])
+            }
+
+            let isExtended = nameEnd > nameStart && bytes[nameEnd - 1] == 0x2A
+            if !HttpHeaders.sameName(String.fromUtf8Lossy(bytes[nameStart..<(isExtended ? nameEnd - 1 : nameEnd)]), name) {
+                continue
+            }
+
+            if isExtended {
+                if let extended = HttpHeaders.extendedValue(given) {
+                    return extended
+                }
+            } else if plain == none {
+                plain = String.fromUtf8Lossy(given)
+            }
+        }
+
+        return plain
+    }
+
+    /// An RFC 8187 value, `charset'language'percent-encoded`, decoded:
+    /// none if its charset is neither UTF-8 nor ISO-8859-1, or its bytes
+    /// are not of it.
+    static fn extendedValue(_ bytes: U8[:]) -> String? {
+        var first = -1
+        var second = -1
+        for (i, byte) in bytes.enumerated() {
+            if byte == 0x27 {
+                if first < 0 {
+                    first = i
+                } else {
+                    second = i
+                    break
+                }
+            }
+        }
+
+        if second < 0 {
+            return none
+        }
+
+        let charset = String.fromUtf8Lossy(bytes[0..<first])
+        let decoded = PercentEncoding.decodeBytes(bytes[second + 1...])
+        if HttpHeaders.sameName(charset, "utf-8") {
+            return try? String.fromUtf8(decoded)
+        }
+
+        if HttpHeaders.sameName(charset, "iso-8859-1") {
+            return String.fromLatin1(decoded)
+        }
+
+        return none
     }
 }

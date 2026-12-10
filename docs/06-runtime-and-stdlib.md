@@ -1417,7 +1417,10 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     (redacted fields), TracingHandler (traceparent),
                     HeaderPropagationHandler; FakeHttpHandler for tests
                     (below). HttpMethod HttpStatus HttpHeaders HttpBody
-                    HttpRequest HttpResponse HttpError; the codecs, for a
+                    HttpRequest HttpResponse HttpError; MultipartBody
+                    (multipart/form-data and other subtypes, each part's
+                    body read as it is sent; Sable.Web's MultipartReader
+                    reads it); the codecs, for a
                     server too: Http1 and Http1Reader (heads, chunked
                     bodies with trailers), Http2Frame Http2FrameReader
                     Http2Settings, HpackEncoder HpackDecoder (RFC 7541),

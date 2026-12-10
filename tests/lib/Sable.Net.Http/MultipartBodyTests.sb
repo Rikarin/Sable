@@ -1,0 +1,229 @@
+module MultipartBodyTests
+
+// MultipartBody and HttpBody.multipart (Sable.Net.Http), the writing of
+// multipart bodies, and HttpHeaders.parameter, which reads what they write;
+// the round trip through Sable.Web's MultipartReader is in
+// tests/lib/Sable.Web/MultipartUploadTests.sb.
+
+import Sable.IO
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Text
+
+/// A reader of so many bytes, made as they are read, that never gives more
+/// at once than the most it was asked for.
+final class Counting: AsyncReader {
+    let total: Int
+    var given: Int = 0
+
+    init(_ total: Int) {
+        self.total = total
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        let taken = total - given < count ? total - given : count
+        var bytes = U8[>..](repeating: 0x2D, count: taken)
+        if taken > 0 {
+            bytes[0] = U8(given % 251)
+        }
+
+        given += taken
+        return bytes
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        let got = try await read(upTo: bytes.count)
+        bytes[0..<got.count] = got
+        return got.count
+    }
+}
+
+@test
+fn aFormIsWrittenAsABrowserWritesIt() async throws {
+    var form = MultipartBody(boundary: "XyZ")
+    form.add(name: "title", text: "Notes ü")
+    form.add(name: "upload", body: HttpBody(text: "a\r\nb", contentType: "text/plain"), fileName: "notes.txt")
+    form.add(name: "blob", body: HttpBody(bytes: [0, 255]), fileName: "")
+    expect(form.count == 3 && form.subtype == "form-data" && form.boundary == "XyZ")
+    let body = HttpBody.multipart(form)
+    expect(body.contentType == "multipart/form-data; boundary=XyZ")
+    let bytes = try await body.bytes()
+    var expected = "--XyZ\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nNotes ü\r\n--XyZ\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"notes.txt\"\r\nContent-Type: text/plain\r\n\r\na\r\nb\r\n--XyZ\r\nContent-Disposition: form-data; name=\"blob\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n".utf8Bytes()
+    expected.append(contentsOf: [0, 255])
+    expected.append(contentsOf: "\r\n--XyZ--\r\n".utf8Bytes())
+    expect(bytes == expected)
+    expect(body.length == expected.count, "the length is known before the bytes are read")
+}
+
+@test
+fn namesAreQuotedAndANameNotAsciiIsWrittenTwice() async throws {
+    var form = MultipartBody(boundary: "b")
+    form.add(name: "a \"b\"\\c\r\nd", body: HttpBody(text: "x"), fileName: "ж \"1\".txt")
+    let text = try await HttpBody.multipart(form).text()
+    expect(text.contains("Content-Disposition: form-data; name=\"a \\\"b\\\"\\\\c%0D%0Ad\"; filename=\"ж \\\"1\\\".txt\"; filename*=utf-8''%D0%B6%20%221%22.txt\r\n"), text)
+    let disposition = "form-data; name=\"a \\\"b\\\"\\\\c\"; filename=\"ж \\\"1\\\".txt\"; filename*=utf-8''%D0%B6%20%221%22.txt"
+    expect(HttpHeaders.parameter("name", in: disposition) == "a \"b\"\\c")
+    expect(HttpHeaders.parameter("filename", in: disposition) == "ж \"1\".txt")
+}
+
+@test
+fn aPartsFieldsAreItsOwnOnOneLine() async throws {
+    var mixed = MultipartBody(subtype: "mixed", boundary: "b")
+    mixed.add(HttpBody(text: "one", contentType: "text/x-a\r\nInjected: 1"), headers: HttpHeaders([HttpField("Content-ID", "<1>\r\nInjected: 2")]))
+    mixed.add(HttpBody(text: "two", contentType: "text/x-b"), headers: HttpHeaders([HttpField("Content-Type", "text/x-c")]))
+    mixed.add(.empty)
+    let text = try await HttpBody.multipart(mixed).text()
+    expect(text == "--b\r\nContent-ID: <1>  Injected: 2\r\nContent-Type: text/x-a  Injected: 1\r\n\r\none\r\n--b\r\nContent-Type: text/x-c\r\n\r\ntwo\r\n--b\r\n\r\n\r\n--b--\r\n", text)
+    expect(mixed.contentType == "multipart/mixed; boundary=b")
+}
+
+@test
+fn aBodyOfNoPartsIsTheClosingDelimiter() async throws {
+    let body = HttpBody.multipart(MultipartBody(subtype: "mixed", boundary: "b"))
+    expect(body.length == 7 && try await body.text() == "--b--\r\n")
+}
+
+@test(arguments: ["a b", "x(1)", "a,b", "a/b", "a:b", "a=b", "a?b"])
+fn aBoundaryNotATokenIsQuoted(_ boundary: String) {
+    expect(MultipartBody(boundary: boundary).contentType == "multipart/form-data; boundary=\"\(boundary)\"")
+}
+
+@test
+fn aRandomBoundaryIsATokenOfItsOwn() {
+    let one = MultipartBody()
+    let other = MultipartBody()
+    expect(one.boundary != other.boundary && one.boundary.hasPrefix("sable-") && one.boundary.utf8Count == 38)
+    expect(one.contentType == "multipart/form-data; boundary=\(one.boundary)")
+}
+
+@test(traps: "'' is not a multipart boundary")
+fn anEmptyBoundaryIsRefused() {
+    _ = MultipartBody(boundary: "")
+}
+
+@test(traps: "'a ' is not a multipart boundary")
+fn aBoundaryEndingInASpaceIsRefused() {
+    _ = MultipartBody(boundary: "a ")
+}
+
+@test(traps: "is not a multipart boundary")
+fn aBoundaryOfAQuoteIsRefused() {
+    _ = MultipartBody(boundary: "a\"b")
+}
+
+@test(traps: "is not a multipart boundary")
+fn aBoundaryOf71CharactersIsRefused() {
+    _ = MultipartBody(boundary: "a".repeated(71))
+}
+
+@test
+fn aBoundaryOf70CharactersIsTheLongest() {
+    let longest = "a".repeated(70)
+    expect(MultipartBody(boundary: longest).boundary == longest)
+    expect(MultipartBody(boundary: "Az09'()+_,-./:=? z").boundary.utf8Count == 18)
+}
+
+@test
+fn aPartOfUnknownLengthLeavesTheBodysUnknown() async throws {
+    let pipe = Pipe()
+    try await pipe.writer.write("streamed".utf8Bytes())
+    await pipe.writer.complete()
+    var form = MultipartBody(boundary: "b")
+    form.add(name: "a", text: "1")
+    form.add(name: "s", body: HttpBody(stream: pipe.reader), fileName: "s.bin")
+    expect(form.length == none)
+    let body = HttpBody.multipart(form)
+    expect(body.length == none && !body.isReplayable)
+    expect(try await body.text() == "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b\r\nContent-Disposition: form-data; name=\"s\"; filename=\"s.bin\"\r\nContent-Type: application/octet-stream\r\n\r\nstreamed\r\n--b--\r\n")
+}
+
+@test
+fn aPartIsReadInPiecesAsLargeAsAsked() async throws {
+    var form = MultipartBody(boundary: "b")
+    form.add(name: "f", body: HttpBody(stream: Counting(10), length: 10), fileName: "f")
+    let body = HttpBody.multipart(form)
+    var all: U8[>..] = []
+    var buffer = U8[>..](repeating: 0, count: 3)
+    while true {
+        let got = try await body.read(into: &buffer[0..<buffer.count])
+        if got == 0 {
+            break
+        }
+
+        expect(got <= 3)
+        all.append(contentsOf: buffer[0..<got])
+    }
+
+    expect(all.count == body.length!)
+    expect(try await body.read(upTo: 0) == [])
+}
+
+@test(arguments: [5, 15])
+fn aPartThatGivesOtherThanItsLengthFails(_ given: Int) async {
+    var form = MultipartBody(boundary: "b")
+    form.add(name: "f", body: HttpBody(stream: Counting(given), length: 10), fileName: "f")
+    let body = HttpBody.multipart(form)
+    await expectThrows {
+        _ = try await body.bytes()
+    }
+}
+
+@test
+fn aFilesPartIsReadFromTheFileAsItIsSent() async throws {
+    let temp = try Temp.directory()
+    let path = temp.path.appending("part.txt")
+    try File.write(path, "from the file")
+    var form = MultipartBody(boundary: "b")
+    form.add(name: "doc", body: try HttpBody.file(path.string!, contentType: "text/plain"), fileName: "part.txt")
+    let body = HttpBody.multipart(form)
+    let text = try await body.text()
+    expect(text.contains("Content-Type: text/plain\r\n\r\nfrom the file\r\n--b--\r\n") && body.length == text.utf8Count)
+}
+
+@test
+fn aLargePartIsNotHeldAsItIsSent() async throws {
+    // 64 MiB from a reader that makes them as they are read: what the body
+    // takes from it and has not given on is never more than one read's.
+    let source = Counting(64 << 20)
+    var form = MultipartBody(boundary: "b")
+    form.add(name: "big", body: HttpBody(stream: source, length: 64 << 20), fileName: "big.bin")
+    let body = HttpBody.multipart(form)
+    let before = MemoryStatistics.current()
+    var sent = 0
+    var ahead = 0
+    while true {
+        let step = try await body.read(upTo: 65536)
+        if step.isEmpty {
+            break
+        }
+
+        sent += step.count
+        ahead = source.given - sent > ahead ? source.given - sent : ahead
+    }
+
+    expect(sent == body.length!)
+    expect(ahead <= 65536, "\(ahead) bytes taken ahead of what was sent")
+    let after = MemoryStatistics.current()
+    if before.residentBytes > 0 {
+        expect(after.peakResidentBytes - before.residentBytes < 32 << 20, "the process grew from \(before.residentBytes) to a peak of \(after.peakResidentBytes) bytes")
+    }
+}
+
+@test(arguments: [
+    ("text/plain; charset=utf-8", "charset", "utf-8"),
+    ("text/plain; CHARSET = \"utf-8\" ", "charset", "utf-8"),
+    ("multipart/form-data; boundary=\"a;b\"; x=1", "boundary", "a;b"),
+    ("form-data; name=\"x\"; filename", "filename", none),
+    ("form-data; name=\"x\"", "filename", none),
+    ("form-data; filename*=iso-8859-1'en'%E9t%E9.txt", "filename", "été.txt"),
+    ("form-data; filename=\"plain\"; filename*=koi8-r''%C1", "filename", "plain"),
+    ("form-data; filename=\"plain\"; filename*=utf-8''%FF", "filename", "plain"),
+    ("form-data; filename=\"plain\"; filename*=no-quotes", "filename", "plain"),
+    ("form-data; filename=\"first\"; filename=\"second\"", "filename", "first"),
+    ("\"quoted; value\"; a=1", "a", "1"),
+    ("v; ; =x; a", "a", none),
+    ("v; name=\"unclosed", "name", "unclosed"),
+])
+fn parametersAreReadAsRfc9110AndRfc8187WriteThem(_ value: String, _ name: String, _ expected: String?) {
+    expect(HttpHeaders.parameter(name, in: value) == expected, "\(name) of \(value)")
+}

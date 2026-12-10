@@ -215,8 +215,8 @@ Copy Roslyn's **red/green tree** design exactly:
       PubGrub, every answer checked against every requirement and every
       failure without pre-releases against trying every assignment, plus
       the version parsers and the set algebra. Beside them,
-      `tools/fuzz/coverage.sh` fuzzes guided by code coverage: SharpFuzz
-      instruments the Sable assemblies, and libFuzzer (on Linux, through
+      `tools/fuzz/coverage.sh` fuzzed guided by code coverage: SharpFuzz
+      instrumented the Sable assemblies, and libFuzzer (on Linux, through
       libfuzzer-dotnet; on macOS, the fuzzer's own in-process loop) drives
       the parser (round trips, spans that tile, incremental reparse equal to
       a full one), the language server's documents (edits by line and
@@ -225,7 +225,10 @@ Copy Roslyn's **red/green tree** design exactly:
       the passes), the resolver, the package files and library interfaces,
       from the repository's sources and a dictionary from
       the lexer's tables, nightly for an hour a target with the corpus kept from
-      night to night. No fuzzer has yet run for 24 hours on end. Found and
+      night to night. Those were the C# compiler's and went with it; they
+      are now the compiler's `@fuzz` targets (`compiler/fuzz`, #692), which
+      the nightly workflow runs under `sable fuzz` with libFuzzer, ten
+      minutes a target, the corpus kept. No fuzzer has yet run for 24 hours on end. Found and
       fixed so far: an extension nested in an extension threw while
       attaching; a self-dependency hung the resolver and crashed its
       explanation; a `-` in a requirement's build metadata threw; ranges

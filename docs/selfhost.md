@@ -1339,8 +1339,8 @@ The last C# release is 0.9.3. Then:
      lowering refuses, in tests/corpus and examples): dropped;
      `tests/compiler/sil/corpus-lowering.sb` lowers them.
    - [x] `tools/fuzz/Sable.Fuzz`, `tools/fuzz/coverage.sh` (SharpFuzz and
-     libFuzzer on the C# assemblies) and `tools/fuzz/overnight.sh` (the
-     C# fuzz tests): dropped until the compiler's fuzzers are `@fuzz`
+     libFuzzer on the C# assemblies), `tools/fuzz/overnight.sh` (the
+     C# fuzz tests) and `tools/fuzz/common.sh` (what the two shared): dropped until the compiler's fuzzers are `@fuzz`
      targets (below); `tools/fuzz/run.sh` (the runtime's `fromBytes` under
      sanitizers, built by `sable`) stays.
    - [x] `tools/ci/codegen-shard.sh`, `codegen-weights.txt` and

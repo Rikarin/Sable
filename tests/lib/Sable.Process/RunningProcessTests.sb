@@ -172,6 +172,65 @@ fn aWaitCancelledThrows() async throws {
     await ended(child)
 }
 
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn twoProcessesAreNotTheSame() async throws {
+    let child = try reading()
+    let me = require(try Process.find(id: Process.id()))
+    let found = try await started(child)
+    expect(found != me)
+    expect(found == found)
+    await ended(child)
+}
+
+/// This program's identifier, said to have started at another time: as a
+/// process that has ended would be, whose identifier is another's since.
+fn another() throws -> RunningProcess {
+    let me = require(try Process.find(id: Process.id()))
+    return RunningProcess {
+        id: me.id,
+        parentId: me.parentId,
+        name: me.name,
+        executablePath: me.executablePath,
+        arguments: me.arguments,
+        startTime: UtcDateTime { secondsSinceEpoch: 86_400, nanosecond: 0 },
+        user: me.user,
+        processorTime: none,
+        residentBytes: none,
+        privateBytes: none,
+        threadCount: none,
+        priority: none
+    }
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn anotherWithItsIdentifierIsNotIt() async throws {
+    let gone = try another()
+    expect(gone != require(try Process.find(id: Process.id())))
+    expect(try gone.refreshed() == none)
+    expect(gone.hasExited())
+    // This program is not signalled for it, nor waited for.
+    expect(!(try gone.kill()))
+    try await gone.wait()
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn aWaitAsksAgainLessOften() async throws {
+    // Ended after the wait has asked several times, its pause grown to the
+    // most (50 ms) by then: what is tested is that it still sees the end.
+    let child = try reading()
+    let found = try await started(child)
+    let closing = Task.spawn { () async -> Bool in
+        try? await Task.sleep(for: Duration.milliseconds(300))
+        child.stdin!.close()
+        return true
+    }
+
+    try await found.wait()
+    expect(await closing.value)
+    expect(found.hasExited())
+    _ = try await child.wait()
+}
+
 #if os(windows)
 
 @test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
@@ -191,6 +250,40 @@ fn aSignalIsSent() async throws {
     let found = require(try Process.find(id: child.id))
     expect(try found.signal(.Terminate))
     expect(try await child.wait() == ExitStatus(signal: .Terminate))
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn aSignalThatIsNotTheSystemsIsUnsupported() async throws {
+    let child = try reading()
+    let found = try await started(child)
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try found.signal(Signal.of(number: 999)) }
+    await ended(child)
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn aListLongerThanItsFirstRoomIsAllThere() async throws {
+    // Children whose arguments are more than the 64 KiB the list is first
+    // given room for, so that it is asked again with more.
+    let long = "x".repeated(4096)
+    var children: Child[>..] = []
+    for _ in 0..<24 {
+        children.append(try Command("sh").arguments(["-c", "read line", "sable-list", long]).stdin(.Piped).stdout(.Null).spawn())
+    }
+
+    for child in children {
+        var tries = 0
+        while tries < 400 && (try Process.find(id: child.id)?.arguments ?? []).count < 4 {
+            try await Task.sleep(for: Duration.milliseconds(5))
+            tries += 1
+        }
+    }
+
+    let all = try Process.list()
+    for child in children {
+        let found = require(all.first { $0.id == child.id })
+        expect(require(found.arguments).last == long)
+        await ended(child)
+    }
 }
 
 @test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))

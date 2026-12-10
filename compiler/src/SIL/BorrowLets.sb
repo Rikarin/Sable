@@ -438,6 +438,25 @@ public final class BorrowLets: SilPass {
             end = end.max(other: last)
         }
 
+        // A field with references borrowed in the stretch is read in place
+        // for as long as it is borrowed: the stretch lasts that long.
+        var grown = true
+        while grown {
+            grown = false
+            for load in early {
+                if load is LoadBorrowInst && BorrowLets.copiedOut(load) && SilEdit.same(load.block, block) {
+                    let k = SilEdit.indexOf(block.instructions, load)
+                    let last = BorrowLets.lastRead(load, block, uses)
+                    if k > at && k <= end && last > end {
+                        end = last
+                        grown = true
+                    } else if k > at && k <= end && last < 0 {
+                        return false
+                    }
+                }
+            }
+        }
+
         // A load of bits is of the element as it is in the stretch, or
         // after it: an inline array's borrowed in it is read whole there.
         var hoisted: SilInstruction[>..] = []
@@ -447,6 +466,11 @@ public final class BorrowLets: SilPass {
                 if let borrow = load as? LoadBorrowInst, uses.of(borrow).contains(where: { u in SilEdit.indexOf(block.instructions, u) > end }) {
                     return false
                 }
+            } else if BorrowLets.copiedOut(load) && !BorrowLets.destroyedOnEveryPath(ended, block, function) {
+                // A field with references, copied at the end of the stretch,
+                // is let go of where the binding is, so a deinit it runs
+                // runs then: on every path, at its destroys.
+                return false
             } else {
                 hoisted.append(load)
             }
@@ -503,7 +527,36 @@ public final class BorrowLets: SilPass {
                 value = part
             }
 
-            if let borrow = load as? LoadBorrowInst {
+            if BorrowLets.copiedOut(load) {
+                // A field with references, retained before the call that
+                // may let the element go: its value as bound outlives it,
+                // and is let go of where the binding is, read or not.
+                let copy = SilEdit.placed(CopyValueInst(value), block, load.location)
+                block.instructions.insert(copy, at: place)
+                place += 1
+                if load is LoadBorrowInst {
+                    for end in uses.of(load) {
+                        if end is EndBorrowInst {
+                            SilEdit.remove(end.block!, end)
+                        }
+                    }
+
+                    Uses.replace(function, load, copy)
+                } else {
+                    let loadBlock = load.block!
+                    let again = SilEdit.placed(CopyValueInst(copy), loadBlock, load.location)
+                    loadBlock.instructions.insert(again, at: SilEdit.indexOf(loadBlock.instructions, load))
+                    Uses.replace(function, load, again)
+                }
+
+                for destroy in ended {
+                    if destroy is DestroyAddrInst {
+                        let destroyBlock = destroy.block!
+                        destroyBlock.instructions.insert(SilEdit.placed(DestroyValueInst(copy), destroyBlock, destroy.location),
+                            at: SilEdit.indexOf(destroyBlock.instructions, destroy))
+                    }
+                }
+            } else if let borrow = load as? LoadBorrowInst {
                 // Each element read, of the inline array read whole.
                 for user in uses.of(borrow) {
                     SilEdit.remove(user.block!, user)
@@ -562,6 +615,8 @@ public final class BorrowLets: SilPass {
                     found.append(load)
                 } else if let borrow = user as? LoadBorrowInst, BorrowLets.elementsKnown(borrow, uses) {
                     found.append(borrow)
+                } else if BorrowLets.copiedOut(user) {
+                    found.append(user)
                 } else if user is StructElementAddrInst || user is TupleElementAddrInst {
                     if !walk(user) {
                         return false
@@ -580,6 +635,68 @@ public final class BorrowLets: SilPass {
 
         loads.append(contentsOf: found)
         return true
+    }
+
+    /// True when a slot's value, stored in 'from', is destroyed wherever
+    /// the slot ends: each path from the store to a 'dealloc_stack' of it
+    /// goes through a 'destroy_addr'.
+    static fn destroyedOnEveryPath(_ ended: SilInstruction[>..], _ from: SilBlock, _ function: SilFunction) -> Bool {
+        let predecessors = CanonicalLoops.predecessors(function)
+        var seen = Set<SilBlock>()
+        fn destroys(_ block: SilBlock, _ before: Int) -> Bool {
+            return ended.contains(where: { d in d is DestroyAddrInst && SilEdit.same(d.block, block) && SilEdit.indexOf(block.instructions, d) < before })
+        }
+
+        fn covered(_ block: SilBlock) -> Bool {
+            if destroys(block, block.instructions.count) {
+                return true
+            }
+
+            if block === from || seen.contains(block) {
+                // Back at the store with none on the way; or round a loop,
+                // whose way in is asked about on its own.
+                return !(block === from)
+            }
+
+            seen.insert(block)
+            let before = predecessors[block] ?? []
+            return !before.isEmpty && before.allSatisfy({ p in covered(p) })
+        }
+
+        return ended.allSatisfy({ end in
+            if !(end is DeallocStackInst) {
+                return true
+            }
+
+            let endBlock = end.block!
+            if destroys(endBlock, SilEdit.indexOf(endBlock.instructions, end)) {
+                return true
+            }
+
+            if endBlock === from {
+                return false
+            }
+
+            seen.insert(endBlock)
+            let before = predecessors[endBlock] ?? []
+            return !before.isEmpty && before.allSatisfy({ p in covered(p) })
+        })
+    }
+
+    /// True when a read of a part of a slot is of a field with references
+    /// held in registers — 'style.name', 'style.list' — copied ('load
+    /// [copy]') or borrowed: read after a call that may let the element
+    /// go, it is a copy of the field alone, retained before the call.
+    static fn copiedOut(_ read: SilInstruction) -> Bool {
+        if let load = read as? LoadInst {
+            return load.kind == .Copy && !SilType.isInMemory(load.type)
+        }
+
+        if let borrow = read as? LoadBorrowInst {
+            return !borrow.type.isTrivial && !SilType.isInMemory(borrow.type) && !(borrow.type is FixedArrayType)
+        }
+
+        return false
     }
 
     /// True when a borrow of an inline array is read only an element of

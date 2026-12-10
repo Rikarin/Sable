@@ -367,7 +367,9 @@ fn main() {
 }
 //=== an-element-is-borrowed-across-a-call-that-cannot-write-its-array-and-copied-cheaply-where-one-can
 // The copy in 'restyled' asks first whether there is anything to count.
-// 'style' in 'measured' held unmanaged, no "array_get"; 'restyled' copies.
+// 'style' in 'measured' held unmanaged, no "array_get"; 'restyled' copies
+// the fields of 'style' it reads after the call, not 'style' whole (#788),
+// and 'flat', read only after, whole.
 module Test
 final class Tag {
     let n: Int
@@ -825,6 +827,97 @@ fn main() {
     print(p.wholeAfter(5))
     print(p.writes(0))
     print("\(t.styles[1].b) \(t.styles[5].a) \(t.styles[0].b) \(t.heavies[4].list.count)")
+    current = none
+}
+//=== an-element-with-references-lent-out-of-line-across-a-call-that-may-write-its-array-keeps-only-the-fields-read-after
+// 'let h = tree.heavies[i]' of a struct with references beside its bits,
+// lent to a function out of line, then a callback that writes the
+// element, then fields with references read (#788). The element is lent
+// where the array holds it; each field read after the callback is copied
+// before it ('copy_value' of a 'struct_extract'), so it is as it was
+// bound, and let go of where the binding would have been. The rest of the
+// element is neither copied nor retained: the callback's write lets its
+// Tag go at once ('gone 1' before the sum). 'late' reads a field with
+// references in a branch only: its copy is made before the callback too.
+module Test
+final class Tag {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("gone \(n)") }
+}
+
+struct Heavy {
+    var a: F32 = 0
+    var b: F32 = 0
+    var edges: F32[8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    var list: Int[>..] = []
+    var name: String = ""
+    var tag: Tag? = none
+}
+
+final class Tree {
+    var heavies: Heavy[>..] = []
+    var measure: (Int) -> F32 = { _ in 0 }
+}
+
+var current: Tree? = none
+
+@inline(never)
+fn readHeavy(_ heavy: Heavy) -> F32 { return heavy.a + F32(heavy.list.count) + heavy.edges[2] }
+
+struct Pass {
+    let tree: Tree
+
+    @inline(never)
+    fn listAfter(_ i: Int) -> Int {
+        let h = tree.heavies[i]
+        let a = readHeavy(h)
+        let m = tree.measure(i)
+        return Int(a + m + h.b) + h.list.count + h.list[1]
+    }
+
+    @inline(never)
+    fn tagAfter(_ i: Int) -> String {
+        let h = tree.heavies[i]
+        let a = readHeavy(h)
+        let m = tree.measure(i)
+        return "\(a + m) \(h.name) \(h.tag?.n ?? -1)"
+    }
+
+    @inline(never)
+    fn late(_ i: Int, _ named: Bool) -> String {
+        let h = tree.heavies[i]
+        let a = readHeavy(h)
+        let m = tree.measure(i)
+        if named {
+            return "\(a + m) \(h.name)"
+        }
+
+        return "\(a + m) \(h.b)"
+    }
+}
+
+@main
+fn main() {
+    let t = Tree()
+    current = t
+    for i in 0..<6 {
+        var heavy = Heavy(a: F32(i), b: F32(i * 10), list: [i, i * 3], name: "h\(i)", tag: Tag(i))
+        heavy.edges[2] = F32(i + 1)
+        t.heavies.append(heavy)
+    }
+
+    // The callback writes the element bound with a new one.
+    t.measure = { i in
+        current!.heavies[i] = Heavy(a: 1000, b: 2000, list: [1, 2, 3], name: "new", tag: Tag(100 + i))
+        return 0.5
+    }
+    let p = Pass(tree: t)
+    print(p.listAfter(1))
+    print(p.tagAfter(2))
+    print(p.late(3, true))
+    print(p.late(4, false))
+    print("\(t.heavies[1].list.count) \(t.heavies[2].name) \(t.heavies[3].tag?.n ?? -1)")
     current = none
 }
 //=== an-element-copied-over-a-value-of-any-layout-is-copied-once-and-what-it-held-let-go-of-after
@@ -2068,6 +2161,19 @@ fn main() {
 //@ source: a-plain-element-lent-out-of-line-across-a-call-that-may-write-its-array-is-read-where-the-array-holds-it
 //@ run: dump ir -O --function Test.Pass.wholeAfter --function Test.Pass.writes
 //@ view: grep -c llvm\.mem(move|cpy)\.p0
+//=== an-element-with-references-lent-out-of-line-across-a-call-that-may-write-its-array-keeps-only-the-fields-read-after-in-optimised-sil
+//@ source: an-element-with-references-lent-out-of-line-across-a-call-that-may-write-its-array-keeps-only-the-fields-read-after
+//@ run: dump sil -O --function Test.Pass.listAfter --function Test.Pass.tagAfter --function Test.Pass.late
+//@ view: grep ^sil @|alloc_stack \$Test\.Heavy|"array_get_borrowed"|"array_get"\(%\d+, %1\)|copy_value|destroy_addr|struct_extract %\d+, #(?:b|list|name|tag)
+//=== an-element-with-references-lent-out-of-line-across-a-call-that-may-write-its-array-keeps-only-the-fields-read-after-in-optimised-ir
+//@ source: an-element-with-references-lent-out-of-line-across-a-call-that-may-write-its-array-keeps-only-the-fields-read-after
+//@ run: dump ir -O --after-llvm --function Test.Pass.listAfter --function Test.Pass.tagAfter
+//@ view: grep -c llvm\.mem(move|cpy)\.p0
+//=== an-element-with-references-lent-out-of-line-across-a-call-that-may-write-its-array-keeps-only-the-fields-read-after-counted
+//@ source: an-element-with-references-lent-out-of-line-across-a-call-that-may-write-its-array-keeps-only-the-fields-read-after
+//@ run: run -O
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
 //=== a-closure-made-in-the-frame-retains-nothing-it-captures-in-optimised-sil-contexts
 //@ source: a-closure-made-in-the-frame-retains-nothing-it-captures
 //@ run: dump sil -O

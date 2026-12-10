@@ -1027,18 +1027,83 @@ final class UnusedResultLint: Lint {
             return false
         }
 
-        let declarations = call.function.declarations
+        return !UnusedResultLint.isDiscardable(call.function)
+    }
+
+    /// Whether the function says its result may be dropped: '@discardable'.
+    static fn isDiscardable(_ function: FunctionSymbol) -> Bool {
+        let declarations = function.declarations
         if declarations.isEmpty {
-            return true
+            return false
         }
 
         for attribute in Compilation.attributesOf(declarations[0]) {
             if Compilation.attributeName(attribute) == "discardable" {
-                return false
+                return true
             }
         }
 
-        return true
+        return false
+    }
+}
+
+/// 'needless_discard': '_ = f()' where 'f' is '@discardable', whose result
+/// may be left unused without it.
+final class NeedlessDiscardLint: Lint {
+    init() { }
+
+    public override var name: String => "needless_discard"
+    public override var code: ErrorCode => .LNT_NeedlessDiscard
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "'_ = f()' where 'f' is '@discardable'; write 'f()'"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            NeedlessDiscardLint.walk(context, body.body)
+        }
+    }
+
+    static fn walk(_ context: LintContext, _ node: BoundNode) {
+        if let statement = node as? BoundExpressionStatement, let discard = statement.expression as? BoundDiscard,
+            let assignment = AssignmentExpressionSyntax.cast(discard.syntax), let call = NeedlessDiscardLint.call(discard.value),
+            call.function.functionKind == .Ordinary && UnusedResultLint.isDiscardable(call.function) && !NeedlessDiscardLint.isClosureValue(statement.syntax) {
+            let name = call.function.name
+            context.report(discard.syntax, "'\(name)' is '@discardable': its result needs no '_ ='",
+                LintContext.fix("Remove '_ ='", [TextChange(TextSpan(from: assignment.left.node.span.start, to: assignment.right.node.span.start), "")]))
+        }
+
+        for child in node.children {
+            NeedlessDiscardLint.walk(context, child)
+        }
+    }
+
+    /// The call a dropped value is the result of, through 'try', 'try?',
+    /// 'try!', 'await' and an optional chain; none for anything else.
+    static fn call(_ value: BoundExpression) -> BoundCall? {
+        var at = value
+        while true {
+            if let attempt = at as? BoundTry, attempt.fallback == none {
+                at = attempt.expression
+            } else if let awaited = at as? BoundUnaryOperator, awaited.operatorKind == .Await {
+                at = awaited.operand
+            } else if let wrap = at as? BoundConversion, wrap.conversionKind == .OptionalWrap, wrap.operand is BoundCall, wrap.syntax == wrap.operand.syntax {
+                at = wrap.operand
+            } else {
+                break
+            }
+        }
+
+        return at as? BoundCall
+    }
+
+    /// Whether the statement is the whole body of a brace closure, '{ _ =
+    /// f() }', where '_ =' keeps the closure from giving 'f''s result.
+    static fn isClosureValue(_ statement: SyntaxNode) -> Bool {
+        guard let parent = Compilation.syntaxParent(statement), let brace = BraceClosureExpressionSyntax.cast(parent) else {
+            return false
+        }
+
+        return brace.statements.count == 1
     }
 }
 

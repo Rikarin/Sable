@@ -3273,7 +3273,8 @@ loaded in any test.
   already the compiler's S3201). Then `copy_and_write_back` (S3310,
   #746: a dictionary's value copied into a `var`, changed and set back
   under the same key, which copies its buffer; the subscript's `modify`
-  changes it in place). Deprecated use, unknown and misplaced
+  changes it in place), and `needless_discard` (S3311, #790: `_ = f()`
+  where `f` is `@discardable`, its fix removing `_ =`). Deprecated use, unknown and misplaced
   attributes are the compiler's (S3095, S3092, S3093), and a `catch` whose
   `do` throws nothing has its body reported unreachable (S6005). A lint's
   report can carry a fix (`Diagnostic.Fixes`, text edits): prefixing `_`,

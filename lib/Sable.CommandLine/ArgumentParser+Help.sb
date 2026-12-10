@@ -1,5 +1,7 @@
 module Sable.CommandLine
 
+import Sable.IO
+
 extension ArgumentParser {
     /// The usage line: the command, `[options]`, its required
     /// options, then its arguments or `<command>`. A value written `...`
@@ -19,7 +21,11 @@ extension ArgumentParser {
 
     /// The help `--help` gives: what the command does, its usage, then its
     /// subcommands, arguments and options, each with its help, the
-    /// options' defaults, environment variables and choices.
+    /// options' defaults, environment variables, choices and aliases; what
+    /// is hidden is left out. Styled for a stream that shows `support`, as
+    /// clap's: the headings bold and underlined, the names of commands and
+    /// options bold. `parseOrExit` and `run` give `--help` so, as their
+    /// standard output shows.
     ///
     /// ```sable
     /// let parser = ArgumentParser("ssg", about: "Builds a static site.").version("1.0").option("output", short: 'o', help: "Where to write", defaultValue: "out").argument("site", help: "The site")
@@ -37,14 +43,20 @@ extension ArgumentParser {
     ///           --version          Show the version
     ///
     ///     """)
+    ///
+    /// let styled = parser.help(for: .Basic)
+    /// assert(styled.contains("\u{1B}[1;4mUsage:\u{1B}[0m \u{1B}[1mssg\u{1B}[0m [options] <site>"))
+    /// assert(styled.contains("  \u{1B}[1m-o, --output\u{1B}[0m <output>  Where to write"))
     /// ```
-    public fn help() -> String {
-        return help(path: [name])
+    public fn help(for support: ColorSupport = .None) -> String {
+        return help(path: [name], colors: support)
     }
 
-    fn usage(path: String[>..]) -> String {
+    fn usage(path: String[>..], colors: ColorSupport = .None) -> String {
         // There is always --help.
-        var parts: String[>..] = ["Usage:", path.joined(separator: " "), "[options]"]
+        let heading = Style().bold().underlined()
+        let literal = Style().bold()
+        var parts: String[>..] = [heading.apply(to: "Usage:", for: colors), literal.apply(to: path.joined(separator: " "), for: colors), "[options]"]
         for option in options {
             if option.isRequired {
                 parts.append("--\(option.name) " + option.shownValue)
@@ -67,14 +79,23 @@ extension ArgumentParser {
         return parts.joined(separator: " ")
     }
 
-    fn help(path: String[>..]) -> String {
+    fn help(path: String[>..], colors: ColorSupport) -> String {
         if let written = writtenHelp {
             return written
         }
 
-        var rows: (String, String)[>..][>..] = [[], [], []]
+        // Each row: its name, bold, and what follows the name, plain; then
+        // its help.
+        var rows: (String, String, String)[>..][>..] = [[], [], []]
         for command in commands {
-            rows[0].append((command.name, command.about))
+            if !command.isHiddenCommand {
+                var text = command.about
+                if !command.aliasNames.isEmpty {
+                    text = ArgumentParser.joined(text, "[aliases: \(command.aliasNames.joined(separator: ", "))]")
+                }
+
+                rows[0].append((command.name, "", text))
+            }
         }
 
         for positional in positionals {
@@ -83,16 +104,21 @@ extension ArgumentParser {
                 text = ArgumentParser.joined(text, "[default: \(fallback)]")
             }
 
-            rows[1].append(("<\(positional.name)>", text))
+            rows[1].append(("<\(positional.name)>", "", text))
         }
 
         for option in options {
+            if option.isHidden {
+                continue
+            }
+
             let short = option.short == none ? "    " : "-\(option.short!), "
-            var written = "\(short)--\(option.name)"
+            let written = "\(short)--\(option.name)"
+            var value = ""
             if option.implicitValue != none {
-                written += option.takesFollowingValue ? " [<\(option.valueName)>]" : "[=<\(option.valueName)>]"
+                value = option.takesFollowingValue ? " [<\(option.valueName)>]" : "[=<\(option.valueName)>]"
             } else if !option.isFlag {
-                written += " " + option.shownValue
+                value = " " + option.shownValue
             }
 
             var text = option.help
@@ -108,41 +134,50 @@ extension ArgumentParser {
                 text = ArgumentParser.joined(text, "[env: \(variable)]")
             }
 
-            rows[2].append((written, text))
+            if !option.aliases.isEmpty {
+                text = ArgumentParser.joined(text, "[aliases: \(option.aliases.map({ "--" + $0 }).joined(separator: ", "))]")
+            }
+
+            rows[2].append((written, value, text))
         }
 
-        rows[2].append(("-h, --help", "Show this help"))
+        rows[2].append(("-h, --help", "", "Show this help"))
         if versionText != none && path.count == 1 {
-            rows[2].append((versionShort == none ? "    --version" : "-\(versionShort!), --version", "Show the version"))
+            rows[2].append((versionShort == none ? "    --version" : "-\(versionShort!), --version", "", "Show the version"))
         }
 
         var width = 0
         for section in rows {
-            for (left, _) in section {
-                if left.count > width {
-                    width = left.count
+            for (name, after, _) in section {
+                if name.count + after.count > width {
+                    width = name.count + after.count
                 }
             }
         }
 
+        let heading = Style().bold().underlined()
+        let literal = Style().bold()
         var text = about.isEmpty ? "" : about + "\n\n"
-        text += usage(path: path) + "\n"
+        text += usage(path: path, colors: colors) + "\n"
         let titles = ["Commands:", "Arguments:", "Options:"]
         for (k, section) in rows.enumerated() {
             if section.isEmpty {
                 continue
             }
 
-            text += "\n" + titles[k] + "\n"
-            for (left, right) in section {
-                text += right.isEmpty ? "  \(left)\n" : "  " + left.paddedEnd(toWidth: width) + "  " + right + "\n"
+            text += "\n" + heading.apply(to: titles[k], for: colors) + "\n"
+            for (name, after, right) in section {
+                // The name's spaces before it are not bold.
+                let trimmed = name.trimmedStart()
+                let left = " ".repeated(name.count - trimmed.count) + literal.apply(to: trimmed, for: colors) + after
+                text += right.isEmpty ? "  \(left)\n" : "  " + left + " ".repeated(width - name.count - after.count) + "  " + right + "\n"
             }
         }
 
         return text
     }
 
-    /// Every switch the command takes, as it is written, for a shell's
+    /// Every switch the command takes and shows, as it is written, for a shell's
     /// completions: each option's and flag's long name and short name, an
     /// option with an implicit value and choices with each choice joined to
     /// it (`-O2`), then `--help`, `-h` and the version's. Its subcommands'
@@ -156,7 +191,7 @@ extension ArgumentParser {
     /// ```
     public fn switches() -> String[>..] {
         var switches: String[>..] = []
-        for option in options {
+        for option in options where !option.isHidden {
             switches.append("--" + option.name)
             if let letter = option.short {
                 switches.append("-\(letter)")

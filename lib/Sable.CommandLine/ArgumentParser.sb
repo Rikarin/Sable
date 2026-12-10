@@ -40,6 +40,13 @@ public struct ArgumentParser {
     var options: OptionSpec[>..]
     var positionals: PositionalSpec[>..]
     var commands: ArgumentParser[>..]
+    var aliasNames: String[>..]
+    var isHiddenCommand: Bool
+    var act: (async (ParsedArguments) throws -> Int)?
+
+    // What the help `--help` gives shows of styles: none, unless a
+    // program's run asks for its standard output's.
+    var helpColors: ColorSupport
 
     /// A command that takes nothing yet.
     public init(_ name: String, about: String = "") {
@@ -54,6 +61,10 @@ public struct ArgumentParser {
         options = []
         positionals = []
         commands = []
+        aliasNames = []
+        isHiddenCommand = false
+        act = none
+        helpColors = .None
     }
 
     /// With `--version`, which gives the text, and the short name for it
@@ -147,7 +158,9 @@ public struct ArgumentParser {
     /// `num_args(0..=1)`: `--json out.json`, or `--json` alone. With
     /// `delimiters`, one value is a list: it is split at each of those
     /// characters, each piece trimmed, the empty ones dropped (`--features
-    /// a,b`), as clap's `value_delimiter`.
+    /// a,b`), as clap's `value_delimiter`. Its `aliases` are other long
+    /// names for it, its value kept under its name. One `isHidden` is taken
+    /// but neither shown in the help nor completed, nor suggested.
     ///
     /// ```sable
     /// let parser = ArgumentParser("cc")
@@ -184,7 +197,9 @@ public struct ArgumentParser {
         takesSeveral: Bool = false,
         implicitValue: String? = none,
         takesFollowingValue: Bool = false,
-        delimiters: String = ""
+        delimiters: String = "",
+        aliases: String[>..] = [],
+        isHidden: Bool = false
     ) -> ArgumentParser {
         var parser = self
         parser.options.append(OptionSpec(
@@ -201,7 +216,9 @@ public struct ArgumentParser {
             implicitValue: implicitValue,
             takesFollowingValue: takesFollowingValue,
             delimiters: delimiters,
-            isFlag: false
+            isFlag: false,
+            aliases: aliases,
+            isHidden: isHidden
         ))
         return parser
     }
@@ -209,8 +226,17 @@ public struct ArgumentParser {
     /// With a flag, which takes no value: `--name`, or `-s` with a short
     /// name, given any number of times (`ParsedArguments.count`). One not
     /// given is set by the environment variable, if it names one set to
-    /// `1`, `true` or `yes`.
-    public fn flag(_ name: String, short: Char? = none, help: String = "", environment: String? = none) -> ArgumentParser {
+    /// `1`, `true` or `yes`. Its `aliases` and `isHidden` are an option's.
+    ///
+    /// ```sable
+    /// let parser = ArgumentParser("tool")
+    ///     .flag("color", aliases: ["colour"])
+    ///     .flag("trace", isHidden: true)
+    /// let parsed = try! parser.parse(["--colour", "--trace"])
+    /// assert(parsed.flag("color") && parsed.flag("trace"))
+    /// assert(parser.help().contains("--color  [aliases: --colour]") && !parser.help().contains("trace"))
+    /// ```
+    public fn flag(_ name: String, short: Char? = none, help: String = "", environment: String? = none, aliases: String[>..] = [], isHidden: Bool = false) -> ArgumentParser {
         var parser = self
         parser.options.append(OptionSpec(
             name: name,
@@ -226,7 +252,9 @@ public struct ArgumentParser {
             implicitValue: none,
             takesFollowingValue: false,
             delimiters: "",
-            isFlag: true
+            isFlag: true,
+            aliases: aliases,
+            isHidden: isHidden
         ))
         return parser
     }
@@ -271,6 +299,104 @@ public struct ArgumentParser {
         return parser
     }
 
+    /// With other names it is given by as a subcommand: the parsed
+    /// arguments' `command` has its own name.
+    ///
+    /// ```sable
+    /// let git = ArgumentParser("git").subcommand(ArgumentParser("commit", about: "Records changes").aliases(["ci"]))
+    /// assert(try! git.parse(["ci"]).command == ["git", "commit"])
+    /// assert(git.help().contains("Records changes [aliases: ci]"))
+    /// ```
+    public fn aliases(_ names: String[>..]) -> ArgumentParser {
+        var parser = self
+        parser.aliasNames.append(contentsOf: names)
+        return parser
+    }
+
+    /// As a subcommand, taken but neither shown in its parent's help nor
+    /// completed, nor suggested: for one that is internal, or on its way
+    /// out.
+    ///
+    /// ```sable
+    /// let tool = ArgumentParser("tool").subcommand(ArgumentParser("build")).subcommand(ArgumentParser("debug-dump").hidden())
+    /// assert(try! tool.parse(["debug-dump"]).subcommand == "debug-dump")
+    /// assert(!tool.help().contains("debug-dump"))
+    /// ```
+    public fn hidden(_ isHidden: Bool = true) -> ArgumentParser {
+        var parser = self
+        parser.isHiddenCommand = isHidden
+        return parser
+    }
+
+    /// With what it does when it is the command given, for `run`: told
+    /// the arguments parsed, it gives the status the program ends with. A
+    /// subcommand without one does its nearest parent's.
+    ///
+    /// ```sable
+    /// let tool = ArgumentParser("tool")
+    ///     .flag("verbose", short: 'v')
+    ///     .subcommand(ArgumentParser("add").argument("number", repeats: true).action { parsed in
+    ///         var sum = 0
+    ///         for text in parsed.values("number") {
+    ///             sum += try Int.parse(text)
+    ///         }
+    ///
+    ///         return sum
+    ///     })
+    ///     .subcommand(ArgumentParser("check"))
+    ///     .action { parsed in parsed.flag("verbose") ? 1 : 0 }
+    /// assert(await tool.run(["add", "2", "3"]) == 5)
+    /// assert(await tool.run(["-v", "check"]) == 1)
+    /// ```
+    public fn action(_ body: @escaping async (ParsedArguments) throws -> Int) -> ArgumentParser {
+        var parser = self
+        parser.act = body
+        return parser
+    }
+
+    /// The arguments parsed, as `parseOrExit` parses them, and the action
+    /// of the command given done: the status it gives, or 1, written to
+    /// the standard error, where it throws. With `--help` or `--version`,
+    /// what they give is written to the standard output, the help in the
+    /// styles it shows (`Console.colorSupport`), and 0 given; with a
+    /// mistake, the error and usage written to the standard error and 2
+    /// given. A command given that has no action, nor a parent with one,
+    /// writes its help and gives 0.
+    public fn run(_ arguments: String[>..] = Environment.arguments(), environment: [String: String] = Environment.variables()) async -> Int {
+        var styled = self
+        styled.helpColors = Console.colorSupport
+        var parsed: ParsedArguments? = none
+        do {
+            parsed = try styled.parse(arguments, environment: environment)
+        } catch {
+            report(error)
+            return error.exitCode
+        }
+
+        let given = parsed!
+        var levels: ArgumentParser[>..] = [self]
+        for name in given.command[1...] {
+            levels.append(levels.last!.command(named: name)!)
+        }
+
+        var k = levels.count - 1
+        while k >= 0 {
+            if let body = levels[k].act {
+                do {
+                    return try await body(given)
+                } catch {
+                    Console.writeErrorLine("error: " + error.description())
+                    return 1
+                }
+            }
+
+            k -= 1
+        }
+
+        Console.write(levels.last!.help(path: given.command, colors: styled.helpColors))
+        return 0
+    }
+
     /// Whether an argument `@path` stands for the arguments in the file at
     /// the path, as .NET's response files: each line's words, split at
     /// spaces outside quotes, with lines that start with `#` left out. A
@@ -292,27 +418,33 @@ public struct ArgumentParser {
     /// assert(parsed.value("site") == "blog")
     /// ```
     public fn parseOrExit(_ arguments: String[>..] = Environment.arguments(), environment: [String: String] = Environment.variables()) -> ParsedArguments {
+        var styled = self
+        styled.helpColors = Console.colorSupport
         do {
-            return try parse(arguments, environment: environment)
+            return try styled.parse(arguments, environment: environment)
         } catch {
-            if error.exitCode == 0 {
-                Console.write(error.description())
-            } else {
-                Console.writeErrorLine("error: " + error.description())
-                Console.writeErrorLine("")
-                Console.writeErrorLine(usage())
-                Console.writeErrorLine("")
-                Console.writeErrorLine("For more information, try '--help'.")
-            }
-
+            report(error)
             Runtime.exit(error.exitCode)
         }
     }
 
-    // The subcommand by its name.
+    // What a parse's error says, written where it goes.
+    fn report(_ error: ArgumentParseError) {
+        if error.exitCode == 0 {
+            Console.write(error.description())
+        } else {
+            Console.writeErrorLine("error: " + error.description())
+            Console.writeErrorLine("")
+            Console.writeErrorLine(usage())
+            Console.writeErrorLine("")
+            Console.writeErrorLine("For more information, try '--help'.")
+        }
+    }
+
+    // The subcommand by its name, or one of its aliases.
     fn command(named name: String) -> ArgumentParser? {
         for command in commands {
-            if command.name == name {
+            if command.name == name || command.aliasNames.contains(name) {
                 return command
             }
         }
@@ -337,6 +469,8 @@ struct OptionSpec {
     let takesFollowingValue: Bool
     let delimiters: String
     let isFlag: Bool
+    let aliases: String[>..]
+    let isHidden: Bool
 }
 
 // An argument by position.

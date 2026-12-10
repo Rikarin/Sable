@@ -2,6 +2,7 @@ module Sable.Configuration
 
 import Sable.IO
 import Sable.Serialize
+import Sable.Serialize.Xml
 import Sable.Serialize.Yaml
 
 /// What a configuration file is written in. A table's (an object's, a
@@ -34,11 +35,42 @@ public enum ConfigurationFormat: Sendable {
     /// A name's `__` is a path's ':', as an environment variable's is.
     DotEnv
 
+    /// An INI file, as .NET's IniConfigurationProvider reads one: a
+    /// `[Section]` line is the path the keys after it are under, a line
+    /// `key=value` a value — its white space trimmed, and a pair of double
+    /// quotes around it taken off — and a line that starts with `;`, `#`
+    /// or `/` a comment. A key twice is an error.
+    ///
+    /// ```sable
+    /// let text = "; the database\n[Database:Primary]\nHost = db.local\nName = \" shop \"\n"
+    /// let values = try! ConfigurationFormat.Ini.parse(text)
+    /// assert(values.value("Database:Primary:Host") == "db.local")
+    /// assert(values.value("database:primary:name") == " shop ")
+    /// ```
+    Ini
+
+    /// An XML file, as .NET's XmlConfigurationProvider reads one: the root
+    /// element is no part of a path; an element's name is, and an attribute
+    /// `Name` (however cased) adds its value after it; an attribute and an
+    /// element's text are values; elements of one name side by side are
+    /// keyed 0, 1, … after it. An element with nothing in it is "". A key
+    /// twice is an error, and so is a namespace's prefix.
+    ///
+    /// ```sable
+    /// let text = "<settings Mode=\"live\"><Http Port=\"80\"><Host>a</Host><Host>b</Host></Http><Db Name=\"main\" Url=\"pg://x\"/></settings>"
+    /// let values = try! ConfigurationFormat.Xml.parse(text)
+    /// assert(values.value("Mode") == "live" && values.value("Http:Port") == "80")
+    /// assert(values.value("Http:Host:1") == "b" && values.value("Db:main:Url") == "pg://x")
+    /// ```
+    Xml
+
     /// The format a file's name says: `.toml`, `.json`, `.yaml` or `.yml`,
-    /// and `.env` (or a name that ends so); none for any other.
+    /// `.ini`, `.xml`, and `.env` (or a name that ends so); none for any
+    /// other.
     ///
     /// ```sable
     /// assert(ConfigurationFormat.of(FilePath("appsettings.json")) == .Json)
+    /// assert(ConfigurationFormat.of(FilePath("App.Config.XML")) == .Xml)
     /// assert(ConfigurationFormat.of(FilePath(".env")) == .DotEnv)
     /// assert(ConfigurationFormat.of(FilePath("notes.txt")) == none)
     /// ```
@@ -54,6 +86,14 @@ public enum ConfigurationFormat: Sendable {
 
         if name.hasSuffix(".yaml") || name.hasSuffix(".yml") {
             return .Yaml
+        }
+
+        if name.hasSuffix(".ini") {
+            return .Ini
+        }
+
+        if name.hasSuffix(".xml") {
+            return .Xml
         }
 
         if name == ".env" || name.hasSuffix(".env") {
@@ -73,6 +113,8 @@ public enum ConfigurationFormat: Sendable {
                 case .Json   => try flattenRoot(JsonDecoder.parse(text, options: relaxed()), &values)
                 case .Yaml   => try flattenRoot(YamlDecoder.parse(text), &values)
                 case .DotEnv => try parseDotEnv(text, &values)
+                case .Ini    => try parseIni(text, &values)
+                case .Xml    => try parseXml(text, &values)
             }
         } catch {
             throw .Malformed(source: source, reason: error.description())
@@ -124,25 +166,125 @@ fn scalarText<D: Decoder>(_ decoder: D) throws(SerializeError) -> String {
     return match decoder.kind {
         case .Null   => ""
         case .Bool   => (try decoder.decodeBool()) ? "true" : "false"
-        case .Number => numberText(decoder)
+        case .Number => try decoder.decodeNumberText()
         case _       => try decoder.decodeString()
     }
 }
 
-fn numberText<D: Decoder>(_ decoder: D) -> String {
-    if let whole = try? decoder.decodeInt() {
-        return "\(whole)"
+// ---- INI -----------------------------------------------------------------
+
+fn parseIni(_ text: String, _ values: inout ConfigurationValues) throws(SerializeError) {
+    var section = ""
+    for (i, raw) in text.lines().enumerated() {
+        let line = raw.trimmed()
+        if line.isEmpty || line.hasPrefix(";") || line.hasPrefix("#") || line.hasPrefix("/") {
+            continue
+        }
+
+        if line.hasPrefix("[") && line.hasSuffix("]") {
+            section = line.slice(from: 1, to: line.count - 1).trimmed()
+            continue
+        }
+
+        guard let (name, rest) = line.splitOnce("=") else {
+            throw .Syntax(reason: "line \(i + 1): no '=' after the key, nor a [section]")
+        }
+
+        var value = rest.trimmed()
+        if value.count > 1 && value.hasPrefix("\"") && value.hasSuffix("\"") {
+            value = value.slice(from: 1, to: value.count - 1)
+        }
+
+        try setOnce(&values, ConfigurationPath.combine(section, name.trimmed()), value, "line \(i + 1)")
+    }
+}
+
+// A value at a key that has none yet.
+fn setOnce(_ values: inout ConfigurationValues, _ key: String, _ value: String, _ place: String) throws(SerializeError) {
+    if values.value(key) != none {
+        throw .Syntax(reason: "\(place): the key '\(key)' is there twice")
     }
 
-    if let unsigned = try? decoder.decodeUInt() {
-        return "\(unsigned)"
+    values.set(key, value)
+}
+
+// ---- XML -----------------------------------------------------------------
+
+fn parseXml(_ text: String, _ values: inout ConfigurationValues) throws(SerializeError) {
+    var root: XmlElement? = none
+    do {
+        root = try Xml.parse(text).root
+    } catch {
+        throw .Syntax(reason: error.description())
     }
 
-    if let float = try? decoder.decodeFloat() {
-        return "\(float)"
+    try flattenXml(root!, "", &values)
+}
+
+// The element's attributes and text at its path, and its elements' under it.
+fn flattenXml(_ element: XmlElement, _ path: String, _ values: inout ConfigurationValues) throws(SerializeError) {
+    var written = false
+    for attribute in element.attributes {
+        if attribute.isNamespaceDeclaration {
+            continue
+        }
+
+        if !attribute.prefix.isEmpty {
+            throw .Syntax(reason: "'\(attribute.name)': configuration has no namespaces")
+        }
+
+        try setOnce(&values, ConfigurationPath.combine(path, attribute.name), attribute.value, "<\(element.name)>")
+        written = true
     }
 
-    return ""
+    // Each child's path: its name, and its attribute Name's value; those
+    // that share one are keyed by their places among them.
+    let children = element.elements
+    var paths: String[>..] = []
+    var counts: [String: Int] = [:]
+    for child in children {
+        if !child.prefix.isEmpty {
+            throw .Syntax(reason: "<\(child.name)>: configuration has no namespaces")
+        }
+
+        var name = child.name
+        for attribute in child.attributes {
+            if attribute.name.lowercased() == "name" {
+                name = ConfigurationPath.combine(name, attribute.value)
+            }
+        }
+
+        paths.append(name)
+        counts[name.lowercased(), default: 0] += 1
+    }
+
+    var seen: [String: Int] = [:]
+    for (i, child) in children.enumerated() {
+        let folded = paths[i].lowercased()
+        var step = paths[i]
+        if counts[folded]! > 1 {
+            let index = seen[folded] ?? 0
+            seen[folded] = index + 1
+            step = ConfigurationPath.combine(step, "\(index)")
+        }
+
+        try flattenXml(child, ConfigurationPath.combine(path, step), &values)
+        written = true
+    }
+
+    // Its own text, where it has some; an element with nothing, "".
+    var own = ""
+    for child in element.children {
+        match child {
+            case .Text(let part)  => own += part
+            case .CData(let part) => own += part
+            default               => { }
+        }
+    }
+
+    if !own.trimmed().isEmpty || !written && !path.isEmpty {
+        try setOnce(&values, path, own.trimmed().isEmpty ? "" : own, "<\(element.name)>")
+    }
 }
 
 // ---- .env ----------------------------------------------------------------

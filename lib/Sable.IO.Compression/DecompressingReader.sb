@@ -23,15 +23,14 @@ public struct DecompressingReader<Decoder: Decompressor, Inner: Reader>: Reader 
     public var inner: Inner
 
     // The compressed bytes read are input[position..<filled], read into
-    // again from its start once they are used up: 8 KiB, as .NET's
-    // DeflateStream reads, unless the input is made beforehand (a zip's
-    // entry makes it no bigger than its compressed bytes). What is
-    // decompressed is written into 'output', which is kept from one read to
-    // the next with room for as many as a read asks for.
+    // again from its start once they are used up: 8 KiB, rented from the
+    // thread's pool and given back at the end, as .NET's DeflateStream
+    // rents its buffer, unless the input is made beforehand (a zip's entry
+    // makes it no bigger than its compressed bytes). The decoder writes
+    // into the caller's slice where it lies.
     package var input: U8[>..]
     var position: Int
     var filled: Int
-    var output: ByteBuffer
     var ended: Bool
 
     /// Reading the reader, and decompressing by the decoder.
@@ -41,7 +40,6 @@ public struct DecompressingReader<Decoder: Decompressor, Inner: Reader>: Reader 
         input = []
         position = 0
         filled = 0
-        output = ByteBuffer()
         ended = false
     }
 
@@ -57,22 +55,18 @@ public struct DecompressingReader<Decoder: Decompressor, Inner: Reader>: Reader 
         while true {
             var step: CompressionProgress
             do {
-                output.reserveCapacity(bytes.count)
-                step = try decoder.decompress(input[position..<filled], into: &output, limit: bytes.count)
+                step = try decoder.decompress(input[position..<filled], into: &bytes)
             } catch {
                 throw error.asIoError
             }
 
             position += step.consumed
             if step.produced > 0 {
-                let n = output.count
-                bytes[0..<n] = output.bytes[0..<n]
-                output.clear()
-                return n
+                return step.produced
             }
 
             if step.status == .Finished && (!Decoder.isConcatenable || position < filled) {
-                ended = true
+                self.end()
                 return 0
             }
 
@@ -80,7 +74,8 @@ public struct DecompressingReader<Decoder: Decompressor, Inner: Reader>: Reader 
                 // The input read again from its start: a decoder that
                 // takes none of it has kept what it needs.
                 if input.isEmpty {
-                    input = U8[>..](repeating: 0, count: 8192)
+                    input = BufferPool.shared.rent(minimumCapacity: 8192)
+                    input.append(repeating: 0, count: 8192)
                 }
 
                 position = 0
@@ -90,10 +85,22 @@ public struct DecompressingReader<Decoder: Decompressor, Inner: Reader>: Reader 
                         throw .UnexpectedEof
                     }
 
-                    ended = true
+                    self.end()
                     return 0
                 }
             }
+        }
+    }
+
+    // The end read: the input given back to the pool, unless there are
+    // bytes after the stream in it, which 'unread' has.
+    mutating fn end() {
+        ended = true
+        if position >= filled && !input.isEmpty {
+            BufferPool.shared.giveBack(move input)
+            input = []
+            position = 0
+            filled = 0
         }
     }
 }

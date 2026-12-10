@@ -1,9 +1,10 @@
 module CompressionFormatTests
 
-// Every format known by how it begins and by its name, and what is no
-// format known as none.
+// Every format known by how it begins and by its name, what is no format
+// known as none, and every decoder writing into the caller's slice.
 
 import CompressionData
+import Sable.IO
 import Sable.IO.Compression
 import Sable.Testing
 
@@ -23,6 +24,117 @@ fn eachIsKnownAndReadBack(_ format: CompressionFormat) throws {
     // Of nothing, too.
     let empty = Compression.compress([], format: format)
     expect((try Compression.decompress(empty, format: format)).isEmpty)
+}
+
+/// All of the bytes decompressed into slices of a few bytes, each written
+/// where it lies: what the decoder makes of them, and the most a step wrote.
+fn intoSlices<Decoder: Decompressor>(_ decoder: inout Decoder, _ packed: U8[:]) throws(CompressionError) -> (U8[>..], Int) {
+    var all: U8[>..] = []
+    var room = U8[>..](repeating: 0xEE, count: 13)
+    var at = 0
+    var most = 0
+    while true {
+        let step = try decoder.decompress(packed[at...], into: &room[2...])
+        expect(room[0] == 0xEE && room[1] == 0xEE, "nothing is written before the slice")
+        all.append(contentsOf: room[2..<(2 + step.produced)])
+        most = step.produced > most ? step.produced : most
+        at += step.consumed
+        if step.status == .Finished {
+            return (all, most)
+        }
+
+        if step.status == .NeedsInput && at >= packed.count {
+            throw .Corrupt("cut short")
+        }
+    }
+}
+
+/// The format's decoder, given every byte, into slices.
+fn intoSlices(_ packed: U8[:], format: CompressionFormat) throws(CompressionError) -> (U8[>..], Int) {
+    match format {
+        case .Gzip => {
+            var decoder = GzipDecoder()
+            return try intoSlices(&decoder, packed)
+        }
+        case .Zlib => {
+            var decoder = ZlibDecoder()
+            return try intoSlices(&decoder, packed)
+        }
+        case .Zstd => {
+            var decoder = ZstdDecoder()
+            return try intoSlices(&decoder, packed)
+        }
+        case .Brotli => {
+            var decoder = BrotliDecoder()
+            return try intoSlices(&decoder, packed)
+        }
+        case .Lz4 => {
+            var decoder = Lz4Decoder()
+            return try intoSlices(&decoder, packed)
+        }
+        case .Snappy => {
+            var decoder = SnappyDecoder()
+            return try intoSlices(&decoder, packed)
+        }
+        case .Bzip2 => {
+            var decoder = Bzip2Decoder()
+            return try intoSlices(&decoder, packed)
+        }
+        case .Xz => {
+            var decoder = XzDecoder()
+            return try intoSlices(&decoder, packed)
+        }
+        case .Lzma => {
+            var decoder = LzmaDecoder(format: .Alone)
+            return try intoSlices(&decoder, packed)
+        }
+        case .Lzip => {
+            var decoder = LzmaDecoder(format: .Lzip)
+            return try intoSlices(&decoder, packed)
+        }
+    }
+}
+
+@test(arguments: formats)
+fn eachDecompressesIntoTheCallersSlice(_ format: CompressionFormat) throws {
+    let bytes = sample(4, 5000)
+    let packed = Compression.compress(bytes, format: format)
+    let (back, most) = try intoSlices(packed, format: format)
+    expect(back == bytes && most == 11, "\(format)")
+    // A reader of the format reads into the caller's slice the same way.
+    var reader = Compression.reader(MemoryStream(packed), format: format)
+    var room = U8[>..](repeating: 0, count: 100)
+    var read: U8[>..] = []
+    while true {
+        let got = try reader.read(into: &room[0...])
+        if got == 0 {
+            break
+        }
+
+        read.append(contentsOf: room[..<got])
+    }
+
+    expect(read == bytes, "\(format)")
+}
+
+@test
+fn aSliceOfNoBytesIsGivenNone() throws {
+    var empty: U8[>..] = []
+    var decoder = GzipDecoder()
+    let step = try decoder.decompress(Gzip.compress([1, 2, 3]), into: &empty[0...])
+    expect(step.produced == 0 && step.status == .NeedsOutput)
+}
+
+@test
+fn xzChecksWhatItWritesIntoASlice() throws {
+    let bytes = sample(5, 3000)
+    let packed = Xz.compress(bytes, check: .Sha256)
+    var decoder = XzDecoder()
+    expect(try intoSlices(&decoder, packed).0 == bytes)
+    var damaged = packed
+    damaged[damaged.count - 20] ^= 1
+    var checked = XzDecoder()
+    _ = expectThrows(CompressionError.self) { _ = try intoSlices(&checked, damaged) }
 }
 
 @test

@@ -305,3 +305,93 @@ fn main() {
 //@ source: a-metadatas-size-is-invariant
 //@ run: dump ir -O --function Test.sizes$~B
 //@ view: grep -o load i64, ptr %t\d+, !invariant\.load !\{\}, !noundef !\{\}
+//=== a-call-through-a-vtable-or-a-closure-is-told-its-result-is-not-null
+// A call LLVM cannot see the callee of — a method from a vtable, a
+// closure — is told what every function it may reach says of its result:
+// a reference that is never null, and not undefined.
+module Test
+class Leaf {
+    var value: Int
+    init(_ value: Int) {
+        self.value = value
+    }
+}
+
+class Maker {
+    fn make() -> Leaf {
+        return Leaf(1)
+    }
+}
+
+class Doubler: Maker {
+    override fn make() -> Leaf {
+        return Leaf(2)
+    }
+}
+
+@inline(never)
+fn discarded(_ maker: Maker) {
+    _ = maker.make()
+}
+
+@inline(never)
+fn called(_ make: () -> Leaf) -> Int {
+    return make().value
+}
+
+@main
+fn main() {
+    discarded(Maker())
+    discarded(Doubler())
+    print(called({ Leaf(3) }))
+}
+//=== a-call-through-a-vtable-is-told-its-result-is-not-null-in-ir
+//@ source: a-call-through-a-vtable-or-a-closure-is-told-its-result-is-not-null
+//@ run: dump ir -O --function Test.discarded
+//@ view: grep -o call noundef nonnull ptr(?= %t\d+\(ptr %p0\))
+//=== a-call-through-a-closure-is-told-its-result-is-not-null-in-ir
+//@ source: a-call-through-a-vtable-or-a-closure-is-told-its-result-is-not-null
+//@ run: dump ir -O --function Test.called
+//@ view: grep -o call noundef nonnull ptr(?= %t\d+\(ptr %t\d+\))
+//=== a-method-result-released-is-tested-for-null-no-more-after-o2
+//@ steps
+//@ requires: clang
+// A method's result called through its vtable and let go at once: the call
+// says the result is not null, so after clang -O2 the inlined release has
+// no null test. The first grep shows the function's name when its body
+// releases; the second, which shows nothing, when it tests a pointer for
+// null.
+sable build p.sb --emit llvm-ir -O2 -o p.ll | -
+$ clang -O2 -Wno-override-module -S -emit-llvm p.ll -o - | grep -o (?s)(?<=@)sable\.Test\.discarded(?=\([^\n]*\{\n(?:(?!\n}\n).)*?@sable_release_last)
+$ clang -O2 -Wno-override-module -S -emit-llvm p.ll -o - | grep -o (?s)(?<=@)sable\.Test\.discarded(?=\([^\n]*\{\n(?:(?!\n}\n).)*?icmp eq ptr [^,\n]+, null)
+//--- p.sb
+module Test
+class Leaf {
+    var value: Int
+    init(_ value: Int) {
+        self.value = value
+    }
+}
+
+class Maker {
+    fn make() -> Leaf {
+        return Leaf(1)
+    }
+}
+
+class Doubler: Maker {
+    override fn make() -> Leaf {
+        return Leaf(2)
+    }
+}
+
+@inline(never)
+fn discarded(_ maker: Maker) {
+    _ = maker.make()
+}
+
+@main
+fn main() {
+    discarded(Maker())
+    discarded(Doubler())
+}

@@ -9,7 +9,8 @@ import Sable.Collections
 /// constant, so that a read of it folds and a field of one of its objects
 /// is one load from a known address.
 ///
-/// Found in a whole program, in the function that makes the global
+/// Found in a whole program, or in a unit for a global it alone defines
+/// (definedApart), in the function that makes the global
 /// immortal (its initialiser, or where that was inlined): a global made
 /// immortal there, stored once and nowhere else, whose value is objects
 /// made in that function, once each (no block of theirs in a loop), or a
@@ -43,7 +44,23 @@ final class StaticObjects {
     static fn of(_ silModule: SilModule) -> StaticObjects {
         let found = StaticObjects()
         found.findTables(silModule)
-        if silModule.unit != none || silModule.isLibrary || silModule.hotPatch || silModule.hotManifest != none || silModule.pluginUnit != none {
+        if silModule.isLibrary || silModule.hotPatch || silModule.hotManifest != none || silModule.pluginUnit != none {
+            return found
+        }
+
+        // In units, every unit has the program's globals, zero, but for one
+        // set up on first use, which the unit that sets it up defines alone
+        // (definedApart): there, in its own initialiser, it may be laid out
+        // so. A read of it elsewhere is of the global's value, a load, unless
+        // link-time optimisation sees the constant.
+        if let info = silModule.unit {
+            for function in silModule.functions {
+                if function.name.hasPrefix(SilGen.globalInitPrefix), info.owned.contains(function.name),
+                    StaticObjects.definedApart(silModule, function.name.slice(from: SilGen.globalInitPrefix.count, to: function.name.count)) == true {
+                    found.find(function, silModule)
+                }
+            }
+
             return found
         }
 
@@ -59,6 +76,23 @@ final class StaticObjects {
         }
 
         return found
+    }
+
+    /// Whether a global is defined by one unit alone (true), the one that
+    /// sets it up, and only declared by the others (false), rather than
+    /// had by every unit, zero, the linker keeping one (none): a global set
+    /// up on first use (SilModule.lazyGlobals), in a unit of a program, but
+    /// not of a plugin or a patch, whose globals are reached through the
+    /// program that loads them. Every unit that reaches the global calls
+    /// its initialiser, so the unit that defines it is always linked; and
+    /// as it alone defines it, its value there may be a constant, objects
+    /// laid out in memory of their own (#761).
+    static fn definedApart(_ silModule: SilModule, _ global: String) -> Bool? {
+        guard let info = silModule.unit, silModule.pluginUnit == none, !silModule.hotPatch, silModule.lazyGlobals.contains(global) else {
+            return none
+        }
+
+        return info.owned.contains(SilGen.globalInitPrefix + global)
     }
 
     /// The globals whose values are tables of numbers (a 'const' inline

@@ -171,6 +171,41 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     /// none once the other end has closed the connection. A fault of TLS is
     /// `InvalidData`.
     public fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if !(try await self.received()) {
+            return []
+        }
+
+        // All of it handed over when it fits, and a copy of some when not.
+        if pendingAt == 0 && pending.count <= count {
+            let taken = pending
+            pending = []
+            return taken
+        }
+
+        let end = pending.count - pendingAt > count ? pendingAt + count : pending.count
+        let taken = pending[pendingAt..<end].toArray()
+        self.taken(end)
+        return taken
+    }
+
+    /// Up to as many bytes of application data as the slice has, copied
+    /// into its start as soon as any have come, with no array made for
+    /// them: how many. None once the other end has closed the connection,
+    /// or when the slice is empty.
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if bytes.isEmpty || !(try await self.received()) {
+            return 0
+        }
+
+        let n = pending.count - pendingAt < bytes.count ? pending.count - pendingAt : bytes.count
+        bytes[0..<n] = pending[pendingAt..<pendingAt + n]
+        self.taken(pendingAt + n)
+        return n
+    }
+
+    /// Whether application data is pending, waiting for some to come:
+    /// false once the other end has closed the connection.
+    fn received() async throws(IoError) -> Bool {
         while true {
             if pendingAt == pending.count {
                 pending = takeReceived()
@@ -178,26 +213,11 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
             }
 
             if pendingAt < pending.count {
-                // All of it handed over when it fits, and a copy of some when not.
-                if pendingAt == 0 && pending.count <= count {
-                    let taken = pending
-                    pending = []
-                    return taken
-                }
-
-                let end = pending.count - pendingAt > count ? pendingAt + count : pending.count
-                let taken = pending[pendingAt..<end].toArray()
-                pendingAt = end
-                if pendingAt == pending.count {
-                    pending = []
-                    pendingAt = 0
-                }
-
-                return taken
+                return true
             }
 
             if isPeerClosed {
-                return []
+                return false
             }
 
             var more = false
@@ -211,6 +231,15 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
             if !more {
                 throw .UnexpectedEof
             }
+        }
+    }
+
+    // The pending data taken to 'end', and let go once all of it is.
+    fn taken(_ end: Int) {
+        pendingAt = end
+        if pendingAt == pending.count {
+            pending = []
+            pendingAt = 0
         }
     }
 

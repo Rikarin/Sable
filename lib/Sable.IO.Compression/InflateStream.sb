@@ -10,8 +10,14 @@ enum DeflateFormat {
     Gzip
 }
 
+/// The key of each thread's inflater kept for the next stream.
+let keptInflateKey: Int = Runtime.threadLocalKey()
+
 /// Deflate with a wrapper of its own decoded as it comes: what the three
-/// decoders are.
+/// decoders are. A decoder rents one, and gives it back as it goes, to be
+/// the next one's on that thread: streams decoded one after another, a gzip
+/// file's or an HTTP response's, allocate its memory and its state once, not
+/// each time (.NET's zlib allocates its own outside what .NET counts).
 final class InflateStream {
     @derive(Equatable)
     enum Stage {
@@ -24,9 +30,9 @@ final class InflateStream {
         Finished
     }
 
-    let format: DeflateFormat
-    let limits: DecompressionLimits
-    let dictionary: U8[>..]
+    var format: DeflateFormat
+    var limits: DecompressionLimits
+    var dictionary: U8[>..]
     let inflate: Inflate
     var stage: Stage
     var crc: Crc32
@@ -52,6 +58,86 @@ final class InflateStream {
         totalRead = 0
         totalWritten = 0
         header = none
+        self.begin()
+    }
+
+    /// One the running thread kept, begun anew, for a stream of any length;
+    /// or a new one.
+    static fn rent(format: DeflateFormat, limits: DecompressionLimits, dictionary: U8[>..]) -> InflateStream {
+        if dictionary.isEmpty && limits.maximumLength < 131072 {
+            return InflateStream(format: format, limits: limits, dictionary: dictionary)
+        }
+
+        let found = Runtime.threadLocalFind(keptInflateKey)
+        let place = found != 0 ? found : InflateStream.madePlace()
+        unsafe {
+            let cell = RawPtr<InflateStream?>(address: place)
+            let kept = cell.move()
+            cell.initialize(to: none)
+            if let stream = move kept {
+                stream.reset(format: format, limits: limits, dictionary: dictionary)
+                return stream
+            }
+        }
+
+        return InflateStream(format: format, limits: limits, dictionary: dictionary)
+    }
+
+    /// Whether it is one a thread keeps: of a stream of any length. One of a
+    /// stream known to be short (a zip entry's) is sized for it, and goes.
+    var isKept: Bool => inflate.most == .max
+
+    /// The stream, one that 'isKept', kept by the running thread for the
+    /// next to be rented, in place of any it kept. A thread that keeps none,
+    /// as one that is ending, lets it go.
+    static fn keep(_ stream: consuming InflateStream) {
+        let place = Runtime.threadLocalFind(keptInflateKey)
+        if place == 0 {
+            return
+        }
+
+        stream.dictionary = []
+        unsafe {
+            let cell = RawPtr<InflateStream?>(address: place)
+            _ = cell.move()
+            cell.initialize(to: move stream)
+        }
+    }
+
+    @inline(never)
+    static fn madePlace() -> Int {
+        unsafe {
+            let cell = RawPtr<InflateStream?>.allocate(count: 1)
+            cell.initialize(to: none)
+            Runtime.setThreadLocal(keptInflateKey, cell.address) {
+                unsafe {
+                    _ = cell.move()
+                    cell.deallocate()
+                }
+            }
+
+            return cell.address
+        }
+    }
+
+    /// Begun anew, as if made with these.
+    fn reset(format: DeflateFormat, limits: DecompressionLimits, dictionary: U8[>..]) {
+        self.format = format
+        self.limits = limits
+        self.dictionary = dictionary
+        inflate.reset()
+        stage = .Start
+        crc = Crc32()
+        adler = Adler32()
+        memberLength = 0
+        totalRead = 0
+        totalWritten = 0
+        header = none
+        self.begin()
+    }
+
+    // Raw deflate has no header to read first.
+    fn begin() {
         if format == .Raw {
             stage = .Body
             if !dictionary.isEmpty {

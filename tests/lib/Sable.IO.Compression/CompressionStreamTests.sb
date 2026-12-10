@@ -313,3 +313,73 @@ fn readersDecompressIntoABufferOfAnySize(_ size: Int) throws {
     expect((try zstd.read(into: &empty[0...])) == 0)
     expect((try zstd.readToEnd()) == bytes)
 }
+
+/// Up to 'count' bytes of the decoder's output, from the start of the bytes.
+fn partly<D: Decompressor>(_ decoder: inout D, _ packed: U8[>..], _ count: Int) throws -> U8[>..] {
+    var room = U8[>..](repeating: 0, count: count)
+    let step = try decoder.decompress(packed, into: &room[0...])
+    return room[0..<step.produced].toArray()
+}
+
+@test
+fn aDecoderMadeAfterAnotherStartsAnew() throws {
+    // A thread keeps the memory of a deflate decoder that goes for the next
+    // one made: one left halfway, one that failed, and one with a
+    // dictionary leave nothing of theirs to those after them.
+    let bytes = sample(7, 300_000)
+    let other = sample(3, 70_000, seed: 9)
+    var deflate = DeflateDecoder()
+    expect(try partly(&deflate, Deflate.compress(bytes), 1000) == bytes[0..<1000].toArray())
+    deflate = DeflateDecoder()
+    expect(try Gzip.decompress(Gzip.compress(other)) == other)
+    var gzip = GzipDecoder()
+    expect(try partly(&gzip, Gzip.compress(bytes), 5000) == bytes[0..<5000].toArray())
+    expectThrows { _ = try Zlib.decompress([0x78, 0x9C, 0xFF, 0xFF, 0xFF]) }
+    let dictionary = other[0..<1000].toArray()
+    let encoder = ZlibEncoder(level: 6, dictionary: dictionary)
+    var packed = ByteBuffer()
+    encoder.compress(other[1000..<3000], into: &packed)
+    encoder.finish(into: &packed)
+    let zlib = ZlibDecoder(limits: DecompressionLimits(), dictionary: dictionary)
+    var output = ByteBuffer()
+    expect(try zlib.decompress(packed.bytes, into: &output).status == .Finished)
+    expect(output.bytes == other[1000..<3000].toArray())
+    var zip = DeflateDecoder(limits: DecompressionLimits(maximumLength: 100))
+    expect(try partly(&zip, Deflate.compress(bytes[0..<100].toArray()), 100) == bytes[0..<100].toArray())
+    zip = DeflateDecoder()
+    for _ in 0..<3 {
+        var reader = GzipReader(MemoryStream(join(Gzip.compress(bytes), Gzip.compress(other))))
+        expect(try reader.readToEnd() == join(bytes, other))
+        expect(try Deflate.decompress(Deflate.compress(other)) == other)
+    }
+}
+
+@test
+fn aGzipFileReadAgainAllocatesItsDecoderAlone() throws {
+    // Its memory, the decoder's state and the reader's input are the
+    // thread's from the first time on, as .NET's are outside its objects.
+    let packed = Gzip.compress(sample(7, 200_000))
+    var buffer = U8[>..](repeating: 0, count: 65536)
+    var total = 0
+    var source = MemoryStream(packed)
+    for round in 0..<3 {
+        let made = allocations(during: () => {
+            source.position = 0
+            var reader = GzipReader(source)
+            while true {
+                let got = try! reader.read(into: &buffer[0...])
+                if got == 0 {
+                    break
+                }
+
+                total += got
+            }
+        })
+
+        if round > 0 {
+            expect(made <= 2, "\(made) allocations")
+        }
+    }
+
+    expect(total == 600_000)
+}

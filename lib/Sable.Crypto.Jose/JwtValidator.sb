@@ -1,0 +1,179 @@
+module Sable.Crypto.Jose
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Serialize
+import Sable.Time
+
+/// What a JWT must be to be trusted (RFC 7519 §7.2, RFC 8725): signed by
+/// an algorithm of those allowed — there is no default, and "none" only if
+/// `.Unsecured` is one — with a key of the set that the algorithm takes and
+/// that says nothing against it; not expired, and valid already, by the
+/// clock it is given, give or take the skew; and of the issuer, the
+/// audience and the type asked for, if any is.
+///
+/// .NET's `TokenValidationParameters` and `JsonWebTokenHandler`.
+///
+/// ```sable
+/// let key = JsonWebKey(SymmetricKey.random(byteCount: 32), keyId: "k")
+/// let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+/// var claims = JwtClaims()
+/// claims.issuer = "me"
+/// claims.expiration = UtcDateTime.fromUnix(1600)
+/// let token = try! JsonWebToken.sign(claims, with: key, algorithm: .Hs256)
+///
+/// var validator = JwtValidator(algorithms: [.Hs256], keys: JsonWebKeySet([key]))
+/// validator.issuers = ["me"]
+/// assert(try! validator.validate(token, clock: clock).claims.issuer == "me")
+/// await clock.advance(by: Duration.minutes(12))
+/// do {
+///     _ = try validator.validate(token, clock: clock)
+/// } catch {
+///     assert(error == .Expired)
+/// }
+/// ```
+public struct JwtValidator {
+    /// The algorithms a token may be signed by.
+    public var algorithms: JwsAlgorithm[>..]
+
+    /// The keys that may have signed it.
+    public var keys: JsonWebKeySet
+
+    /// Who may have issued it ('iss'); any, if none is given.
+    public var issuers: String[>..] = []
+
+    /// Whom it must be for ('aud'), one of them at least; anyone, if none
+    /// is given.
+    public var audiences: String[>..] = []
+
+    /// What its header's 'typ' must be ("JWT", "at+jwt"), compared as a
+    /// media type is; anything, if none is given.
+    public var type: String? = none
+
+    /// How far the clocks of the issuer and of this may differ.
+    public var clockSkew: Duration = .seconds(60)
+
+    /// Whether a token without 'exp' is refused.
+    public var requiresExpiration: Bool = true
+
+    /// Validation by those algorithms, with those keys.
+    public init(algorithms: JwsAlgorithm[:], keys: JsonWebKeySet) {
+        self.algorithms = algorithms.toArray()
+        self.keys = keys
+    }
+
+    /// The token, if it is all it must be at the clock's time; throws why
+    /// it is not.
+    public fn validate<C: Clock>(_ token: String, clock: C) throws(JoseError) -> JsonWebToken where C.Instant == UtcDateTime {
+        return try validate(token, at: clock.now())
+    }
+
+    fn validate(_ token: String, at now: UtcDateTime) throws(JoseError) -> JsonWebToken {
+        let read = try JsonWebToken.parse(token)
+        let header = read.header
+        // A JWS has 'alg', or is not read.
+        let name = header.algorithm ?? ""
+        guard let algorithm = JwsAlgorithm.named(name) else {
+            throw .Unsupported(reason: "a JWS algorithm the library does not have: '\(name)'")
+        }
+
+        if !algorithms.contains(algorithm) {
+            throw .AlgorithmNotAllowed(algorithm: name)
+        }
+
+        _ = try read.signature.verify(with: keys, algorithms: [algorithm])
+        if let wanted = type {
+            guard let own = header.type, JwtValidator.sameType(own, wanted) else {
+                throw .InvalidClaim(name: "typ", reason: "is '\(header.type ?? "")', not '\(wanted)'")
+            }
+        }
+
+        try checkTimes(read.claims, now)
+        if !issuers.isEmpty {
+            let issuer = try JwtValidator.text(read.claims, "iss") ?? ""
+            if !issuers.contains(issuer) {
+                throw .InvalidClaim(name: "iss", reason: "is '\(issuer)', which is not an issuer trusted")
+            }
+        }
+
+        if !audiences.isEmpty {
+            var isFor = false
+            for audience in read.claims.audiences {
+                if audiences.contains(audience) {
+                    isFor = true
+                }
+            }
+
+            if !isFor {
+                throw .InvalidClaim(name: "aud", reason: "names none of the audiences accepted")
+            }
+        }
+
+        return read
+    }
+
+    fn checkTimes(_ claims: JwtClaims, _ now: UtcDateTime) throws(JoseError) {
+        let at = F64(now.secondsSinceEpoch) + F64(now.nanosecond) / 1000000000.0
+        let skew = clockSkew.inSeconds
+        if let expiration = try JwtValidator.seconds(claims, "exp") {
+            if at >= expiration + skew {
+                throw .Expired
+            }
+        } else if requiresExpiration {
+            throw .InvalidClaim(name: "exp", reason: "is missing")
+        }
+
+        if let notBefore = try JwtValidator.seconds(claims, "nbf") {
+            if at + skew < notBefore {
+                throw .NotYetValid
+            }
+        }
+
+        if let issued = try JwtValidator.seconds(claims, "iat") {
+            if at + skew < issued {
+                throw .NotYetValid
+            }
+        }
+    }
+
+    /// A NumericDate claim, if it is there; an error if it is not a number.
+    static fn seconds(_ claims: JwtClaims, _ name: String) throws(JoseError) -> F64? {
+        guard let value = claims[name] else {
+            return none
+        }
+
+        guard let seconds = asNumber(value) else {
+            throw .InvalidClaim(name: name, reason: "is not a number of seconds")
+        }
+
+        return seconds
+    }
+
+    /// A text claim, if it is there; an error if it is not text.
+    static fn text(_ claims: JwtClaims, _ name: String) throws(JoseError) -> String? {
+        guard let value = claims[name] else {
+            return none
+        }
+
+        guard let text = asText(value) else {
+            throw .InvalidClaim(name: name, reason: "is not text")
+        }
+
+        return text
+    }
+
+    /// Whether two media types are one: case aside, and "application/"
+    /// left out of either (RFC 7515 §4.1.9).
+    static fn sameType(_ a: String, _ b: String) -> Bool {
+        return JwtValidator.bare(a) == JwtValidator.bare(b)
+    }
+
+    static fn bare(_ type: String) -> String {
+        let lower = type.lowercased()
+        if lower.hasPrefix("application/") {
+            return String(lower.dropFirst(12))
+        }
+
+        return lower
+    }
+}

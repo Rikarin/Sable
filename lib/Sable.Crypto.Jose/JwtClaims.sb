@@ -1,0 +1,217 @@
+module Sable.Crypto.Jose
+
+import Sable.Serialize
+import Sable.Time
+
+/// A JWT's claims (RFC 7519 §4): a JSON object's members, in order. The
+/// registered ones have names of their own, times as `UtcDateTime`; any
+/// other is read and set by its name, and the whole decoded as, or made
+/// of, a type of the program's own.
+///
+/// ```sable
+/// @derive(Serializable)
+/// struct Session {
+///     var sub: String
+///     var admin: Bool
+/// }
+///
+/// var claims = try! JwtClaims(Session(sub: "ann", admin: true))
+/// claims.expiration = UtcDateTime.fromUnix(1300819380)
+/// assert(claims.subject == "ann" && claims["admin"] != none)
+/// assert(try! claims.decode(Session.self).admin)
+/// assert(claims.json == "{\"sub\":\"ann\",\"admin\":true,\"exp\":1300819380}")
+/// ```
+public struct JwtClaims {
+    /// The members, in order.
+    public var members: Member[>..]
+
+    /// No claims.
+    public init() {
+        members = []
+    }
+
+    init(members: Member[>..]) {
+        self.members = members
+    }
+
+    /// The claims a value of the program's is, as JSON: it must be an
+    /// object.
+    public init<T: Serializable>(_ value: T) throws(JoseError) {
+        let json: String
+        do {
+            json = try Json.encode(value)
+        } catch {
+            throw .Malformed(reason: "claims that are not JSON: \(error.description())")
+        }
+
+        members = membersOf(try Base64Url.parseObject(text: json, "a JWT's payload"))
+    }
+
+    /// The claims the JSON object is.
+    public static fn parse(json: String) throws(JoseError) -> JwtClaims {
+        return JwtClaims(members: membersOf(try Base64Url.parseObject(text: json, "a JWT's payload")))
+    }
+
+    /// The claims decoded as a value of the program's.
+    public fn decode<T: Serializable>(_ type: T.Type) throws(JoseError) -> T {
+        do {
+            return try Json.decode(type, from: json)
+        } catch {
+            throw .Malformed(reason: "claims that are not \(error.description())")
+        }
+    }
+
+    /// The value of the claim; none when there is none, and setting none
+    /// takes it out. A new claim goes last.
+    public subscript(name: String) -> JsonValue? {
+        get {
+            return valueOf(members, name)
+        }
+        set {
+            members = setting(members, name, newValue)
+        }
+    }
+
+    /// 'iss': who issued it.
+    public var issuer: String? {
+        get {
+            return self["iss"].flatMap({ asText($0) })
+        }
+        set {
+            self["iss"] = newValue.map({ text($0) })
+        }
+    }
+
+    /// 'sub': whom it is of.
+    public var subject: String? {
+        get {
+            return self["sub"].flatMap({ asText($0) })
+        }
+        set {
+            self["sub"] = newValue.map({ text($0) })
+        }
+    }
+
+    /// 'jti': its id.
+    public var id: String? {
+        get {
+            return self["jti"].flatMap({ asText($0) })
+        }
+        set {
+            self["jti"] = newValue.map({ text($0) })
+        }
+    }
+
+    /// 'aud': whom it is for, one or a list; set as text if one.
+    public var audiences: String[>..] {
+        get {
+            guard let value = self["aud"] else {
+                return []
+            }
+
+            if let one = asText(value) {
+                return [one]
+            }
+
+            var all: String[>..] = []
+            for item in itemsOf(value) {
+                if let one = asText(item) {
+                    all.append(one)
+                }
+            }
+
+            return all
+        }
+        set {
+            if newValue.isEmpty {
+                self["aud"] = none
+            } else if newValue.count == 1 {
+                self["aud"] = text(newValue[0])
+            } else {
+                self["aud"] = array(newValue.map({ text($0) }))
+            }
+        }
+    }
+
+    /// 'exp': when it expires.
+    public var expiration: UtcDateTime? {
+        get {
+            return JwtClaims.time(self["exp"])
+        }
+        set {
+            self["exp"] = newValue.map({ integer($0.secondsSinceEpoch) })
+        }
+    }
+
+    /// 'nbf': when it is valid from.
+    public var notBefore: UtcDateTime? {
+        get {
+            return JwtClaims.time(self["nbf"])
+        }
+        set {
+            self["nbf"] = newValue.map({ integer($0.secondsSinceEpoch) })
+        }
+    }
+
+    /// 'iat': when it was issued.
+    public var issuedAt: UtcDateTime? {
+        get {
+            return JwtClaims.time(self["iat"])
+        }
+        set {
+            self["iat"] = newValue.map({ integer($0.secondsSinceEpoch) })
+        }
+    }
+
+    /// The claims as JSON, on one line.
+    public var json: String => render(object(members))
+
+    /// A NumericDate (RFC 7519 §2): seconds since 1970, maybe a fraction.
+    static fn time(_ value: JsonValue?) -> UtcDateTime? {
+        guard let value, let seconds = asNumber(value) else {
+            return none
+        }
+
+        if seconds != seconds || seconds.abs() > 1.0e15 {
+            return none
+        }
+
+        return .fromUnixMilliseconds((seconds * 1000.0) as Int)
+    }
+}
+
+/// The value of the first member of that name.
+fn valueOf(_ members: Member[:], _ name: String) -> JsonValue? {
+    for one in members {
+        if one.key == name {
+            return one.value
+        }
+    }
+
+    return none
+}
+
+/// The members with that one's value set, or taken out if none; a new one
+/// goes last.
+fn setting(_ members: Member[:], _ name: String, _ value: JsonValue?) -> Member[>..] {
+    var kept: Member[>..] = []
+    var isSet = false
+    for one in members {
+        if one.key != name {
+            kept.append(one)
+        } else if let value {
+            if !isSet {
+                kept.append(member(name, value))
+                isSet = true
+            }
+        }
+    }
+
+    if !isSet {
+        if let value {
+            kept.append(member(name, value))
+        }
+    }
+
+    return kept
+}

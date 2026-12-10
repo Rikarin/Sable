@@ -1,0 +1,278 @@
+module JsonWebSignatureTests
+
+// JsonWebSignature (Sable.Crypto.Jose): RFC 7520 §4's signatures in every
+// form, and what must be refused. Run with
+//     tools/stdlib-coverage.sh Sable.Crypto.Jose
+
+import Cookbook
+import JoseSupport
+import Sable.Crypto
+import Sable.Crypto.Jose
+import Sable.Serialize
+import Sable.Testing
+
+fn keysOf(_ one: SignedCase) -> JsonWebKeySet {
+    return JsonWebKeySet(one.keys.map({ try! JsonWebKey.parse($0) }))
+}
+
+fn algorithmsOf(_ one: SignedCase) -> JwsAlgorithm[>..] {
+    return one.algorithms.map({ JwsAlgorithm.named($0)! })
+}
+
+/// The same JSON, whatever the order of its members.
+fn sameJson(_ a: String, _ b: String) -> Bool {
+    return renderWith(try! parse(a), canonical()) == renderWith(try! parse(b), canonical())
+}
+
+@test(arguments: signed)
+fn everyFormOfTheCookbookIsVerified(_ one: SignedCase) throws {
+    let keys = keysOf(one)
+    let algorithms = algorithmsOf(one)
+    let detached = one.section == "4.5" ? one.payload.utf8.toArray() : none
+    var forms: JsonWebSignature[>..] = [try .parse(json: one.json, detachedPayload: detached)]
+    if let compact = one.compact {
+        forms.append(try JsonWebSignature.parse(compact: compact, detachedPayload: detached))
+    }
+
+    if let flattened = one.flattened {
+        forms.append(try JsonWebSignature.parse(json: flattened, detachedPayload: detached))
+    }
+
+    for jws in forms {
+        expect(jws.payload == one.payload.utf8.toArray())
+        _ = try jws.verify(with: keys, algorithms: algorithms)
+        for key in keys.keys {
+            _ = try jws.verify(with: key.publicJwk ?? key, algorithms: algorithms)
+        }
+    }
+
+    // Written again, each form is what was read.
+    expect(sameJson(try forms[0].json(detached: detached != none), one.json))
+    if let compact = one.compact {
+        expect(try forms[1].compact(detached: detached != none) == compact)
+    }
+}
+
+@test(arguments: signed)
+fn reproducibleSignaturesAreMadeAgain(_ one: SignedCase) throws {
+    try skip(if: !one.isReproducible, "ECDSA and PSS signatures are random")
+    let keys = keysOf(one)
+    let read = try JsonWebSignature.parse(json: one.json, detachedPayload: one.section == "4.5" ? one.payload.utf8.toArray() : none)
+    var made = JsonWebSignature(payload: one.payload.utf8.toArray())
+    for (i, signature) in read.signatures.enumerated() {
+        let algorithm = JwsAlgorithm.named(signature.header.algorithm!)!
+        try made.sign(with: keys.keys[i], algorithm: algorithm, protectedHeader: signature.protectedHeader, unprotectedHeader: signature.unprotectedHeader)
+    }
+
+    expect(sameJson(try made.json(detached: one.section == "4.5"), one.json))
+    if let compact = one.compact {
+        expect(try made.compact(detached: one.section == "4.5") == compact)
+    }
+}
+
+@test
+fn aSignatureOfAnotherKeyIsRefused() throws {
+    let jws = try JsonWebSignature.parse(compact: signed[0].compact!)
+    let other = JsonWebKey(RsaPrivateKey.generate(bits: 2048).anyKey)
+    expectThrows(JoseError.InvalidSignature) { _ = try jws.verify(with: other, algorithms: [.Rs256]) }
+}
+
+@test
+fn analgorithmNotAllowedIsRefused() throws {
+    let jws = try JsonWebSignature.parse(compact: signed[0].compact!)
+    expectThrows(JoseError.AlgorithmNotAllowed(algorithm: "RS256")) { _ = try jws.verify(with: keysOf(signed[0]), algorithms: [.Ps256, .Es256]) }
+}
+
+@test
+fn aPayloadChangedIsRefused() throws {
+    let parts = signed[3].compact!.split(separator: '.')
+    let changed = parts[0] + "." + parts[1] + "A." + parts[2]
+    let jws = try JsonWebSignature.parse(compact: changed)
+    expectThrows(JoseError.InvalidSignature) { _ = try jws.verify(with: keysOf(signed[3]), algorithms: [.Hs256]) }
+}
+
+// An RSA public key's bytes used as an HMAC secret (CVE-2015-9235 and its
+// kind): the algorithm takes a secret key only, so the RSA key is no key
+// for it.
+@test
+fn anHmacSignedWithAPublicKeysBytesIsRefused() throws {
+    let rsa = try JsonWebKey.parse(rsaPublicKey)
+    let secret = JsonWebKey(SymmetricKey(rsa.json.utf8.toArray()))
+    var forged = JsonWebSignature(payload: "{}".utf8.toArray())
+    try forged.sign(with: secret, algorithm: .Hs256)
+    let read = try JsonWebSignature.parse(compact: try forged.compact())
+    expectThrows(JoseError.UnsuitableKey(reason: "a public key PublicKey.Rsa(2048 bits) is not one HS256 takes")) {
+        _ = try read.verify(with: rsa, algorithms: [.Hs256, .Rs256])
+    }
+}
+
+@test
+fn anUnsecuredJwsIsTakenOnlyWhenAllowed() throws {
+    let jws = JsonWebSignature.unsecured(payload: "{}".utf8.toArray())
+    let compact = try jws.compact()
+    expect(compact == "eyJhbGciOiJub25lIn0.e30.")
+    let read = try JsonWebSignature.parse(compact: compact)
+    let key = try JsonWebKey.parse(macKey)
+    expectThrows(JoseError.AlgorithmNotAllowed(algorithm: "none")) { _ = try read.verify(with: key, algorithms: [.Hs256]) }
+    expect(try read.verify(with: key, algorithms: [.Unsecured]).algorithm == "none")
+
+    // "none" with a signature is not unsecured: it is refused.
+    let signedNone = try JsonWebSignature.parse(compact: compact + "AAAA")
+    expectThrows(JoseError.InvalidSignature) { _ = try signedNone.verify(with: key, algorithms: [.Unsecured]) }
+    var jws2 = JsonWebSignature(payload: [])
+    expectThrows(JoseError.Unsupported(reason: "a JWS is not signed with 'none'")) { try jws2.sign(with: key, algorithm: .Unsecured) }
+}
+
+@test
+fn aKeyThatSaysItIsForAnotherAlgorithmIsRefused() throws {
+    var key = try JsonWebKey.parse(macKey)
+    expect(key.algorithm == "HS256")
+    var jws = JsonWebSignature(payload: [1])
+    expectThrows(JoseError.UnsuitableKey(reason: "a key for 'HS256', not 'HS512'")) { try jws.sign(with: key, algorithm: .Hs512) }
+    key.algorithm = none
+    key.use = "enc"
+    expectThrows(JoseError.UnsuitableKey(reason: "a key whose use is 'enc', not 'sig'")) { try jws.sign(with: key, algorithm: .Hs256) }
+    key.use = none
+    key.operations = ["verify"]
+    expectThrows(JoseError.UnsuitableKey(reason: "a key whose operations are none of sign")) { try jws.sign(with: key, algorithm: .Hs256) }
+    key.operations = ["sign", "verify"]
+    try jws.sign(with: key, algorithm: .Hs256)
+    _ = try jws.verify(with: key, algorithms: [.Hs256])
+}
+
+@test
+fn weakKeysAreRefused() throws {
+    var jws = JsonWebSignature(payload: [1])
+    expectThrows(JoseError.UnsuitableKey(reason: "a key of 16 bytes for HS256, which takes 32 at least")) {
+        try jws.sign(with: JsonWebKey(.random(byteCount: 16)), algorithm: .Hs256)
+    }
+
+    // The library makes no RSA key of fewer than 2048 bits, but one may be read.
+    var modulus: U8[>..] = [0xC1]
+    modulus.append(contentsOf: U8[>..](repeating: 0x35, count: 126))
+    modulus.append(0x01)
+    let small = JsonWebKey(PublicKey.Rsa(try RsaPublicKey(modulus: modulus, exponent: 65537)))
+    let read = try JsonWebSignature.parse(compact: signed[0].compact!)
+    expectThrows(JoseError.UnsuitableKey(reason: "an RSA key of 1024 bits for RS256, which takes 2048 at least")) {
+        _ = try read.verify(with: small, algorithms: [.Rs256])
+    }
+}
+
+@test
+fn everyAlgorithmSignsAndVerifies() throws {
+    let rsa = JsonWebKey(RsaPrivateKey.generate(bits: 2048).anyKey)
+    let cases: (JwsAlgorithm, JsonWebKey)[>..] = [
+        (.Hs256, JsonWebKey(.random(byteCount: 32))),
+        (.Hs384, JsonWebKey(.random(byteCount: 48))),
+        (.Hs512, JsonWebKey(.random(byteCount: 64))),
+        (.Rs256, rsa), (.Rs384, rsa), (.Rs512, rsa),
+        (.Ps256, rsa), (.Ps384, rsa), (.Ps512, rsa),
+        (.Es256, JsonWebKey(EcdsaPrivateKey<P256>.generate().anyKey)),
+        (.Es384, JsonWebKey(EcdsaPrivateKey<P384>.generate().anyKey)),
+        (.Es512, JsonWebKey(EcdsaPrivateKey<P521>.generate().anyKey)),
+        (.EdDsa, JsonWebKey(Ed25519PrivateKey.generate().anyKey)),
+    ]
+    for (algorithm, key) in cases {
+        expect(JwsAlgorithm.named(algorithm.name) == algorithm)
+        var jws = JsonWebSignature(payload: algorithm.name.utf8.toArray())
+        try jws.sign(with: key, algorithm: algorithm)
+        let read = try JsonWebSignature.parse(compact: try jws.compact())
+        expect(try read.verify(with: key.publicJwk ?? key, algorithms: [algorithm]).algorithm == algorithm.name)
+        // An algorithm of the same key's kind but another hash does not verify it.
+        for other in JwsAlgorithm.cases() {
+            if other != algorithm && other != .Unsecured {
+                expect((try? read.verify(with: key, algorithms: [other])) == none, "\(algorithm.name) as \(other.name)")
+            }
+        }
+    }
+
+    // ECDSA of another curve: the key is not one the algorithm takes.
+    var jws = JsonWebSignature(payload: [])
+    expectThrows(JoseError.self) { try jws.sign(with: JsonWebKey(EcdsaPrivateKey<P256>.generate().anyKey), algorithm: .Es384) }
+}
+
+@test
+fn aSignatureThatIsNoSignatureIsRefused() throws {
+    let key = JsonWebKey(EcdsaPrivateKey<P256>.generate().anyKey)
+    let header = Base64UrlText.of("{\"alg\":\"ES256\"}")
+    let read = try JsonWebSignature.parse(compact: header + ".e30.AAAA")
+    expectThrows(JoseError.InvalidSignature) { _ = try read.verify(with: key, algorithms: [.Es256]) }
+}
+
+@test(arguments: [
+    ("a.b", "a JWS in compact form has three parts, not 2"),
+    ("a.b.c.d", "a JWS in compact form has three parts, not 4"),
+    ("e30.e30.", "a JWS signature without 'alg'"),
+    ("!.e30.", "the protected header of a JWS is not Base64url"),
+    ("eyJhbGciOiJIUzI1NiJ9.!.", "the payload of a JWS is not Base64url"),
+    ("eyJhbGciOiJIUzI1NiJ9.e30.!", "the signature of a JWS is not Base64url"),
+    ("WzFd.e30.", "the protected header of a JWS is not a JSON object"),
+    ("eyJhIjoxLCJhIjoyfQ.e30.", "the protected header of a JWS is not JSON"),
+    ("eyJhbGciOiJIUzI1NiIsImNyaXQiOlsiZXhwIl19.e30.", "a critical header member the library does not understand: 'exp'"),
+    ("eyJhbGciOiJIUzI1NiIsImNyaXQiOltdfQ.e30.", "'crit' is not a list of names"),
+])
+fn malformedCompactFormsAreRefused(_ text: String, _ reason: String) {
+    expectThrows(saying: reason) { _ = try JsonWebSignature.parse(compact: text) }
+}
+
+@test(arguments: [
+    (#"{"payload":"e30","signatures":[]}"#, "a JWS without signatures"),
+    (#"{"payload":"e30","signatures":[{"protected":"eyJhbGciOiJIUzI1NiJ9"}]}"#, "a JWS signature without 'signature'"),
+    (#"{"payload":"e30","protected":"eyJhbGciOiJIUzI1NiJ9","signature":"","signatures":[]}"#, "a JWS in both JSON forms"),
+    (#"{"payload":"e30","header":1,"signature":""}"#, "'header' of a JWS signature is not a JSON object"),
+    (#"{"payload":"e30","protected":"eyJhbGciOiJIUzI1NiJ9","header":{"alg":"HS256"},"signature":""}"#, "a JWS has 'alg' in both its headers"),
+    (#"{"payload":"e30","header":{"alg":"HS256","crit":["b64"]},"signature":""}"#, "'crit' is in a JWS's unprotected header"),
+    (#"{"payload":1,"header":{"alg":"HS256"},"signature":""}"#, "'payload' of a JWS is not text"),
+])
+fn malformedJsonFormsAreRefused(_ text: String, _ reason: String) {
+    expectThrows(saying: reason) { _ = try JsonWebSignature.parse(json: text) }
+}
+
+@test
+fn aDetachedPayloadIsGivenOnlyForOneLeftOut() throws {
+    expectThrows(saying: "a JWS whose payload is given though it is not detached") {
+        _ = try JsonWebSignature.parse(compact: signed[3].compact!, detachedPayload: [1])
+    }
+
+    let read = try JsonWebSignature.parse(compact: signed[4].compact!, detachedPayload: signed[4].payload.utf8.toArray())
+    let other = try JsonWebSignature.parse(compact: signed[4].compact!, detachedPayload: [1, 2])
+    _ = try read.verify(with: keysOf(signed[4]), algorithms: [.Hs256])
+    expectThrows(JoseError.InvalidSignature) { _ = try other.verify(with: keysOf(signed[4]), algorithms: [.Hs256]) }
+}
+
+@test
+fn formsThatCannotHoldTheJwsAreRefused() throws {
+    let several = try JsonWebSignature.parse(json: signed[7].json)
+    expectThrows(saying: "a JWS in compact form has one signature and a protected header alone") { _ = try several.compact() }
+    expectThrows(saying: "a JWS in the flattened JSON form has one signature, not 3") { _ = try several.json(flattened: true) }
+    let unprotected = try JsonWebSignature.parse(json: signed[5].json)
+    expectThrows(saying: "a JWS in compact form has one signature and a protected header alone") { _ = try unprotected.compact() }
+    expect(sameJson(try unprotected.json(flattened: true), signed[5].flattened!))
+}
+
+@test
+fn aHeaderNamingAnotherAlgorithmIsRefused() {
+    var jws = JsonWebSignature(payload: [])
+    let key = JsonWebKey(.random(byteCount: 32))
+    expectThrows(saying: "a header that names 'HS512' for a signature by HS256") {
+        try jws.sign(with: key, algorithm: .Hs256, protectedHeader: JoseHeader(algorithm: "HS512"))
+    }
+}
+
+@test
+fn anAlgorithmTheLibraryHasNotIsRefused() throws {
+    let read = try JsonWebSignature.parse(compact: Base64UrlText.of("{\"alg\":\"HS1\"}") + ".e30.")
+    expectThrows(saying: "a JWS algorithm the library does not have: 'HS1'") {
+        _ = try read.verify(with: JsonWebKey(.random(byteCount: 32)), algorithms: [.Hs256])
+    }
+}
+
+@test
+fn aKeySetChoosesByKeyId() throws {
+    let jws = try JsonWebSignature.parse(compact: signed[3].compact!)
+    var keys = keysOf(signed[3])
+    keys.keys[0].keyId = "another"
+    expectThrows(saying: "no key of id '018c0ae5-4d9b-471b-bfd6-eef314bc7037'") { _ = try jws.verify(with: keys, algorithms: [.Hs256]) }
+    // A key alone is tried whatever its id.
+    _ = try jws.verify(with: keys.keys[0], algorithms: [.Hs256])
+}

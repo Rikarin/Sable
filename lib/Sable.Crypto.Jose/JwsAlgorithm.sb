@@ -1,0 +1,199 @@
+module Sable.Crypto.Jose
+
+import Sable.Crypto
+
+/// How a JWS is signed (RFC 7518 §3, RFC 8037 §3.1). `Unsecured` is
+/// "none", which is not signed at all: nothing that verifies takes it
+/// unless it is among the algorithms allowed.
+///
+/// ```sable
+/// assert(JwsAlgorithm.named("ES256") == .Es256)
+/// assert(JwsAlgorithm.Ps384.name == "PS384")
+/// assert(JwsAlgorithm.named("HS1") == none)
+/// ```
+@derive(Equatable, Hashable, Debug, CaseIterable)
+public enum JwsAlgorithm: Sendable {
+    /// HMAC with SHA-256, of a secret key of 32 bytes or more.
+    Hs256
+    Hs384
+    Hs512
+
+    /// RSASSA-PKCS1-v1_5 with SHA-256, of an RSA key of 2048 bits or more.
+    Rs256
+    Rs384
+    Rs512
+
+    /// RSASSA-PSS with SHA-256 and MGF1 with it, a salt of 32 bytes.
+    Ps256
+    Ps384
+    Ps512
+
+    /// ECDSA of P-256 and SHA-256.
+    Es256
+
+    /// ECDSA of P-384 and SHA-384.
+    Es384
+
+    /// ECDSA of P-521 and SHA-512.
+    Es512
+
+    /// Ed25519 ("EdDSA", RFC 8037).
+    EdDsa
+
+    /// "none": not signed.
+    Unsecured
+
+    /// Its name in a header.
+    public var name: String => match self {
+        case .Hs256     => "HS256"
+        case .Hs384     => "HS384"
+        case .Hs512     => "HS512"
+        case .Rs256     => "RS256"
+        case .Rs384     => "RS384"
+        case .Rs512     => "RS512"
+        case .Ps256     => "PS256"
+        case .Ps384     => "PS384"
+        case .Ps512     => "PS512"
+        case .Es256     => "ES256"
+        case .Es384     => "ES384"
+        case .Es512     => "ES512"
+        case .EdDsa     => "EdDSA"
+        case .Unsecured => "none"
+    }
+
+    /// The algorithm of that name, if the library has it.
+    public static fn named(_ name: String) -> JwsAlgorithm? {
+        for algorithm in JwsAlgorithm.cases() {
+            if algorithm.name == name {
+                return algorithm
+            }
+        }
+
+        return none
+    }
+
+    /// The hash function it signs a digest of.
+    var hashAlgorithm: HashAlgorithm => match self {
+        case .Hs384 | .Rs384 | .Ps384 | .Es384 => .Sha384
+        case .Hs512 | .Rs512 | .Ps512 | .Es512 => .Sha512
+        default                                => .Sha256
+    }
+
+    /// The signature of the input by the key, which must be one the
+    /// algorithm takes and say nothing against it.
+    fn sign(_ input: U8[:], with key: JsonWebKey) throws(JoseError) -> U8[>..] {
+        try key.check(algorithm: name, use: "sig", operations: ["sign"])
+        match (self, key.material) {
+            case (.Hs256, .Symmetric(let secret)) => {
+                try checkSecret(secret)
+                return Hmac<Sha256>.authenticationCode(for: input, using: secret).bytes
+            }
+            case (.Hs384, .Symmetric(let secret)) => {
+                try checkSecret(secret)
+                return Hmac<Sha384>.authenticationCode(for: input, using: secret).bytes
+            }
+            case (.Hs512, .Symmetric(let secret)) => {
+                try checkSecret(secret)
+                return Hmac<Sha512>.authenticationCode(for: input, using: secret).bytes
+            }
+            case (_, .Private(.Rsa(let own))) => {
+                try checkRsa(own.publicKey)
+                return match self {
+                    case .Rs256 | .Rs384 | .Rs512 => own.sign(input, padding: .Pkcs1(hashAlgorithm))
+                    case .Ps256 | .Ps384 | .Ps512 => own.sign(input, padding: .Pss(hashAlgorithm))
+                    default                       => throw unsuitable(key)
+                }
+            }
+            case (.Es256, .Private(.P256(let own)))    => return own.sign(input, hash: .Sha256).bytes
+            case (.Es384, .Private(.P384(let own)))    => return own.sign(input, hash: .Sha384).bytes
+            case (.Es512, .Private(.P521(let own)))    => return own.sign(input, hash: .Sha512).bytes
+            case (.EdDsa, .Private(.Ed25519(let own))) => return own.sign(input)
+            default                                    => throw unsuitable(key)
+        }
+    }
+
+    /// Whether the signature is the key's of the input; throws if the key
+    /// is not one the algorithm takes.
+    fn isValid(_ signature: U8[:], for input: U8[:], key: JsonWebKey) throws(JoseError) -> Bool {
+        try key.check(algorithm: name, use: "sig", operations: ["verify"])
+        if let secret = secretOf(key) {
+            try checkSecret(secret)
+            return match self {
+                case .Hs256 => Hmac<Sha256>.isValid(signature, for: input, using: secret)
+                case .Hs384 => Hmac<Sha384>.isValid(signature, for: input, using: secret)
+                case .Hs512 => Hmac<Sha512>.isValid(signature, for: input, using: secret)
+                default     => throw unsuitable(key)
+            }
+        }
+
+        guard let publicKey = key.publicKey else {
+            throw unsuitable(key)
+        }
+
+        match (self, publicKey) {
+            case (_, .Rsa(let own)) => {
+                try checkRsa(own)
+                return match self {
+                    case .Rs256 | .Rs384 | .Rs512 => own.isValid(signature, for: input, padding: .Pkcs1(hashAlgorithm))
+                    case .Ps256 | .Ps384 | .Ps512 => own.isValid(signature, for: input, padding: .Pss(hashAlgorithm))
+                    default                       => throw unsuitable(key)
+                }
+            }
+            case (.Es256, .P256(let own)) => {
+                guard let read = try? EcdsaSignature<P256>(signature) else {
+                    return false
+                }
+
+                return own.isValid(read, for: input, hash: .Sha256)
+            }
+            case (.Es384, .P384(let own)) => {
+                guard let read = try? EcdsaSignature<P384>(signature) else {
+                    return false
+                }
+
+                return own.isValid(read, for: input, hash: .Sha384)
+            }
+            case (.Es512, .P521(let own)) => {
+                guard let read = try? EcdsaSignature<P521>(signature) else {
+                    return false
+                }
+
+                return own.isValid(read, for: input, hash: .Sha512)
+            }
+            case (.EdDsa, .Ed25519(let own)) => return own.isValid(signature, for: input)
+            default                          => throw unsuitable(key)
+        }
+    }
+
+    fn secretOf(_ key: JsonWebKey) -> SymmetricKey? {
+        if case .Symmetric(let secret) = key.material {
+            return secret
+        }
+
+        return none
+    }
+
+    fn unsuitable(_ key: JsonWebKey) -> JoseError {
+        let kind = match key.material {
+            case .Symmetric(_)     => "a secret key"
+            case .Private(let own) => "a private key \(own.debugDescription())"
+            case .Public(let own)  => "a public key \(own.debugDescription())"
+        }
+
+        return .UnsuitableKey(reason: "\(kind) is not one \(name) takes")
+    }
+
+    /// RFC 7518 §3.2: a key as long as the digest, at least.
+    fn checkSecret(_ secret: SymmetricKey) throws(JoseError) {
+        if secret.byteCount < hashAlgorithm.digestByteCount {
+            throw .UnsuitableKey(reason: "a key of \(secret.byteCount) bytes for \(name), which takes \(hashAlgorithm.digestByteCount) at least")
+        }
+    }
+
+    /// RFC 7518 §3.3: 2048 bits, at least.
+    fn checkRsa(_ key: RsaPublicKey) throws(JoseError) {
+        if key.bitCount < 2048 {
+            throw .UnsuitableKey(reason: "an RSA key of \(key.bitCount) bits for \(name), which takes 2048 at least")
+        }
+    }
+}

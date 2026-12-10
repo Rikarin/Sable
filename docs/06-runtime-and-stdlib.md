@@ -1778,6 +1778,10 @@ Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     secureZero; Ed25519, ECDSA (P-256, P-384, P-521) and RSA
                     (PSS, PKCS #1 v1.5) signatures, X25519 and ECDH, keys in
                     PEM, DER (SPKI, PKCS #8, PKCS #1, SEC 1) and JWK
+Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
+                    thumbprints), JsonWebSignature (RFC 7515, every form),
+                    JsonWebToken, JwtClaims and JwtValidator (RFC 7519,
+                    RFC 8725's checks)
 Sable.Crypto.X509   Certificate, CertificateVerifier (RFC 5280 paths, name
                     constraints, host names, revocation lists), TrustStore
                     (the system's), CertificateBuilder, CertificateRequest

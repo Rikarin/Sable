@@ -884,21 +884,46 @@ moves to the heap and no header is needed for the runtime to grow it. A
 literal of constants, a constant of the program that is copied to the
 heap the first time it is changed, is made in the frame when it is
 changed there (written, or appended to so), so that the change allocates
-nothing. One appended to in a loop, sliced, changed while a loop goes
-over it, handed to the runtime or to a callee that may keep or grow it,
-of elements of a size known only at run time, or built with debug
-information keeps the runtime's header. Appended to in a loop, it may
-outgrow any room, and the runtime's growth reads and rewrites the header
-(its count, capacity, elements' address and the flag that it is in the
-frame) and moves the elements to the heap; one appended to a counted
-number of times that also keeps its header (sliced, say) is still given
-room in the frame for the appends (`StackHeaders.Room`), its capacity
-theirs too, and appends there, inline. Sliced, it is
-made in the frame when no slice outlives the function (a slice followed
-as a copy is): a slice is a counted reference to the header, through
-which it reads the elements' address, so its destroys stay counted and a
-write through the slice copies the run first; before, a slice kept the
-literal on the heap. An
+nothing. One appended to in a loop, or more times than 16, is laid out as
+one lent, with room for 128 bytes of elements more
+(`StackHeaders.grownRoom`), its elements' address read from the header for
+each element: past that room the runtime moves the elements to a buffer
+of their own, or resizes it (`sable_frame_array_grow`), and its destroy
+frees that buffer. Where every object is tracked (`SABLE_CHECK_LEAKS`, for
+the heap's snapshots, `sable_heap_tracked`) they move instead to an array
+of the heap, the same in layout, which the slot holds from then on and
+its destroy releases; one of counted elements is then given no room, so
+that its first append makes that array. Given room (`reserveCapacity`),
+appended to from a slice or cut short (`array_reserve`,
+`array_append_all`, `array_truncate`), it grows so too, through the
+runtime's frame forms of those calls; emptied (`= []`) and appended to
+again, it is in the frame again, empty. Sliced, it is lent to its slices,
+which view it through the header written in the frame and hold it
+uncounted, made with no retain and let go of with no release, when its
+elements are trivial and never written. Written, or of counted elements,
+it is held: the header's first word of counts, which nothing else reads,
+counts it and its slices, the last of them to go releasing the elements,
+so that a slice reads them after the array is let go of; a write while a
+slice holds it first moves it to an array of the heap
+(`sable_frame_array_copy`), which the slot holds from then on as any
+array, retained by the slices made of it, so that the slices see the
+elements as they were. One sliced that also grows or is emptied, changed
+while a loop goes over it, handed to a callee that may keep or write it,
+of elements of a size known only at run time or in an inline frame block
+(#765), or built with debug information keeps the runtime's header, as
+does one handed to the runtime other than to read, write, slice or grow
+it as above: `array_address`, `array_append_holes`, `array_append_raw`,
+`array_append_repeating`, `array_append_utf8`, `array_capacity`,
+`array_clear`, `array_get_in_bounds`, `array_lend_range`,
+`array_mismatch`, `array_of_slice`, `array_of_slice_take`,
+`array_remove_last`, `array_return_range`, `array_rotate`,
+`array_shares`, `array_store_slice`, `array_take` and `array_unshare`. One
+appended to a counted number of times that also keeps its header is still
+given room in the frame for the appends (`StackHeaders.Room`), its
+capacity theirs too, and appends there, inline. Kept on the heap, a slice
+is a counted reference to the header, through which it reads the
+elements' address, so its destroys stay counted and a write through the
+slice copies the run first. An
 inline block that nothing copies, kept in a slot destroyed uncounted, is
 its only reference all its life, in the frame or on the heap once it
 outgrew it, and never immortal: each write reaches its bytes with no test

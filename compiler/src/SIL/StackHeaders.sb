@@ -329,10 +329,21 @@ public struct StackHeaders {
             let grows = flow.grows || flow.appends > StackHeaders.mostAppends
 
             // Sliced: a slice reads its elements where they are, after the
-            // array is let go of, too, and sees no write to it. Its elements
-            // are trivial, then, never written, moved or emptied.
-            if flow.sliced && (grows || flow.writes || !(literal.type as! ArrayType).element.isTrivial || flow.destroys.contains(where: { $0 is StoreInst })) {
+            // array is let go of, too, and sees no write to it. One that
+            // grows or is emptied keeps its header. One written, or of
+            // counted elements, is held: the frame's header counts the
+            // array and its slices, and the last of them to go releases the
+            // elements; a write while a slice holds it moves it to the heap
+            // first (sable_frame_array_copy), so that the slice sees none.
+            if flow.sliced && (grows || flow.destroys.contains(where: { $0 is StoreInst })) {
                 continue
+            }
+
+            if flow.sliced && (flow.writes || !(literal.type as! ArrayType).element.isTrivial) {
+                _ = result.held.insert(literal)
+                if flow.writes {
+                    _ = result.moved.insert(literal)
+                }
             }
 
             _ = result.arrays.insert(literal)
@@ -348,7 +359,7 @@ public struct StackHeaders {
 
             for holder in flow.holders {
                 if holder.type is SliceType {
-                    _ = result.slices.insert(holder)
+                    result.slices[holder] = literal
                 } else if let slot = holder as? AllocStackInst, slot.elementType is SliceType { } else {
                     result.holders[holder] = literal
                 }
@@ -359,7 +370,7 @@ public struct StackHeaders {
             }
 
             for destroy in flow.sliceDestroys {
-                _ = result.sliceDestroys.insert(destroy)
+                result.sliceDestroys[destroy] = literal
             }
         }
 
@@ -1132,11 +1143,22 @@ public final class HeaderlessArrays {
     /// room they were made with (sable_frame_array_grow).
     public var grown: Set<BuiltinInst> = Set<BuiltinInst>()
 
-    /// The slices of such arrays (and of their slices), which hold them
-    /// uncounted: made with no retain, their destroys, and those of the
-    /// slots that hold them, nothing.
-    public var slices: Set<SilValue> = Set<SilValue>()
-    public var sliceDestroys: Set<SilInstruction> = Set<SilInstruction>()
+    /// The slices of such arrays (and of their slices), each of the literal
+    /// it views, which hold them uncounted: made with no retain, their
+    /// destroys, and those of the slots that hold them, nothing; of one
+    /// held, counted in the frame's header.
+    public var slices: Dictionary<SilValue, BuiltinInst> = [:]
+    public var sliceDestroys: Dictionary<SilInstruction, BuiltinInst> = [:]
+
+    /// Those sliced and written, or sliced of counted elements: laid out as
+    /// those lent, the header's first word of counts the number of them and
+    /// their slices still held, the last to go releasing the elements.
+    public var held: Set<BuiltinInst> = Set<BuiltinInst>()
+
+    /// Of those held, the ones written: a write while a slice holds one
+    /// moves it to an array of the heap, which the slot holds from then on
+    /// as any array, its header read for its elements.
+    public var moved: Set<BuiltinInst> = Set<BuiltinInst>()
 
     /// The values that are such an array, and the slots that hold one.
     public var holders: Dictionary<SilValue, BuiltinInst> = [:]

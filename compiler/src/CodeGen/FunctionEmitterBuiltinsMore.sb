@@ -542,7 +542,12 @@ extension FunctionEmitter {
             // of its header, what that function reads, and the
             // capacity, as the runtime's would be; nothing counted.
             if frameArrays.lent.contains(builtin) {
-                let lent = frameArrays.grown.contains(builtin) ? frameBlock(builtin) : scratch(lentArrayType(builtin), align: LlvmEmitter.heapAlign)
+                let lent = frameArrays.grown.contains(builtin) || frameArrays.held.contains(builtin) ? frameBlock(builtin) : scratch(lentArrayType(builtin), align: LlvmEmitter.heapAlign)
+                // Held by its slices: itself the one counted to start with.
+                if frameArrays.held.contains(builtin) {
+                    line("store i32 1, ptr \(frameHolds(builtin))")
+                }
+
                 let countField = fresh()
                 let capacityField = fresh()
                 let elementsField = fresh()
@@ -658,6 +663,10 @@ extension FunctionEmitter {
         // The only reference to elements that never move: written where they are.
         if name == "array_set" || name == "array_set_unique" {
             if let frameWritten = frameArray(builtin.operands[0]) {
+                if frameArrays.moved.contains(frameWritten) {
+                    unshareFrameArray(frameWritten, operands[0])
+                }
+
                 let elementType = LlvmEmitter.type((frameWritten.type as! ArrayType).element)
                 let element = frameSlotElement(frameWritten, operands[0], operands[1], !builtin.inBounds)
                 let scope = builtin.aliasScope > 0 ? ", !alias.scope \(emitter.aliasScopeList(function, builtin.aliasScope))" : ""
@@ -678,12 +687,20 @@ extension FunctionEmitter {
 
         if name == "array_element_addr" || name == "array_element_addr_unique" {
             if let frameAddressed = frameArray(builtin.operands[0]) {
+                if name == "array_element_addr_unique" && frameArrays.moved.contains(frameAddressed) {
+                    unshareFrameArray(frameAddressed, operands[0])
+                }
+
                 names[builtin] = frameSlotElement(frameAddressed, operands[0], operands[1], !builtin.inBounds)
                 return true
             }
         }
 
-        if name == "array_make_unique" && frameArray(builtin.operands[0]) != none {
+        if name == "array_make_unique", let unique = frameArray(builtin.operands[0]) {
+            if frameArrays.moved.contains(unique) {
+                unshareFrameArray(unique, operands[0])
+            }
+
             return true
         }
 
@@ -1304,6 +1321,8 @@ extension FunctionEmitter {
             let count = count(operands[0])
             if name == "slice_of" && !viewsFrame(builtin.operands[0]) {
                 retainBuffer(operands[0])
+            } else if name == "slice_of", let viewed = frameViewed(builtin.operands[0]), frameArrays.held.contains(viewed) {
+                holdFrameArray(viewed, operands[0])
             }
 
             names[builtin] = makeSlice(builtin.type as! SliceType, operands[0], "0", count)
@@ -1415,6 +1434,8 @@ extension FunctionEmitter {
             line("\(held) = select i1 \(empty), ptr null, ptr \(buffer)")
             if name == "array_slice" && !viewsFrame(builtin.operands[0]) {
                 retainBuffer(held)
+            } else if name == "array_slice", let viewed = frameViewed(builtin.operands[0]), frameArrays.held.contains(viewed) {
+                holdFrameArray(viewed, held)
             }
 
             line("\(first) = add i64 \(start), \(from)")

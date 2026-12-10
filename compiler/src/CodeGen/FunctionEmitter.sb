@@ -305,7 +305,10 @@ extension FunctionEmitter {
     fn frameArray(_ value: SilValue) -> BuiltinInst? => frameArrays.holders[value]
 
     /// Whether a value is a headerless array, or a slice of one: viewed with no count.
-    fn viewsFrame(_ value: SilValue) -> Bool => frameArrays.holders[value] != none || frameArrays.slices.contains(value)
+    fn viewsFrame(_ value: SilValue) -> Bool => frameArrays.holders[value] != none || frameArrays.slices[value] != none
+
+    /// The headerless array literal a slice views, or the value or slot that is one.
+    fn frameViewed(_ value: SilValue) -> BuiltinInst? => frameArrays.holders[value] ?? frameArrays.slices[value]
 
     /// The layout of a headerless array lent to a function: a header, of which that function reads the count and the elements' address, and the elements.
     fn lentArrayType(_ literal: BuiltinInst) -> String => "{ %SableArrayHeader, [\(frameCapacity(literal)) x \(LlvmEmitter.type((literal.type as! ArrayType).element))] }"
@@ -331,8 +334,9 @@ extension FunctionEmitter {
     /// it points: past its header, for one lent, or its count, for one
     /// appended to.
     fn frameElements(_ literal: BuiltinInst, _ array: String) -> String {
-        // One that grows: where its header says, in the frame or moved out.
-        if frameArrays.grown.contains(literal) {
+        // One that grows, or is moved by a write: where its header says,
+        // in the frame or moved out.
+        if frameArrays.grown.contains(literal) || frameArrays.moved.contains(literal) {
             let field = fresh()
             let elements = fresh()
             line("\(field) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 3")
@@ -431,6 +435,115 @@ extension FunctionEmitter {
     /// 'emptied': the slot of one that grows, emptied to be appended to
     /// again, which holds it again as it was made, empty: its count 0.
     fn destroyFrameArray(_ literal: BuiltinInst, _ array: String, _ mayBeNull: Bool, emptied: String? = none) {
+        // One its slices hold: the frame's count of them, or the array of the heap it moved to.
+        if frameArrays.held.contains(literal) {
+            letGoOfFrameArray(literal, array)
+            return
+        }
+
+        releaseFrameArray(literal, array, mayBeNull, emptied: emptied)
+    }
+
+    /// Where a held array (StackHeaders.findArrays) counts itself and its
+    /// slices: the first word of counts of the frame's header, which nothing
+    /// else reads.
+    fn frameHolds(_ literal: BuiltinInst) -> String {
+        let field = fresh()
+        line("\(field) = getelementptr inbounds %SableObjectHeader, ptr \(frameBlock(literal)), i32 0, i32 1")
+        return field
+    }
+
+    /// A slice made of a held array, or the array: 'buffer' the frame's, one
+    /// more counted there; null (an empty slice), nothing; else the array of
+    /// the heap it moved to, retained.
+    fn holdFrameArray(_ literal: BuiltinInst, _ buffer: String) {
+        let inFrame = fresh()
+        let frame = newLabel("holdframe")
+        let other = newLabel("holdheap")
+        let done = newLabel("held")
+        line("\(inFrame) = icmp eq ptr \(buffer), \(frameBlock(literal))")
+        line("br i1 \(inFrame), label %\(frame), label %\(other)")
+        continueAt(frame)
+        let field = frameHolds(literal)
+        let count = fresh()
+        let more = fresh()
+        line("\(count) = load i32, ptr \(field)")
+        line("\(more) = add nuw i32 \(count), 1")
+        line("store i32 \(more), ptr \(field)")
+        line("br label %\(done)")
+        continueAt(other)
+        line("call void @sable_retain(ptr \(buffer))")
+        line("br label %\(done)")
+        continueAt(done)
+    }
+
+    /// A held array or a slice of it let go of: one fewer counted in the
+    /// frame, the last releasing the elements there; an empty slice,
+    /// nothing; the array of the heap it moved to, released.
+    fn letGoOfFrameArray(_ literal: BuiltinInst, _ buffer: String) {
+        let inFrame = fresh()
+        let frame = newLabel("letgoframe")
+        let other = newLabel("letgoheap")
+        let last = newLabel("letgolast")
+        let done = newLabel("letgone")
+        line("\(inFrame) = icmp eq ptr \(buffer), \(frameBlock(literal))")
+        line("br i1 \(inFrame), label %\(frame), label %\(other)")
+        continueAt(frame)
+        let field = frameHolds(literal)
+        let count = fresh()
+        let fewer = fresh()
+        let empty = fresh()
+        line("\(count) = load i32, ptr \(field)")
+        line("\(fewer) = sub i32 \(count), 1")
+        line("store i32 \(fewer), ptr \(field)")
+        line("\(empty) = icmp eq i32 \(fewer), 0")
+        line("br i1 \(empty), label %\(last), label %\(done)")
+        continueAt(last)
+        releaseFrameArray(literal, frameBlock(literal), false)
+        line("br label %\(done)")
+        continueAt(other)
+        line("call void @sable_release(ptr \(buffer))")
+        line("br label %\(done)")
+        continueAt(done)
+    }
+
+    /// A held array written: while a slice holds it in the frame, first
+    /// moved to an array of the heap the slot holds from then on
+    /// (sable_frame_array_copy), the frame's left to the slices; one moved
+    /// already made unique as any array is.
+    fn unshareFrameArray(_ literal: BuiltinInst, _ slot: String) {
+        let element = (literal.type as! ArrayType).element
+        let array = fresh()
+        let inFrame = fresh()
+        let frame = newLabel("unshareframe")
+        let copy = newLabel("unsharecopy")
+        let other = newLabel("unshareheap")
+        let done = newLabel("unshared")
+        line("\(array) = load ptr, ptr \(slot), !tbaa \(LlvmEmitter.tbaaReference)")
+        line("\(inFrame) = icmp eq ptr \(array), \(frameBlock(literal))")
+        line("br i1 \(inFrame), label %\(frame), label %\(other)")
+        continueAt(frame)
+        let field = frameHolds(literal)
+        let count = fresh()
+        let shared = fresh()
+        line("\(count) = load i32, ptr \(field)")
+        line("\(shared) = icmp ugt i32 \(count), 1")
+        line("br i1 \(shared), label %\(copy), label %\(done)")
+        continueAt(copy)
+        let fewer = fresh()
+        siteForRuntime()
+        line("call void @sable_frame_array_copy(ptr \(slot), ptr \(arrayMetadataOf(ArrayType(element))))")
+        line("\(fewer) = sub i32 \(count), 1")
+        line("store i32 \(fewer), ptr \(field)")
+        line("br label %\(done)")
+        continueAt(other)
+        makeUnique(slot, ArrayType(element))
+        line("br label %\(done)")
+        continueAt(done)
+    }
+
+    /// The elements of a headerless array released, each where it is (destroyFrameArray).
+    fn releaseFrameArray(_ literal: BuiltinInst, _ array: String, _ mayBeNull: Bool, emptied: String? = none) {
         let element = (literal.type as! ArrayType).element
         let grows = frameArrays.grown.contains(literal)
         if element.isTrivial && !grows {

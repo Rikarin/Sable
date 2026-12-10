@@ -804,6 +804,22 @@ void sable_frame_array_append_all(SableArray **slot, const SableMetadata *type, 
     array->count += count;
 }
 
+// A frame array with no runtime header that its slices hold
+// (StackHeaders.findArrays), in 'slot', written while a slice still does:
+// its elements copied to an array of the heap the slot holds from then on,
+// so that the slices see the frame's as they were. The frame's count of
+// its holders is the compiler's to lower.
+SABLE_SLOW void sable_frame_array_copy(SableArray **slot, const SableMetadata *type) {
+    SableArray *frame = *slot;
+    int64_t size = type->element_size;
+    SableArray *heap = sable_alloc(type, (int64_t)sizeof(SableArray));
+    heap->elements = frame->count == 0 ? NULL : buffer_alloc(frame->count * size);
+    elements_copy(type, heap->elements, frame->elements, frame->count);
+    heap->count = frame->count;
+    heap->capacity = frame->count;
+    *slot = heap;
+}
+
 // The buffer such an array's elements moved to, freed as it is destroyed.
 void sable_frame_array_free(SableArray *array, int64_t element_size) {
     buffer_free(array->elements, array->capacity * element_size);

@@ -1,0 +1,125 @@
+module Sable.Crypto.Jose
+
+import Sable.Crypto
+
+/// How a JWE's content is encrypted, 'enc' (RFC 7518 §5): AES-GCM, or AES
+/// in CBC mode with an HMAC of SHA-2 (§5.2).
+///
+/// ```sable
+/// assert(JweEncryption.named("A128CBC-HS256") == .A128CbcHs256)
+/// assert(JweEncryption.A256Gcm.keyByteCount == 32)
+/// ```
+@derive(Equatable, Hashable, Debug, CaseIterable)
+public enum JweEncryption: Sendable {
+    A128CbcHs256
+    A192CbcHs384
+    A256CbcHs512
+    A128Gcm
+    A192Gcm
+    A256Gcm
+
+    /// Its name in a header.
+    public var name: String => match self {
+        case .A128CbcHs256 => "A128CBC-HS256"
+        case .A192CbcHs384 => "A192CBC-HS384"
+        case .A256CbcHs512 => "A256CBC-HS512"
+        case .A128Gcm      => "A128GCM"
+        case .A192Gcm      => "A192GCM"
+        case .A256Gcm      => "A256GCM"
+    }
+
+    /// The encryption of that name, if the library has it.
+    public static fn named(_ name: String) -> JweEncryption? {
+        for encryption in JweEncryption.cases() {
+            if encryption.name == name {
+                return encryption
+            }
+        }
+
+        return none
+    }
+
+    /// How long its key is: of the CBC ones, the MAC's and the cipher's.
+    public var keyByteCount: Int => match self {
+        case .A128CbcHs256 => 32
+        case .A192CbcHs384 => 48
+        case .A256CbcHs512 => 64
+        case .A128Gcm      => 16
+        case .A192Gcm      => 24
+        case .A256Gcm      => 32
+    }
+
+    /// How long an initialization vector is.
+    var ivByteCount: Int => isGcm ? 12 : 16
+
+    var isGcm: Bool => self == .A128Gcm || self == .A192Gcm || self == .A256Gcm
+
+    /// The plaintext encrypted under the key, with the IV, and the tag of
+    /// it and the additional data.
+    fn encrypt(_ plaintext: U8[:], key: SymmetricKey, iv: U8[:], additionalData: U8[:]) throws(JoseError) -> (U8[>..], U8[>..]) {
+        let bytes = key.bytes()
+        if bytes.count != keyByteCount {
+            throw .UnsuitableKey(reason: "a key of \(bytes.count) bytes for \(name), which takes \(keyByteCount)")
+        }
+
+        do {
+            if isGcm {
+                let box = try AesGcm(key: key).seal(plaintext, nonce: iv, associatedData: additionalData)
+                return (box.ciphertext, box.tag)
+            }
+
+            let half = keyByteCount / 2
+            let ciphertext = try Hazmat.AesCbc(key: SymmetricKey(bytes[half...])).encrypt(plaintext, iv: iv)
+            return (ciphertext, cbcTag(SymmetricKey(bytes[..<half]), iv, ciphertext, additionalData))
+        } catch {
+            throw .Unsupported(reason: error.description())
+        }
+    }
+
+    /// The plaintext, if the tag is the key's of it and the additional
+    /// data.
+    fn decrypt(_ ciphertext: U8[:], key: SymmetricKey, iv: U8[:], tag: U8[:], additionalData: U8[:]) throws(JoseError) -> U8[>..] {
+        let bytes = key.bytes()
+        let tagCount = isGcm ? 16 : keyByteCount / 2
+        if bytes.count != keyByteCount || iv.count != ivByteCount || tag.count != tagCount {
+            throw .DecryptionFailed
+        }
+
+        if isGcm {
+            guard let plaintext = try? AesGcm(key: key).open(SealedBox(nonce: iv.toArray(), ciphertext: ciphertext.toArray(), tag: tag.toArray()), associatedData: additionalData) else {
+                throw .DecryptionFailed
+            }
+
+            return plaintext
+        }
+
+        let half = keyByteCount / 2
+        if !constantTimeEquals(cbcTag(SymmetricKey(bytes[..<half]), iv, ciphertext, additionalData), tag) {
+            throw .DecryptionFailed
+        }
+
+        guard let plaintext = try? Hazmat.AesCbc(key: SymmetricKey(bytes[half...])).decrypt(ciphertext, iv: iv) else {
+            throw .DecryptionFailed
+        }
+
+        return plaintext
+    }
+
+    /// RFC 7518 §5.2.2.1: the HMAC of the additional data, the IV, the
+    /// ciphertext and the data's length in bits, its first half.
+    fn cbcTag(_ key: SymmetricKey, _ iv: U8[:], _ ciphertext: U8[:], _ additionalData: U8[:]) -> U8[>..] {
+        var input = additionalData.toArray()
+        input.append(contentsOf: iv)
+        input.append(contentsOf: ciphertext)
+        var length = U8[>..](repeating: 0, count: 8)
+        length.writeU64(U64(additionalData.count) * 8, at: 0, endian: .Big)
+        input.append(contentsOf: length)
+        let code = match self {
+            case .A192CbcHs384 => Hmac<Sha384>.authenticationCode(for: input, using: key).bytes
+            case .A256CbcHs512 => Hmac<Sha512>.authenticationCode(for: input, using: key).bytes
+            default            => Hmac<Sha256>.authenticationCode(for: input, using: key).bytes
+        }
+
+        return code[..<(keyByteCount / 2)].toArray()
+    }
+}

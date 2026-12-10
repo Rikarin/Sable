@@ -1780,8 +1780,10 @@ Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     PEM, DER (SPKI, PKCS #8, PKCS #1, SEC 1) and JWK
 Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
                     thumbprints), JsonWebSignature (RFC 7515, every form),
-                    JsonWebToken, JwtClaims and JwtValidator (RFC 7519,
-                    RFC 8725's checks)
+                    JsonWebEncryption (RFC 7516: dir, AES and AES-GCM key
+                    wrap, ECDH-ES, PBES2; AES-GCM and AES-CBC-HMAC; not
+                    yet RSA), JsonWebToken, JwtClaims and JwtValidator
+                    (RFC 7519, RFC 8725's checks)
 Sable.Crypto.X509   Certificate, CertificateVerifier (RFC 5280 paths, name
                     constraints, host names, revocation lists), TrustStore
                     (the system's), CertificateBuilder, CertificateRequest

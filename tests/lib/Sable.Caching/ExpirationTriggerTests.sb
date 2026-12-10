@@ -1,0 +1,180 @@
+module ExpirationTriggerTests
+
+// MemoryCache's entries that go as a token is cancelled
+// (CacheEntryOptions.expiresWhen), and those that getOrCreate links.
+
+import Sable.Caching
+import Sable.Concurrency
+import Sable.Testing
+import Sable.Time
+
+fn tokens(_ sources: CancellationTokenSource[>..]) -> CacheEntryOptions {
+    return CacheEntryOptions(expiresWhen: sources.map { $0.token })
+}
+
+@test
+fn anEntryGoesAsAnyOfItsTokensIsCancelled() {
+    let gone = Mutex<String[>..]>([])
+    let cache = MemoryCache<String, Int>(onEvicted: { key, _value, reason in
+        gone.withLock { $0.append("\(key):\(reason)") }
+    })
+
+    let first = CancellationTokenSource()
+    let second = CancellationTokenSource()
+    cache.set("a", 1, options: tokens([first, second]))
+    cache.set("b", 2, options: tokens([first]))
+    cache.set("c", 3)
+    second.cancel()
+    expect(cache.get("a") == none && cache.get("b") == 2 && cache.count == 2)
+    first.cancel()
+    expect(cache.get("b") == none && cache.get("c") == 3 && cache.count == 1)
+    expect(gone.withLock { $0 } == ["a:Expired", "b:Expired"])
+}
+
+@test
+fn anEntrySetWithACancelledTokenGoesAtOnce() {
+    let source = CancellationTokenSource()
+    source.cancel()
+    let cache = MemoryCache<Int, Int>()
+    cache.set(1, 1, options: tokens([source]))
+    expect(cache.get(1) == none && !cache.contains(1))
+}
+
+// A value set again is not the one the old tokens were for.
+@test
+fn aTokenExpiresOnlyTheSettingItWasFor() {
+    let old = CancellationTokenSource()
+    let new = CancellationTokenSource()
+    let cache = MemoryCache<String, Int>()
+    cache.set("k", 1, options: tokens([old]))
+    cache.set("k", 2, options: tokens([new]))
+    old.cancel()
+    expect(cache.get("k") == 2)
+    cache.set("k", 3)
+    new.cancel()
+    expect(cache.get("k") == 3)
+    let again = CancellationTokenSource()
+    cache.set("k", 4, options: tokens([again]))
+    expect(cache.remove("k") == 4)
+    cache.set("k", 5)
+    again.cancel()
+    expect(cache.get("k") == 5)
+}
+
+@test
+fn clearingForgetsTheTokens() {
+    let source = CancellationTokenSource()
+    let cache = MemoryCache<String, Int>()
+    cache.set("k", 1, options: tokens([source]))
+    cache.clear()
+    cache.set("k", 2)
+    source.cancel()
+    expect(cache.get("k") == 2)
+}
+
+// A cache with an entry of the token, and whether it is still there.
+fn heldCache(_ source: CancellationTokenSource) -> () -> Bool {
+    let cache = MemoryCache<String, Int>()
+    cache.set("k", 1, options: tokens([source]))
+    return [weak cache] () => cache != none
+}
+
+@test
+fn aCacheLetGoOfIsNotKeptByItsTokens() {
+    let source = CancellationTokenSource()
+    let held = heldCache(source)
+    expect(!held())
+    source.cancel()
+}
+
+@test
+fn optionsSayTheirTokens() {
+    let source = CancellationTokenSource()
+    let options = CacheEntryOptions(expiresWhen: [source.token])
+    expect(options == CacheEntryOptions(expiresWhen: [source.token]))
+    expect(options != CacheEntryOptions())
+    expect(options.debugDescription().contains("CancellationToken(not cancelled)"))
+    expect(CancellationToken.never.debugDescription() == "CancellationToken.never")
+    source.cancel()
+    expect(source.token.debugDescription() == "CancellationToken(cancelled)")
+}
+
+@test
+async fn whatIsMadeTakesTheTokensOfWhatIsSetMeanwhile() {
+    let source = CancellationTokenSource()
+    let pages = MemoryCache<String, String>(linksEntries: true)
+    let rows = MemoryCache<Int, String>()
+    let page = try! await pages.getOrCreate("index") {
+        rows.set(1, "row", options: tokens([source]))
+        rows.set(2, "plain")
+        return "page"
+    }
+
+    expect(page == "page" && pages.get("index") == "page")
+    source.cancel()
+    expect(pages.get("index") == none && rows.get(1) == none && rows.get(2) == "plain")
+}
+
+@test
+async fn whatIsMadeLastsNoLongerThanWhatIsSetMeanwhile() {
+    let clock = TestClock()
+    let pages = MemoryCache<String, String>(clock: clock, linksEntries: true)
+    let rows = MemoryCache<Int, String>(clock: clock)
+    _ = try! await pages.getOrCreate("short", options: CacheEntryOptions(expiresAfter: .minutes(10))) {
+        rows.set(1, "row", options: CacheEntryOptions(expiresAfter: .minutes(2)))
+        rows.set(2, "row", options: CacheEntryOptions(expiresAfter: .minutes(5)))
+        return "page"
+    }
+
+    _ = try! await pages.getOrCreate("long", options: CacheEntryOptions(expiresAfter: .minutes(1))) {
+        rows.set(3, "row", options: CacheEntryOptions(expiresAfter: .minutes(2)))
+        return "page"
+    }
+
+    _ = try! await pages.getOrCreate("forever") {
+        rows.set(4, "row", options: CacheEntryOptions(expiresAfter: .minutes(3)))
+        return "page"
+    }
+
+    await clock.advance(by: .seconds(90))
+    expect(pages.get("short") == "page" && pages.get("long") == none)
+    await clock.advance(by: .seconds(60))
+    expect(pages.get("short") == none && pages.get("forever") == "page")
+    await clock.advance(by: .seconds(60))
+    expect(pages.get("forever") == none)
+}
+
+// Links go through each making: what an inner one takes, the outer takes
+// too.
+@test
+async fn linksAreNested() {
+    let source = CancellationTokenSource()
+    let outer = MemoryCache<String, Int>(linksEntries: true)
+    let inner = MemoryCache<String, Int>(linksEntries: true)
+    let value = try! await outer.getOrCreate("sum") {
+        let part = try await inner.getOrCreate("part") {
+            inner.set("leaf", 1, options: tokens([source]))
+            return 2
+        }
+
+        return part + 1
+    }
+
+    expect(value == 3)
+    source.cancel()
+    expect(outer.get("sum") == none && inner.get("part") == none)
+}
+
+@test
+async fn aCacheThatDoesNotLinkTakesNoneOfThem() {
+    let source = CancellationTokenSource()
+    let pages = MemoryCache<String, String>()
+    let rows = MemoryCache<Int, String>()
+    _ = try! await pages.getOrCreate("index") {
+        rows.set(1, "row", options: tokens([source]))
+        return "page"
+    }
+
+    source.cancel()
+    expect(pages.get("index") == "page" && rows.get(1) == none && !pages.linksEntries)
+}

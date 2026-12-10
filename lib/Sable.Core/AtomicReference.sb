@@ -1,0 +1,212 @@
+module Sable.Core
+
+// A reference many tasks load, swap and compare-and-swap without a lock.
+// The reference is kept in a box of raw memory of its own, and the cell
+// holds the box's address (0 for none), which the atomics swap. A loader
+// pins its thread (Runtime.epochPin) to read the address and copy the
+// reference out of the box: copying counts the object, which the box keeps
+// alive meanwhile. A box swapped out is kept, tagged with the epoch, until
+// no thread pinned when it was swapped out is pinned still; it is then let
+// go, and its object with it.
+//
+// A box: [the reference, the epoch it was retired in, the next retired].
+// The cell: [the box, the newest box retired], the second kept under a lock
+// writers take only to retire.
+
+/// A reference to an object that many tasks read and change at once,
+/// without a lock: .NET's `Interlocked.Exchange` and `CompareExchange` on a
+/// reference, Swift's `ManagedAtomic` of a class. Comparing is by identity
+/// (`===`). Every operation is sequentially consistent. The object is made
+/// shareable as it goes in, its count kept atomically.
+///
+/// ```sable
+/// class Config {
+///     let name: String
+///     init(_ name: String) { self.name = name }
+/// }
+/// let first = Config("first")
+/// let current = AtomicReference<Config>(first)
+/// assert(current.load()?.name == "first")
+/// assert(current.compareExchange(expected: first, desired: Config("second")).exchanged)
+/// assert(!current.compareExchange(expected: first, desired: none).exchanged)
+/// assert(current.exchange(none)?.name == "second")
+/// assert(current.load() == none)
+/// ```
+@immutable
+public final class AtomicReference<Value: AnyObject> {
+    let cell: Int
+    let lock: Int
+
+    /// An atomic holding the reference, or none.
+    public init(_ value: Value? = none) {
+        lock = Runtime.lockNew()
+        unsafe {
+            cell = RawMemory.allocate(16, 8)
+        }
+
+        Int.atomicStore(cell, AtomicReference.boxed(value), 0)
+        Int.atomicStore(cell + 8, 0, 0)
+    }
+
+    deinit {
+        // No task holds it, so none is reading a box.
+        AtomicReference.empty(Int.atomicLoad(cell, 0))
+        var retired = Int.atomicLoad(cell + 8, 0)
+        while retired != 0 {
+            let next = Int.atomicLoad(retired + 16, 0)
+            AtomicReference.empty(retired)
+            retired = next
+        }
+
+        unsafe {
+            RawMemory.free(cell)
+        }
+
+        Runtime.lockFree(lock)
+    }
+
+    /// The reference.
+    public fn load() -> Value? {
+        Runtime.epochPin()
+        let value = AtomicReference.peek(Int.atomicLoad(cell, MemoryOrdering.SequentiallyConsistent.code))
+        Runtime.epochUnpin()
+        return value
+    }
+
+    /// The reference replaced.
+    public fn store(_ value: Value?) {
+        retire(Int.atomicExchange(cell, AtomicReference.boxed(value), MemoryOrdering.SequentiallyConsistent.code))
+    }
+
+    /// The reference replaced, and the one it was.
+    public fn exchange(_ value: Value?) -> Value? {
+        let old = Int.atomicExchange(cell, AtomicReference.boxed(value), MemoryOrdering.SequentiallyConsistent.code)
+        // The box is this call's to retire: no one lets it go meanwhile.
+        let found = AtomicReference.peek(old)
+        retire(old)
+        return found
+    }
+
+    /// The reference replaced by 'desired' if it is 'expected' (the same
+    /// object, or both none): whether it was, and the reference it found.
+    public fn compareExchange(expected: Value?, desired: Value?) -> (exchanged: Bool, original: Value?) {
+        let box = AtomicReference.boxed(desired)
+        Runtime.epochPin()
+        var current = Int.atomicLoad(cell, MemoryOrdering.SequentiallyConsistent.code)
+        while true {
+            let found = AtomicReference.peek(current)
+            if !AtomicReference.same(found, expected) {
+                Runtime.epochUnpin()
+                AtomicReference.empty(box)
+                return (exchanged: false, original: found)
+            }
+
+            let (seen, exchanged) = Int.atomicCompareExchange(cell, current, box, MemoryOrdering.SequentiallyConsistent.code)
+            if exchanged {
+                Runtime.epochUnpin()
+                retire(current)
+                return (exchanged: true, original: found)
+            }
+
+            current = seen
+        }
+    }
+
+    /// The reference replaced by what 'change' makes of it, tried again
+    /// until no other task changed it in between: the reference it was.
+    ///
+    /// ```sable
+    /// class Node {
+    ///     let next: Node?
+    ///     init(_ next: Node?) { self.next = next }
+    /// }
+    /// let head = AtomicReference<Node>()
+    /// _ = head.update { Node($0) }
+    /// _ = head.update { Node($0) }
+    /// assert(head.load()?.next?.next == none && head.load()?.next != none)
+    /// ```
+    public fn update(_ change: (Value?) -> Value?) -> Value? {
+        while true {
+            let current = load()
+            let (exchanged, original) = compareExchange(expected: current, desired: change(current))
+            if exchanged {
+                return original
+            }
+        }
+    }
+
+    // A box swapped out, kept until no thread can be reading it; and those
+    // retired long enough before, let go of.
+    fn retire(_ box: Int) {
+        if box == 0 {
+            return
+        }
+
+        Runtime.lockAcquire(lock)
+        let epoch = Runtime.epochAdvance()
+        Int.atomicStore(box + 8, epoch, 0)
+        Int.atomicStore(box + 16, Int.atomicLoad(cell + 8, 0), 0)
+        Int.atomicStore(cell + 8, box, 0)
+        // Newest first: from the first old enough, every one after is too.
+        var link = cell + 8
+        var retired = Int.atomicLoad(link, 0)
+        while retired != 0 && Int.atomicLoad(retired + 8, 0) + 2 > epoch {
+            link = retired + 16
+            retired = Int.atomicLoad(link, 0)
+        }
+
+        Int.atomicStore(link, 0, 0)
+        Runtime.lockRelease(lock)
+        while retired != 0 {
+            let next = Int.atomicLoad(retired + 16, 0)
+            AtomicReference.empty(retired)
+            retired = next
+        }
+    }
+
+    // A box holding the reference, shared; 0 for none.
+    static fn boxed(_ value: Value?) -> Int {
+        guard let value else {
+            return 0
+        }
+
+        Runtime.share(value)
+        unsafe {
+            let box = RawMemory.allocate(24, 8)
+            RawMemory.initialize(box, value)
+            return box
+        }
+    }
+
+    // The reference in a box, copied.
+    static fn peek(_ box: Int) -> Value? {
+        if box == 0 {
+            return none
+        }
+
+        unsafe {
+            let value: Value = RawMemory.load(box)
+            return value
+        }
+    }
+
+    // A box no thread reads, let go of with its reference.
+    static fn empty(_ box: Int) {
+        if box == 0 {
+            return
+        }
+
+        unsafe {
+            let _: Value = RawMemory.take(box)
+            RawMemory.free(box)
+        }
+    }
+
+    static fn same(_ a: Value?, _ b: Value?) -> Bool {
+        if let a, let b {
+            return a === b
+        }
+
+        return a == none && b == none
+    }
+}

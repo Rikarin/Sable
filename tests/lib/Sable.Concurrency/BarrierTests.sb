@@ -39,3 +39,90 @@ fn aLatchAndABarrierLetThreadsGoTogether() async {
     assertEqual(latch.count, 0)
     assertEqual(leaders.load(), 1)
 }
+
+@test
+fn theClosureRunsBetweenPhasesOnTheLastToArrive() {
+    let phases: Mutex<Int[>..]> = Mutex([])
+    let barrier = Barrier(count: 3, afterPhase: { phase in
+        phases.withLock { $0.append(phase) }
+    })
+
+    let leaders = Atomic<Int>(0)
+    var threads: JoinHandle<Int, Never>[>..] = []
+    for _ in 0..<3 {
+        threads.append(Thread.spawn {
+            for round in 0..<5 {
+                // Every thread sees the closure of the phase before as run.
+                precondition(phases.withLock { $0.count } == round)
+                if barrier.wait() {
+                    leaders.add(1)
+                }
+            }
+
+            return 0
+        })
+    }
+
+    for thread in threads {
+        _ = thread.join()
+    }
+
+    expect(phases.withLock { $0 } == [0, 1, 2, 3, 4])
+    expect(leaders.load() == 5)
+    expect(barrier.phase == 5)
+    expect(barrier.participantCount == 3)
+    expect(barrier.participantsRemaining == 3)
+}
+
+@test
+fn participantsJoinAndLeave() {
+    let barrier = Barrier(count: 1)
+    expect(barrier.addParticipants() == 0)
+    expect(barrier.participantCount == 2)
+    let other = Thread.spawn { barrier.wait() }
+    // The other thread arrives; leaving lets it go, ending the phase.
+    while barrier.participantsRemaining != 1 {
+        Thread.yield()
+    }
+
+    barrier.removeParticipants()
+    // Not last to arrive: the leaving ended the phase.
+    expect(!other.join())
+    expect(barrier.phase == 1)
+    expect(barrier.participantCount == 1)
+    expect(barrier.wait())
+    expect(barrier.addParticipants(2) == 2)
+    barrier.removeParticipants(2)
+    expect(barrier.participantsRemaining == 1)
+}
+
+@test
+fn aLatchCountsUpAndIsReset() {
+    let latch = CountdownLatch(count: 2)
+    expect(latch.initialCount == 2 && !latch.isSet)
+    expect(latch.add())
+    expect(latch.add(2))
+    expect(latch.count == 5)
+    latch.countDown(by: 3)
+    expect(latch.count == 2)
+    let waiter = Thread.spawn {
+        latch.wait()
+        return latch.count
+    }
+
+    latch.countDown(by: 10)
+    expect(waiter.join() == 0)
+    expect(latch.isSet)
+    latch.countDown(by: 1)
+    expect(latch.count == 0)
+    expect(!latch.add())
+    latch.reset()
+    expect(latch.count == 2 && latch.initialCount == 2)
+    latch.reset(count: 0)
+    expect(latch.isSet && latch.initialCount == 0)
+    latch.wait()
+    latch.reset(count: 1)
+    latch.countDown()
+    latch.wait()
+    expect(latch.isSet)
+}

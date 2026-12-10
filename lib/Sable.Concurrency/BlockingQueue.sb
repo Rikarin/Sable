@@ -1,0 +1,236 @@
+module Sable.Concurrency
+
+// A queue behind a Mutex, with a Condition for each side to wait on: a
+// taker waits for a value or the end, an adder for room. Each side
+// notifies the other after it lets the lock go; a waiter asks again under
+// the lock, so no notification is lost.
+
+/// A first-in, first-out queue that threads add to and take from,
+/// blocking: a taker waits for a value, and an adder to a bounded queue
+/// waits for room. .NET's `BlockingCollection`, Java's `BlockingQueue`;
+/// Channel is its async counterpart, for tasks, which must not block a
+/// worker. Once adding is complete, takers have what is left, then none.
+///
+/// ```sable
+/// let jobs = BlockingQueue<Int>(capacity: 2)
+/// jobs.add(1)
+/// jobs.add(2)
+/// assert(!jobs.tryAdd(3))
+/// jobs.completeAdding()
+/// assert(jobs.take() == 1)
+/// assert(jobs.take() == 2)
+/// assert(jobs.take() == none && jobs.isCompleted)
+/// ```
+@immutable
+public final class BlockingQueue<Element: Sendable> {
+    let state: Mutex<BlockingQueueState<Element>>
+    let filled: Condition
+    let emptied: Condition
+
+    /// The most values it holds at once: none for no bound.
+    public let capacity: Int?
+
+    /// An empty queue, holding at most so many values, or any number.
+    public init(capacity: Int? = none) {
+        if let capacity {
+            precondition(capacity > 0, "a queue for \(capacity) values")
+        }
+
+        self.capacity = capacity
+        state = Mutex(BlockingQueueState<Element>())
+        filled = Condition()
+        emptied = Condition()
+    }
+
+    /// How many values it holds now.
+    public var count: Int => state.withLock { $0.values.count }
+
+    /// Whether it holds none now.
+    public var isEmpty: Bool => state.withLock { $0.values.isEmpty }
+
+    /// Whether 'completeAdding()' was called: no value can be added.
+    public var isAddingCompleted: Bool => state.withLock { $0.complete }
+
+    /// Whether adding is complete and every value taken: 'take()' gives
+    /// none.
+    public var isCompleted: Bool => state.withLock { $0.complete && $0.values.isEmpty }
+
+    /// Adds the value at the back, waiting for room if the queue is full.
+    /// Traps once adding is complete.
+    public fn add(_ value: Element) {
+        let room = capacity ?? Int.max
+        let added = state.withLock(when: emptied, { $0.complete || $0.values.count < room }) { queue in
+            BlockingQueue.append(value, to: &queue)
+        }
+
+        precondition(added, "a value added to a queue after adding was completed")
+        filled.notifyOne()
+    }
+
+    /// Adds the value at the back if there is room now, and adding is not
+    /// complete: whether it did.
+    @discardable
+    public fn tryAdd(_ value: Element) -> Bool {
+        let room = capacity ?? Int.max
+        let added = state.withLock { queue in
+            queue.values.count < room && BlockingQueue.append(value, to: &queue)
+        }
+
+        if added {
+            filled.notifyOne()
+        }
+
+        return added
+    }
+
+    /// Adds the value at the back, waiting for room no longer than so many
+    /// nanoseconds: whether it did. False at once if adding is complete.
+    @discardable
+    public fn add(_ value: Element, within nanoseconds: Int) -> Bool {
+        let room = capacity ?? Int.max
+        let added = state.withLock(when: emptied, within: nanoseconds, { $0.complete || $0.values.count < room }) { queue in
+            BlockingQueue.append(value, to: &queue)
+        }
+
+        if added == true {
+            filled.notifyOne()
+            return true
+        }
+
+        return false
+    }
+
+    /// Takes the value at the front, waiting for one if there is none; none
+    /// once adding is complete and every value taken.
+    public fn take() -> Element? {
+        let value = state.withLock(when: filled, { $0.complete || !$0.values.isEmpty }) { queue in
+            BlockingQueue.removeFirst(&queue)
+        }
+
+        return tookOne(value)
+    }
+
+    /// Takes the value at the front if there is one now.
+    public fn tryTake() -> Element? {
+        return tookOne(state.withLock { BlockingQueue.removeFirst(&$0) })
+    }
+
+    /// Takes the value at the front, waiting for one no longer than so many
+    /// nanoseconds: none if none came, or adding is complete and every
+    /// value taken.
+    public fn take(within nanoseconds: Int) -> Element? {
+        let value = state.withLock(when: filled, within: nanoseconds, { $0.complete || !$0.values.isEmpty }) { queue in
+            BlockingQueue.removeFirst(&queue)
+        }
+
+        if let value {
+            return tookOne(value)
+        }
+
+        return none
+    }
+
+    /// Says no more values will be added: takers waiting for one are given
+    /// none once the queue is empty, and adders waiting for room trap.
+    /// Completing it again does nothing.
+    public fn completeAdding() {
+        state.withLock { $0.complete = true }
+        filled.notifyAll()
+        emptied.notifyAll()
+    }
+
+    /// Takes every value it holds now, the front first, waiting for none.
+    ///
+    /// ```sable
+    /// let queue = BlockingQueue<Int>()
+    /// queue.add(1)
+    /// queue.add(2)
+    /// assert(queue.drain() == [1, 2] && queue.isEmpty)
+    /// ```
+    public fn drain() -> Element[>..] {
+        let taken = state.withLock { queue in
+            var taken: Element[>..] = []
+            while !queue.values.isEmpty {
+                taken.append(queue.values.removeFirst())
+            }
+
+            return taken
+        }
+
+        if !taken.isEmpty {
+            emptied.notifyAll()
+        }
+
+        return taken
+    }
+
+    fn tookOne(_ value: Element?) -> Element? {
+        if value.isSome {
+            emptied.notifyOne()
+        }
+
+        return value
+    }
+
+    static fn append(_ value: Element, to queue: inout BlockingQueueState<Element>) -> Bool {
+        if queue.complete {
+            return false
+        }
+
+        queue.values.append(value)
+        return true
+    }
+
+    static fn removeFirst(_ queue: inout BlockingQueueState<Element>) -> Element? {
+        if queue.values.isEmpty {
+            return none
+        }
+
+        return queue.values.removeFirst()
+    }
+}
+
+/// What a BlockingQueue's lock guards.
+struct BlockingQueueState<Element> {
+    var values = ValueQueue<Element>()
+    var complete = false
+
+    init() { }
+}
+
+extension BlockingQueue: Sequence {
+    /// An iterator that takes each value as it comes, blocking for it,
+    /// until adding is complete and every value taken: .NET's
+    /// `GetConsumingEnumerable`.
+    ///
+    /// ```sable
+    /// let queue = BlockingQueue<Int>()
+    /// queue.add(3)
+    /// queue.add(4)
+    /// queue.completeAdding()
+    /// var total = 0
+    /// for value in queue {
+    ///     total += value
+    /// }
+    ///
+    /// assert(total == 7)
+    /// ```
+    public fn makeIterator() -> BlockingQueueIterator<Element> {
+        return BlockingQueueIterator<Element>(self)
+    }
+}
+
+/// Takes a BlockingQueue's values, one by one, until it is completed.
+public struct BlockingQueueIterator<Element: Sendable>: Iterator {
+    let queue: BlockingQueue<Element>
+
+    init(_ queue: BlockingQueue<Element>) {
+        self.queue = queue
+    }
+
+    /// The next value taken, waiting for it; none once the queue is
+    /// completed.
+    public mutating fn next() -> Element? {
+        return queue.take()
+    }
+}

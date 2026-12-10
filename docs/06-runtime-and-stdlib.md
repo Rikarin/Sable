@@ -1568,14 +1568,19 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     turn, idle timeout and maximum lifetime on a
                     Clock, validation, drained as it closes: what an
                     HTTP client's connections need),
-                    Mutex RwLock Condition Semaphore Barrier
-                    CountdownLatch Once Lazy, AsyncMutex AsyncSemaphore,
+                    Mutex RwLock Condition Semaphore Barrier (phase
+                    action, participants joining and leaving)
+                    CountdownLatch (add, reset) ManualResetEvent
+                    AutoResetEvent Once Lazy, AsyncMutex AsyncSemaphore,
+                    BlockingQueue (bounded or not, completed, consumed
+                    by a for loop),
                     Thread (spawn, scope, park, blockOn), JoinHandle,
                     ThreadLocal, TaskLocal, parallelFor parallelInvoke
                     parallelForEach, an array's and a range's parallel,
                     parallelModify parallelSplit parallelSort (§6.7),
                     ConcurrentDictionary (sharded)
-                    ConcurrentQueue (lock-free) ConcurrentStack,
+                    ConcurrentQueue (lock-free) ConcurrentStack
+                    ConcurrentBag (striped by thread),
                     CancellationTokenSource/CancellationToken (handlers,
                     linked, cancel(after:), withCancellation), Promise,
                     Continuation (checked; a leak traps in debug),
@@ -1583,9 +1588,13 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     Task.sleep(for:), Timer, Interval, TestClock; each, and
                     the timed operators and cancel(after:), on any Clock
                     (Task, TaskGroup, WaitList, AsyncSequence with map,
-                    filter, compactMap, prefix, chunked, reduce,
-                    first(where:), collect and zip, Atomic<T> and OnceCell
-                    are Sable.Core's: an Atomic's cell is Core's raw memory)
+                    filter, compactMap, flatMap, prefix, dropFirst,
+                    drop(while:), enumerated, scan, chained, distinct,
+                    chunked, reduce, first(where:), allSatisfy, count,
+                    min, max, grouped(by:), suffix, collect and zip,
+                    Atomic<T>, AtomicReference<T> (epoch-reclaimed) and
+                    OnceCell are Sable.Core's: an Atomic's cell is Core's
+                    raw memory)
 Sable.Time          Instant Duration (checked, saturating, ISO 8601),
                     Clock: MonotonicClock SuspendingClock SystemClock;
                     Stopwatch, measure; UtcDateTime (the moment),

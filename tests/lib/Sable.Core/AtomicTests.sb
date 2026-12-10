@@ -218,3 +218,106 @@ fn aOnceCellsAskersWaitForTheTaskMakingIt() async {
     assertEqual(await asker.value, 7)
     assertEqual(await maker.value, 7)
 }
+
+// An object that counts, in a counter it is given, how many of its kind
+// are alive.
+final class Tracked {
+    let number: Int
+    let alive: Atomic<Int>
+    let next: Tracked?
+
+    init(_ number: Int, _ alive: Atomic<Int>, next: Tracked? = none) {
+        self.number = number
+        self.alive = alive
+        self.next = next
+        alive.add(1)
+    }
+
+    deinit {
+        alive.subtract(1)
+    }
+}
+
+fn swapMany(_ alive: Atomic<Int>) {
+    let slot = AtomicReference<Tracked>()
+    expect(slot.load() == none)
+    let first = Tracked(1, alive)
+    slot.store(first)
+    expect(slot.load() === first)
+    for number in 2...300 {
+        let before = slot.exchange(Tracked(number, alive))
+        expect(before?.number == number - 1)
+    }
+
+    expect(slot.load()?.number == 300)
+    // Identity, not equality: another object is not the one there.
+    let other = Tracked(300, alive)
+    let (missed, seen) = slot.compareExchange(expected: other, desired: none)
+    expect(!missed && seen?.number == 300)
+    let held = slot.load()
+    let (exchanged, original) = slot.compareExchange(expected: held, desired: other)
+    expect(exchanged && original === held)
+    expect(slot.compareExchange(expected: other, desired: none).exchanged)
+    expect(slot.compareExchange(expected: none, desired: first).exchanged)
+    expect(!slot.compareExchange(expected: none, desired: other).exchanged)
+    slot.store(none)
+    expect(slot.exchange(none) == none)
+}
+
+@test
+fn anAtomicReferenceLetsGoOfEveryObjectItHeld() {
+    let alive = Atomic<Int>(0)
+    swapMany(alive)
+    expect(alive.load() == 0)
+    let kept = Tracked(0, alive)
+    do {
+        let slot = AtomicReference<Tracked>(kept)
+        expect(slot.load() === kept)
+    }
+
+    expect(alive.load() == 1)
+}
+
+@test
+fn manyTasksPushOntoOneReference() async {
+    let alive = Atomic<Int>(0)
+    do {
+        let head = AtomicReference<Tracked>()
+        await withTaskGroup(of: Int.self) { group in
+            for task in 0..<6 {
+                group.spawn {
+                    var seen = 0
+                    for i in 0..<500 {
+                        _ = head.update { Tracked(task * 1000 + i, alive, next: $0) }
+                        if head.load() != none {
+                            seen += 1
+                        }
+                    }
+
+                    return seen
+                }
+            }
+
+            for await seen in group {
+                expect(seen == 500)
+            }
+        }
+
+        var count = 0
+        var node = head.load()
+        while let current = node {
+            count += 1
+            node = current.next
+        }
+
+        expect(count == 3000)
+        // Unlinked one at a time, so that letting go of the list does not
+        // go as deep as it is long.
+        var rest = head.exchange(none)
+        while let current = rest {
+            rest = current.next
+        }
+    }
+
+    expect(alive.load() == 0)
+}

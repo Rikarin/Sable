@@ -2,43 +2,77 @@ module Sable.Concurrency
 
 /// Where so many threads wait for each other: each that arrives waits until
 /// the last does, then all go on, and the barrier is ready for the next
-/// round. .NET's `Barrier`, Rust's `std::sync::Barrier`.
+/// round (phase). .NET's `Barrier`, Rust's `std::sync::Barrier`. A closure
+/// given may run between phases, on the thread that arrived last, before
+/// the others go on; threads may join and leave between and during phases.
 ///
 /// ```sable
 /// let one = Barrier(count: 1)
 /// assert(one.wait())
+/// assert(one.phase == 1)
 /// ```
 @immutable
 public final class Barrier {
     let lock: Int
     let passed: Condition
-    let count: Int
+    let participants: Atomic<Int>
     let arrived: Atomic<Int>
     let round: Atomic<Int>
+    let afterPhase: (Int) -> Void
 
     /// A barrier for so many threads.
     public init(count: Int) {
+        self.init(count: count, afterPhase: { _ in })
+    }
+
+    /// A barrier for so many threads, that runs the closure each time they
+    /// have all arrived, given the number of the phase that ends, before
+    /// any of them goes on: .NET's post-phase action.
+    ///
+    /// ```sable
+    /// let ended = Atomic<Int>(-1)
+    /// let barrier = Barrier(count: 1, afterPhase: { ended.store($0) })
+    /// _ = barrier.wait()
+    /// _ = barrier.wait()
+    /// assert(ended.load() == 1)
+    /// ```
+    public init(count: Int, afterPhase: @escaping (Int) -> Void) {
         precondition(count > 0, "a barrier for \(count) threads")
         lock = Runtime.lockNew()
         passed = Condition()
-        self.count = count
+        participants = Atomic<Int>(count)
         arrived = Atomic<Int>(0)
         round = Atomic<Int>(0)
+        self.afterPhase = afterPhase
     }
 
     deinit {
         Runtime.lockFree(lock)
     }
 
+    /// How many threads each phase waits for.
+    public var participantCount: Int => participants.load()
+
+    /// How many of them have yet to arrive in this phase.
+    public var participantsRemaining: Int {
+        get {
+            Runtime.lockAcquire(lock)
+            let remaining = participants.load(ordering: .Relaxed) - arrived.load(ordering: .Relaxed)
+            Runtime.lockRelease(lock)
+            return remaining
+        }
+    }
+
+    /// The number of the phase the threads arrive in now, from 0.
+    public var phase: Int => round.load()
+
     /// Waits for the rest to arrive: true for the one that arrived last,
     /// which lets the others go — Rust's 'is_leader'.
     public fn wait() -> Bool {
         Runtime.lockAcquire(lock)
         let mine = round.load(ordering: .Relaxed)
-        if arrived.add(1, ordering: .Relaxed) + 1 == count {
-            arrived.store(0, ordering: .Relaxed)
-            round.add(1, ordering: .Relaxed)
-            passed.notifyAll()
+        if arrived.add(1, ordering: .Relaxed) + 1 == participants.load(ordering: .Relaxed) {
+            finishPhase()
             Runtime.lockRelease(lock)
             return true
         }
@@ -49,5 +83,59 @@ public final class Barrier {
 
         Runtime.lockRelease(lock)
         return false
+    }
+
+    /// Makes the barrier wait for so many more threads, from this phase on:
+    /// the number of the phase they join.
+    ///
+    /// ```sable
+    /// let barrier = Barrier(count: 1)
+    /// assert(barrier.addParticipants(2) == 0)
+    /// assert(barrier.participantCount == 3)
+    /// ```
+    @discardable
+    public fn addParticipants(_ count: Int = 1) -> Int {
+        precondition(count > 0, "cannot add \(count) participants")
+        Runtime.lockAcquire(lock)
+        participants.add(count, ordering: .Relaxed)
+        let joined = round.load(ordering: .Relaxed)
+        Runtime.lockRelease(lock)
+        return joined
+    }
+
+    /// Makes the barrier wait for so many fewer threads, from this phase
+    /// on. If every thread left has arrived already, the phase ends now.
+    /// Traps if fewer would be left than have arrived, or none at all.
+    ///
+    /// ```sable
+    /// let barrier = Barrier(count: 3)
+    /// barrier.removeParticipants(2)
+    /// assert(barrier.wait())
+    /// ```
+    public fn removeParticipants(_ count: Int = 1) {
+        precondition(count > 0, "cannot remove \(count) participants")
+        Runtime.lockAcquire(lock)
+        let left = participants.load(ordering: .Relaxed) - count
+        let came = arrived.load(ordering: .Relaxed)
+        if left < 1 || left < came {
+            Runtime.lockRelease(lock)
+            preconditionFailure("a barrier with \(came) threads arrived cannot be left with \(left)")
+        }
+
+        participants.store(left, ordering: .Relaxed)
+        if came > 0 && came == left {
+            finishPhase()
+        }
+
+        Runtime.lockRelease(lock)
+    }
+
+    // The phase ended, the lock held: the closure run, and the threads
+    // waiting let go.
+    fn finishPhase() {
+        afterPhase(round.load(ordering: .Relaxed))
+        arrived.store(0, ordering: .Relaxed)
+        round.add(1, ordering: .Relaxed)
+        passed.notifyAll()
     }
 }

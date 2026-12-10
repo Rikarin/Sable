@@ -50,6 +50,82 @@ extension AsyncSequence {
         return AsyncChunkedSequence<Self> { base: self, count: count }
     }
 
+    /// The elements after the first so many, which it asks for and leaves
+    /// out.
+    ///
+    /// ```sable
+    /// let rest = await [1, 2, 3].async.dropFirst(2).collect()
+    /// assert(rest == [3])
+    /// ```
+    public fn dropFirst(_ count: Int = 1) -> AsyncDropFirstSequence<Self> {
+        precondition(count >= 0, "dropping \(count) elements")
+        return AsyncDropFirstSequence<Self> { base: self, count: count }
+    }
+
+    /// The elements from the first for which the closure is false.
+    ///
+    /// ```sable
+    /// let rest = await [1, 5, 2].async.drop(while: { $0 < 3 }).collect()
+    /// assert(rest == [5, 2])
+    /// ```
+    public fn drop(while predicate: @escaping async (Element) -> Bool) -> AsyncDropWhileSequence<Self> {
+        return AsyncDropWhileSequence<Self> { base: self, predicate: predicate }
+    }
+
+    /// The elements, each with its offset from 0.
+    ///
+    /// ```sable
+    /// for await (offset, letter) in ["a", "b"].async.enumerated() {
+    ///     assert(offset == 0 || letter == "b")
+    /// }
+    /// ```
+    public fn enumerated() -> AsyncEnumeratedSequence<Self> {
+        return AsyncEnumeratedSequence<Self> { base: self }
+    }
+
+    /// Each running result of the closure, applied to the one before and
+    /// the next element, starting from 'initial' (which is not given).
+    ///
+    /// ```sable
+    /// let totals = await [1, 2, 3].async.scan(0) { $0 + $1 }.collect()
+    /// assert(totals == [1, 3, 6])
+    /// ```
+    public fn scan<R>(_ initial: R, _ next: @escaping async (R, Element) -> R) -> AsyncScanSequence<Self, R> {
+        return AsyncScanSequence<Self, R> { base: self, initial: initial, combine: next }
+    }
+
+    /// The elements, followed by the other's once these end.
+    ///
+    /// ```sable
+    /// let both = await [1, 2].async.chained(with: [3].async).collect()
+    /// assert(both == [1, 2, 3])
+    /// ```
+    public fn chained<S: AsyncSequence>(with other: S) -> AsyncChainSequence<Self, S> where S.Element == Element {
+        return AsyncChainSequence<Self, S> { first: self, second: other }
+    }
+
+    /// The elements of the async sequence the closure makes of each
+    /// element, one sequence gone through after another: .NET's
+    /// `SelectMany`, in order.
+    ///
+    /// ```sable
+    /// let spread = await [1, 2].async.flatMap { n in [n, n * 10].async }.collect()
+    /// assert(spread == [1, 10, 2, 20])
+    /// ```
+    public fn flatMap<S: AsyncSequence>(_ transform: @escaping async (Element) -> S) -> AsyncFlatMapSequence<Self, S> {
+        return AsyncFlatMapSequence<Self, S> { base: self, transform: transform }
+    }
+
+    /// The elements, the first with each key kept and the rest left out.
+    ///
+    /// ```sable
+    /// let firsts = await ["ant", "bee", "asp"].async.distinct(byKey: { $0.first }).collect()
+    /// assert(firsts == ["ant", "bee"])
+    /// ```
+    public fn distinct<K: Hashable>(byKey key: @escaping async (Element) -> K) -> AsyncDistinctSequence<Self, K> {
+        return AsyncDistinctSequence<Self, K> { base: self, key: key }
+    }
+
     /// The closure applied to a running result and each element in turn,
     /// starting from 'initial', once the sequence has ended.
     public fn reduce<R>(_ initial: R, _ next: async (R, Element) -> R) async throws(Failure) -> R {
@@ -106,5 +182,167 @@ extension AsyncSequence {
         }
 
         return elements
+    }
+
+    /// Whether the closure is true for every element: true when there are
+    /// none. It asks for none after the first it is false for.
+    ///
+    /// ```sable
+    /// let allEven = await [2, 4].async.allSatisfy { $0 % 2 == 0 }
+    /// assert(allEven)
+    /// ```
+    public fn allSatisfy(_ predicate: async (Element) -> Bool) async throws(Failure) -> Bool {
+        var iterator = makeAsyncIterator()
+        while let element = try await iterator.next() {
+            if !(await predicate(element)) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// How many elements there are, once the sequence has ended.
+    ///
+    /// ```sable
+    /// let count = await [7, 8, 9].async.count()
+    /// assert(count == 3)
+    /// ```
+    public fn count() async throws(Failure) -> Int {
+        var count = 0
+        var iterator = makeAsyncIterator()
+        while try await iterator.next() != none {
+            count += 1
+        }
+
+        return count
+    }
+
+    /// How many elements the closure is true for.
+    public fn count(where predicate: async (Element) -> Bool) async throws(Failure) -> Int {
+        var count = 0
+        var iterator = makeAsyncIterator()
+        while let element = try await iterator.next() {
+            if await predicate(element) {
+                count += 1
+            }
+        }
+
+        return count
+    }
+
+    /// The least element, as the closure orders them ('a' before 'b' when
+    /// it is true), or none when there are none; the first of equals.
+    public fn min(by areInIncreasingOrder: async (Element, Element) -> Bool) async throws(Failure) -> Element? {
+        var iterator = makeAsyncIterator()
+        guard var least = try await iterator.next() else {
+            return none
+        }
+
+        while let element = try await iterator.next() {
+            if await areInIncreasingOrder(element, least) {
+                least = element
+            }
+        }
+
+        return least
+    }
+
+    /// The greatest element, as the closure orders them, or none when there
+    /// are none; the last of equals.
+    public fn max(by areInIncreasingOrder: async (Element, Element) -> Bool) async throws(Failure) -> Element? {
+        var iterator = makeAsyncIterator()
+        guard var greatest = try await iterator.next() else {
+            return none
+        }
+
+        while let element = try await iterator.next() {
+            if !(await areInIncreasingOrder(element, greatest)) {
+                greatest = element
+            }
+        }
+
+        return greatest
+    }
+
+    /// The elements, each under its key, in the order they came, once the
+    /// sequence has ended.
+    ///
+    /// ```sable
+    /// let byParity = await [1, 2, 3].async.grouped(by: { $0 % 2 })
+    /// assert(byParity[1] == [1, 3] && byParity[0] == [2])
+    /// ```
+    public fn grouped<K: Hashable>(by key: async (Element) -> K) async throws(Failure) -> [K: Element[>..]] {
+        var groups: [K: Element[>..]] = [:]
+        var iterator = makeAsyncIterator()
+        while let element = try await iterator.next() {
+            groups[await key(element), default: []].append(element)
+        }
+
+        return groups
+    }
+
+    /// The last so many elements, or all of them when there are fewer, once
+    /// the sequence has ended: it keeps no more than that many meanwhile.
+    ///
+    /// ```sable
+    /// let last = await (1...5).async.suffix(2)
+    /// assert(last == [4, 5])
+    /// ```
+    public fn suffix(_ count: Int) async throws(Failure) -> Element[>..] {
+        precondition(count >= 0, "a suffix of \(count) elements")
+        var ring: Element[>..] = []
+        var oldest = 0
+        var iterator = makeAsyncIterator()
+        while let element = try await iterator.next() {
+            if ring.count < count {
+                ring.append(element)
+            } else if count > 0 {
+                ring[oldest] = element
+                oldest = (oldest + 1) % count
+            }
+        }
+
+        var result: Element[>..] = []
+        result.reserveCapacity(ring.count)
+        for i in 0..<ring.count {
+            result.append(ring[(oldest + i) % ring.count])
+        }
+
+        return result
+    }
+}
+
+extension AsyncSequence where Element: Comparable {
+    /// The least element, or none when there are none.
+    ///
+    /// ```sable
+    /// let least = await [3, 1, 2].async.min()
+    /// assert(least == 1)
+    /// ```
+    public fn min() async throws(Failure) -> Element? {
+        return try await self.min(by: { $0 < $1 })
+    }
+
+    /// The greatest element, or none when there are none.
+    ///
+    /// ```sable
+    /// let greatest = await [3, 1, 2].async.max()
+    /// assert(greatest == 3)
+    /// ```
+    public fn max() async throws(Failure) -> Element? {
+        return try await self.max(by: { $0 < $1 })
+    }
+}
+
+extension AsyncSequence where Element: Hashable {
+    /// The elements, each kept the first time it comes and left out after.
+    ///
+    /// ```sable
+    /// let once = await [1, 2, 1, 3, 2].async.distinct().collect()
+    /// assert(once == [1, 2, 3])
+    /// ```
+    public fn distinct() -> AsyncDistinctSequence<Self, Element> {
+        return AsyncDistinctSequence<Self, Element> { base: self, key: { $0 } }
     }
 }

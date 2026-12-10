@@ -1,0 +1,129 @@
+module BlockingQueueTests
+
+// BlockingQueue (Sable.Concurrency). A producer and a consumer on threads
+// of their own: what they hand over, and in what order, does not depend on
+// how they are scheduled.
+
+import Sable.Concurrency
+import Sable.Testing
+
+@test(arguments: [1, 3, 1000])
+fn aBoundedQueueHandsEveryValueOverInOrder(_ capacity: Int) {
+    let queue = BlockingQueue<Int>(capacity: capacity)
+    expect(queue.capacity == capacity)
+    let producer = Thread.spawn {
+        for value in 1...200 {
+            queue.add(value)
+        }
+
+        queue.completeAdding()
+        return 0
+    }
+
+    var taken: Int[>..] = []
+    for value in queue {
+        taken.append(value)
+    }
+
+    _ = producer.join()
+    expect(taken == (1...200).toArray())
+    expect(queue.isCompleted && queue.isAddingCompleted && queue.isEmpty)
+    expect(queue.take() == none)
+    expect(queue.take(within: 0) == none)
+}
+
+@test
+fn manyProducersAndConsumersShareTheValues() {
+    let queue = BlockingQueue<Int>(capacity: 8)
+    let total = Atomic<Int>(0)
+    var consumers: JoinHandle<Int, Never>[>..] = []
+    for _ in 0..<3 {
+        consumers.append(Thread.spawn {
+            var mine = 0
+            while let value = queue.take() {
+                total.add(value)
+                mine += 1
+            }
+
+            return mine
+        })
+    }
+
+    var producers: JoinHandle<Int, Never>[>..] = []
+    for p in 0..<3 {
+        producers.append(Thread.spawn {
+            for value in 1...100 {
+                queue.add(value + p * 100)
+            }
+
+            return 0
+        })
+    }
+
+    for producer in producers {
+        _ = producer.join()
+    }
+
+    queue.completeAdding()
+    var counted = 0
+    for consumer in consumers {
+        counted += consumer.join()
+    }
+
+    expect(counted == 300)
+    expect(total.load() == 300 * 301 / 2)
+}
+
+@test
+fn tryingAndTimedCallsDoNotWait() {
+    let queue = BlockingQueue<String>(capacity: 2)
+    expect(queue.tryTake() == none)
+    expect(queue.take(within: 1000) == none)
+    expect(queue.tryAdd("a"))
+    expect(queue.add("b", within: 1000))
+    expect(!queue.tryAdd("c"))
+    expect(!queue.add("c", within: 1000))
+    expect(queue.count == 2)
+    expect(queue.tryTake() == "a")
+    expect(queue.take(within: 1000) == "b")
+    expect(queue.isEmpty)
+    queue.add("d")
+    queue.completeAdding()
+    queue.completeAdding()
+    expect(!queue.tryAdd("e"))
+    expect(!queue.add("e", within: 1000))
+    expect(queue.isAddingCompleted && !queue.isCompleted)
+    expect(queue.drain() == ["d"])
+    expect(queue.drain() == [])
+    expect(queue.isCompleted)
+}
+
+@test
+fn anUnboundedQueueTakesAsManyAsAreAdded() {
+    let queue = BlockingQueue<Int>()
+    expect(queue.capacity == none)
+    for value in 0..<100 {
+        expect(queue.tryAdd(value))
+    }
+
+    expect(queue.count == 100)
+    expect(queue.drain() == (0..<100).toArray())
+}
+
+@test
+fn aTakerWaitingIsGivenNoneWhenAddingCompletes() {
+    let queue = BlockingQueue<Int>()
+    let taker = Thread.spawn { queue.take(within: Int.max / 2) }
+    queue.completeAdding()
+    expect(taker.join() == none)
+}
+
+@test
+fn anAdderWaitingForRoomGoesOnOnceAValueIsTaken() {
+    let queue = BlockingQueue<Int>(capacity: 1)
+    queue.add(1)
+    let adder = Thread.spawn { queue.add(2, within: Int.max / 2) }
+    expect(queue.take() == 1)
+    expect(adder.join())
+    expect(queue.take() == 2)
+}

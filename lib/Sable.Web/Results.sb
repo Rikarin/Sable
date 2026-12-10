@@ -1,6 +1,8 @@
 module Sable.Web
 
+import Sable.IO
 import Sable.Net.Http
+import Sable.Time
 import Sable.Web.Server
 import Sable.Serialize
 import Sable.Validation
@@ -259,5 +261,82 @@ public struct TypedResults {
     /// The bytes, of the media type.
     public static fn bytes(_ bytes: U8[:], contentType: String = "application/octet-stream") -> HttpResponse {
         return typed(HttpResponse(.ok, body: HttpBody(bytes: bytes, contentType: contentType)))
+    }
+
+    /// 401: the request needs credentials it did not send, or sent wrong.
+    /// RFC 9110 §11.6.1 has a 401 say how to authenticate: `challenge`.
+    public static fn unauthorized() -> HttpStatus {
+        return .unauthorized
+    }
+
+    /// 401 with the challenge of how to authenticate, its
+    /// `WWW-Authenticate` (RFC 9110 §11.6.1): `Bearer realm="api"`.
+    ///
+    /// ```sable
+    /// let context = RequestContext(HttpServerRequest(.get, "/"))
+    /// let response = try! TypedResults.challenge("Bearer realm=\"api\"").response(in: context)
+    /// assert(response.status == .unauthorized && response.headers["WWW-Authenticate"] == "Bearer realm=\"api\"")
+    /// ```
+    public static fn challenge(_ challenge: String) -> HttpResponse {
+        var headers = HttpHeaders()
+        headers.add("WWW-Authenticate", challenge)
+        headers.add("Content-Length", "0")
+        return HttpResponse(.unauthorized, headers: headers)
+    }
+
+    /// 403: the request is known, and not allowed what it asks.
+    public static fn forbid() -> HttpStatus {
+        return .forbidden
+    }
+
+    /// The bytes as a file, answering a range and the conditions of their
+    /// validators where they are given (`FileResult`).
+    public static fn file(
+        _ bytes: U8[:], contentType: String = "application/octet-stream", fileDownloadName: String? = none, lastModified: UtcDateTime? = none, etag: String? = none
+    ) -> FileResult {
+        var result = FileResult(.Bytes(bytes.toArray()), contentType: contentType)
+        result.fileDownloadName = fileDownloadName
+        result.lastModified = lastModified
+        result.etag = etag
+        return result
+    }
+
+    /// The file at the path, read as it is sent (by the system, where it
+    /// can), answering a range and conditions of its size and time
+    /// (`FileResult`); of the media type of its extension unless another
+    /// is given. The path is the program's to choose, never a request's:
+    /// static files serve a request's path under a root.
+    ///
+    /// ```sable
+    /// try! File.write("physical-file-example.txt", "hello, file")
+    /// let context = RequestContext(HttpServerRequest(.get, "/"))
+    /// let response = try! TypedResults.physicalFile("physical-file-example.txt").response(in: context)
+    /// assert(response.contentType == "text/plain; charset=utf-8" && response.headers["Accept-Ranges"] == "bytes")
+    /// assert(try! await response.body.text() == "hello, file")
+    /// try! File.remove("physical-file-example.txt")
+    /// ```
+    public static fn physicalFile(_ path: String, contentType: String? = none, fileDownloadName: String? = none) -> FileResult {
+        var result = FileResult(.Path(path), contentType: contentType)
+        result.fileDownloadName = fileDownloadName
+        return result
+    }
+
+    /// What the reader reads, sent whole, of so many bytes if the length is
+    /// given (`FileResult`).
+    ///
+    /// ```sable
+    /// let pipe = Pipe()
+    /// try! await pipe.writer.write([1, 2, 3])
+    /// await pipe.writer.complete()
+    /// let context = RequestContext(HttpServerRequest(.get, "/"))
+    /// let response = try! TypedResults.stream(pipe.reader, length: 3, fileDownloadName: "three.bin").response(in: context)
+    /// assert(response.headers["Content-Disposition"] == "attachment; filename=\"three.bin\"")
+    /// assert(try! await response.body.bytes() == [1, 2, 3])
+    /// ```
+    public static fn stream(_ reader: any AsyncReader, length: Int? = none, contentType: String = "application/octet-stream", fileDownloadName: String? = none) -> FileResult {
+        var result = FileResult(.Stream(reader, length), contentType: contentType)
+        result.fileDownloadName = fileDownloadName
+        result.enableRangeProcessing = false
+        return result
     }
 }

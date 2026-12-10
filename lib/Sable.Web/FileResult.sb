@@ -1,0 +1,136 @@
+module Sable.Web
+
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Time
+import Sable.Web.Server
+
+/// Where a file result's bytes come from.
+union FileSource {
+    Bytes(U8[>..])
+    Path(String)
+    Stream(any AsyncReader, Int?)
+}
+
+/// A file as a response — bytes, a file on disk or a stream — downloaded
+/// under a name if one is given: ASP.NET Core's `FileContentHttpResult`,
+/// `PhysicalFileHttpResult` and `FileStreamHttpResult`. Bytes and a file
+/// on disk answer a single range of a `Range` request (206, 416), and the
+/// conditions of `If-Match`, `If-None-Match`, `If-Modified-Since` and
+/// `If-Range` by their validators, as static files do; a stream is sent
+/// whole. Made by `TypedResults.file`, `physicalFile` and `stream`.
+///
+/// ```sable
+/// let data: U8[>..] = [1, 2, 3, 4, 5]
+/// var headers = HttpHeaders()
+/// headers.add("Range", "bytes=1-2")
+/// let context = RequestContext(HttpServerRequest(.get, "/data", headers: headers))
+/// let response = try! TypedResults.file(data, fileDownloadName: "data.bin").response(in: context)
+/// assert(response.status == .partialContent && response.headers["Content-Range"] == "bytes 1-2/5")
+/// assert(response.headers["Content-Disposition"] == "attachment; filename=\"data.bin\"")
+/// assert(try! await response.body.bytes() == [2, 3])
+/// ```
+public struct FileResult: WebResult {
+    var source: FileSource
+
+    /// The media type of the bytes; for a file on disk, none takes it from
+    /// the file's extension, else `application/octet-stream`.
+    public var contentType: String?
+
+    /// The name it is downloaded under (`Content-Disposition: attachment`);
+    /// none shows it in place.
+    public var fileDownloadName: String? = none
+
+    /// When it last changed: for a file on disk, none takes the file's.
+    public var lastModified: UtcDateTime? = none
+
+    /// Its entity tag, quoted (`"v1"`, `W/"v1"`): for a file on disk, none
+    /// makes one of its size and time.
+    public var etag: String? = none
+
+    /// Whether a range of it may be asked for (`Accept-Ranges: bytes`).
+    public var enableRangeProcessing: Bool = true
+
+    init(_ source: FileSource, contentType: String?) {
+        self.source = source
+        self.contentType = contentType
+    }
+
+    /// The response to the request: 200, 206, 304, 412 or 416, as its
+    /// conditions and range say. A file on disk that cannot be opened
+    /// throws why.
+    public fn response(in context: RequestContext) throws -> HttpResponse {
+        let disposition = fileDownloadName.map { FileResult.attachment($0) }
+        match source {
+            case .Stream(let reader, let length) => {
+                var headers = HttpHeaders()
+                if let given = disposition {
+                    headers.add("Content-Disposition", given)
+                }
+
+                if let tag = etag {
+                    headers.add("ETag", tag)
+                }
+
+                if let modified = lastModified {
+                    headers.add("Last-Modified", HttpServer.httpDate(modified))
+                }
+
+                let media = contentType ?? "application/octet-stream"
+                return typed(HttpResponse(.ok, headers: headers, body: HttpBody(stream: reader, length: length, contentType: media)))
+            }
+            case .Bytes(let bytes) => {
+                var file = FileRepresentation(bytes: bytes, contentType: contentType ?? "application/octet-stream", etag: etag, lastModified: lastModified, cacheControl: none)
+                file.disposition = disposition
+                file.ranges = enableRangeProcessing
+                return typed(FileResponder.respond(context.request, file))
+            }
+            case .Path(let path) => {
+                let handle = try File.open(path)
+                let metadata = try handle.metadata()
+                let seconds = metadata.modified.secondsSinceEpoch
+                var file = FileRepresentation(
+                    bytes: [], contentType: contentType ?? MediaTypes.of(path) ?? "application/octet-stream", etag: etag ?? "\"\(metadata.size:x)-\(seconds:x)\"",
+                    lastModified: lastModified ?? .fromUnix(seconds), cacheControl: none)
+                file.file = handle
+                file.size = metadata.size
+                file.disposition = disposition
+                file.ranges = enableRangeProcessing
+                return typed(FileResponder.respond(context.request, file))
+            }
+        }
+    }
+
+    /// The `Content-Disposition` of a download under the name (RFC 6266):
+    /// the name quoted where it is ASCII, else an ASCII stand-in and the
+    /// name itself as `filename*`, in UTF-8.
+    static fn attachment(_ name: String) -> String {
+        var plain: U8[>..] = []
+        var ascii = true
+        for byte in name.utf8Bytes() {
+            if byte >= 0x80 {
+                // A character of more than ASCII: one stand-in for its bytes.
+                ascii = false
+                if (byte & 0xC0) != 0x80 {
+                    plain.append(0x5F)
+                }
+            } else if byte < 0x20 || byte == 0x7F {
+                ascii = false
+                plain.append(0x5F)
+            } else if byte == 0x22 || byte == 0x5C {
+                plain.append(0x5C)
+                plain.append(byte)
+            } else {
+                plain.append(byte)
+            }
+        }
+
+        let quoted = String.fromUtf8Lossy(plain)
+        if ascii {
+            return "attachment; filename=\"\(quoted)\""
+        }
+
+        return "attachment; filename=\"\(quoted)\"; filename*=UTF-8''\(PercentEncoding.encode(name, .Component))"
+    }
+}

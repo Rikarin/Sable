@@ -1,0 +1,170 @@
+module FileResultTests
+
+// Sable.Web's file results — bytes, a file on disk, a stream — with their
+// ranges and conditions, the results of authentication, and the cookies a
+// handler sets. Tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Web
+
+import Sable.IO
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+import Sable.Web
+import Sable.Web.Server
+
+fn context(_ fields: HttpField[>..] = [], method: HttpMethod = .get, target: String = "/") -> RequestContext {
+    return RequestContext(HttpServerRequest(method, target, headers: HttpHeaders(fields)))
+}
+
+fn digits() -> U8[>..] {
+    return "0123456789".utf8Bytes()
+}
+
+@test
+fn bytesAreAFileOfTheirTypeWhole() async throws {
+    let response = try TypedResults.file(digits(), contentType: "text/plain").response(in: context())
+    expect(response.status == .ok && response.contentType == "text/plain")
+    expect(response.headers["Content-Length"] == "10" && response.headers["Accept-Ranges"] == "bytes")
+    expect(response.headers["ETag"] == none && response.headers["Content-Disposition"] == none)
+    expect(try await response.body.text() == "0123456789")
+}
+
+@test(arguments: [
+    ("bytes=2-4", 206, "bytes 2-4/10", "234"),
+    ("bytes=7-", 206, "bytes 7-9/10", "789"),
+    ("bytes=-3", 206, "bytes 7-9/10", "789"),
+    ("bytes=20-", 416, "bytes */10", ""),
+    ("bytes=1-2,4-5", 200, "", "0123456789"),
+])
+fn aRangeOfBytesIsAnswered(_ range: String, _ status: Int, _ contentRange: String, _ body: String) async throws {
+    let response = try TypedResults.file(digits()).response(in: context([HttpField("Range", range)]))
+    expect(response.status.code == status)
+    expect((response.headers["Content-Range"] ?? "") == contentRange)
+    expect(try await response.body.text() == body)
+}
+
+@test
+fn rangesMayBeTurnedOff() async throws {
+    var result = TypedResults.file(digits())
+    result.enableRangeProcessing = false
+    let response = try result.response(in: context([HttpField("Range", "bytes=0-0")]))
+    expect(response.status == .ok && response.headers["Accept-Ranges"] == "none")
+    expect(try await response.body.text() == "0123456789")
+}
+
+@test
+fn conditionsOfTheGivenValidatorsAreAnswered() async throws {
+    let modified = UtcDateTime.of(year: 2026, month: 1, day: 2, hour: 3, minute: 4, second: 5)!
+    let result = TypedResults.file(digits(), lastModified: modified, etag: "\"v1\"")
+    let fresh = try result.response(in: context([HttpField("If-None-Match", "\"v1\"")]))
+    expect(fresh.status == .notModified && fresh.headers["ETag"] == "\"v1\"")
+    let changed = try result.response(in: context([HttpField("If-Match", "\"v0\"")]))
+    expect(changed.status == .preconditionFailed)
+    let stale = try result.response(in: context([HttpField("Range", "bytes=0-1"), HttpField("If-Range", "\"v0\"")]))
+    expect(stale.status == .ok && try await stale.body.text() == "0123456789")
+    let current = try result.response(in: context([HttpField("Range", "bytes=0-1"), HttpField("If-Range", "\"v1\"")]))
+    expect(current.status == .partialContent && try await current.body.text() == "01")
+    expect(current.headers["Last-Modified"] == "Fri, 02 Jan 2026 03:04:05 GMT")
+}
+
+@test
+fn bytesWithNoTagMatchOnlyAStar() throws {
+    let result = TypedResults.file(digits())
+    expect(try result.response(in: context([HttpField("If-Match", "\"v1\"")])).status == .preconditionFailed)
+    expect(try result.response(in: context([HttpField("If-Match", "*")])).status == .ok)
+    expect(try result.response(in: context([HttpField("Range", "bytes=0-1"), HttpField("If-Range", "\"v1\"")])).status == .ok)
+}
+
+@test(arguments: [
+    ("report.pdf", "attachment; filename=\"report.pdf\""),
+    ("a \"b\".txt", "attachment; filename=\"a \\\"b\\\".txt\""),
+    ("zpráva.txt", "attachment; filename=\"zpr_va.txt\"; filename*=UTF-8''zpr%C3%A1va.txt"),
+])
+fn aDownloadIsNamed(_ name: String, _ disposition: String) throws {
+    let response = try TypedResults.file(digits(), fileDownloadName: name).response(in: context())
+    expect(response.headers["Content-Disposition"] == disposition)
+}
+
+@test
+fn aFileOnDiskIsSentInRangesWithValidatorsOfItsOwn() async throws {
+    let path = "file-result-tests-physical.txt"
+    try File.write(path, "0123456789")
+    defer {
+        try? File.remove(path)
+    }
+
+    let result = TypedResults.physicalFile(path, fileDownloadName: "digits.txt")
+    let whole = try result.response(in: context())
+    expect(whole.status == .ok && whole.contentType == "text/plain; charset=utf-8")
+    expect(whole.body.fileRegion != none && whole.headers["Content-Length"] == "10")
+    expect(whole.headers["Content-Disposition"] == "attachment; filename=\"digits.txt\"")
+    let tag = whole.headers["ETag"]
+    require(tag != none && whole.headers["Last-Modified"] != none)
+    expect(try await whole.body.text() == "0123456789")
+    let part = try result.response(in: context([HttpField("Range", "bytes=3-5")]))
+    expect(part.status == .partialContent && part.headers["Content-Range"] == "bytes 3-5/10")
+    expect(try await part.body.text() == "345")
+    expect(try result.response(in: context([HttpField("If-None-Match", tag!)])).status == .notModified)
+    let head = try result.response(in: context(method: .head))
+    expect(head.headers["Content-Length"] == "10" && try await head.body.bytes().isEmpty)
+    var typed = TypedResults.physicalFile(path, contentType: "application/x-digits")
+    typed.etag = "\"mine\""
+    let own = try typed.response(in: context())
+    expect(own.contentType == "application/x-digits" && own.headers["ETag"] == "\"mine\"")
+    own.body.close()
+}
+
+@test
+fn aFileOnDiskThatIsNotThereThrows() {
+    expectThrows(IoError.self) { _ = try TypedResults.physicalFile("file-result-tests-missing.txt").response(in: context()) }
+}
+
+@test
+fn aStreamIsSentWholeWithItsName() async throws {
+    let pipe = Pipe()
+    try await pipe.writer.write([7, 8, 9])
+    await pipe.writer.complete()
+    var result = TypedResults.stream(pipe.reader, fileDownloadName: "n.bin")
+    result.etag = "\"s\""
+    result.lastModified = UtcDateTime.of(year: 2026, month: 1, day: 2, hour: 3, minute: 4, second: 5)!
+    let response = try result.response(in: context([HttpField("Range", "bytes=0-0")]))
+    expect(response.status == .ok && response.contentType == "application/octet-stream")
+    expect(response.body.length == none && response.headers["ETag"] == "\"s\"")
+    expect(response.headers["Last-Modified"] == "Fri, 02 Jan 2026 03:04:05 GMT")
+    expect(try await response.body.bytes() == [7, 8, 9])
+}
+
+@test
+fn aFileResultIsAnEndpointsAnswer() async throws {
+    let app = WebApplication()
+    app.get("/download") { () in TypedResults.file("abc".utf8Bytes(), contentType: "text/plain", fileDownloadName: "abc.txt") }
+    let response = await app.handle(HttpServerRequest(.get, "/download", headers: HttpHeaders([HttpField("Range", "bytes=1-")])))
+    expect(response.status == .partialContent && try await response.body.text() == "bc")
+}
+
+@test
+fn authenticationsResultsHaveTheirStatuses() throws {
+    expect(try TypedResults.unauthorized().response(in: context()).status == .unauthorized)
+    expect(try TypedResults.forbid().response(in: context()).status == .forbidden)
+    let challenged = try TypedResults.challenge("Basic realm=\"admin\"").response(in: context())
+    expect(challenged.status == .unauthorized && challenged.headers["WWW-Authenticate"] == "Basic realm=\"admin\"")
+    expect(challenged.headers["Content-Length"] == "0")
+}
+
+@test
+fn aHandlersCookiesAreSetOnItsResponse() async throws {
+    let app = WebApplication()
+    app.get("/login") { (context: RequestContext) in
+        context.setCookie(CookieOptions(name: "id"), "42")
+        context.removeCookie(CookieOptions(name: "old"))
+        return "ok"
+    }
+
+    let response = await app.handle(HttpServerRequest(.get, "/login"))
+    expect(response.headers.values(for: "Set-Cookie") == ["id=42; Path=/; HttpOnly; SameSite=Lax", "old=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"])
+    var secure = CookieOptions(name: "s")
+    secure.secure = true
+    let request = context()
+    request.setCookie(secure, "1")
+    expect(request.responseHeaders["Set-Cookie"] == "s=1; Path=/; Secure; HttpOnly; SameSite=Lax")
+}

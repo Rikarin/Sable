@@ -810,6 +810,18 @@ extension FunctionEmitter {
             if LlvmEmitter.held(opaqueElement) {
                 if name == "array_get_borrowed" {
                     names[builtin] = element
+                } else if let stored = storedWhereRead(builtin) {
+                    // Copied once, into the slot it is stored in, rather
+                    // than into a buffer and moved from there (#784).
+                    let slot = self.name(stored.address)
+                    names[builtin] = slot
+                    _ = folded.insert(stored)
+                    if stored.kind == .Assign {
+                        own(false, opaqueElement, slot)
+                    }
+
+                    opaqueMove(opaqueElement, slot, element)
+                    own(true, opaqueElement, slot)
                 } else {
                     let buffer = opaqueBuffer(opaqueElement)
                     names[builtin] = buffer
@@ -1329,6 +1341,85 @@ extension FunctionEmitter {
         }
 
         return false
+    }
+
+    /// The store of an element copied out of an array, held in memory and
+    /// of a layout known here, into a stack slot, when nothing but the ends
+    /// of borrows comes between: the copy can be made in the slot itself.
+    /// A store over a value is not, where destroying that value may run a
+    /// deinit, which could change the array before it is read.
+    fn storedWhereRead(_ read: BuiltinInst) -> StoreInst? {
+        if read.name != "array_get" || SilType.isIndirect(read.type) || !SilType.isInMemory(read.type) {
+            return none
+        }
+
+        let block = read.block!
+        guard let at = block.instructions.firstIndex(where: { $0 === read }) else {
+            return none
+        }
+
+        var k = at + 1
+        while k < block.instructions.count && block.instructions[k] is EndBorrowInst {
+            k += 1
+        }
+
+        guard k < block.instructions.count, let stored = block.instructions[k] as? StoreInst, stored.value === read, let slot = stored.address as? AllocStackInst, !slot.unmanaged,
+            names[slot] != none else {
+            return none
+        }
+
+        // Nor where the value written over holds the array: 'x = x.items[0]'.
+        if stored.kind == .Assign {
+            guard let silModule = function.owningModule, !silModule.mayRunDeinit(read.type), FunctionEmitter.apart(read.operands[0], slot) else {
+                return none
+            }
+        }
+
+        return stored
+    }
+
+    /// True when a value is not reached through what a stack slot holds: it
+    /// is borrowed, through fields and objects, from storage that is not the
+    /// slot — a parameter, a global, another slot — or is a value of its own.
+    static fn apart(_ value: SilValue, _ slot: AllocStackInst) -> Bool {
+        var at = value
+        while true {
+            if at === slot {
+                return false
+            }
+
+            if let borrow = at as? LoadBorrowInst {
+                at = borrow.address
+            } else if let field = at as? StructElementAddrInst {
+                at = field.address
+            } else if let element = at as? TupleElementAddrInst {
+                at = element.address
+            } else if let payload = at as? EnumPayloadAddrInst {
+                at = payload.address
+            } else if let field = at as? RefElementAddrInst {
+                at = field.reference
+            } else if let extract = at as? StructExtractInst {
+                at = extract.value
+            } else if let extract = at as? TupleExtractInst {
+                at = extract.value
+            } else if let cast = at as? UpcastInst {
+                at = cast.value
+            } else if let cast = at as? UncheckedRefCastInst {
+                at = cast.value
+            } else {
+                // A root: one of these holds what it reaches itself. A
+                // block's argument that borrows may borrow from the slot.
+                if let load = at as? LoadInst {
+                    return load.kind != .Trivial
+                }
+
+                if let argument = at as? SilArgument {
+                    return !argument.isGuaranteed
+                }
+
+                return at is AllocStackInst || at is GlobalAddrInst || at is ApplyInst
+            }
+        }
     }
 
     /// The C#'s cases from 'region_create' to 'array_clear': regions, and

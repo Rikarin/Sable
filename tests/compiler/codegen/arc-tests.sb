@@ -562,6 +562,150 @@ fn main() {
     print(p.viaGlobal(1))
     print("\(t.styles[0].b) \(t.styles[1].b)")
 }
+//=== an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read
+// The call may write the array, so each binding holds the element as it
+// was bound, whatever the call does to the array after (#784).
+// 'outer' reads only fields of bits after the call: its slot holds the
+// element unretained ("array_get_borrowed", no destroy_addr), a copy of its
+// bits; 'handingOn' hands the whole element on, which keeps a copy:
+// "array_get" and its destroy_addr; 'tagged', whose Tag a deinit may see
+// go, the same.
+// After LLVM's passes, 'outer' copies, retains and releases nothing: the
+// fields it reads are loaded as it binds; 'handingOn''s element is copied
+// once, into its slot (was twice, through a buffer).
+module Test
+final class Tag {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("gone \(n)") }
+}
+
+struct Length {
+    var value: F32 = 0
+    var unit: Int = 0
+}
+
+struct Style {
+    var a: F32 = 0
+    var b: F32 = 0
+    var margins: Length[3] = [Length(), Length(), Length()]
+    var list: Int[>..] = []
+}
+
+struct Tagged {
+    var a: F32 = 0
+    var margins: Length[3] = [Length(), Length(), Length()]
+    var tag: Tag? = none
+}
+
+final class Tree {
+    var styles: Style[>..] = []
+    var tagged: Tagged[>..] = []
+}
+
+@inline(never)
+fn edgeSum(_ style: Style, _ k: Int) -> String {
+    return "\(style.a) \(style.b) \(style.margins[k].value) \(style.list.count)"
+}
+
+@inline(never)
+fn tagOf(_ t: Tagged) -> String {
+    return "\(t.a) \(t.margins[1].value) \(t.tag?.n ?? 0)"
+}
+
+struct Pass {
+    let tree: Tree
+
+    // Changes the element in place, then replaces it whole.
+    @inline(never)
+    fn restyle(_ i: Int) -> F32 {
+        tree.styles[i].a = 100
+        tree.styles[i].margins[2].value = 200
+        tree.styles[i] = Style(a: 300, b: 400, list: [1, 2, 3, 4, 5])
+        tree.tagged[i].margins[1].value = 600
+        tree.tagged[i] = Tagged(a: 500, tag: Tag(50 + i))
+        return 1
+    }
+
+    @inline(never)
+    fn outer(_ i: Int, _ writes: Bool) -> F32 {
+        let style = tree.styles[i]
+        var size = style.a
+        if writes {
+            size = restyle(i)
+        }
+
+        return size + style.b + style.margins[2].value
+    }
+
+    @inline(never)
+    fn handingOn(_ i: Int, _ writes: Bool) -> String {
+        let style = tree.styles[i]
+        var size = style.a
+        if writes {
+            size = restyle(i)
+        }
+
+        return "\(size) \(edgeSum(style, 2))"
+    }
+
+    @inline(never)
+    fn tagged(_ i: Int, _ writes: Bool) -> String {
+        let t = tree.tagged[i]
+        if writes {
+            _ = restyle(i)
+        }
+
+        return tagOf(t)
+    }
+}
+
+// What 'node' held, written over, holds the array it is read from.
+struct Node {
+    var tag: Int = 0
+    var pad: F32[2] = [0, 0]
+    var kids: Node[>..] = []
+}
+
+@inline(never)
+fn chain(_ depth: Int) -> Node {
+    var node = Node(tag: depth)
+    for d in 0..<depth {
+        node = Node(tag: d, kids: [node])
+    }
+    return node
+}
+
+@inline(never)
+fn deepest(_ depth: Int) -> Int {
+    var node = chain(depth)
+    while !node.kids.isEmpty {
+        node = node.kids[0]
+    }
+    return node.tag
+}
+@main
+fn main() {
+    print(deepest(5))
+    let t = Tree()
+    for i in 0..<4 {
+        var style = Style(a: F32(i), b: F32(i * 10))
+        style.margins[2].value = F32(i + 7)
+        style.list = [i, i]
+        t.styles.append(style)
+        var tagged = Tagged(a: F32(i), tag: Tag(i))
+        tagged.margins[1].value = F32(i * 3)
+        t.tagged.append(tagged)
+    }
+    let p = Pass(tree: t)
+    print(p.outer(0, false))
+    print(p.outer(1, true))
+    print(p.handingOn(2, false))
+    print(p.handingOn(3, true))
+    print(p.tagged(0, false))
+    print(p.tagged(2, true))
+    print("\(t.styles[1].a) \(t.styles[3].list.count) \(t.tagged[2].a)")
+}
 //=== a-closure-made-in-the-frame-retains-nothing-it-captures
 // Was 1007: 'above' copied the mesh, its array and its tag, into its closure
 // each call.
@@ -1639,6 +1783,18 @@ fn main() {
 //@ source: an-element-of-an-object-in-a-structs-let-is-borrowed-across-a-call-that-touches-no-object
 //@ run: dump ir -O --function Test.Pass.plainPure --function Test.plainLocal
 //@ view: grep ^define|llvm\.memmove|llvm\.memcpy
+//=== an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read-in-optimised-sil
+//@ source: an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read
+//@ run: dump sil -O --function Test.Pass.outer --function Test.Pass.handingOn --function Test.Pass.tagged
+//@ view: grep ^sil @|alloc_stack|"array_get_borrowed"|"array_get"|destroy_|copy_value
+//=== an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read-in-optimised-ir
+//@ source: an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read
+//@ run: dump ir -O --after-llvm --function Test.Pass.outer
+//@ view: grep -o ^define[^(]*|llvm\.mem(?:move|cpy)\.p0|@sable_retains|@sable_release\w*
+//=== an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read-copied-once
+//@ source: an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read
+//@ run: dump ir -O --after-llvm --function Test.Pass.handingOn
+//@ view: grep -c llvm\.mem(move|cpy)\.p0
 //=== a-closure-made-in-the-frame-retains-nothing-it-captures-in-optimised-sil-contexts
 //@ source: a-closure-made-in-the-frame-retains-nothing-it-captures
 //@ run: dump sil -O
@@ -2179,7 +2335,7 @@ fn main() {
 // 'let style = tree.styles[i]' of a struct with an inline array (#643):
 // handed on by address and read by field, it is read in the array, not
 // copied whole into the binding's slot. Written before its last read, it
-// keeps its copy.
+// keeps its copy, of its bits, in a slot that holds it unmanaged (#784).
 module Test
 // 416 bytes of plain data.
 struct Style {

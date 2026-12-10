@@ -143,22 +143,18 @@ public final class BorrowLets: SilPass {
             // items' reads it: the slot holds it unretained.
             if let read = copied as? BuiltinInst, read.name == "array_get", BorrowLets.arraySteady(read, stored, slot, emptied, function) {
                 BorrowLets.unmanage(slot, uses)
-                read.rename("array_get_borrowed")
-                // The array's borrow lasts to the store at least.
-                if let lent = read.operands[0] as? LoadBorrowInst {
-                    let storeBlock = stored.block!
-                    let at = SilEdit.indexOf(storeBlock.instructions, stored)
-                    var k = SilEdit.indexOf(storeBlock.instructions, read) + 1
-                    while k < at {
-                        if let end = storeBlock.instructions[k] as? EndBorrowInst, end.borrowed === lent {
-                            _ = storeBlock.instructions.remove(at: k)
-                            storeBlock.instructions.insert(end, at: SilEdit.indexOf(storeBlock.instructions, stored) + 1)
-                            break
-                        }
-
-                        k += 1
-                    }
-                }
+                BorrowLets.readBorrowed(read, stored)
+            } else if let read = copied as? BuiltinInst, read.name == "array_get", emptied.isEmpty, BorrowLets.storedAsRead(read, stored, function),
+                BorrowLets.bitsAlone(slot, stored, uses) {
+                // An element of an array that may change while the binding
+                // holds it — a call between may write the array — of which
+                // only fields of bits are read: 'let style = tree.styles[i];
+                // measure(i); style.b'. The binding is a copy of its bits,
+                // taken as it is bound, as a struct of bits alone is copied:
+                // the references beside them, never read, are not copied,
+                // so nothing is retained nor destroyed (#784).
+                BorrowLets.unmanage(slot, uses)
+                BorrowLets.readBorrowed(read, stored)
             } else if let made = copied as? StructInst, let wrapped = BorrowLets.wrapped(made, uses), wrapped.copy.block! === stored.block! {
                 // A struct of one copied reference and trivial fields beside
                 // it — a view, 'let bytes = text.utf8' (#477) — holds what the
@@ -199,6 +195,78 @@ public final class BorrowLets: SilPass {
                 _ = BorrowLets.readWhereItIs(slot, function, Uses(function))
             }
         }
+    }
+
+    /// Makes an element's read, stored into a slot that holds it unretained,
+    /// a borrow of it: the array's borrow lasts to the store at least.
+    static fn readBorrowed(_ read: BuiltinInst, _ stored: StoreInst) {
+        read.rename("array_get_borrowed")
+        guard let lent = read.operands[0] as? LoadBorrowInst else {
+            return
+        }
+
+        let storeBlock = stored.block!
+        let at = SilEdit.indexOf(storeBlock.instructions, stored)
+        var k = SilEdit.indexOf(storeBlock.instructions, read) + 1
+        while k < at {
+            if let end = storeBlock.instructions[k] as? EndBorrowInst, end.borrowed === lent {
+                _ = storeBlock.instructions.remove(at: k)
+                storeBlock.instructions.insert(end, at: SilEdit.indexOf(storeBlock.instructions, stored) + 1)
+                break
+            }
+
+            k += 1
+        }
+    }
+
+    /// True when an element is stored where it is read: nothing but the
+    /// ends of borrows comes between, so the array is as it was, and alive —
+    /// borrowed from storage in the block, or lent by the caller. Not in an
+    /// async function, whose frame holds what it keeps across a suspension.
+    static fn storedAsRead(_ read: BuiltinInst, _ stored: StoreInst, _ function: SilFunction) -> Bool {
+        if function.type.isAsync || !(stored.address is AllocStackInst) {
+            return false
+        }
+
+        let array = read.operands[0]
+        if let lent = array as? LoadBorrowInst {
+            if !SilEdit.same(lent.block, read.block) {
+                return false
+            }
+        } else if SilVerifier.ownershipOf(array) != .Guaranteed || !ForwardCopies.isParameterBorrow(array, lent: true) {
+            return false
+        }
+
+        let block = stored.block!
+        let at = SilEdit.indexOf(block.instructions, stored)
+        var k = SilEdit.indexOf(block.instructions, read) + 1
+        while k < at {
+            if !(block.instructions[k] is EndBorrowInst) {
+                return false
+            }
+
+            k += 1
+        }
+
+        return true
+    }
+
+    /// True when the slot is read only a field of bits at a time — 'style.b',
+    /// 'style.margins[2]', a field holding no reference — besides its one
+    /// store, its destroys and its end: what it holds is bits enough.
+    static fn bitsAlone(_ slot: AllocStackInst, _ stored: StoreInst, _ uses: Uses) -> Bool {
+        for user in uses.of(slot) {
+            if user === stored || user is DestroyAddrInst || user is DeallocStackInst {
+                continue
+            }
+
+            guard user is StructElementAddrInst || user is TupleElementAddrInst, let field = user.type as? AddressType, SilType.isBitwise(field.pointee),
+                BorrowLets.onlyRead(user, uses) else {
+                return false
+            }
+        }
+
+        return true
     }
 
     /// A slot that holds, unretained, an element of an array kept as it is

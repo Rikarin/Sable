@@ -281,7 +281,9 @@ fn theClientResumesASessionOfOpensslsServer() async throws {
     try skip(if: !(await hasOpenssl()), "no OpenSSL openssl program (LibreSSL lacks options these use)")
     let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
     let directory = try written(pki)
-    guard let (child, start, port) = try await sServer(directory, 2) else {
+    // Two tickets a full handshake, said rather than left to a default an
+    // openssl.cnf may change; and the messages s_server writes, in msg.txt.
+    guard let (child, start, port) = try await sServer(directory, 2, ["-num_tickets", "2", "-msg", "-msgfile", "msg.txt"]) else {
         expect(false, "s_server said no port")
         return
     }
@@ -312,12 +314,41 @@ fn theClientResumesASessionOfOpensslsServer() async throws {
         tcp.close()
     }
 
-    // A ticket held after the first connection, then taken by the second.
-    expect(held[0] > 0, "no ticket of s_server's was held after the first connection")
-    expect(resumed == [false, true], "resumed \(resumed), tickets held \(held)")
     await drain(&lines)
     expect(await ended(child) != none)
+    // A ticket held after the first connection, then taken by the second.
+    // Where none was held, s_server's -msg file says whether it wrote any.
+    var sent = ""
+    if held[0] == 0 || resumed != [false, true] {
+        sent = "; \(await opensslVersion()) s_server wrote \(ticketsWritten(directory)) NewSessionTickets"
+    }
+
+    expect(held[0] > 0, "no ticket of s_server's was held after the first connection\(sent)")
+    expect(resumed == [false, true], "resumed \(resumed), tickets held \(held)\(sent)")
     try? directory.remove()
+}
+
+/// The version the openssl program says it is.
+fn opensslVersion() async -> String {
+    let version = try? await Command("openssl").argument("version").output()
+    return version?.output.trimmed() ?? "openssl of no version"
+}
+
+/// How many NewSessionTickets s_server's `-msg` file, msg.txt, says it
+/// wrote; -1 where there is no such file.
+fn ticketsWritten(_ directory: TempDirectory) -> Int {
+    guard let text = try? File.read(directory.path.appending("msg.txt")) else {
+        return -1
+    }
+
+    var count = 0
+    for line in text.split("\n") {
+        if line.hasPrefix(">>> ") && line.contains("NewSessionTicket") {
+            count += 1
+        }
+    }
+
+    return count
 }
 
 /// `s_client` of the arguments run against the port until the server's

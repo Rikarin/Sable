@@ -36,10 +36,28 @@ final class Replay: AsyncReader, AsyncWriter {
     }
 }
 
-fn traceClient() -> TlsClientConnection {
+fn traceClient(_ cache: TlsSessionCache? = none) -> TlsClientConnection {
     let certificate = try! Certificate.parse(der: Rfc8448.certificate[11..<11 + 0x1B0])
     let key = try! X25519PrivateKey(Rfc8448.clientPrivateKey)
-    return TlsClientConnection(host: "server", options: TlsClientOptions(trust: .Pinned([certificate])), clientHello: Rfc8448.clientHello, keyShares: [.X25519(key)])
+    var options = TlsClientOptions(trust: .Pinned([certificate]))
+    options.sessionCache = cache
+    return TlsClientConnection(host: "server", options: options, clientHello: Rfc8448.clientHello, keyShares: [.X25519(key)])
+}
+
+/// A ticket that comes after the data, in the same read of the stream, is
+/// kept by the read that gives the data (#777).
+@test
+fn aTicketInTheReadOfTheDataIsKeptByThatRead() async throws {
+    var sealer = TlsRecordCipher(.Aes128GcmSha256, trafficSecret: SymmetricKey(Rfc8448.serverApplicationSecret))
+    let data = try sealer.seal(Rfc8448.applicationData, type: .ApplicationData)
+    var opener = TlsRecordCipher(.Aes128GcmSha256, trafficSecret: SymmetricKey(Rfc8448.serverApplicationSecret))
+    let (_, ticket) = try opener.open(Rfc8448.newSessionTicketRecord)
+    let server = Replay([Rfc8448.serverHelloRecord, Rfc8448.serverFlightRecord, joined(data, try sealer.seal(ticket, type: .Handshake))])
+    let cache = TlsSessionCache()
+    let stream = try await TlsStream.connect(server, connection: traceClient(cache))
+    expect(cache.count(host: "server") == 0)
+    assertEqual(try await stream.read(upTo: 1024), Rfc8448.applicationData)
+    expect(cache.count(host: "server") == 1)
 }
 
 @test

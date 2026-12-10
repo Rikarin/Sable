@@ -13,6 +13,7 @@ python3 -I tools/conformance/ciphers/run.py data/
 python3 -I tools/conformance/publickey/run.py data/wycheproof
 python3 -I tools/conformance/pqc/fetch.py data/pqc
 python3 -I tools/conformance/pqc/run.py data/pqc
+sable build tools/conformance/pqc/timing.sb -o timing && ./timing
 python3 -I tools/conformance/x509/run.py data/limbo.json
 python3 -I tools/conformance/jose/run.py fetch data/jose
 python3 -I tools/conformance/jose/run.py write data/jose [--check]
@@ -152,6 +153,16 @@ the digests of hashes the library has not: SHA-224, SHA-512/224,
 SHA-512/256, SHA3-224 and SHAKE; and SLH-DSA's internal interface, M′ given,
 which the library does not offer. `--only mlkem,mldsa,slhdsa` runs some of
 the three; SLH-DSA's "s" sets are slow to sign, minutes of the run.
+
+`timing.sb` is a dudect-style check of their timing (Reparaz, Balasch and
+Verbauwhede, 2017), downloading nothing: Welch's t of two classes of inputs
+that differ in a secret alone, timed interleaved in a random order, of all
+the times and of those under the 90th and 50th percentiles. ML-KEM-768's
+decapsulation of ciphertexts as made and of the same with a byte changed
+(implicit rejection), and ML-DSA-65's and SLH-DSA-SHAKE-128f's signing with
+two keys of random messages. |t| over 10 is a leak, which it says; a
+decapsulation that hashed 200 bytes more when it rejected, 2% of its time,
+came to |t| of 30 in 4000 samples.
 
 ## x509: x509-limbo
 

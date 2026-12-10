@@ -3303,7 +3303,7 @@ loaded in any test.
   renaming a parameter but keeping its label, removing an import or a
   self-assignment, `var` to `let`, `_ =` before a dropped result.
   **`sable fix`** applies them to the package's own files (or to loose
-  files, with `sable lint`'s options), compiling and linting again after
+  files), at the levels `sable lint` would report them at, compiling and linting again after
   each round until nothing is left, putting the files back if a round ever
   broke the program; `--check` says what it would do. The language server
   offers each lint's fix as its preferred quick fix. Plugins (.NET

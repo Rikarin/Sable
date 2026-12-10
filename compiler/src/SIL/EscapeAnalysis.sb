@@ -21,9 +21,10 @@ import Sable.IO
 /// passed to a parameter that escapes, or to a callee not known here. Which
 /// parameters escape is a summary per function, computed for the whole
 /// module to a fixed point — the same shape of summary root inference
-/// keeps (docs/04 §3.3), so recursion converges. An optional holding it, and
-/// an object made here that it is stored in (escapesThrough), are followed
-/// as it is (#710).
+/// keeps (docs/04 §3.3), so recursion converges. An optional, a struct or a
+/// tuple holding it, what is taken out of those, a local slot whose struct
+/// or tuple it is stored in a field of, and an object made here that it is
+/// stored in (escapesThrough), are followed as it is (#710).
 ///
 /// One nothing copies is not counted (uncount), and one of those nothing
 /// reads the header of is made without it (StackHeaders); one copied keeps
@@ -190,8 +191,14 @@ public final class PromoteToStack: SilPass {
         for entry in promoted {
             let copied = entry.holders.contains(where: { h in
                 // One stored in another object is released as that object
-                // dies, counted; one an optional holds is destroyed as it.
+                // dies, counted; one an optional, a struct or a tuple holds
+                // is destroyed as it, and so is a slot one of those is in.
                 if h is CopyValueInst || PromoteToStack.isView(h) || h is EnumInst || h is AllocRefInst && !(h === entry.made) {
+                    return true
+                }
+
+                if h is StructInst || h is TupleInst || h is StructExtractInst || h is StructTakeInst || h is TupleExtractInst || h is StructElementAddrInst
+                    || h is TupleElementAddrInst {
                     return true
                 }
 
@@ -321,6 +328,12 @@ public final class PromoteToStack: SilPass {
         }
 
         moves = points
+
+        // What holds the heap's object once it is moved out, as an optional,
+        // a struct or a tuple made of it, does not hold the frame's.
+        for point in points {
+            holders.subtract(PromoteToStack.handedTo(point.user, uses))
+        }
 
         if !inLoop {
             return (promotable: true, holders: holders, moves: moves)
@@ -561,6 +574,14 @@ public final class PromoteToStack: SilPass {
                         _ = holding.remove(slot)
                     }
 
+                    continue
+                }
+
+                // Stored in a field of a slot's struct or tuple: the slot
+                // holds it until it is emptied whole, whatever is stored over
+                // the field.
+                if let store = instruction as? StoreInst, holders.contains(store.value), let slot = PromoteToStack.slotOfField(store.address), slots.contains(slot) {
+                    _ = holding.insert(slot)
                     continue
                 }
 
@@ -1034,6 +1055,13 @@ public final class PromoteToStack: SilPass {
                     return false
                 }
 
+                // A field of a struct or a tuple kept in a local slot: the
+                // slot holds it, and what is loaded from it is followed (#710).
+                if let slot = PromoteToStack.slotOfField(store.address) {
+                    pending.append(slot)
+                    return false
+                }
+
                 // A closure given to a reabstraction to the generic convention (#386): its context holds the
                 // closure and nothing else, and its thunk only borrows it to call it, so the closure goes where
                 // the context does, and is destroyed with it.
@@ -1069,8 +1097,15 @@ public final class PromoteToStack: SilPass {
         }
 
         // An optional holding it holds it, and so does the payload a switch
-        // over one gives each case.
-        if user is EnumInst {
+        // over one gives each case. So does a struct or a tuple made of it,
+        // and what is taken out of one of those: the value, or another
+        // field followed as if it were (#710).
+        if user is EnumInst || user is StructInst || user is TupleInst {
+            pending.append(user)
+            return false
+        }
+
+        if (user is StructExtractInst || user is StructTakeInst || user is TupleExtractInst) && !(value.type is AddressType) {
             pending.append(user)
             return false
         }
@@ -1150,6 +1185,29 @@ public final class PromoteToStack: SilPass {
         }
 
         return true
+    }
+
+    /// The local slot an address is a field of — of a struct or a tuple
+    /// kept there, however deep — or none: a slot's own address is not one.
+    static fn slotOfField(_ address: SilValue) -> AllocStackInst? {
+        var at = address
+        var depth = 0
+        while depth < 16 {
+            depth += 1
+            if let field = at as? StructElementAddrInst {
+                at = field.address
+            } else if let element = at as? TupleElementAddrInst {
+                at = element.address
+            } else {
+                break
+            }
+        }
+
+        guard depth > 1, let slot = at as? AllocStackInst, !slot.unmanaged else {
+            return none
+        }
+
+        return slot
     }
 
     /// Whether an operand from 'from' on is the value.
@@ -1581,26 +1639,7 @@ public final class PromoteToStack: SilPass {
         }
 
         // What the user makes, and what is made of that, holds the new object instead.
-        var handed = Set<SilValue>()
-        var forward: SilValue[>..] = [user]
-        while !forward.isEmpty {
-            let current = forward.removeLast()
-            if !handed.insert(current) {
-                continue
-            }
-
-            for next in uses.of(current) {
-                if let branch = next as? BranchInst {
-                    for i in 0..<branch.operands.count {
-                        if branch.operands[i] === current {
-                            forward.append(branch.target.arguments[i])
-                        }
-                    }
-                }
-
-                forward.append(next)
-            }
-        }
+        let handed = PromoteToStack.handedTo(user, uses)
 
         // From the user on: the rest of its block, and every block it leads to.
         var after: SilInstruction[>..] = []
@@ -1649,6 +1688,33 @@ public final class PromoteToStack: SilPass {
         }
 
         return none
+    }
+
+    /// What the user an object is moved out at makes, and what is made of
+    /// that: they hold the heap's object, not the frame's.
+    static fn handedTo(_ user: SilInstruction, _ uses: Uses) -> Set<SilValue> {
+        var handed = Set<SilValue>()
+        var forward: SilValue[>..] = [user]
+        while !forward.isEmpty {
+            let current = forward.removeLast()
+            if !handed.insert(current) {
+                continue
+            }
+
+            for next in uses.of(current) {
+                if let branch = next as? BranchInst {
+                    for i in 0..<branch.operands.count {
+                        if branch.operands[i] === current {
+                            forward.append(branch.target.arguments[i])
+                        }
+                    }
+                }
+
+                forward.append(next)
+            }
+        }
+
+        return handed
     }
 
     /// The object made in the frame, moved to the heap just before 'user'

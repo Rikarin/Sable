@@ -1,0 +1,201 @@
+module OptionsStepTests
+
+// Options set in code (Sable.Configuration): OptionsStep, the steps
+// ServiceCollection.configure and postConfigure register, options from a
+// value, and OptionsSnapshot of each scope.
+
+import Sable.Configuration
+import Sable.DependencyInjection
+import Sable.Serialize
+import Sable.Testing
+
+import ConfigurationSupport
+
+@derive(Serializable)
+struct Pool: Sendable {
+    var size: Int
+
+    @serialize(defaulted)
+    var label: String = ""
+}
+
+struct Retry: Sendable {
+    var attempts: Int
+    var log: String[>..]
+}
+
+fn noted(_ word: String) -> OptionsStep<Retry> {
+    return OptionsStep(named: none) { $0.log.append(word) }
+}
+
+@test
+fn stepsRunInTheirOrderThePostOnesLast() throws {
+    let steps: OptionsStep<Retry>[>..] = [
+        OptionsStep<Retry>(named: none, post: true) { $0.log.append("post") },
+        noted("a"),
+        OptionsStep<Retry>(named: "fast") { $0.log.append("fast") },
+        noted("b"),
+        OptionsStep<Retry>(named: "fast", post: true) { $0.log.append("fast post") },
+    ]
+    expect(try OptionsStep.apply(steps, to: Retry(attempts: 1, log: []), named: "").log == ["a", "b", "post"])
+    expect(try OptionsStep.apply(steps, to: Retry(attempts: 1, log: []), named: "fast").log == ["a", "fast", "b", "post", "fast post"])
+    expect(try OptionsStep.apply([], to: Retry(attempts: 2, log: []), named: "").attempts == 2)
+}
+
+@test
+fn aStepAppliesToItsNameOrToEvery() {
+    expect(OptionsStep<Retry>(named: "a") { _ in }.applies(to: "a"))
+    expect(!OptionsStep<Retry>(named: "a") { _ in }.applies(to: ""))
+    expect(OptionsStep<Retry> { _ in }.applies(to: ""))
+    expect(OptionsStep<Retry>(named: none) { _ in }.applies(to: "b"))
+}
+
+@test
+fn whatAStepThrowsIsThrown() {
+    let steps: OptionsStep<Retry>[>..] = [OptionsStep<Retry> { _ in
+        throw ConfigurationError.Malformed(source: "Retry", reason: "no")
+    }]
+
+    expectThrows(saying: "Retry: no") { _ = try OptionsStep.apply(steps, to: Retry(attempts: 1, log: []), named: "") }
+}
+
+@test
+async fn aMonitorSetsItsOptionsByTheStepsAtEachChange() {
+    let memory = MemoryConfigurationProvider(["Pool:Size": "2"])
+    let configuration = await builtWith(memory)
+    let steps: OptionsStep<Pool>[>..] = [OptionsStep<Pool> { $0.size *= 10 }, OptionsStep<Pool>(named: "other") { $0.size = 0 }]
+    let pool = try! await OptionsMonitor.bind(Pool.self, from: configuration.section("Pool"), steps: steps, validate: { _pool in })
+    expect(pool.value.size == 20)
+    memory.set("Pool:Size", "3")
+    try! await configuration.reload()
+    expect(pool.value.size == 30)
+}
+
+@test
+async fn aStepThatThrowsAtAChangeIsARefusal() {
+    let memory = MemoryConfigurationProvider(["Pool:Size": "2"])
+    let configuration = await builtWith(memory)
+    let steps: OptionsStep<Pool>[>..] = [OptionsStep<Pool> { pool in
+        if pool.size > 5 {
+            throw ConfigurationError.Malformed(source: "Pool", reason: "too big")
+        }
+    }]
+
+    let pool = try! await OptionsMonitor.bind(Pool.self, from: configuration.section("Pool"), steps: steps, validate: { _pool in })
+    memory.set("Pool:Size", "9")
+    try! await configuration.reload()
+    expect(pool.value.size == 2 && pool.refusal == "Pool: too big")
+}
+
+fn services(_ values: [String: String]) async -> ServiceCollection {
+    var services = ServiceCollection()
+    services.addSingleton(Configuration.self, value: await built([values]))
+    return services
+}
+
+@test
+async fn stepsRegisteredSetBoundOptions() {
+    var services = await services(["Pool:Size": "4", "Backup:Size": "1"])
+    services.configure(Pool.self, section: "Pool")
+    services.configure(Pool.self, section: "Backup", named: "backup")
+    services.postConfigureAll(Pool.self) { $0.label += "." }
+    services.configure(Pool.self) { $0.label = "main" }
+    services.configureAll(Pool.self) { $0.size += 1 }
+    services.configure(Pool.self, named: "backup") { $0.label = "backup" }
+    services.postConfigure(Pool.self, named: "backup") { $0.size *= 100 }
+    let provider = try! await services.buildAsync()
+    let main = try! provider.resolve(Options<Pool>.self).value
+    let backup = try! provider.resolve(Options<Pool>.self, key: "backup").value
+    expect(main.size == 5 && main.label == "main.")
+    expect(backup.size == 200 && backup.label == "backup.")
+}
+
+// A step made of another service: .NET's IConfigureOptions with its
+// dependencies.
+@test
+async fn aStepMayBeMadeOfOtherServices() {
+    var services = await services(["Pool:Size": "4"])
+    services.addSingleton(String.self, value: "from a service")
+    services.addSingleton(OptionsStep<Pool>.self) { (scope: ServiceScope) in
+        let label = try scope.resolve(String.self)
+        return OptionsStep<Pool> { $0.label = label }
+    }
+
+    services.configure(Pool.self, section: "Pool")
+    let provider = try! await services.buildAsync()
+    expect(try! provider.resolve(Options<Pool>.self).value.label == "from a service")
+}
+
+@test
+async fn aStepThatThrowsStopsTheProviderBeingBuilt() {
+    var services = await services(["Pool:Size": "4"])
+    services.configure(Pool.self, section: "Pool")
+    services.configure(Pool.self) { _ in
+        throw ConfigurationError.Malformed(source: "Pool", reason: "refused")
+    }
+
+    await expectThrows(saying: "Sable.Configuration.OptionsMonitor<OptionsStepTests.Pool> could not be made: Pool: refused") { _ = try await services.buildAsync() }
+}
+
+@test
+async fn optionsSetInCodeAlone() {
+    var services = ServiceCollection()
+    services.configure(Retry.self, value: Retry(attempts: 3, log: []))
+    services.configure(Retry.self, value: Retry(attempts: 9, log: []), named: "slow")
+    services.configure(Retry.self) { $0.log.append("set") }
+    services.postConfigureAll(Retry.self) { $0.attempts += 1 }
+    let provider = try! await services.buildAsync()
+    let retry = try! provider.resolve(Options<Retry>.self)
+    expect(retry.value.attempts == 4 && retry.value.log == ["set"] && retry.name == "")
+    let slow = try! provider.resolve(Options<Retry>.self, key: "slow")
+    expect(slow.value.attempts == 10 && slow.value.log == [] && slow.name == "slow")
+    provider.withScope { scope in
+        let snapshot = try! scope.resolve(OptionsSnapshot<Retry>.self, key: "slow")
+        expect(snapshot.value.attempts == 10 && snapshot.name == "slow")
+    }
+}
+
+@test
+async fn optionsSetInCodeAreValidatedAsTheProviderIsBuilt() {
+    var services = ServiceCollection()
+    services.configure(Retry.self, value: Retry(attempts: 0, log: []), validate: { retry in
+        if retry.attempts < 1 {
+            throw ConfigurationError.Malformed(source: "Retry", reason: "no attempts")
+        }
+    })
+
+    await expectThrows(saying: "Sable.Configuration.Options<OptionsStepTests.Retry> could not be made: Retry: no attempts") { _ = try await services.buildAsync() }
+}
+
+// A snapshot is the options as a scope begins: a change is seen by the
+// next scope, not by one begun before it.
+@test
+async fn aSnapshotIsTheOptionsAsTheScopeBegan() {
+    let memory = MemoryConfigurationProvider(["Pool:Size": "1"])
+    var services = ServiceCollection()
+    let configuration = await builtWith(memory)
+    services.addSingleton(Configuration.self, value: configuration)
+    services.configure(Pool.self, section: "Pool")
+    let provider = try! await services.buildAsync()
+    // Options are as they were when first given.
+    expect(try! provider.resolve(Options<Pool>.self).value.size == 1)
+    provider.withScope { scope in
+        expect(try! scope.resolve(OptionsSnapshot<Pool>.self).value.size == 1)
+    }
+
+    var before: OptionsSnapshot<Pool>? = none
+    provider.withScope { scope in
+        before = try! scope.resolve(OptionsSnapshot<Pool>.self)
+    }
+
+    memory.set("Pool:Size", "2")
+    try! await configuration.reload()
+    provider.withScope { scope in
+        let snapshot = try! scope.resolve(OptionsSnapshot<Pool>.self)
+        expect(snapshot.value.size == 2 && snapshot.name == "")
+        expect(try! scope.resolve(OptionsSnapshot<Pool>.self).value.size == 2)
+    }
+
+    expect(before!.value.size == 1)
+    expect(try! provider.resolve(Options<Pool>.self).value.size == 1)
+}

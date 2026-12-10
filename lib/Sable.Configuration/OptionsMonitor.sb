@@ -43,12 +43,14 @@ public final class OptionsMonitor<T: Serializable & Sendable>: AsyncSequence {
     /// Which of the type's they are: "" for the one without a name.
     public let name: String
     let check: async (T) throws -> Void
+    let steps: OptionsStep<T>[>..]
     let values: Watch<T>
     let refused: Mutex<String?>
 
-    init(_ section: ConfigurationSection, _ name: String, _ check: @escaping @Sendable async (T) throws -> Void, _ value: T) {
+    init(_ section: ConfigurationSection, _ name: String, _ steps: OptionsStep<T>[>..], _ check: @escaping @Sendable async (T) throws -> Void, _ value: T) {
         self.section = section
         self.name = name
+        self.steps = steps
         self.check = check
         values = Watch(value)
         let nothing: String? = none
@@ -90,12 +92,28 @@ public final class OptionsMonitor<T: Serializable & Sendable>: AsyncSequence {
         })
     }
 
-    /// Options bound from the section, which the closure must not throw
-    /// for, now or at a change: what it throws, this throws.
-    public static fn bind(_ type: T.Type, from section: ConfigurationSection, named name: String = "", validate: @escaping @Sendable async (T) throws -> Void) async throws -> OptionsMonitor<T> {
-        let value = try section.bind(type)
+    /// Options bound from the section and set by the steps that apply to
+    /// their name (`OptionsStep.apply`), which the closure must not throw
+    /// for, now or at a change: what binding, a step or the closure throws,
+    /// this throws.
+    ///
+    /// ```sable
+    /// @derive(Serializable)
+    /// struct Server: Sendable {
+    ///     var port: Int
+    /// }
+    ///
+    /// var builder = ConfigurationBuilder()
+    /// builder.addValues(["Server:Port": "80"])
+    /// let configuration = try! await builder.build()
+    /// let steps: OptionsStep<Server>[>..] = [OptionsStep<Server> { $0.port += 8000 }]
+    /// let server = try! await OptionsMonitor.bind(Server.self, from: configuration.section("Server"), steps: steps, validate: { _server in })
+    /// assert(server.value.port == 8080)
+    /// ```
+    public static fn bind(_ type: T.Type, from section: ConfigurationSection, named name: String = "", steps: OptionsStep<T>[>..] = [], validate: @escaping @Sendable async (T) throws -> Void) async throws -> OptionsMonitor<T> {
+        let value = try OptionsStep.apply(steps, to: try section.bind(type), named: name)
         try await validate(value)
-        let monitor = OptionsMonitor(section, name, validate, value)
+        let monitor = OptionsMonitor(section, name, steps, validate, value)
         section.configuration.listen(ConfigurationListener(tell: [weak monitor] () => {
             guard let monitor = monitor else {
                 return false
@@ -125,7 +143,7 @@ public final class OptionsMonitor<T: Serializable & Sendable>: AsyncSequence {
     fn refresh() async {
         var bound: T? = none
         do {
-            bound = try section.bind(T.self)
+            bound = try OptionsStep.apply(steps, to: try section.bind(T.self), named: name)
         } catch {
             refuse(error.description())
             return

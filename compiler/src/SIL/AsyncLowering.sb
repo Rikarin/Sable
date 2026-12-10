@@ -1068,7 +1068,7 @@ final class AsyncLowerer {
         }
 
         // The suspension: the state to resume at, and 'false' returned.
-        fn suspended(_ resume: SilBlock, _ callee: SilValue?) -> SilBlock {
+        fn suspended(_ resume: SilBlock, _ callee: SilValue?, shares: BuiltinInst[>..] = []) -> SilBlock {
             let suspendBlock = function.addBlock()
             if !inAsync {
                 let one = suspendBlock.append(IntegerLiteralInst(SilType.bool, 1))
@@ -1077,6 +1077,16 @@ final class AsyncLowerer {
                 _ = suspendBlock.append(fail)
                 _ = suspendBlock.append(UnreachableInst())
                 return suspendBlock
+            }
+
+            // What the callee has stored so far through an address inside
+            // an object, shared as the call's end will share it (ShareStores):
+            // until then the object, which other threads may reach, holds
+            // it, and a task dropped here would not get there.
+            for share in shares {
+                let again = BuiltinInst(share.name, SilType.unit, share.operands)
+                again.location = location
+                _ = suspendBlock.append(again)
             }
 
             suspensions.append(AsyncSuspension(suspend: suspendBlock, resume: resume, owned: ownedAt[instruction] ?? [], callee: callee))
@@ -1136,6 +1146,18 @@ final class AsyncLowerer {
                 fatalError(instruction.opcode)
             }
 
+            // What ShareStores shares once the call is done: first after it,
+            // or first where it goes on to.
+            var shares: BuiltinInst[>..] = []
+            let next = instruction is TryApplyInst ? (instruction as! TryApplyInst).normal.instructions : after.instructions
+            for following in next {
+                guard let share = following as? BuiltinInst, share.name == "share_into_at" || share.name == "share_global_at" else {
+                    break
+                }
+
+                shares.append(share)
+            }
+
             let signature = AsyncLowerer.signature(callee)
             let calleeHead = head(signature.result, signature.thrown)
             let frame = place(block, ApplyInst(callee, calleeHead, arguments))
@@ -1144,7 +1166,7 @@ final class AsyncLowerer {
             let resume = place(poll, LoadInst(place(poll, RefElementAddrInst(frame, AsyncLowering.resumeField)), .Trivial))
             let finished = place(poll, ApplyInst(resume, SilType.bool, [frame]))
             let done = function.addBlock()
-            _ = place(poll, CondBranchInst(finished, done, [], suspended(poll, frame), []))
+            _ = place(poll, CondBranchInst(finished, done, [], suspended(poll, frame, shares: shares), []))
 
             if let tryApply = instruction as? TryApplyInst {
                 let normal = function.addBlock()

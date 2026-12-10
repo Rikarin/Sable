@@ -11,8 +11,9 @@ module Sable.Math
 // division is Knuth's algorithm D below BURNIKEL_ZIEGLER_THRESHOLD limbs
 // of divisor and Burnikel–Ziegler's recursive division above it. The
 // thresholds were measured with benchmarks/library/bigint-*'s
-// numbers, on Apple silicon; Toom-3, whose interpolation is worked in
-// BigInts, only gains on Karatsuba from a few hundred limbs on.
+// numbers, on Apple silicon, when Toom-3's interpolation was worked in
+// BigInts; it is now worked in the product's scratch, as Karatsuba is,
+// and TOOM3_THRESHOLD has not been measured again since.
 
 /// Below this many limbs in the shorter factor, schoolbook multiplication.
 let KARATSUBA_THRESHOLD = 48
@@ -149,14 +150,17 @@ fn mulAddSmall(_ a: U64[:], _ factor: U64, _ addend: U64) -> U64[>..] {
 }
 
 /// Divides the limbs by one, in place, and gives the remainder.
-fn divideSmallInPlace(_ a: inout U64[>..], _ divisor: U64) -> U64 {
+fn divideSmallInPlace(_ a: inout U64[>..], _ divisor: U64) -> U64 => divideSmallAt(&a, 0, a.count, divisor)
+
+/// work[x..<x + count] divided in place by a one-limb divisor: the remainder.
+fn divideSmallAt(_ work: inout U64[>..], _ x: Int, _ count: Int, _ divisor: U64) -> U64 {
     let d = U128(divisor)
     var remainder: U128 = 0
-    var i = a.count - 1
+    var i = count - 1
     while i >= 0 {
-        let current = (remainder << 64) | U128(a[i])
+        let current = (remainder << 64) | U128(work[x + i])
         let q = current / d
-        a[i] = q unchecked as U64
+        work[x + i] = q unchecked as U64
         remainder = current &- q &* d
         i = i - 1
     }
@@ -218,7 +222,9 @@ fn shiftLimbsRight(_ a: U64[:], _ bits: Int) -> U64[>..] {
 // ---- Multiplication ----------------------------------------------------------
 
 /// a * b, in a.count + b.count limbs, by whichever algorithm suits their
-/// lengths.
+/// lengths. Past the schoolbook's, in one run of limbs (`mulAt`): the
+/// product, the factors and all the scratch the products under it need,
+/// sized at once.
 fn mulLimbs(_ a: U64[:], _ b: U64[:]) -> U64[>..] {
     if a.count < b.count {
         return mulLimbs(b, a)
@@ -230,15 +236,14 @@ fn mulLimbs(_ a: U64[:], _ b: U64[:]) -> U64[>..] {
         return schoolbookMul(a, b)
     }
 
-    if 2 * m <= n {
-        return unbalancedMul(a, b)
-    }
-
-    if m < TOOM3_THRESHOLD {
-        return karatsubaMul(a, b)
-    }
-
-    return toom3Mul(a, b)
+    var work: U64[>..] = []
+    work.reserveCapacity(2 * (n + m) + mulScratch(n, m))
+    work.append(repeating: 0, count: n + m)
+    work.append(contentsOf: a)
+    work.append(contentsOf: b)
+    work.append(repeating: 0, count: mulScratch(n, m))
+    mulAt(&work, 0, n + m, n, 2 * n + m, m, 2 * (n + m))
+    return work.slice(from: 0, to: n + m).toArray()
 }
 
 /// a * b, a limb of b at a time: O(n·m).
@@ -254,7 +259,7 @@ fn schoolbookMul(_ a: U64[:], _ b: U64[:]) -> U64[>..] {
             var i = 0
             var k = j
             while i < n {
-                let t = U128(a[i]) &* factor &+ U128(product[k]) &+ U128(carry)
+                let t = U128(a[i]) &* U128(factor) &+ U128(product[k]) &+ U128(carry)
                 product[k] = t unchecked as U64
                 carry = (t >> 64) unchecked as U64
                 i = i + 1
@@ -270,198 +275,474 @@ fn schoolbookMul(_ a: U64[:], _ b: U64[:]) -> U64[>..] {
     return product
 }
 
-/// a * b for a b at most half as long as a: a cut into pieces as long as b,
-/// each multiplied by it as an equal, and the products added in place.
-fn unbalancedMul(_ a: U64[:], _ b: U64[:]) -> U64[>..] {
-    let n = a.count
-    let m = b.count
-    var product = zeroLimbs(n + m)
-    var start = 0
-    while start < n {
-        let end = start + m < n ? start + m : n
-        let piece = mulLimbs(a.slice(from: start, to: end), b)
-        addInto(&product, start, piece)
-        start = end
+/// How many limbs of scratch `mulAt` needs for factors of n and m limbs: as
+/// it cuts them, so none is trimmed on the way down.
+fn mulScratch(_ n: Int, _ m: Int) -> Int {
+    if n < m {
+        return mulScratch(m, n)
     }
 
-    return product
-}
+    if m < KARATSUBA_THRESHOLD {
+        return 0
+    }
 
-/// a * b, b more than half as long as a, by Karatsuba: with a and b cut in
-/// two at k limbs, three products of half the length rather than four.
-fn karatsubaMul(_ a: U64[:], _ b: U64[:]) -> U64[>..] {
-    let n = a.count
-    let m = b.count
-    let k = (n + 1) / 2
-    let a0 = a.slice(from: 0, to: k)
-    let a1 = a.slice(from: k, to: n)
-    let b0 = b.slice(from: 0, to: k)
-    let b1 = b.slice(from: k, to: m)
+    if 2 * m <= n {
+        // A piece's product, and what that needs; the last piece may be
+        // shorter.
+        let last = n % m
+        let most = mulScratch(m, m)
+        let lastNeeds = last == 0 ? 0 : mulScratch(last, m)
+        return 2 * m + (most > lastNeeds ? most : lastNeeds)
+    }
 
-    let low = mulLimbs(trimmed(a0), trimmed(b0))
-    let high = mulLimbs(trimmed(a1), trimmed(b1))
-    let aSum = addLimbs(a0, a1)
-    let bSum = addLimbs(b0, b1)
-    // (a0 + a1)(b0 + b1) - a0·b0 - a1·b1 = a0·b1 + a1·b0.
-    var middle = mulLimbs(trimmed(aSum), trimmed(bSum))
-    subtractFrom(&middle, 0, low)
-    subtractFrom(&middle, 0, high)
+    if m < TOOM3_THRESHOLD {
+        // The two sums and their product, and what the largest of the three
+        // products needs.
+        let k = (n + 1) / 2
+        var most = mulScratch(k, k)
+        let high = mulScratch(n - k, m - k)
+        most = most > high ? most : high
+        let middle = mulScratch(k + 1, k + 1)
+        most = most > middle ? most : middle
+        return 4 * k + 4 + most
+    }
 
-    var product = zeroLimbs(n + m)
-    addInto(&product, 0, low)
-    addInto(&product, 2 * k, high)
-    addInto(&product, k, middle)
-    return product
-}
-
-/// a * b, b more than half as long as a, by Toom-3: with each cut in three
-/// at k limbs, as polynomials in x = 2^(64k), five products of a third of
-/// the length — the values at 0, 1, -1, -2 and infinity — and the product
-/// interpolated from them (Bodrato's sequence). Its values can be
-/// negative, so it is worked in BigInts.
-fn toom3Mul(_ a: U64[:], _ b: U64[:]) -> U64[>..] {
-    let n = a.count
-    let m = b.count
+    // Seven values of k + 1 limbs, five products of 2k + 2, and what the
+    // largest of the five needs.
     let k = (n + 2) / 3
-    let a0 = BigInt(magnitude: a.slice(from: 0, to: k))
-    let a1 = BigInt(magnitude: a.slice(from: k, to: 2 * k))
-    let a2 = BigInt(magnitude: a.slice(from: 2 * k, to: n))
-    let b0 = BigInt(magnitude: b.slice(from: 0, to: k < m ? k : m))
-    let b1 = BigInt(magnitude: k < m ? b.slice(from: k, to: 2 * k < m ? 2 * k : m) : [])
-    let b2 = BigInt(magnitude: 2 * k < m ? b.slice(from: 2 * k, to: m) : [])
-
-    // The polynomials' values.
-    let p = a0 + a2
-    let pOne = p + a1
-    let pMinusOne = p - a1
-    let pMinusTwo = ((pMinusOne + a2) << 1) - a0
-    let q = b0 + b2
-    let qOne = q + b1
-    let qMinusOne = q - b1
-    let qMinusTwo = ((qMinusOne + b2) << 1) - b0
-
-    let r0 = a0 * b0
-    let rOne = pOne * qOne
-    let rMinusOne = pMinusOne * qMinusOne
-    let rMinusTwo = pMinusTwo * qMinusTwo
-    let rInfinity = a2 * b2
-
-    // The product's coefficients.
-    var r3 = (rMinusTwo - rOne).dividedExactly(by: 3)
-    var r1 = (rOne - rMinusOne) >> 1
-    var r2 = rMinusOne - r0
-    r3 = ((r2 - r3) >> 1) + (rInfinity << 1)
-    r2 = r2 + r1 - rInfinity
-    r1 = r1 - r3
-
-    var product = zeroLimbs(n + m)
-    addInto(&product, 0, r0.limbView)
-    addInto(&product, k, r1.limbView)
-    addInto(&product, 2 * k, r2.limbView)
-    addInto(&product, 3 * k, r3.limbView)
-    addInto(&product, 4 * k, rInfinity.limbView)
-    return product
+    let high = m - 2 * k > 0 ? m - 2 * k : 0
+    var most = mulScratch(k, k)
+    let value = mulScratch(k + 1, k + 1)
+    most = most > value ? most : value
+    let top = mulScratch(n - 2 * k, high)
+    most = most > top ? most : top
+    return 7 * (k + 1) + 5 * (2 * k + 2) + most
 }
 
-// ---- Division ----------------------------------------------------------------
-
-/// The quotient and remainder of a by b, b not zero, each without zero
-/// limbs at its top.
-fn divRemLimbs(_ a: U64[:], _ b: U64[:]) -> (U64[>..], U64[>..]) {
-    let divisor = trimmed(b)
-    let dividend = trimmed(a)
-    if compareLimbs(dividend, divisor) < 0 {
-        return ([], dividend.toArray())
+/// work[r..<r + n + m] = work[a..<a + n] · work[b..<b + m], the product apart
+/// from both factors and from the scratch, which is from s on and as long
+/// as mulScratch says.
+fn mulAt(_ work: inout U64[>..], _ r: Int, _ a: Int, _ n: Int, _ b: Int, _ m: Int, _ s: Int) {
+    if n < m {
+        mulAt(&work, r, b, m, a, n, s)
+        return
     }
 
-    if divisor.count == 1 {
-        var quotient = dividend.toArray()
-        let remainder = divideSmallInPlace(&quotient, divisor[0])
-        let rest: U64[>..] = remainder == 0 ? [] : [remainder]
-        return (trimmed(quotient).toArray(), rest)
+    if m < KARATSUBA_THRESHOLD {
+        schoolbookAt(&work, r, a, n, b, m)
+        return
     }
 
-    if divisor.count >= BURNIKEL_ZIEGLER_THRESHOLD && dividend.count - divisor.count >= BURNIKEL_ZIEGLER_THRESHOLD {
-        return burnikelZiegler(dividend, divisor)
+    if 2 * m <= n {
+        unbalancedAt(&work, r, a, n, b, m, s)
+        return
     }
 
-    return knuthDivRem(dividend, divisor)
+    if m < TOOM3_THRESHOLD {
+        karatsubaAt(&work, r, a, n, b, m, s)
+        return
+    }
+
+    toom3At(&work, r, a, n, b, m, s)
 }
 
-/// The quotient and remainder of a by b, b of two limbs or more, by Knuth's
-/// algorithm D (The Art of Computer Programming, 4.3.1): b shifted until its
-/// top bit is set, then a limb of the quotient at a time, each estimated
-/// from the top two limbs of what is left and the top two of b, which is
-/// at most one too large, and put right when it is.
-fn knuthDivRem(_ a: U64[:], _ b: U64[:]) -> (U64[>..], U64[>..]) {
-    let n = b.count
-    if a.count < n {
-        // Burnikel–Ziegler's steps can ask this of a shorter number.
-        return ([], trimmed(a).toArray())
+/// mulAt's product a limb of b at a time.
+fn schoolbookAt(_ work: inout U64[>..], _ r: Int, _ a: Int, _ n: Int, _ b: Int, _ m: Int) {
+    var i = 0
+    while i < n + m {
+        work[r + i] = 0
+        i = i + 1
     }
 
-    let shift = b[n - 1].leadingZeroCount
-    let v = shiftLimbsLeft(b, shift)
-    var u = shiftLimbsLeft(a, shift)
-    let top = U128(v[n - 1])
-    let next = U128(v[n - 2])
-    let base: U128 = 18446744073709551616
-    var quotient = zeroLimbs(a.count - n + 1)
-    var j = a.count - n
-    while j >= 0 {
-        let numerator = (U128(u[j + n]) << 64) | U128(u[j + n - 1])
-        var estimate = numerator / top
-        if estimate >= base {
-            estimate = base - 1
-        }
-
-        var rest = numerator &- estimate &* top
-        while rest < base && estimate &* next > ((rest << 64) | U128(u[j + n - 2])) {
-            estimate = estimate - 1
-            rest = rest + top
-        }
-
-        // u[j...j + n] -= estimate * v.
-        var carry: U64 = 0
-        var borrow: U64 = 0
-        var i = 0
-        var k = j
-        while i < n {
-            let p = estimate &* U128(v[i]) &+ U128(carry)
-            carry = (p >> 64) unchecked as U64
-            let t = U128(u[k]) &- (p & 18446744073709551615) &- U128(borrow)
-            u[k] = t unchecked as U64
-            borrow = (t >> 127) unchecked as U64
-            i = i + 1
-            k = k + 1
-        }
-
-        let t = U128(u[j + n]) &- U128(carry) &- U128(borrow)
-        u[j + n] = t unchecked as U64
-        var digit = estimate unchecked as U64
-        if (t >> 127) != 0 {
-            // One too many: v added back, the carry out of the top dropped.
-            digit = digit - 1
-            var c: U64 = 0
+    var j = 0
+    while j < m {
+        let factor = U128(work[b + j])
+        if factor != 0 {
+            var carry: U64 = 0
             i = 0
-            k = j
+            var k = r + j
             while i < n {
-                let s = U128(u[k]) &+ U128(v[i]) &+ U128(c)
-                u[k] = s unchecked as U64
-                c = (s >> 64) unchecked as U64
+                let t = U128(work[a + i]) &* factor &+ U128(work[k]) &+ U128(carry)
+                work[k] = t unchecked as U64
+                carry = (t >> 64) unchecked as U64
                 i = i + 1
                 k = k + 1
             }
 
-            u[j + n] = u[j + n] &+ c
+            work[k] = carry
         }
 
-        quotient[j] = digit
-        j = j - 1
+        j = j + 1
+    }
+}
+
+/// mulAt's product for a b at most half as long as a: a cut into pieces as
+/// long as b, each multiplied by it as an equal into the scratch, and added
+/// in.
+fn unbalancedAt(_ work: inout U64[>..], _ r: Int, _ a: Int, _ n: Int, _ b: Int, _ m: Int, _ s: Int) {
+    var i = 0
+    while i < n + m {
+        work[r + i] = 0
+        i = i + 1
     }
 
-    let remainder = shiftLimbsRight(u.slice(from: 0, to: n), shift)
-    return (trimmed(quotient).toArray(), trimmed(remainder).toArray())
+    var start = 0
+    while start < n {
+        let count = n - start < m ? n - start : m
+        mulAt(&work, s, a + start, count, b, m, s + 2 * m)
+        addAt(&work, r + start, s, count + m)
+        start = start + count
+    }
+}
+
+/// mulAt's product for a b more than half as long as a, by Karatsuba: with
+/// a and b cut in two at k limbs, three products of half the length rather
+/// than four, the low and high ones made in the product's own limbs.
+fn karatsubaAt(_ work: inout U64[>..], _ r: Int, _ a: Int, _ n: Int, _ b: Int, _ m: Int, _ s: Int) {
+    let k = (n + 1) / 2
+    let aSum = s
+    let bSum = s + k + 1
+    let middle = s + 2 * k + 2
+    let next = s + 4 * k + 4
+    mulAt(&work, r, a, k, b, k, next)
+    mulAt(&work, r + 2 * k, a + k, n - k, b + k, m - k, next)
+    sumAt(&work, aSum, a, k, a + k, n - k)
+    sumAt(&work, bSum, b, k, b + k, m - k)
+    // (a0 + a1)(b0 + b1) - a0·b0 - a1·b1 = a0·b1 + a1·b0.
+    mulAt(&work, middle, aSum, k + 1, bSum, k + 1, next)
+    subtractAt(&work, middle, 2 * k + 2, r, 2 * k)
+    subtractAt(&work, middle, 2 * k + 2, r + 2 * k, n + m - 2 * k)
+    addAt(&work, r + k, middle, 2 * k + 2)
+}
+
+/// work[r..<r + count + 1] = work[x..<x + count] + work[y..<y + yCount],
+/// yCount no more than count.
+fn sumAt(_ work: inout U64[>..], _ r: Int, _ x: Int, _ count: Int, _ y: Int, _ yCount: Int) {
+    var carry: U64 = 0
+    var i = 0
+    while i < count {
+        let t = U128(work[x + i]) &+ U128(i < yCount ? work[y + i] : 0) &+ U128(carry)
+        work[r + i] = t unchecked as U64
+        carry = (t >> 64) unchecked as U64
+        i = i + 1
+    }
+
+    work[r + count] = carry
+}
+
+/// Adds work[x..<x + count] into the limbs from r on, carrying as far as it
+/// goes; its zero limbs at the top are not added. The sum must fit.
+fn addAt(_ work: inout U64[>..], _ r: Int, _ x: Int, _ count: Int) {
+    var n = count
+    while n > 0 && work[x + n - 1] == 0 {
+        n = n - 1
+    }
+
+    var carry: U64 = 0
+    var i = 0
+    while i < n {
+        let t = U128(work[r + i]) &+ U128(work[x + i]) &+ U128(carry)
+        work[r + i] = t unchecked as U64
+        carry = (t >> 64) unchecked as U64
+        i = i + 1
+    }
+
+    var k = r + n
+    while carry != 0 {
+        let t = U128(work[k]) &+ U128(carry)
+        work[k] = t unchecked as U64
+        carry = (t >> 64) unchecked as U64
+        k = k + 1
+    }
+}
+
+/// Takes work[x..<x + xCount] from the count limbs from r on, borrowing as
+/// far as it goes. The difference must not be negative.
+fn subtractAt(_ work: inout U64[>..], _ r: Int, _ count: Int, _ x: Int, _ xCount: Int) {
+    var borrow: U64 = 0
+    var i = 0
+    while i < xCount {
+        let t = U128(work[r + i]) &- U128(work[x + i]) &- U128(borrow)
+        work[r + i] = t unchecked as U64
+        borrow = (t >> 127) unchecked as U64
+        i = i + 1
+    }
+
+    while borrow != 0 && i < count {
+        let t = U128(work[r + i]) &- U128(borrow)
+        work[r + i] = t unchecked as U64
+        borrow = (t >> 127) unchecked as U64
+        i = i + 1
+    }
+}
+
+/// mulAt's product for a b more than half as long as a, by Toom-3: with
+/// each cut in three at k limbs, as polynomials in x = 2^(64k), five
+/// products of a third of the length — the values at 0, 1, -1, -2 and
+/// infinity — and the product interpolated from them (Bodrato's sequence).
+/// The values can be negative: each is a magnitude of a fixed count of
+/// limbs in the scratch, and a sign.
+fn toom3At(_ work: inout U64[>..], _ r: Int, _ a: Int, _ n: Int, _ b: Int, _ m: Int, _ s: Int) {
+    let k = (n + 2) / 3
+    // Each part's length: b's high part may be short, or none.
+    let a2 = n - 2 * k
+    let b1 = m - k < k ? m - k : k
+    let b2 = m - 2 * k > 0 ? m - 2 * k : 0
+    let values = k + 1
+    let wide = 2 * k + 2
+    let pOne = s
+    let pMinusOne = pOne + values
+    let pMinusTwo = pMinusOne + values
+    let qOne = pMinusTwo + values
+    let qMinusOne = qOne + values
+    let qMinusTwo = qMinusOne + values
+    let part = qMinusTwo + values
+    let r0 = part + values
+    let rOne = r0 + wide
+    let rMinusOne = rOne + wide
+    let rMinusTwo = rMinusOne + wide
+    let rInfinity = rMinusTwo + wide
+    let next = rInfinity + wide
+
+    // The polynomials' values: p(1), p(-1) and p(-2) = 2(p(-1) + a2) - a0.
+    let pSigns = toomValuesAt(&work, a, k, k, a2, pOne, pMinusOne, pMinusTwo, part)
+    let qSigns = toomValuesAt(&work, b, k, b1, b2, qOne, qMinusOne, qMinusTwo, part)
+
+    mulAt(&work, r0, a, k, b, k, next)
+    work[r0 + 2 * k] = 0
+    work[r0 + 2 * k + 1] = 0
+    mulAt(&work, rOne, pOne, values, qOne, values, next)
+    mulAt(&work, rMinusOne, pMinusOne, values, qMinusOne, values, next)
+    mulAt(&work, rMinusTwo, pMinusTwo, values, qMinusTwo, values, next)
+    clearAt(&work, rInfinity, wide)
+    mulAt(&work, rInfinity, a + 2 * k, a2, b + 2 * k, b2, next)
+    let minusOneNegative = pSigns.0 != qSigns.0
+    let minusTwoNegative = pSigns.1 != qSigns.1
+
+    // The product's coefficients: r3 = (r(-2) - r(1)) / 3,
+    // r1 = (r(1) - r(-1)) / 2, r2 = r(-1) - r(0), r3 = (r2 - r3) / 2 + 2·r(∞),
+    // r2 = r2 + r1 - r(∞), r1 = r1 - r3.
+    var r3Negative = signedAddAt(&work, rMinusTwo, rMinusTwo, minusTwoNegative, rOne, true, wide)
+    divideByThreeAt(&work, rMinusTwo, wide)
+    let r1Negative = signedAddAt(&work, rOne, rOne, false, rMinusOne, !minusOneNegative, wide)
+    halveAt(&work, rOne, wide)
+    var r2Negative = signedAddAt(&work, rMinusOne, rMinusOne, minusOneNegative, r0, true, wide)
+    r3Negative = signedAddAt(&work, rMinusTwo, rMinusOne, r2Negative, rMinusTwo, !r3Negative, wide)
+    halveAt(&work, rMinusTwo, wide)
+    r3Negative = signedAddAt(&work, rMinusTwo, rMinusTwo, r3Negative, rInfinity, false, wide)
+    r3Negative = signedAddAt(&work, rMinusTwo, rMinusTwo, r3Negative, rInfinity, false, wide)
+    r2Negative = signedAddAt(&work, rMinusOne, rMinusOne, r2Negative, rOne, r1Negative, wide)
+    r2Negative = signedAddAt(&work, rMinusOne, rMinusOne, r2Negative, rInfinity, true, wide)
+    let r1Final = signedAddAt(&work, rOne, rOne, r1Negative, rMinusTwo, !r3Negative, wide)
+    precondition(!r1Final && !r2Negative && !r3Negative, "Toom-3's coefficients are not negative")
+
+    clearAt(&work, r, n + m)
+    addAt(&work, r, r0, wide)
+    addAt(&work, r + k, rOne, wide)
+    addAt(&work, r + 2 * k, rMinusOne, wide)
+    addAt(&work, r + 3 * k, rMinusTwo, wide)
+    addAt(&work, r + 4 * k, rInfinity, wide)
+}
+
+/// A polynomial's values at 1, -1 and -2, its parts of k, of one and of two
+/// limbs at x, each k + 1 limbs wide at one, minusOne and minusTwo, with
+/// 'part' k + 1 limbs to work in: whether those at -1 and -2 are negative.
+fn toomValuesAt(_ work: inout U64[>..], _ x: Int, _ k: Int, _ one: Int, _ two: Int, _ atOne: Int, _ atMinusOne: Int, _ atMinusTwo: Int, _ part: Int) -> (Bool, Bool) {
+    let wide = k + 1
+    // x0 + x2, then less and plus x1.
+    copyAt(&work, atOne, wide, x, k)
+    copyAt(&work, part, wide, x + 2 * k, two)
+    _ = signedAddAt(&work, atOne, atOne, false, part, false, wide)
+    copyAt(&work, part, wide, x + k, one)
+    let minusOneNegative = signedAddAt(&work, atMinusOne, atOne, false, part, true, wide)
+    _ = signedAddAt(&work, atOne, atOne, false, part, false, wide)
+    // 2(p(-1) + x2) - x0.
+    copyAt(&work, part, wide, x + 2 * k, two)
+    var minusTwoNegative = signedAddAt(&work, atMinusTwo, atMinusOne, minusOneNegative, part, false, wide)
+    doubleAt(&work, atMinusTwo, wide)
+    copyAt(&work, part, wide, x, k)
+    minusTwoNegative = signedAddAt(&work, atMinusTwo, atMinusTwo, minusTwoNegative, part, true, wide)
+    return (minusOneNegative, minusTwoNegative)
+}
+
+/// work[r..<r + count] = work[x..<x + xCount], zeros after it.
+fn copyAt(_ work: inout U64[>..], _ r: Int, _ count: Int, _ x: Int, _ xCount: Int) {
+    var i = 0
+    while i < xCount {
+        work[r + i] = work[x + i]
+        i = i + 1
+    }
+
+    while i < count {
+        work[r + i] = 0
+        i = i + 1
+    }
+}
+
+/// So many limbs from r on made zero.
+fn clearAt(_ work: inout U64[>..], _ r: Int, _ count: Int) {
+    var i = 0
+    while i < count {
+        work[r + i] = 0
+        i = i + 1
+    }
+}
+
+/// work[r] = ±work[x] ± work[y], magnitudes of 'count' limbs, the sum one
+/// that fits them: whether it is negative. r may be x or y.
+fn signedAddAt(_ work: inout U64[>..], _ r: Int, _ x: Int, _ xNegative: Bool, _ y: Int, _ yNegative: Bool, _ count: Int) -> Bool {
+    if xNegative == yNegative {
+        // Zero is not negative.
+        var carry: U64 = 0
+        var bits: U64 = 0
+        var i = 0
+        while i < count {
+            let t = U128(work[x + i]) &+ U128(work[y + i]) &+ U128(carry)
+            work[r + i] = t unchecked as U64
+            bits = bits | work[r + i]
+            carry = (t >> 64) unchecked as U64
+            i = i + 1
+        }
+
+        return xNegative && bits != 0
+    }
+
+    // The larger magnitude less the smaller, with the larger's sign.
+    var i = count - 1
+    while i >= 0 && work[x + i] == work[y + i] {
+        i = i - 1
+    }
+
+    if i < 0 {
+        clearAt(&work, r, count)
+        return false
+    }
+
+    let xLarger = work[x + i] > work[y + i]
+    let larger = xLarger ? x : y
+    let smaller = xLarger ? y : x
+    var borrow: U64 = 0
+    i = 0
+    while i < count {
+        let t = U128(work[larger + i]) &- U128(work[smaller + i]) &- U128(borrow)
+        work[r + i] = t unchecked as U64
+        borrow = (t >> 127) unchecked as U64
+        i = i + 1
+    }
+
+    return xLarger ? xNegative : yNegative
+}
+
+/// The magnitude at x, of 'count' limbs, doubled in place.
+fn doubleAt(_ work: inout U64[>..], _ x: Int, _ count: Int) {
+    var i = count - 1
+    while i > 0 {
+        work[x + i] = (work[x + i] << 1) | (work[x + i - 1] >> 63)
+        i = i - 1
+    }
+
+    work[x] = work[x] << 1
+}
+
+/// The magnitude at x, of 'count' limbs and even, halved in place.
+fn halveAt(_ work: inout U64[>..], _ x: Int, _ count: Int) {
+    var i = 0
+    while i < count - 1 {
+        work[x + i] = (work[x + i] >> 1) | (work[x + i + 1] << 63)
+        i = i + 1
+    }
+
+    work[x + count - 1] = work[x + count - 1] >> 1
+}
+
+/// The magnitude at x, of 'count' limbs and a multiple of three, divided by
+/// it in place.
+fn divideByThreeAt(_ work: inout U64[>..], _ x: Int, _ count: Int) {
+    var remainder: U128 = 0
+    var i = count - 1
+    while i >= 0 {
+        let current = (remainder << 64) | U128(work[x + i])
+        let q = current / 3
+        work[x + i] = q unchecked as U64
+        remainder = current &- q &* 3
+        i = i - 1
+    }
+}
+
+// ---- Division ----------------------------------------------------------------
+
+fn divRemLimbs(_ a: U64[:], _ b: U64[:]) -> (U64[>..], U64[>..]) {
+    var work: U64[>..] = []
+    let found = divRemInto(a, b, &work)
+    let quotient = work.slice(from: found.quotient, to: found.quotient + found.quotientCount).toArray()
+    return (quotient, work.slice(from: found.remainder, to: found.remainder + found.remainderCount).toArray())
+}
+
+/// The quotient and remainder of a by b, b not zero, worked in the work's
+/// limbs, whatever they held, its room kept from one division to the next:
+/// where in it they are, and how many limbs each takes, with no zeros at
+/// the top.
+fn divRemInto(_ a: U64[:], _ b: U64[:], _ work: inout U64[>..]) -> (quotient: Int, quotientCount: Int, remainder: Int, remainderCount: Int) {
+    let divisor = trimmed(b)
+    let dividend = trimmed(a)
+    work.removeAll(keepingCapacity: true)
+    if compareLimbs(dividend, divisor) < 0 {
+        work.append(contentsOf: dividend)
+        return (quotient: 0, quotientCount: 0, remainder: 0, remainderCount: dividend.count)
+    }
+
+    if divisor.count == 1 {
+        work.append(contentsOf: dividend)
+        let remainder = divideSmallAt(&work, 0, dividend.count, divisor[0])
+        work.append(remainder)
+        return (quotient: 0, quotientCount: significantAt(work, 0, dividend.count), remainder: dividend.count, remainderCount: remainder == 0 ? 0 : 1)
+    }
+
+    if divisor.count >= BURNIKEL_ZIEGLER_THRESHOLD && dividend.count - divisor.count >= BURNIKEL_ZIEGLER_THRESHOLD {
+        return burnikelZiegler(dividend, divisor, &work)
+    }
+
+    // Knuth's algorithm D (The Art of Computer Programming, 4.3.1): both
+    // shifted until the divisor's top bit is set, the dividend a limb
+    // longer, then the quotient a limb at a time (knuthAt).
+    let n = divisor.count
+    let m = dividend.count
+    let shift = divisor[n - 1].leadingZeroCount
+    work.reserveCapacity(2 * m + 2)
+    appendShifted(&work, dividend, shift, m + 1)
+    appendShifted(&work, divisor, shift, n)
+    work.append(repeating: 0, count: m - n + 1)
+    let quotient = m + 1 + n
+    knuthAt(&work, quotient, 0, m + 1, n, m - n + 1)
+    shiftRightAt(&work, 0, n, shift)
+    return (quotient: quotient, quotientCount: significantAt(work, quotient, m - n + 1), remainder: 0, remainderCount: significantAt(work, 0, n))
+}
+
+/// How many of work[x..<x + count] are left with the zeros at the top taken off.
+fn significantAt(_ work: U64[>..], _ x: Int, _ count: Int) -> Int {
+    var n = count
+    while n > 0 && work[x + n - 1] == 0 {
+        n = n - 1
+    }
+
+    return n
+}
+
+/// work[x..<x + count] moved down by 'shift' bits in place, zeros coming in at the top.
+fn shiftRightAt(_ work: inout U64[>..], _ x: Int, _ count: Int, _ shift: Int) {
+    let limbs = shift / 64
+    let bits = shift % 64
+    var i = 0
+    while i < count {
+        let from = i + limbs
+        var limb: U64 = from < count ? work[x + from] >> U64(bits) : 0
+        if bits > 0 && from + 1 < count {
+            limb = limb | (work[x + from + 1] << U64(64 - bits))
+        }
+
+        work[x + i] = limb
+        i = i + 1
+    }
 }
 
 /// The quotient and remainder of a by b by Burnikel and Ziegler's recursive
@@ -469,8 +750,12 @@ fn knuthDivRem(_ a: U64[:], _ b: U64[:]) -> (U64[>..], U64[>..]) {
 /// number of blocks of n limbs, divides a two blocks at a time, each step a
 /// division of 2n limbs by n made of two of 3n/2 by n, each of those one
 /// of n by n/2 and a multiplication — so division costs a small multiple
-/// of multiplication, Karatsuba's and Toom-3's speed with it.
-fn burnikelZiegler(_ a: U64[:], _ b: U64[:]) -> (U64[>..], U64[>..]) {
+/// of multiplication, Karatsuba's and Toom-3's speed with it. All of it is
+/// worked in one run of limbs, as mulAt's products are: the shifted
+/// dividend, the divisor, the quotient and the scratch, each step's
+/// remainder left in the dividend's place, where the next step finds it
+/// above the next block.
+fn burnikelZiegler(_ a: U64[:], _ b: U64[:], _ work: inout U64[>..]) -> (quotient: Int, quotientCount: Int, remainder: Int, remainderCount: Int) {
     let s = b.count
     // n = j·m, m a power of two with n/m under the threshold, so each
     // recursion halves evenly down to the schoolbook division.
@@ -482,74 +767,283 @@ fn burnikelZiegler(_ a: U64[:], _ b: U64[:]) -> (U64[>..], U64[>..]) {
     let j = (s + m - 1) / m
     let n = j * m
     let sigma = n * 64 - limbBitLength(of: b)
-    let divisor = BigInt(magnitude: b) << sigma
-    let dividend = BigInt(magnitude: a) << sigma
-    var blocks = (limbBitLength(of: dividend.limbView) + n * 64) / (n * 64)
+    // As many blocks as leave the top one less than the divisor.
+    var blocks = (limbBitLength(of: a) + sigma + n * 64) / (n * 64)
     if blocks < 2 {
         blocks = 2
     }
 
-    var quotient = zeroLimbs(blocks * n)
-    var z = dividend.limbs(from: (blocks - 2) * n, to: blocks * n)
-    var remainder = BigInt.zero
+    let size = blocks * n
+    let divisor = size
+    let quotient = divisor + n
+    let scratch = quotient + (blocks - 1) * n
+    let needs = divScratch(n)
+    work.reserveCapacity(scratch + needs)
+    appendShifted(&work, a, sigma, size)
+    appendShifted(&work, b, sigma, n)
+    work.append(repeating: 0, count: (blocks - 1) * n + needs)
     var i = blocks - 2
     while i >= 0 {
-        let (q, r) = divide2n1n(z, divisor, n)
-        addInto(&quotient, i * n, q.limbView)
-        if i > 0 {
-            z = r.shiftedLimbs(by: n) + dividend.limbs(from: (i - 1) * n, to: i * n)
-        } else {
-            remainder = r
+        divide2n1nAt(&work, quotient + i * n, i * n, divisor, n, scratch)
+        i = i - 1
+    }
+
+    shiftRightAt(&work, 0, n, sigma)
+    return (quotient: quotient, quotientCount: significantAt(work, quotient, scratch - quotient), remainder: 0, remainderCount: significantAt(work, 0, n))
+}
+
+/// x · 2^shift appended to the work, in exactly 'count' limbs: zeros
+/// appended at once, then x's limbs written over them.
+fn appendShifted(_ work: inout U64[>..], _ x: U64[:], _ shift: Int, _ count: Int) {
+    let start = work.count + shift / 64
+    let bits = U64(shift % 64)
+    work.append(repeating: 0, count: count)
+    if bits == 0 {
+        for i in 0..<x.count {
+            work[start + i] = x[i]
+        }
+
+        return
+    }
+
+    var carry: U64 = 0
+    for i in 0..<x.count {
+        work[start + i] = (x[i] << bits) | carry
+        carry = x[i] >> (64 - bits)
+    }
+
+    if carry != 0 {
+        work[start + x.count] = carry
+    }
+}
+
+/// How many limbs of scratch `divide2n1nAt` needs for a divisor of n: each
+/// level's product of a half by a half, and what that product needs or
+/// the level under it does.
+fn divScratch(_ n: Int) -> Int {
+    if n % 2 != 0 || n < BURNIKEL_ZIEGLER_THRESHOLD {
+        return 0
+    }
+
+    let h = n / 2
+    let below = divScratch(h)
+    let product = 2 * h + mulScratch(h, h)
+    return below > product ? below : product
+}
+
+/// work[a..<a + 2n] by work[d..<d + n], whose top bit is set, the 2n limbs
+/// less than the divisor·2^(64n): the quotient's n limbs at q, the
+/// remainder left in a's low n limbs and zeros above it. Two divisions of
+/// 3/2 the length, or the schoolbook one where n is odd or under the
+/// threshold; the scratch from s on is as long as divScratch says.
+fn divide2n1nAt(_ work: inout U64[>..], _ q: Int, _ a: Int, _ d: Int, _ n: Int, _ s: Int) {
+    // Nothing in the top half (a short number in long blocks, as text's
+    // halves are): a quotient of 0, the remainder already in place.
+    var top = a + 2 * n - 1
+    while top >= a + n && work[top] == 0 {
+        top = top - 1
+    }
+
+    if top < a + n {
+        clearAt(&work, q, n)
+        return
+    }
+
+    if n % 2 != 0 || n < BURNIKEL_ZIEGLER_THRESHOLD {
+        knuthAt(&work, q, a, d, n, n)
+        return
+    }
+
+    let h = n / 2
+    divide3n2nAt(&work, q + h, a + h, d, h, s)
+    divide3n2nAt(&work, q, a, d, h, s)
+}
+
+/// work[a..<a + 3h] by work[d..<d + 2h], whose top bit is set, the 3h limbs
+/// less than the divisor·2^(64h): the quotient's h limbs at q, the
+/// remainder left in a's low 2h limbs. The quotient is estimated from a's
+/// top 2h limbs over the divisor's top h, which is at most two too large,
+/// and put right.
+fn divide3n2nAt(_ work: inout U64[>..], _ q: Int, _ a: Int, _ d: Int, _ h: Int, _ s: Int) {
+    // a's top h limbs are at most the divisor's: below, or equal.
+    if lessAt(work, a + 2 * h, d + h, h) {
+        // R1, the remainder of a's top 2h by the divisor's top h, left at a + h.
+        divide2n1nAt(&work, q, a + h, d + h, h, s)
+    } else {
+        // The quotient's greatest, 2^(64h) - 1, and R1 = a's top 2h less
+        // the divisor's top h times it: its second h limbs and the
+        // divisor's top h added, as its top h are the divisor's.
+        var i = 0
+        while i < h {
+            work[q + i] = U64.max
+            work[a + 2 * h + i] = 0
+            i = i + 1
+        }
+
+        _ = addBoundedAt(&work, a + h, 2 * h, d + h, h)
+    }
+
+    // R = R1·2^(64h) + a's low h, as it lies, less the quotient times the
+    // divisor's low h; while that is negative, the divisor added back and
+    // the quotient one less. The quotient's top limbs may be zeros, which
+    // are not multiplied, where the shorter product needs no more scratch.
+    var length = h
+    while length > 0 && work[q + length - 1] == 0 {
+        length = length - 1
+    }
+
+    if length > 0 && mulScratch(h, length) > mulScratch(h, h) {
+        length = h
+    }
+
+    var negative = false
+    if length > 0 {
+        mulAt(&work, s, d, h, q, length, s + 2 * h)
+        negative = subtractBoundedAt(&work, a, 3 * h, s, h + length)
+    }
+
+    while negative {
+        if addBoundedAt(&work, a, 3 * h, d, 2 * h) {
+            negative = false
+        }
+
+        var k = q
+        while work[k] == 0 {
+            work[k] = U64.max
+            k = k + 1
+        }
+
+        work[k] = work[k] - 1
+    }
+}
+
+/// work[a..<a + count + n] by work[d..<d + n], n of two limbs or more and
+/// its top bit set, a limb of the quotient at a time by Knuth's algorithm
+/// D: the quotient's 'count' limbs at q, the remainder left in a's low n
+/// limbs. Each digit is estimated from the top two limbs of what is left
+/// and the top two of the divisor, at most one too large, and put right
+/// when it is. The dividend's top n limbs are less than the divisor.
+fn knuthAt(_ work: inout U64[>..], _ q: Int, _ a: Int, _ d: Int, _ n: Int, _ count: Int) {
+    let top = U128(work[d + n - 1])
+    let next = U128(work[d + n - 2])
+    let base: U128 = 18446744073709551616
+    var j = count - 1
+    while j >= 0 {
+        let numerator = (U128(work[a + j + n]) << 64) | U128(work[a + j + n - 1])
+        var estimate = numerator / top
+        if estimate >= base {
+            estimate = base - 1
+        }
+
+        var rest = numerator &- estimate &* top
+        while rest < base && estimate &* next > ((rest << 64) | U128(work[a + j + n - 2])) {
+            estimate = estimate - 1
+            rest = rest + top
+        }
+
+        if estimate == 0 {
+            work[q + j] = 0
+            j = j - 1
+            continue
+        }
+
+        // The window from a + j less estimate times the divisor.
+        var carry: U64 = 0
+        var borrow: U64 = 0
+        var i = 0
+        var k = a + j
+        while i < n {
+            let p = estimate &* U128(work[d + i]) &+ U128(carry)
+            carry = (p >> 64) unchecked as U64
+            let t = U128(work[k]) &- (p & 18446744073709551615) &- U128(borrow)
+            work[k] = t unchecked as U64
+            borrow = (t >> 127) unchecked as U64
+            i = i + 1
+            k = k + 1
+        }
+
+        let t = U128(work[a + j + n]) &- U128(carry) &- U128(borrow)
+        work[a + j + n] = t unchecked as U64
+        var digit = estimate unchecked as U64
+        if (t >> 127) != 0 {
+            // One too many: the divisor added back, the carry out of the top dropped.
+            digit = digit - 1
+            var c: U64 = 0
+            i = 0
+            k = a + j
+            while i < n {
+                let sum = U128(work[k]) &+ U128(work[d + i]) &+ U128(c)
+                work[k] = sum unchecked as U64
+                c = (sum >> 64) unchecked as U64
+                i = i + 1
+                k = k + 1
+            }
+
+            work[a + j + n] = work[a + j + n] &+ c
+        }
+
+        work[q + j] = digit
+        j = j - 1
+    }
+}
+
+/// Whether work[x..<x + count] is less than work[y..<y + count].
+fn lessAt(_ work: U64[>..], _ x: Int, _ y: Int, _ count: Int) -> Bool {
+    var i = count - 1
+    while i >= 0 {
+        if work[x + i] != work[y + i] {
+            return work[x + i] < work[y + i]
         }
 
         i = i - 1
     }
 
-    return (trimmed(quotient).toArray(), (remainder >> sigma).limbView.toArray())
+    return false
 }
 
-/// a by b, b of n limbs with its top bit set and a less than b·2^(64n):
-/// two divisions of 3/2 the length by b, or the schoolbook one where n is
-/// odd or under the threshold.
-fn divide2n1n(_ a: BigInt, _ b: BigInt, _ n: Int) -> (BigInt, BigInt) {
-    if n % 2 != 0 || n < BURNIKEL_ZIEGLER_THRESHOLD {
-        let (q, r) = knuthDivRem(a.limbView, b.limbView)
-        return (BigInt(magnitude: q), BigInt(magnitude: r))
+/// Adds work[x..<x + xCount] into the 'count' limbs from r on, xCount no
+/// more than count: whether a carry went out of the top.
+fn addBoundedAt(_ work: inout U64[>..], _ r: Int, _ count: Int, _ x: Int, _ xCount: Int) -> Bool {
+    var carry: U64 = 0
+    var i = 0
+    while i < xCount {
+        let t = U128(work[r + i]) &+ U128(work[x + i]) &+ U128(carry)
+        work[r + i] = t unchecked as U64
+        carry = (t >> 64) unchecked as U64
+        i = i + 1
     }
 
-    let half = n / 2
-    let (q1, r) = divide3n2n(a.limbs(from: half, to: 4 * half), b, half)
-    let (q2, s) = divide3n2n(r.shiftedLimbs(by: half) + a.limbs(from: 0, to: half), b, half)
-    return (q1.shiftedLimbs(by: half) + q2, s)
+    while carry != 0 && i < count {
+        let t = U128(work[r + i]) &+ U128(carry)
+        work[r + i] = t unchecked as U64
+        carry = (t >> 64) unchecked as U64
+        i = i + 1
+    }
+
+    return carry != 0
 }
 
-/// a by b, a of 3h limbs and b of 2h with its top bit set, a less than
-/// b·2^(64h): the quotient estimated from a's top 2h limbs over b's top h,
-/// which is at most two too large, and put right.
-fn divide3n2n(_ a: BigInt, _ b: BigInt, _ h: Int) -> (BigInt, BigInt) {
-    let b1 = b.limbs(from: h, to: 2 * h)
-    let b2 = b.limbs(from: 0, to: h)
-    let a12 = a.limbs(from: h, to: 3 * h)
-    let a1 = a.limbs(from: 2 * h, to: 3 * h)
-    var q = BigInt.zero
-    var r1 = BigInt.zero
-    if a1 < b1 {
-        let (quotient, remainder) = divide2n1n(a12, b1, h)
-        q = quotient
-        r1 = remainder
-    } else {
-        // The quotient's greatest, 2^(64h) - 1.
-        q = BigInt.one.shiftedLimbs(by: h) - BigInt.one
-        r1 = a12 - b1.shiftedLimbs(by: h) + b1
+/// Takes work[x..<x + xCount] from the 'count' limbs from r on, xCount no
+/// more than count: whether a borrow went out of the top, the limbs left
+/// as their difference's two's complement.
+fn subtractBoundedAt(_ work: inout U64[>..], _ r: Int, _ count: Int, _ x: Int, _ xCount: Int) -> Bool {
+    var borrow: U64 = 0
+    var i = 0
+    while i < xCount {
+        let t = U128(work[r + i]) &- U128(work[x + i]) &- U128(borrow)
+        work[r + i] = t unchecked as U64
+        borrow = (t >> 127) unchecked as U64
+        i = i + 1
     }
 
-    var r = r1.shiftedLimbs(by: h) + a.limbs(from: 0, to: h) - q * b2
-    while r < BigInt.zero {
-        r = r + b
-        q = q - BigInt.one
+    while borrow != 0 && i < count {
+        let t = U128(work[r + i]) &- U128(borrow)
+        work[r + i] = t unchecked as U64
+        borrow = (t >> 127) unchecked as U64
+        i = i + 1
     }
 
-    return (q, r)
+    return borrow != 0
 }
 
 /// How many bits the run's number takes: 0 for zero.

@@ -30,10 +30,18 @@ final class StaticObjects {
     /// The stores to those globals, which are not emitted.
     var stores: Set<StoreInst> = Set<StoreInst>()
 
+    /// Each inline array made in the globals' initialiser only to be stored
+    /// as a table's value (#768): it is not built (FunctionEmitter.fixedBuiltin).
+    var tables: Set<BuiltinInst> = Set<BuiltinInst>()
+
+    /// The globals whose values are tables of numbers (SilModule.constantTables).
+    var tableGlobals: Set<String> = Set<String>()
+
     static var empty: StaticObjects => StaticObjects()
 
     static fn of(_ silModule: SilModule) -> StaticObjects {
         let found = StaticObjects()
+        found.findTables(silModule)
         if silModule.unit != none || silModule.isLibrary || silModule.hotPatch || silModule.hotManifest != none || silModule.pluginUnit != none {
             return found
         }
@@ -44,6 +52,86 @@ final class StaticObjects {
 
         found.find(initializer, silModule)
         return found
+    }
+
+    /// The globals whose values are tables of numbers (a 'const' inline
+    /// array, such as Sable.Math's ziggurat layers), each its LLVM
+    /// constant from the start rather than built in the frame and copied
+    /// in as the program starts: in every unit that defines one, the
+    /// same, from the values compile-time evaluation gave
+    /// (SilModule.constantTables). In the unit that sets the globals up,
+    /// their stores are not emitted, nor the sharing of them (a table
+    /// shares nothing), nor an array made only to be stored so.
+    fn findTables(_ silModule: SilModule) {
+        if silModule.constantTables.isEmpty {
+            return
+        }
+
+        for (name, type) in silModule.globals {
+            if let value = silModule.constantTables[name], silModule.constantGlobals.contains(name), silModule.exports[name] == none,
+                let constant = StaticObjects.constantText(value, type) {
+                constants[name] = constant
+                _ = tableGlobals.insert(name)
+            }
+        }
+
+        guard !tableGlobals.isEmpty, let initializer = silModule.find(SilGen.globalsInit) else {
+            return
+        }
+
+        let shapes = Shapes(initializer)
+        for block in initializer.blocks {
+            for instruction in block.instructions {
+                guard let store = instruction as? StoreInst, let global = store.address as? GlobalAddrInst, tableGlobals.contains(global.global) else {
+                    continue
+                }
+
+                _ = stores.insert(store)
+                if let made = store.value as? BuiltinInst, made.name == "array_literal",
+                    shapes.usersOf(made).allSatisfy({ $0 === store || ($0 as? BuiltinInst)?.name == "share_global" }) {
+                    _ = tables.insert(made)
+                }
+            }
+        }
+    }
+
+    /// The value, of the type, as an LLVM constant: a number's, or an
+    /// inline array, a struct or a tuple of such, with a layout of LLVM's;
+    /// none for any other.
+    static fn constantText(_ value: ComputedValue, _ type: SilType) -> String? {
+        match value {
+            case .Signed(let number)   => return FunctionEmitter.numberLiteral(IntegerLiteralInst(type, number))
+            case .Unsigned(let number) => return FunctionEmitter.numberLiteral(IntegerLiteralInst(type, Int.truncating(number)))
+            case .Flag(let flag)       => return FunctionEmitter.numberLiteral(IntegerLiteralInst(SilType.bool, flag ? 1 : 0))
+            case .Scalar(let scalar)   => return FunctionEmitter.numberLiteral(IntegerLiteralInst(SilType.char, Int(scalar.codePoint)))
+            case .Real(let number)     => return FunctionEmitter.numberLiteral(FloatLiteralInst(number, type))
+            case .Parts(let parts) => {
+                var types: SilType[>..] = []
+                if let fixed = type as? FixedArrayType, !fixed.isBounded {
+                    types = SilType[>..](repeating: fixed.element, count: parts.count)
+                } else if let structType = type as? StructType, !LlvmEmitter.layoutOf(structType).explicit {
+                    types = structType.fields.map { $0.type }
+                } else if let tuple = type as? TupleType, !LlvmEmitter.layoutOf(tuple).explicit {
+                    types = tuple.elements
+                }
+
+                if parts.isEmpty || types.count != parts.count {
+                    return none
+                }
+
+                var written: String[>..] = []
+                for i in 0..<parts.count {
+                    guard let part = StaticObjects.constantText(parts[i], types[i]) else {
+                        return none
+                    }
+
+                    written.append("\(LlvmEmitter.partType(types[i])) \(part)")
+                }
+
+                return type is FixedArrayType ? "[\(written.joined(separator: ", "))]" : "{ \(written.joined(separator: ", ")) }"
+            }
+            default => return none
+        }
     }
 
     fn find(_ initializer: SilFunction, _ silModule: SilModule) {

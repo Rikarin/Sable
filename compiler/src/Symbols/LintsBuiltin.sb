@@ -606,6 +606,346 @@ final class VarNeverMutatedLint: Lint {
     }
 }
 
+/// 'copy_and_write_back': a dictionary's value copied into a 'var',
+/// changed and set back under the same key (#746). The local shares the
+/// value's buffer with the dictionary, so the first change copies all of
+/// it: in a loop, a copy a turn. The subscript's 'modify' changes the value
+/// where it is.
+///
+/// Three forms: 'var x = d[k] ?? e', 'var x = d[k]' and 'if var x = d[k]',
+/// each followed in its block by changes to 'x' and then 'd[k] = x'. Not
+/// reported where 'x' is read after the write-back, where the key may
+/// differ (another expression, or one whose locals change in between, or
+/// one that calls something), or where anything between reads or writes
+/// 'd', throws or leaves the block: there the change in place would not
+/// be the same program.
+final class CopyAndWriteBackLint: Lint {
+    init() { }
+
+    public override var name: String => "copy_and_write_back"
+    public override var code: ErrorCode => .LNT_CopyAndWriteBack
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "a dictionary's value copied into a 'var', changed and set back, which copies its buffer; change it in place"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            CopyAndWriteBackLint.walk(context, body.body)
+        }
+    }
+
+    static fn walk(_ context: LintContext, _ node: BoundNode) {
+        if let block = node as? BoundBlock {
+            var i = 0
+            while i < block.statements.count {
+                let statement = block.statements[i]
+                if let declaration = statement as? BoundLocalDeclaration, declaration.local.isMutable, let initializer = declaration.initializer {
+                    var read = initializer
+                    var fallback: BoundExpression? = none
+                    if let coalesce = initializer as? BoundBinaryOperator, coalesce.operatorKind == .Coalesce {
+                        read = coalesce.left
+                        fallback = coalesce.right
+                    }
+
+                    if let access = read as? BoundIndexAccess {
+                        CopyAndWriteBackLint.check(context, declaration.syntax, declaration.local, access, fallback, block.statements, i + 1)
+                    }
+                } else if let choice = statement as? BoundIf, let binding = choice.condition as? BoundConditionBinding, let local = binding.local, local.isMutable,
+                    let access = binding.source as? BoundIndexAccess, let consequence = choice.consequence as? BoundBlock {
+                    CopyAndWriteBackLint.check(context, binding.syntax, local, access, none, consequence.statements, 0)
+                }
+
+                i += 1
+            }
+        }
+
+        for child in node.children {
+            CopyAndWriteBackLint.walk(context, child)
+        }
+    }
+
+    /// Reports 'local', read from 'access' at 'at', if the statements from
+    /// 'start' change it and write it back as the lint says.
+    static fn check(_ context: LintContext, _ at: SyntaxNode, _ local: LocalSymbol, _ access: BoundIndexAccess, _ fallback: BoundExpression?, _ statements: BoundStatement[>..], _ start: Int) {
+        // A class's object is shared, not copied: nothing to say of it.
+        guard access.indices.count == 1, !local.type.isReferenceType, context.compilation.core.isDictionary(access.receiver.type),
+            let dictionary = CopyAndWriteBackLint.root(access.receiver),
+            CopyAndWriteBackLint.isPure(access.indices[0]) else {
+            return
+        }
+
+        let key = access.indices[0]
+        var keyLocals = Set<Symbol>()
+        CopyAndWriteBackLint.bindings(key, &keyLocals)
+        var changed = false
+        var j = start
+        while j < statements.count {
+            let statement = statements[j]
+            if let written = statement as? BoundExpressionStatement, let assignment = written.expression as? BoundAssignment, let target = assignment.target as? BoundIndexAccess,
+                target.indices.count == 1, SelfAssignmentLint.samePlace(target.receiver, access.receiver), CopyAndWriteBackLint.sameKey(target.indices[0], key),
+                CopyAndWriteBackLint.isLocal(assignment.value, local) {
+                if !changed || CopyAndWriteBackLint.reads(statements, j + 1, local) {
+                    return
+                }
+
+                let place = access.receiver.syntax.text.trimmed()
+                let keyText = key.syntax.text.trimmed()
+                var message = "'\(local.name)' is copied out of '\(place)', changed and set back, which copies its buffer each time; "
+                if let value = fallback {
+                    let fallbackText = value.syntax.text.trimmed()
+                    message += "change it in place, through '\(place)[\(keyText), default: \(fallbackText)]' or '\(place).modify(\(keyText), default: \(fallbackText)) { \(local.name) in … }'"
+                } else {
+                    message += "change it in place, through '\(place).modify(\(keyText)) { \(local.name) in … }'"
+                }
+
+                context.report(at, message)
+                return
+            }
+
+            // Between the read and the write-back: the local changed in
+            // place, and nothing else that would make the change in place
+            // another program.
+            let facts = Between()
+            facts.walk(statement, local, dictionary, keyLocals)
+            if facts.spoils {
+                return
+            }
+
+            changed = changed || facts.changesLocal
+            j += 1
+        }
+    }
+
+    /// What the dictionary is stored in: a local or a parameter, or 'self'
+    /// (none) for a stored field of it. None of either for anything else,
+    /// a call's result or a computed property, which is no place.
+    static fn root(_ expression: BoundExpression) -> Root? {
+        if let local = expression as? BoundLocalAccess {
+            return Root(local.local)
+        }
+
+        if let parameter = expression as? BoundParameterAccess {
+            return Root(parameter.parameter)
+        }
+
+        if expression is BoundSelfAccess {
+            return Root(none)
+        }
+
+        if let field = expression as? BoundFieldAccess, !field.field.isComputed, let receiver = field.receiver {
+            return CopyAndWriteBackLint.root(receiver)
+        }
+
+        return none
+    }
+
+    /// 'x', or 'x' made optional, as the value set back.
+    static fn isLocal(_ given: BoundExpression, _ local: LocalSymbol) -> Bool {
+        var value = given
+        while let conversion = value as? BoundConversion, conversion.conversionKind == .OptionalWrap || conversion.conversionKind == .Identity {
+            value = conversion.operand
+        }
+
+        if let access = value as? BoundLocalAccess {
+            return access.local === local
+        }
+
+        return false
+    }
+
+    /// Whether any of the statements from 'start' reads the local.
+    static fn reads(_ statements: BoundStatement[>..], _ start: Int, _ local: LocalSymbol) -> Bool {
+        var i = start
+        while i < statements.count {
+            if CopyAndWriteBackLint.mentions(statements[i], local) {
+                return true
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+
+    static fn mentions(_ node: BoundNode, _ symbol: Symbol) -> Bool {
+        if let access = node as? BoundLocalAccess, access.local === symbol {
+            return true
+        }
+
+        if let access = node as? BoundParameterAccess, access.parameter === symbol {
+            return true
+        }
+
+        if let closure = node as? BoundClosure {
+            for capture in closure.captures {
+                if capture.symbol === symbol {
+                    return true
+                }
+            }
+        }
+
+        for child in node.children {
+            if CopyAndWriteBackLint.mentions(child, symbol) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// A key that is the same value each time it is worked out: locals,
+    /// parameters, their properties and literals, put together by the
+    /// built-in operators. A call could give another key.
+    static fn isPure(_ expression: BoundExpression) -> Bool {
+        if expression is BoundLocalAccess || expression is BoundParameterAccess || expression is BoundLiteral {
+            return true
+        }
+
+        // A property is taken to give the same while its owner does not
+        // change: 'word.count'.
+        if let field = expression as? BoundFieldAccess {
+            guard let receiver = field.receiver else {
+                return false
+            }
+
+            return CopyAndWriteBackLint.isPure(receiver)
+        }
+
+        if let binary = expression as? BoundBinaryOperator {
+            return binary.method == none && CopyAndWriteBackLint.isPure(binary.left) && CopyAndWriteBackLint.isPure(binary.right)
+        }
+
+        if let unary = expression as? BoundUnaryOperator {
+            return unary.method == none && unary.operatorKind != .AddressOf && CopyAndWriteBackLint.isPure(unary.operand)
+        }
+
+        if let conversion = expression as? BoundConversion {
+            return CopyAndWriteBackLint.isPure(conversion.operand)
+        }
+
+        return false
+    }
+
+    /// The same key: the same expression, word for word.
+    static fn sameKey(_ a: BoundExpression, _ b: BoundExpression) -> Bool {
+        return CopyAndWriteBackLint.isPure(a) && CopyAndWriteBackLint.words(a.syntax.text) == CopyAndWriteBackLint.words(b.syntax.text)
+    }
+
+    static fn words(_ text: String) -> String {
+        return text.replacing(" ", with: "").replacing("\t", with: "").replacing("\r", with: "").replacing("\n", with: "")
+    }
+
+    /// The locals and parameters a key is made of.
+    static fn bindings(_ node: BoundNode, _ found: inout Set<Symbol>) {
+        if let access = node as? BoundLocalAccess {
+            found.insert(access.local)
+        } else if let access = node as? BoundParameterAccess {
+            found.insert(access.parameter)
+        }
+
+        for child in node.children {
+            CopyAndWriteBackLint.bindings(child, &found)
+        }
+    }
+}
+
+/// Where a dictionary is stored (CopyAndWriteBackLint.root): a local or
+/// a parameter, or 'self' when the symbol is none.
+final class Root {
+    let symbol: Symbol?
+
+    init(_ symbol: Symbol?) {
+        self.symbol = symbol
+    }
+
+    /// Whether the node itself uses it: names it, captures it, or (for
+    /// 'self') uses 'self' in any way, a method's call included.
+    fn isUsed(by node: BoundNode) -> Bool {
+        guard let stored = symbol else {
+            return node is BoundSelfAccess
+        }
+
+        if let access = node as? BoundLocalAccess {
+            return access.local === stored
+        }
+
+        if let access = node as? BoundParameterAccess {
+            return access.parameter === stored
+        }
+
+        if let closure = node as? BoundClosure {
+            for capture in closure.captures {
+                if capture.symbol === stored {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+}
+
+/// What a statement between the read and the write-back does
+/// (CopyAndWriteBackLint): whether it changes the local in place, and
+/// whether it spoils the change in place, by reading or writing the
+/// dictionary, changing the key, setting the local anew, throwing or
+/// leaving.
+final class Between {
+    var changesLocal = false
+    var spoils = false
+
+    init() { }
+
+    fn walk(_ node: BoundNode, _ local: LocalSymbol, _ dictionary: Root, _ keyLocals: Set<Symbol>) {
+        if spoils {
+            return
+        }
+
+        if node is BoundReturn || node is BoundThrow || node is BoundBreak || node is BoundContinue || node is BoundYield || node is BoundTry || node is BoundThrowExpression {
+            spoils = true
+            return
+        }
+
+        if dictionary.isUsed(by: node) {
+            spoils = true
+            return
+        }
+
+        if let assignment = node as? BoundAssignment, let owner = BodyFacts.baseBinding(assignment.target) {
+            if owner === local {
+                if assignment.target is BoundLocalAccess {
+                    spoils = true
+                    return
+                }
+
+                changesLocal = true
+            } else if keyLocals.contains(owner) {
+                spoils = true
+                return
+            }
+        } else if let call = node as? BoundCall {
+            if call.function.isMutating, let receiver = call.receiver, let owner = BodyFacts.baseBinding(receiver) {
+                if owner === local {
+                    changesLocal = true
+                } else if keyLocals.contains(owner) {
+                    spoils = true
+                    return
+                }
+            }
+        } else if let address = node as? BoundUnaryOperator, address.operatorKind == .AddressOf, let owner = BodyFacts.baseBinding(address.operand) {
+            if owner === local {
+                changesLocal = true
+            } else if keyLocals.contains(owner) {
+                spoils = true
+                return
+            }
+        }
+
+        for child in node.children {
+            walk(child, local, dictionary, keyLocals)
+        }
+    }
+}
+
 /// 'shadowed_parameter': a 'let' or 'var' that hides a parameter of the
 /// same name.
 final class ShadowedParameterLint: Lint {

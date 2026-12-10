@@ -833,6 +833,9 @@ static void run_image_exit_hooks(int64_t image) {
 // most, and how many were given back to the system.
 static int64_t slabs_held, slabs_most, slabs_returned;
 
+// Writes the counts of a coverage build (coverage.c, after this file).
+static void coverage_write(void);
+
 // With SABLE_CHECK_LEAKS set (not '0'), a program that ends with objects still alive
 // says how many: tests run every program this way. With SABLE_STATS set, it
 // says what ARC did. Run as the program exits (platform.h).
@@ -841,6 +844,9 @@ SABLE_AT_EXIT(sable_report) {
     while (exit_hook_count > 0) {
         exit_hooks[--exit_hook_count].hook();
     }
+
+    // After the globals' deinits, which run measured code too (#776).
+    coverage_write();
 
     trap_hook_forget();
     forget_immortal_reach();

@@ -139,7 +139,7 @@ fn theTracesApplicationDataAndClosureAreTheTraces() throws {
 /// The trace's NewSessionTicket, its lifetime set to 'lifetime' seconds and
 /// sealed again under the server's application traffic secret (RFC 8448 §3).
 fn ticketRecord(lifetime: Int) -> U8[>..] {
-    let secret = SymmetricKey(hex("a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643"))
+    let secret = SymmetricKey(Rfc8448.serverApplicationSecret)
     var opener = TlsRecordCipher(.Aes128GcmSha256, trafficSecret: secret)
     let (type, content) = try! opener.open(Rfc8448.newSessionTicketRecord)
     var changed = content
@@ -165,6 +165,92 @@ fn aTicketOfALifetimeOverSevenDaysIsRefused() throws {
     try taking.receive(joined(Rfc8448.serverHelloRecord, Rfc8448.serverFlightRecord))
     _ = taking.takeOutgoing()
     try taking.receive(ticketRecord(lifetime: 604800))
+}
+
+/// The trace's NewSessionTicket message, opened.
+fn traceTicket() -> U8[>..] {
+    var opener = TlsRecordCipher(.Aes128GcmSha256, trafficSecret: SymmetricKey(Rfc8448.serverApplicationSecret))
+    let (_, content) = try! opener.open(Rfc8448.newSessionTicketRecord)
+    return content
+}
+
+/// The server's records after the handshake: each content of its type,
+/// sealed in this order, as the trace's server seals them.
+fn serverRecords(_ contents: (TlsContentType, U8[>..])[>..]) -> U8[>..][>..] {
+    var sealer = TlsRecordCipher(.Aes128GcmSha256, trafficSecret: SymmetricKey(Rfc8448.serverApplicationSecret))
+    var records: U8[>..][>..] = []
+    for (type, content) in contents {
+        records.append(try! sealer.seal(content, type: type))
+    }
+
+    return records
+}
+
+/// A NewSessionTicket is kept however it comes after the handshake: before
+/// or after application data, in the read of that data, a byte at a time,
+/// two in a record, one across two records, or once the client has sent
+/// its close_notify (#777).
+@test(arguments: [
+    "ticket, then data",
+    "data, then ticket",
+    "data and ticket in one read",
+    "ticket and data a byte at a time",
+    "two tickets in one record",
+    "a ticket across two records",
+    "a ticket after the client closed",
+])
+fn aTicketIsKeptHoweverItComes(_ how: String) throws {
+    let cache = TlsSessionCache()
+    var options = pinned()
+    options.sessionCache = cache
+    var client = traceClient(options)
+    _ = client.takeOutgoing()
+    try client.receive(joined(Rfc8448.serverHelloRecord, Rfc8448.serverFlightRecord))
+    _ = client.takeOutgoing()
+    let ticket = traceTicket()
+    let data = Rfc8448.applicationData
+    var reads: U8[>..][>..] = []
+    var tickets = 1
+    match how {
+        case "ticket, then data" => {
+            reads = serverRecords([(.Handshake, ticket), (.ApplicationData, data)])
+        }
+        case "data, then ticket" => {
+            reads = serverRecords([(.ApplicationData, data), (.Handshake, ticket)])
+        }
+        case "data and ticket in one read" => {
+            let records = serverRecords([(.ApplicationData, data), (.Handshake, ticket)])
+            reads = [joined(records[0], records[1])]
+        }
+        case "ticket and data a byte at a time" => {
+            let records = serverRecords([(.Handshake, ticket), (.ApplicationData, data)])
+            for byte in joined(records[0], records[1]) {
+                reads.append([byte])
+            }
+        }
+        case "two tickets in one record" => {
+            reads = serverRecords([(.Handshake, joined(ticket, ticket)), (.ApplicationData, data)])
+            tickets = 2
+        }
+        case "a ticket across two records" => {
+            let half = ticket.count / 2
+            reads = serverRecords([(.Handshake, ticket[0..<half].toArray()), (.Handshake, ticket[half..<ticket.count].toArray()), (.ApplicationData, data)])
+        }
+        default => {
+            client.close()
+            _ = client.takeOutgoing()
+            reads = serverRecords([(.ApplicationData, data), (.Handshake, ticket)])
+        }
+    }
+
+    var got: U8[>..] = []
+    for bytes in reads {
+        try client.receive(bytes)
+        got.append(contentsOf: client.takeReceived())
+    }
+
+    assertEqual(got, data)
+    expect(cache.count(host: "server") == tickets, "\(how): \(cache.count(host: "server")) tickets held")
 }
 
 @test
@@ -359,6 +445,22 @@ fn theStandardHelloOffersWhatTheOptionsSay() {
     var byAddress = TlsClientConnection(host: "127.0.0.1", options: options)
     expect(!holds(byAddress.takeOutgoing(), "127.0.0.1".utf8Bytes()))
     _ = expectThrows(TlsError.self) { try client.write([1]) }
+}
+
+@test
+fn aClientWithASessionCacheSaysItsPskModesInEveryHello() throws {
+    // psk_key_exchange_modes of psk_dhe_ke: a server sends no tickets
+    // without it (RFC 8446 §4.2.9), so it goes with the cache, not only
+    // with a session offered.
+    let modes: U8[>..] = [0, 45, 0, 2, 1, 1]
+    var options = TlsClientOptions(trust: .Pinned([]))
+    var plain = TlsClientConnection(host: "localhost", options: options)
+    expect(!holds(plain.takeOutgoing(), modes))
+    options.sessionCache = TlsSessionCache()
+    var client = TlsClientConnection(host: "localhost", options: options)
+    expect(holds(client.takeOutgoing(), modes))
+    try client.receive(retryRequest(group: 0x17))
+    expect(holds(client.takeOutgoing(), modes))
 }
 
 @test

@@ -430,3 +430,51 @@ fn eachUnitsInterfaceIsWrittenAndReadBack() throws {
         }
     })
 }
+
+/// The LLVM IR of each file's unit, the files compiled with the library.
+fn emittedUnits(_ files: String[>..]) -> String[>..] {
+    var trees: SourceFile[>..] = []
+    for i in 0..<files.count {
+        trees.append(parsedFile("f\(i).sb", files[i]))
+    }
+
+    let compilation = kept(compiledWithLibrary(trees))
+    let errors = programErrors(compilation, trees)
+    expect(errors.isEmpty, errors.joined(separator: "\n"))
+    var units: String[>..] = []
+    for tree in trees {
+        let (silModule, diagnostics) = SilGen.lowerUnit(compilation, SilUnit({ $0 === tree }))
+        expect(diagnostics.isEmpty, diagnostics.map({ (d: SableDiagnostic) -> String in d.message }).joined(separator: "\n"))
+        units.append(LlvmEmitter.emit(silModule))
+    }
+
+    return units
+}
+
+/// A 'const' table of numbers (#768) is the same LLVM constant in each unit
+/// that has its global, the one that declares it and one that reads it, so
+/// that whichever the linker keeps holds its values; the unit that sets the
+/// globals up stores nothing into it.
+@test
+fn aConstTableIsTheSameConstantInEveryUnit() {
+    let tables = """
+        module Main
+        const weights: F64[3] = [0.5, 1.25, 2.0]
+        public fn weight(_ i: Int) -> F64 {
+            return weights[i]
+        }
+        """
+    let app = """
+        module Main
+        fn main() {
+            print(weights[2] + weight(1))
+        }
+        """
+    let units = emittedUnits([tables, app])
+    let constant = "@\"sable.global.Main.weights\" = linkonce_odr hidden constant [3 x double] [double 0x3FE0000000000000, double 0x3FF4000000000000, double 0x4000000000000000]"
+    for unit in units {
+        expect(unit.contains(constant))
+        expect(!unit.contains("store double"))
+        expect(!unit.contains("ptr @\"sable.global.Main.weights\", ptr"))
+    }
+}

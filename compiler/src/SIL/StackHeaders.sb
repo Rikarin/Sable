@@ -238,6 +238,45 @@ public struct StackHeaders {
         return appends * elementSize <= bytes ? appends : 0
     }
 
+    /// Whether, after a store that empties a slot, anything but its destroy
+    /// may use the slot before something is stored into it again. Of any
+    /// other destroy, false.
+    static fn readAfterEmptied(_ destroy: SilInstruction) -> Bool {
+        guard let emptying = destroy as? StoreInst, let slot = emptying.address as? AllocStackInst, let start = emptying.block else {
+            return false
+        }
+
+        var seen = Set<SilBlock>()
+        var pending: (block: SilBlock, from: Int)[>..] = [(block: start, from: start.instructions.firstIndex(where: { $0 === emptying })! + 1)]
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            var stored = false
+            var i = next.from
+            while i < next.block.instructions.count && !stored {
+                let instruction = next.block.instructions[i]
+                if instruction.operands.contains(where: { $0 === slot }) {
+                    if let store = instruction as? StoreInst, store.address === slot {
+                        stored = true
+                    } else if !(instruction is DestroyAddrInst) && !(instruction is DeallocStackInst) {
+                        return true
+                    }
+                }
+
+                i += 1
+            }
+
+            if !stored {
+                for successor in next.block.successors {
+                    if seen.insert(successor) {
+                        pending.append((block: successor, from: 0))
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
     /// Whether a block can be reached again from itself.
     static fn cycles(_ block: SilBlock) -> Bool {
         var seen = Set<SilBlock>()
@@ -279,12 +318,15 @@ public struct StackHeaders {
     /// number of times, none in a loop, it is its count and room for as many
     /// elements more: the count the one piece of the header that changes,
     /// written by the append in place, which can never need more room than
-    /// that.
+    /// that. An array of elements whose size is known only at run time is
+    /// so made when it is only counted, read, written and destroyed (#765):
+    /// its elements alone, reached by their stride. One emptied is not, when
+    /// its slot may be read after: its count is the literal's.
     public static fn findArrays(_ function: SilFunction, _ summarise: () -> Dictionary<String, Bool[>..]>) -> HeaderlessArrays {
         var literals: BuiltinInst[>..] = []
         for block in function.blocks {
             for instruction in block.instructions {
-                if let builtin = instruction as? BuiltinInst, builtin.name == "array_literal_stack", StackHeaders.inRegisters(builtin.type) {
+                if let builtin = instruction as? BuiltinInst, builtin.name == "array_literal_stack", StackHeaders.inRegisters(builtin.type) || StackHeaders.runtimeSized(builtin.type) {
                     literals.append(builtin)
                 }
             }
@@ -321,12 +363,30 @@ public struct StackHeaders {
                 continue
             }
 
+            // Of elements whose size is known only at run time (a generic
+            // function compiled once, docs/06 §6.2): its elements alone, in
+            // a block of the frame as large as its count of them, by the
+            // stride its element's metadata gives. What needs more — a
+            // header written for a callee or a slice, a count that
+            // changes, room to grow — keeps the runtime's array.
+            if StackHeaders.runtimeSized(literal.type) && (flow.lent || flow.sliced || flow.grows || flow.appends > 0) {
+                continue
+            }
+
             // Appended to: its count is run-time state, kept before its
             // elements (in the header a callee reads, for one lent). One
             // appended to in a loop, or more times than the frame gives room
             // for, grows: laid out as one lent, its elements' address in the
             // header too, which a growth moves to the heap.
             let grows = flow.grows || flow.appends > StackHeaders.mostAppends
+
+            // Emptied (a store of the empty array): its count is the
+            // literal's, its elements released there, so nothing may read
+            // the slot after that before the array is stored in it again.
+            // One that grows is the frame's again, empty, its count 0.
+            if !grows && flow.destroys.contains(where: { StackHeaders.readAfterEmptied($0) }) {
+                continue
+            }
 
             // Sliced: a slice reads its elements where they are, after the
             // array is let go of, too, and sees no write to it. One that
@@ -377,6 +437,106 @@ public struct StackHeaders {
         return result
     }
 
+    /// The inline blocks made in the frame with no header (#765), of those
+    /// 'made' there that only uncounted slots hold ('slots', the emitter's
+    /// sole blocks). A block's header — its type, count and flags, its
+    /// length and capacity — is read by the runtime's every change of its
+    /// size (an append, an assignment of a field that varies in size), by
+    /// a callee it is lent to, which may count it, by a copy, and by the
+    /// destroy of a slot that may come to hold a block of the heap, which
+    /// tells the two apart by the type. One whose empty value fits the
+    /// frame's 'room', and that it and the slots it goes into are used only
+    /// to reach its bytes (inline_base of a borrow, inline_unique of the
+    /// slot), moved from one such slot to another, and destroyed
+    /// uncounted, is none of these: never on the heap, never changing
+    /// size, never counted. Its header is never written, and its destroy
+    /// and a store over it are nothing. Its bytes stay where a block's
+    /// are, after the header's room, as every view of them expects.
+    public static fn findBlocks(_ function: SilFunction, _ made: Set<SilInstruction>, _ slots: Set<SilValue>, room: Int) -> HeaderlessBlocks {
+        let result = HeaderlessBlocks()
+        if made.isEmpty || function.owningModule == none {
+            return result
+        }
+
+        let uses = Uses(function)
+        for instruction in made {
+            guard let block = instruction as? BuiltinInst, let structType = block.type as? StructType, InlineLayout.of(structType).emptySize <= room else {
+                continue
+            }
+
+            var values = Set<SilValue>()
+            var held = Set<AllocStackInst>()
+            var stored: SilValue[>..] = []
+            var pending: SilValue[>..] = [block]
+            _ = values.insert(block)
+            var bare = true
+
+            // Read through a borrow only for its bytes.
+            fn bytesOnly(_ borrow: SilValue) -> Bool {
+                for user in uses.of(borrow) {
+                    if user is EndBorrowInst {
+                        continue
+                    }
+
+                    guard let base = user as? BuiltinInst, base.name == "inline_base" else {
+                        return false
+                    }
+                }
+
+                return true
+            }
+
+            while bare && !pending.isEmpty {
+                let current = pending.removeLast()
+                if let slot = current as? AllocStackInst {
+                    for user in uses.of(slot) {
+                        if let store = user as? StoreInst, store.address === slot && !(store.value === slot) {
+                            stored.append(store.value)
+                        } else if let load = user as? LoadInst, load.kind == .Take {
+                            if values.insert(load) {
+                                pending.append(load)
+                            }
+                        } else if user is LoadBorrowInst {
+                            bare = bytesOnly(user)
+                        } else if let unique = user as? BuiltinInst, unique.name == "inline_unique" && unique.operands.count == 1 { } else if let destroy = user as? DestroyAddrInst, destroy.uncounted { } else if !(user is DeallocStackInst) {
+                            bare = false
+                        }
+
+                        if !bare {
+                            break
+                        }
+                    }
+
+                    continue
+                }
+
+                // The block, or one taken out of a slot: put into another slot.
+                for user in uses.of(current) {
+                    guard let store = user as? StoreInst, store.value === current, let slot = store.address as? AllocStackInst, slots.contains(slot) else {
+                        bare = false
+                        break
+                    }
+
+                    if held.insert(slot) {
+                        pending.append(slot)
+                    }
+                }
+            }
+
+            // Its slots hold nothing else.
+            if !bare || !stored.allSatisfy({ values.contains($0) }) {
+                continue
+            }
+
+            _ = result.blocks.insert(block)
+            for slot in held {
+                _ = result.slots.insert(slot)
+            }
+        }
+
+        return result
+    }
+
     /// The most appends a headerless array is given room for in the frame.
     static let mostAppends: Int = 16
 
@@ -400,6 +560,15 @@ public struct StackHeaders {
         }
 
         return !SilType.isIndirect(array.element) && !SilType.isInMemory(array.element)
+    }
+
+    /// An array whose elements' size is known only at run time: each held in memory, reached by the stride of its metadata.
+    static fn runtimeSized(_ type: SilType) -> Bool {
+        guard let array = type as? ArrayType else {
+            return false
+        }
+
+        return SilType.isIndirect(array.element)
     }
 
     /// Where an array goes — a literal, or a parameter, borrowed — and
@@ -1114,6 +1283,20 @@ public final class HeaderlessObjects {
 
     /// The uncounted destroys of such an object, of a slot holding one, or of a closure made with one.
     public var destroys: Dictionary<SilInstruction, AllocRefInst> = [:]
+
+    public init() { }
+}
+
+/// The inline blocks a function makes in its frame with no header
+/// (StackHeaders.findBlocks), and the slots that hold them.
+public final class HeaderlessBlocks {
+    public static var empty: HeaderlessBlocks => HeaderlessBlocks()
+
+    /// Each such 'inline_new_stack': its bytes after the header's room, the header never written.
+    public var blocks: Set<BuiltinInst> = Set<BuiltinInst>()
+
+    /// The slots that hold them, and nothing else: a store over one, and its destroy, are nothing.
+    public var slots: Set<SilValue> = Set<SilValue>()
 
     public init() { }
 }

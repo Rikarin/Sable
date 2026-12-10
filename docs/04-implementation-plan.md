@@ -909,8 +909,7 @@ slice holds it first moves it to an array of the heap
 array, retained by the slices made of it, so that the slices see the
 elements as they were. One sliced that also grows or is emptied, changed
 while a loop goes over it, handed to a callee that may keep or write it,
-of elements of a size known only at run time or in an inline frame block
-(#765), or built with debug information keeps the runtime's header, as
+or built with debug information keeps the runtime's header, as
 does one handed to the runtime other than to read, write, slice or grow
 it as above: `array_address`, `array_append_holes`, `array_append_raw`,
 `array_append_repeating`, `array_append_utf8`, `array_capacity`,
@@ -923,7 +922,14 @@ given room in the frame for the appends (`StackHeaders.Room`), its
 capacity theirs too, and appends there, inline. Kept on the heap, a slice
 is a counted reference to the header, through which it reads the
 elements' address, so its destroys stay counted and a write through the
-slice copies the run first. An
+slice copies the run first. One of elements whose size is known only at
+run time (a generic function compiled once, docs/06 §6.2) that is only
+counted, read, written in place and destroyed is its elements alone too
+(#765): a block made where the function starts, as large as its count of
+them by the stride their metadata gives, each element reached by that
+stride and copied, assigned and destroyed by its witnesses; lent, sliced
+or appended to, it is the runtime's array, as before, since the header
+those need is laid out by types known here. An
 inline block that nothing copies, kept in a slot destroyed uncounted, is
 its only reference all its life, in the frame or on the heap once it
 outgrew it, and never immortal: each write reaches its bytes with no test
@@ -936,7 +942,13 @@ at a fixed offset from its address, the same for a block in the frame
 and one on the heap, which its slot may come to hold; a callee it is lent
 to may copy it, counting it in the header (the copy on write that follows
 releases that count); and the runtime's growth of it reads the count and
-the flags. What the header holds for a slice, the runtime or a callee
+the flags. One none of these reach (`StackHeaders.findBlocks`, #765) —
+whose empty value fits the frame, and that it and its slots only reach
+its bytes, in place, move it from slot to slot and destroy it uncounted —
+never grows, is never counted and never leaves the frame: its header is
+never written, the frame has room for its empty value alone, past the
+header's bytes, where every view of it expects its bytes, and its destroy,
+and a store over it, are nothing. What the header holds for a slice, the runtime or a callee
 that keeps or grows the array is the array itself: an array value is the
 address of its header, and each of these is handed that address and may
 keep it, so a frame array without one would need a value of another

@@ -538,6 +538,26 @@ extension FunctionEmitter {
             let element = (builtin.type as! ArrayType).element
             var memory: String
 
+            // Of elements whose size is known only at run time: as many
+            // as its operands, by their stride, in a block of the frame
+            // made where the function starts (a loop's turns reuse it),
+            // each element moved there.
+            if SilType.isIndirect(element) {
+                let stride = opaqueStride(element)
+                let bytes = fresh()
+                memory = fresh()
+                entryAllocas.append("  \(bytes) = mul nuw nsw i64 \(stride), \(operands.count)\n")
+                entryAllocas.append("  \(memory) = alloca i8, i64 \(bytes), align 16\n")
+                for i in 0..<operands.count {
+                    let at = fresh()
+                    line("\(at) = \(elementAt(element, memory, "\(i)"))")
+                    storeElement(element, operands[i], at)
+                }
+
+                names[builtin] = memory
+                return true
+            }
+
             // One lent to a function that only counts and reads it:
             // of its header, what that function reads, and the
             // capacity, as the runtime's would be; nothing counted.
@@ -650,6 +670,19 @@ extension FunctionEmitter {
         if name == "array_get" || name == "array_get_borrowed" {
             if let frameRead = frameArray(builtin.operands[0]) {
                 let element = frameElement(frameRead, operands[0], operands[1], !builtin.inBounds)
+                // Held in memory: borrowed where it is, or copied into a buffer of its own.
+                if LlvmEmitter.held(builtin.type) {
+                    if name == "array_get_borrowed" {
+                        names[builtin] = element
+                    } else {
+                        let buffer = opaqueBuffer(builtin.type)
+                        names[builtin] = buffer
+                        opaqueWitness(builtin.type, LlvmEmitter.copyWitness, [buffer, element])
+                    }
+
+                    return true
+                }
+
                 let value = result()
                 line("\(value) = load \(LlvmEmitter.type(builtin.type)), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(builtin.type)))\(noAlias(builtin))")
                 if name == "array_get" {
@@ -671,6 +704,11 @@ extension FunctionEmitter {
                 let element = frameSlotElement(frameWritten, operands[0], operands[1], !builtin.inBounds)
                 let scope = builtin.aliasScope > 0 ? ", !alias.scope \(emitter.aliasScopeList(function, builtin.aliasScope))" : ""
                 let replaced = (frameWritten.type as! ArrayType).element
+                if LlvmEmitter.held(replaced) {
+                    opaqueWitness(replaced, LlvmEmitter.assignWithTakeWitness, [element, operands[2]])
+                    return true
+                }
+
                 if replaced.isTrivial {
                     line("store \(elementType) \(operands[2]), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))\(scope)")
                     return true

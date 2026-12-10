@@ -664,3 +664,202 @@ fn main() {
 //@ run: run
 //@ env: SABLE_CHECK_LEAKS=1
 // The program of the cases before, built and run.
+//=== an-array-of-a-size-known-at-run-time-is-its-elements-alone
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #765: an array literal of a generic function compiled once (polymorphic
+// recursion, docs/06 §6.2), of elements whose size is known only at run
+// time, that is only iterated, read, written and counted is its elements
+// alone: a block of the frame as large as its count of them by the stride
+// their metadata gives, made where the function starts, each element
+// reached by that stride, copied, assigned and destroyed by its witnesses.
+// One the function returns ('made') escapes and is the runtime's array, as
+// before. One emptied ('xs = []') and read after keeps the runtime's array,
+// as one of strings does ('emptiedStrings'): its count is the literal's.
+// Square's strings, Circle's objects and the Wraps around them are each
+// released once, with leaks checked.
+module M
+protocol Shape {
+    fn area() -> Int
+}
+
+struct Square: Shape {
+    var side: Int
+    var label: String
+    fn area() -> Int { return side * side + label.count }
+}
+
+final class Circle: Shape {
+    var r: Int
+    init(_ r: Int) { self.r = r }
+    fn area() -> Int { return 3 * r * r }
+}
+
+struct Wrap<T: Shape>: Shape {
+    var inner: T
+    fn area() -> Int { return inner.area() + 1 }
+}
+
+fn deep<T: Shape>(_ value: T, _ other: T, _ depth: Int) -> Int {
+    var xs = [value, other, value]
+    var t = 0
+    for x in xs {
+        t += x.area()
+    }
+
+    xs[2] = other
+    let read = xs[0]
+    t += xs[2].area() * 10 + read.area() * 100 + xs.count
+    if depth == 0 {
+        return t
+    }
+
+    return t + deep(Wrap(inner: value), Wrap(inner: other), depth - 1)
+}
+
+fn made<T: Shape>(_ value: T, _ depth: Int) -> T[] {
+    if depth == 0 {
+        return [value, value]
+    }
+
+    let inner = made(Wrap(inner: value), depth - 1)
+    return inner.count > 0 ? [value, value, value] : []
+}
+
+fn emptied<T: Shape>(_ value: T, _ depth: Int) -> Int {
+    var xs = [value, value, value]
+    let n = xs.count
+    xs = []
+    if depth == 0 {
+        return n * 10 + xs.count
+    }
+
+    return n + emptied(Wrap(inner: value), depth - 1)
+}
+
+fn emptiedStrings(_ s: String) -> Int {
+    var xs = [s, s + "!"]
+    let n = xs.count
+    xs = []
+    return n * 10 + xs.count
+}
+
+@main
+fn main() {
+    print(deep(Square(side: 2, label: "sq"), Square(side: 3, label: "q"), 2))
+    print(deep(Circle(1), Circle(2), 3))
+    print(made(Square(side: 1, label: "m"), 2).count)
+    print(emptied(Square(side: 1, label: "e"), 2))
+    print(emptiedStrings("e"))
+}
+//=== an-array-of-a-size-known-at-run-time-has-no-header-in-the-frame
+//@ source: an-array-of-a-size-known-at-run-time-is-its-elements-alone
+//@ run: dump ir --function M.deep$~B
+//@ view: grep -o @sable_(?:array|stack_array|opaque_share|destroy|retain|release)\w*\(|mul nuw nsw i64(?= %[\w.]+, 3\n\s+%[\w.]+ = alloca i8, i64 )
+// ... in the IR: the block of its three elements, their stride times three,
+// made where the function starts, and no call to the runtime to make it,
+// write it or let go of it.
+//=== an-array-of-a-size-known-at-run-time-traps-out-of-range
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// Its index is checked against its count, as the runtime's array's is.
+module M
+protocol Shape {
+    fn area() -> Int
+}
+
+final class Circle: Shape {
+    var r: Int
+    init(_ r: Int) { self.r = r }
+    fn area() -> Int { return 3 * r * r }
+}
+
+struct Wrap<T: Shape>: Shape {
+    var inner: T
+    fn area() -> Int { return inner.area() + 1 }
+}
+
+fn at<T: Shape>(_ value: T, _ i: Int, _ depth: Int) -> Int {
+    let xs = [value, value]
+    if depth == 0 {
+        return xs[i].area()
+    }
+
+    return at(Wrap(inner: value), i, depth - 1)
+}
+
+@main
+fn main() {
+    print(at(Circle(1), 1, 2))
+    print(at(Circle(1), 2, 2))
+}
+//=== an-inline-block-in-the-frame-read-and-written-in-place-has-no-header
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #765: an inline block made in the frame that is only written and read in
+// place, kept in slots destroyed uncounted, is never counted, never grows
+// and never moves to the heap: its header is never written, and its
+// destroy is nothing ('one'). One appended to ('grown'), or lent to a
+// callee that may count it ('lent'), keeps it, as before.
+module M
+@inline_layout
+struct Point3 {
+    var x: I32
+    var y: I32
+    var z: I32
+}
+
+@inline_layout
+struct Tally {
+    var id: U32
+    var seen: U16[>..]
+}
+
+fn one(_ i: Int) -> Int {
+    var p = Point3 { x: I32(i), y: 2, z: 3 }
+    p.y = p.y + 1
+    return Int(p.x) * 100 + Int(p.y) * 10 + Int(p.z)
+}
+
+fn grown(_ n: Int) -> Int {
+    var t = Tally { id: 7, seen: [] }
+    for i in 0..<n {
+        t.seen.append(U16(i))
+    }
+
+    return Int(t.id) + t.seen.count
+}
+
+fn count(_ t: Tally) -> Int {
+    return Int(t.id) + t.seen.count
+}
+
+fn lent(_ i: Int) -> Int {
+    let t = Tally { id: U32(i), seen: [] }
+    return count(t)
+}
+
+@main
+fn main() {
+    print(one(4))
+    print(grown(3))
+    print(grown(300))
+    print(lent(5))
+}
+//=== an-inline-block-in-the-frame-has-no-header-written
+//@ source: an-inline-block-in-the-frame-read-and-written-in-place-has-no-header
+//@ run: dump ir --function M.one
+//@ view: grep -o alloca \[\d+ x i8\]|@sable_frame_block_metadata|@sable_\w+\(
+// ... in the IR: its bytes past the header's room, nothing else written,
+// and no test of its type where it is destroyed.
+//=== an-inline-block-appended-to-keeps-its-header
+//@ source: an-inline-block-in-the-frame-read-and-written-in-place-has-no-header
+//@ run: dump ir --function M.grown
+//@ view: grep -o alloca \[\d+ x i8\]|@sable_frame_block_metadata
+//=== an-inline-block-lent-keeps-its-header
+//@ source: an-inline-block-in-the-frame-read-and-written-in-place-has-no-header
+//@ run: dump ir --function M.lent
+//@ view: grep -o alloca \[\d+ x i8\]|@sable_frame_block_metadata

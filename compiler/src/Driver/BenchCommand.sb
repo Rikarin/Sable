@@ -81,6 +81,12 @@ struct BenchCommand {
     static var sil: Bool = false
     static var asm: Bool = false
 
+    /// '--function <name>': what else '--emit' prints, the library's
+    /// functions among them (#783), each a SIL name ('Module.Type.method'),
+    /// which takes it and its closures and specialisations; one ending in
+    /// '*', every function whose name starts with what is before it.
+    static var functions: String[>..] = []
+
     /// The harness just built, for '--emit'; none for one kept
     /// from before.
     static var built: HarnessResult? = none
@@ -120,6 +126,11 @@ struct BenchCommand {
         var jobs: BenchJob[>..] = []
         BenchCommand.sil = parsed.values("emit").contains("sil")
         BenchCommand.asm = parsed.values("emit").contains("asm")
+        BenchCommand.functions = parsed.values("function")
+        if !BenchCommand.functions.isEmpty && BenchCommand.keepsHarness {
+            return BenchCommand.badUsage()
+        }
+
         var baselines: String[>..] = []
         for (option, value) in parsed.occurrences(["job", "compare"]) {
             let given = value ?? ""
@@ -381,7 +392,6 @@ struct BenchCommand {
 
         let own = program.own
         var result = TestHarness.compile(program.trees, kind: .Bench, documented: { file in own.contains(file) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimise), debugDirectory: options.debug || options.vectorizeReport ? program.directory : none, optLevel: options.optLevel, apart: !BenchCommand.keepsHarness, profile: profile)
-        BenchCommand.native = options.native
         for warning in result.warnings {
             Lines.error(warning)
             Lines.error("")
@@ -408,6 +418,7 @@ struct BenchCommand {
 
         var native = options.native
         native.linkArguments = program.link
+        BenchCommand.native = native
         let build = NativeBuild.build(result.llvmIr!, executable, native)
         if !build.succeeded {
             Lines.error(build.setup ? "sable: \(build.output)" : "internal error: the native build failed:")
@@ -481,33 +492,76 @@ struct BenchCommand {
             }
         }
 
-        let wanted = { (symbol: String) in
-            chosen.contains(String(symbol.split("$", maxSplits: .max, omittingEmpty: false)[0]))
-        }
-
+        let named = BenchCommand.functions
+        // The names '--function' gave that took a function, in the SIL and in the assembly.
+        var inSil = Set<String>()
+        var inAssembly = Set<String>()
         if BenchCommand.sil {
             for function in silModule.functions {
-                if !function.blocks.isEmpty && wanted(function.name) {
+                if !function.blocks.isEmpty && BenchCommand.wanted(function.name, chosen, named, &inSil) {
                     Lines.out(SilPrinter.print(function))
                 }
             }
         }
 
         if BenchCommand.asm {
-            let assembly = NativeBuild.compileToAssembly(llvmIr, BenchCommand.native)
+            let assembly = NativeBuild.linkedAssembly(llvmIr, BenchCommand.native)
             if !assembly.succeeded {
                 Lines.writeError(assembly.output)
                 return 1
             }
 
             for (symbol, text) in NativeBuild.functionsOf(assembly.output) {
-                if symbol.hasPrefix("sable.") && wanted(String(symbol.dropFirst(6))) {
+                if symbol.hasPrefix("sable.") && BenchCommand.wanted(String(symbol.dropFirst(6)), chosen, named, &inAssembly) {
                     Lines.out(text)
                 }
             }
         }
 
-        return 0
+        // A name of no function: misspelt, or, in the assembly, inlined
+        // into each of its callers.
+        var status = 0
+        for name in named {
+            if BenchCommand.sil && !inSil.contains(name) {
+                Lines.error("sable: no function '\(name)' in the SIL")
+                status = 1
+            }
+
+            if BenchCommand.asm && !inAssembly.contains(name) {
+                Lines.error("sable: no function '\(name)' in the assembly\(BenchCommand.sil && inSil.contains(name) ? ": it is inlined into each of its callers" : "")")
+                status = 1
+            }
+        }
+
+        return status
+    }
+
+    /// Whether '--emit' prints the function 'symbol': a benchmark chosen,
+    /// or one of its closures, or a function '--function' names ('names'),
+    /// each name that takes it added to 'found'.
+    static fn wanted(_ symbol: String, _ chosen: Set<String>, _ named: String[>..], _ found: inout Set<String>) -> Bool {
+        let base = String(symbol.split("$", maxSplits: .max, omittingEmpty: false)[0])
+        var taken = chosen.contains(base)
+        for name in named {
+            if BenchCommand.names(name, symbol, base) {
+                found.insert(name)
+                taken = true
+            }
+        }
+
+        return taken
+    }
+
+    /// Whether '--function <name>' takes the function 'symbol', its name up
+    /// to its first '$' 'base': the name itself, or its closures and
+    /// specialisations ('Module.function$…'); a name ending in '*', any
+    /// function whose name starts with what is before it.
+    static fn names(_ name: String, _ symbol: String, _ base: String) -> Bool {
+        if name.hasSuffix("*") {
+            return symbol.hasPrefix(String(name.dropLast(1)))
+        }
+
+        return name == symbol || name == base
     }
 
     /// A harness built for each job, by this compiler or the one it names,

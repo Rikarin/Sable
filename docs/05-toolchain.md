@@ -275,7 +275,15 @@ a row for each to a tab-separated file: the date, the commit (with `+` for
 uncommitted changes), the benchmark, its median in milliseconds an operation,
 and its allocations, retains and releases. `--emit sil` and `--emit asm` print what the
 benchmarks were compiled to, each and its closures as functions of their own
-(what is inlined into them with them), in place of a run.
+(what is inlined into them with them), in place of a run. The assembly is the
+program's as its link made it, where the link is lld's and optimises the
+whole program (Linux, Windows): the module split into parts as the build
+splits it, and the link's inlining, with it. Elsewhere it is the IR compiled
+whole. `--function <name>` prints a library's function too, by its SIL name
+(`Anbu.Element.invalidate`, with its closures and specialisations; `Anbu.Layout.*`
+for each whose name starts so), so that a program can see what a library's
+code became and compare it between compilers (#783); a name of no function
+is an error, and in the assembly may be one inlined into each of its callers.
 
 *Profile-guided builds.* `sable build --profile-generate <file.sb>` builds a program that
 counts, before each call through a vtable, a witness table or a closure, the

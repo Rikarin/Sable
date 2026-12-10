@@ -1,0 +1,416 @@
+module UserManagerTests
+
+// UserManager, MemoryUserStore, IdentityOptions, PasswordPolicy and Lockout
+// (Sable.Security), tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Security
+//
+// Time is a TestClock's: a lockout ends and a token expires when the test
+// advances it.
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Security
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+let start: UtcDateTime = UtcDateTime.of(year: 2026, month: 12, day: 11, hour: 9, minute: 0, second: 0)!
+
+fn cheap() -> PasswordHasher => PasswordHasher.pbkdf2Sha256(iterations: 100)
+
+fn manager(_ clock: TestClock<UtcDateTime>, options: IdentityOptions = IdentityOptions(), store: MemoryUserStore = MemoryUserStore()) -> UserManager {
+    return UserManager(store: store, hasher: cheap(), options: options, clock: clock)
+}
+
+// ---- Users --------------------------------------------------------------------------
+
+@test
+async fn aUserIsMadeFoundAndDeleted() throws {
+    let store = MemoryUserStore()
+    let users = manager(TestClock(at: start), store: store)
+    let ada = try await users.create(userName: "ada", email: "Ada@Example.com", password: "correct horse")
+    expect(ada.hasPassword && ada.lockoutEnabled && !ada.emailConfirmed)
+    expect(ada.passwordHash!.hasPrefix("$pbkdf2-sha256$i=100,l=32$"))
+    assertEqual(try await users.findById(ada.id), ada)
+    assertEqual(try await users.findByName("ADA")?.id, ada.id)
+    assertEqual(try await users.findByEmail("ada@example.COM")?.id, ada.id)
+    assertEqual(try await users.findByName("bob"), none)
+    assertEqual(store.all, [ada])
+    try await users.delete(ada)
+    assertEqual(store.count, 0)
+    assertEqual(try await users.findById(ada.id), none)
+}
+
+@test
+async fn aUserNameOrAddressIsCheckedAndUnique() {
+    let users = manager(TestClock(at: start))
+    _ = try! await users.create(userName: "ada", email: "ada@example.com")
+    await expectThrows(IdentityError.DuplicateUserName(userName: "Ada")) { _ = try await users.create(userName: "Ada") }
+    await expectThrows(IdentityError.DuplicateEmail(email: "ADA@example.com")) { _ = try await users.create(userName: "bob", email: "ADA@example.com") }
+    await expectThrows(IdentityError.InvalidUserName(userName: "")) { _ = try await users.create(userName: "") }
+    await expectThrows(IdentityError.InvalidUserName(userName: "ada lovelace")) { _ = try await users.create(userName: "ada lovelace") }
+    await expectThrows(IdentityError.InvalidEmail(email: "nobody")) { _ = try await users.create(userName: "bob", email: "nobody") }
+    await expectThrows(IdentityError.InvalidEmail(email: "a@b@c")) { _ = try await users.create(userName: "bob", email: "a@b@c") }
+    await expectThrows(IdentityError.InvalidEmail(email: "@example.com")) { _ = try await users.create(userName: "bob", email: "@example.com") }
+    await expectThrows(IdentityError.InvalidEmail(email: "a b@example.com")) { _ = try await users.create(userName: "bob", email: "a b@example.com") }
+    // Any characters, where the options allow them.
+    let free = manager(TestClock(at: start), options: IdentityOptions(userNameCharacters: none))
+    expect((try? await free.create(userName: "Ada Lovelace")) != none)
+}
+
+@test
+async fn aStoreMayAllowOneAddressForMany() throws {
+    let users = manager(TestClock(at: start), store: MemoryUserStore(uniqueEmails: false))
+    _ = try await users.create(userName: "ada", email: "shared@example.com")
+    _ = try await users.create(userName: "bob", email: "shared@example.com")
+    assertEqual(try await users.findByEmail("shared@example.com")?.userName, "ada")
+}
+
+@test
+async fn anUpdateOfAStaleCopyFails() {
+    let users = manager(TestClock(at: start))
+    let ada = try! await users.create(userName: "ada")
+    var renamed = ada
+    renamed.userName = "ada.l"
+    let saved = try! await users.update(renamed)
+    expect(saved.concurrencyStamp != ada.concurrencyStamp)
+    assertEqual(try! await users.findByName("ada.l")?.id, ada.id)
+    // The copy read before the update is stale.
+    var stale = ada
+    stale.roles = ["admin"]
+    await expectThrows(IdentityError.ConcurrencyFailure) { _ = try await users.update(stale) }
+    // So is one of a user no longer there, and one of an id already there.
+    try! await users.delete(saved)
+    await expectThrows(IdentityError.ConcurrencyFailure) { _ = try await users.update(saved) }
+    let store = MemoryUserStore()
+    try! await store.create(ada)
+    await expectThrows(IdentityError.ConcurrencyFailure) { try await store.create(ada) }
+    // A rename onto another's name is refused too.
+    let bob = try! await users.create(userName: "bob")
+    var clash = bob
+    clash.userName = "ADA.L"
+    _ = try! await users.create(userName: "ada.l")
+    await expectThrows(IdentityError.DuplicateUserName(userName: "ADA.L")) { _ = try await users.update(clash) }
+}
+
+// ---- Passwords -----------------------------------------------------------------------
+
+@test
+async fn aPasswordIsCheckedByThePolicy() {
+    let breached = PasswordPolicy(minimumLength: 10, maximumLength: 20) { password in
+        password == "password1234" ? "the password is in a breach" : none
+    }
+
+    let users = manager(TestClock(at: start), options: IdentityOptions(passwords: breached))
+    await expectThrows(IdentityError.PasswordTooShort(minimum: 10)) { _ = try await users.create(userName: "ada", password: "short") }
+    await expectThrows(IdentityError.PasswordTooLong(maximum: 20)) { _ = try await users.create(userName: "ada", password: "a password far too long to hash") }
+    await expectThrows(IdentityError.PasswordRejected(reason: "the password is in a breach")) { _ = try await users.create(userName: "ada", password: "password1234") }
+    // No rules of what characters it must have: lower case letters do.
+    expect((try? await users.create(userName: "ada", password: "purplemonkey")) != none)
+    // The default: 8 to 128.
+    let defaults = PasswordPolicy()
+    assertEqual(await defaults.problem("1234567"), IdentityError.PasswordTooShort(minimum: 8))
+    assertEqual(await defaults.problem("12345678"), none)
+}
+
+@test
+async fn aPasswordIsChangedAddedRemovedAndReset() {
+    let users = manager(TestClock(at: start))
+    var ada = try! await users.create(userName: "ada", password: "correct horse")
+    expect(try! await users.checkPassword(ada, "correct horse"))
+    expect(!(try! await users.checkPassword(ada, "battery staple")))
+    await expectThrows(IdentityError.PasswordMismatch) { _ = try await users.changePassword(ada, from: "wrong", to: "battery staple") }
+    let stamp = ada.securityStamp
+    ada = try! await users.changePassword(ada, from: "correct horse", to: "battery staple")
+    expect(ada.securityStamp != stamp)
+    expect(try! await users.checkPassword(ada, "battery staple") && !(try! await users.checkPassword(ada, "correct horse")))
+    await expectThrows(IdentityError.UserAlreadyHasPassword) { _ = try await users.addPassword(ada, "another one") }
+    ada = try! await users.removePassword(ada)
+    expect(!ada.hasPassword && !(try! await users.checkPassword(ada, "battery staple")))
+    ada = try! await users.addPassword(ada, "another one")
+    expect(try! await users.checkPassword(ada, "another one"))
+    // Reset by a token, once.
+    let token = users.passwordResetToken(for: ada)
+    await expectThrows(IdentityError.InvalidToken) { _ = try await users.resetPassword(ada, token: "nonsense", to: "a new one") }
+    await expectThrows(IdentityError.PasswordTooShort(minimum: 8)) { _ = try await users.resetPassword(ada, token: token, to: "short") }
+    let reset = try! await users.resetPassword(ada, token: token, to: "a new one")
+    expect(try! await users.checkPassword(reset, "a new one"))
+    await expectThrows(IdentityError.InvalidToken) { _ = try await users.resetPassword(reset, token: token, to: "yet another") }
+}
+
+@test
+async fn aHashOfOldParametersIsMadeAgainAsTheUserSignsIn() throws {
+    let store = MemoryUserStore()
+    let clock = TestClock(at: start)
+    let old = UserManager(store: store, hasher: PasswordHasher.pbkdf2Sha256(iterations: 50), clock: clock)
+    let ada = try await old.create(userName: "ada", password: "correct horse")
+    let new = manager(clock, store: store)
+    let result = try await new.signIn("ada", password: "correct horse")
+    expect(result.succeeded)
+    let rehashed = try await new.findById(ada.id)
+    expect(rehashed!.passwordHash!.hasPrefix("$pbkdf2-sha256$i=100,"))
+    // The stamp is not changed by it: the credential is the same.
+    assertEqual(rehashed!.securityStamp, ada.securityStamp)
+}
+
+@test
+async fn aUserOfDotNetIdentitysHashSignsInAndMovesToTheNewOne() throws {
+    let store = MemoryUserStore()
+    var ada = User(userName: "ada")
+    // ASP.NET Core's own vector of format 3: "my password".
+    ada.passwordHash = "AQAAAAIAAAAyAAAAEOMwvh3+FZxqkdMBz2ekgGhwQ4B6pZWND6zgESBuWiHw"
+    try await store.create(ada)
+    let users = manager(TestClock(at: start), store: store)
+    expect(try await users.signIn("ada", password: "my password").succeeded)
+    expect(try await users.findById(ada.id)!.passwordHash!.hasPrefix("$pbkdf2-sha256$"))
+    expect(try await users.signIn("ada", password: "my password").succeeded)
+}
+
+// ---- Signing in and lockout ------------------------------------------------------------
+
+@test
+async fn aUserSignsInByNameOrAddress() throws {
+    let users = manager(TestClock(at: start))
+    let ada = try await users.create(userName: "ada", email: "ada@example.com", password: "correct horse")
+    let result = try await users.signIn("ADA@example.com", password: "correct horse")
+    if case .Success(let user, let principal) = result {
+        assertEqual(user.id, ada.id)
+        assertEqual(principal.first(.subject)?.value, ada.id)
+        assertEqual(principal.first(.email)?.value, "ada@example.com")
+        expect(principal.isAuthenticated)
+    } else {
+        fail("not signed in")
+    }
+
+    assertEqual(try await users.signIn("nobody", password: "correct horse"), .Failed)
+    assertEqual(try await users.signIn("ada", password: "correct hors"), .Failed)
+    // A user with no password signs in some other way.
+    _ = try await users.create(userName: "bob")
+    assertEqual(try await users.signIn("bob", password: ""), .Failed)
+}
+
+@test
+async fn failuresLockAUserOutForAWhile() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock, options: IdentityOptions(lockout: .after(3, for: Duration.minutes(15))))
+    let ada = try await users.create(userName: "ada", password: "correct horse")
+    assertEqual(try await users.signIn("ada", password: "wrong 1"), .Failed)
+    assertEqual(try await users.signIn("ada", password: "wrong 2"), .Failed)
+    assertEqual(try await users.findById(ada.id)!.accessFailedCount, 2)
+    let end = start.adding(Duration.minutes(15))
+    assertEqual(try await users.signIn("ada", password: "wrong 3"), .LockedOut(until: end))
+    expect(users.isLockedOut(try await users.findById(ada.id)!))
+    // The right password does not help while locked out, and is not checked.
+    assertEqual(try await users.signIn("ada", password: "correct horse"), .LockedOut(until: end))
+    await clock.advance(by: Duration.minutes(14))
+    assertEqual(try await users.signIn("ada", password: "correct horse"), .LockedOut(until: end))
+    await clock.advance(by: Duration.minutes(1))
+    let signedIn = try await users.signIn("ada", password: "correct horse")
+    expect(signedIn.succeeded)
+    let after = try await users.findById(ada.id)!
+    expect(after.accessFailedCount == 0 && after.lockoutEnd == none && !users.isLockedOut(after))
+}
+
+@test
+async fn aSuccessForgetsTheFailuresBeforeIt() throws {
+    let users = manager(TestClock(at: start), options: IdentityOptions(lockout: .after(2, for: Duration.minutes(5))))
+    _ = try await users.create(userName: "ada", password: "correct horse")
+    assertEqual(try await users.signIn("ada", password: "wrong"), .Failed)
+    expect(try await users.signIn("ada", password: "correct horse").succeeded)
+    assertEqual(try await users.signIn("ada", password: "wrong"), .Failed)
+}
+
+@test
+async fn aUserWithLockoutDisabledIsNeverLockedOut() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock, options: IdentityOptions(lockout: .disabled))
+    var ada = try await users.create(userName: "ada", password: "correct horse")
+    expect(!ada.lockoutEnabled)
+    for _ in 0..<10 {
+        assertEqual(try await users.signIn("ada", password: "wrong"), .Failed)
+    }
+
+    ada = try await users.findById(ada.id)!
+    assertEqual(ada.accessFailedCount, 0)
+    ada = try await users.setLockoutEnd(ada, start.adding(Duration.hours(1)))
+    expect(!users.isLockedOut(ada))
+    expect(try await users.signIn("ada", password: "correct horse").succeeded)
+}
+
+@test
+async fn aLockoutIsSetAndCountsResetByHand() throws {
+    let users = manager(TestClock(at: start))
+    var ada = try await users.create(userName: "ada", password: "correct horse")
+    ada = try await users.setLockoutEnd(ada, start.adding(Duration.days(365)))
+    expect(users.isLockedOut(ada))
+    ada = try await users.setLockoutEnd(ada, none)
+    expect(!users.isLockedOut(ada))
+    ada = try await users.accessFailed(ada)
+    assertEqual(ada.accessFailedCount, 1)
+    ada = try await users.resetAccessFailedCount(ada)
+    assertEqual(ada.accessFailedCount, 0)
+    assertEqual(try await users.resetAccessFailedCount(ada), ada)
+}
+
+@test
+async fn anAddressNotConfirmedIsNotAllowedWhereTheOptionsSaySo() throws {
+    let users = manager(TestClock(at: start), options: IdentityOptions(requireConfirmedEmail: true))
+    let ada = try await users.create(userName: "ada", email: "ada@example.com", password: "correct horse")
+    assertEqual(try await users.signIn("ada", password: "correct horse"), .NotAllowed(reason: "the address is not confirmed"))
+    _ = try await users.confirmEmail(ada, token: users.emailConfirmationToken(for: ada))
+    expect(try await users.signIn("ada", password: "correct horse").succeeded)
+}
+
+// ---- Tokens and security stamps -----------------------------------------------------------
+
+@test
+async fn aTokenIsOfItsUserAndPurposeAndExpires() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock, options: IdentityOptions(tokenLifetime: Duration.hours(2)))
+    let ada = try await users.create(userName: "ada")
+    let bob = try await users.create(userName: "bob")
+    let token = users.token(for: ada, purpose: "Invite")
+    expect(users.verifyToken(token, for: ada, purpose: "Invite"))
+    expect(!users.verifyToken(token, for: bob, purpose: "Invite"))
+    expect(!users.verifyToken(token, for: ada, purpose: "invite"))
+    // Another manager's key does not make it.
+    expect(!manager(clock).verifyToken(token, for: ada, purpose: "Invite"))
+    // One character changed, or none at all.
+    var changed: U8[>..] = []
+    changed.append(utf8: token)
+    changed[20] = changed[20] == 0x41 ? 0x42 : 0x41
+    expect(!users.verifyToken(try! String.fromUtf8(changed), for: ada, purpose: "Invite"))
+    expect(!users.verifyToken("", for: ada, purpose: "Invite"))
+    expect(!users.verifyToken("not a token!", for: ada, purpose: "Invite"))
+    await clock.advance(by: Duration.hours(2))
+    expect(users.verifyToken(token, for: ada, purpose: "Invite"))
+    await clock.advance(by: Duration.seconds(1))
+    expect(!users.verifyToken(token, for: ada, purpose: "Invite"))
+}
+
+@test
+async fn aTokenOfAManagerOfTheSameKeyIsGood() throws {
+    let key = SymmetricKey.random(byteCount: 32)
+    let store = MemoryUserStore()
+    let clock = TestClock(at: start)
+    let one = UserManager(store: store, hasher: cheap(), tokenKey: key, clock: clock)
+    let other = UserManager(store: store, hasher: cheap(), tokenKey: key, clock: clock)
+    let ada = try await one.create(userName: "ada")
+    expect(other.verifyToken(one.token(for: ada, purpose: "Invite"), for: ada, purpose: "Invite"))
+}
+
+@test
+async fn aTokenMadeLaterThanNowIsNotGood() throws {
+    let clock = TestClock(at: start)
+    let store = MemoryUserStore()
+    let key = SymmetricKey.random(byteCount: 32)
+    let later = UserManager(store: store, hasher: cheap(), tokenKey: key, clock: TestClock(at: start.adding(Duration.hours(1))))
+    let users = UserManager(store: store, hasher: cheap(), tokenKey: key, clock: clock)
+    let ada = try await users.create(userName: "ada")
+    expect(!users.verifyToken(later.token(for: ada, purpose: "Invite"), for: ada, purpose: "Invite"))
+}
+
+@test
+async fn aNewSecurityStampEndsTokensAndPrincipals() throws {
+    let users = manager(TestClock(at: start))
+    let ada = try await users.create(userName: "ada", password: "correct horse")
+    let token = users.token(for: ada, purpose: "Invite")
+    let principal = users.principal(for: ada)
+    assertEqual(try await users.validate(principal)?.id, ada.id)
+    let signedOut = try await users.updateSecurityStamp(ada)
+    expect(!users.verifyToken(token, for: signedOut, purpose: "Invite"))
+    assertEqual(try await users.validate(principal), none)
+    assertEqual(try await users.validate(users.principal(for: signedOut))?.id, ada.id)
+    // A password changed ends them too.
+    let changed = try await users.changePassword(signedOut, from: "correct horse", to: "battery staple")
+    assertEqual(try await users.validate(users.principal(for: signedOut)), none)
+    expect(try await users.validate(users.principal(for: changed)) != none)
+    // A principal of no subject or stamp, or of a user gone, is not valid.
+    assertEqual(try await users.validate(Principal.authenticated("ada")), none)
+    assertEqual(try await users.validate(Principal(Identity(scheme: "Identity", claims: [Claim(.subject, ada.id)]))), none)
+    try await users.delete(changed)
+    assertEqual(try await users.validate(users.principal(for: changed)), none)
+}
+
+@test
+async fn aPrincipalCarriesTheUsersClaims() throws {
+    let users = manager(TestClock(at: start))
+    var ada = try await users.create(userName: "ada")
+    ada.roles = ["admin", "writer"]
+    ada.claims = [Claim("tenant", "acme")]
+    ada = try await users.update(ada)
+    let principal = users.principal(for: ada, scheme: "Cookies")
+    assertEqual(principal.identity?.scheme, "Cookies")
+    assertEqual(principal.identity?.roles, ["admin", "writer"])
+    assertEqual(principal.first("tenant")?.value, "acme")
+    assertEqual(principal.first(UserManager.securityStampClaim)?.value, ada.securityStamp)
+    expect(!principal.hasClaim(.email))
+    expect(Policy.role("admin").allows(principal))
+}
+
+@test
+async fn anAddressIsConfirmedAndChangedByTokens() throws {
+    let users = manager(TestClock(at: start))
+    let ada = try await users.create(userName: "ada", email: "ada@example.com")
+    let bob = try await users.create(userName: "bob", email: "bob@example.com")
+    await expectThrows(IdentityError.InvalidToken) { _ = try await users.confirmEmail(bob, token: users.emailConfirmationToken(for: ada)) }
+    let confirmed = try await users.confirmEmail(ada, token: users.emailConfirmationToken(for: ada))
+    expect(confirmed.emailConfirmed)
+    // A token of the old address does not confirm a new one.
+    let token = users.changeEmailToken(for: confirmed, to: "ada@example.org")
+    await expectThrows(IdentityError.InvalidToken) { _ = try await users.changeEmail(confirmed, to: "eve@example.org", token: token) }
+    let moved = try await users.changeEmail(confirmed, to: "ada@example.org", token: token)
+    expect(moved.email == "ada@example.org" && moved.emailConfirmed && moved.securityStamp != confirmed.securityStamp)
+    // Nor is the address of another user taken.
+    let taken = users.changeEmailToken(for: moved, to: "bob@example.com")
+    await expectThrows(IdentityError.DuplicateEmail(email: "bob@example.com")) { _ = try await users.changeEmail(moved, to: "bob@example.com", token: taken) }
+    // A user of no address confirms none.
+    let carl = try await users.create(userName: "carl")
+    await expectThrows(IdentityError.InvalidToken) { _ = try await users.confirmEmail(carl, token: users.emailConfirmationToken(for: carl)) }
+}
+
+@test
+fn theErrorsSayWhatIsWrong() {
+    let errors: IdentityError[>..] = [
+        .InvalidUserName(userName: "a b"), .DuplicateUserName(userName: "ada"), .InvalidEmail(email: "x"),
+        .DuplicateEmail(email: "a@b"), .PasswordTooShort(minimum: 8), .PasswordTooLong(maximum: 9),
+        .PasswordRejected(reason: "breached"), .PasswordMismatch, .UserAlreadyHasPassword, .InvalidToken,
+        .InvalidCode, .ConcurrencyFailure, .UserNotFound(id: "u1"), .DuplicatePasskey, .PasskeyRejected(reason: "no"),
+    ]
+    var seen: String[>..] = []
+    for error in errors {
+        let text = error.description()
+        expect(!text.isEmpty && !seen.contains(text))
+        seen.append(text)
+    }
+
+    assertEqual(IdentityError.UserNotFound(id: "u1").description(), "no user has the id 'u1'")
+}
+
+@test
+fn aSignInResultSaysWhetherItSucceeded() {
+    let ada = User(userName: "ada")
+    let success = SignInResult.Success(user: ada, principal: Principal.authenticated("ada"))
+    expect(success.succeeded && success.principal?.name == "ada")
+    expect(!SignInResult.Failed.succeeded && !SignInResult.RequiresTwoFactor(challenge: "c").succeeded)
+    expect(SignInResult.NotAllowed(reason: "r").principal == none)
+}
+
+@test
+async fn theSystemClockIsTheDefault() throws {
+    let users = UserManager(store: MemoryUserStore(), hasher: cheap())
+    let ada = try await users.create(userName: "ada")
+    expect(users.verifyToken(users.token(for: ada, purpose: "p"), for: ada, purpose: "p"))
+    expect(users.now > start.adding(Duration.days(-36500)))
+}
+
+@test
+fn aUserIsAValueOfItsOwnIdOrANewOne() {
+    var ada = User(id: "u1", userName: "Ada", email: "Ada@Example.com")
+    assertEqual(ada.id, "u1")
+    assertEqual(ada.normalizedEmail, "ADA@EXAMPLE.COM")
+    expect(User(userName: "ada").id != User(userName: "ada").id)
+    assertEqual(User(userName: "ada").normalizedEmail, none)
+    ada.roles = ["admin"]
+    expect(ada.isInRole("admin") && !ada.isInRole("Admin"))
+}

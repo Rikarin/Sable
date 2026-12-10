@@ -1,0 +1,298 @@
+module CompletionScriptTests
+
+// ArgumentParser.completionScript (Sable.CommandLine): the scripts for
+// bash, zsh, fish and PowerShell, as text; and, where the shell is there to
+// run, what bash and PowerShell complete with them.
+
+import Sable.CommandLine
+import Sable.IO
+import Sable.Process
+import Sable.Testing
+
+fn app() -> ArgumentParser {
+    return ArgumentParser("app")
+        .flag("quiet", short: 'q', help: "Say less")
+        .subcommand(ArgumentParser("run", about: "Runs it").option("mode", choices: ["a", "b"]).argument("file"))
+}
+
+@test(arguments: [
+    ("bash", CompletionShell.Bash),
+    ("zsh", CompletionShell.Zsh),
+    ("fish", CompletionShell.Fish),
+    ("powershell", CompletionShell.PowerShell),
+    ("PowerShell", CompletionShell.PowerShell),
+    ("pwsh", CompletionShell.PowerShell),
+    ("BASH", CompletionShell.Bash),
+])
+fn aShellIsReadFromItsName(_ name: String, _ shell: CompletionShell) throws {
+    expect(try CompletionShell.parse(name) == shell)
+}
+
+@test
+fn eachShellIsReadFromItsOwnName() throws {
+    for shell in CompletionShell.all {
+        expect(try CompletionShell.parse(shell.name) == shell)
+    }
+
+    expect(CompletionShell.all.count == 4)
+    expect((try? CompletionShell.parse("csh")) == none)
+    expect((try? CompletionShell.parse("")) == none)
+}
+
+@test
+fn aShellIsAnArgumentsValue() throws {
+    let parser = ArgumentParser("tool").argument("shell")
+    expect(try parser.parse(["fish"]).value("shell", as: CompletionShell.self) == .Fish)
+    expect((try? parser.parse(["tcsh"]).value("shell", as: CompletionShell.self)) == none)
+}
+
+// A parent's options are offered in its subcommands, a short name the
+// subcommand's own option has is the subcommand's, --version only at the
+// top, and an option with an implicit value offers its choices joined.
+@test
+fn whatEachLevelOffers() {
+    let tool = ArgumentParser("my-tool").version("1.0", short: 'V')
+        .option("level", short: 'l', help: "How hard", choices: ["low", "high"])
+        .option("opt", short: 'O', choices: ["0", "2"], implicitValue: "2")
+        .subcommand(ArgumentParser("build").option("limit", short: 'l'))
+    let bash = tool.completionScript(for: .Bash)
+    expect(bash.contains("_my_tool() {"))
+    expect(bash.contains("complete -F _my_tool my-tool\n"))
+    expect(bash.contains("'my-tool') words='build --level -l --opt -O -O0 -O2 --help -h --version -V' ;;"))
+    expect(bash.contains("'my-tool build') words='--limit -l --level --opt -O -O0 -O2 --help -h' ;;"))
+    expect(bash.contains("'my-tool build:--limit'|'my-tool build:-l'|'my-tool build:--level') skip=1 ;;"))
+    // An option whose value is optional takes no word after it.
+    expect(!bash.contains("'my-tool:--opt'"))
+    let fish = tool.completionScript(for: .Fish)
+    expect(fish.contains("complete -c my-tool -n '__my_tool_command_is my-tool' -l 'opt' -s 'O' -o 'O0' -o 'O2'\n"))
+    expect(fish.contains("complete -c my-tool -n '__my_tool_command_is \"my-tool build\"' -l 'level' -x -a 'low high' -d 'How hard'\n"))
+    expect(fish.contains("-l 'version' -s 'V' -d 'Show the version'"))
+}
+
+// Quotes in what a command does, and a help of several lines.
+@test
+fn helpIsQuotedForEachShell() {
+    let tool = ArgumentParser("tool")
+        .subcommand(ArgumentParser("it", about: "Isn't it: \"so\"").flag("x", help: "One\nTwo"))
+    expect(tool.completionScript(for: .Zsh).contains("items=('it:Isn'\\''t it: \"so\"'"))
+    expect(tool.completionScript(for: .Zsh).contains("'--x:One Two'"))
+    expect(tool.completionScript(for: .Fish).contains("-a 'it' -d 'Isn\\'t it: \"so\"'"))
+    expect(tool.completionScript(for: .PowerShell).contains("'tool' { 'it', 'Isn''t it: \"so\"', "))
+    expect(tool.completionScript(for: .Bash).contains("'tool:it') command='tool it' ;;"))
+}
+
+// Arguments that are kept or passed through are file names too.
+@test
+fn keptArgumentsCompleteFiles() {
+    let tool = ArgumentParser("tool").subcommand(ArgumentParser("run").passThrough("rest")).subcommand(ArgumentParser("x").keepingUnknown("rest"))
+    expect(tool.completionScript(for: .Bash).contains("'tool run'|'tool x') [[ $cur == -* ]]"))
+}
+
+// What bash completes with the script at each point of a command line:
+// the words, then the replies, apart by spaces.
+fn bashCompletes(_ script: String, _ lines: String[>..]) throws -> String[>..] {
+    let path = FilePath("\(Environment.temporaryDirectory)/sable-completions-\(Runtime.processId()).bash")
+    try File.write(path, script)
+    defer {
+        try? File.remove(path)
+    }
+
+    var program = "source '\(path)'\n"
+    for line in lines {
+        program += "COMP_WORDS=(\(line)); COMP_CWORD=$(( ${#COMP_WORDS[@]} - 1 )); COMPREPLY=(); _app; echo \"${COMPREPLY[*]}\"\n"
+    }
+
+    let done = try Process.run("bash", ["-c", program])
+    return done.output.split(separator: '\n')
+}
+
+@test(skip(if: Platform.operatingSystem == .Windows || Platform.operatingSystem == .Wasi, "bash on Windows may be WSL's, which reads no Windows path; WASI runs no program"))
+fn bashCompletesWithTheScript() throws {
+    let found = try? Process.run("bash", ["-c", "exit 0"])
+    try skip(if: found?.succeeded != true, "there is no bash")
+    let replies = try bashCompletes(app().completionScript(for: .Bash), [
+        "app ''",
+        "app r",
+        "app run --mode ''",
+        "app -q run --mode = b",
+        "app run --m",
+        "app run -",
+    ])
+    assertEqual(replies, ["run --quiet -q --help -h", "run", "a b", "b", "--mode", "--mode --quiet -q --help -h", ""])
+}
+
+@test(skip(if: Platform.operatingSystem != .Windows, "Windows PowerShell is Windows'"))
+fn powerShellCompletesWithTheScript() throws {
+    let path = FilePath("\(Environment.temporaryDirectory)/sable-completions-\(Runtime.processId()).ps1")
+    var script = app().completionScript(for: .PowerShell)
+    // Windows PowerShell does not ask a program's completer for a word
+    // that starts with a dash: those are not tried here.
+    for line in ["app ", "app r", "app run --mode ", "app -q run --mode b", "app run --mode=", "app run --m"] {
+        script += "'[' + (((TabExpansion2 -inputScript '\(line)' -cursorColumn \(line.count)).CompletionMatches | ForEach-Object { $_.CompletionText }) -join ' ') + ']'\n"
+    }
+
+    try File.write(path, script)
+    defer {
+        try? File.remove(path)
+    }
+
+    let found = try? Process.run("powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "\(path)"])
+    try skip(if: found == none, "there is no Windows PowerShell")
+    let lines = found!.output.split(separator: '\n').map({ $0.trimmed() }).filter({ !$0.isEmpty })
+    assertEqual(lines, ["[run --quiet -q --help -h]", "[run]", "[a b]", "[b]", "[--mode=a --mode=b]", "[--mode]"])
+}
+
+@test
+fn theBashScript() {
+    assertEqual(app().completionScript(for: .Bash), """
+        # Completions of app for bash: read with 'source', or put in bash-completion's directory.
+        _app() {
+            local cur="${COMP_WORDS[COMP_CWORD]}" prev="" command='app' skip=0 i word
+            (( COMP_CWORD > 0 )) && prev="${COMP_WORDS[COMP_CWORD-1]}"
+            for ((i = 1; i < COMP_CWORD; i++)); do
+                word="${COMP_WORDS[i]}"
+                if [[ $word == "=" ]]; then skip=1; continue; fi
+                if (( skip )); then skip=0; continue; fi
+                case "$command:$word" in
+                    'app:run') command='app run' ;;
+                    'app run:--mode') skip=1 ;;
+                esac
+            done
+            if [[ $cur == "=" ]]; then cur=""; elif [[ $prev == "=" ]] && (( COMP_CWORD > 1 )); then prev="${COMP_WORDS[COMP_CWORD-2]}"; fi
+            case "$command:$prev" in
+                'app run:--mode') COMPREPLY=($(compgen -W 'a b' -- "$cur")); return ;;
+            esac
+            local words=""
+            case "$command" in
+                'app') words='run --quiet -q --help -h' ;;
+                'app run') words='--mode --quiet -q --help -h' ;;
+            esac
+            COMPREPLY=($(compgen -W "$words" -- "$cur"))
+            case "$command" in
+                'app run') [[ $cur == -* ]] || COMPREPLY+=($(compgen -f -- "$cur")) ;;
+            esac
+        }
+        complete -F _app app
+
+        """)
+}
+
+@test
+fn theZshScript() {
+    assertEqual(app().completionScript(for: .Zsh), """
+        #compdef app
+        # Completions of app for zsh: put in a directory of $fpath, named _app.
+        _app() {
+            local command='app' word cur="${words[CURRENT]}" prev="${words[CURRENT-1]}"
+            local -i i skip=0
+            for ((i = 2; i < CURRENT; i++)); do
+                word="${words[i]}"
+                if (( skip )); then skip=0; continue; fi
+                case "$command:$word" in
+                    ('app:run') command='app run' ;;
+                    ('app run:--mode') skip=1 ;;
+                esac
+            done
+            if [[ $cur == --*=* ]]; then
+                prev="${cur%%=*}"
+                compset -P '*='
+            fi
+            case "$command:$prev" in
+                ('app run:--mode') compadd -- 'a' 'b'; return ;;
+            esac
+            local -a items
+            case "$command" in
+                ('app') items=('run:Runs it' '--quiet:Say less' '-q:Say less' '--help:Show this help' '-h:Show this help') ;;
+                ('app run') items=('--mode' '--quiet:Say less' '-q:Say less' '--help:Show this help' '-h:Show this help') ;;
+            esac
+            _describe 'command or option' items
+            case "$command" in
+                ('app run') [[ $cur == -* ]] || _files ;;
+            esac
+        }
+        _app "$@"
+
+        """)
+}
+
+@test
+fn theFishScript() {
+    assertEqual(app().completionScript(for: .Fish), """
+        # Completions of app for fish: put in ~/.config/fish/completions, named app.fish.
+        function __app_command_is
+            set -l words (commandline -opc)
+            set -e words[1]
+            set -l command 'app'
+            set -l skip 0
+            for word in $words
+                if test $skip = 1
+                    set skip 0
+                    continue
+                end
+                switch "$command:$word"
+                    case 'app:run'
+                        set command 'app run'
+                    case 'app run:--mode'
+                        set skip 1
+                end
+            end
+            test "$command" = "$argv[1]"
+        end
+        complete -c app -f
+        complete -c app -n '__app_command_is app' -a 'run' -d 'Runs it'
+        complete -c app -n '__app_command_is app' -l 'quiet' -s 'q' -d 'Say less'
+        complete -c app -n '__app_command_is app' -l 'help' -s 'h' -d 'Show this help'
+        complete -c app -n '__app_command_is "app run"' -l 'mode' -x -a 'a b'
+        complete -c app -n '__app_command_is "app run"' -l 'quiet' -s 'q' -d 'Say less'
+        complete -c app -n '__app_command_is "app run"' -l 'help' -s 'h' -d 'Show this help'
+        complete -c app -n '__app_command_is "app run"' -F
+
+        """)
+}
+
+@test
+fn thePowerShellScript() {
+    assertEqual(app().completionScript(for: .PowerShell), """
+        # Completions of app for PowerShell: dot-source from $PROFILE.
+        Register-ArgumentCompleter -Native -CommandName 'app' -ScriptBlock {
+            param($wordToComplete, $commandAst, $cursorPosition)
+            $words = @($commandAst.CommandElements | Where-Object { $_.Extent.EndOffset -lt $cursorPosition } | ForEach-Object { $_.Extent.Text })
+            $command = 'app'
+            $skip = $false
+            for ($i = 1; $i -lt $words.Count; $i++) {
+                if ($skip) { $skip = $false; continue }
+                switch -CaseSensitive -Exact ("${command}:$($words[$i])") {
+                    'app:run' { $command = 'app run' }
+                    'app run:--mode' { $skip = $true }
+                }
+            }
+            $option = if ($words.Count -gt 1) { $words[-1] } else { '' }
+            $prefix = ''
+            if ($wordToComplete -match '^(--[^=]+)=(.*)$') { $option = $Matches[1]; $prefix = $option + '='; $wordToComplete = $Matches[2] }
+            $values = $null
+            switch -CaseSensitive -Exact ("${command}:$option") {
+                'app run:--mode' { $values = @('a', 'b') }
+            }
+            if ($null -ne $values) {
+                foreach ($value in $values) {
+                    if ($value.StartsWith($wordToComplete, [System.StringComparison]::Ordinal)) {
+                        [System.Management.Automation.CompletionResult]::new($prefix + $value, $value, 'ParameterValue', $value)
+                    }
+                }
+                return
+            }
+            if (-not $wordToComplete.StartsWith('-') -and @('app run') -ccontains $command) { return }
+            $items = @(switch -CaseSensitive -Exact ($command) {
+                'app' { 'run', 'Runs it', '--quiet', 'Say less', '-q', 'Say less', '--help', 'Show this help', '-h', 'Show this help' }
+                'app run' { '--mode', '--mode', '--quiet', 'Say less', '-q', 'Say less', '--help', 'Show this help', '-h', 'Show this help' }
+            })
+            for ($i = 0; $i -lt $items.Count; $i += 2) {
+                if ($items[$i].StartsWith($wordToComplete, [System.StringComparison]::Ordinal)) {
+                    $kind = if ($items[$i].StartsWith('-')) { 'ParameterName' } else { 'Command' }
+                    [System.Management.Automation.CompletionResult]::new($items[$i], $items[$i], $kind, $items[$i + 1])
+                }
+            }
+        }
+
+        """)
+}

@@ -2026,6 +2026,20 @@ each statement and call (Compilation.treeOf, 1%); `Generators.yields` walks
 each body twice, once for its own binding and once for the calls to it
 (1%).
 
+A second profile (10 Dec 2026; a sampler suspending the main thread every
+20 ms and walking its stack with dbghelp, on a `release(debug: true)` build)
+had `sil checks` at about half of a warm check, the root checker a quarter
+of that. Three more fixes, each small: the root checker's four fixed points
+work a function out again only once an entry it reads (one of a function
+it names) has changed, not every function on every turn
+(`FixedPointTurns`); `templateTables` works out the protocols asked about
+once for all the runtime instances, not once for each; and `locate` takes
+where a node starts without where it ends (a walk to its last token). A
+walk of the nodes alone also no longer makes each token it passes over
+(SyntaxWalk). Six interleaved pairs of warm checks, at the same time, on a
+loaded machine: `sil checks` 55.7–66.9 s before, 52.4–59.3 s after, 2.2 to
+7.6 s less in each pair, about 5%; the diagnostics the same.
+
 So a check of `compiler/` takes about two thirds of the processor time it
 did cold, and three fifths warm. Against the C#'s 56 s (#666's table, the
 C# now deleted, so not measured again here): at the 0.69 of the cold

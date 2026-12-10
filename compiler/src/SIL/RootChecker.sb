@@ -178,6 +178,88 @@ struct SilLocationKey: Hashable {
     }
 }
 
+/// The functions each function names (its FunctionRefInsts): all a
+/// function's anchors, and what the fixed points of RootChecker.check work
+/// out from them, read of the summaries, results, escapes and stores of
+/// other functions is read by those names. Each function's, gathered once.
+final class NamedCallees {
+    var byFunction: Dictionary<String, String[>..]> = [:]
+
+    init() { }
+
+    fn of(_ function: SilFunction) -> String[>..] {
+        if let known = byFunction[function.name] {
+            return known
+        }
+
+        var seen = Set<String>()
+        var names: String[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let reference = instruction as? FunctionRefInst, seen.insert(reference.function) {
+                    names.append(reference.function)
+                }
+            }
+        }
+
+        byFunction[function.name] = names
+        return names
+    }
+}
+
+/// The turns of one of RootChecker.check's fixed points over some
+/// functions: a function is worked out again only once an entry of the
+/// table being filled that it reads — one of a function it names — has
+/// changed since it last was. What it would work out is otherwise what it
+/// did, so each turn walked every function again for nothing; a large
+/// program's check spent much of its root checks there (#706).
+struct FixedPointTurns {
+    let names: String[>..][>..]
+
+    /// When each function was last worked out, by 'clock'; -1 for never.
+    var workedAt: Int[>..]
+
+    /// When each function's entry of the table last changed.
+    var changedAt: Dictionary<String, Int> = [:]
+    var clock: Int = 0
+
+    init(_ functions: SilFunction[>..], _ named: NamedCallees) {
+        var names: String[>..][>..] = []
+        for function in functions {
+            names.append(named.of(function))
+        }
+
+        self.names = names
+        workedAt = Int[>..](repeating: -1, count: functions.count)
+    }
+
+    /// Whether the function at 'index' may work out something else now.
+    fn isStale(_ index: Int) -> Bool {
+        let at = workedAt[index]
+        if at < 0 {
+            return true
+        }
+
+        for name in names[index] {
+            if let changed = changedAt[name], changed > at {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    mutating fn worked(_ index: Int) {
+        clock += 1
+        workedAt[index] = clock
+    }
+
+    mutating fn changed(_ name: String) {
+        clock += 1
+        changedAt[name] = clock
+    }
+}
+
 /// A variable that may hold what was taken from a slot before it died: the
 /// C#'s (Holder, Dead).
 struct HeldDead: Hashable {
@@ -477,14 +559,24 @@ public struct RootChecker {
         _ reported: ((Int, SourceLines) -> Void)? = none) {
         // Summaries to a fixed point: each pass may let a caller see more of its callee.
         var summaries: Dictionary<String, Set<Int>> = [:]
+        var returning: SilFunction[>..] = []
+        for function in silModule.functions {
+            if RootChecker.holdsReference(function.type.result) && !function.blocks.isEmpty {
+                returning.append(function)
+            }
+        }
+
+        let named = NamedCallees()
+        var turns = FixedPointTurns(returning, named)
         var round = 0
         while round < silModule.functions.count + 2 {
             var changed = false
-            for function in silModule.functions {
-                if !RootChecker.holdsReference(function.type.result) || function.blocks.isEmpty {
+            for (i, function) in returning.enumerated() {
+                if !turns.isStale(i) {
                     continue
                 }
 
+                turns.worked(i)
                 let anchors = RootChecker.anchors(function, summaries)
                 var summary = Set<Int>()
                 for returned in RootChecker.returned(function) {
@@ -500,6 +592,7 @@ public struct RootChecker {
                 }
 
                 summaries[function.name] = summary
+                turns.changed(function.name)
                 changed = true
             }
 
@@ -521,13 +614,19 @@ public struct RootChecker {
             }
         }
 
+        turns = FixedPointTurns(unspecialised, named)
         round = 0
         while round < unspecialised.count + 2 {
             var changed = false
-            for function in unspecialised {
-                if localResults[function.name] == none,
-                    let root = RootChecker.localGenericResult(function, RootChecker.anchors(function, summaries, localResults)) {
+            for (i, function) in unspecialised.enumerated() {
+                if localResults[function.name] != none || !turns.isStale(i) {
+                    continue
+                }
+
+                turns.worked(i)
+                if let root = RootChecker.localGenericResult(function, RootChecker.anchors(function, summaries, localResults)) {
                     localResults[function.name] = root
+                    turns.changed(function.name)
                     changed = true
                 }
             }
@@ -549,10 +648,16 @@ public struct RootChecker {
             }
         }
 
+        turns = FixedPointTurns(takingClosures, named)
         round = 0
         while round < takingClosures.count + 2 {
             var changed = false
-            for function in takingClosures {
+            for (i, function) in takingClosures.enumerated() {
+                if !turns.isStale(i) {
+                    continue
+                }
+
+                turns.worked(i)
                 let kept = RootChecker.escaping(function, RootChecker.anchors(function, summaries, localResults), escapes)
                 if kept.count > 0 {
                     if let old = escapes[function.name], old == kept {
@@ -560,6 +665,7 @@ public struct RootChecker {
                     }
 
                     escapes[function.name] = kept
+                    turns.changed(function.name)
                     changed = true
                 }
             }
@@ -580,10 +686,16 @@ public struct RootChecker {
             }
         }
 
+        turns = FixedPointTurns(lending, named)
         round = 0
         while round < lending.count + 2 {
             var changed = false
-            for function in lending {
+            for (i, function) in lending.enumerated() {
+                if !turns.isStale(i) {
+                    continue
+                }
+
+                turns.worked(i)
                 let into = RootChecker.heapStores(function, RootChecker.anchors(function, summaries, localResults, heapStores: stores), stores)
                 if into.count > 0 {
                     if let old = stores[function.name], old == into {
@@ -591,6 +703,7 @@ public struct RootChecker {
                     }
 
                     stores[function.name] = into
+                    turns.changed(function.name)
                     changed = true
                 }
             }

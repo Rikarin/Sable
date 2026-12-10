@@ -1,0 +1,328 @@
+module Sable.Security
+
+import Sable.Crypto
+import Sable.Text
+import Sable.Time
+
+/// How a user gives the second factor of signing in.
+@derive(Equatable, Debug)
+public enum TwoFactorMethod: Sendable {
+    /// A code of the user's authenticator app (`Totp`).
+    Authenticator
+
+    /// A code sent to the user's confirmed address
+    /// (`UserManager.twoFactorCode(for:method:)`).
+    Email
+
+    /// A code sent to the user's confirmed phone, by SMS.
+    Phone
+
+    /// One of the user's recovery codes, each good once.
+    RecoveryCode
+}
+
+/// An authenticator app being set up for a user: the key to show, as text
+/// and as the `otpauth://` URI a QR code is made of, and the user with it.
+/// The second factor is on once the user gives a code of it
+/// (`UserManager.enableTwoFactor(_:code:)`).
+public struct AuthenticatorSetup: Sendable {
+    public let user: User
+
+    /// The key in Base32.
+    public let secret: String
+
+    /// The `otpauth://` URI.
+    public let uri: String
+}
+
+/// Recovery codes just made for a user, and the user with their hashes:
+/// shown once, as only the hashes are kept.
+public struct RecoveryCodes: Sendable {
+    public let user: User
+    public let codes: String[>..]
+}
+
+extension UserManager {
+    /// The user with a new authenticator key, their second factor off until
+    /// a code of it is given (`enableTwoFactor`); a new security stamp.
+    /// The URI names the issuer and the user's address, or else name.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada", email: "ada@example.com", password: "correct horse")
+    /// let setup = try! await users.setUpAuthenticator(ada, issuer: "Example")
+    /// assert(setup.uri.hasPrefix("otpauth://totp/Example:ada%40example.com?secret=" + setup.secret))
+    /// let code = try! Totp(secret: setup.secret).code(at: users.now)
+    /// let enrolled = try! await users.enableTwoFactor(setup.user, code: code)
+    /// assert(enrolled.user.twoFactorEnabled && enrolled.codes.count == 10)
+    /// ```
+    public fn setUpAuthenticator(_ user: User, issuer: String) async throws(IdentityError) -> AuthenticatorSetup {
+        let totp = Totp.generate()
+        var changed = user
+        changed.authenticatorKey = totp.secret
+        changed.authenticatorTimeStep = 0
+        changed.twoFactorEnabled = false
+        changed.securityStamp = newStamp()
+        let saved = try await save(changed)
+        return AuthenticatorSetup { user: saved, secret: totp.secret, uri: totp.uri(issuer: issuer, account: user.email ?? user.userName) }
+    }
+
+    /// The user with the second factor on, given a code of the authenticator
+    /// set up for them, and new recovery codes; a new security stamp.
+    /// Throws `InvalidCode` for a code that is not right, or a user with no
+    /// authenticator.
+    public fn enableTwoFactor(_ user: User, code: String) async throws(IdentityError) -> RecoveryCodes {
+        guard let checked = try await verifyAuthenticatorCode(user, code) else {
+            throw .InvalidCode
+        }
+
+        var changed = checked
+        changed.twoFactorEnabled = true
+        changed.securityStamp = newStamp()
+        return try await generateRecoveryCodes(changed)
+    }
+
+    /// The user with the second factor off, their authenticator and
+    /// recovery codes forgotten; a new security stamp.
+    public fn disableTwoFactor(_ user: User) async throws(IdentityError) -> User {
+        var changed = user
+        changed.twoFactorEnabled = false
+        changed.authenticatorKey = none
+        changed.authenticatorTimeStep = 0
+        changed.recoveryCodes = []
+        changed.securityStamp = newStamp()
+        return try await save(changed)
+    }
+
+    /// New recovery codes for the user, the old ones no longer good: ten
+    /// unless told, each ten characters of Base32 in two groups (50 random
+    /// bits), kept as hashes.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada")
+    /// let issued = try! await users.generateRecoveryCodes(ada, count: 2)
+    /// assert(issued.codes.count == 2 && issued.codes[0].count == 11 && issued.user.recoveryCodes.count == 2)
+    /// let used = try! await users.redeemRecoveryCode(issued.user, issued.codes[0])!
+    /// assert(used.recoveryCodes.count == 1)
+    /// assert(try! await users.redeemRecoveryCode(used, issued.codes[0]) == none)
+    /// ```
+    public fn generateRecoveryCodes(_ user: User, count: Int = 10) async throws(IdentityError) -> RecoveryCodes {
+        var codes: String[>..] = []
+        var hashes: String[>..] = []
+        for _ in 0..<count {
+            let digits = Base32.encode(SecureRandom.bytes(10), padding: false).utf8Bytes()
+            let code = (try! String.fromUtf8(digits[0..<5])) + "-" + (try! String.fromUtf8(digits[5..<10]))
+            codes.append(code)
+            hashes.append(recoveryCodeHash(code))
+        }
+
+        var changed = user
+        changed.recoveryCodes = hashes
+        return RecoveryCodes { user: try await save(changed), codes: codes }
+    }
+
+    /// The user, the recovery code used up, if it is one of theirs (in any
+    /// case, its dash left out or not); none, if not. Each is compared, in
+    /// constant time.
+    public fn redeemRecoveryCode(_ user: User, _ code: String) async throws(IdentityError) -> User? {
+        let given = recoveryCodeHash(code).utf8Bytes()
+        var found = -1
+        for i in 0..<user.recoveryCodes.count {
+            if constantTimeEquals(user.recoveryCodes[i].utf8Bytes(), given) && found < 0 {
+                found = i
+            }
+        }
+
+        if found < 0 {
+            return none
+        }
+
+        var changed = user
+        changed.recoveryCodes.remove(at: found)
+        return try await save(changed)
+    }
+
+    /// The user, if the code is their authenticator's now (a period either
+    /// way) and of a later period than any taken before, with that period
+    /// taken: no code is good twice. None, if not.
+    public fn verifyAuthenticatorCode(_ user: User, _ code: String) async throws(IdentityError) -> User? {
+        guard let secret = user.authenticatorKey else {
+            return none
+        }
+
+        var totp: Totp? = none
+        do {
+            totp = try Totp(secret: secret)
+        } catch {
+            return none
+        }
+
+        guard let step = totp!.verify(compactCode(code), at: now) else {
+            return none
+        }
+
+        if step <= user.authenticatorTimeStep {
+            return none
+        }
+
+        var changed = user
+        changed.authenticatorTimeStep = step
+        return try await save(changed)
+    }
+
+    /// A code of six digits, for the user and the purpose, to send them:
+    /// good for about nine minutes and until their security stamp changes.
+    /// Made of the manager's key, the purpose and the user's id and stamp
+    /// as a `Totp` of three minutes. .NET's
+    /// `TotpSecurityStampBasedTokenProvider`.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada")
+    /// let code = users.oneTimeCode(for: ada, purpose: "Confirm")
+    /// assert(code.count == 6 && users.verifyOneTimeCode(code, for: ada, purpose: "Confirm"))
+    /// assert(!users.verifyOneTimeCode(code, for: ada, purpose: "Delete"))
+    /// ```
+    public fn oneTimeCode(for user: User, purpose: String) -> String {
+        return oneTimeTotp(user, purpose).code(at: now)
+    }
+
+    /// Whether the code is one of `oneTimeCode(for:purpose:)`, of the user
+    /// and purpose, not yet expired. Compared in constant time.
+    public fn verifyOneTimeCode(_ code: String, for user: User, purpose: String) -> Bool {
+        return oneTimeTotp(user, purpose).verify(compactCode(code), at: now, window: 2) != none
+    }
+
+    /// The code to send a user who signs in by the method: to their
+    /// address, or their phone. Traps for the authenticator's or a recovery
+    /// code, which are not sent.
+    public fn twoFactorCode(for user: User, method: TwoFactorMethod) -> String {
+        precondition(method == .Email || method == .Phone, "an authenticator's code and a recovery code are not sent")
+        return oneTimeCode(for: user, purpose: method == .Email ? "TwoFactor:Email" : "TwoFactor:Phone")
+    }
+
+    /// The user whose password a `RequiresTwoFactor` challenge is of, while
+    /// it is good: to send them a code. None, if it is not good.
+    public fn twoFactorUser(challenge: String) async throws(IdentityError) -> User? {
+        let parts = challenge.split('.')
+        if parts.count != 2 {
+            return none
+        }
+
+        var id = ""
+        do {
+            id = try String.fromUtf8(try Base64.decode(parts[0], alphabet: .UrlSafe, padding: .Forbidden))
+        } catch {
+            return none
+        }
+
+        guard let user = try await store.findById(id) else {
+            return none
+        }
+
+        return verifyToken(parts[1], for: user, purpose: "TwoFactorSignIn", lifetime: options.twoFactorLifetime) ? user : none
+    }
+
+    /// The user of the challenge signed in by the second factor: `Success`;
+    /// `Failed` for a code that is not right, which counts to a lockout,
+    /// for a challenge that is not good (expired, say), and for a code sent
+    /// to an address or a phone not confirmed; `LockedOut` without the
+    /// code checked.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada", password: "correct horse")
+    /// let setup = try! await users.setUpAuthenticator(ada, issuer: "Example")
+    /// let totp = try! Totp(secret: setup.secret)
+    /// let enrolled = try! await users.enableTwoFactor(setup.user, code: totp.code(at: users.now))
+    /// let first = try! await users.signIn("ada", password: "correct horse")
+    /// if case .RequiresTwoFactor(let challenge) = first {
+    ///     let result = try! await users.signIn(challenge: challenge, code: enrolled.codes[0], method: .RecoveryCode)
+    ///     assert(result.succeeded)
+    /// } else {
+    ///     assert(false, "no second factor asked for")
+    /// }
+    /// ```
+    public fn signIn(challenge: String, code: String, method: TwoFactorMethod = .Authenticator) async throws(IdentityError) -> SignInResult {
+        guard let user = try await twoFactorUser(challenge: challenge) else {
+            return .Failed
+        }
+
+        if let refused = refusal(user) {
+            return refused
+        }
+
+        let passed = match method {
+            case .Authenticator => try await verifyAuthenticatorCode(user, code)
+            case .RecoveryCode  => try await redeemRecoveryCode(user, code)
+            case .Email         => user.emailConfirmed && verifyOneTimeCode(code, for: user, purpose: "TwoFactor:Email") ? user : none
+            case .Phone         => user.phoneNumberConfirmed && verifyOneTimeCode(code, for: user, purpose: "TwoFactor:Phone") ? user : none
+        }
+
+        guard let checked = passed else {
+            return try await failed(user)
+        }
+
+        return try await succeeded(checked)
+    }
+
+    /// A code the user changes their phone number to the new one with:
+    /// sent to the new one by SMS.
+    public fn changePhoneNumberCode(for user: User, to phoneNumber: String) -> String {
+        return oneTimeCode(for: user, purpose: "ChangePhoneNumber:" + phoneNumber)
+    }
+
+    /// The user of the new phone number, confirmed, given a code of
+    /// `changePhoneNumberCode(for:to:)` of it; a new security stamp.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada")
+    /// let code = users.changePhoneNumberCode(for: ada, to: "+15555550100")
+    /// let changed = try! await users.changePhoneNumber(ada, to: "+15555550100", code: code)
+    /// assert(changed.phoneNumber == "+15555550100" && changed.phoneNumberConfirmed)
+    /// ```
+    public fn changePhoneNumber(_ user: User, to phoneNumber: String, code: String) async throws(IdentityError) -> User {
+        if !verifyOneTimeCode(code, for: user, purpose: "ChangePhoneNumber:" + phoneNumber) {
+            throw .InvalidCode
+        }
+
+        var changed = user
+        changed.phoneNumber = phoneNumber
+        changed.phoneNumberConfirmed = true
+        changed.securityStamp = newStamp()
+        return try await save(changed)
+    }
+
+    // The challenge a user who gave their password is given: their id and a
+    // token of them, good for the options' two-factor lifetime.
+    fn twoFactorChallenge(_ user: User) -> String {
+        return Base64.encode(user.id.utf8Bytes(), alphabet: .UrlSafe, padding: false) + "." + token(for: user, purpose: "TwoFactorSignIn")
+    }
+
+    // The TOTP of a user's one-time codes for a purpose: its key an HMAC of
+    // the purpose, the user's id and stamp under the manager's key.
+    fn oneTimeTotp(_ user: User, _ purpose: String) -> Totp {
+        var mac = Hmac<Sha256>(key: tokenKey)
+        for part in ["OneTimeCode", purpose, user.id, user.securityStamp] {
+            var length = U8[>..](repeating: 0, count: 4)
+            length.writeU32(U32(part.utf8Count), at: 0, endian: .Big)
+            mac.update(length)
+            mac.update(utf8: part)
+        }
+
+        return Totp(key: SymmetricKey(mac.finalize().bytes), period: Duration.minutes(3), algorithm: .Sha256)
+    }
+}
+
+// A code as typed, its spaces and dashes left out.
+fn compactCode(_ code: String) -> String {
+    return code.replacing(where: { $0 == ' ' || $0 == '-' }, with: "")
+}
+
+// A recovery code's hash, as kept: SHA-256 of it in upper case without its
+// dash, in hexadecimal.
+fn recoveryCodeHash(_ code: String) -> String {
+    return Hex.encode(Sha256.hash(utf8: compactCode(code).uppercased()).bytes)
+}

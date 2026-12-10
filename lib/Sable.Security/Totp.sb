@@ -1,0 +1,165 @@
+module Sable.Security
+
+import Sable.Crypto
+import Sable.Net
+import Sable.Text
+import Sable.Time
+
+/// Time-based one-time passwords, RFC 6238, as authenticator apps make
+/// them: an HMAC of the number of periods since the Unix epoch, under a
+/// key the app and the server share, cut to so many digits (RFC 4226's
+/// HOTP of that counter). SHA-1, six digits and 30 seconds by default,
+/// what every app takes; SHA-256 and SHA-512 too. ASP.NET Core Identity's
+/// `AuthenticatorTokenProvider`.
+///
+/// ```sable
+/// // RFC 6238's first vector: SHA-1, eight digits, 59 seconds past the epoch.
+/// let rfc = Totp(key: SymmetricKey("12345678901234567890".utf8Bytes()), digits: 8)
+/// assert(rfc.code(at: UtcDateTime.fromUnix(59)) == "94287082")
+/// let totp = Totp.generate()
+/// let now = UtcDateTime.fromUnix(1_700_000_000)
+/// assert(totp.verify(totp.code(at: now), at: now) == totp.timeStep(at: now))
+/// assert(totp.uri(issuer: "Example", account: "ada@example.com").hasPrefix("otpauth://totp/Example:ada%40example.com?secret="))
+/// ```
+public struct Totp: Sendable {
+    /// The key the app and the server share.
+    public let key: SymmetricKey
+
+    /// How many digits a code has: 6 to 10.
+    public let digits: Int
+
+    /// How long a code is good for.
+    public let period: Duration
+
+    /// The HMAC's hash: SHA-1, SHA-256 or SHA-512.
+    public let algorithm: HashAlgorithm
+
+    /// A generator of the key's codes. Traps for digits outside 6 to 10, a
+    /// period under a second, and another hash than those three.
+    public init(key: SymmetricKey, digits: Int = 6, period: Duration = Duration.seconds(30), algorithm: HashAlgorithm = .Sha1) {
+        precondition(digits >= 6 && digits <= 10, "a one-time password has 6 to 10 digits")
+        precondition(period.totalSeconds >= 1, "a one-time password's period is a second or more")
+        precondition(algorithm == .Sha1 || algorithm == .Sha256 || algorithm == .Sha512, "a one-time password is of SHA-1, SHA-256 or SHA-512")
+        self.key = key
+        self.digits = digits
+        self.period = period
+        self.algorithm = algorithm
+    }
+
+    /// A generator of the key written in Base32, as an app shows it (any
+    /// case, spaces and padding left out). Throws for text that is not
+    /// Base32.
+    ///
+    /// ```sable
+    /// let totp = try! Totp(secret: "gezd gnbv gy3t qojq gezd gnbv gy3t qojq")
+    /// assert(totp.secret == "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+    /// ```
+    public init(secret: String, digits: Int = 6, period: Duration = Duration.seconds(30), algorithm: HashAlgorithm = .Sha1) throws(DecodeError) {
+        let compact = secret.replacing(where: { $0 == ' ' || $0 == '-' || $0 == '=' }, with: "")
+        self.init(key: SymmetricKey(try Base32.decode(compact.uppercased(), padding: .Forbidden)), digits: digits, period: period, algorithm: algorithm)
+    }
+
+    /// A generator of a new random key of 20 bytes, as RFC 4226 asks.
+    public static fn generate(digits: Int = 6, period: Duration = Duration.seconds(30), algorithm: HashAlgorithm = .Sha1) -> Totp {
+        return Totp(key: SymmetricKey.random(byteCount: 20), digits: digits, period: period, algorithm: algorithm)
+    }
+
+    /// The key in Base32, upper case with no padding: what a user types
+    /// into an app that cannot read the QR code.
+    public var secret: String => Base32.encode(key.bytes(), padding: false)
+
+    /// The number of periods from the epoch to the time.
+    public fn timeStep(at time: UtcDateTime) -> Int {
+        let seconds = period.totalSeconds
+        let since = time.secondsSinceEpoch
+        // Down, for a time before the epoch.
+        return since >= 0 ? since / seconds : -((-since + seconds - 1) / seconds)
+    }
+
+    /// The code at the time.
+    public fn code(at time: UtcDateTime) -> String {
+        return code(counter: timeStep(at: time))
+    }
+
+    /// The code of the counter: RFC 4226's HOTP, which an event-based
+    /// token counts.
+    ///
+    /// ```sable
+    /// let hotp = Totp(key: SymmetricKey("12345678901234567890".utf8Bytes()))
+    /// assert(hotp.code(counter: 0) == "755224" && hotp.code(counter: 9) == "520489")
+    /// ```
+    public fn code(counter: Int) -> String {
+        var message = U8[>..](repeating: 0, count: 8)
+        message.writeU64(counter unchecked as U64, at: 0, endian: .Big)
+        let mac = authenticationCode(message)
+        let offset = Int(mac[mac.count - 1] & 0x0F)
+        let truncated = Int(mac.readU32(at: offset, endian: .Big) & 0x7FFF_FFFF)
+        var modulus = 1
+        for _ in 0..<digits {
+            modulus *= 10
+        }
+
+        var text = "\(truncated % modulus)"
+        while text.count < digits {
+            text = "0" + text
+        }
+
+        return text
+    }
+
+    /// The time step the code is of, if it is the code of one within so
+    /// many periods of the time, either way: an app's clock may be a
+    /// little off, and a code typed a little late. None, if not. Every
+    /// step is compared, in constant time, whichever matches: a caller
+    /// takes a step once, so that no code is good twice.
+    public fn verify(_ code: String, at time: UtcDateTime, window: Int = 1) -> Int? {
+        let given = code.utf8Bytes()
+        let now = timeStep(at: time)
+        var found: Int? = none
+        var step = now - window
+        while step <= now + window {
+            if constantTimeEquals(self.code(counter: step).utf8Bytes(), given) && found == none {
+                found = step
+            }
+
+            step += 1
+        }
+
+        return found
+    }
+
+    /// The `otpauth://` URI an app reads from a QR code (Google
+    /// Authenticator's key URI format): the issuer and the account, the
+    /// key, and the algorithm, digits and period where they are not the
+    /// defaults.
+    ///
+    /// ```sable
+    /// let totp = try! Totp(secret: "JBSWY3DPEHPK3PXP", digits: 8, algorithm: .Sha256)
+    /// assert(totp.uri(issuer: "ACME Co", account: "ada") == "otpauth://totp/ACME%20Co:ada?secret=JBSWY3DPEHPK3PXP&issuer=ACME%20Co&algorithm=SHA256&digits=8")
+    /// ```
+    public fn uri(issuer: String, account: String) -> String {
+        let name = PercentEncoding.encode(issuer, .Component)
+        var text = "otpauth://totp/\(name):\(PercentEncoding.encode(account, .Component))?secret=\(secret)&issuer=\(name)"
+        if algorithm != .Sha1 {
+            text += algorithm == .Sha256 ? "&algorithm=SHA256" : "&algorithm=SHA512"
+        }
+
+        if digits != 6 {
+            text += "&digits=\(digits)"
+        }
+
+        if period != Duration.seconds(30) {
+            text += "&period=\(period.totalSeconds)"
+        }
+
+        return text
+    }
+
+    fn authenticationCode(_ message: U8[:]) -> U8[>..] {
+        return match algorithm {
+            case .Sha256 => Hmac<Sha256>.authenticationCode(for: message, using: key).bytes
+            case .Sha512 => Hmac<Sha512>.authenticationCode(for: message, using: key).bytes
+            case _       => Hmac<Insecure.Sha1>.authenticationCode(for: message, using: key).bytes
+        }
+    }
+}

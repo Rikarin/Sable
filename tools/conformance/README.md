@@ -138,10 +138,12 @@ array and in place, and what does not open must leave nothing but zeros. With
 ## publickey: Wycheproof
 
 The same `data/wycheproof/`: ECDSA and ECDH on P-256, P-384 and P-521, Ed25519,
-X25519, RSA signatures (PSS and PKCS #1 v1.5) and the keys of each in PEM, DER
-and JWK. What is valid must be taken and what is invalid refused; what is
-"acceptable" may be either. What the library has nothing for is counted as
-skipped, with what it is.
+X25519, RSA signatures (PSS and PKCS #1 v1.5), RSA's encryption (OAEP and
+PKCS #1 v1.5: each ciphertext decrypted, and each valid message encrypted and
+decrypted back) and the keys of each in PEM, DER and JWK. What is valid must be
+taken and what is invalid refused; what is "acceptable" may be either. What the
+library has nothing for is counted as skipped, with what it is: of OAEP, those
+of SHA-224 and SHA-512/t.
 
 ## pqc: NIST's ACVP and Wycheproof, post-quantum
 

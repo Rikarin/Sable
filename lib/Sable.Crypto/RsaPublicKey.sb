@@ -1,7 +1,7 @@
 module Sable.Crypto
 
-/// An RSA key to check signatures with (RFC 8017): a modulus of 1024 to
-/// 16384 bits, and an exponent.
+/// An RSA key to check signatures with, and to encrypt to its private key
+/// (RFC 8017): a modulus of 1024 to 16384 bits, and an exponent.
 ///
 /// ```sable
 /// let key = RsaPrivateKey.generate(bits: 2048)
@@ -83,6 +83,38 @@ public struct RsaPublicKey: Hashable, Debug, Sendable {
         }
     }
 
+    /// The message encrypted, as long as the modulus: by OAEP, the one to
+    /// choose, or PKCS #1 v1.5. Each time it is another, of random bytes.
+    /// An error if the message is longer than the padding leaves room for
+    /// (`RsaEncryptionPadding.maximumMessageByteCount`). .NET's
+    /// `RSA.Encrypt`.
+    ///
+    /// ```sable
+    /// let key = RsaPrivateKey.generate(bits: 2048)
+    /// let ciphertext = try! key.publicKey.encrypt([1, 2, 3], padding: .Oaep(.Sha256))
+    /// assert(ciphertext.count == 256)
+    /// assert(try! key.decrypt(ciphertext, padding: .Oaep(.Sha256)) == [1, 2, 3])
+    /// ```
+    public fn encrypt(_ message: U8[:], padding: RsaEncryptionPadding) throws(CryptoError) -> U8[>..] {
+        let count = modulus.count
+        var encoded: U8[>..]? = none
+        if let (hash, maskHash, label) = padding.parameters {
+            encoded = RsaEncoding.oaep(message, hash, maskHash: maskHash, label: label, count: count)
+        } else {
+            encoded = RsaEncoding.pkcs1(message, count: count)
+        }
+
+        guard var number = encoded else {
+            let most = padding.maximumMessageByteCount(modulusByteCount: count)
+            throw .InvalidParameter(reason: "a message of \(message.count) bytes, more than an RSA key of \(bitCount) bits takes with \(padding:?): \(most < 0 ? 0 : most)")
+        }
+
+        // The first byte is 0: the number is under the modulus.
+        let made = self.power(number)!
+        number.zeroSecurely()
+        return made
+    }
+
     fn isPss(_ encoded: U8[:], _ digest: U8[:], _ hash: HashAlgorithm, _ maskHash: HashAlgorithm, _ saltByteCount: Int) -> Bool {
         let bits = bitCount - 1
         // Where the modulus has a bit more than whole bytes, a byte is over.
@@ -94,15 +126,15 @@ public struct RsaPublicKey: Hashable, Debug, Sendable {
         return RsaEncoding.isPss(encoded[over...], digest, hash, maskHash: maskHash, saltByteCount: saltByteCount, bits: bits)
     }
 
-    /// The signature to the exponent, as bytes; none if it is not as long as
+    /// The number to the exponent, as bytes; none if it is not as long as
     /// the modulus, or not under it.
     fn power(_ signature: U8[:]) -> U8[>..]? {
-        if signature.count != modulus.count {
+        if !self.isUnder(signature) {
             return none
         }
 
-        // Nothing of it is secret: the work is the thread's, not memory of
-        // its own.
+        // The work is the thread's, not memory of its own, and zeroed as it
+        // is given back.
         let n = number.count
         let work = WorkMemory(count: 8 * n + number.publicPowerScratchBytes)
         defer {
@@ -115,10 +147,6 @@ public struct RsaPublicKey: Hashable, Debug, Sendable {
             let x = work.address
             let scratch = x + 8 * n
             Wide.fromBigEndian(x, signature, n)
-            if Wide.less(x, number.address, n) == 0 {
-                return none
-            }
-
             number.enter(x, x, scratch: scratch)
             number.power(x, x, publicExponent: exponent, scratch: scratch)
             number.leave(x, x, scratch: scratch)
@@ -126,6 +154,21 @@ public struct RsaPublicKey: Hashable, Debug, Sendable {
         }
 
         return made
+    }
+
+    /// Whether the bytes are a number under the modulus, and as long as it.
+    /// Neither is secret.
+    fn isUnder(_ bytes: U8[:]) -> Bool {
+        if bytes.count != modulus.count {
+            return false
+        }
+
+        var i = 0
+        while i < bytes.count && bytes[i] == modulus[i] {
+            i += 1
+        }
+
+        return i < bytes.count && bytes[i] < modulus[i]
     }
 
     public operator == (lhs: RsaPublicKey, rhs: RsaPublicKey) -> Bool {

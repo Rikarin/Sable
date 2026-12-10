@@ -1,7 +1,8 @@
 module Sable.Crypto
 
-/// RFC 8017's encodings of a digest, for signatures. Neither a digest nor a
-/// signature is secret.
+/// RFC 8017's encodings: of a digest, for signatures, where neither a digest
+/// nor a signature is secret; and of a message, for encryption, where the
+/// message is, and is read back in a time that does not depend on it.
 struct RsaEncoding {
     /// EMSA-PKCS1-v1_5 in so many bytes; none if there is no room. The
     /// prefixes are DER's of the algorithm and the digest's length.
@@ -35,18 +36,24 @@ struct RsaEncoding {
     }
 
     /// MGF1: so many bytes from a seed.
+    /// The seed may be secret: what it is copied to is zeroed.
     static fn mask(_ seed: U8[:], count: Int, _ hash: HashAlgorithm) -> U8[>..] {
         var made: U8[>..] = []
+        made.reserveCapacity(count + hash.digestByteCount)
+        var input: U8[>..] = []
+        input.reserveCapacity(seed.count + 4)
+        input.append(contentsOf: seed)
+        input.append(repeating: 0, count: 4)
         var counter: U32 = 0
         while made.count < count {
-            var input = seed.toArray()
-            input.append(repeating: 0, count: 4)
             input.writeU32(counter, at: seed.count, endian: .Big)
             made.append(contentsOf: hash.digest(of: input).bytes)
             counter += 1
         }
 
-        return made[..<count].toArray()
+        input.zeroSecurely()
+        made.removeLast(made.count - count)
+        return made
     }
 
     /// EMSA-PSS in so many bits; none if there is no room.
@@ -121,5 +128,153 @@ struct RsaEncoding {
         message.append(contentsOf: digest)
         message.append(contentsOf: salt)
         return message
+    }
+
+    /// EME-OAEP of a message in so many bytes, its seed random; none if
+    /// there is no room.
+    static fn oaep(_ message: U8[:], _ hash: HashAlgorithm, maskHash: HashAlgorithm, label: U8[:], count: Int) -> U8[>..]? {
+        let hashCount = hash.digestByteCount
+        if message.count > count - 2 * hashCount - 2 {
+            return none
+        }
+
+        // 0, the seed masked, and lHash, zeros, 1 and the message masked.
+        let dbCount = count - hashCount - 1
+        var made: U8[>..] = []
+        made.reserveCapacity(count)
+        made.append(0)
+        made.append(contentsOf: SecureRandom.bytes(hashCount))
+        made.append(contentsOf: hash.digest(of: label).bytes)
+        made.append(repeating: 0, count: dbCount - hashCount - message.count - 1)
+        made.append(1)
+        made.append(contentsOf: message)
+        var dbMask = mask(made[1..<1 + hashCount], count: dbCount, maskHash)
+        var i = 0
+        while i < dbCount {
+            made[1 + hashCount + i] = made[1 + hashCount + i] ^ dbMask[i]
+            i += 1
+        }
+
+        var seedMask = mask(made[1 + hashCount...], count: hashCount, maskHash)
+        i = 0
+        while i < hashCount {
+            made[1 + i] = made[1 + i] ^ seedMask[i]
+            i += 1
+        }
+
+        dbMask.zeroSecurely()
+        seedMask.zeroSecurely()
+        return made
+    }
+
+    /// The message of EME-OAEP's bytes, as many as the modulus has; none if
+    /// they are not one. Whatever is wrong, every byte is read and the work
+    /// is the same: the time depends on the count alone, and on the
+    /// message's length if there is one.
+    static fn unOaep(_ encoded: U8[:], _ hash: HashAlgorithm, maskHash: HashAlgorithm, label: U8[:]) -> U8[>..]? {
+        let count = encoded.count
+        let hashCount = hash.digestByteCount
+        if count < 2 * hashCount + 2 {
+            return none
+        }
+
+        let dbCount = count - hashCount - 1
+        var seed = mask(encoded[1 + hashCount...], count: hashCount, maskHash)
+        var i = 0
+        while i < hashCount {
+            seed[i] = seed[i] ^ encoded[1 + i]
+            i += 1
+        }
+
+        var db = mask(seed, count: dbCount, maskHash)
+        i = 0
+        while i < dbCount {
+            db[i] = db[i] ^ encoded[1 + hashCount + i]
+            i += 1
+        }
+
+        // The first byte is 0, lHash is the label's, and after it are zeros
+        // and a 1, found without a branch.
+        let labelHash = hash.digest(of: label).bytes
+        var difference = U64(encoded[0])
+        i = 0
+        while i < hashCount {
+            difference = difference | U64(db[i] ^ labelHash[i])
+            i += 1
+        }
+
+        var bad = ~maskIfZero(difference)
+        var looking = ~U64(0)
+        var one: U64 = 0
+        while i < dbCount {
+            let isOne = maskIfZero(U64(db[i] ^ 1))
+            let isZero = maskIfZero(U64(db[i]))
+            one = one | (looking & isOne & U64(i))
+            bad = bad | (looking & ~isOne & ~isZero)
+            looking = looking & ~isOne
+            i += 1
+        }
+
+        bad = Native.barrier(bad | looking)
+        seed.zeroSecurely()
+        if bad != 0 {
+            db.zeroSecurely()
+            return none
+        }
+
+        let message = db[(one unchecked as Int) + 1...].toArray()
+        db.zeroSecurely()
+        return message
+    }
+
+    /// EME-PKCS1-v1_5 of a message in so many bytes: 0, 2, random bytes
+    /// none of them 0, 0 and the message; none if there is no room.
+    static fn pkcs1(_ message: U8[:], count: Int) -> U8[>..]? {
+        if message.count > count - 11 {
+            return none
+        }
+
+        var made: U8[>..] = []
+        made.reserveCapacity(count)
+        made.append(0)
+        made.append(2)
+        var padding = SecureRandom.bytes(count - message.count - 3)
+        var i = 0
+        while i < padding.count {
+            while padding[i] == 0 {
+                padding[i] = SecureRandom.bytes(1)[0]
+            }
+
+            i += 1
+        }
+
+        made.append(contentsOf: padding)
+        made.append(0)
+        made.append(contentsOf: message)
+        return made
+    }
+
+    /// The message of EME-PKCS1-v1_5's bytes, as many as the modulus has;
+    /// none if they are not one. As for OAEP, the time depends on the count
+    /// alone, and on the message's length if there is one.
+    static fn unPkcs1(_ encoded: U8[:]) -> U8[>..]? {
+        var bad = ~maskIfZero(U64(encoded[0]) | U64(encoded[1] ^ 2))
+        var looking = ~U64(0)
+        var zero: U64 = 0
+        var i = 2
+        while i < encoded.count {
+            let isZero = maskIfZero(U64(encoded[i]))
+            zero = zero | (looking & isZero & U64(i))
+            looking = looking & ~isZero
+            i += 1
+        }
+
+        // At least eight bytes of padding: the zero at 10 or after.
+        bad = Native.barrier(bad | looking | maskOf(bit: (zero &- 10) >> 63))
+        if bad != 0 {
+            return none
+        }
+
+        return encoded[(zero unchecked as Int) + 1...].toArray()
     }
 }

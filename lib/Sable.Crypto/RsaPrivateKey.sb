@@ -1,6 +1,7 @@
 module Sable.Crypto
 
-/// An RSA key to sign with (RFC 8017), of two primes.
+/// An RSA key to sign with, and to decrypt what was encrypted to its public
+/// key (RFC 8017), of two primes.
 ///
 /// ```sable
 /// let key = RsaPrivateKey.generate(bits: 2048)
@@ -9,11 +10,12 @@ module Sable.Crypto
 /// assert(key.publicKey.isValid(signature, for: [1, 2, 3], padding: .Pkcs1(.Sha256)))
 /// ```
 ///
-/// A signature is worked out modulo each prime and checked before it is
-/// given, on a number blinded by a random one, in a time that depends on the
-/// key's length alone.
+/// A signature or a decryption is worked out modulo each prime and checked
+/// before it is given, on a number blinded by a random one, in a time that
+/// depends on the key's length alone.
 public struct RsaPrivateKey: Equatable, Debug, Sendable {
-    /// The key others check the signatures with.
+    /// The key others check the signatures with, and encrypt to this one
+    /// with.
     public let publicKey: RsaPublicKey
 
     let p: MontgomeryModulus
@@ -153,6 +155,51 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
         }
 
         return self.power(number)
+    }
+
+    /// The message the public key encrypted, by the padding it was
+    /// encrypted with. .NET's `RSA.Decrypt`.
+    ///
+    /// A ciphertext not as long as the modulus, or not under it, is an
+    /// `InvalidParameter` error. One that is, but whose padding is wrong, is
+    /// `InvalidPadding` whatever is wrong with it, and found so in the time
+    /// a right one takes: the number is worked out blinded, and every byte
+    /// of the padding read without a branch. With PKCS #1 v1.5 that is not
+    /// enough by itself: whoever learns which ciphertexts decrypt and which
+    /// do not, from an answer or from what is done after, can find a
+    /// message (Bleichenbacher's attack). OAEP is the one to choose.
+    ///
+    /// ```sable
+    /// let key = RsaPrivateKey.generate(bits: 2048)
+    /// let padding = RsaEncryptionPadding.OaepParameters(.Sha256, maskHash: .Sha1, label: [7])
+    /// let ciphertext = try! key.publicKey.encrypt([1, 2, 3], padding: padding)
+    /// assert(try! key.decrypt(ciphertext, padding: padding) == [1, 2, 3])
+    /// do {
+    ///     _ = try key.decrypt(ciphertext, padding: .Oaep(.Sha256))
+    ///     assert(false)
+    /// } catch {
+    ///     assert(error == .InvalidPadding)
+    /// }
+    /// ```
+    public fn decrypt(_ ciphertext: U8[:], padding: RsaEncryptionPadding) throws(CryptoError) -> U8[>..] {
+        if !publicKey.isUnder(ciphertext) {
+            throw .InvalidParameter(reason: "a ciphertext of \(ciphertext.count) bytes that is not a number under the modulus of an RSA key of \(publicKey.bitCount) bits")
+        }
+
+        var encoded = self.power(ciphertext)
+        var message: U8[>..]? = none
+        if let (hash, maskHash, label) = padding.parameters {
+            message = RsaEncoding.unOaep(encoded, hash, maskHash: maskHash, label: label)
+        } else {
+            message = RsaEncoding.unPkcs1(encoded)
+        }
+
+        encoded.zeroSecurely()
+        guard let made = message else {
+            throw .InvalidPadding
+        }
+
+        return made
     }
 
     fn pss(_ digest: U8[:], _ hash: HashAlgorithm, _ maskHash: HashAlgorithm, _ saltByteCount: Int) -> U8[>..]? {

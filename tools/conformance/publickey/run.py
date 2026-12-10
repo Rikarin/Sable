@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Sable.Crypto's public-key algorithms against Wycheproof: signatures, key
-agreement and the formats of keys.
+agreement, RSA's encryption and the formats of keys.
 
     python3 -I tools/conformance/publickey/run.py data/wycheproof
 """
@@ -20,8 +20,7 @@ HASHES = {"SHA-1", "SHA-256", "SHA-384", "SHA-512", "SHA3-256", "SHA3-384", "SHA
 
 # What the library has nothing for; the symmetric ones are crypto/run.py's.
 OTHERS = {
-    "DsaVerify": "DSA", "DsaP1363Verify": "DSA", "EcdsaBitcoinVerify": "secp256k1", "RsaesOaepDecrypt": "RSA encryption",
-    "RsaesPkcs1Decrypt": "RSA encryption", "JsonWebSignature": "JWS, of which the library has only JWK", "JsonWebKey": "JWK sets and JWS",
+    "DsaVerify": "DSA", "DsaP1363Verify": "DSA", "EcdsaBitcoinVerify": "secp256k1", "JsonWebSignature": "JWS, of which the library has only JWK", "JsonWebKey": "JWK sets and JWS",
     "JsonWebCrypto": "JWS and JWE", "JsonWebEncryption": "JWE", "HpkeTest": "HPKE", "HpkeEncapTest": "HPKE", "HpkeSequenceTest": "HPKE",
     "EddsaToXdh": "Ed25519 keys made X25519 ones", "EcCurveTest": "curves by their parameters",
     "BlsSigVerify": "BLS", "BlsHashToG2": "BLS", "BlsAggregateVerify": "BLS", "RistrettoScalarTest": "Ristretto",
@@ -121,6 +120,15 @@ def group(file, kind, group):
         for test in tests:
             signature = test["sig"]
             ask(part, f"rsasign {sha} {group['privateKeyPkcs8']} {test['msg'] or '-'}", lambda answer, signature=signature, result=test["result"]: answer == signature or (answer == "error" and result == "acceptable"), f"{file} {test['tcId']}: {test['comment']} {test['flags']}")
+    elif kind in ("RsaesOaepDecrypt", "RsaesPkcs1Decrypt"):
+        oaep = kind == "RsaesOaepDecrypt"
+        sha, mask = (sha, group["mgfSha"]) if oaep else ("-", "-")
+        if oaep and (sha not in HASHES or mask not in HASHES):
+            return skip(part, tests, f"of {sha}" + (f" and {mask}" if mask != sha else "") + ", which the library has not")
+        if int(group["keySize"]) < 1024:
+            return skip(part, tests, "of a key under 1024 bits")
+        for test in tests:
+            expect(part, f"rsadecrypt {'oaep' if oaep else 'pkcs1'} {sha} {mask} {group['privateKeyPkcs8']} {test.get('label') or '-'} {test['msg'] or '-'} {test['ct'] or '-'}", test, f"{file} {test['tcId']}")
     elif kind in OTHERS:
         skip(kind, tests, OTHERS[kind])
 

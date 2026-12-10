@@ -981,9 +981,22 @@ extension Binder {
                 error(.ERR_AwaitOutsideAsync, syntax.operatorToken.span, "'await' is only available in an async context")
             }
 
+            let outerSuspended = suspendedInAwait
+            suspendedInAwait = false
             awaitDepth += 1
             let awaited = bindExpression(syntax.operand)
             awaitDepth -= 1
+            let suspends = suspendedInAwait
+            suspendedInAwait = outerSuspended || suspends
+
+            // The async twin of S3036: nothing under the 'await' suspends.
+            if !suspends && inAsyncContext && !awaited.hasError {
+                diagnosticBag.add(QuickFixes.needlessAwait(
+                    SableDiagnostic.warning(.WRN_NothingAwaitedHere, syntax.operatorToken.span, "nothing in this expression is async, so it needs no 'await'"),
+                    syntax.operatorToken,
+                    syntax.operand.node
+                ))
+            }
 
             return BoundUnaryOperator(node, awaited.type, .Await, awaited)
         }
@@ -1604,6 +1617,23 @@ extension Binder {
         // 'x == none' asks only which case x is, so any optional compares.
         if Binder.isEquality(kind) && (Binder.isNone(left) && right.type is OptionalTypeSymbol || Binder.isNone(right) && left.type is OptionalTypeSymbol) {
             return BoundBinaryOperator(syntax, core.bool, kind, left, right)
+        }
+
+        // 'x == none' of an 'x' that cannot be none (#793): it would always
+        // be false, so it is no comparison, and it says so rather than
+        // naming the none's type, which nothing gave.
+        let comparesNone = Binder.isEquality(kind) || kind == .ReferenceEqual || kind == .ReferenceNotEqual
+        if comparesNone && Binder.isNone(left) != Binder.isNone(right) {
+            let value = Binder.isNone(left) ? right : left
+            if !(value.type is OptionalTypeSymbol) && !value.type.isError {
+                let always = kind == .Equal || kind == .ReferenceEqual ? "false" : "true"
+                error(
+                    .ERR_OperatorNotDefined,
+                    syntax.span,
+                    "'\(value.syntax.text.trimmed())' is '\(value.type.toDisplayString())', which is never none, so comparing it with 'none' would always be \(always); drop the comparison, or make the value optional"
+                )
+                return BoundError(syntax, [left, right])
+            }
         }
 
         // 'parent === none': the none is the other side's optional.

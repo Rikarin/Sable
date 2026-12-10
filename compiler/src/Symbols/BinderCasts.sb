@@ -123,6 +123,10 @@ extension Binder {
             // Up the line, nothing needs checking: 'dog as Animal' is an
             // upcast.
             if isUpcast && sourceClass === source {
+                if !isPlain {
+                    castAlwaysSucceeds(syntax.node, source, target, written)
+                }
+
                 let upcast = convert(operand, target, node)
                 return isOptional ? BoundConversion(node, type, upcast, .OptionalWrap) : upcast
             }
@@ -146,6 +150,10 @@ extension Binder {
         // What a value is may be known only as the program runs: an
         // existential, a type parameter, a union of types, an optional.
         if Binder.isDynamicallyTyped(source) || Binder.isDynamicallyTyped(target) {
+            if !isPlain {
+                checkCastOutcome(syntax.node, source, target, written)
+            }
+
             return BoundConversion(node, type, operand, .Explicit)
         }
 
@@ -396,7 +404,94 @@ extension Binder {
             return BoundError(syntax.node, [operand])
         }
 
+        if !operand.hasError && !target.isError {
+            checkCastOutcome(syntax.node, operand.type, target, "is")
+        }
+
         return BoundTypeTest(syntax.node, core.bool, operand, target)
+    }
+
+    /// S3240 and S3241: a test or a checked cast whose answer the types
+    /// already give. One that always succeeds is 'as', or 'true'; one that
+    /// always fails is a mistake.
+    fn checkCastOutcome(_ syntax: SyntaxNode, _ source: TypeSymbol, _ target: TypeSymbol, _ written: String) {
+        if !(source is OptionalTypeSymbol) && !(target is OptionalTypeSymbol) && Binder.isAlwaysA(conversions.classify(source, target, false)) {
+            castAlwaysSucceeds(syntax, source, target, written)
+        } else if !canBeOneAnother(source, target) {
+            let outcome = written == "is" ? "is always false" : written == "as!" ? "always traps" : "always gives none"
+            diagnosticBag.add(SableDiagnostic.warning(
+                .WRN_CastAlwaysFails,
+                syntax.span,
+                "no '\(source.toDisplayString())' is ever a '\(target.toDisplayString())', so '\(written)' \(outcome)"
+            ))
+        }
+    }
+
+    /// A conversion that keeps the value what it is, seen as another type:
+    /// the same type, a base class, an existential, a union with it.
+    static fn isAlwaysA(_ kind: ConversionKind?) -> Bool {
+        return kind == .Identity || kind == .Upcast || kind == .Existential || kind == .UnionInjection
+    }
+
+    fn castAlwaysSucceeds(_ syntax: SyntaxNode, _ source: TypeSymbol, _ target: TypeSymbol, _ written: String) {
+        let outcome = written == "is" ? "is always true; drop the test" : "always succeeds; write 'as', which cannot fail"
+        diagnosticBag.add(SableDiagnostic.warning(.WRN_CastAlwaysSucceeds, syntax.span, "a '\(source.toDisplayString())' is always a '\(target.toDisplayString())', so '\(written)' \(outcome)"))
+    }
+
+    /// Whether a value of one type may, as the program runs, be one of the
+    /// other: false only where both are known all through, with neither
+    /// converting to the other. An optional may hold the other's value, and
+    /// a union may be any of its cases.
+    fn canBeOneAnother(_ source: TypeSymbol, _ target: TypeSymbol) -> Bool {
+        if source.isError || target.isError {
+            return true
+        }
+
+        if let optional = source as? OptionalTypeSymbol {
+            return canBeOneAnother(optional.underlyingType, target)
+        }
+
+        if let optional = target as? OptionalTypeSymbol {
+            return canBeOneAnother(source, optional.underlyingType)
+        }
+
+        if let cases = source as? StructuralUnionTypeSymbol {
+            return cases.cases.contains(where: { canBeOneAnother($0, target) })
+        }
+
+        if Binder.mentionsDynamicType(source) || Binder.mentionsDynamicType(target) {
+            return true
+        }
+
+        return source.equals(target) || conversions.classify(source, target, false) != none || conversions.classify(target, source, false) != none
+    }
+
+    /// A type that is, or has in it, one whose values may turn out to be of
+    /// some other type: 'T', 'Box<any Shape>', '(Int, T)'.
+    static fn mentionsDynamicType(_ type: TypeSymbol) -> Bool {
+        if Binder.isDynamicallyTyped(type) {
+            return true
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return named.typeArguments.contains(where: { Binder.mentionsDynamicType($0) })
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return Binder.mentionsDynamicType(array.elementType)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { Binder.mentionsDynamicType($0) })
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            return function.parameterTypes.contains(where: { Binder.mentionsDynamicType($0) }) || Binder.mentionsDynamicType(function.returnType)
+        }
+
+        // Any other kind, a metatype or a reference, is not looked into, and
+        // so is taken to be unknown.
+        return true
     }
 
     /// The type of 'x is T' or 'x as? T'. One that names a value holding a

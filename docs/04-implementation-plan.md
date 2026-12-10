@@ -3282,7 +3282,17 @@ loaded in any test.
   `duplicate_key` the same thing said twice; `none_coalescing`,
   `wildcard_binding` and `unused_enumerated` code that says
   nothing; and, off by default, `force_unwrap`, `force_try` and
-  `force_cast`. Deprecated use, unknown and misplaced
+  `force_cast`. Then, after Swift's correctness warnings (#793):
+  `infinite_recursion` (S3314: every path through a function, initialiser
+  or accessor calls it again before anything could return),
+  `optional_interpolation` (S3312: an optional in a string's hole) and
+  `unused_capture` (S3313: a capture-list entry the closure never names,
+  which `sable fix` drops); `unused_local` counts `n += 1` as no read, so
+  a variable written and never read is one never read. The type checker
+  warns of a checked cast or an `is` whose answer the types give (S3240,
+  S3241) and an `await` over nothing that suspends (S3242, the twin of
+  S3036), and refuses `x == none` of an `x` that cannot be none (S3009).
+  Deprecated use, unknown and misplaced
   attributes are the compiler's (S3095, S3092, S3093), and a `catch` whose
   `do` throws nothing has its body reported unreachable (S6005). A lint's
   report can carry a fix (`Diagnostic.Fixes`, text edits): prefixing `_`,

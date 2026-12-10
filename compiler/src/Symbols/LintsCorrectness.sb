@@ -1,0 +1,507 @@
+module Compiler.Symbols
+
+// The lints of Swift's correctness warnings that need the whole body (#793):
+// a function every path through which calls itself, an optional written
+// into a string, and a capture-list entry the closure never names. (A cast
+// whose answer is known and 'await' over nothing that suspends are the type
+// checker's warnings, S3240-S3242; 'none' compared with a value that cannot
+// be none is its error S3009; a variable written and never read is
+// 'unused_local''s.)
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What running a piece of a body does, as 'infinite_recursion' sees it.
+enum RecursionFlow {
+    /// It always calls the function again before it can end.
+    Recurses
+
+    /// It may leave the function first: a 'return', a 'throw', a 'break', a
+    /// call that throws or never returns.
+    MayLeave
+
+    /// Neither: it goes on to what follows.
+    Continues
+}
+
+/// 'infinite_recursion': a function, initialiser or accessor that calls
+/// itself on every path through it, before anything could return, so that
+/// a call of it never ends: a getter that reads its own property, a setter
+/// that sets it, an overload that calls itself instead of the other one.
+final class InfiniteRecursionLint: Lint {
+    init() { }
+
+    public override var name: String => "infinite_recursion"
+    public override var code: ErrorCode => .LNT_InfiniteRecursion
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "a function that calls itself on every path through it, so that it never returns"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            guard let function = body.function, !function.isGenerator else {
+                continue
+            }
+
+            let walk = RecursionWalk(context.compilation.core, function)
+            if walk.flow(body.body) == .Recurses, let call = walk.call {
+                context.report(call, "every path through '\(walk.what)' comes here, to \(walk.again), before it can return, so it never does")
+            }
+        }
+    }
+}
+
+/// One function's body, walked in the order it runs for whether every path
+/// calls the function again.
+final class RecursionWalk {
+    let core: CoreTypes
+    let function: FunctionSymbol
+
+    /// The property whose getter or setter the function is, if it is one.
+    let property: FieldSymbol?
+    let isGetter: Bool
+    let isSetter: Bool
+
+    /// The first call of the function again that a path reaches.
+    var call: SyntaxNode? = none
+
+    init(_ core: CoreTypes, _ function: FunctionSymbol) {
+        self.core = core
+        self.function = function
+        let owner = function.functionKind == .Accessor ? function.containingSymbol as? FieldSymbol : none
+        property = owner
+        isGetter = owner != none && function.name == "get"
+        isSetter = owner != none && function.name == "set"
+    }
+
+    /// The function as a message names it.
+    var what: String => property.map { "\($0.name)'s \(function.name)ter" } ?? function.name
+
+    /// What the call found does, as a message says it.
+    var again: String {
+        get {
+            if let own = property {
+                return isGetter ? "a read of '\(own.name)', which runs the getter again" : "a write of '\(own.name)', which runs the setter again"
+            }
+
+            return "a call of '\(function.name)' itself"
+        }
+    }
+
+    fn found(_ node: BoundNode) -> RecursionFlow {
+        if call == none {
+            call = node.syntax
+        }
+
+        return .Recurses
+    }
+
+    /// A receiver that is the value or the type the function was called on:
+    /// the call goes to the same code with nothing changed but arguments.
+    static fn isOwnReceiver(_ receiver: BoundExpression?) -> Bool {
+        guard let given = receiver else {
+            return true
+        }
+
+        if given is BoundSelfAccess || given is BoundTypeExpression || given is BoundMetatype {
+            return true
+        }
+
+        if let conversion = given as? BoundConversion {
+            return RecursionWalk.isOwnReceiver(conversion.operand)
+        }
+
+        return false
+    }
+
+    /// The nodes run one after another: the first that recurses or may
+    /// leave decides.
+    fn sequence(_ nodes: BoundNode[>..]) -> RecursionFlow {
+        for node in nodes {
+            let flow = flow(node)
+            if flow != .Continues {
+                return flow
+            }
+        }
+
+        return .Continues
+    }
+
+    /// A part that runs only sometimes: it can leave, but it does not
+    /// always recurse.
+    fn sometimes(_ node: BoundNode?) -> RecursionFlow {
+        guard let given = node else {
+            return .Continues
+        }
+
+        return flow(given) == .MayLeave ? .MayLeave : .Continues
+    }
+
+    /// Two ways one of which is taken.
+    static fn either(_ a: RecursionFlow, _ b: RecursionFlow) -> RecursionFlow {
+        if a == .MayLeave || b == .MayLeave {
+            return .MayLeave
+        }
+
+        return a == .Recurses && b == .Recurses ? .Recurses : .Continues
+    }
+
+    fn flow(_ node: BoundNode) -> RecursionFlow {
+        // A closure's body runs when it is called, and a local function's or
+        // a 'defer''s elsewhere: none of them runs here.
+        if node is BoundClosure || node is BoundLocalFunction || node is BoundDefer {
+            return .Continues
+        }
+
+        if let returned = node as? BoundReturn {
+            let value = returned.value.map { flow($0) } ?? .Continues
+            return value == .Continues ? .MayLeave : value
+        }
+
+        if node is BoundThrow || node is BoundBreak || node is BoundContinue || node is BoundYield || node is BoundFallthrough {
+            return sequence(node.children) == .Recurses ? .Recurses : .MayLeave
+        }
+
+        if let branch = node as? BoundIf {
+            let condition = flow(branch.condition)
+            if condition != .Continues {
+                return condition
+            }
+
+            let otherwise = branch.alternative.map { flow($0) } ?? .Continues
+            return RecursionWalk.either(flow(branch.consequence), otherwise)
+        }
+
+        if let conditional = node as? BoundConditional {
+            let condition = flow(conditional.condition)
+            if condition != .Continues {
+                return condition
+            }
+
+            return RecursionWalk.either(flow(conditional.whenTrue), flow(conditional.whenFalse))
+        }
+
+        if let loop = node as? BoundWhile {
+            let condition = flow(loop.condition)
+            return condition != .Continues ? condition : sometimes(loop.body)
+        }
+
+        if let loop = node as? BoundRepeat {
+            return sequence([loop.body, loop.condition])
+        }
+
+        if let loop = node as? BoundForEach {
+            let sequenced = flow(loop.sequence)
+            if sequenced != .Continues {
+                return sequenced
+            }
+
+            return sometimes(loop.filter) == .MayLeave ? .MayLeave : sometimes(loop.body)
+        }
+
+        if let matched = node as? BoundMatch {
+            let subject = flow(matched.subject)
+            if subject != .Continues || matched.arms.isEmpty {
+                return subject
+            }
+
+            var all: RecursionFlow = .Recurses
+            for arm in matched.arms {
+                var taken = arm.guardExpression.map { flow($0) } ?? .Continues
+                if taken == .Continues {
+                    taken = flow(arm.body)
+                }
+
+                all = RecursionWalk.either(all, taken)
+            }
+
+            return all
+        }
+
+        if let switched = node as? BoundSwitch {
+            let subject = flow(switched.subject)
+            if subject != .Continues {
+                return subject
+            }
+
+            for each in switched.cases {
+                for statement in each.statements {
+                    if sometimes(statement) == .MayLeave {
+                        return .MayLeave
+                    }
+                }
+            }
+
+            return .Continues
+        }
+
+        if let attempt = node as? BoundDo {
+            let body = flow(attempt.body)
+            if body != .Continues {
+                return body
+            }
+
+            for each in attempt.catches {
+                if sometimes(each.body) == .MayLeave {
+                    return .MayLeave
+                }
+            }
+
+            return .Continues
+        }
+
+        if let attempt = node as? BoundTry {
+            let tried = flow(attempt.expression)
+            if tried != .Continues {
+                return tried
+            }
+
+            return sometimes(attempt.fallbackBody) == .MayLeave ? .MayLeave : sometimes(attempt.fallback)
+        }
+
+        if let binary = node as? BoundBinaryOperator {
+            if binary.operatorKind == .LogicalAnd || binary.operatorKind == .LogicalOr || binary.operatorKind == .Coalesce {
+                let left = flow(binary.left)
+                return left != .Continues ? left : sometimes(binary.right)
+            }
+
+            let operands = sequence([binary.left, binary.right])
+            if operands != .Continues {
+                return operands
+            }
+
+            if let method = binary.method {
+                return method === function ? found(node) : RecursionWalk.leaves(core, method)
+            }
+
+            return .Continues
+        }
+
+        if let unary = node as? BoundUnaryOperator {
+            let operand = flow(unary.operand)
+            if operand != .Continues {
+                return operand
+            }
+
+            if let method = unary.method {
+                return method === function ? found(node) : RecursionWalk.leaves(core, method)
+            }
+
+            return .Continues
+        }
+
+        if let called = node as? BoundCall {
+            let arguments = sequence(called.children)
+            if arguments != .Continues {
+                return arguments
+            }
+
+            if called.function === function && RecursionWalk.isOwnReceiver(called.receiver) {
+                return found(node)
+            }
+
+            return RecursionWalk.leaves(core, called.function)
+        }
+
+        if let called = node as? BoundIndirectCall {
+            let arguments = sequence(called.children)
+            if arguments != .Continues {
+                return arguments
+            }
+
+            var callee = called.callee.type
+            if let optional = callee as? OptionalTypeSymbol {
+                callee = optional.underlyingType
+            }
+
+            if let type = callee as? FunctionTypeSymbol, type.thrownType == none && !type.returnType.equals(core.never) {
+                return .Continues
+            }
+
+            return .MayLeave
+        }
+
+        if let assignment = node as? BoundAssignment {
+            let parts = sequence(assignment.children)
+            if parts != .Continues {
+                return parts
+            }
+
+            if isSetter, let written = assignment.target as? BoundFieldAccess, let own = property, written.field === own, RecursionWalk.isOwnReceiver(written.receiver) {
+                return found(node)
+            }
+
+            return .Continues
+        }
+
+        if let access = node as? BoundFieldAccess {
+            let receiver = sequence(access.children)
+            if receiver != .Continues {
+                return receiver
+            }
+
+            if isGetter, let own = property, access.field === own, RecursionWalk.isOwnReceiver(access.receiver) {
+                return found(node)
+            }
+
+            return .Continues
+        }
+
+        return sequence(node.children)
+    }
+
+    /// Whether a call of a function may leave the caller: it throws, or it
+    /// never returns.
+    static fn leaves(_ core: CoreTypes, _ called: FunctionSymbol) -> RecursionFlow {
+        if called.thrownType != none || called.isRethrows || called.returnType.equals(core.never) {
+            return .MayLeave
+        }
+
+        return .Continues
+    }
+}
+
+/// 'optional_interpolation': an optional written into a string, '"\(name)"'
+/// of a 'name: String?', which writes 'none' where there is no value: almost
+/// never what was meant. A hole with a format spec says how it is written,
+/// '\(name:?)', so it is not one.
+final class OptionalInterpolationLint: Lint {
+    init() { }
+
+    public override var name: String => "optional_interpolation"
+    public override var code: ErrorCode => .LNT_OptionalInterpolation
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "an optional written into a string, which says 'none' where it has no value; unwrap it, or give a default with '??'"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            OptionalInterpolationLint.walk(context, body.body)
+        }
+    }
+
+    static fn walk(_ context: LintContext, _ node: BoundNode) {
+        if let string = node as? BoundInterpolatedString {
+            var i = 0
+            while i < string.parts.count {
+                let part = string.parts[i]
+                let formatted = i < string.formats.count && string.formats[i] != none
+                if !formatted, let optional = part.type as? OptionalTypeSymbol {
+                    let text = part.syntax.text.trimmed()
+                    context.report(
+                        part.syntax,
+                        "'\(text)' is '\(optional.toDisplayString())', so the string says 'none' where it has no value; unwrap it, give a default, '\\(\(text) ?? …)', or write it as an optional on purpose, '\\(\(text):?)'"
+                    )
+                }
+
+                i += 1
+            }
+        }
+
+        for child in node.children {
+            OptionalInterpolationLint.walk(context, child)
+        }
+    }
+}
+
+/// 'unused_capture': a capture-list entry, '[weak self]' or '[x]', that the
+/// closure never names, which keeps or copies a value for nothing.
+final class UnusedCaptureLint: Lint {
+    init() { }
+
+    public override var name: String => "unused_capture"
+    public override var code: ErrorCode => .LNT_UnusedCapture
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "an entry of a closure's capture list that the closure never uses"
+
+    public override fn check(_ context: LintContext) {
+        for node in context.tree.root.descendantNodes() {
+            var list: CaptureListSyntax? = none
+            if let closure = BraceClosureExpressionSyntax.cast(node) {
+                list = closure.captureList
+            } else if let closure = ClosureExpressionSyntax.cast(node) {
+                list = closure.captureList
+            }
+
+            if let captures = list {
+                UnusedCaptureLint.check(context, node, captures)
+            }
+        }
+    }
+
+    static fn check(_ context: LintContext, _ closure: SyntaxNode, _ list: CaptureListSyntax) {
+        // The names the closure's code writes, outside the capture list, and
+        // in its code that is not compiled.
+        var named = BodyFacts.namesInInactiveCode(closure)
+        for token in closure.descendantTokens() {
+            if !list.node.span.contains(token.span.start) {
+                named.insert(token.text)
+            }
+        }
+
+        var i = 0
+        while i < list.items.count {
+            let item = list.items[i]
+            let name = item.identifier.text
+            if !named.contains(name) && !BodyFacts.ignored(name) && !(name == "self" && UnusedCaptureLint.usesSelf(context, closure)) {
+                let message = "the closure never uses '\(name)', so capturing it does nothing; drop it from the capture list"
+                if UnusedCaptureLint.isPlain(item) {
+                    let span = UnusedCaptureLint.removal(list, i)
+                    context.report(item.node, message, LintContext.fix("Drop '\(item.node.text.trimmed())' from the capture list", [TextChange(span, "")]))
+                } else {
+                    context.report(item.node, message)
+                }
+            }
+
+            i += 1
+        }
+    }
+
+    /// An entry that dropping changes nothing else: one with no value, or a
+    /// value that is only a name read.
+    static fn isPlain(_ item: CaptureItemSyntax) -> Bool {
+        guard let expression = item.expression else {
+            return true
+        }
+
+        return IdentifierNameSyntax.cast(expression.node) != none
+    }
+
+    /// 'self' used without being written: a member of it named bare.
+    static fn usesSelf(_ context: LintContext, _ closure: SyntaxNode) -> Bool {
+        guard let bound = context.model.getBoundNode(closure) as? BoundClosure else {
+            return true
+        }
+
+        return UnusedCaptureLint.hasSelf(bound.body)
+    }
+
+    static fn hasSelf(_ node: BoundNode) -> Bool {
+        if node is BoundSelfAccess || node is BoundSuperAccess {
+            return true
+        }
+
+        for child in node.children {
+            if UnusedCaptureLint.hasSelf(child) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The text dropping the i-th entry removes: with the comma after it,
+    /// or before it for the last; the whole list, and the space after it,
+    /// for the only one.
+    static fn removal(_ list: CaptureListSyntax, _ i: Int) -> TextSpan {
+        let items = list.items
+        if items.count == 1 {
+            return TextSpan(from: list.node.span.start, to: list.node.fullSpan.end)
+        }
+
+        if i + 1 < items.count {
+            return TextSpan(from: items[i].node.span.start, to: items[i + 1].node.span.start)
+        }
+
+        return TextSpan(from: items[i - 1].node.span.end, to: items[i].node.span.end)
+    }
+}

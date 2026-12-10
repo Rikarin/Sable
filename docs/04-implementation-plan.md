@@ -815,13 +815,22 @@ object made here that it is stored in, of a class with no deinit (#710):
 the object, and what is loaded from its fields, go where the value goes,
 and the object may not be handed to a call or a builtin, which could take
 the value out, nor be stored in another such object, so that none can come
-round to hold itself. `SABLE_PROMOTE_TRACE=1` writes each allocation left
-on the heap and the first reason it escapes. A class's allocating initialiser is made where it is called,
+round to hold itself. A slice made an array again (`toArray()`, its
+buffer retained when it is the whole of it) is followed as a view is, and
+the runtime's joining of strings and making of one from bytes read an
+array and keep it not. `SABLE_PROMOTE_TRACE=1` writes each allocation left
+on the heap and the first reason it escapes; one stored in a field of
+another object, why that object is not followed (not made here, a deinit,
+a second link of a chain). A class's allocating initialiser is made where it is called,
 so the caller owns the allocation; then `alloc_ref [stack]`,
 `inline_new_stack` and `array_literal_stack` put what does not escape in
 the frame. An empty array appended to or given room where it is kept is
 made there as a literal of no elements: its header in the frame, its
-elements on the heap once it grows past the room it was given. A number's
+elements on the heap once it grows past the room it was given. Not one
+made an array again, joined or made a string of where nothing may have
+been appended yet: an empty array of the heap is no buffer, which costs
+nothing to retain, and one of the frame a header retained, released and
+let go of for nothing. A number's
 text (`string_from_Int` and the like, an integer of up to 64 bits or any
 float) is written into the frame as `string_from_frame_Int`: a string's header
 and 32 bytes, more than any of them needs. Made in a loop, it is promoted when it is gone before the loop

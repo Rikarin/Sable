@@ -124,7 +124,9 @@ public final class PromoteToStack: SilPass {
                     }
 
                     let found = PromoteToStack.promotable(empty, inLoop, uses, summaries, function, &dominators, followViews: true)
-                    if found.promotable {
+                    if found.promotable && PromoteToStack.countedWhileEmpty(empty, found.holders, uses, function, &dominators) {
+                        PromoteToStack.trace(empty, "copied or viewed where it may still be empty")
+                    } else if found.promotable {
                         empty.rename("array_literal_stack")
                         promoted.append((made: empty as SilInstruction, holders: found.holders))
                     }
@@ -189,27 +191,7 @@ public final class PromoteToStack: SilPass {
         var holders = Set<SilValue>()
         var only = Set<SilValue>()
         for entry in promoted {
-            let copied = entry.holders.contains(where: { h in
-                // One stored in another object is released as that object
-                // dies, counted; one an optional, a struct or a tuple holds
-                // is destroyed as it, and so is a slot one of those is in.
-                if h is CopyValueInst || PromoteToStack.isView(h) || h is EnumInst || h is AllocRefInst && !(h === entry.made) {
-                    return true
-                }
-
-                if h is StructInst || h is TupleInst || h is StructExtractInst || h is StructTakeInst || h is TupleExtractInst || h is StructElementAddrInst
-                    || h is TupleElementAddrInst {
-                    return true
-                }
-
-                if let load = h as? LoadInst {
-                    return load.kind == .Copy
-                }
-
-                return false
-            })
-
-            if !copied {
+            if !entry.holders.contains(where: { PromoteToStack.counts($0, entry.made) }) {
                 only.insert(entry.made)
                 holders.formUnion(entry.holders)
             }
@@ -268,13 +250,118 @@ public final class PromoteToStack: SilPass {
         }
     }
 
-    /// A slice of what it is made of: a reference to its buffer, counted apart from it.
+    /// Whether a value holding what 'made' made keeps it counted: a copy, a
+    /// view, an object it is stored in, which releases it as it dies; an
+    /// optional, a struct or a tuple holding it, destroyed as it, and a slot
+    /// one of those is in.
+    static fn counts(_ h: SilValue, _ made: SilInstruction) -> Bool {
+        if h is CopyValueInst || PromoteToStack.isView(h) || h is EnumInst || h is AllocRefInst && !(h === made) {
+            return true
+        }
+
+        if h is StructInst || h is TupleInst || h is StructExtractInst || h is StructTakeInst || h is TupleExtractInst || h is StructElementAddrInst || h is TupleElementAddrInst {
+            return true
+        }
+
+        if let load = h as? LoadInst {
+            return load.kind == .Copy
+        }
+
+        return false
+    }
+
+    /// Whether an empty array would be counted in the frame where it may
+    /// still be empty: copied or viewed (counts) at a point no append or
+    /// room given to its slot comes before on every path. An empty array of
+    /// the heap is no buffer at all, which a copy or a view retains and
+    /// releases for nothing; one of the frame is a header that each retains
+    /// and releases, and lets go of as it ends, which costs more than it
+    /// saves where the array mostly stays empty (#710).
+    ///
+    /// Asked only of one made an array again from a slice, joined or made a
+    /// string of: the uses followed since, typical of a buffer filled on a
+    /// path that is seldom taken (a parser's for an escaped scalar). One
+    /// counted otherwise, sliced and read in a loop, is mostly filled, and
+    /// stays in the frame as it was.
+    static fn countedWhileEmpty(_ empty: BuiltinInst, _ holders: Set<SilValue>, _ uses: Uses, _ function: SilFunction, _ dominators: inout Dictionary<SilBlock, Set<SilBlock>>?) -> Bool {
+        let readByTheRuntime = holders.contains(where: { h in
+            if let builtin = h as? BuiltinInst, builtin.name == "array_of_slice" {
+                return true
+            }
+
+            return uses.of(h).contains(where: { u in
+                guard let builtin = u as? BuiltinInst else {
+                    return false
+                }
+
+                return builtin.name == "string_join" || builtin.name == "string_from_utf8_unchecked"
+            })
+        })
+
+        if !readByTheRuntime {
+            return false
+        }
+
+        var counted: SilInstruction[>..] = []
+        for holder in holders {
+            if PromoteToStack.counts(holder, empty) {
+                guard let instruction = holder as? SilInstruction else {
+                    return true
+                }
+
+                counted.append(instruction)
+            }
+        }
+
+        if counted.isEmpty {
+            return false
+        }
+
+        var fills: SilInstruction[>..] = []
+        for user in uses.of(empty) {
+            guard let store = user as? StoreInst, let slot = store.address as? AllocStackInst, store.value === empty else {
+                continue
+            }
+
+            for use in uses.of(slot) {
+                if let fill = use as? BuiltinInst, !fill.operands.isEmpty, fill.operands[0] === slot,
+                    fill.name == "array_append" || fill.name == "array_reserve" || fill.name == "array_append_all" || fill.name == "array_append_repeating" {
+                    fills.append(fill)
+                }
+            }
+        }
+
+        if dominators == none {
+            dominators = SilVerifier.dominators(function)
+        }
+
+        let known = dominators!
+        return counted.contains(where: { c in
+            !fills.contains(where: { f in
+                guard let fillBlock = f.block, let block = c.block else {
+                    return false
+                }
+
+                if fillBlock === block {
+                    return SilEdit.indexOf(block.instructions, f) < SilEdit.indexOf(block.instructions, c)
+                }
+
+                return known[block]?.contains(fillBlock) ?? false
+            })
+        })
+    }
+
+    /// A slice of what it is made of: a reference to its buffer, counted
+    /// apart from it. So is a slice made an array again ('array_of_slice',
+    /// 'toArray()'), which is its buffer retained when the slice is the
+    /// whole of it, and a copy of its run otherwise.
     static fn isView(_ value: SilValue) -> Bool {
         guard let builtin = value as? BuiltinInst else {
             return false
         }
 
         return builtin.name == "slice_of" || builtin.name == "slice_of_borrowed" || builtin.name == "array_slice" || builtin.name == "slice_reinterpret"
+            || builtin.name == "array_of_slice"
     }
 
     /// The empty array stored over a slot's (a loop's array let go as the
@@ -410,7 +497,7 @@ public final class PromoteToStack: SilPass {
         if let store = user as? StoreInst {
             if let field = store.address as? RefElementAddrInst {
                 if let owner = field.reference.type as? ClassType {
-                    return owner.boxed != none ? "captured by reference (stored in a box)" : "stored in a field of \(owner.description)"
+                    return owner.boxed != none ? "captured by reference (stored in a box)" : "stored in a field of \(owner.description)\(PromoteToStack.notContainer(field))"
                 }
 
                 return "stored in a field of an object"
@@ -464,6 +551,42 @@ public final class PromoteToStack: SilPass {
         }
 
         return "used by \(user.opcode)"
+    }
+
+    /// Why a value stored in an object's field is not followed into the
+    /// object (container), for SABLE_PROMOTE_TRACE.
+    static fn notContainer(_ field: RefElementAddrInst) -> String {
+        var at = field.reference
+        var depth = 0
+        while depth < 16 && (at is CopyValueInst || at is UpcastInst || at is OwnedUpcastInst || at is UncheckedRefCastInst) {
+            depth += 1
+            at = (at as! SilInstruction).operands[0]
+        }
+
+        guard let made = at as? AllocRefInst else {
+            return ", an object not made here"
+        }
+
+        var level: ClassType? = made.classType
+        while let classType = level {
+            if classType.deinitFunction != none || classType.hasGenericDeinit {
+                return ", whose deinit could keep it"
+            }
+
+            level = classType.superclass
+        }
+
+        if made.classType.isCoroutineFrame {
+            return ", an async function's frame"
+        }
+
+        if PromoteToStack.container(field) == none {
+            return ", a field it does not own"
+        }
+
+        // The value stored is an object the allocation was stored in: a
+        // chain is followed one link deep.
+        return ", a second link of a chain"
     }
 
     /// What an address a value is stored through is made by.
@@ -1457,6 +1580,11 @@ public final class PromoteToStack: SilPass {
             case "trap_hook_set", "trap_hook_take" => return false
             // Task.catchingPanic's closure is run, and kept not.
             case "panic_catch" => return true
+            // arrays.c's sable_string_join: the parts and the separator are
+            // read, their bytes copied into a string made at its size.
+            case "string_join" => return true
+            // arrays.c's sable_string_from_utf8_unchecked: the bytes of the run copied into a new string.
+            case "string_from_utf8_unchecked" => return true
             case "string_count", "string_at", "string_slice", "string_contains", "string_index_of", "string_trimmed", "string_split", "string_concat", "string_concat_many",
                 "array_count", "array_get", "array_get_borrowed", "print_String" => return true
             default => {

@@ -6,7 +6,8 @@
 // The module is loaded with the loader a page imports (sable.mjs, beside
 // this file), its output is this process's, and the process exits with what
 // its `main` returns. The functions it imports from JavaScript are what the
-// `--imports` modules give, as a page would (`sable test --imports`): each
+// `--imports` modules give, as a page would (`sable run --imports`, `sable
+// test --imports`, a package's `tests/**/*.imports.mjs`): each
 // module's default export is what `load` takes as `imports`, an object of
 // modules of functions or a function given the program that returns one; a
 // later module's function stands over an earlier one's. A function that

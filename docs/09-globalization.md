@@ -82,6 +82,21 @@ astronomy that ICU computes and the library looks up. The two are 199 KB and
 12 KB of literals, read only by a program that writes a date in another
 calendar or by a skeleton.
 
+`tools/locale-tables.py --names <dir>` writes `LocaleNameTables.sb` from the
+same JSON: in each locale, the names of 109 languages (those the CLDR has
+modern or moderate data for, and those of the locales), 295 regions, 38
+scripts (the languages' and a few more) and the 152 currencies some region
+has now, the patterns that put a locale's name together, and each region's
+currency. A language's record has a line of names per kind, in the order of
+the kind's codes; a locale under it has only the names that differ. The
+script checks every name the library will find against the CLDR's. It is
+480 KB of source, read only by a program that asks for a name: one that
+formats a number and compares two strings by a locale carries none of
+them, and is 0.55 MB bigger once it asks for one (Windows, -O2). Held to
+Node's `Intl.DisplayNames` (ICU 78, CLDR 48) for 2,100 names of locales,
+regions and currencies in every locale, 7 differ, each where CLDR 49 changed
+the name.
+
 `tools/locale-tests.mjs` writes what Node's `Intl` — the same ICU, by another
 way than the tables — makes of 8,500 cases, to `tests/lib/Sable.Globalization/data/`,
 and the tests hold the library to it: 4,200 numbers (and read back), 2,000
@@ -122,13 +137,24 @@ as a space, which the tests allow for. The UCA's own conformance files
 - **`Collator`**: the UCA over the CLDR root and 36 tailorings (with
   Swedish, Danish, German phonebook, Spanish traditional, Czech, Hungarian,
   Thai, …): contractions near and far, expansions, script reordering,
-  backwards accents, strengths, case first, numeric, punctuation ignored;
+  backwards accents, strengths, case first, numeric, punctuation ignored,
+  kana types and widths ignored (.NET's `IgnoreKanaType` and `IgnoreWidth`:
+  katakana compared as hiragana, the <wide> and <narrow> forms as the
+  usual);
   `compare`, and sort keys that compare as it does. `Collator.pattern(_:)`
   is a `Pattern` that matches what the collator finds equal to its text,
   so String's searches (`firstRange(of:)`, `contains`, `hasPrefix`,
   `hasSuffix`, `split`, …) are .NET's `CompareInfo.IndexOf`, `IsPrefix`
   and `IsSuffix`; a match is whole grapheme clusters and never splits a
   contraction.
+- **Names**: `Locale.languageName`, `regionName`, `scriptName` and
+  `currencyName` name a code in a locale; `displayName(of:)` names a
+  locale, its language with its script and region in parentheses as the
+  CLDR puts them ("German (Switzerland)"), and `nativeName` and
+  `englishName` are it in the locale's own language and in English
+  (.NET's `CultureInfo.DisplayName`, `NativeName` and `EnglishName`,
+  `RegionInfo`'s names and `ISOCurrencySymbol`, which is
+  `Locale.currency`). The invariant locale's names are English.
 - **Case by language**: `uppercased(locale:)`, `lowercased(locale:)` and
   `titlecased(locale:)` on String apply SpecialCasing.txt's rules for
   Turkish and Azeri (dotted and dotless i) and Lithuanian (the dot kept
@@ -154,12 +180,16 @@ as a space, which the tests allow for. The UCA's own conformance files
 
 - Time zone names: a full or long time ends with the offset as the locale
   writes it ("GMT+1"), where ICU may write "CET".
-- Relative times and intervals; compact notation ("1.2K"); names of
-  currencies, languages and regions (.NET's `RegionInfo`,
-  `CultureInfo.DisplayName` and `NativeName`), and the readable symbols
-  and month names `NumberFormatInfo` and `DateTimeFormatInfo` expose:
-  each is a table of the CLDR's for every locale, not yet generated
-  (#601).
+- Relative times and intervals; compact notation ("1.2K"); the readable
+  symbols and month names `NumberFormatInfo` and `DateTimeFormatInfo`
+  expose, which the records have but no API gives (#601).
+- Names of languages, scripts and currencies beyond those generated
+  (CLDR has some 700 languages), of variants and 'u' keywords in a
+  locale's name, the plural forms of currencies' names ("3 Swiss francs"),
+  and the CLDR's dialect names ("British English"): a locale's name is
+  always the standard one, as .NET's and ICU's are by default. The
+  invariant locale's own name is the CLDR's "Unknown language", where
+  .NET says "Invariant Language (Invariant Country)".
 - Quarters and weeks (`Q`, `q`, `w`, `W`, `Y`) in patterns and skeletons.
 - Days before 1582 in the Julian calendar, as ICU counts them: the library's
   dates are the proleptic Gregorian's. The Chinese calendars' months outside
@@ -175,10 +205,6 @@ as a space, which the tests allow for. The UCA's own conformance files
 - Han order: ideographs sort in UTS #10's implicit order, not by radical, and
   there is no pinyin, stroke, JIS or Hanja tailoring, each a table larger
   than all the rest.
-- A collator's kana and width switches (.NET's `IgnoreKanaType` and
-  `IgnoreWidth`): hiragana and katakana, and full and half widths, differ
-  at the tertiary strength and are the same at the secondary, as the UCA
-  has them, with no way to tell one apart and not the other (#601).
 - Serbian in Latin letters, and every locale not in `Locale.available`.
 - Characters newer than Unicode 16, the version of Sable.Text's tables, sort
   as unassigned.

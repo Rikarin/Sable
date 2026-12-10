@@ -3,6 +3,7 @@
 
     python3 -I tools/locale-tables.py [--icu <prefix>] [--all]
     python3 -I tools/locale-tables.py --cldr <directory>
+    python3 -I tools/locale-tables.py --names <directory>
 
 The data is the Unicode CLDR's, read through the C API of an ICU that is
 already on the machine: an unmodified ICU4C with its data, as Homebrew's and
@@ -83,10 +84,29 @@ run. It holds, for LocaleTables.sb's locales (its localeTags):
 
 LunarCalendarTables.sb is tools/calendar-tables.mjs's.
 
+--names writes lib/Sable.Globalization/LocaleNameTables.sb alone, from the
+same JSON (cldr-core, cldr-localenames-full and cldr-numbers-full): for
+LocaleTables.sb's locales, the names of languages (those coverageLevels.json
+has as modern or moderate, and the locales'), regions (all English names,
+but the alternatives), scripts (the likely ones of those languages and
+NAMED_SCRIPTS; 'Hans.alone' is a script's name alone, the CLDR's
+'-alt-stand-alone') and currencies (those currencyData.json has some region
+use now, as tender). nameLanguages, nameRegions, nameScripts and
+nameCurrencies list the codes; a names<Tag> record, indexed as
+LocaleTables.sb's are by nameRecord, has for a locale whose chain (as
+CalendarData.sb's recordChain, without the root) is itself alone a line per
+kind, 'l', 'r', 's', 'c', of the names in the order of its codes ('' where
+it has none), and 'p', the locale name pattern and separator. A locale
+under another has only what differs from what its parent's give, a line
+'<kind>.<code>=name' each, and 'p' where it differs. regionCurrencies is
+each region's currency now: the first in currencyData.json's list without
+an end that is tender. Every name is checked after as Locale+Names.sb finds
+it.
+
 What is left out: Han orders other than the root's (pinyin, stroke, JIS,
 Hanja), whose tailorings are tens of thousands of characters; search
-collations; time zone names; the names of languages, regions and currencies;
-the calendars' quarters, weeks and relative and interval formats.
+collations; time zone names; the calendars' quarters, weeks and relative and
+interval formats.
 """
 
 import ctypes as C
@@ -463,8 +483,139 @@ def write_calendars(base):
     print(path, os.path.getsize(path), "fields", size)
 
 
+# ---- Names, from the CLDR's JSON -------------------------------------------
+
+# Scripts named beyond the likely ones of the languages named.
+NAMED_SCRIPTS = "Arab Brai Cyrl Deva Grek Hang Hani Hans Hant Hebr Hira Jpan Kana Kore Latn Thai Zxxx Zyyy Zzzz".split()
+# A script's name alone, where it is not the one it has in a locale's name:
+# "Simplified Han" against "Chinese (Simplified)".
+ALONE = ("Hans", "Hant")
+
+
+def write_names(base):
+    """LocaleNameTables.sb, from the CLDR's JSON at base (as write_calendars
+    reads it): the names of languages, regions, scripts and currencies in
+    LocaleTables.sb's locales, and each region's currency."""
+    lib = os.path.join(ROOT, "lib/Sable.Globalization")
+    tables = open(os.path.join(lib, "LocaleTables.sb"), encoding="utf-8").read()
+    tags = re.search(r'const localeTags = """\n([^"]*)"""', tables).group(1).split()
+    parents_text = open(os.path.join(lib, "ParentLocaleTables.sb"), encoding="utf-8").read()
+    parents = dict(re.findall(r"^    (\S+)=(\S+)$", re.search(r'const parentLocales = """\n(.*?)"""', parents_text, re.S).group(1), re.M))
+    known = set(tags)
+
+    def chain_of(tag):
+        # As recordChain in CalendarData.sb, without the root, which has
+        # no names.
+        chain, at = [], tag
+        while at != "und":
+            if at in known:
+                chain.append(at)
+            at = parents.get(at) or (at.rsplit("-", 1)[0] if "-" in at else "und")
+        return chain
+
+    core = os.path.join(base, "cldr-core")
+    coverage = read_json(core, "coverageLevels.json")["coverageLevels"]
+    likely = read_json(core, "supplemental", "likelySubtags.json")["supplemental"]["likelySubtags"]
+    names_of = lambda t, kind: read_json(base, "cldr-localenames-full", "main", t, f"{kind}.json")["main"][t]["localeDisplayNames"][kind]
+    # The languages the CLDR has modern or moderate data for, and those of
+    # the locales; the regions English names; the scripts those languages
+    # are written in; the currencies some region has now.
+    languages = sorted({k.split("-")[0] for k, v in coverage.items() if v in ("modern", "moderate")}
+                       | {t.split("-")[0] for t in tags} | {"nb", "nn", "no", "und"})
+    regions = sorted(k for k in names_of("en", "territories") if "-alt-" not in k)
+    scripts = sorted({likely[l].split("-")[1] for l in languages if l in likely} | set(NAMED_SCRIPTS))
+    scripts += [s + ".alone" for s in ALONE]
+    by_region = read_json(core, "supplemental", "currencyData.json")["supplemental"]["currencyData"]["region"]
+    region_currency = {}
+    for region, listed_currencies in sorted(by_region.items()):
+        for entry in listed_currencies:
+            (code, about), = entry.items()
+            if "_to" not in about and about.get("_tender") != "false":
+                region_currency[region] = code
+                break
+    currencies = sorted(set(region_currency.values()))
+    kinds = {"l": ("languages", languages), "r": ("territories", regions), "s": ("scripts", scripts), "c": (None, currencies)}
+
+    def cldr(tag):
+        values = {}
+        for letter, (kind, codes) in kinds.items():
+            if kind is None:
+                found = read_json(base, "cldr-numbers-full", "main", tag, "currencies.json")["main"][tag]["numbers"]["currencies"]
+                found = {c: v["displayName"] for c, v in found.items() if "displayName" in v and v["displayName"] != c}
+            else:
+                found = names_of(tag, kind)
+            for code in codes:
+                key = code.replace(".alone", "-alt-stand-alone")
+                values[(letter, code)] = found.get(key, "")
+        pattern = read_json(base, "cldr-localenames-full", "main", tag, "localeDisplayNames.json")["main"][tag]["localeDisplayNames"]["localeDisplayPattern"]
+        values[("p", "")] = "|".join([pattern["localePattern"], pattern["localeSeparator"]])
+        return values
+
+    wanted = {t: cldr(t) for t in tags}
+    emitted = {}
+
+    def runtime(tag, key):
+        """What the library finds: localeName in Locale+Names.sb."""
+        letter, code = key
+        for t in chain_of(tag):
+            lines = emitted[t]
+            if f"{letter}.{code}" in lines:
+                return lines[f"{letter}.{code}"]
+            if letter in lines:
+                return lines[letter][kinds[letter][1].index(code)] if letter != "p" else lines[letter]
+        return None
+
+    for t in sorted(tags, key=lambda t: len(chain_of(t))):
+        lines = {}
+        if len(chain_of(t)) == 1:
+            for letter, (_, codes) in kinds.items():
+                lines[letter] = [wanted[t][(letter, c)] for c in codes]
+            lines["p"] = wanted[t][("p", "")]
+        else:
+            emitted[t] = lines
+            for key, value in wanted[t].items():
+                if runtime(t, key) != value:
+                    lines[f"{key[0]}.{key[1]}" if key[0] != "p" else "p"] = value
+        emitted[t] = lines
+    for t in tags:
+        for key, value in wanted[t].items():
+            assert runtime(t, key) == value, (t, key, runtime(t, key), value)
+
+    version = read_json(core, "package.json")["version"]
+    notice = open(os.path.join(base, "LICENSE"), encoding="utf-8").read()
+    out = [f"module Sable.Globalization\n\n// Generated by tools/locale-tables.py --names from CLDR {version}'s JSON; do\n"
+           "// not edit. The script says how these tables are laid out, and how to\n"
+           "// regenerate them. The data is under the Unicode License, whose notice goes\n// with it:\n//\n"
+           + "".join(("// " + l).rstrip() + "\n" for l in notice.strip().split("\n")) + "\n"]
+    for letter, name, what in (("l", "nameLanguages", "languages"), ("r", "nameRegions", "regions"),
+                               ("s", "nameScripts", "scripts"), ("c", "nameCurrencies", "currencies")):
+        codes = kinds[letter][1]
+        out.append(f"// The {what} named, in the order of a record's line '{letter}'.\n")
+        out.append(block(name, [" ".join(codes[i:i + 16]) for i in range(0, len(codes), 16)]) + "\n")
+    out.append("// Each region's currency now.\n")
+    out.append(block("regionCurrencies", [f"{r}={c}" for r, c in region_currency.items()]) + "\n")
+    var = lambda tag: "names" + "".join(p.capitalize() for p in tag.split("-"))
+    out.append("/// The names' record of the locale record at a place; none for the root.\n"
+               "fn nameRecord(at index: Int) -> String? {\n")
+    out.append(matched([(i, var(t)) for i, t in enumerate(tags)], "index", "none"))
+    for t in tags:
+        rendered = []
+        for key, value in emitted[t].items():
+            items = value if isinstance(value, list) else [value]
+            assert not any("|" in v or "\n" in v for v in items) or key == "p", (t, key, value)
+            rendered.append(f"{key}=" + "|".join(items))
+        out.append(block(var(t), rendered or [""]) + "\n")
+    path = os.path.join(lib, "LocaleNameTables.sb")
+    open(path, "w", encoding="utf-8", newline="\n").write("".join(out).rstrip() + "\n")
+    print(path, os.path.getsize(path), len(languages), len(regions), len(scripts), len(currencies))
+
+
 if "--cldr" in sys.argv:
     write_calendars(sys.argv[sys.argv.index("--cldr") + 1])
+    sys.exit(0)
+
+if "--names" in sys.argv:
+    write_names(sys.argv[sys.argv.index("--names") + 1])
     sys.exit(0)
 
 

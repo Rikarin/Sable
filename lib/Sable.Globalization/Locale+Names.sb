@@ -1,0 +1,251 @@
+module Sable.Globalization
+
+import Sable.Text
+
+// The names of languages, regions, scripts and currencies in a locale: the
+// records of LocaleNameTables.sb, which tools/locale-tables.py --names
+// generates and describes. A record of a language has a line of names for
+// each kind, in the order of the kind's codes; a record of a locale under it
+// has only the names that differ, by code. The tables are reached from here
+// alone, so a program that asks for no name has none of them.
+
+extension Locale {
+    /// The name of a language in this locale, by its ISO 639 code: "German"
+    /// for "de" in English, "Deutsch" in German. None for a language the
+    /// CLDR has little data for, or one this locale has no name for. As
+    /// .NET's `CultureInfo.DisplayName` of a language, Swift's
+    /// `localizedString(forLanguageCode:)`.
+    ///
+    /// ```sable
+    /// let english = Locale.of("en")!
+    /// assert(english.languageName("de")! == "German")
+    /// assert(Locale.of("de")!.languageName("FR")! == "Französisch")
+    /// assert(english.languageName("tlh") == none)
+    /// ```
+    public fn languageName(_ code: String) -> String? {
+        return localeName(data, "l", nameLanguages, code.lowercased())
+    }
+
+    /// The name of a region in this locale, by its ISO 3166 code or its
+    /// UN M49 number: "Switzerland" for "CH" in English, "Lateinamerika"
+    /// for "419" in German. As .NET's `RegionInfo.DisplayName`.
+    ///
+    /// ```sable
+    /// assert(Locale.of("en")!.regionName("ch")! == "Switzerland")
+    /// assert(Locale.of("de")!.regionName("419")! == "Lateinamerika")
+    /// assert(Locale.of("en")!.regionName("XY") == none)
+    /// ```
+    public fn regionName(_ code: String) -> String? {
+        return localeName(data, "r", nameRegions, code.uppercased())
+    }
+
+    /// The name of a script in this locale, by its ISO 15924 code:
+    /// "Cyrillic" for "Cyrl" in English. A script of the languages named
+    /// and a few others: Latin, Greek, Han, the kana, Braille.
+    ///
+    /// ```sable
+    /// assert(Locale.of("en")!.scriptName("cyrl")! == "Cyrillic")
+    /// assert(Locale.of("en")!.scriptName("Hans")! == "Simplified Han")
+    /// ```
+    public fn scriptName(_ code: String) -> String? {
+        let named = code.lowercased().titlecased()
+        return localeName(data, "s", nameScripts, "\(named).alone") ?? localeName(data, "s", nameScripts, named)
+    }
+
+    /// The name of a currency in this locale, by its ISO 4217 code: "Swiss
+    /// Franc" for "CHF" in English. A currency some region has now. As
+    /// .NET's `RegionInfo.CurrencyEnglishName` and `CurrencyNativeName`
+    /// are the region's currency's name in English and in its locale.
+    ///
+    /// ```sable
+    /// assert(Locale.of("en")!.currencyName("CHF")! == "Swiss Franc")
+    /// assert(Locale.of("de")!.currencyName("chf")! == "Schweizer Franken")
+    /// ```
+    public fn currencyName(_ code: String) -> String? {
+        return localeName(data, "c", nameCurrencies, code.uppercased())
+    }
+
+    /// The name of a locale in this one: its language's, then its script's
+    /// and region's in parentheses, as the CLDR puts them together. A part
+    /// this locale has no name for is its code. Variants and the 'u'
+    /// extension are left out. As .NET's `CultureInfo.DisplayName` in this
+    /// locale, ICU's `uloc_getDisplayName`.
+    ///
+    /// ```sable
+    /// let english = Locale.of("en")!
+    /// assert(english.displayName(of: Locale.of("de-CH")!) == "German (Switzerland)")
+    /// assert(english.displayName(of: Locale.of("zh-Hant-TW")!) == "Chinese (Traditional, Taiwan)")
+    /// assert(Locale.of("fr")!.displayName(of: Locale.of("pt-BR")!) == "portugais (Brésil)")
+    /// ```
+    public fn displayName(of locale: Locale) -> String {
+        let language = languageName(locale.language) ?? locale.language
+        var parts: String[>..] = []
+        if let code = locale.script {
+            parts.append(localeName(data, "s", nameScripts, code) ?? code)
+        }
+
+        if let code = locale.region {
+            parts.append(regionName(code) ?? code)
+        }
+
+        if parts.isEmpty {
+            return language
+        }
+
+        let patterns = localeName(data, "p", "", "")?.split('|') ?? []
+        let separator = patterns.count > 1 ? patterns[1] : "{0}, {1}"
+        var qualifiers = parts[0]
+        var i = 1
+        while i < parts.count {
+            qualifiers = filled(separator, qualifiers, parts[i])
+            i += 1
+        }
+
+        return filled(patterns.count > 0 ? patterns[0] : "{0} ({1})", language, qualifiers)
+    }
+
+    /// The locale's name in its own language: .NET's
+    /// `CultureInfo.NativeName`.
+    ///
+    /// ```sable
+    /// assert(Locale.of("de-CH")!.nativeName == "Deutsch (Schweiz)")
+    /// assert(Locale.of("ja")!.nativeName == "日本語")
+    /// ```
+    public var nativeName: String => displayName(of: self)
+
+    /// The locale's name in English: .NET's `CultureInfo.EnglishName`. The
+    /// invariant locale's names are the English ones, so it is
+    /// `Locale.invariant.displayName(of:)`.
+    ///
+    /// ```sable
+    /// assert(Locale.of("sv-FI")!.englishName == "Swedish (Finland)")
+    /// ```
+    public var englishName: String => Locale.invariant.displayName(of: self)
+
+    /// The ISO 4217 code of the currency of the locale's region now, or
+    /// of its language's likely region where it names none: "CHF" for
+    /// "de-CH", "EUR" for "de". None where the region has none. .NET's
+    /// `RegionInfo.ISOCurrencySymbol`.
+    ///
+    /// ```sable
+    /// assert(Locale.of("de-CH")!.currency! == "CHF")
+    /// assert(Locale.of("ja")!.currency! == "JPY")
+    /// assert(Locale.of("en-AQ")!.currency == none)
+    /// ```
+    public var currency: String? {
+        get {
+            guard let place = self.region ?? likelyRegion(data) else {
+                return none
+            }
+
+            return listed(regionCurrencies, place)
+        }
+    }
+}
+
+/// The name a locale's data has for the code of a kind ('l', 'r', 's',
+/// 'c'), or its locale name patterns ('p'): the first of its records' and
+/// its ancestors' that has one. The invariant locale's are English.
+fn localeName(_ data: LocaleData, _ kind: String, _ codes: String, _ code: String) -> String? {
+    var index = 0
+    if kind != "p" {
+        guard let found = codeIndex(codes, code) else {
+            return none
+        }
+
+        index = found
+    }
+
+    for at in recordChain(data.tag == "und" ? "en" : data.tag) {
+        guard let record = nameRecord(at: at) else {
+            return none
+        }
+
+        if kind != "p" {
+            if let own = listed(record, "\(kind).\(code)") {
+                return own.isEmpty ? none : own
+            }
+        }
+
+        if let name = listedItem(record, kind, kind == "p" ? -1 : index) {
+            return name.isEmpty ? none : name
+        }
+    }
+
+    return none
+}
+
+/// The place of a code among the codes, written apart by white space.
+fn codeIndex(_ codes: String, _ code: String) -> Int? {
+    let bytes = codes.utf8
+    let end = bytes.count
+    var at = 0
+    var index = 0
+    while at < end {
+        while at < end && (bytes[at] == 0x20 || bytes[at] == 0x0A) {
+            at += 1
+        }
+
+        var stop = at
+        while stop < end && bytes[stop] != 0x20 && bytes[stop] != 0x0A {
+            stop += 1
+        }
+
+        if stop > at && codes.hasUtf8(from: at, to: stop, equalTo: code) {
+            return index
+        }
+
+        index += 1
+        at = stop
+    }
+
+    return none
+}
+
+/// The item at a place of the line a table of 'key=value' lines has for the
+/// key, its items apart by '|'; the whole value for the place -1. None where
+/// there is no such line, or no item there. Nothing is made but the item.
+fn listedItem(_ table: String, _ key: String, _ index: Int) -> String? {
+    let bytes = table.utf8
+    let end = bytes.count
+    let length = key.utf8Count
+    var start = 0
+    while start < end {
+        var stop = start
+        while stop < end && bytes[stop] != 0x0A {
+            stop += 1
+        }
+
+        let equals = start + length
+        if equals < stop && bytes[equals] == 0x3D && table.hasUtf8(from: start, to: equals, equalTo: key) {
+            var from = equals + 1
+            var to = stop
+            if index >= 0 {
+                var skipped = 0
+                while skipped < index {
+                    while from < stop && bytes[from] != 0x7C {
+                        from += 1
+                    }
+
+                    if from == stop {
+                        return none
+                    }
+
+                    from += 1
+                    skipped += 1
+                }
+
+                to = from
+                while to < stop && bytes[to] != 0x7C {
+                    to += 1
+                }
+            }
+
+            return table[String.Index(utf8Offset: from)..<String.Index(utf8Offset: to)].toString()
+        }
+
+        start = stop + 1
+    }
+
+    return none
+}

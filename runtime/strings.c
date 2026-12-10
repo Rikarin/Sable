@@ -1282,12 +1282,33 @@ SableString *sable_string_from_uint_in(void *memory, uint64_t value) {
     return frame_magnitude(memory, value, false);
 }
 
-SableString *sable_string_from_f64_in(void *memory, double value) {
-    char text[FLOAT_TEXT];
-    int length = format_f64(value, text);
+static int format_bf16(float value, char *text);
+
+static SableString *frame_text(void *memory, const char *text, int length) {
     SableString *string = frame_header(memory, length);
     memcpy(string->bytes, text, (size_t)length);
     return string;
+}
+
+SableString *sable_string_from_f64_in(void *memory, double value) {
+    char text[FLOAT_TEXT];
+    return frame_text(memory, text, format_f64(value, text));
+}
+
+// A narrower float, as the float it widens to exactly.
+SableString *sable_string_from_f32_in(void *memory, float value) {
+    char text[FLOAT_TEXT];
+    return frame_text(memory, text, format_f32(value, text));
+}
+
+SableString *sable_string_from_f16_in(void *memory, float value) {
+    char text[FLOAT_TEXT];
+    return frame_text(memory, text, format_f16(value, text));
+}
+
+SableString *sable_string_from_bf16_in(void *memory, float value) {
+    char text[FLOAT_TEXT];
+    return frame_text(memory, text, format_bf16(value, text));
 }
 
 SableString *sable_string_from_bool(bool value) {

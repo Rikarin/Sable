@@ -514,8 +514,19 @@ extension FunctionLowering {
                     return
                 }
 
-                piece = BoundInterpolationHole(content.node, core.string, interpolated.parts[hole], interpolated.formats[hole])
+                let part = interpolated.parts[hole]
+                let format = interpolated.formats[hole]
                 hole += 1
+                if let written = writeFormatted(call, part, format) {
+                    statement(BoundExpressionStatement(call.syntax, written))
+                    if current == none {
+                        return
+                    }
+
+                    continue
+                }
+
+                piece = BoundInterpolationHole(content.node, core.string, part, format)
             }
 
             let pieceCall = BoundCall(call.syntax, call.receiver, call.function, [piece], type: call.type)
@@ -525,6 +536,56 @@ extension FunctionLowering {
                 return
             }
         }
+    }
+
+    /// A hole of 'writer.write("…\(x:spec)…")' as the writer writes a value:
+    /// 'writer.write(x, spec: spec)', TextWriter's, which a writer that
+    /// keeps a buffer (TextBuilder) has the value write itself straight
+    /// into, with no string of it made. For a Formattable value, as the hole
+    /// would format it; none for a string with no spec, which is written as
+    /// it is, for a value of a generic type not known here, and where
+    /// Sable.Core has no such 'write'.
+    fn writeFormatted(_ call: BoundCall, _ given: BoundExpression, _ format: BoundFormatSpec?) -> BoundCall? {
+        let part = asTypeValue(given)
+        let type = sub(part.type)
+        guard let formattable = core.formattable, Conversions.satisfies(type, formattable), !isOpaqueHere(type), let receiver = call.receiver, !isOpaqueHere(sub(receiver.type)) else {
+            return none
+        }
+
+        if format == none && type.equals(core.string) {
+            return none
+        }
+
+        guard let writer = core.unit.type(named: "TextWriter"), writer.typeKind == .Protocol else {
+            return none
+        }
+
+        var write: FunctionSymbol? = none
+        for member in writer.members(named: "write") {
+            if let function = member as? FunctionSymbol, function.typeParameters.count == 1, function.parameters.count == 2, (function.parameters[1].label ?? function.parameters[1].name) == "spec" {
+                write = function
+                break
+            }
+        }
+
+        guard let writeValue = write else {
+            return none
+        }
+
+        var spec: BoundExpression
+        if let given = format {
+            spec = given.value
+        } else {
+            guard let plain = FormatSpecifier().bind(core, part.syntax) else {
+                return none
+            }
+
+            spec = plain
+        }
+
+        let written = BoundCall(call.syntax, call.receiver, writeValue, [part, spec], type: call.type)
+        written.substitution = TypeSubstitution([writeValue.typeParameters[0]: type])
+        return written
     }
 
     /// The text of an interpolation's run of characters ('text.TextToken.Value as string ?? ""').
@@ -676,13 +737,20 @@ extension FunctionLowering {
         return isMetatype ? BoundConversion(part.syntax, core.type, part, .Identity) : part
     }
 
-    /// 'Formattable' and its 'format', when Sable.Core has them.
+    /// 'Formattable' and its 'format(_:)', which makes a string — not
+    /// 'format(_:into:)' — when Sable.Core has them.
     fn formatRequirement() -> (formattable: NamedTypeSymbol, write: FunctionSymbol)? {
-        guard let formattable = core.formattable, let format = FunctionLowering.firstFunction(formattable, "format") else {
+        guard let formattable = core.formattable else {
             return none
         }
 
-        return (formattable: formattable, write: format)
+        for member in formattable.members(named: "format") {
+            if let format = member as? FunctionSymbol, format.parameters.count == 1 {
+                return (formattable: formattable, write: format)
+            }
+        }
+
+        return none
     }
 
     /// The bound value of '?''s spec, for a debug describer to write a

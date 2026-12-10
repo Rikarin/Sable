@@ -148,68 +148,17 @@ public class TextBuilder: TextWriter, Resettable {
     }
 
     fn appendDigits(_ value: Int) {
-        var rest = value
         let before = tail.count
-        if rest < 0 {
+        if value < 0 {
             tail.append(byte: 0x2D)
-            rest = -rest
         }
 
-        // Eight digits are a word: those before the last eight, the last of
-        // which is the first that may be fewer, and then eight at a time.
-        let least = 100_000_000
-        if rest >= least {
-            let high = rest / least
-            if high >= least {
-                appendDigits(below: high / least, zeros: false)
-                appendDigits(below: high % least, zeros: true)
-            } else {
-                appendDigits(below: high, zeros: false)
-            }
-
-            appendDigits(below: rest % least, zeros: true)
-        } else {
-            appendDigits(below: rest, zeros: false)
-        }
-
+        tail.append(decimal: U64(value < 0 ? -value : value))
         scalars += tail.count - before
         bytes += tail.count - before
         if tail.count >= 65536 {
             flush()
         }
-    }
-
-    // A number below a hundred million, all eight of its digits or only
-    // those there are.
-    @inline(always)
-    fn appendDigits(below value: Int, zeros: Bool) {
-        var rest = U32(value)
-        var word: U64 = 0
-        var digits = 0
-        // Two digits a step, the lower first, each in front of those after
-        // it: half as many divisions one after the other.
-        while rest >= 10 {
-            let next = rest / 100
-            let pair = rest - next * 100
-            let tens = pair / 10
-            word = word << 16 | U64(0x30 + pair - tens * 10) << 8 | U64(0x30 + tens)
-            digits += 2
-            rest = next
-        }
-
-        if rest != 0 || digits == 0 {
-            word = word << 8 | U64(0x30 + rest)
-            digits += 1
-        }
-
-        if zeros {
-            while digits < 8 {
-                word = word << 8 | 0x30
-                digits += 1
-            }
-        }
-
-        tail.append(word: word, length: digits)
     }
 
     /// The characters added at the end, in order.
@@ -220,9 +169,10 @@ public class TextBuilder: TextWriter, Resettable {
     }
 
     /// The value written as its format spec says: what `"\(value:spec)"`
-    /// would make, put straight in.
+    /// would make, put straight in. `write(_:spec:)`, as TextBuilder
+    /// appends.
     public fn append<T: Formattable>(_ value: T, spec: FormatSpec) {
-        append(value.format(spec))
+        write(value, spec: spec)
     }
 
     /// The value written as an interpolation would write it.
@@ -257,6 +207,38 @@ public class TextBuilder: TextWriter, Resettable {
     /// The text added at the end: `append`, as a TextWriter writes.
     public fn write(_ text: String) {
         append(text)
+    }
+
+    /// The value, as the spec asks, written straight into the buffer at
+    /// the end (`Formattable.format(_:into:)`): a number, a Bool or a
+    /// character makes no string on the way, so an interpolation written
+    /// into a builder with room, `builder.write("\(n) of \(x:.2f)")`,
+    /// allocates nothing.
+    ///
+    /// ```sable
+    /// let builder = TextBuilder(capacity: 64)
+    /// builder.write(255, spec: try! FormatSpec.parse("#06x"))
+    /// builder.write(" and \(2.5:>6.2f)")
+    /// assert(builder.build() == "0x00ff and   2.50")
+    /// ```
+    public fn write<T: Formattable>(_ value: T, spec: FormatSpec) {
+        let before = tail.count
+        value.format(spec, into: &tail)
+        let written = tail.count - before
+        bytes += written
+        // Its scalars: the bytes that start one.
+        var i = before
+        while i < tail.count {
+            if (tail.byte(at: i) & 0xC0) != 0x80 {
+                scalars += 1
+            }
+
+            i += 1
+        }
+
+        if tail.count >= 65536 {
+            flush()
+        }
     }
 
     // ---- Reading -----------------------------------------------------------

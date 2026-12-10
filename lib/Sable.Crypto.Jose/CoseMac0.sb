@@ -1,0 +1,88 @@
+module Sable.Crypto.Jose
+
+import Sable.Crypto
+import Sable.Serialize
+
+/// A COSE_Mac0 (RFC 9052 §6.2): a payload authenticated by an HMAC under
+/// a secret key both sides have, in CBOR. It is read tagged (17) or not,
+/// and written tagged; `verify` checks its tag.
+///
+/// ```sable
+/// let key = CoseKey(.Symmetric(SymmetricKey.random(byteCount: 32)))
+/// let made = try! CoseMac0.authenticate([1, 2, 3], with: key, algorithm: .Hmac256)
+/// try! CoseMac0.parse(made.bytes).verify(with: key, algorithms: [.Hmac256])
+/// ```
+public struct CoseMac0 {
+    /// The header the tag covers.
+    public let protectedHeader: CoseHeader
+
+    /// The header it does not.
+    public let unprotectedHeader: CoseHeader
+
+    /// What is authenticated; none if it is detached.
+    public let payload: U8[>..]?
+
+    /// The authentication tag.
+    public let tag: U8[>..]
+
+    let message: CoseMessage
+
+    /// The COSE_Mac0 of the CBOR.
+    public static fn parse(_ bytes: U8[>..]) throws(JoseError) -> CoseMac0 {
+        let message = try CoseMessage(bytes, tag: 17, count: 4, "a COSE_Mac0")
+        guard case .Bytes(let tag) = message.rest[1] else {
+            throw .Malformed(reason: "the tag of a COSE_Mac0 is not bytes")
+        }
+
+        return CoseMac0(protectedHeader: message.protectedHeader, unprotectedHeader: message.unprotectedHeader, payload: try CoseMessage.optionalBytes(message.rest[0], "the payload of a COSE_Mac0"), tag: tag, message: message)
+    }
+
+    /// The payload authenticated with the key by the algorithm, which goes
+    /// in the protected header, the rest of which is given; with external
+    /// data authenticated too if given, and the payload left out if it is
+    /// to be detached.
+    public static fn authenticate(_ payload: U8[:], with key: CoseKey, algorithm: CoseAlgorithm, protectedHeader: CoseHeader = CoseHeader(), unprotectedHeader: CoseHeader = CoseHeader(), externalData: U8[:] = [], detached: Bool = false) throws(JoseError) -> CoseMac0 {
+        if !algorithm.isMac {
+            throw .Unsupported(reason: "COSE algorithm \(algorithm.identifier) does not authenticate")
+        }
+
+        try CoseMessage.check(key, algorithm)
+        let secret = try CoseMessage.secret(key, algorithm)
+        var header = protectedHeader
+        header[1] = .integer(algorithm.identifier)
+        let tag = algorithm.mac(CoseMessage.structure("MAC0", header.encoded, externalData, [payload.toArray()]), key: secret)
+        return try parse(CoseMessage.write(tag: 17, header.encoded, unprotectedHeader, [detached ? .Null : .Bytes(value: payload.toArray()), .Bytes(value: tag)]))
+    }
+
+    /// The message's CBOR, tagged.
+    public var bytes: U8[>..] => CoseMessage.write(tag: 17, message.encodedProtected, unprotectedHeader, [payload.map({ CborValue.Bytes(value: $0) }) ?? .Null, .Bytes(value: tag)])
+
+    /// Checks the tag with the key, by an algorithm of those allowed, with
+    /// the external data and the payload if it is detached. Throws why it
+    /// is not the key's.
+    public fn verify(with key: CoseKey, algorithms: CoseAlgorithm[:], externalData: U8[:] = [], detachedPayload: U8[>..]? = none) throws(JoseError) {
+        let algorithm = try message.algorithm("a COSE_Mac0")
+        if !algorithms.contains(algorithm) {
+            throw .AlgorithmNotAllowed(algorithm: "\(algorithm.identifier)")
+        }
+
+        if !algorithm.isMac {
+            throw .Unsupported(reason: "COSE algorithm \(algorithm.identifier) does not authenticate")
+        }
+
+        try CoseMessage.check(key, algorithm)
+        let secret = try CoseMessage.secret(key, algorithm)
+        guard let authenticated = payload ?? detachedPayload else {
+            throw .Malformed(reason: "a COSE_Mac0 whose payload is detached, and not given")
+        }
+
+        if payload != none && detachedPayload != none {
+            throw .Malformed(reason: "a COSE_Mac0 whose payload is given though it is not detached")
+        }
+
+        let own = algorithm.mac(CoseMessage.structure("MAC0", message.signedProtected, externalData, [authenticated]), key: secret)
+        if !constantTimeEquals(own, tag) {
+            throw .InvalidSignature
+        }
+    }
+}

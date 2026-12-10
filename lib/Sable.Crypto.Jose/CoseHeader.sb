@@ -1,0 +1,160 @@
+module Sable.Crypto.Jose
+
+import Sable.Serialize
+
+/// A COSE header (RFC 9052 §3): a CBOR map of labels, numbers or text,
+/// in the order they were written or set. The common ones (§3.1) have
+/// names of their own; any other is read and set by its label.
+///
+/// ```sable
+/// var header = CoseHeader(algorithm: .Es256, keyId: [0x31, 0x31])
+/// header[3] = CborValue.Text(value: "application/cbor")
+/// assert(header.algorithm == .Es256 && header.keyId! == [0x31, 0x31])
+/// assert(header.contentType == "application/cbor")
+/// assert(header.entries.count == 3)
+/// ```
+public struct CoseHeader {
+    /// The entries, in order.
+    public var entries: CborEntry[>..]
+
+    /// A header of what is given, in that order: 'alg' (1), 'kid' (4), 'IV'
+    /// (5).
+    public init(algorithm: CoseAlgorithm? = none, keyId: U8[>..]? = none, iv: U8[>..]? = none) {
+        entries = []
+        self[1] = algorithm.map({ CborValue.integer($0.identifier) })
+        self[4] = keyId.map({ CborValue.Bytes(value: $0) })
+        self[5] = iv.map({ CborValue.Bytes(value: $0) })
+    }
+
+    /// A header of the entries, in that order.
+    public init(entries: CborEntry[>..]) {
+        self.entries = entries
+    }
+
+    /// The value of the label; none when there is none, and setting none
+    /// takes it out. A new label goes last.
+    public subscript(label: Int) -> CborValue? {
+        get {
+            for entry in entries {
+                if entry.key.int == label {
+                    return entry.value
+                }
+            }
+
+            return none
+        }
+        set {
+            var kept: CborEntry[>..] = []
+            var isSet = false
+            for entry in entries {
+                if entry.key.int != label {
+                    kept.append(entry)
+                } else if let value = newValue {
+                    if !isSet {
+                        kept.append(CborEntry(key: .integer(label), value: value))
+                        isSet = true
+                    }
+                }
+            }
+
+            if !isSet {
+                if let value = newValue {
+                    kept.append(CborEntry(key: .integer(label), value: value))
+                }
+            }
+
+            entries = kept
+        }
+    }
+
+    /// 'alg' (1), if it is a number the library has.
+    public var algorithm: CoseAlgorithm? {
+        get {
+            if let value = self[1], let number = value.int {
+                return CoseAlgorithm.numbered(number)
+            }
+
+            return none
+        }
+    }
+
+    /// 'kid' (4).
+    public var keyId: U8[>..]? => bytes(4)
+
+    /// 'IV' (5).
+    public var iv: U8[>..]? => bytes(5)
+
+    /// 'content type' (3), if it is text.
+    public var contentType: String? {
+        get {
+            if case .Text(let text) = self[3] ?? CborValue.Null {
+                return text
+            }
+
+            return none
+        }
+    }
+
+    fn bytes(_ label: Int) -> U8[>..]? {
+        if case .Bytes(let bytes) = self[label] ?? CborValue.Null {
+            return bytes
+        }
+
+        return none
+    }
+
+    /// The header as a CBOR map.
+    var value: CborValue => .Map(entries: entries)
+
+    /// The header read from a map; what is not a map is an error.
+    init(reading value: CborValue, _ what: String) throws(JoseError) {
+        guard case .Map(let entries) = value else {
+            throw .Malformed(reason: "\(what) is not a CBOR map")
+        }
+
+        for entry in entries {
+            match entry.key {
+                case .Unsigned(_) | .Negative(_) | .Text(_) => { }
+                default                                     => throw .Malformed(reason: "\(what) has a label that is neither a number nor text")
+            }
+        }
+
+        self.entries = entries
+    }
+
+    /// The protected header of its bytes: empty, or a map.
+    static fn protected(_ bytes: U8[>..], _ what: String) throws(JoseError) -> CoseHeader {
+        if bytes.isEmpty {
+            return CoseHeader()
+        }
+
+        guard let value = try? CborValue.parse(bytes, conformance: .Strict) else {
+            throw .Malformed(reason: "the protected header of \(what) is not CBOR")
+        }
+
+        return try CoseHeader(reading: value, "the protected header of \(what)")
+    }
+
+    /// The header's bytes as a protected one is written: none if empty.
+    var encoded: U8[>..] => entries.isEmpty ? [] : try! value.bytes()
+
+    /// Throws unless the protected and unprotected headers share no label,
+    /// and every label the protected says is critical (2) is understood.
+    static fn check(_ protectedHeader: CoseHeader, _ unprotectedHeader: CoseHeader, _ what: String) throws(JoseError) {
+        for entry in unprotectedHeader.entries {
+            for other in protectedHeader.entries {
+                if entry.key == other.key {
+                    throw .Malformed(reason: "\(what) has label \(entry.key.diagnostic()) in both its headers")
+                }
+            }
+        }
+
+        if unprotectedHeader[2] != none {
+            throw .Malformed(reason: "'crit' is in the unprotected header of \(what)")
+        }
+
+        if let critical = protectedHeader[2] {
+            throw .Unsupported(reason: "a critical header label the library does not understand: \(critical.diagnostic())")
+        }
+    }
+}

@@ -1,0 +1,150 @@
+module Sable.Crypto.Jose
+
+import Sable.Crypto
+
+/// A COSE algorithm (RFC 9053, RFC 8812's RSA ones): how a COSE_Sign1 is
+/// signed, a COSE_Mac0 authenticated or a COSE_Encrypt0 encrypted; each
+/// has the number IANA gives it.
+///
+/// ```sable
+/// assert(CoseAlgorithm.Es256.identifier == -7)
+/// assert(CoseAlgorithm.numbered(-257) == .Rs256)
+/// assert(CoseAlgorithm.numbered(-999) == none)
+/// ```
+@derive(Equatable, Hashable, Debug, CaseIterable)
+public enum CoseAlgorithm: Sendable {
+    /// ECDSA of P-256 and SHA-256.
+    Es256
+
+    /// ECDSA of P-384 and SHA-384.
+    Es384
+
+    /// ECDSA of P-521 and SHA-512.
+    Es512
+
+    /// Ed25519.
+    EdDsa
+    Ps256
+    Ps384
+    Ps512
+
+    /// RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8812), which WebAuthn uses.
+    Rs256
+    Rs384
+    Rs512
+
+    /// HMAC with SHA-256, its first 8 bytes.
+    Hmac256Truncated64
+    Hmac256
+    Hmac384
+    Hmac512
+    A128Gcm
+    A192Gcm
+    A256Gcm
+
+    /// AES-CCM of a nonce of 13 bytes, a tag of 8, a key of 16.
+    AesCcm16_64_128
+    AesCcm16_64_256
+    AesCcm64_64_128
+    AesCcm64_64_256
+    AesCcm16_128_128
+    AesCcm16_128_256
+    AesCcm64_128_128
+    AesCcm64_128_256
+    ChaCha20Poly1305
+
+    /// Its number in a header.
+    public var identifier: Int => match self {
+        case .Es256              => -7
+        case .Es384              => -35
+        case .Es512              => -36
+        case .EdDsa              => -8
+        case .Ps256              => -37
+        case .Ps384              => -38
+        case .Ps512              => -39
+        case .Rs256              => -257
+        case .Rs384              => -258
+        case .Rs512              => -259
+        case .Hmac256Truncated64 => 4
+        case .Hmac256            => 5
+        case .Hmac384            => 6
+        case .Hmac512            => 7
+        case .A128Gcm            => 1
+        case .A192Gcm            => 2
+        case .A256Gcm            => 3
+        case .AesCcm16_64_128    => 10
+        case .AesCcm16_64_256    => 11
+        case .AesCcm64_64_128    => 12
+        case .AesCcm64_64_256    => 13
+        case .AesCcm16_128_128   => 30
+        case .AesCcm16_128_256   => 31
+        case .AesCcm64_128_128   => 32
+        case .AesCcm64_128_256   => 33
+        case .ChaCha20Poly1305   => 24
+    }
+
+    /// The algorithm of that number, if the library has it.
+    public static fn numbered(_ identifier: Int) -> CoseAlgorithm? {
+        for algorithm in CoseAlgorithm.cases() {
+            if algorithm.identifier == identifier {
+                return algorithm
+            }
+        }
+
+        return none
+    }
+
+    /// The JWS algorithm that signs as this does, of those that sign.
+    var signing: JwsAlgorithm? => match self {
+        case .Es256 => .Es256
+        case .Es384 => .Es384
+        case .Es512 => .Es512
+        case .EdDsa => .EdDsa
+        case .Ps256 => .Ps256
+        case .Ps384 => .Ps384
+        case .Ps512 => .Ps512
+        case .Rs256 => .Rs256
+        case .Rs384 => .Rs384
+        case .Rs512 => .Rs512
+        default     => none
+    }
+
+    var isMac: Bool => self == .Hmac256Truncated64 || self == .Hmac256 || self == .Hmac384 || self == .Hmac512
+
+    /// The code of the bytes under the key, of those that authenticate.
+    fn mac(_ bytes: U8[:], key: SymmetricKey) -> U8[>..] {
+        return match self {
+            case .Hmac384            => Hmac<Sha384>.authenticationCode(for: bytes, using: key).bytes
+            case .Hmac512            => Hmac<Sha512>.authenticationCode(for: bytes, using: key).bytes
+            case .Hmac256Truncated64 => Hmac<Sha256>.authenticationCode(for: bytes, using: key).bytes[..<8].toArray()
+            default                  => Hmac<Sha256>.authenticationCode(for: bytes, using: key).bytes
+        }
+    }
+
+    /// The cipher of those that encrypt, under the key.
+    fn cipher(_ key: SymmetricKey) throws(JoseError) -> any AuthenticatedCipher {
+        let wanted = match self {
+            case .A128Gcm | .AesCcm16_64_128 | .AesCcm64_64_128 | .AesCcm16_128_128 | .AesCcm64_128_128 => 16
+            case .A192Gcm                                                                               => 24
+            default                                                                                     => 32
+        }
+
+        if key.byteCount != wanted {
+            throw .UnsuitableKey(reason: "a key of \(key.byteCount) bytes for COSE algorithm \(identifier), which takes \(wanted)")
+        }
+
+        do {
+            return match self {
+                case .A128Gcm | .A192Gcm | .A256Gcm        => try AesGcm(key: key)
+                case .ChaCha20Poly1305                     => try ChaCha20Poly1305(key: key)
+                case .AesCcm16_64_128 | .AesCcm16_64_256   => try AesCcm(key: key, tagByteCount: 8, nonceByteCount: 13)
+                case .AesCcm64_64_128 | .AesCcm64_64_256   => try AesCcm(key: key, tagByteCount: 8, nonceByteCount: 7)
+                case .AesCcm16_128_128 | .AesCcm16_128_256 => try AesCcm(key: key, tagByteCount: 16, nonceByteCount: 13)
+                case .AesCcm64_128_128 | .AesCcm64_128_256 => try AesCcm(key: key, tagByteCount: 16, nonceByteCount: 7)
+                default                                    => throw CryptoError.InvalidParameter(reason: "COSE algorithm \(identifier) does not encrypt")
+            }
+        } catch {
+            throw .Unsupported(reason: error.description())
+        }
+    }
+}

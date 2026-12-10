@@ -1,0 +1,90 @@
+module Sable.Crypto.Jose
+
+import Sable.Crypto
+import Sable.Serialize
+
+/// A COSE_Sign1 (RFC 9052 §4.2): a payload signed by one key, in CBOR —
+/// a WebAuthn attestation's, a CWT's, an mdoc's. It is read tagged (18) or
+/// not, and written tagged; reading it verifies nothing, `verify` does.
+///
+/// ```sable
+/// let key = CoseKey(.Private(Ed25519PrivateKey.generate().anyKey))
+/// let signed = try! CoseSign1.sign([1, 2, 3], with: key, algorithm: .EdDsa)
+/// let read = try! CoseSign1.parse(signed.bytes)
+/// try! read.verify(with: key.publicKey!, algorithms: [.EdDsa])
+/// assert(read.payload! == [1, 2, 3])
+/// ```
+public struct CoseSign1 {
+    /// The header the signature covers.
+    public let protectedHeader: CoseHeader
+
+    /// The header it does not.
+    public let unprotectedHeader: CoseHeader
+
+    /// What is signed; none if it is detached.
+    public let payload: U8[>..]?
+
+    /// The signature's bytes.
+    public let signature: U8[>..]
+
+    let message: CoseMessage
+
+    /// The COSE_Sign1 of the CBOR.
+    public static fn parse(_ bytes: U8[>..]) throws(JoseError) -> CoseSign1 {
+        let message = try CoseMessage(bytes, tag: 18, count: 4, "a COSE_Sign1")
+        guard case .Bytes(let signature) = message.rest[1] else {
+            throw .Malformed(reason: "the signature of a COSE_Sign1 is not bytes")
+        }
+
+        return CoseSign1(protectedHeader: message.protectedHeader, unprotectedHeader: message.unprotectedHeader, payload: try CoseMessage.optionalBytes(message.rest[0], "the payload of a COSE_Sign1"), signature: signature, message: message)
+    }
+
+    /// The payload signed with the key by the algorithm, which goes in the
+    /// protected header, the rest of which is given; with external data
+    /// signed too if given, and the payload left out if it is to be
+    /// detached.
+    public static fn sign(_ payload: U8[:], with key: CoseKey, algorithm: CoseAlgorithm, protectedHeader: CoseHeader = CoseHeader(), unprotectedHeader: CoseHeader = CoseHeader(), externalData: U8[:] = [], detached: Bool = false) throws(JoseError) -> CoseSign1 {
+        guard let signing = algorithm.signing else {
+            throw .Unsupported(reason: "COSE algorithm \(algorithm.identifier) does not sign")
+        }
+
+        try CoseMessage.check(key, algorithm)
+        var header = protectedHeader
+        header[1] = .integer(algorithm.identifier)
+        let input = CoseMessage.structure("Signature1", header.encoded, externalData, [payload.toArray()])
+        let signature = try signing.sign(input, with: JsonWebKey(key.material))
+        let bytes = CoseMessage.write(tag: 18, header.encoded, unprotectedHeader, [detached ? .Null : .Bytes(value: payload.toArray()), .Bytes(value: signature)])
+        return try parse(bytes)
+    }
+
+    /// The message's CBOR, tagged.
+    public var bytes: U8[>..] => CoseMessage.write(tag: 18, message.encodedProtected, unprotectedHeader, [payload.map({ CborValue.Bytes(value: $0) }) ?? .Null, .Bytes(value: signature)])
+
+    /// Verifies the signature with the key, by an algorithm of those
+    /// allowed, with the external data it was signed with and the payload
+    /// if it is detached. Throws why it is not the key's.
+    public fn verify(with key: CoseKey, algorithms: CoseAlgorithm[:], externalData: U8[:] = [], detachedPayload: U8[>..]? = none) throws(JoseError) {
+        let algorithm = try message.algorithm("a COSE_Sign1")
+        if !algorithms.contains(algorithm) {
+            throw .AlgorithmNotAllowed(algorithm: "\(algorithm.identifier)")
+        }
+
+        guard let signing = algorithm.signing else {
+            throw .Unsupported(reason: "COSE algorithm \(algorithm.identifier) does not sign")
+        }
+
+        try CoseMessage.check(key, algorithm)
+        guard let signed = payload ?? detachedPayload else {
+            throw .Malformed(reason: "a COSE_Sign1 whose payload is detached, and not given")
+        }
+
+        if payload != none && detachedPayload != none {
+            throw .Malformed(reason: "a COSE_Sign1 whose payload is given though it is not detached")
+        }
+
+        let input = CoseMessage.structure("Signature1", message.signedProtected, externalData, [signed])
+        if !(try signing.isValid(signature, for: input, key: JsonWebKey(key.material))) {
+            throw .InvalidSignature
+        }
+    }
+}

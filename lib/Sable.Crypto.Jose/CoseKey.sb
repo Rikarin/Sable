@@ -1,0 +1,225 @@
+module Sable.Crypto.Jose
+
+import Sable.Crypto
+import Sable.Serialize
+
+/// A COSE_Key (RFC 9052 §7, RFC 9053 §7, RFC 8230): a key, its id and the
+/// one algorithm it is for, as CBOR — what a WebAuthn authenticator gives
+/// as a passkey's public key. OKP (Ed25519, X25519), EC2 (P-256, P-384,
+/// P-521, points compressed or not), RSA and symmetric keys are read.
+///
+/// ```sable
+/// let key = CoseKey(.Private(EcdsaPrivateKey<P256>.generate().anyKey), keyId: [1], algorithm: .Es256)
+/// let read = try! CoseKey.parse(key.publicKey!.bytes)
+/// assert(read.algorithm == .Es256 && read.keyId! == [1])
+/// assert(read.material == key.publicKey!.material)
+/// ```
+@derive(Equatable, Debug)
+public struct CoseKey: Sendable {
+    /// The key.
+    public let material: JwkMaterial
+
+    /// 'kid' (2).
+    public var keyId: U8[>..]?
+
+    /// 'alg' (3): the one algorithm it is for, if it says.
+    public var algorithm: CoseAlgorithm?
+
+    public init(_ material: JwkMaterial, keyId: U8[>..]? = none, algorithm: CoseAlgorithm? = none) {
+        self.material = material
+        self.keyId = keyId
+        self.algorithm = algorithm
+    }
+
+    /// The key the CBOR is.
+    public static fn parse(_ bytes: U8[>..]) throws(JoseError) -> CoseKey {
+        guard let value = try? CborValue.parse(bytes, conformance: .Strict) else {
+            throw .Malformed(reason: "a COSE_Key is not CBOR")
+        }
+
+        return try CoseKey(reading: value)
+    }
+
+    /// The key a CBOR map is.
+    public init(reading value: CborValue) throws(JoseError) {
+        let map = try CoseHeader(reading: value, "a COSE_Key")
+        guard let kind = map[1]?.int else {
+            throw .Malformed(reason: "a COSE_Key without a 'kty' the library has")
+        }
+
+        if let id = map[2] {
+            guard case .Bytes(let bytes) = id else {
+                throw .Malformed(reason: "a COSE_Key whose 'kid' is not bytes")
+            }
+
+            keyId = bytes
+        } else {
+            keyId = none
+        }
+
+        if let named = map[3] {
+            guard let number = named.int, let known = CoseAlgorithm.numbered(number) else {
+                throw .Unsupported(reason: "a COSE_Key for an algorithm the library does not have: \(named.diagnostic())")
+            }
+
+            algorithm = known
+        } else {
+            algorithm = none
+        }
+
+        if kind == 4 {
+            material = .Symmetric(SymmetricKey(try CoseKey.bytes(map, -1, "k")))
+            return
+        }
+
+        var members: Member[>..] = []
+        if kind == 1 {
+            let curve = match map[-1]?.int ?? 0 {
+                case 4 => "X25519"
+                case 6 => "Ed25519"
+                case _ => throw .Unsupported(reason: "a COSE_Key of an OKP curve the library does not have")
+            }
+
+            members = [member("kty", text("OKP")), member("crv", text(curve)), member("x", text(Base64Url.encode(try CoseKey.bytes(map, -2, "x"))))]
+        } else if kind == 2 {
+            let curve: NamedCurve = match map[-1]?.int ?? 0 {
+                case 1 => .P256
+                case 2 => .P384
+                case 3 => .P521
+                case _ => throw .Unsupported(reason: "a COSE_Key of an EC2 curve the library does not have")
+            }
+
+            var point: U8[>..] = []
+            let x = try CoseKey.bytes(map, -2, "x")
+            match map[-3] ?? CborValue.Null {
+                case .Bytes(let y) => {
+                    point = [4]
+                    point.append(contentsOf: x)
+                    point.append(contentsOf: y)
+                }
+                case .Bool(let odd) => {
+                    point = [odd ? 3 : 2]
+                    point.append(contentsOf: x)
+                }
+                default => throw .Malformed(reason: "a COSE_Key without 'y'")
+            }
+
+            guard let publicKey = try? PublicKey(curve: curve, point: point) else {
+                throw .Malformed(reason: "a COSE_Key whose point is not one of \(curve)")
+            }
+
+            members = membersOf(try! Base64Url.parseObject(text: publicKey.jwk, "a key"))
+        } else if kind == 3 {
+            members = [member("kty", text("RSA")), member("n", text(Base64Url.encode(try CoseKey.bytes(map, -1, "n")))), member("e", text(Base64Url.encode(try CoseKey.bytes(map, -2, "e"))))]
+            if map[-3] != none {
+                for (label, name) in [(-3, "d"), (-4, "p"), (-5, "q"), (-6, "dp"), (-7, "dq"), (-8, "qi")] {
+                    members.append(member(name, text(Base64Url.encode(try CoseKey.bytes(map, label, name)))))
+                }
+            }
+        } else {
+            throw .Unsupported(reason: "a COSE_Key of a kind the library does not have: \(kind)")
+        }
+
+        if kind != 3 && map[-4] != none {
+            members.append(member("d", text(Base64Url.encode(try CoseKey.bytes(map, -4, "d")))))
+        }
+
+        material = try JsonWebKey(object(members)).material
+    }
+
+    static fn bytes(_ map: CoseHeader, _ label: Int, _ name: String) throws(JoseError) -> U8[>..] {
+        guard case .Bytes(let bytes) = map[label] ?? CborValue.Null else {
+            throw .Malformed(reason: "a COSE_Key without '\(name)'")
+        }
+
+        return bytes
+    }
+
+    /// The key's public COSE_Key, with its id and algorithm; none of a
+    /// secret key.
+    public var publicKey: CoseKey? {
+        get {
+            return match material {
+                case .Private(let key) => CoseKey(.Public(key.publicKey), keyId: keyId, algorithm: algorithm)
+                case .Public(_)        => self
+                case .Symmetric(_)     => none
+            }
+        }
+    }
+
+    /// The key as CBOR: 'kty', 'kid' and 'alg' if said, then its own
+    /// parameters.
+    public var bytes: U8[>..] {
+        get {
+            var map = CoseHeader()
+            map[1] = .integer(kind)
+            map[2] = keyId.map({ CborValue.Bytes(value: $0) })
+            map[3] = algorithm.map({ CborValue.integer($0.identifier) })
+            if let curve = jwkMember("crv") {
+                map[-1] = .integer(match curve {
+                    case "P-256"  => 1
+                    case "P-384"  => 2
+                    case "P-521"  => 3
+                    case "X25519" => 4
+                    case _        => 6
+                })
+            }
+
+            for (name, label) in labels {
+                map[label] = .Bytes(value: try! Base64Url.decode(jwkMember(name) ?? "", name))
+            }
+
+            return try! map.value.bytes()
+        }
+    }
+
+    var jwk: JsonValue {
+        get {
+            let text = match material {
+                case .Private(let key)   => key.jwk()
+                case .Public(let key)    => key.jwk
+                case .Symmetric(let key) => "{\"kty\":\"oct\",\"k\":\"\(Base64Url.encode(key.bytes()))\"}"
+            }
+
+            return try! Base64Url.parseObject(text: text, "a key")
+        }
+    }
+
+    fn jwkMember(_ name: String) -> String? {
+        if let value = field(jwk, name) {
+            return asText(value)
+        }
+
+        return none
+    }
+
+    /// 'kty': 1 OKP, 2 EC2, 3 RSA, 4 symmetric.
+    var kind: Int => match jwkMember("kty") ?? "" {
+        case "OKP" => 1
+        case "EC"  => 2
+        case "RSA" => 3
+        case _     => 4
+    }
+
+    /// The labels of the key's parameters it has, by their names in a JWK;
+    /// 'crv' is set apart, as a number.
+    var labels: (String, Int)[>..] {
+        get {
+            let all: (String, Int)[>..] = match kind {
+                case 1 => [("x", -2), ("d", -4)]
+                case 2 => [("x", -2), ("y", -3), ("d", -4)]
+                case 3 => [("n", -1), ("e", -2), ("d", -3), ("p", -4), ("q", -5), ("dp", -6), ("dq", -7), ("qi", -8)]
+                case _ => [("k", -1)]
+            }
+
+            var present: (String, Int)[>..] = []
+            for (name, label) in all {
+                if jwkMember(name) != none {
+                    present.append((name, label))
+                }
+            }
+
+            return present
+        }
+    }
+}

@@ -1060,6 +1060,28 @@ taken where it is unique. A depth-8 tree bumped 10 times (`reuse-tests`)
 allocates 255 objects rather than 2,805, and retains none rather than
 2,540.
 
+A release that ends its block, before a branch, is moved into each block
+the branch leads to where one of them makes an object of its size class
+(`ReuseAcrossBranches`): `held = none` before `if wide { return Point(x,
+x * 2) } return Point(x, x)` is then paired in each arm, and in an arm that
+makes nothing, or calls first, is a release as before. Only past what
+makes values (literals, arithmetic, comparisons, aggregates), into blocks
+reached from its own alone, up to four branches on, and where the move
+cannot be seen, as for the moves above; the memory is still kept from the
+release to the allocation with no call between, so peak memory is bounded
+as in a block.
+
+The open questions of #637: "same size" is decided as the program is
+compiled, from the object's layout (`ReuseMemory.sizeClass`, which mirrors
+memory.c's `small_class`), and a class whose size only its metadata knows
+is not paired; the runtime checks the class again as it releases.
+`PromoteToStack` runs first and wins: an object it puts in the frame is
+never paired as an allocation, and the release of one is a release, as
+`sable_release_reuse` keeps only a block whose flags are its size class's
+alone (not `SABLE_STACK`). binary-trees cannot use frame-limited reuse at
+all — its trees are made in `build` and let go of in `run`'s loop — so its
+allocations stay as they are; reuse across frames would be its own change.
+
 ### 3.8 Exit criteria
 
 - [x] A benchmark suite exists and is tracked per-commit — `benchmarks/`

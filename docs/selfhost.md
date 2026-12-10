@@ -1240,7 +1240,12 @@ Stages 2 and 3 run without it: stage 1 embeds the checkout's lib/ and
 runtime/, and builds with them.
 
 Stages 2 and 3 are compared byte for byte: two builds of one program by
-one compiler are the same bytes (#686).
+one compiler are the same bytes (#686). When they are not, `bootstrap.py`
+says where: each section, header field and load command that differs, a
+Mach-O's symbol table and debug map entry by entry, and which of the
+objects a macOS stage's debug map names differ, kept beside each stage
+as `objects/`; ci.yml uploads both programs and the first of those
+objects.
 What used to differ was the link's record of where and when it ran and of
 the names its inputs had: the link's time, the PDB's GUID and its path,
 which held the linking process's id (`hello.exe.<pid>.pdb`); the name of

@@ -129,7 +129,7 @@ enum { EXECUTOR_HELD = 1 };
 
 typedef struct SableTask {
     void *(*start)(void *context);   // makes the root frame
-    uint8_t (*resume)(void *frame);  // runs it; its low bit: finished
+    bool (*resume)(void *frame);     // runs it: whether it finished
     void (*drop)(void *frame);       // destroys what it holds, part-way
     void *context;
     void *frame;                     // the root frame, once begun
@@ -737,6 +737,19 @@ static struct {
     int32_t main_running;
     _Alignas(128) char after[1];
 } settle = { .main_running = 1 };
+
+#ifdef SABLE_BROWSER
+// The browser's (docs/05 §5.2.16): the page's one thread is the program's,
+// and the program cannot wait on it for what the page does, a promise
+// settled or a timer, as the page does nothing until the program returns.
+// When no task can run until a call of the page's is settled (page.c) or a
+// sleeper is due, the main thread leaves the executor ('main_away'), and
+// the page's call into the program returns. The page calls again
+// (sable_run) once it has settled a call, or when the earliest sleeper is
+// due, and the tasks run on from where they were.
+static int64_t page_waits; // the page's calls not yet settled
+static bool main_away;
+#endif
 
 // The blocking pool's queue (below).
 static PlatformMutex blocking_lock;
@@ -2791,7 +2804,7 @@ static void step(SableTask *task) {
     }
 
     __atomic_store_n(&task->suspended, PENDING_NONE, __ATOMIC_RELEASE);
-    bool finished = task->resume(task->frame) & 1;
+    bool finished = task->resume(task->frame);
     panic_barrier_leave();
     if (apart || sable_access_state.count > 0) {
         accesses_swap(&task->accesses);
@@ -3105,9 +3118,9 @@ static void pool_start_once(void) {
 // Swift's child tasks do, whatever its parent's. The program holds the handle until it releases
 // it. The context — the Task object, with the body in it — is shared: the
 // spawner and the task both hold it.
-static SableTask *task_make(void *(*start)(void *), uint8_t (*resume)(void *), void (*drop)(void *), void *context, int64_t priority, SableTask *parent);
+static SableTask *task_make(void *(*start)(void *), bool (*resume)(void *), void (*drop)(void *), void *context, int64_t priority, SableTask *parent);
 
-void *sable_task_spawn(void *(*start)(void *), uint8_t (*resume)(void *), void (*drop)(void *), void *context,
+void *sable_task_spawn(void *(*start)(void *), bool (*resume)(void *), void (*drop)(void *), void *context,
     int64_t priority, bool detached) {
     pool_start_once();
     sable_share(context);
@@ -3117,7 +3130,7 @@ void *sable_task_spawn(void *(*start)(void *), uint8_t (*resume)(void *), void (
 }
 
 // The task made, and not queued: a child of 'parent', if one is given.
-static SableTask *task_make(void *(*start)(void *), uint8_t (*resume)(void *), void (*drop)(void *), void *context, int64_t priority, SableTask *parent) {
+static SableTask *task_make(void *(*start)(void *), bool (*resume)(void *), void (*drop)(void *), void *context, int64_t priority, SableTask *parent) {
     SableTask *task = task_alloc();
     if (task == NULL) {
         sable_trap("out of memory");
@@ -3645,6 +3658,9 @@ void sable_waitlist_wake_one(void *pointer) {
 // on ('until'), or it is 'done' that it waits for (Thread.blockOn); with
 // neither, until nothing more will happen.
 static void main_loop(SableTask *until, const int32_t *done) {
+#ifdef SABLE_BROWSER
+    main_away = false;
+#endif
     __atomic_store_n(&settle.main_running, 0, __ATOMIC_SEQ_CST);
     wake_settler();
     for (;;) {
@@ -3698,6 +3714,18 @@ static void main_loop(SableTask *until, const int32_t *done) {
         int64_t changes = __atomic_load_n(&waits.background_changes, __ATOMIC_SEQ_CST);
         bool background = __atomic_load_n(&waits.background_waiting, __ATOMIC_SEQ_CST) != 0;
         bool idle = worker_count <= 0 ? !any_queued() : __atomic_load_n(&hot.main_head, __ATOMIC_SEQ_CST) == NULL;
+#ifdef SABLE_BROWSER
+        // Nothing to run until the page settles a call or a sleeper is due:
+        // back to the page, which calls again then. Thread.blockOn ('done')
+        // waits where it is: its caller is on the stack.
+        if (idle && done == NULL && (page_waits > 0 || __atomic_load_n(&timers.count, __ATOMIC_SEQ_CST) > 0)) {
+            __atomic_store_n(&hot.main_waiting, 0, __ATOMIC_SEQ_CST);
+            mutex_unlock(&park_lock);
+            __atomic_store_n(&settle.main_running, 1, __ATOMIC_SEQ_CST);
+            main_away = true;
+            return;
+        }
+#endif
         if (idle && quiescent()) {
             if (until == NULL && done == NULL) {
                 __atomic_store_n(&hot.main_waiting, 0, __ATOMIC_SEQ_CST);
@@ -3747,6 +3775,53 @@ void sable_task_run_until_main(void) {
     __atomic_store_n(&main_task.suspended, PENDING_NONE, __ATOMIC_RELEASE);
 }
 
+#ifdef SABLE_BROWSER
+// A browser's async entry (AsyncLowering's enterForThePage): its frame,
+// while it has not finished, and what to call once it has, which reads its
+// status, gives the frame back and drains the tasks. Kept between the
+// page's calls, as the entry returns to the page while it waits for it.
+static void *main_frame;
+static int64_t (*main_finish)(void *);
+static int64_t main_status;
+
+// Polls the entry's frame, the other tasks run while it waits ('waiting':
+// it has suspended), until it has finished, giving its status, or the main
+// thread is to go back to the page ('main_away'), giving 0.
+static int64_t main_go(bool waiting) {
+    for (;;) {
+        if (waiting) {
+            main_loop(&main_task, NULL);
+            if (main_away) {
+                return 0;
+            }
+
+            __atomic_store_n(&main_task.suspended, PENDING_NONE, __ATOMIC_RELEASE);
+        }
+
+        void *frame = main_frame;
+        // Of the type the compiler defines it with ('i1 (ptr)', a Bool
+        // returned as C's bool is): once LTO has made this a call of the
+        // entry's own resume, one of another type is no call wasm-ld can
+        // make, and it links a trap in its place.
+        bool (*resume)(void *) = *(bool (**)(void *))((char *)frame + sizeof(SableObject));
+        if (resume(frame)) {
+            main_frame = NULL;
+            main_status = main_finish(frame);
+            return main_status;
+        }
+
+        after_suspend(&main_task);
+        waiting = true;
+    }
+}
+
+int64_t sable_task_main_browser(void *frame, int64_t (*finish)(void *)) {
+    main_frame = frame;
+    main_finish = finish;
+    return main_go(false);
+}
+#endif
+
 // A task that can no longer go on: its frames destroyed, from the root, as
 // their drop functions say, and given back. Its waiters are dropped too.
 static void drop_task(SableTask *task) {
@@ -3789,8 +3864,17 @@ static void drain(void);
 // waiting, which nothing will ever wake, dropped; and the thread-locals of
 // the threads that do not end, whose deinits may yet set off others.
 void sable_tasks_drain(void) {
+#ifdef SABLE_BROWSER
+    main_away = false;
+#endif
     do {
         drain();
+#ifdef SABLE_BROWSER
+        // Tasks wait for the page: they stay, and run on as it calls again.
+        if (main_away) {
+            return;
+        }
+#endif
     } while (locals_end());
 }
 
@@ -3800,6 +3884,11 @@ static void drain(void) {
     }
 
     main_loop(NULL, NULL);
+#ifdef SABLE_BROWSER
+    if (main_away) {
+        return;
+    }
+#endif
 
     // A signal may have come as the last task stopped, or a watched file
     // changed: no more are told of,
@@ -3807,6 +3896,11 @@ static void drain(void) {
     signals_stop();
     watches_stop();
     main_loop(NULL, NULL);
+#ifdef SABLE_BROWSER
+    if (main_away) {
+        return;
+    }
+#endif
 
     // No thread runs tasks now; a deinit on another may yet free one.
     SableTask **stuck = NULL;

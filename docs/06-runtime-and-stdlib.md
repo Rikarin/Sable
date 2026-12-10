@@ -4877,9 +4877,58 @@ What holds it together:
 - **What crosses is C's.** Integers, floats, `Bool` and pointers; an `Int`
   or an `I64` is a BigInt in JavaScript, an `I32` a number. A string or an
   object goes as bytes and an address, or as a handle the page keeps a
-  table of.
+  table of — or, waited for, as text (below).
 - **Every `@export` is the module's.** On wasm32, `@export("c")` is exported
   too: the module's host is what calls it.
+
+#### Waiting for the page
+
+What the page finishes later — a `fetch`, a timer, a user's answer, any
+promise — is waited for by a task (#797), with Sable.Core's `JavaScript`,
+which the browser's program alone has:
+
+```sable
+// The page: imports: { page: { fetchText: url => fetch(url).then(r => r.text()) } }
+async fn readme() throws(JavaScriptError) -> String {
+    return try await JavaScript.call("page.fetchText", "README.md")
+}
+```
+
+- **`JavaScript.call(function, arguments...)`** calls the page's function,
+  named as `@extern("js")` names one (`"page.fetchText"`, or the name alone
+  in `env`), with the texts as JavaScript strings, and waits for the text of
+  what it gives: what it returns, or what the promise it returns resolves
+  with. What it throws or rejects with is thrown, a `JavaScriptError` with
+  its message. The loader (`sable.mjs`) gives the program its import
+  `sable.call`, which finds the function among the imports the page gave
+  `load`.
+- **`JavaScript.wait { handle in … }`** is the step below: the body is given
+  the call's handle, an `I32`, to pass to the page through an
+  `@extern("js")` function with the work it starts, and the page settles it
+  once with `program.settle(handle, promise)` — or `program.resolve(handle,
+  value)` and `program.reject(handle, error)` — when the work is done, as
+  soon as within the body.
+- **Text crosses as itself.** The program's arguments go as UTF-8, with
+  their byte counts, which the loader decodes; what the page gives back is a
+  string as it is, an object as JSON, nothing as "", anything else as
+  `String` writes it, which the loader encodes as UTF-8 into room the
+  runtime makes (`sable_page_room`) before it settles the call
+  (`sable_page_settle`). Any of Unicode crosses, either way.
+- **The task waits; the program returns.** A task waiting for the page parks
+  in a wait list, as on a `WaitList`; when no task can run until the page
+  settles a call or a sleeper is due, the executor goes back to the page,
+  and the page's call into the program — `main`, an export — returns, the
+  tasks staying where they suspended. Settling a call queues its task, and
+  the loader runs the program on (`program.run()`, the runtime's `sable_run`)
+  as the page's microtasks run: the tasks go on in the order the page
+  settled their calls. A sleep is a `setTimeout` of the loader's
+  (`sable_next_wake`). An async `main` returns to the page while it waits,
+  and `program.ended` is its status once it has finished; `main` itself
+  gives `undefined` then (docs/05 §5.2.16).
+- **Not a continuation.** A cancellation does not end the wait: the work is
+  the page's to stop, and the task goes on when the page settles it.
+  `withContinuation` is for code that calls back on the program's side;
+  only the page settles a call of its, between its calls into the program.
 
 `BrowserTests` builds the example and runs it under Node with a stand-in for
 `requestAnimationFrame`; `InteropTests` (Sable.Symbols) checks the names.

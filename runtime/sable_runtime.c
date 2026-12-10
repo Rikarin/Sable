@@ -22,7 +22,8 @@
 // threads (frames, tasks, watchdog, locks, foreign threads, parallel loops),
 // the system (sockets, files, watching, processes, the terminal, IPC, trust)
 // and the processor's kernels (vectors, DLPack, crypto, ciphers, codecs,
-// checksums, validation) and the diagnostics endpoint. Full adds the tools: backtraces named by the
+// checksums, validation) and the diagnostics endpoint, and a browser's
+// runtime (SABLE_BROWSER) the page's calls (page.c). Full adds the tools: backtraces named by the
 // source's lines, coverage and call profiles. What a part left out exports is
 // a stub the build makes (NativeBuild.Runtime), which traps by
 // sable_runtime_absent; what the core calls of it is below, at the end.
@@ -109,6 +110,9 @@ static void coverage_write(void) {}
 #include "validation.c"
 #include "frames.c"
 #include "tasks.c"
+#ifdef SABLE_BROWSER
+#include "page.c"
+#endif
 #include "watchdog.c"
 #include "net.c"
 #endif

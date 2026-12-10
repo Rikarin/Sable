@@ -1290,9 +1290,36 @@ its memory, `_initialize`, `main` — which reads the arguments the page
 gives, runs the program's `main`, and returns its status — and each
 `@export` function. After `main` the instance stays, with its globals:
 `main` gives them their values and, unlike a command's, does not destroy
-them, since the page's calls after it use them. The tasks `main` started
-run to their end before it returns, as everywhere. One thread: no
+them, since the page's calls after it use them. One thread: no
 `Thread`, and the executor runs everything on it.
+
+*Waiting for the page* (#797). The page does nothing while the program
+runs, so a task cannot wait in the program for what the page finishes
+later — a promise settled, a timer. A call of the page's that a task waits
+for (`JavaScript.call` and `JavaScript.wait`, Sable.Core, docs/06 "Calling
+JavaScript") is opened in the runtime (`runtime/page.c`, the browser's
+runtime alone, `SABLE_BROWSER`) with the wait list the task parks in. When
+no task can run until such a call is settled or a sleeper is due, the
+executor goes back to the page (`main_away` in `tasks.c`) instead of
+waiting, and the page's call into the program returns: `main`, an export,
+or `sable_run`. The tasks stay where they suspended. The page settles a
+call once, by its handle (`sable_page_room` and `sable_page_settle`, which
+the loader calls), which queues its task, and calls `sable_run`, which runs
+what can run: the loader does both as the page's promise settles, in the
+order the page settles them, and calls `sable_run` again by `setTimeout`
+when `sable_next_wake` says the earliest sleeper is due — a sleep is not
+spun through while a call is open, or while main has returned. A `main`
+that is not async returns as before, its status the program's, and the
+tasks it leaves waiting run on in the page's later calls. An async `main`
+is polled by the runtime (`sable_task_main_browser`, from the entry
+AsyncLowering makes for a module that outlives `main`): when it waits for
+the page, the `main` export returns before it has finished
+(`sable_main_waiting` says so), and the rest of the entry — its status read,
+its frame given back, the tasks drained — is its finish (`main$finish`),
+which the runtime calls in whichever `sable_run` it finishes in
+(`sable_main_status`). The tasks are dropped as a program's end drops them
+only once none waits for the page or a sleep. `Thread.blockOn` cannot go
+back to the page — its caller is on the stack — and waits as before.
 
 *The language* (SYNTAX.md §24, "JavaScript"): `@extern("js",
 "env.requestFrame") fn requestFrame()` declares a function the page gives,
@@ -1315,15 +1342,24 @@ writes beside the module and the compiler carries: no package, and nothing
 of npm's. `load(source, options)` fetches and instantiates the module with
 the page's imports (`options.imports`, or a function given the program, for
 imports that read its memory), answers its WASI imports as a page can, and
-calls `_initialize`; `program.main()` runs `main` and gives its status;
+calls `_initialize`; `program.main()` runs `main` and gives its status, or
+`undefined` when an async `main` waits for the page, and `program.ended`
+is a promise of the status once `main` has finished (or the program
+exited); `program.settle(handle, value)`, `resolve` and `reject` settle a
+call the program waits for, with a value's text (a promise's once it
+resolves) or an error's message, and `program.run()`, which they ask for
+as the page's microtasks run, runs the program on — a page calls it itself
+after an export of the program that left tasks to run;
 `program.exports` are the module's exports, and `program.bytes(address,
 count)`, `floats`, `ints` and `string` read what the program gives by
 address, a view made afresh each time, as the memory's buffer is replaced
 when it grows. What WASI asks it answers so: the standard output and error
 to the console a line at a time (or to `options.stdout` and `stderr`), the
 clocks from `Date` and `performance`, random bytes from `crypto`, the
-arguments and variables the page gives, a sleep spun through (a page has
-nothing to block on), and no files, directories, sockets or processes,
+arguments and variables the page gives, a sleep the executor cannot go
+back to the page for (a thread's, or a task's in `Thread.blockOn`) spun
+through, as a page has nothing to block on, and no
+files, directories, sockets or processes,
 which the program sees as unsupported, as WASI reports what it has not.
 
 ```js
@@ -1347,7 +1383,11 @@ its memory, gives the page where they are, and asks for the next frame.
 run the module under Node (`NODE`, or on the path), which stands in for
 the page: `run.mjs`, carried beside the loader, loads it with the loader,
 gives it the arguments and `--env` variables, and exits with what `main`
-returns; the harness runs its tests in the one process, as for WASI. The
+returns, once it has finished (`program.ended`): an async `main` waiting for
+the page is run on as the page settles its calls, and one waiting for a
+call the page never settles leaves Node nothing to run, which ends saying
+so, with 1. The harness runs its tests in the one process, as for WASI,
+from its async `main`, so a test may wait for the page. The
 page's imports are what the modules `--imports <module.mjs>` names give,
 to `sable run` and `sable test` alike (#619), and to a package's tests
 also its `tests/**/*.imports.mjs`, in the order of their paths, before
@@ -1368,8 +1408,10 @@ a page's storage; a binding of the DOM, WebGPU or Web Audio, which are
 libraries of `@extern("js")` functions and a loader's imports, not the
 compiler's (SableLang/Platform#13, #14, #16); a `wasm32-unknown-unknown`
 module without wasi-libc, whose runtime would need a C library of its own;
-and a JavaScript string or object crossing, which would need the
-component model or a loader that copies.
+and a JavaScript object crossing, or a string as an `@extern("js")`
+function's parameter or result, which would need the component model or a
+loader that knows the function's signature: a string crosses as text through
+`JavaScript.call`, or as an address and a count of bytes.
 
 ### 5.2.17 Tests a change reaches: `sable test --affected`
 

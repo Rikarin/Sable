@@ -5,9 +5,11 @@
 //
 // The module is loaded with the loader a page imports (sable.mjs, beside
 // this file), its output is this process's, and the process exits with what
-// its `main` returns. The functions it imports from JavaScript are what the
-// `--imports` modules give, as a page would (`sable run --imports`, `sable
-// test --imports`, a package's `tests/**/*.imports.mjs`): each
+// its `main` returns, once it has: an async `main` that waits for the page
+// returns to it first, and finishes as the page settles its calls. The
+// functions it imports from JavaScript are what the `--imports` modules
+// give, as a page would (`sable run --imports`, `sable test --imports`, a
+// package's `tests/**/*.imports.mjs`): each
 // module's default export is what `load` takes as `imports`, an object of
 // modules of functions or a function given the program that returns one; a
 // later module's function stands over an earlier one's. A function that
@@ -75,4 +77,16 @@ const program = await load(module, {
     stdout: text => process.stdout.write(text),
     stderr: text => process.stderr.write(text),
 });
-process.exitCode = program.main();
+// Its status once its main has finished: at once, or, for an async main
+// that waits for the page, once the page has settled what it waits for.
+// One the page never settles leaves nothing to run, and Node to end.
+program.ended.then(status => {
+    process.exitCode = status;
+});
+process.on("exit", () => {
+    if (!program.finished) {
+        process.stderr.write("the program still waits for the page, which has nothing more to give it\n");
+        process.exitCode = 1;
+    }
+});
+program.main();

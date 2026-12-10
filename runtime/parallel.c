@@ -559,9 +559,9 @@ static void *helper_start(void *context) {
     return context;
 }
 
-static uint8_t helper_resume(void *frame) {
+static bool helper_resume(void *frame) {
     (void)frame;
-    return 1;
+    return true;
 }
 
 static void helper_drop(void *frame) {

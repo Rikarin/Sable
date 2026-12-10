@@ -20,6 +20,12 @@
 // The module is WASI's (preview 1), built as a reactor: `_initialize` sets
 // the runtime up, which `load` calls, and `main` runs the program's `main`
 // and returns its status, after which the module stays for the page to call.
+// A task that waits for the page — a call it settles later, as a promise
+// does (Sable.Core's JavaScript) — leaves the program's call when no other
+// can run, and runs on once the page has settled the call: `settle`,
+// `resolve` and `reject` give the program what it waits for, and `run` (which
+// they ask for) runs it on. An async `main` that waits so returns to the
+// page before it has finished; `ended` is its status, once it has.
 // What it asks of the system this file answers as a page can: the standard
 // output and error to the console a line at a time, the clocks, random bytes
 // from `crypto`, arguments and variables the page gives, and no files,
@@ -54,21 +60,150 @@ export class Program {
         this.exports = instance.exports;
         this.memory = instance.exports.memory;
         this.output = output;
+        /** The program's status, once its `main` has finished or it has exited; an error it stopped with. */
+        this.ended = new Promise((resolve, reject) => {
+            this.endWith = resolve;
+            this.stopWith = reject;
+        });
+        this.ended.catch(() => {});
+        this.finished = false;
+        this.over = false;
+        this.scheduled = false;
+        this.timer = null;
     }
 
-    /** Runs the program's `main`, and gives its status: what it returns, or exits with. */
+    /**
+     * Runs the program's `main`, and gives its status: what it returns, or
+     * exits with. An async `main` that waits for the page has not finished
+     * when this returns, and gives `undefined`: `ended` is its status, once
+     * the page has settled what it waits for.
+     */
     main() {
+        let status;
         try {
-            return this.exports.main();
+            status = this.exports.main();
         } catch (error) {
-            if (error instanceof Exit) {
-                return error.code;
-            }
-
-            throw error;
+            return this.stopped(error);
         } finally {
             this.output.flush();
         }
+
+        if (this.exports.sable_main_waiting?.()) {
+            this.later();
+            return undefined;
+        }
+
+        this.finish(status);
+        this.later();
+        return status;
+    }
+
+    /**
+     * Runs what of the program can run now: the tasks the page has settled
+     * a call of, or whose sleep is over, and an async `main` on from where
+     * it waited. `settle`, `resolve` and `reject` ask for it as the page's
+     * microtasks run; a page calls it itself after an export of the program
+     * that left tasks to run.
+     */
+    run() {
+        this.scheduled = false;
+        if (this.over || !this.exports.sable_run) {
+            return;
+        }
+
+        clearTimeout(this.timer);
+        this.timer = null;
+        try {
+            this.exports.sable_run();
+        } catch (error) {
+            this.stopped(error);
+            return;
+        } finally {
+            this.output.flush();
+        }
+
+        if (!this.exports.sable_main_waiting()) {
+            this.finish(this.exports.sable_main_status());
+        }
+
+        this.later();
+    }
+
+    /**
+     * Settles the call `handle` (what the program gave the page with the
+     * work it waits for, JavaScript.wait) with what `value` gives: its
+     * value once it resolves, if it is a promise, or its error once it
+     * rejects.
+     */
+    settle(handle, value) {
+        Promise.resolve(value).then(given => this.resolve(handle, given), error => this.reject(handle, error));
+    }
+
+    /**
+     * The call `handle` given its value, which the program gets as text: a
+     * string as it is, an object as JSON, nothing as "", anything else as
+     * `String` writes it.
+     */
+    resolve(handle, value) {
+        this.give(handle, text(value), 0);
+    }
+
+    /** The call `handle` given its error: the program throws its message (an Error's `message`, or the text of anything else). */
+    reject(handle, error) {
+        this.give(handle, error instanceof Error ? error.message : text(error), 1);
+    }
+
+    give(handle, given, rejected) {
+        if (this.over) {
+            return;
+        }
+
+        const bytes = encoder.encode(given);
+        const room = this.exports.sable_page_room(handle, bytes.length);
+        if (room === 0) {
+            throw new Error(`the program does not wait for the page's call ${handle}: it was settled already, or never made`);
+        }
+
+        // The memory may have grown for the room: a view made after.
+        new Uint8Array(this.memory.buffer, unsigned(room), bytes.length).set(bytes);
+        this.exports.sable_page_settle(handle, rejected);
+        if (!this.scheduled) {
+            this.scheduled = true;
+            queueMicrotask(() => this.run());
+        }
+    }
+
+    // A run when the earliest sleeper is due, if one is.
+    later() {
+        const due = this.over || !this.exports.sable_next_wake ? -1 : this.exports.sable_next_wake();
+        if (due >= 0) {
+            clearTimeout(this.timer);
+            this.timer = setTimeout(() => this.run(), due);
+        }
+    }
+
+    finish(status) {
+        if (!this.finished) {
+            this.finished = true;
+            this.endWith(status);
+        }
+    }
+
+    // The program exited, with its status, or stopped: a trap, which is thrown.
+    stopped(error) {
+        this.over = true;
+        clearTimeout(this.timer);
+        if (error instanceof Exit) {
+            this.finish(error.code);
+            return error.code;
+        }
+
+        if (!this.finished) {
+            this.finished = true;
+            this.stopWith(error);
+        }
+
+        throw error;
     }
 
     /** `count` bytes of the program's memory from `address`: a view, not a copy. */
@@ -94,6 +229,19 @@ export class Program {
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
+
+// What the program is given of a JavaScript value: its text.
+function text(value) {
+    if (typeof value === "string") {
+        return value;
+    }
+
+    if (value === undefined || value === null) {
+        return "";
+    }
+
+    return typeof value === "object" ? JSON.stringify(value) : String(value);
+}
 
 // An address is an i32, which JavaScript reads signed; a count may be an I64's BigInt.
 function unsigned(address) {
@@ -122,11 +270,48 @@ export async function load(source, options = {}) {
         get: (_, name) => typeof program[name] === "function" ? program[name].bind(program) : program[name],
     });
     const given = typeof options.imports === "function" ? options.imports(later) : options.imports ?? {};
-    const imports = { ...given, wasi_snapshot_preview1: system };
+    const imports = { ...given, sable: page(() => program, given), wasi_snapshot_preview1: system };
     const instance = await instantiate(source, imports);
     program = new Program(instance, output);
     instance.exports._initialize();
     return program;
+}
+
+// What the standard library imports of the loader: 'sable.call'
+// (JavaScript.call), which calls the page's function by its name with the
+// texts given, and settles the call with what it gives.
+function page(program, given) {
+    return {
+        call: (handle, name, nameCount, at, count) => {
+            const named = program().string(name, nameCount);
+            const dot = named.indexOf(".");
+            const from = dot < 0 ? "env" : named.slice(0, dot);
+            const called = dot < 0 ? named : named.slice(dot + 1);
+            // Each argument: its byte count, four bytes, the least first, then its UTF-8.
+            const packed = program().bytes(at, count).slice();
+            const view = new DataView(packed.buffer);
+            const texts = [];
+            for (let offset = 0; offset < packed.length;) {
+                const length = view.getUint32(offset, true);
+                texts.push(decoder.decode(packed.subarray(offset + 4, offset + 4 + length)));
+                offset += 4 + length;
+            }
+
+            let result;
+            try {
+                const callee = given[from]?.[called];
+                if (typeof callee !== "function") {
+                    throw new Error(`the page gives no function ${from}.${called}`);
+                }
+
+                result = callee(...texts);
+            } catch (error) {
+                result = Promise.reject(error);
+            }
+
+            program().settle(handle, result);
+        },
+    };
 }
 
 async function instantiate(source, imports) {

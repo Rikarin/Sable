@@ -69,6 +69,8 @@ class Range {
   }
 }
 
+const TextDocumentChangeReason = { Undo: 1, Redo: 2 };
+
 class SnippetString {
   constructor(value) {
     this.value = value;
@@ -444,6 +446,7 @@ function create(world = {}) {
     Range,
     Location,
     SnippetString,
+    TextDocumentChangeReason,
     CodeLens,
     CodeAction,
     CodeActionKind,

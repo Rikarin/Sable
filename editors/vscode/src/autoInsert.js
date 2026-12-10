@@ -27,6 +27,12 @@ async function onChange(event) {
     return;
   }
 
+  // An undo or a redo puts back text, not a character typed: a redone '/'
+  // would otherwise bring back the skeleton the undo took away.
+  if (event.reason === vscode.TextDocumentChangeReason.Undo || event.reason === vscode.TextDocumentChangeReason.Redo) {
+    return;
+  }
+
   const change = event.contentChanges[0];
   if (change.rangeLength !== 0 || !triggers.includes(change.text)) {
     return;

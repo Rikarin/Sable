@@ -208,6 +208,12 @@ test("a third '/' typed asks the server, and its skeleton is inserted as a snipp
   await recorded.changeListeners.fire(typed("a"));
   await recorded.changeListeners.fire({ ...typed("/"), document: { ...active.document, languageId: "plaintext" } });
   assert.equal(recorded.sent.filter((s) => s.method === "sable/onAutoInsert").length, 1);
+
+  // A '/' an undo or a redo puts back was not typed: the skeleton is not brought back.
+  await recorded.changeListeners.fire({ ...typed("/"), reason: vscode.TextDocumentChangeReason.Undo });
+  await recorded.changeListeners.fire({ ...typed("/"), reason: vscode.TextDocumentChangeReason.Redo });
+  assert.equal(recorded.sent.filter((s) => s.method === "sable/onAutoInsert").length, 1);
+  assert.equal(active.inserted.length, 1);
 });
 
 test("an answer for text typed on since is not inserted", async () => {

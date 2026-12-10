@@ -104,6 +104,14 @@ tools/stdlib-coverage.sh Sable.Core
 - Judge by instruction and allocation counts (`sable bench --counters`) on a
   loaded machine, and by the Benchmarks CI table; no change may make a
   benchmark slower, bigger or allocate more.
+- A Benchmarks run dispatched on a branch holds it to its base on the same
+  runners (*Branch over base*, benchmarks/README.md): a rise in a
+  benchmark's allocations, bytes, retains or releases, or in its
+  instructions beyond the tolerance, fails it, unless
+  `benchmarks/allowed-increases.tsv` lists it with a reason (a line for the
+  change that needs it, removed by the next). A time there is flagged when
+  it is outside the spread, never failed: read it, don't wave it off.
+  `tools/bench/compare.py --base <base's sable>` runs the same locally.
 
 ## The library's interface
 

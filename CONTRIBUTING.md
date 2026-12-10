@@ -263,6 +263,7 @@ lib/Sable.Collections/Stack.sb tests/lib/Sable.Collections/`.
 ```bash
 tools/bench/compare.py                  # against .NET, Rust and C
 tools/bench/compare.py map-int words    # some
+tools/bench/compare.py --base <sable>   # this branch over another compiler's build, counts gated
 ```
 
 It prints a table of each benchmark's time in each language, measured the same

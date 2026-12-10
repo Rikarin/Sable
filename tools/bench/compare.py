@@ -44,15 +44,58 @@ the `sable` to use (else tools/sable_executable.py's); RUSTC, CC and GO the othe
 compilers. A compiler that is not there leaves its column empty, unless
 --require (a comma-separated list: dotnet,rust,c,go) has it. --markdown appends
 the tables to a file, as for $GITHUB_STEP_SUMMARY.
+
+Branch over base
+----------------
+
+    tools/bench/compare.py --base SABLE [--base-ref REF] [--base-env NAME=VALUE ...]
+                           [--time-ab reached|all|none] [--allow FILE]
+                           [--instructions-tolerance PERCENT] [--cachegrind NAMES]
+                           [--shard I/N] [--markdown FILE] [name ...]
+
+compares Sable's benchmarks as this checkout's compiler (SABLE's) builds them
+with what another compiler, the base's, makes of the same sources, on this
+machine, and nothing else (no ports, no absolute tables). Each side's
+benchmarks of the shard are built as one program, the same set on both sides;
+a folder changed since the base, which the base may not build, is built as
+one of its own on both; all of them are when the base cannot build them
+together. The base compiler runs without SABLE_LIBRARY_SOURCE, so with the
+library it embeds, unless --base-env gives it one (a lib/ change alone: one
+compiler, two checkouts).
+
+- Counts, of every benchmark: each side run once, briefly (one iteration to
+  size a sample, one sample of one, one counted, one with --counters), both
+  launched by the branch's harness in turn. Allocations, bytes, retains and
+  releases are exact: any increase fails, unless --allow's file
+  (benchmarks/allowed-increases.tsv) lists it with a reason. Instructions,
+  where `sable bench --counters` gives them (macOS; Linux with perf
+  counters), fail beyond --instructions-tolerance percent (default 1). Counts
+  that differ are taken twice more on each side; a counter a side's own runs
+  disagree on is unsteady (a benchmark of threads): shown, not held to.
+- Time, of the benchmarks the change can reach since --base-ref (default:
+  the merge base with origin/master; tools/affected-tests.py --benchmarks)
+  and of those whose counts moved; of all with --time-ab all. The two sides
+  alternated over three launches each, five samples a launch, 200 ms of
+  warm-up, processor time: the ratio of the medians, branch over base, and
+  its spread, the lower quartiles' ratio to the upper's. Flagged only when
+  the two sides' middle halves do not overlap; a time never fails.
+- --cachegrind (folder or benchmark names, or 'all'): the instructions of the
+  same brief run under valgrind's cachegrind, the whole process with its
+  start-up, the same on any machine; held to the tolerance too.
+
+Exits 1 when a count rose unlisted, or a benchmark does not build or run on
+the branch.
 """
 
 import argparse
 import concurrent.futures
+import importlib.util
 import json
 import math
 import os
 import pathlib
 import platform
+import re
 import shutil
 import statistics
 import subprocess
@@ -374,6 +417,333 @@ def markdown(rows, best):
     return "\n".join(lines)
 
 
+# Branch over base (the module's doc says what it does).
+
+GATED = ("allocations", "bytes", "retains", "releases")
+# A run as brief as the harness allows: an iteration that sizes a sample (at
+# one), no warm-up, one sample, then one counted and one with counters.
+BRIEF = ["--samples", "1", "--sample-ms", "0.000001", "--warm-up-ms", "0"]
+AB_LAUNCHES, AB_SAMPLES, AB_WARM_UP_MS = 3, 5, 200
+ALLOWED_FORM = "benchmark<TAB>counter<TAB>reason"
+
+
+def affected_tests():
+    """tools/affected-tests.py, whose name is not a module's: its benchmarks_for."""
+    spec = importlib.util.spec_from_file_location("affected_tests", ROOT / "tools" / "affected-tests.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def read_allowed(path):
+    """{(benchmark, counter): reason}. A line is a benchmark ('library/map-int'
+    for every case of it, or one case, 'library/aes-cbc(64, 100000)'), a
+    counter (allocations, bytes, retains, releases, instructions, or * for
+    all) and why, separated by tabs; '#' starts a comment."""
+    allowed = {}
+    if not path.exists():
+        return allowed
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if len(fields) != 3 or not fields[2].strip() or fields[1] not in (*GATED, "instructions", "*"):
+            raise SystemExit(f"{path}:{number}: not '{ALLOWED_FORM}' (a counter is one of {', '.join(GATED)}, instructions or *)")
+        allowed[(fields[0], fields[1])] = fields[2].strip()
+    return allowed
+
+
+class Pair:
+    """One benchmark on the two sides: its harnesses, counts and times."""
+
+    def __init__(self, benchmark, base_harness, branch_harness):
+        self.benchmark = benchmark
+        self.harnesses = {"base": base_harness, "branch": branch_harness}
+        self.counts = {"base": [], "branch": []}  # side -> runs, each {counter: value}
+        self.times = {}  # side -> processor nanoseconds an operation, each sample
+        self.cachegrind = {}  # side -> instructions
+        self.unsteady = set()  # counters a side's own runs disagree on
+        self.verdicts = {}  # counter -> ("fail" | "allowed", why)
+        self.failed = None
+        self.flag = ""
+
+
+def counted(result):
+    return {
+        "allocations": result["allocations"] + result.get("nativeAllocations", 0),
+        "bytes": result["allocatedBytes"] + result.get("nativeBytes", 0),
+        "retains": result["retains"],
+        "releases": result["releases"],
+        "instructions": result.get("instructions"),
+    }
+
+
+def run_both(pair, scratch, options):
+    """Both sides, launched in turn by the branch's harness ('--job name<TAB>program', as `sable bench --job` gives it)."""
+    out = scratch / "base-branch.json"
+    jobs = [part for side in ("base", "branch") for part in ("--job", f"{side}\t{pair.harnesses[side]}")]
+    run_command([pair.harnesses["branch"], "--exact", pair.benchmark.harness_name, *jobs, *options, "--json", out], cwd=scratch)
+    results = {r["job"]: r for r in json.loads(out.read_text(encoding="utf-8"))["benchmarks"]}
+    if set(results) != {"base", "branch"}:
+        raise Failure(f"measured on {', '.join(sorted(results)) or 'neither side'}")
+    return results
+
+
+def count_both(pair, scratch):
+    results = run_both(pair, scratch, ["--launches", "1", *BRIEF, "--counters"])
+    for side in ("base", "branch"):
+        pair.counts[side].append(counted(results[side]))
+
+
+def beyond(before, after, tolerance):
+    return bool(before) and after is not None and (after / before - 1) * 100 > tolerance
+
+
+def moved(pair, tolerance):
+    """Whether the branch's first counts differ from the base's."""
+    base, branch = pair.counts["base"][0], pair.counts["branch"][0]
+    return any(branch[c] != base[c] for c in GATED) or beyond(base["instructions"], branch["instructions"], tolerance) or beyond(branch["instructions"], base["instructions"], tolerance)
+
+
+def steadiness(pair, tolerance):
+    for side in ("base", "branch"):
+        runs = pair.counts[side]
+        pair.unsteady |= {c for c in GATED if len({run[c] for run in runs}) > 1}
+        values = [run["instructions"] for run in runs if run["instructions"]]
+        if values and beyond(min(values), max(values), tolerance):
+            pair.unsteady.add("instructions")
+
+
+def allowance(allowed, benchmark, counter):
+    for key in (benchmark.key, f"{benchmark.group}/{benchmark.folder.name}"):
+        for each in (counter, "*"):
+            if (key, each) in allowed:
+                return (key, each), allowed[(key, each)]
+    return None, None
+
+
+def judge(pair, allowed, used, tolerance):
+    base, branch = pair.counts["base"][0], pair.counts["branch"][0]
+    rose = [c for c in GATED if branch[c] > base[c]]
+    if beyond(base["instructions"], branch["instructions"], tolerance):
+        rose.append("instructions")
+    if len(pair.cachegrind) == 2 and beyond(pair.cachegrind["base"], pair.cachegrind["branch"], tolerance):
+        rose.append("cachegrind")
+    for counter in rose:
+        if counter in pair.unsteady:
+            continue
+        key, reason = allowance(allowed, pair.benchmark, "instructions" if counter == "cachegrind" else counter)
+        if reason:
+            used.add(key)
+            pair.verdicts[counter] = ("allowed", reason)
+        else:
+            pair.verdicts[counter] = ("fail", "")
+
+
+def quartiles(values):
+    ordered = sorted(values)
+    if len(ordered) < 4:
+        return ordered[0], statistics.median(ordered), ordered[-1]
+    return tuple(statistics.quantiles(ordered, n=4))
+
+
+def time_both(pair, scratch):
+    options = ["--launches", str(AB_LAUNCHES), "--samples", str(AB_SAMPLES), "--warm-up-ms", str(AB_WARM_UP_MS), "--metric", "processor"]
+    results = run_both(pair, scratch, options)
+    pair.times = {side: results[side]["processor"] for side in ("base", "branch")}
+    (b1, _, b3), (n1, _, n3) = quartiles(pair.times["base"]), quartiles(pair.times["branch"])
+    pair.flag = "slower" if n1 > b3 else "faster" if n3 < b1 else ""
+
+
+def time_cell(pair):
+    if not pair.times:
+        return "—"
+    (b1, b2, b3), (n1, n2, n3) = quartiles(pair.times["base"]), quartiles(pair.times["branch"])
+    if not (b1 and b2 and b3):
+        return "—"
+    return f"{n2 / b2:.3f}× ({n1 / b3:.2f}–{n3 / b1:.2f})"
+
+
+def count_cell(pair, counter, show):
+    if not pair.counts["base"] or not pair.counts["branch"]:
+        return "—"
+    if counter == "cachegrind":
+        before, after = pair.cachegrind.get("base"), pair.cachegrind.get("branch")
+    else:
+        before, after = pair.counts["base"][0][counter], pair.counts["branch"][0][counter]
+    if before is None or after is None:
+        return "—"
+    if counter in ("instructions", "cachegrind"):
+        cell = f"{show(after)}, {after / before:.3f}×" if before else show(after)
+    else:
+        cell = show(after) if before == after else f"{show(before)} → {show(after)}"
+    verdict, _ = pair.verdicts.get(counter, ("", ""))
+    if counter in pair.unsteady:
+        return f"{cell} (unsteady)"
+    return f"**{cell}**" if verdict == "fail" else f"{cell} (allowed)" if verdict == "allowed" else cell
+
+
+def cachegrind_both(pair, scratch):
+    """Instructions of the brief run in the harness's own process, under cachegrind (valgrind's, on the PATH)."""
+    for side in ("base", "branch"):
+        done = run_command(["valgrind", "--tool=cachegrind", "--cache-sim=no", f"--cachegrind-out-file={scratch / 'cachegrind.out'}",
+                            pair.harnesses[side], "--exact", pair.benchmark.harness_name, "--in-process", *BRIEF], cwd=scratch)
+        refs = re.search(r"I\s+refs:\s+([\d,]+)", done.stderr)
+        if refs is None:
+            raise Failure("cachegrind counted nothing")
+        pair.cachegrind[side] = float(refs.group(1).replace(",", ""))
+
+
+def build_side(sable, scratch, side, folders, environment):
+    """The folders' benchmarks as one harness, by one side's compiler; None when they do not build."""
+    harness = scratch / (f"{side}-harness" if len(folders) > 1 else f"{side}-{folders[0].parent.name}-{folders[0].name}-harness")
+    try:
+        subprocess.run([str(sable), "bench", *map(str, folders), "--harness-out", str(harness)], cwd=ROOT, env=environment,
+                       check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except subprocess.CalledProcessError as error:
+        what = "its benchmarks together" if len(folders) > 1 else f"{folders[0].parent.name}/{folders[0].name}"
+        print(f"the {side}'s compiler does not build {what}:\n{error.stdout or ''}{error.stderr or ''}", file=sys.stderr)
+        return None
+    return harness
+
+
+def listing(folder, harness):
+    """The folder's benchmarks in a harness, perhaps one of several folders': those of its module."""
+    module = re.search(r"^module\s+([A-Za-z0-9_.]+)", (folder / f"{folder.name}.sb").read_text(encoding="utf-8"), re.M)
+    benchmarks = []
+    for line in run_command([harness, "--describe"]).stdout.splitlines():
+        name, *_, tags = line.split("\t")
+        if name == "filtered out" or (module and not name.startswith(module.group(1) + ".")):
+            continue
+        paren = name.find("(")
+        benchmarks.append(Benchmark(folder, name[paren:] if paren >= 0 else "", name, harness, "wall" in tags.split(",")))
+    return benchmarks
+
+
+def against_base(arguments, folders, shard, shards):
+    branch_sable = pathlib.Path(sable_executable.sable("Release")).resolve()
+    base_sable = arguments.base.resolve()
+    allowed = read_allowed(arguments.allow)
+    tolerance = arguments.instructions_tolerance
+    branch_environment = dict(os.environ)
+    base_environment = {k: v for k, v in os.environ.items() if k != "SABLE_LIBRARY_SOURCE"}
+    for setting in arguments.base_env:
+        name, _, value = setting.partition("=")
+        base_environment[name] = value
+    folders = [f for f in folders if "@bench" in (f / f"{f.name}.sb").read_text(encoding="utf-8")]
+    cachegrinding = [x for x in arguments.cachegrind.split(",") if x]
+
+    affected = affected_tests()
+    base_ref = arguments.base_ref or affected.default_base()
+    changed = affected.changed_files(base_ref)
+    reach = affected.benchmarks_for(changed, affected.Index())
+    # A folder the change touched may not build with the base: one of its own.
+    apart = [f for f in folders if any(c.startswith(f"benchmarks/{f.parent.name}/{f.name}/") for c in changed)]
+    together = [f for f in folders if f not in apart]
+
+    pairs, broken = [], []
+    with tempfile.TemporaryDirectory(prefix="sable-base-") as scratch:
+        scratch = pathlib.Path(scratch)
+        print(f"building {len(together)} folders' benchmarks together on each side, {len(apart)} apart", file=sys.stderr, flush=True)
+        harnesses = {}  # folder -> (base's, branch's)
+        if together:
+            base_harness = build_side(base_sable, scratch, "base", together, base_environment)
+            branch_harness = base_harness and build_side(branch_sable, scratch, "branch", together, branch_environment)
+            if base_harness and branch_harness:
+                harnesses.update({f: (base_harness, branch_harness) for f in together})
+            else:
+                apart += together
+        with concurrent.futures.ThreadPoolExecutor(arguments.jobs) as pool:
+            building = [(f, pool.submit(build_side, base_sable, scratch, "base", [f], base_environment),
+                         pool.submit(build_side, branch_sable, scratch, "branch", [f], branch_environment)) for f in apart]
+            for folder, base_harness, branch_harness in building:
+                base_harness, branch_harness = base_harness.result(), branch_harness.result()
+                if branch_harness is None:
+                    broken.append((folder, "does not build on the branch"))
+                elif base_harness is None:
+                    broken.append((folder, "new, or the base does not build it: nothing to compare with"))
+                else:
+                    harnesses[folder] = (base_harness, branch_harness)
+        for folder, (base_harness, branch_harness) in harnesses.items():
+            pairs += [Pair(b, base_harness, branch_harness) for b in listing(folder, branch_harness)]
+        pairs.sort(key=lambda p: (p.benchmark.group, p.benchmark.name))
+
+        used = set()
+        for pair in pairs:
+            key = pair.benchmark.key
+            print(f"{key}, counts", file=sys.stderr, flush=True)
+            try:
+                count_both(pair, scratch)
+                counts_moved = moved(pair, tolerance)
+                if counts_moved:
+                    for _ in range(2):
+                        count_both(pair, scratch)
+                    steadiness(pair, tolerance)
+                if "all" in cachegrinding or pair.benchmark.folder.name in cachegrinding or key in cachegrinding:
+                    cachegrind_both(pair, scratch)
+                judge(pair, allowed, used, tolerance)
+                reached = reach.reaches(f"{pair.benchmark.group}/{pair.benchmark.folder.name}")
+                if arguments.time_ab == "all" or (arguments.time_ab == "reached" and (reached or counts_moved)):
+                    print(f"{key}, time", file=sys.stderr, flush=True)
+                    time_both(pair, scratch)
+            except subprocess.CalledProcessError as error:
+                pair.failed = f"failed ({error.returncode})"
+                print(f"{key}: {' '.join(map(str, error.cmd))}\n{error.stdout or ''}{error.stderr or ''}", file=sys.stderr)
+            except Failure as failure:
+                pair.failed = str(failure)
+
+    about = f"{machine()}; base {version([str(base_sable), '--version'])}, branch {version([str(branch_sable), '--version'])}"
+    timed = sum(1 for p in pairs if p.times)
+    why_timed = {"all": "all of them, as asked", "none": "none, as asked"}.get(
+        arguments.time_ab, f"those the change since `{(base_ref or '?')[:12]}` can reach ({'every one' if reach.everything else f'{len(reach.benchmarks)} folders'}) and those whose counts moved")
+    notes = (
+        f"Branch over base, both on this machine. Counts are an operation's, of one brief run of each side: allocations, bytes, retains "
+        f"and releases may not rise, instructions (where the machine gives them) not by more than {tolerance:g}%; bold is a rise that "
+        f"fails, '(allowed)' one `benchmarks/allowed-increases.tsv` lists, '(unsteady)' a count a side's own runs disagree on, not held to. "
+        f"Time, of {timed} of {len(pairs)}, {why_timed}: processor time, the sides alternated over {AB_LAUNCHES} launches of {AB_SAMPLES} "
+        "samples each; the ratio of the medians, branch over base, and in brackets the lower quartiles' ratio to the upper's. "
+        "Flagged when the two middle halves do not overlap; a time never fails."
+    )
+    columns = [("allocations", count), ("bytes", size), ("retains", count), ("releases", count), ("instructions", count)]
+    if cachegrinding:
+        columns.append(("cachegrind", count))
+    rows = [["benchmark", "time", "", *("instructions (cachegrind)" if c == "cachegrind" else c for c, _ in columns)]]
+    for pair in pairs:
+        if pair.failed:
+            rows.append([pair.benchmark.title, pair.failed, "", *[""] * len(columns)])
+        else:
+            rows.append([pair.benchmark.title, time_cell(pair), pair.flag, *(count_cell(pair, c, show) for c, show in columns)])
+    heading = "## Branch over base" + (f" ({shard} of {shards})" if shards > 1 else "")
+    page = [heading, "", about, "", notes, "", "| " + " | ".join(rows[0]) + " |", "|:--" + "|--:" * (len(rows[0]) - 1) + "|"]
+    page += ["| " + " | ".join(row) + " |" for row in rows[1:]]
+    print(f"{about}\n{notes}\n\n{text(rows)}")
+
+    def rise(p, c):
+        if c == "cachegrind":
+            before, after = p.cachegrind["base"], p.cachegrind["branch"]
+        else:
+            before, after = p.counts["base"][0][c], p.counts["branch"][0][c]
+        return f"{before:,.0f} → {after:,.0f} (+{after - before:,.0f}, +{(after / before - 1) * 100 if before else math.inf:.2f}%)"
+
+    failing = [(p, c) for p in pairs for c, (verdict, _) in p.verdicts.items() if verdict == "fail"]
+    if failing:
+        page += ["", "### Counts that rose", ""]
+        page += [f"- `{p.benchmark.key}`: {c}, {rise(p, c)}" for p, c in failing]
+        page += ["", f"Each fails the run; one that is meant is a line of `benchmarks/allowed-increases.tsv` ({ALLOWED_FORM})."]
+        for p, c in failing:
+            print(f"{p.benchmark.key}: {c} rose, {rise(p, c)}", file=sys.stderr)
+    if allowed_here := [(p, c, why) for p in pairs for c, (verdict, why) in p.verdicts.items() if verdict == "allowed"]:
+        page += ["", "### Increases allowed", "", *[f"- `{p.benchmark.key}`: {c}, {why}" for p, c, why in allowed_here]]
+    problems = [(p.benchmark.key, p.failed) for p in pairs if p.failed] + [(f"{f.parent.name}/{f.name}", why) for f, why in broken]
+    if problems:
+        page += ["", "### Not compared", "", *[f"- `{key}`: {why}" for key, why in problems]]
+    if arguments.markdown:
+        with arguments.markdown.open("a", encoding="utf-8") as out:
+            out.write("\n".join(page) + "\n")
+    branch_failed = any(p.failed for p in pairs) or any(why.startswith("does not build") for _, why in broken)
+    return 1 if failing or branch_failed else 0
+
+
 def main():
     # Text is UTF-8 throughout (the sources, the programs' output, the
     # tables' '×' and 'µ'), whatever the locale says: Windows' is a code page.
@@ -388,6 +758,13 @@ def main():
     parser.add_argument("--markdown", type=pathlib.Path, metavar="FILE")
     parser.add_argument("--require", default="", metavar="LANGUAGES")
     parser.add_argument("--shard", default="1/1", metavar="I/N", help="every Nth benchmark from the Ith: one of N runners' share")
+    parser.add_argument("--base", type=pathlib.Path, metavar="SABLE", help="branch over base: the base's compiler")
+    parser.add_argument("--base-ref", metavar="REF", help="what the change is since (default: the merge base with origin/master)")
+    parser.add_argument("--base-env", action="append", default=[], metavar="NAME=VALUE", help="for the base compiler's builds")
+    parser.add_argument("--time-ab", choices=["reached", "all", "none"], default="reached", help="which benchmarks are timed against the base")
+    parser.add_argument("--allow", type=pathlib.Path, default=BENCHMARKS / "allowed-increases.tsv", metavar="FILE", help="the increases allowed, each with a reason")
+    parser.add_argument("--instructions-tolerance", type=float, default=1.0, metavar="PERCENT")
+    parser.add_argument("--cachegrind", default="", metavar="NAMES", help="instructions under cachegrind too: comma-separated names, or 'all'")
     parser.add_argument("names", nargs="*")
     arguments = parser.parse_args()
     required = [x for x in arguments.require.split(",") if x]
@@ -421,6 +798,8 @@ def main():
         folders = chosen
     # Every Nth, not a run of N: neighbours are often of one kind and cost.
     folders = folders[shard - 1 :: shards]
+    if arguments.base:
+        return against_base(arguments, folders, shard, shards)
 
     failures = []
     with tempfile.TemporaryDirectory(prefix="sable-compare-") as scratch:

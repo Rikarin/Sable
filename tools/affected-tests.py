@@ -8,6 +8,7 @@
     tools/affected-tests.py --files A B ...  for these files instead
     tools/affected-tests.py --modes default  library modes to run (default:
                                              default)
+    tools/affected-tests.py --benchmarks     the benchmarks it can reach
 
 A change is what differs from the base: commits, staged and unstaged edits,
 and new files. Each changed file is mapped to what tests it:
@@ -33,6 +34,13 @@ and new files. Each changed file is mapped to what tests it:
   scan of the library's imports;
 - docs, the spec, examples, benchmarks and the syntax's sources to the test
   files that check them.
+
+`--benchmarks` prints instead the benchmarks (benchmarks/library/ and
+programs/) the change can reach, which tools/bench/compare.py --base times
+against the base (benchmarks_for): every one for a change to the compiler
+(but its language server), to Sable.Core or Sable.Testing, or to a runtime
+file that serves Sable.Core; else those that import a changed module, or a
+module that imports it, and those whose own folder changed.
 
 The compiler's test files run with tools/compiler-tests.py, the rest with
 `sable` (tools/sable_executable.py's: $SABLE, else compiler/target/dev/sable,
@@ -345,6 +353,59 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
     return plan
 
 
+class Reach:
+    """The benchmarks a change can reach: every one, or these, each with why."""
+
+    def __init__(self) -> None:
+        self.everything: str | None = None
+        self.benchmarks: dict[str, set[str]] = defaultdict(set)
+
+    def reaches(self, key: str) -> bool:
+        return self.everything is not None or key in self.benchmarks
+
+
+def benchmark_imports() -> dict[str, set[str]]:
+    """Each benchmark's folder ('library/map-int') and the modules it imports."""
+    found: dict[str, set[str]] = {}
+    for folder in sorted({p.parent for s in ("library", "programs") for p in (ROOT / "benchmarks" / s).glob("*/*.sb")}):
+        key = f"{folder.parent.name}/{folder.name}"
+        found[key] = {m.group(1) for path in folder.glob("*.sb")
+                      for m in IMPORT.finditer(path.read_text(encoding="utf-8", errors="replace"))}
+    return found
+
+
+def benchmarks_for(files: list[str], index: Index) -> Reach:
+    reach = Reach()
+    imports = benchmark_imports()
+
+    def module_changed(module: str, why: str) -> None:
+        if module in ("Sable.Core", "Sable.Testing"):
+            reach.everything = reach.everything or f"{why} ({module}, which every benchmark uses)"
+            return
+        reaching = {module} | index.importers(module)
+        for key, imported in imports.items():
+            if imported & reaching:
+                reach.benchmarks[key].add(why)
+
+    for f in files:
+        m = re.match(r"compiler/src/(?:([A-Za-z]+)/)?(.+)\.sb$", f)
+        if m and m.group(1) != "LanguageServer":
+            reach.everything = reach.everything or f"{f} (a compiler change)"
+        m = re.match(r"runtime/(.+)\.[ch]$", f)
+        if m:
+            name = re.sub(r"^platform_|_(posix|win32|wasi)$", "", m.group(1))
+            name = re.sub(r"_(posix|win32|wasi)$", "", name)
+            for module in RUNTIME_MODULES.get(name.split("_")[0], ["Sable.Core"]):
+                module_changed(module, f)
+        m = re.match(r"lib/(Sable\.[A-Za-z0-9.]+?)/", f)
+        if m and m.group(1) in index.modules:
+            module_changed(m.group(1), f)
+        m = re.match(r"benchmarks/(library|programs)/([^/]+)/[^/]+\.sb$", f)
+        if m and f"{m.group(1)}/{m.group(2)}" in imports:
+            reach.benchmarks[f"{m.group(1)}/{m.group(2)}"].add(f)
+    return reach
+
+
 def show(plan: Plan, modes: list[str]) -> None:
     def section(title: str) -> None:
         print(f"\n{title}")
@@ -420,6 +481,8 @@ def main() -> int:
     parser.add_argument("--base", help="what the change is measured from (default: merge base with origin/master)")
     parser.add_argument("--files", nargs="+", help="these files instead of the branch's change")
     parser.add_argument("--run", action="store_true", help="run the plan")
+    parser.add_argument("--benchmarks", action="store_true",
+                        help="print the benchmarks the change can reach instead")
     parser.add_argument("--modes", default="default",
                         help="library test modes, comma-separated: default")
     args = parser.parse_args()
@@ -431,6 +494,14 @@ def main() -> int:
     files = args.files if args.files else changed_files(args.base)
     if not files:
         print("Nothing has changed.")
+        return 0
+    if args.benchmarks:
+        reach = benchmarks_for(files, Index())
+        if reach.everything:
+            print(f"Every benchmark <- {reach.everything}")
+        for key, why in sorted(reach.benchmarks.items()):
+            if not reach.everything:
+                print(f"  {key:<40} <- {sorted(why)[0]}")
         return 0
     selection = None if args.files else library_selection(args.base)
     if selection is None and not args.files:

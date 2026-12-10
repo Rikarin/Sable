@@ -7,6 +7,19 @@
 # night at 04:00 UTC on the default branch, and on request on any branch
 # (gh workflow run benchmarks.yml --ref <branch>; `-f only=compiler` for
 # the compiler's time and memory alone).
+#
+# Dispatched on a branch (or with `-f base=<ref>` anywhere), it also holds
+# the branch to its base on the same runners (#789). The base's compiler (by
+# default of the merge base with master) is a release where the base is the
+# tag of one, ci.yml's artifact of that commit where it is still kept, else
+# built beside the branch's. Then `against-base`, sharded as `compare` and
+# beside it, runs compare.py --base: each benchmark's allocations, bytes,
+# retains, releases and (where the runner gives them) instructions, branch
+# over base, from one brief run of each, any rise failing the run unless
+# benchmarks/allowed-increases.tsv lists it; and the times, the two
+# alternated, of the benchmarks the change can reach and of those whose
+# counts moved (of all with `-f full-ab=true`). Its tables follow the others
+# in the report. The nightly run on master does none of it.
 name: Benchmarks
 
 on:
@@ -29,6 +42,19 @@ on:
         required: false
         default: false
         type: boolean
+      base:
+        description: "Branch over base: the base, a commit, branch or tag (on a branch, by default the merge base with master; on master, none)"
+        required: false
+        default: ""
+      full-ab:
+        description: "Branch over base: time every benchmark against the base, not only those the change can reach or whose counts moved"
+        required: false
+        default: false
+        type: boolean
+      cachegrind:
+        description: "Branch over base: instructions under cachegrind too (valgrind, from the runner's apt), of these benchmarks: comma-separated names, or all"
+        required: false
+        default: ""
 
 concurrency:
   group: benchmarks-${{ github.ref }}
@@ -120,10 +146,163 @@ jobs:
           name: benchmarks-${{ matrix.shard }}
           path: benchmarks.md
 
-  # The shards' reports, in order, as the run's summary and one artifact.
+  # The base's compiler, for a branch run's against-base jobs: of the commit
+  # the input names, else of the merge base with master. A release where the
+  # base is the tag of one (bootstrap.py, checked against the release's
+  # SHA256SUMS), else ci.yml's artifact of that commit where it is still kept
+  # (three days), else built as the branch's is, beside it and at once.
+  base:
+    name: The base's compiler (Linux)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.only != 'compiler' && (inputs.base != '' || github.ref_name != github.event.repository.default_branch) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      sha: ${{ steps.which.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Which base
+        id: which
+        env:
+          BASE: ${{ inputs.base }}
+          MASTER: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ -n "$BASE" ]; then
+            sha=$(git rev-parse --verify --quiet "$BASE^{commit}" || git rev-parse --verify "origin/$BASE^{commit}")
+          else
+            sha=$(git merge-base HEAD "origin/$MASTER")
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=$(git tag --points-at "$sha" --list 'v*' | head -n 1)" >> "$GITHUB_OUTPUT"
+          echo "The base is $sha: $(git log -1 --format=%s "$sha")"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: A release, or ci.yml's artifact
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.which.outputs.sha }}
+          TAG: ${{ steps.which.outputs.tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/base"
+          if [ -n "$TAG" ]; then
+            cp tools/bootstrap/release.txt "$RUNNER_TEMP/base-release.txt"
+            if python -I tools/bootstrap/bootstrap.py pin "$TAG" --pin "$RUNNER_TEMP/base-release.txt" &&
+               sable=$(python -I tools/bootstrap/bootstrap.py fetch --pin "$RUNNER_TEMP/base-release.txt" --into "$RUNNER_TEMP/release"); then
+              cp "$sable" "$RUNNER_TEMP/base/sable"
+              echo "The base's compiler is the release $TAG"
+            fi
+          fi
+          if [ ! -f "$RUNNER_TEMP/base/sable" ]; then
+            for run in $(gh run list -R "$GITHUB_REPOSITORY" -w ci.yml --commit "$SHA" -L 5 --json databaseId --jq '.[].databaseId'); do
+              if gh run download "$run" -R "$GITHUB_REPOSITORY" -n compiler-in-sable-release-Linux -D "$RUNNER_TEMP/base"; then
+                echo "The base's compiler is ci.yml's, of run $run"
+                break
+              fi
+            done
+          fi
+          echo "found=$([ -f "$RUNNER_TEMP/base/sable" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the compiler
+        if: ${{ steps.reuse.outputs.found == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiler-base-release-Linux
+          path: ${{ runner.temp }}/base/sable
+          retention-days: 3
+          if-no-files-found: error
+
+      - uses: actions/checkout@v4
+        if: ${{ steps.reuse.outputs.found != 'true' }}
+        with:
+          ref: ${{ steps.which.outputs.sha }}
+          path: base
+
+      - uses: ./.github/actions/build-port
+        if: ${{ steps.reuse.outputs.found != 'true' }}
+        with:
+          directory: base
+          artifact: compiler-base-release-Linux
+
+  # Branch over base (compare.py --base, benchmarks/README.md "Branch over
+  # base"): compare's shards, each on a runner of its own beside them, with
+  # both compilers on that runner, so that the two sides' times compare.
+  # What fails it is a count that rose and that
+  # benchmarks/allowed-increases.tsv does not list, or a benchmark the branch
+  # does not build or run; never a time.
+  against-base:
+    name: Branch over base (${{ matrix.shard }} of 4)
+    needs: [build, base]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.base.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      SABLE: ${{ github.workspace }}/compiler/target/release/sable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # valgrind only when cachegrind is asked for, from the runner's apt as
+      # clang is: a tool of CI's, nothing Sable links.
+      - name: Install clang
+        env:
+          CACHEGRIND: ${{ inputs.cachegrind }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang ${CACHEGRIND:+valgrind}
+
+      # `sable bench --counters` reads instructions where perf_event_paranoid
+      # is 2 or less and the virtual machine has counters: the first is set
+      # here; the table's instructions column says whether the second held.
+      - name: Let the processor's counters be read
+        run: sudo sysctl -w kernel.perf_event_paranoid=1 || true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-release-Linux
+          path: compiler/target/release
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-base-release-Linux
+          path: ${{ runner.temp }}/base
+
+      - name: The compilers
+        run: chmod +x "$SABLE" "$RUNNER_TEMP/base/sable"
+
+      - name: Compare
+        id: compare
+        env:
+          BASE_REF: ${{ needs.base.outputs.sha }}
+          TIME_AB: ${{ inputs.full-ab && 'all' || 'reached' }}
+          CACHEGRIND: ${{ inputs.cachegrind }}
+        run: tools/bench/compare.py --base "$RUNNER_TEMP/base/sable" --base-ref "$BASE_REF" --time-ab "$TIME_AB" --cachegrind "$CACHEGRIND" --shard "${{ matrix.shard }}/4" --markdown against-base.md
+
+      - name: Keep the report
+        if: ${{ !cancelled() && steps.compare.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: against-base-${{ matrix.shard }}
+          path: against-base.md
+
+  # The shards' reports, in order, as the run's summary and one artifact;
+  # on a branch run, branch over base's after them.
   report:
     name: Benchmarks report
-    needs: compare
+    needs: [compare, against-base]
     if: ${{ !cancelled() && inputs.only != 'compiler' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -132,7 +311,14 @@ jobs:
         with:
           pattern: benchmarks-*
 
+      - uses: actions/download-artifact@v4
+        if: ${{ needs.against-base.result != 'skipped' }}
+        with:
+          pattern: against-base-*
+
       - name: Report
+        env:
+          AGAINST_BASE: ${{ needs.against-base.result != 'skipped' }}
         run: |
           for shard in 1 2 3 4; do
             if [ -f "benchmarks-$shard/benchmarks.md" ]; then
@@ -141,6 +327,15 @@ jobs:
               printf '## Sable against .NET, Rust, C and Go (%s of 4)\n\nNo report: the shard failed before it wrote one; see its log.\n\n' "$shard"
             fi
           done > benchmarks.md
+          if [ "$AGAINST_BASE" = true ]; then
+            for shard in 1 2 3 4; do
+              if [ -f "against-base-$shard/against-base.md" ]; then
+                cat "against-base-$shard/against-base.md"
+              else
+                printf '## Branch over base (%s of 4)\n\nNo report: the shard failed before it wrote one; see its log.\n\n' "$shard"
+              fi
+            done >> benchmarks.md
+          fi
           cat benchmarks.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Keep the report

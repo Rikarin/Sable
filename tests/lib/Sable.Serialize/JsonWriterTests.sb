@@ -105,6 +105,45 @@ fn asciiAloneIsWrittenWhenAskedFor(_ text: String, _ json: String) {
     }, "{\(json):null}")
 }
 
+// What .NET's Utf8JsonWriter writes with JavaScriptEncoder.Default.
+@test(arguments: [
+    ("plain", "\"plain\""), ("<a href='x'>", "\"\\u003Ca href=\\u0027x\\u0027\\u003E\""),
+    ("&+`\"\\/", "\"\\u0026\\u002B\\u0060\\u0022\\\\/\""), ("\n\r\t\u{8}\u{C}\u{1}\u{7F}", "\"\\n\\r\\t\\b\\f\\u0001\\u007F\""),
+    ("é€😀", "\"\\u00E9\\u20AC\\uD83D\\uDE00\""), ("a long text, and then </script> in it", "\"a long text, and then \\u003C/script\\u003E in it\""),
+])
+fn anEncoderDecidesWhatIsEscaped(_ text: String, _ json: String) {
+    let options = PrintOptions(encoder: TextEncoder(.JavaScript))
+    assertEqual(written(options) { w in w.writeString(text) }, json)
+    assertEqual(written(options) { w in w.writeString(utf8: bytes(text)) }, json)
+    assertEqual(written(options) { w in
+        w.writeBeginObject()
+        w.writeKey(text)
+        w.writeNull()
+        w.writeEndObject()
+    }, "{\(json):null}")
+
+    var reader = JsonReader(json)
+    _ = try! reader.next()
+    assertEqual(try! reader.string(), text)
+}
+
+@test
+fn anEncoderAllowsItsRanges() {
+    let latin = TextEncoder(.JavaScript, allowing: [UnicodeRange.basicLatin, UnicodeRange.latin1Supplement])
+    expect(written(PrintOptions(encoder: latin)) { w in w.writeString("é😀\u{A0}\u{AD}") } == "\"é\\uD83D\\uDE00\u{A0}\\u00AD\"", "a soft hyphen is a format character")
+    expect(written(PrintOptions(asciiOnly: true, encoder: latin)) { w in w.writeString("é<") } == "\"\\u00E9\\u003C\"")
+    expect(written(PrintOptions(encoder: TextEncoder.relaxedJson)) { w in w.writeString("<é😀\"\\\u{7F}\u{2028}") } == "\"<é😀\\\"\\\\\\u007F\\u2028\"")
+}
+
+@test
+fn anEncoderWritesLongTextsAndThePrinterUsesIt() {
+    let long = "<é".repeated(3000)
+    let json = written(PrintOptions(encoder: TextEncoder(.JavaScript))) { w in w.writeString(long) }
+    expect(json == "\"" + "\\u003C\\u00E9".repeated(3000) + "\"")
+    let value = object([member("b", text("</script>")), member("a", array([text("&")]))])
+    expect(renderWith(value, PrintOptions(sortKeys: true, encoder: TextEncoder(.JavaScript))) == "{\"a\":[\"\\u0026\"],\"b\":\"\\u003C/script\\u003E\"}")
+}
+
 @test
 fn unsignedNumbersAndFloatsAreWrittenInFull() throws {
     let wide: U64[>..] = [0, 9999999999999999999, 10000000000000000000, U64.max]
@@ -398,6 +437,11 @@ fn bytesWrittenAsAStringAreUtf8() {
     writer.writeString(utf8: [0xFF])
 }
 #endif
+
+@test(traps: "not a JavaScript one")
+fn anEncoderOfJsonIsAJavaScriptOne() {
+    _ = JsonWriter(options: PrintOptions(encoder: TextEncoder(.Html)))
+}
 
 @test(traps: "has its end in its text")
 fn aCommentDoesNotEndItself() {

@@ -43,11 +43,16 @@ public struct JsonWriter {
     var isAfterKey: Bool = false
     var flushed: Int = 0
 
+    // The ASCII characters the options' encoder escapes, a bit each.
+    var encodesLow: U64 = 0
+    var encodesHigh: U64 = 0
+
     /// A writer of compact JSON, or as the options say (`sortKeys` aside,
     /// which is the printer's).
     public init(options: PrintOptions = compact()) {
         self.options = options
         self.indent = options.indent
+        takeEncoder()
     }
 
     /// A writer into the array's room, what it held dropped.
@@ -55,6 +60,24 @@ public struct JsonWriter {
         self.options = options
         self.indent = options.indent
         buffer = move bytes
+        takeEncoder()
+    }
+
+    mutating fn takeEncoder() {
+        guard let encoder = options.encoder else {
+            return
+        }
+
+        precondition(encoder.context == .JavaScript, "a JSON writer's encoder is not a JavaScript one")
+        for code in 0..<0x80 {
+            if !encoder.allows(Char.fromCodePoint(value: code)!) {
+                if code < 64 {
+                    encodesLow = encodesLow | 1 << U64(code)
+                } else {
+                    encodesHigh = encodesHigh | 1 << U64(code - 64)
+                }
+            }
+        }
     }
 
     // ---- What is written -----------------------------------------------------
@@ -231,7 +254,7 @@ public struct JsonWriter {
     /// A string, from its UTF-8; bytes that are not trap in a debug build.
     public mutating fn writeString(utf8 value: U8[:]) {
         assert(Runtime.validateUtf8(bytes: value) < 0, "a JSON string is written from bytes that are not UTF-8")
-        if options.asciiOnly {
+        if options.asciiOnly || options.encoder != none {
             unsafe {
                 writeString(Runtime.stringFromValidUtf8(value))
             }
@@ -545,6 +568,11 @@ public struct JsonWriter {
     // A string, quoted: eight bytes looked at and written at once, as far as
     // none of them is to be escaped. There is room for it and its quotes.
     mutating fn quoted(_ text: String) {
+        if let encoder = options.encoder {
+            encoded(text, encoder)
+            return
+        }
+
         put(0x22)
         let length = text.utf8Count
         let asciiOnly = options.asciiOnly
@@ -563,6 +591,50 @@ public struct JsonWriter {
             }
         }
 
+        put(0x22)
+    }
+
+    // A string, quoted, escaped where the encoder says, as it says: runs of
+    // what it allows copied as they are. There is room for the quotes.
+    @inline(never)
+    mutating fn encoded(_ text: String, _ encoder: TextEncoder) {
+        put(0x22)
+        let bytes = text.utf8
+        let length = text.utf8Count
+        let asciiOnly = options.asciiOnly
+        var run = 0
+        var i = 0
+        while i < length {
+            let byte = bytes[i]
+            var width = 1
+            var code = Int(byte)
+            if byte < 0x80 {
+                if ((byte < 64 ? encodesLow : encodesHigh) >> U64(byte & 63) & 1) == 0 {
+                    i += 1
+                    continue
+                }
+            } else {
+                width = byte < 0xE0 ? 2 : byte < 0xF0 ? 3 : 4
+                code = Int(byte) & (0x7F >> width)
+                for k in i + 1..<i + width {
+                    code = code << 6 | Int(bytes[k]) & 0x3F
+                }
+
+                if !asciiOnly && encoder.allows(Char.fromCodePoint(value: code)!) {
+                    i += width
+                    continue
+                }
+            }
+
+            append(text, run, i)
+            reserve(16)
+            count += encoder.escape(Char.fromCodePoint(value: code)!, into: &buffer, at: count)
+            i += width
+            run = i
+        }
+
+        append(text, run, length)
+        reserve(1)
         put(0x22)
     }
 

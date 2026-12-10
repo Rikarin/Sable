@@ -131,7 +131,8 @@ skipped, with what it is.
 `fetch.py` downloads what `run.py` reads, each file checked against its
 SHA-256: `data/pqc/acvp/<name>.json`, the `internalProjection.json` of
 ML-KEM-keyGen-FIPS203, ML-KEM-encapDecap-FIPS203, ML-DSA-keyGen-FIPS204,
-ML-DSA-sigGen-FIPS204 and ML-DSA-sigVer-FIPS204 of
+ML-DSA-sigGen-FIPS204, ML-DSA-sigVer-FIPS204, SLH-DSA-keyGen-FIPS205,
+SLH-DSA-sigGen-FIPS205 and SLH-DSA-sigVer-FIPS205 of
 https://github.com/usnistgov/ACVP-Server at
 `c719d09ba78c58c8a2083f0967c23fafb2e088bc` (public domain in the United
 States), and `data/pqc/wycheproof/mlkem_*.json` and `mldsa_*.json`, the
@@ -144,8 +145,13 @@ FIPS 203's checks (§7.2, §7.3) refused. ML-DSA's keys are made of their seeds,
 and signatures made and checked of messages in a context, of digests
 (HashML-DSA), of μ given, and of M′ given (the internal interface, μ made by
 the script's program); deterministically or with the randomness given.
-Skipped are the digests of hashes the library has not: SHA-224, SHA-512/224,
-SHA-512/256, SHA3-224 and SHAKE.
+SLH-DSA's keys of every parameter set are made of their seeds, and
+signatures made and checked of messages in a context and of digests
+(HashSLH-DSA), deterministically or with the randomness given. Skipped are
+the digests of hashes the library has not: SHA-224, SHA-512/224,
+SHA-512/256, SHA3-224 and SHAKE; and SLH-DSA's internal interface, M′ given,
+which the library does not offer. `--only mlkem,mldsa,slhdsa` runs some of
+the three; SLH-DSA's "s" sets are slow to sign, minutes of the run.
 
 ## x509: x509-limbo
 

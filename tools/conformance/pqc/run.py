@@ -131,17 +131,48 @@ def wycheproof_ml_dsa(file, data):
                 tally.skip(kind, "of a kind the script does not know")
 
 
+def acvp_slh_dsa(data):
+    for group in data.get("SLH-DSA-keyGen-FIPS205", {}).get("testGroups", []):
+        set = group["parameterSet"].removeprefix("SLH-DSA-")
+        for test in group["tests"]:
+            ask("ACVP SLH-DSA keyGen", f"slhdsa keygen {set} {word(test['skSeed'])} {word(test['skPrf'])} {word(test['pkSeed'])}", equals(test["pk"] + " " + test["sk"]), f"{group['parameterSet']} {test['tcId']}")
+    for mode in ("sigGen", "sigVer"):
+        for group in data.get(f"SLH-DSA-{mode}-FIPS205", {}).get("testGroups", []):
+            set, kind = group["parameterSet"].removeprefix("SLH-DSA-"), signature_kind(group)
+            part = f"ACVP SLH-DSA {mode} {kind}"
+            for test in group["tests"]:
+                hash = test.get("hashAlg", "none")
+                if kind == "internal":
+                    tally.skip(part, "of the internal interface, which the library does not offer")
+                    continue
+                if kind == "prehash" and hash not in HASHES:
+                    tally.skip(part, f"of {hash}, which the library has not")
+                    continue
+                describe = f"{group['parameterSet']} {test['tcId']}: {test.get('reason', '')}"
+                if mode == "sigGen":
+                    rnd = word(test.get("additionalRandomness", "")) if not group["deterministic"] else "-"
+                    ask(part, f"slhdsa sign {set} {word(test['sk'])} {kind} {word(test.get('context', ''))} {rnd} {word(test['message'])} {hash}", equals(test["signature"]), describe)
+                else:
+                    ask(part, f"slhdsa verify {set} {word(test['pk'])} {kind} {word(test.get('context', ''))} {word(test['message'])} {word(test['signature'])} {hash}", equals("valid" if test["testPassed"] else "invalid"), describe)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("data", type=pathlib.Path)
+    parser.add_argument("--only", default="mlkem,mldsa,slhdsa", help="the algorithms to run, apart by commas")
     arguments = parser.parse_args()
+    only = arguments.only.split(",")
     acvp = {file.stem: json.loads(file.read_text(encoding="utf-8")) for file in sorted((arguments.data / "acvp").glob("*.json"))}
-    acvp_ml_kem(acvp)
-    acvp_ml_dsa(acvp)
-    for file in sorted((arguments.data / "wycheproof").glob("mlkem_*.json")):
-        wycheproof_ml_kem(file.name, json.loads(file.read_text(encoding="utf-8")))
-    for file in sorted((arguments.data / "wycheproof").glob("mldsa_*.json")):
-        wycheproof_ml_dsa(file.name, json.loads(file.read_text(encoding="utf-8")))
+    if "mlkem" in only:
+        acvp_ml_kem(acvp)
+        for file in sorted((arguments.data / "wycheproof").glob("mlkem_*.json")):
+            wycheproof_ml_kem(file.name, json.loads(file.read_text(encoding="utf-8")))
+    if "mldsa" in only:
+        acvp_ml_dsa(acvp)
+        for file in sorted((arguments.data / "wycheproof").glob("mldsa_*.json")):
+            wycheproof_ml_dsa(file.name, json.loads(file.read_text(encoding="utf-8")))
+    if "slhdsa" in only:
+        acvp_slh_dsa(acvp)
     answers = common.ask(common.build(HERE / "answer.sb"), [line for _, line, _, _ in asked])
     for (part, line, check, describe), answer in zip(asked, answers):
         tally.check(part, check(answer), f"{describe}: answered {answer[:200]}")

@@ -1,0 +1,152 @@
+module Sable.Crypto
+
+/// An SLH-DSA key to sign with (FIPS 205): signatures whose strength rests on
+/// that of a hash function alone, the most conservative of the post-quantum
+/// kinds; a key is small, a signature large and slow to make (the "s" sets
+/// slower than the "f").
+///
+/// A signature is hedged with fresh randomness of n bytes, unless other is
+/// given; the public seed, the first half of the public key, as randomness
+/// makes it FIPS 205's deterministic variant. A context of up to 255 bytes,
+/// which the verifier must give too, keeps signatures for one purpose from
+/// passing for another.
+///
+/// ```sable
+/// let key = SlhDsaPrivateKey<SlhDsaShake128f>.generate()
+/// let message = "a message".utf8.toArray()
+/// let signature = try! key.sign(message)
+/// assert(key.publicKey.isValid(signature, for: message))
+/// assert(!key.publicKey.isValid(signature, for: "another".utf8.toArray()))
+/// ```
+public struct SlhDsaPrivateKey<Parameters: SlhDsaParameters>: Equatable, Debug, Sendable {
+    // SK.seed, SK.prf, PK.seed and PK.root, n bytes each.
+    let memory: SecretMemory
+
+    /// The key others check the signatures with.
+    public let publicKey: SlhDsaPublicKey<Parameters>
+
+    /// The key of its 4n bytes, as FIPS 205 encodes it: SK.seed, SK.prf,
+    /// PK.seed and PK.root. The root is taken as it is, not worked out
+    /// again; a wrong one makes signatures that are not valid.
+    ///
+    /// ```sable
+    /// let key = SlhDsaPrivateKey<SlhDsaSha2_128f>.generate()
+    /// assert(try! SlhDsaPrivateKey<SlhDsaSha2_128f>(key.bytes()) == key)
+    /// ```
+    public init(_ bytes: U8[:]) throws(CryptoError) {
+        let set = Parameters.parameterSet
+        if bytes.count != set.privateKeyByteCount {
+            throw .InvalidKey(reason: "an \(set.description()) private key of \(bytes.count) bytes, not \(set.privateKeyByteCount)")
+        }
+
+        memory = SecretMemory(bytes)
+        publicKey = SlhDsaPublicKey(checked: bytes[2 * set.n...].toArray())
+    }
+
+    /// The key of its three seeds of n bytes (FIPS 205's slh_keygen_internal):
+    /// the same seeds are the same key.
+    ///
+    /// ```sable
+    /// let seed = U8[>..](repeating: 7, count: 16)
+    /// let key = try! SlhDsaPrivateKey<SlhDsaShake128f>(secretSeed: seed, prfSeed: seed, publicSeed: seed)
+    /// assert(key.publicKey.bytes[..<16] == seed)
+    /// ```
+    public init(secretSeed: U8[:], prfSeed: U8[:], publicSeed: U8[:]) throws(CryptoError) {
+        let set = Parameters.parameterSet
+        if secretSeed.count != set.n || prfSeed.count != set.n || publicSeed.count != set.n {
+            throw .InvalidKey(reason: "\(set.description())'s seeds are of \(set.n) bytes each, not \(secretSeed.count), \(prfSeed.count) and \(publicSeed.count)")
+        }
+
+        self.init(checked: secretSeed, prfSeed, publicSeed)
+    }
+
+    init(checked secretSeed: U8[:], _ prfSeed: U8[:], _ publicSeed: U8[:]) {
+        let set = Parameters.parameterSet
+        var scheme = SlhDsaScheme(set, publicSeed: publicSeed, secretSeed: secretSeed)
+        let root = scheme.root()
+        scheme.done()
+        let n = set.n
+        memory = SecretMemory(count: 4 * n)
+        unsafe {
+            store(secretSeed, at: memory.address)
+            store(prfSeed, at: memory.address + n)
+            store(publicSeed, at: memory.address + 2 * n)
+            store(root, at: memory.address + 3 * n)
+        }
+
+        var publicBytes = publicSeed.toArray()
+        publicBytes.append(contentsOf: root)
+        publicKey = SlhDsaPublicKey(checked: publicBytes)
+    }
+
+    /// A new key from the system's random source.
+    public static fn generate() -> SlhDsaPrivateKey<Parameters> {
+        let n = Parameters.parameterSet.n
+        var seeds = SecureRandom.bytes(3 * n)
+        let key = SlhDsaPrivateKey(checked: seeds[..<n], seeds[n..<2 * n], seeds[2 * n...])
+        seeds.zeroSecurely()
+        return key
+    }
+
+    /// The key's 4n bytes.
+    public fn bytes() -> U8[>..] {
+        return memory.bytes(from: 0, count: memory.count)
+    }
+
+    /// The message's signature (slh_sign), in a context of up to 255 bytes.
+    /// The randomness is n bytes, or none for fresh ones.
+    ///
+    /// ```sable
+    /// let key = SlhDsaPrivateKey<SlhDsaShake128f>.generate()
+    /// let signature = try! key.sign([1, 2, 3], context: [9])
+    /// assert(key.publicKey.isValid(signature, for: [1, 2, 3], context: [9]))
+    /// assert(!key.publicKey.isValid(signature, for: [1, 2, 3]))
+    /// ```
+    public fn sign(_ message: U8[:], context: U8[:] = [], randomness: U8[:]? = none) throws(CryptoError) -> U8[>..] {
+        return try signWith(messagePrefix(context: context, digest: none, hash: none), message, randomness)
+    }
+
+    /// The signature of a digest by a hash (hash_slh_sign, FIPS 205
+    /// Algorithm 23): of a message too long to hold, hashed as it went by.
+    ///
+    /// ```sable
+    /// let key = SlhDsaPrivateKey<SlhDsaSha2_128f>.generate()
+    /// let digest = Sha256.hash([1, 2, 3]).bytes
+    /// let signature = try! key.sign(digest: digest, hash: .Sha256)
+    /// assert(key.publicKey.isValid(signature, digest: digest, hash: .Sha256))
+    /// ```
+    public fn sign(digest: U8[:], hash: HashAlgorithm, context: U8[:] = [], randomness: U8[:]? = none) throws(CryptoError) -> U8[>..] {
+        return try signWith(messagePrefix(context: context, digest: digest, hash: hash), digest, randomness)
+    }
+
+    fn signWith(_ domain: U8[:], _ message: U8[:], _ randomness: U8[:]?) throws(CryptoError) -> U8[>..] {
+        let set = Parameters.parameterSet
+        let n = set.n
+        if let given = randomness {
+            if given.count != n {
+                throw .InvalidParameter(reason: "\(set.description())'s randomness is of \(n) bytes, not \(given.count)")
+            }
+        }
+
+        var secretSeed = memory.bytes(from: 0, count: n)
+        var prfKey = memory.bytes(from: n, count: n)
+        var fresh = randomness == none ? SecureRandom.bytes(n) : randomness!.toArray()
+        var scheme = SlhDsaScheme(set, publicSeed: publicKey.bytes[..<n], secretSeed: secretSeed)
+        let signature = scheme.sign(domain, message, prfKey: prfKey, root: publicKey.bytes[n...], randomness: fresh)
+        scheme.done()
+        secretSeed.zeroSecurely()
+        prfKey.zeroSecurely()
+        fresh.zeroSecurely()
+        return signature
+    }
+
+    /// Whether the two are the same key, in constant time.
+    public operator == (lhs: SlhDsaPrivateKey<Parameters>, rhs: SlhDsaPrivateKey<Parameters>) -> Bool {
+        return secretsEqual(lhs.memory, rhs.memory, count: Parameters.parameterSet.privateKeyByteCount)
+    }
+
+    /// What kind of key it is, and not what it is.
+    public fn debugDescription() -> String {
+        return "SlhDsaPrivateKey<\(Parameters.parameterSet.description())>"
+    }
+}

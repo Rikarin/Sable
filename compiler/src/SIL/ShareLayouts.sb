@@ -1,0 +1,1014 @@
+module Compiler.SIL
+
+// A generic function's copies for class references shared (#639).
+
+import Sable.Collections
+import Sable.IO
+
+/// In a build for size ('-Os', '-Oz'), keeps one body of a generic
+/// function's copies whose code differs only in which class each holds a
+/// reference to (.NET's '__Canon', Swift's prespecialisation for
+/// 'AnyObject'): 'keep<Dog>' and 'keep<Cat>', which only copy, destroy,
+/// store and pass on their 'T', are one function.
+///
+/// Every build specialises generics (docs/06 §6.2): each copy is lowered
+/// for its types, and here two are compared, block by block and
+/// instruction by instruction. They are alike where each instruction of one
+/// is the other's but for the classes a value of it is a reference to, and
+/// only where nothing depends on which class that is: a class's reference
+/// is copied, destroyed, stored, loaded, passed and returned the same
+/// whatever the class. Anything that asks the class itself — an object
+/// made ('alloc_ref'), a field's address, a method from the vtable, a
+/// cast, the metadata, a builtin (a describer, a dynamic cast, a hash) —
+/// must be the same in both, types and all. A call is alike where its
+/// callee is the same function, or copies of one shared already; so a
+/// chain of copies is shared from its leaves, over rounds, until a round
+/// shares nothing more. The two classes of each pair must also look alike
+/// to the passes after this one, which reason by a value's class: both may
+/// run a deinit as they go or neither, and both may be held weakly or
+/// neither (SilModule.mayRunDeinit, ForwardCopies.movesUnseen).
+///
+/// Copies the same, types and all — a generic type's static helper that
+/// does not use its type parameters — are left to LLVM, which merges
+/// what is the same after its inliner has had it: shared here, they
+/// would change what it inlines, and not always for the smaller.
+///
+/// Of copies alike, the first in the module is kept; a call of another
+/// calls it instead, each argument of another class seen as the class it
+/// takes ('unchecked_ref_cast [layout]', or 'upcast [owned] [layout]'
+/// for one it takes), and a result of another class taken as the caller's.
+/// A copy something else names — a vtable, a witness table, a closure,
+/// another unit — stays, its body that call alone. Only the parameters and
+/// the result may differ, and only as a class; a copy with an optional,
+/// a tuple or a struct of another class in its signature is not shared.
+///
+/// Where the SIL inliner runs after ('-Os'), a copy it would inline is
+/// left as it is: inlined, its code is the caller's, which the ARC passes
+/// then tidy with the caller's — a call of a copy shared would keep that
+/// from them and cost more than it saves. It is still alike for its
+/// callers' comparison: shared or not, it does the same. Without the
+/// inliner ('-Oz'), every copy alike is shared.
+///
+/// 'SABLE_SHARE_LAYOUTS=0' turns the pass off; 'SABLE_SHARE_LAYOUTS_TRACE=1'
+/// names each copy shared, and the one it shares.
+public final class ShareLayouts: SilPass {
+    /// The most rounds: each may share the callers of what the last shared.
+    static let rounds: Int = 8
+
+    /// Whether the SIL inliner runs after: what it would inline is left.
+    let inlining: Bool
+
+    public init(inlining: Bool = false) {
+        self.inlining = inlining
+    }
+
+    public var name: String => "share-layouts"
+
+    /// Whether the pass runs: unless 'SABLE_SHARE_LAYOUTS' is '0', 'off' or 'false'.
+    public static var enabled: Bool {
+        get {
+            if let setting = Environment.variable("SABLE_SHARE_LAYOUTS") {
+                return !(setting == "0" || setting == "off" || setting == "false" || setting == "no")
+            }
+
+            return true
+        }
+    }
+
+    public fn run(_ function: SilFunction) {
+        if let silModule = function.owningModule {
+            runModule(silModule)
+        }
+    }
+
+    public fn runModule(_ silModule: SilModule) {
+        // A program built for hot reload replaces a function's body by its
+        // name, which a shared one no longer has.
+        if !ShareLayouts.enabled || silModule.hotManifest != none || silModule.hotPatch {
+            return
+        }
+
+        let sharing = LayoutSharing(silModule)
+        sharing.findShared()
+        if sharing.shared.isEmpty {
+            return
+        }
+
+        sharing.rewrite(inlining)
+    }
+}
+
+/// The copies of a module that are alike, and what is done with them.
+final class LayoutSharing {
+    let silModule: SilModule
+
+    /// For each copy alike another, the copy it is alike: one never
+    /// alike an earlier one itself.
+    var shared: Dictionary<String, String> = [:]
+
+    /// The copies of 'shared' that go, their calls made calls of the kept one.
+    var moved = Set<String>()
+
+    /// The order in which copies were shared, for a stable rewrite.
+    var order: String[>..] = []
+
+    init(_ silModule: SilModule) {
+        self.silModule = silModule
+    }
+
+    /// The copy a function is, or shares.
+    fn kept(_ name: String) -> String => shared[name] ?? name
+
+    /// Whether a function can be shared, or kept for others: a copy of a
+    /// generic function ('$of$'), with a body, that is neither compiled
+    /// once for every type nor async, nor marked for coverage or vectorised,
+    /// nor where the program starts or C calls it.
+    fn candidate(_ function: SilFunction) -> Bool {
+        if function.blocks.isEmpty || !function.name.contains("$of$") || function.isUnspecialised || function.type.isAsync || function.vectorised {
+            return false
+        }
+
+        if !function.decisions.isEmpty || !function.associatedMetadata.isEmpty || function.hiddenFrame != none {
+            return false
+        }
+
+        if silModule.entryPoint == function.name || silModule.exports[function.name] != none {
+            return false
+        }
+
+        return true
+    }
+
+    /// What two copies alike have the same of: the generic function's name,
+    /// the parameters' count, and each block's arguments and instructions
+    /// by their opcodes.
+    static fn shape(_ function: SilFunction) -> String {
+        var text = function.name.split("$of$", maxSplits: 1)[0]
+        text += "|\(function.type.parameters.count)"
+        for block in function.blocks {
+            text += "|\(block.arguments.count):"
+            for instruction in block.instructions {
+                text += instruction.opcode
+                text += ","
+            }
+        }
+
+        return text
+    }
+
+    /// Finds the copies alike, in rounds: in each, a copy is compared with
+    /// the copies of its shape kept so far, and shares the first alike.
+    fn findShared() {
+        var groups: Dictionary<String, SilFunction[>..]> = [:]
+        var keys: String[>..] = []
+        for function in silModule.functions {
+            if !candidate(function) {
+                continue
+            }
+
+            let key = LayoutSharing.shape(function)
+            if groups[key] == none {
+                keys.append(key)
+                groups[key] = []
+            }
+
+            groups[key]!.append(function)
+        }
+
+        for _ in 0..<ShareLayouts.rounds {
+            var changed = false
+            for key in keys {
+                let group = groups[key]!
+                if group.count < 2 {
+                    continue
+                }
+
+                for i in 1..<group.count {
+                    let function = group[i]
+                    if shared[function.name] != none {
+                        continue
+                    }
+
+                    for j in 0..<i {
+                        let keptOne = group[j]
+                        if shared[keptOne.name] != none {
+                            continue
+                        }
+
+                        if LayoutComparison(self, keptOne, function).alike() {
+                            shared[function.name] = keptOne.name
+                            order.append(function.name)
+                            changed = true
+                            break
+                        }
+                    }
+                }
+            }
+
+            if !changed {
+                break
+            }
+        }
+    }
+
+    /// Whether the inliner would leave the copy a call: it is
+    /// '@inline(never)', or loops, or costs more than any callee it
+    /// inlines (Inliner.inlinable), give or take a constant or two.
+    static fn staysACall(_ function: SilFunction) -> Bool {
+        if function.inline == .Never {
+            return true
+        }
+
+        if function.inline == .Always {
+            return false
+        }
+
+        if Inliner.loops(function) && !Inliner.adaptor(function) {
+            return true
+        }
+
+        let most = Inliner.singleCallerThreshold + 2 * Inliner.constantBonus
+        return Inliner.hotCost(function, most, false) > most
+    }
+
+    /// Calls each copy shared's kept one instead; what is then named only
+    /// by calls goes, and the rest become a call of the kept one. With
+    /// 'inlining', only the copies the inliner would leave a call.
+    fn rewrite(_ inlining: Bool) {
+        let tracing = Environment.variable("SABLE_SHARE_LAYOUTS_TRACE") != none
+        for name in order {
+            if let function = silModule.find(name), !inlining || LayoutSharing.staysACall(function) {
+                _ = moved.insert(name)
+                if tracing {
+                    var standardError = StandardError()
+                    standardError.write("shared \(name): \(kept(name))\n")
+                }
+            }
+        }
+
+        if moved.isEmpty {
+            return
+        }
+
+        let named = ExplodeArguments.namedElsewhere(silModule)
+        var gone = Set<String>()
+        let whole = silModule.unit == none && !silModule.isLibrary
+        for name in order {
+            guard moved.contains(name), let function = silModule.find(name), let keptOne = silModule.find(kept(name)) else {
+                continue
+            }
+
+            if whole && !named.contains(name) {
+                _ = gone.insert(name)
+            } else {
+                LayoutSharing.forward(function, keptOne)
+            }
+        }
+
+        // Every call of a copy shared, in what stays.
+        for function in silModule.functions {
+            if gone.contains(function.name) {
+                continue
+            }
+
+            redirectCalls(function)
+        }
+
+        // What still names a copy that would go keeps it, as a call of the kept one.
+        if !gone.isEmpty {
+            for function in silModule.functions {
+                if gone.contains(function.name) {
+                    continue
+                }
+
+                for block in function.blocks {
+                    for instruction in block.instructions {
+                        if let reference = instruction as? FunctionRefInst, gone.contains(reference.function) {
+                            _ = gone.remove(reference.function)
+                            if let left = silModule.find(reference.function), let keptOne = silModule.find(kept(reference.function)) {
+                                LayoutSharing.forward(left, keptOne)
+                            }
+                        }
+                    }
+                }
+            }
+
+            _ = silModule.removeAll({ gone.contains($0.name) })
+        }
+    }
+
+    /// The calls of shared copies in a function, made calls of the kept
+    /// ones; a reference nothing uses any more goes.
+    fn redirectCalls(_ function: SilFunction) {
+        var calls: SilInstruction[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let apply = instruction as? ApplyInst, let reference = apply.callee as? FunctionRefInst, moved.contains(reference.function) {
+                    calls.append(apply)
+                } else if let tryApply = instruction as? TryApplyInst, let reference = tryApply.callee as? FunctionRefInst, moved.contains(reference.function) {
+                    calls.append(tryApply)
+                }
+            }
+        }
+
+        if calls.isEmpty {
+            return
+        }
+
+        var references: FunctionRefInst[>..] = []
+        for call in calls {
+            let reference = call.operands[0] as! FunctionRefInst
+            guard let keptOne = silModule.find(kept(reference.function)) else {
+                continue
+            }
+
+            if LayoutSharing.redirect(function, call, keptOne) && !references.contains(where: { $0 === reference }) {
+                references.append(reference)
+            }
+        }
+
+        if references.isEmpty {
+            return
+        }
+
+        let uses = Uses(function)
+        for reference in references {
+            if uses.of(reference).isEmpty, let block = reference.block {
+                SilEdit.remove(block, reference)
+            }
+        }
+    }
+
+    /// The call, of a copy shared, made a call of the copy kept: true
+    /// where it was. A 'try_apply' whose result is of another class is
+    /// left to call the copy shared, which then calls the kept one.
+    static fn redirect(_ function: SilFunction, _ call: SilInstruction, _ keptOne: SilFunction) -> Bool {
+        guard let block = call.block else {
+            return false
+        }
+
+        let location = call.location
+        let target = keptOne.type
+        if let tryApply = call as? TryApplyInst, tryApply.resultType != target.result {
+            return false
+        }
+
+        let reference = SilEdit.placed(FunctionRefInst(keptOne.name, target), block, location)
+        var before: SilInstruction[>..] = [reference]
+        var arguments: SilValue[>..] = []
+        for (i, argument) in call.operands.enumerated() {
+            if i == 0 {
+                continue
+            }
+
+            arguments.append(LayoutSharing.passed(argument, target.parameters[i - 1], target.isOwned(i - 1), block, location, &before))
+        }
+
+        let at = SilEdit.indexOf(block.instructions, call)
+        if let apply = call as? ApplyInst {
+            let made = SilEdit.placed(ApplyInst(reference, target.result, arguments), block, location)
+            made.lent = apply.lent
+            made.inlinedSite = apply.inlinedSite
+            before.append(made)
+            var result: SilValue = made
+            if apply.hasResult && apply.type != target.result {
+                result = LayoutSharing.seenAs(made, apply.type, block, location, &before)
+            }
+
+            if apply.hasResult {
+                Uses.replace(function, apply, result)
+            }
+        } else if let tryApply = call as? TryApplyInst {
+            let made = SilEdit.placed(TryApplyInst(reference, tryApply.resultType, arguments, tryApply.normal, tryApply.error), block, location)
+            made.lent = tryApply.lent
+            made.inlinedSite = tryApply.inlinedSite
+            before.append(made)
+        }
+
+        _ = block.instructions.remove(at: at)
+        var k = at
+        for instruction in before {
+            block.instructions.insert(instruction, at: k)
+            k += 1
+        }
+
+        return true
+    }
+
+    /// An argument as a parameter of the type takes it: itself where the
+    /// type is its own; else seen as that class — borrowed, or for an
+    /// owned parameter taken ('upcast [owned] [layout]').
+    static fn passed(_ argument: SilValue, _ type: SilType, _ owned: Bool, _ block: SilBlock, _ location: SilLocation?, _ before: inout SilInstruction[>..]) -> SilValue {
+        if argument.type == type {
+            return argument
+        }
+
+        if owned {
+            return LayoutSharing.seenAs(argument, type, block, location, &before)
+        }
+
+        let cast = SilEdit.placed(UncheckedRefCastInst(argument, type as! ClassType, layout: true), block, location)
+        before.append(cast)
+        return cast
+    }
+
+    /// An owned object of one class taken as the other, owned too.
+    static fn seenAs(_ value: SilValue, _ type: SilType, _ block: SilBlock, _ location: SilLocation?, _ before: inout SilInstruction[>..]) -> SilValue {
+        let taken = SilEdit.placed(OwnedUpcastInst(value, type as! ClassType, layout: true), block, location)
+        before.append(taken)
+        return taken
+    }
+
+    /// A copy shared that something other than a call names: its body
+    /// made a call of the kept one, which a debugger steps through.
+    static fn forward(_ function: SilFunction, _ keptOne: SilFunction) {
+        let type = function.type
+        let target = keptOne.type
+        let location = function.blocks.isEmpty ? none : function.entry.instructions.first?.location
+        function.blocks = []
+        let entry = function.addBlock()
+        var parameters: SilValue[>..] = []
+        for parameter in type.parameters {
+            parameters.append(entry.addArgument(parameter))
+        }
+
+        var before: SilInstruction[>..] = []
+        let reference = SilEdit.placed(FunctionRefInst(keptOne.name, target), entry, location)
+        before.append(reference)
+        var arguments: SilValue[>..] = []
+        for i in 0..<parameters.count {
+            arguments.append(LayoutSharing.passed(parameters[i], target.parameters[i], target.isOwned(i), entry, location, &before))
+        }
+
+        if target.thrown == none {
+            let made = SilEdit.placed(ApplyInst(reference, target.result, arguments), entry, location)
+            before.append(made)
+            var result: SilValue? = none
+            if made.hasResult {
+                result = made.type == type.result ? made : LayoutSharing.seenAs(made, type.result, entry, location, &before)
+            }
+
+            for instruction in before {
+                _ = entry.append(instruction)
+            }
+
+            _ = entry.append(SilEdit.placed(ReturnInst(result), entry, location))
+        } else {
+            let normal = function.addBlock()
+            let error = function.addBlock()
+            let returned = target.result == SilType.unit ? none : normal.addArgument(target.result) as SilValue?
+            let thrown = error.addArgument(target.thrown!)
+            before.append(SilEdit.placed(TryApplyInst(reference, target.result, arguments, normal, error), entry, location))
+            for instruction in before {
+                _ = entry.append(instruction)
+            }
+
+            var after: SilInstruction[>..] = []
+            var result: SilValue? = returned
+            if let value = returned, value.type != type.result {
+                result = LayoutSharing.seenAs(value, type.result, normal, location, &after)
+            }
+
+            for instruction in after {
+                _ = normal.append(instruction)
+            }
+
+            _ = normal.append(SilEdit.placed(ReturnInst(result), normal, location))
+            _ = error.append(SilEdit.placed(ThrowInst(thrown), error, location))
+        }
+
+        function.trampolineTarget = keptOne.name
+        function.scopes = []
+    }
+}
+
+/// Whether one copy, 'other', is alike another, 'kept' (LayoutSharing).
+final class LayoutComparison {
+    let sharing: LayoutSharing
+    let kept: SilFunction
+    let other: SilFunction
+
+    /// Each value of 'other', the value of 'kept' it stands for.
+    var values: Dictionary<SilValue, SilValue> = [:]
+
+    /// Each block of 'other', the block of 'kept' it stands for.
+    var blocks: Dictionary<SilBlock, SilBlock> = [:]
+
+    /// Whether a pair of classes told apart was found alike, or a call of
+    /// copies shared: two copies the same but for neither are LLVM's to
+    /// merge (-fmerge-functions), after its inliner has had them.
+    var differs: Bool = false
+
+    init(_ sharing: LayoutSharing, _ kept: SilFunction, _ other: SilFunction) {
+        self.sharing = sharing
+        self.kept = kept
+        self.other = other
+    }
+
+    fn alike() -> Bool {
+        if !signatureAlike() || kept.inline != other.inline || kept.sourceFile != other.sourceFile || kept.blocks.count != other.blocks.count {
+            return false
+        }
+
+        if !LayoutComparison.sameRoots(kept.resultRoots, other.resultRoots) {
+            return false
+        }
+
+        for i in 0..<kept.blocks.count {
+            blocks[other.blocks[i]] = kept.blocks[i]
+        }
+
+        // Each value first, as a use may come before its definition in
+        // the list of blocks; then the operands and targets.
+        for i in 0..<kept.blocks.count {
+            let a = kept.blocks[i]
+            let b = other.blocks[i]
+            if a.arguments.count != b.arguments.count || a.instructions.count != b.instructions.count {
+                return false
+            }
+
+            for k in 0..<a.arguments.count {
+                if a.arguments[k].isGuaranteed != b.arguments[k].isGuaranteed || !typeAlike(a.arguments[k].type, b.arguments[k].type) {
+                    return false
+                }
+
+                values[b.arguments[k]] = a.arguments[k]
+            }
+
+            for k in 0..<a.instructions.count {
+                if !instructionAlike(a.instructions[k], b.instructions[k]) {
+                    return false
+                }
+
+                values[b.instructions[k]] = a.instructions[k]
+            }
+        }
+
+        for i in 0..<kept.blocks.count {
+            let a = kept.blocks[i]
+            let b = other.blocks[i]
+            for k in 0..<a.instructions.count {
+                if !operandsAlike(a.instructions[k], b.instructions[k]) {
+                    return false
+                }
+            }
+        }
+
+        return differs
+    }
+
+    static fn sameRoots(_ a: Int[>..]?, _ b: Int[>..]?) -> Bool {
+        if let x = a, let y = b {
+            return x == y
+        }
+
+        return a == none && b == none
+    }
+
+    /// The parameters and the result each the same type, or each a class;
+    /// the same ownership and error.
+    fn signatureAlike() -> Bool {
+        let a = kept.type
+        let b = other.type
+        if a.parameters.count != b.parameters.count || a.owned != b.owned || a.isAsync != b.isAsync {
+            return false
+        }
+
+        if !LayoutComparison.sameOptional(a.thrown, b.thrown) {
+            return false
+        }
+
+        for i in 0..<a.parameters.count {
+            if !signaturePartAlike(a.parameters[i], b.parameters[i]) {
+                return false
+            }
+        }
+
+        return signaturePartAlike(a.result, b.result)
+    }
+
+    fn signaturePartAlike(_ a: SilType, _ b: SilType) -> Bool {
+        if a == b {
+            return true
+        }
+
+        if let x = a as? ClassType, let y = b as? ClassType {
+            return classesAlike(x, y)
+        }
+
+        return false
+    }
+
+    static fn sameOptional(_ a: SilType?, _ b: SilType?) -> Bool {
+        if let x = a, let y = b {
+            return x == y
+        }
+
+        return a == none && b == none
+    }
+
+    /// Whether the passes after see the two classes' references alike:
+    /// both may run a deinit as they go, or neither, and both may go
+    /// unseen, or neither.
+    fn classesAlike(_ a: ClassType, _ b: ClassType) -> Bool {
+        if a == b {
+            return true
+        }
+
+        let known = sharing.silModule
+        differs = true
+        return known.mayRunDeinit(a) == known.mayRunDeinit(b) && ForwardCopies.movesUnseen(kept, a) == ForwardCopies.movesUnseen(other, b)
+    }
+
+    /// Whether values of the two types are laid out, copied and destroyed
+    /// alike: the same type, or a class reference each, or made of such
+    /// pairs the same way.
+    fn typeAlike(_ a: SilType, _ b: SilType) -> Bool => typeAlike(a, b, 0)
+
+    fn typeAlike(_ a: SilType, _ b: SilType, _ depth: Int) -> Bool {
+        if a == b {
+            return true
+        }
+
+        if depth > 8 {
+            return false
+        }
+
+        if let x = a as? ClassType, let y = b as? ClassType {
+            return classesAlike(x, y)
+        }
+
+        if let x = a as? AddressType, let y = b as? AddressType {
+            return typeAlike(x.pointee, y.pointee, depth + 1)
+        }
+
+        if let x = a as? TupleType, let y = b as? TupleType {
+            return typesAlike(x.elements, y.elements, depth)
+        }
+
+        if let x = a as? FunctionType, let y = b as? FunctionType {
+            return functionTypesAlike(x, y, depth)
+        }
+
+        if let x = a as? ThickFunctionType, let y = b as? ThickFunctionType {
+            return functionTypesAlike(x.signature, y.signature, depth)
+        }
+
+        if let x = a as? WeakStorageType, let y = b as? WeakStorageType {
+            return typeAlike(x.optional, y.optional, depth + 1)
+        }
+
+        if let x = a as? ArrayType, let y = b as? ArrayType {
+            return typeAlike(x.element, y.element, depth + 1)
+        }
+
+        if let x = a as? StructType, let y = b as? StructType {
+            if x.deinitFunction != y.deinitFunction || x.isInline != y.isInline || x.isPacked != y.isPacked || x.alignment != y.alignment || x.isNoncopyable != y.isNoncopyable {
+                return false
+            }
+
+            if x.fields.count != y.fields.count {
+                return false
+            }
+
+            for i in 0..<x.fields.count {
+                if x.fields[i].name != y.fields[i].name || !typeAlike(x.fields[i].type, y.fields[i].type, depth + 1) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        if let x = a as? EnumType, let y = b as? EnumType {
+            if x.isUnion != y.isUnion || x.isNoncopyable != y.isNoncopyable || x.cases.count != y.cases.count {
+                return false
+            }
+
+            for i in 0..<x.cases.count {
+                if x.cases[i].name != y.cases[i].name {
+                    return false
+                }
+
+                if let p = x.cases[i].payload, let q = y.cases[i].payload {
+                    if !typeAlike(p, q, depth + 1) {
+                        return false
+                    }
+                } else if x.cases[i].payload != none || y.cases[i].payload != none {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        return false
+    }
+
+    fn typesAlike(_ a: SilType[>..], _ b: SilType[>..], _ depth: Int) -> Bool {
+        if a.count != b.count {
+            return false
+        }
+
+        for i in 0..<a.count {
+            if !typeAlike(a[i], b[i], depth + 1) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    fn functionTypesAlike(_ a: FunctionType, _ b: FunctionType, _ depth: Int) -> Bool {
+        if a.owned != b.owned || a.isAsync != b.isAsync || !typesAlike(a.parameters, b.parameters, depth) || !typeAlike(a.result, b.result, depth + 1) {
+            return false
+        }
+
+        if let x = a.thrown, let y = b.thrown {
+            return typeAlike(x, y, depth + 1)
+        }
+
+        return a.thrown == none && b.thrown == none
+    }
+
+    /// Whether the two operand lists are the same but for the types of
+    /// their values: what reads the class the value is must see the same.
+    fn operandTypesSame(_ a: SilInstruction, _ b: SilInstruction) -> Bool {
+        for i in 0..<a.operands.count {
+            if a.operands[i].type != b.operands[i].type {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Whether two instructions are the same operation, their types alike:
+    /// what asks the class of a value must name the same types. Their
+    /// operands and targets are compared after (operandsAlike).
+    fn instructionAlike(_ a: SilInstruction, _ b: SilInstruction) -> Bool {
+        if a.opcode != b.opcode || a.operands.count != b.operands.count || a.hasResult != b.hasResult || a.inlinedSite != b.inlinedSite {
+            return false
+        }
+
+        if let x = a.location, let y = b.location {
+            if x.line != y.line || x.column != y.column {
+                return false
+            }
+        } else if a.location != none || b.location != none {
+            return false
+        }
+
+        // What asks the class itself: the same types throughout.
+        if a is AllocRefInst || a is RefElementAddrInst || a is ClassMethodInst || a is UncheckedRefCastInst || a is UpcastInst || a is OwnedUpcastInst
+            || a is BuiltinInst || a is MetadataInst || a is GlobalAddrInst || a is IntegerLiteralInst || a is FloatLiteralInst || a is StringLiteralInst {
+            if a.type != b.type || !operandTypesSame(a, b) {
+                return false
+            }
+        } else if a.hasResult && !typeAlike(a.type, b.type) {
+            return false
+        }
+
+        if let x = a as? AllocRefInst, let y = b as? AllocRefInst {
+            return x.classType == y.classType && x.onStack == y.onStack && x.unassigned == y.unassigned && x.reuse == y.reuse
+        }
+
+        if let x = a as? RefElementAddrInst, let y = b as? RefElementAddrInst {
+            return x.fieldIndex == y.fieldIndex
+        }
+
+        if let x = a as? ClassMethodInst, let y = b as? ClassMethodInst {
+            return x.method == y.method
+        }
+
+        if let x = a as? UncheckedRefCastInst, let y = b as? UncheckedRefCastInst {
+            return x.layout == y.layout
+        }
+
+        if a is UpcastInst {
+            return b is UpcastInst
+        }
+
+        if let x = a as? OwnedUpcastInst, let y = b as? OwnedUpcastInst {
+            return x.layout == y.layout
+        }
+
+        if let x = a as? BuiltinInst, let y = b as? BuiltinInst {
+            return x.name == y.name && x.inBounds == y.inBounds && x.noOverflow == y.noOverflow && x.aliasScope == y.aliasScope && x.reassociate == y.reassociate
+        }
+
+        if let x = a as? MetadataInst, let y = b as? MetadataInst {
+            return x.described == y.described
+        }
+
+        if let x = a as? GlobalAddrInst, let y = b as? GlobalAddrInst {
+            return x.global == y.global && x.valueType == y.valueType
+        }
+
+        if let x = a as? IntegerLiteralInst, let y = b as? IntegerLiteralInst {
+            return x.wideValue == y.wideValue
+        }
+
+        if let x = a as? FloatLiteralInst, let y = b as? FloatLiteralInst {
+            return SilPrinter.roundTrip(x.value) == SilPrinter.roundTrip(y.value)
+        }
+
+        if let x = a as? StringLiteralInst, let y = b as? StringLiteralInst {
+            return x.value == y.value
+        }
+
+        // What only moves a reference about: its types alike.
+        if let x = a as? FunctionRefInst, let y = b as? FunctionRefInst {
+            if x.function == y.function {
+                return true
+            }
+
+            if sharing.kept(x.function) == sharing.kept(y.function) {
+                differs = true
+                return true
+            }
+
+            // A copy that calls itself, as the other does.
+            return x.function == kept.name && y.function == other.name
+        }
+
+        if let x = a as? ApplyInst, let y = b as? ApplyInst {
+            return x.lent == y.lent
+        }
+
+        if let x = a as? TryApplyInst, let y = b as? TryApplyInst {
+            return x.lent == y.lent && typeAlike(x.resultType, y.resultType)
+        }
+
+        if a is PartialApplyInst {
+            return b is PartialApplyInst
+        }
+
+        if let x = a as? StructInst, let y = b as? StructInst {
+            return x.borrowed == y.borrowed
+        }
+
+        if let x = a as? StructExtractInst, let y = b as? StructExtractInst {
+            return x.fieldIndex == y.fieldIndex
+        }
+
+        if let x = a as? StructTakeInst, let y = b as? StructTakeInst {
+            return x.fieldIndex == y.fieldIndex
+        }
+
+        if let x = a as? StructElementAddrInst, let y = b as? StructElementAddrInst {
+            return x.fieldIndex == y.fieldIndex
+        }
+
+        if a is TupleInst {
+            return b is TupleInst
+        }
+
+        if let x = a as? TupleExtractInst, let y = b as? TupleExtractInst {
+            return x.element == y.element
+        }
+
+        if let x = a as? TupleElementAddrInst, let y = b as? TupleElementAddrInst {
+            return x.element == y.element
+        }
+
+        if let x = a as? EnumInst, let y = b as? EnumInst {
+            return x.caseIndex == y.caseIndex && x.borrowed == y.borrowed
+        }
+
+        if let x = a as? EnumPayloadAddrInst, let y = b as? EnumPayloadAddrInst {
+            return x.caseIndex == y.caseIndex
+        }
+
+        if let x = a as? SwitchEnumInst, let y = b as? SwitchEnumInst {
+            if x.takes != y.takes || x.cases.count != y.cases.count || (x.defaultTarget == none) != (y.defaultTarget == none) {
+                return false
+            }
+
+            for i in 0..<x.cases.count {
+                if x.cases[i].caseIndex != y.cases[i].caseIndex {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        if let x = a as? CondFailInst, let y = b as? CondFailInst {
+            return x.message == y.message
+        }
+
+        if let x = a as? AllocStackInst, let y = b as? AllocStackInst {
+            return x.unmanaged == y.unmanaged
+        }
+
+        if let x = a as? LoadInst, let y = b as? LoadInst {
+            return x.kind == y.kind
+        }
+
+        if let x = a as? StoreInst, let y = b as? StoreInst {
+            return x.kind == y.kind && x.intoFresh == y.intoFresh
+        }
+
+        if let x = a as? DestroyValueInst, let y = b as? DestroyValueInst {
+            return x.uncounted == y.uncounted && x.reuse == y.reuse && x.taking.count == y.taking.count
+        }
+
+        if let x = a as? DestroyAddrInst, let y = b as? DestroyAddrInst {
+            return x.uncounted == y.uncounted && x.reuse == y.reuse && x.taking.count == y.taking.count
+        }
+
+        if let x = a as? StrongCopyUnownedValueInst, let y = b as? StrongCopyUnownedValueInst {
+            return x.borrowed == y.borrowed
+        }
+
+        if let x = a as? UnownedCopyValueInst, let y = b as? UnownedCopyValueInst {
+            return (x.storage == none) == (y.storage == none)
+        }
+
+        if let x = a as? CondBranchInst, let y = b as? CondBranchInst {
+            return x.trueArgumentCount == y.trueArgumentCount
+        }
+
+        if a is DeallocStackInst || a is LoadBorrowInst || a is EndBorrowInst || a is CopyValueInst || a is LoadWeakInst || a is StoreWeakInst || a is LoadUnownedInst
+            || a is StoreUnownedInst || a is WeakCopyValueInst || a is StrongCopyWeakValueInst || a is BranchInst || a is ReturnInst || a is ThrowInst || a is UnreachableInst {
+            return LayoutComparison.sameKind(a, b)
+        }
+
+        // Anything else is not compared, and not shared.
+        return false
+    }
+
+    /// The same kind of instruction, for those whose opcode two kinds share.
+    static fn sameKind(_ a: SilInstruction, _ b: SilInstruction) -> Bool {
+        return a is DeallocStackInst && b is DeallocStackInst || a is LoadBorrowInst && b is LoadBorrowInst || a is EndBorrowInst && b is EndBorrowInst
+            || a is CopyValueInst && b is CopyValueInst || a is LoadWeakInst && b is LoadWeakInst || a is StoreWeakInst && b is StoreWeakInst
+            || a is LoadUnownedInst && b is LoadUnownedInst || a is StoreUnownedInst && b is StoreUnownedInst || a is WeakCopyValueInst && b is WeakCopyValueInst
+            || a is StrongCopyWeakValueInst && b is StrongCopyWeakValueInst || a is BranchInst && b is BranchInst || a is ReturnInst && b is ReturnInst
+            || a is ThrowInst && b is ThrowInst || a is UnreachableInst && b is UnreachableInst
+    }
+
+    /// Whether the two instructions' operands stand for each other, and
+    /// so do their targets and what a release takes.
+    fn operandsAlike(_ a: SilInstruction, _ b: SilInstruction) -> Bool {
+        for i in 0..<a.operands.count {
+            guard let mapped = values[b.operands[i]], mapped === a.operands[i] else {
+                return false
+            }
+        }
+
+        if let x = a as? BranchInst, let y = b as? BranchInst {
+            return sameBlock(x.target, y.target)
+        }
+
+        if let x = a as? CondBranchInst, let y = b as? CondBranchInst {
+            return sameBlock(x.whenTrue, y.whenTrue) && sameBlock(x.whenFalse, y.whenFalse)
+        }
+
+        if let x = a as? TryApplyInst, let y = b as? TryApplyInst {
+            return sameBlock(x.normal, y.normal) && sameBlock(x.error, y.error)
+        }
+
+        if let x = a as? SwitchEnumInst, let y = b as? SwitchEnumInst {
+            for i in 0..<x.cases.count {
+                if !sameBlock(x.cases[i].target, y.cases[i].target) {
+                    return false
+                }
+            }
+
+            if let p = x.defaultTarget, let q = y.defaultTarget {
+                return sameBlock(p, q)
+            }
+
+            return true
+        }
+
+        if let x = a as? DestroyValueInst, let y = b as? DestroyValueInst {
+            return sameValues(x.taking, y.taking)
+        }
+
+        if let x = a as? DestroyAddrInst, let y = b as? DestroyAddrInst {
+            return sameValues(x.taking, y.taking)
+        }
+
+        return true
+    }
+
+    fn sameBlock(_ a: SilBlock, _ b: SilBlock) -> Bool {
+        guard let mapped = blocks[b] else {
+            return false
+        }
+
+        return mapped === a
+    }
+
+    fn sameValues(_ a: SilValue[>..], _ b: SilValue[>..]) -> Bool {
+        for i in 0..<a.count {
+            guard let mapped = values[b[i]], mapped === a[i] else {
+                return false
+            }
+        }
+
+        return true
+    }
+}

@@ -503,6 +503,34 @@ so it is held indirectly, and nothing is allocated on the heap for it.
   are dropped. `-Os` copies only small functions and calls in loops;
   `SABLE_SPECIALISE=0` turns the pass off, and `SABLE_SPECIALISE_TRACE=1`
   says why a copy was not made.
+- A build for size (`-Os`, `-Oz`) then keeps one body of a generic
+  function's copies that differ only in the classes they hold references
+  to (#639, `ShareLayouts` in compiler/src/SIL/ShareLayouts.sb), as .NET
+  shares its reference types' code: `swapped<Dog>` and `swapped<Cat>`,
+  which only copy, destroy, store, pass and return their `T`, are one
+  function. Two copies share where each instruction of one is the other's
+  but for those classes, and nothing in them asks which class it is: an
+  object made, a field read, a method from the vtable, a cast, the
+  metadata or a builtin must be the same, types and all; a call must be
+  of the same function, or of copies shared already, so chains of copies
+  share from their leaves. Both classes of each pair must run a deinit as
+  they go or neither, and be held weakly or neither, as the passes after
+  reason by a value's class. A call of a copy shared calls the one kept,
+  its arguments and result seen as the other class
+  (`unchecked_ref_cast [layout]`, `upcast [owned] [layout]` where it is
+  taken); a copy something else names — a vtable, a table, a closure —
+  stays as a call of the one kept. For now only parameters and a result
+  that are classes may differ: a copy taking or returning an optional, a
+  tuple or a struct of its `T` keeps its own. Copies whose code is the
+  same, types and all (a generic type's static helper that does not use
+  its `Value`), are left to LLVM, which merges them after its inliner has
+  had them: shared before, they change what it inlines, and the programs
+  that showed it grew. At `-Os`, whose SIL inliner runs after, a copy
+  it would inline is left to it: inlined, the ARC passes tidy it with its
+  caller, which a call would keep from them. LLVM merges what is the same in its IR besides
+  (`-fmerge-functions`).
+  `SABLE_SHARE_LAYOUTS=0` turns the pass off, and
+  `SABLE_SHARE_LAYOUTS_TRACE=1` names each copy shared.
 
 The interpreter runs the same SIL: an opaque value is held as a value of the
 type it is, and copied and destroyed as the metadata the running function

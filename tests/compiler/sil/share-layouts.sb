@@ -1,0 +1,202 @@
+//@ env: SABLE_VERIFY_PASSES=1
+// A generic function's copies that differ only in the classes they hold
+// references to share one body in a build for size (#639, ShareLayouts):
+// 'swapped' for Dog and for Cat is one function at -Os and -Oz, a call of
+// the Cat copy calling the Dog one with its objects seen as Dogs; at -O2
+// each keeps its own. What asks for T's metadata ('named'), takes a struct
+// of T ('second'), or is of a class with a deinit ('Bird') keeps its own.
+//=== runs-at-os
+//@ run: run -Os
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module M
+
+final class Dog {
+    let name: String
+    init(_ name: String) {
+        self.name = name
+    }
+}
+
+final class Cat {
+    let name: String
+    let lives: Int
+    init(_ name: String, _ lives: Int) {
+        self.name = name
+        self.lives = lives
+    }
+}
+
+final class Bird {
+    let name: String
+    init(_ name: String) {
+        self.name = name
+    }
+    deinit {
+        print("bird \(name) gone")
+    }
+}
+
+// Only copies, stores and returns its T: one body for every class at -Os.
+fn swapped<T>(_ a: T, _ b: T, _ times: Int) -> T {
+    var x = a
+    var y = b
+    var i = 0
+    while i < times {
+        let t = x
+        x = y
+        y = t
+        i += 1
+    }
+    return x
+}
+
+// Holds two of them, and gives one back.
+struct Pair<T> {
+    var first: T
+    var second: T
+}
+
+fn second<T>(of pair: Pair<T>, _ times: Int) -> T {
+    var p = pair
+    var i = 0
+    while i < times {
+        let t = p.first
+        p.first = p.second
+        p.second = t
+        i += 1
+    }
+    return p.second
+}
+
+// Asks for T's metadata: a copy each.
+fn named<T>(_ value: T, _ times: Int) -> String {
+    var text = ""
+    var i = 0
+    while i < times {
+        text += "\(T.self)"
+        i += 1
+    }
+    return text
+}
+
+fn main() {
+    let dog = swapped(Dog("rex"), Dog("fido"), 3)
+    let cat = swapped(Cat("tom", 9), Cat("felix", 7), 4)
+    print(dog.name)
+    print("\(cat.name) \(cat.lives)")
+    let other = second(of: Pair(first: Dog("a"), second: Dog("b")), 1)
+    let kitten = second(of: Pair(first: Cat("c", 1), second: Cat("d", 2)), 2)
+    print("\(other.name) \(kitten.name)")
+    print("\(named(dog, 1)) \(named(cat, 1))")
+    // A class with a deinit gets a copy of its own.
+    let bird = swapped(Bird("tweety"), Bird("polly"), 1)
+    print(bird.name)
+}
+//=== runs-at-oz
+//@ run: run -Oz
+//@ source: runs-at-os
+//@ env: SABLE_CHECK_LEAKS=1
+// The same program at -Oz, with no inliner: the same output.
+//=== shared-at-os
+//@ run: dump sil -Os
+//@ source: runs-at-os
+//@ view: grep -o sil @M\.[^ ]+|unchecked_ref_cast \[layout\]|upcast \[owned\] \[layout\]
+// The copies left, and the casts at the call of the one shared.
+//=== shared-at-oz
+//@ run: dump sil -Oz
+//@ source: runs-at-os
+//@ view: grep -o sil @M\.[^ ]+|unchecked_ref_cast \[layout\]|upcast \[owned\] \[layout\]
+// The same at -Oz.
+//=== not-shared-at-o2
+//@ run: dump sil -O2
+//@ source: runs-at-os
+//@ view: grep -o sil @M\.[^ ]+|unchecked_ref_cast \[layout\]|upcast \[owned\] \[layout\]
+// At -O2 each copy keeps its own body.
+//=== turned-off
+//@ run: dump sil -Os
+//@ source: runs-at-os
+//@ env: SABLE_SHARE_LAYOUTS=0
+//@ view: grep -o sil @M\.[^ ]+|unchecked_ref_cast \[layout\]|upcast \[owned\] \[layout\]
+// SABLE_SHARE_LAYOUTS=0 turns the pass off.
+//=== forwards-at-oz
+//@ run: run -Oz
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A copy whose call stays — a 'try_apply' whose result is of the other
+// class — is kept as a call of the one shared, its result taken back as a
+// Cat; a method that does not touch 'self' shares too.
+module M
+
+final class Dog {
+    let name: String
+    init(_ name: String) {
+        self.name = name
+    }
+}
+
+final class Cat {
+    let name: String
+    init(_ name: String) {
+        self.name = name
+    }
+}
+
+struct Oops: Error {
+    let code: Int
+}
+
+// A method, named by its class's vtable: the Cat copy stays, a call of the Dog one.
+class Holder<T> {
+    init() { }
+
+    fn pick(_ a: T, _ b: T, _ times: Int) -> T {
+        var x = a
+        var y = b
+        var i = 0
+        while i < times {
+            let t = x
+            x = y
+            y = t
+            i += 1
+        }
+        return x
+    }
+}
+
+// Throws: a call of the Cat copy, whose result is a Cat, stays, and the copy
+// calls the Dog one.
+fn checked<T>(_ a: T, _ b: T, _ times: Int) throws(Oops) -> T {
+    var x = a
+    var y = b
+    var i = 0
+    while i < times {
+        if i > 10 {
+            throw Oops(code: i)
+        }
+        let t = x
+        x = y
+        y = t
+        i += 1
+    }
+    return x
+}
+
+fn main() {
+    let dogs = Holder<Dog>()
+    let cats = Holder<Cat>()
+    print(dogs.pick(Dog("rex"), Dog("fido"), 1).name)
+    print(cats.pick(Cat("tom"), Cat("felix"), 2).name)
+    do {
+        print(try checked(Dog("a"), Dog("b"), 3).name)
+        print(try checked(Cat("c"), Cat("d"), 4).name)
+        print(try checked(Cat("e"), Cat("f"), 20).name)
+    } catch {
+        print("oops \(error.code)")
+    }
+}
+//=== forwards-at-oz-sil
+//@ run: dump sil -Oz
+//@ source: forwards-at-oz
+//@ view: sil sil:M.checked*
+// The Cat copy of 'checked' is the Dog one's call.

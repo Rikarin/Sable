@@ -4295,7 +4295,9 @@ the usage and a pointer to `--help` to the standard error with 2.
   `ProgressTarget`: `standardError()` is the terminal's (a Windows
   console's escape sequences turned on), or `hidden`, which writes
   nothing, outside a terminal, with `TERM=dumb` or in CI. A bar dropped
-  while drawn is erased; one left by a panic or Ctrl-C is not yet.
+  while drawn is erased, and one left on standard error by an exit, a panic
+  or Ctrl-C is erased by the runtime as it undoes raw mode
+  (`Console.statusLines`).
 - **Not yet.** A declarative form (a generator over a struct's fields, as
   the issue sketches with `@derive(CommandLine)`), shell completion
   scripts, and styling the help when it is written to a terminal.

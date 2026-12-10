@@ -8,6 +8,7 @@ module ProgressBarTests
 
 import Sable.CommandLine
 import Sable.Concurrency
+import Sable.Process
 import Sable.Testing
 import Sable.Time
 
@@ -398,4 +399,54 @@ async fn barsMoveFromManyTasks() {
 
     expect(bar.position == 400)
     expect(sink.text == "")
+}
+
+// ---- The program's end -------------------------------------------------------
+
+// Bars left drawn on standard error are erased however the program ends: the
+// test is run again with standard error piped, 'force' drawing there all the
+// same, and ends with its bars up, by an exit or a panic; the runtime writes
+// what erases them, before a panic's report. Bars finished stay.
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+async fn barsLeftDrawnAreErasedAsTheProgramEnds() throws {
+    if let asked = Runtime.environment("SABLE_TEST_PROGRESS_END") {
+        let group = ProgressGroup(target: ProgressTarget.standardError(force: true), clock: TestClock())
+        for i in 0..<(asked.hasSuffix("2") ? 2 : 1) {
+            group.add(total: 3, label: "Bar \(i)").advance()
+        }
+
+        // Drawn now, every bar: the clock has not moved since the first.
+        _ = group.suspend({ 0 })
+
+        if asked.hasPrefix("panic") {
+            fatalError("on purpose")
+        }
+
+        if asked.hasPrefix("finish") {
+            group.finish()
+        }
+
+        Runtime.exit(3)
+    }
+
+    for (ending, erasing) in [("exit 1", "\r\(escape)[J"), ("exit 2", "\(escape)[1A\r\(escape)[J"), ("panic 1", "\r\(escape)[J"), ("finish 2", "")] {
+        let child = try Command(Runtime.executablePath())
+            .arguments(["--run-test", "ProgressBarTests.barsLeftDrawnAreErasedAsTheProgramEnds"])
+            .environment("SABLE_TEST_PROGRESS_END", ending)
+            .stdin(.Null)
+            .stdout(.Null)
+            .stderr(.Piped)
+            .spawn()
+        let written = try await child.stderr!.readText()
+        _ = try await child.wait()
+        require(written.contains("Bar 0"), "\(ending): \(written:?)")
+        if ending == "panic 1" {
+            let report = require(written.firstRange(of: "fatal error: on purpose"), "\(ending): \(written:?)")
+            expect(String(written[..<report.lowerBound]).hasSuffix(erasing), "\(ending): \(written:?)")
+        } else if erasing.isEmpty {
+            expect(written.hasSuffix("\n") && written.contains("Bar 1"), "\(ending): \(written:?)")
+        } else {
+            expect(written.hasSuffix(erasing), "\(ending): \(written:?)")
+        }
+    }
 }

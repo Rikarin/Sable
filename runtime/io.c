@@ -218,6 +218,37 @@ SableString *sable_io_environment(const SableString *variable) {
     return result;
 }
 
+// ---- Lines of status --------------------------------------------------------
+
+// What erases the lines of status at the foot of standard error's terminal
+// (terminal_show), here, as every runtime profile's terminal_restore may
+// call it: the cursor up to the first of the lines, then to its start, and
+// the screen erased from there. No more than a signal's handler may do.
+__attribute__((unused)) static size_t terminal_status_erasing(int lines, char *text) {
+    size_t length = 0;
+    if (lines > 1) {
+        char digits[12];
+        int count = 0;
+        for (int up = lines - 1; up > 0 && count < 10; up /= 10) {
+            digits[count++] = (char)('0' + up % 10);
+        }
+
+        text[length++] = '\x1b';
+        text[length++] = '[';
+        while (count > 0) {
+            text[length++] = digits[--count];
+        }
+
+        text[length++] = 'A';
+    }
+
+    text[length++] = '\r';
+    text[length++] = '\x1b';
+    text[length++] = '[';
+    text[length++] = 'J';
+    return length;
+}
+
 // ---- Traps and backtraces ------------------------------------------------
 
 // A trap the program asks for, with a message and place it made as it ran:

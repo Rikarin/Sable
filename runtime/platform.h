@@ -1074,9 +1074,17 @@ static bool terminal_size(int stream, int *columns, int *rows);
 enum { TERMINAL_RAW = 1, TERMINAL_RAW_ALL = 2 };
 static int terminal_mode(int mode);
 
-// What standard output's terminal shows that is to be undone.
-enum { TERMINAL_ALTERNATE = 1, TERMINAL_NO_CURSOR = 2 };
+// What standard output's terminal shows that is to be undone, and, from
+// TERMINAL_STATUS_SHIFT up, how many lines at the foot of standard error's
+// are the program's status (progress bars redrawn in place), the cursor on
+// the last: erased.
+enum { TERMINAL_ALTERNATE = 1, TERMINAL_NO_CURSOR = 2, TERMINAL_STATUS_SHIFT = 8 };
 static void terminal_show(int shown);
+
+// What erases so many lines of status, the cursor on the last: back to the
+// first, and everything from there on. Its length; safe in a signal's
+// handler. 'text' has 32 bytes.
+static size_t terminal_status_erasing(int lines, char *text);
 
 // The terminal as it was found, whatever was done to it: what a trap, the
 // program's end and a signal that ends it do first. Safe in a signal's

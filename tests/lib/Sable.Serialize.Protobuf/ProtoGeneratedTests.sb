@@ -83,6 +83,26 @@ enum Gen { }
     """)
 enum Two { }
 
+// A oneof whose fields' numbers lie between the other fields'.
+@protobuf(source: """
+    syntax = "proto3";
+    package test.split;
+
+    message Split {
+      int32 first = 1;
+      oneof pick {
+        string low = 2;
+        int64 high = 5;
+        Split deep = 7;
+      }
+      string middle = 3;
+      repeated int32 rest = 4;
+      bool late = 6;
+      uint32 last = 8;
+    }
+    """)
+enum Cut { }
+
 fn sample() -> Gen.All {
     var all = Gen.All()
     all.fDouble = -2.5
@@ -136,6 +156,76 @@ fn aGeneratedMessageAndADynamicOneAgree() throws {
     expect(dynamic.unknownFields.isEmpty)
     expect(try Gen.All.parse(dynamic.serialize()) == all)
     expect(try Gen.All.parse(json: try all.jsonString()) == all)
+}
+
+/// Every field of Split set, and of its oneof the field `pick` names.
+fn split(_ pick: Int) -> Cut.Split {
+    var split = Cut.Split()
+    split.first = 1
+    split.middle = "m"
+    split.rest = [4]
+    split.late = true
+    split.last = 8
+    split.pick = match pick {
+        case 0 => .Low("l")
+        case 1 => .High(5)
+        case _ => .Deep(Cut.Split())
+    }
+
+    return split
+}
+
+/// The same message as `split(pick)`, as the reflective ProtoMessage holds it.
+fn splitDynamic(_ pick: Int) -> ProtoMessage {
+    let message = ProtoMessage(Cut.Split.protoDescriptor, registry: Cut.protoRegistry())
+    message.set("first", .Signed(value: 1))
+    message.set("middle", .Text(value: "m"))
+    message.set("rest", .List(items: [.Signed(value: 4)]))
+    message.set("late", .Bool(value: true))
+    message.set("last", .Unsigned(value: 8))
+    match pick {
+        case 0 => { message.set("low", .Text(value: "l")) }
+        case 1 => { message.set("high", .Signed(value: 5)) }
+        case _ => { message.set("deep", .Message(value: ProtoMessage(Cut.Split.protoDescriptor, registry: Cut.protoRegistry()))) }
+    }
+
+    return message
+}
+
+// Each field is written in the order of its number, a oneof's too wherever
+// its number lies: the same bytes as ProtoMessage writes, not only bytes
+// that read the same.
+@test(arguments: [0, 1, 2])
+fn aOneofsFieldIsWrittenAtItsNumber(pick: Int) throws {
+    let bytes = split(pick).serializedBytes()
+    expect(bytes == splitDynamic(pick).serialize())
+    expect(bytes.count == split(pick).serializedSize())
+    expect(try Cut.Split.parse(bytes) == split(pick))
+    let oneof: U8[>..] = match pick {
+        case 0 => [0x12, 0x01, 0x6C]
+        case 1 => [0x28, 0x05]
+        case _ => [0x3A, 0x00]
+    }
+
+    // first (1), then low (2), middle (3), rest (4), high (5), late (6),
+    // deep (7) and last (8).
+    var expected: U8[>..] = [0x08, 0x01]
+    if pick == 0 {
+        expected.append(contentsOf: oneof)
+    }
+
+    expected.append(contentsOf: [0x1A, 0x01, 0x6D, 0x22, 0x01, 0x04])
+    if pick == 1 {
+        expected.append(contentsOf: oneof)
+    }
+
+    expected.append(contentsOf: [0x30, 0x01])
+    if pick == 2 {
+        expected.append(contentsOf: oneof)
+    }
+
+    expected.append(contentsOf: [0x40, 0x08])
+    expect(bytes == expected)
 }
 
 @test

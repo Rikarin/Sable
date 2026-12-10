@@ -89,6 +89,76 @@ public final class InlineClosures: SilPass {
         }
     }
 
+    /// What 'run' does, for the closures the function calls only on its
+    /// cold paths — those that never come back, as a failed check's, which
+    /// works out its message — or never: what the inliner does to a
+    /// function once it has inlined its callees, before its callers see it
+    /// (Inliner.runFunction). The hot path then neither makes nor destroys
+    /// the closure's context, an allocation that would keep the function
+    /// out of a caller's loop, and its cold path holds the closure's code,
+    /// which OutlineCold can move out of line. A closure called on the hot
+    /// path is left to 'run', as the inliner has judged its callers by it.
+    public static fn runCold(_ function: SilFunction) {
+        guard let silModule = function.owningModule, !function.blocks.isEmpty else {
+            return
+        }
+
+        var changed = true
+        while changed {
+            changed = false
+            let cold = Inliner.coldBlocks(function)
+            var closures: PartialApplyInst[>..] = []
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let closure = instruction as? PartialApplyInst {
+                        closures.append(closure)
+                    }
+                }
+            }
+
+            for closure in closures {
+                guard let code = closure.function as? FunctionRefInst, !closure.thickType.signature.isAsync,
+                    let callee = silModule.find(code.function), !callee.blocks.isEmpty,
+                    callee !== function, callee.inline != .Never,
+                    let uses = InlineClosures.onlyCalled(closure, Uses(function)),
+                    !uses.contains(where: { $0 is ApplyInst && !cold.contains($0.block!) }) else {
+                    continue
+                }
+
+                var calls = 0
+                for use in uses {
+                    if use is ApplyInst {
+                        calls += 1
+                    }
+                }
+
+                if callee.inline == .Always || !function.isUnspecialised && Inliner.inlinesClosure(callee, calls) {
+                    InlineClosures.unclose(function, closure, code, callee, uses)
+                    changed = true
+                    // The blocks it made are cold too, but not in 'cold'.
+                    break
+                }
+            }
+
+            if !changed {
+                break
+            }
+
+            var contexts: AllocRefInst[>..] = []
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let context = instruction as? AllocRefInst {
+                        contexts.append(context)
+                    }
+                }
+            }
+
+            for context in contexts {
+                _ = InlineClosures.takeApart(function, context)
+            }
+        }
+    }
+
     /// The calls, destroys and copies of a closure — each copy only called
     /// and destroyed too — when that is all it is used for; none when it is
     /// passed, stored or returned.

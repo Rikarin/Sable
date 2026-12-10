@@ -309,3 +309,111 @@ fn main() {
 //@ source: a-checked-accessor-is-inlined
 //@ run: dump ir -O2
 //@ view: grep ^define.*(Test\.|checkFailed)|call.*(Test\.Store\.slot|checkFailed)|@sable\.release\(ptr @\.str
+//=== an-interpolated-message-is-built-out-of-line
+//@ run: run
+//@ agree: interpret
+// A failed precondition's message built from values (#785) is built out of
+// line too: the failed path, the message's pieces and the call to trap,
+// is a function of its own, '$cold0', given the index it names. What stays
+// in 'slot' is the check, a branch and a call of it, so 'tag' and 'parent'
+// are inlined into main's loop as they are with a literal message. The
+// message is built only when the check fails, and says what and where.
+module Test
+
+final class Store {
+    var tags: Int[>..] = []
+    var parents: Int[>..] = []
+
+    fn slot(_ index: Int) -> Int {
+        precondition(index >= 0 && index < tags.count, "an element of this store, not \(index)")
+        return index
+    }
+
+    fn tag(of index: Int) -> Int => tags[slot(index)]
+    fn parent(of index: Int) -> Int => parents[slot(index)]
+}
+
+@main
+fn main() {
+    let store = Store()
+    for i in 0..<100 {
+        store.tags.append(i)
+        store.parents.append(i * 2)
+    }
+
+    var total = 0
+    for i in 0..<100 {
+        total += store.tag(of: i) + store.parent(of: i)
+    }
+
+    print(total)
+    print(store.parent(of: 100))
+}
+//=== an-interpolated-message-is-built-out-of-line-in-sil
+//@ source: an-interpolated-message-is-built-out-of-line
+//@ run: dump sil -O2 --function Test.main
+//@ view: grep -o sil @[\w.$]+|function_ref @(Test\.Store\.slot\$cold0|Test\.Store\.(tag|parent|slot)|Sable\.Core\.checkFailed)(?= )|builtin "string_\w+"|alloc_ref \$\S+\$context|partial_apply
+//=== an-interpolated-message-is-built-out-of-line-in-ir
+//@ source: an-interpolated-message-is-built-out-of-line
+//@ run: dump ir -O2
+//@ view: grep -o define [^@]*@"sable\.Test\.[\w.$]+"(?=\()|define internal void @"sable\.Test\.Store\.slot\$cold0"(?=\(i64 %\w+\) [^{]*\bnoinline cold\b)|call void @"sable\.Test\.Store\.slot\$cold0"\(i64(?= %[\w.]+\))|call \w+ @"sable\.Test\.Store\.(tag|parent|slot)"
+//=== a-guard-else-trap-builds-its-message-out-of-line
+//@ run: run
+//@ agree: interpret
+// So is any path that only traps (#785): a 'guard' whose 'else' calls
+// fatalError with a message built from a local, a String the path only
+// reads from its slot, which is read where the path starts and passed; and
+// a precondition whose message reads an object's fields and calls a
+// function, which runs only when the check fails.
+module Test
+
+final class Node {
+    var name: String
+    var children: Node[>..] = []
+
+    init(_ name: String) {
+        self.name = name
+    }
+
+    fn child(_ index: Int) -> Node {
+        precondition(index >= 0 && index < children.count, "\(name) has \(children.count) children, not \(describe(index))")
+        return children[index]
+    }
+}
+
+var described = 0
+
+fn describe(_ index: Int) -> String {
+    described += 1
+    return "#\(index)"
+}
+
+fn named(_ text: String, _ n: Int) -> Int {
+    let local = text + "!"
+    guard n >= 0 else {
+        fatalError("\(local) cannot be \(n)")
+    }
+
+    return n + local.count
+}
+
+@main
+fn main() {
+    let root = Node("root")
+    for i in 0..<3 {
+        root.children.append(Node("c\(i)"))
+    }
+
+    var total = 0
+    for i in 0..<3 {
+        total += root.child(i).name.count + named("x\(i)", i)
+    }
+
+    print("\(total) \(described)")
+    print(root.child(1).name)
+    print(named("y", -1))
+}
+//=== a-guard-else-trap-builds-its-message-out-of-line-in-sil
+//@ source: a-guard-else-trap-builds-its-message-out-of-line
+//@ run: dump sil -O2 --function Test.named --function Test.main
+//@ view: grep -o sil @[\w.$]+|function_ref @(Test\.\w+(\.\w+)?\$cold\d|Sable\.Core\.fatalError|Sable\.Core\.checkFailed|Test\.describe)(?= )

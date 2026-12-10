@@ -1267,6 +1267,10 @@ the UUID and code signature hash: its link takes its objects from
 `.<program>.objects` beside it, where they stay for dsymutil and lldb to
 read, under names that are their places among the inputs, and runs with
 `ZERO_AR_DATE`, which writes their times as 0 (lldb checks no time of 0).
+A Linux link asks for a SHA-1 build ID (`--build-id=sha1`), a hash of
+the program alone, so that it is the same whichever clang links it: a
+distribution's adds a build ID of its own, of another hash under lld than
+under GNU ld, and LLVM's own adds none.
 A build with debug information names its source files where they are, for
 a debugger to find: it is the same bytes when built again in the same
 place, and a build without (`--release`) wherever it is built.

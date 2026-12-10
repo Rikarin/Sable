@@ -1,0 +1,70 @@
+module Main
+
+// A big program's module split into parts compiled side by side
+// (CodeGen/NativeSplit.sb, #742): what each part is given of the others.
+// Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Sable.Testing
+
+/// A function of so many additions, calling each callee once.
+fn function(_ header: String, _ name: String, _ additions: Int, calls: String[>..] = []) -> String {
+    var text = "define \(header) i64 @\(name)(i64 %x) {\nentry:\n  %v0 = add i64 %x, 1\n"
+    for i in 1..<additions {
+        text += "  %v\(i) = add i64 %v\(i - 1), \(i)\n"
+    }
+
+    var last = "%v\(additions - 1)"
+    for i in 0..<calls.count {
+        text += "  %c\(i) = call i64 @\(calls[i])(i64 \(last))\n"
+        last = "%c\(i)"
+    }
+
+    return text + "  ret i64 \(last)\n}\n"
+}
+
+/// Two big functions, each the other part's, calling one small one.
+fn smallShared() -> String {
+    var ir = "target triple = \"x86_64-unknown-linux-gnu\"\n\n"
+    ir += function("internal", "small", 30)
+    ir += function("internal", "first", 400, calls: ["small"])
+    ir += function("internal", "second", 400, calls: ["small"])
+    return ir
+}
+
+@test
+fn aSmallFunctionAnotherPartDefinesIsGivenToInline() {
+    let parts = NativeSplit.split(smallShared(), 2, headings: [])
+    require(parts.count == 2)
+    // One part owns it, hidden, as another part uses it; the other has its
+    // body to inline before the link, which keeps the owner's (#783).
+    let owning = parts[0].contains("define hidden i64 @small(") ? 0 : 1
+    expect(parts[owning].contains("define hidden i64 @small("), parts[owning])
+    expect(parts[1 - owning].contains("define available_externally i64 @small("), parts[1 - owning])
+    expect(!parts[1 - owning].contains("declare hidden i64 @small("), parts[1 - owning])
+    expect(!parts[1 - owning].contains("define hidden i64 @small("), parts[1 - owning])
+}
+
+@test
+fn aFunctionTooBigToInlineIsOnlyDeclared() {
+    var ir = "target triple = \"x86_64-unknown-linux-gnu\"\n\n"
+    ir += function("internal", "large", 300)
+    ir += function("internal", "first", 400, calls: ["large"])
+    ir += function("internal", "second", 400, calls: ["large"])
+    let parts = NativeSplit.split(ir, 2, headings: [])
+    require(parts.count == 2)
+    expect(!parts[0].contains("available_externally") && !parts[1].contains("available_externally"))
+}
+
+@test
+fn aNoinlineFunctionIsOnlyDeclared() {
+    var ir = "target triple = \"x86_64-unknown-linux-gnu\"\n\n"
+    ir += function("internal", "kept", 30).replacing("(i64 %x) {", with: "(i64 %x) noinline {")
+    ir += function("internal", "first", 400, calls: ["kept"])
+    ir += function("internal", "second", 400, calls: ["kept"])
+    let parts = NativeSplit.split(ir, 2, headings: [])
+    require(parts.count == 2)
+    expect(!parts[0].contains("available_externally") && !parts[1].contains("available_externally"))
+}

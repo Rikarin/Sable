@@ -959,8 +959,11 @@ processor by default), and the link, which merges them before it
 optimises, generates its code in as many partitions. An internal symbol
 another part uses is hidden in the parts and internal again after the
 link; a function always inlined, or a constant of literal data, is copied
-into each part that uses it. With debug information, for a library or a
-plugin host, the module stays whole, as `--emit llvm-ir` prints it.
+into each part that uses it, and another part's function small enough to
+inline is given to each part that calls it as `available_externally`, so
+that the part inlines it as the whole module did (#783). With debug
+information, for a library or a plugin host, the module stays whole, as
+`--emit llvm-ir` prints it.
 `SABLE_LLVM_PARTS=<n>` sets the number of parts (a test's, to split a
 small program).
 

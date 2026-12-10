@@ -23,6 +23,7 @@ python3 -I tools/conformance/csv/run.py data/csv-spectrum
 python3 -I tools/conformance/protobuf/run.py data/protobuf
 python3 -I tools/conformance/yaml/run.py data/yaml-test-suite
 python3 -I tools/conformance/xml/run.py data/xmlconf
+python3 -I tools/conformance/json/fetch.py data/JSONTestSuite
 python3 -I tools/conformance/json/run.py data/JSONTestSuite
 python3 -I tools/conformance/jsonpath/run.py data/jsonpath-compliance-test-suite
 python3 -I -X utf8 tools/conformance/jsonschema/run.py data/JSON-Schema-Test-Suite [--optional]
@@ -732,13 +733,17 @@ two map them differently: a union with a tag (`xsi:type` in .NET), and
 ## json: JSONTestSuite
 
 https://github.com/nst/JSONTestSuite at
-`1ef36fa01286573e846ac449e8683f8833c5b26a`, MIT; `test_parsing` of it. Each
-document is read whole, in pieces of some sizes, as a tree and as a decoder,
-which must agree, and what is accepted is written, printed and read again.
-`run.py` lists under `DECISIONS` what is made of the `i_` documents, which RFC
-8259 leaves open: any number of its grammar is a token, though an F64 is not
-made of one past them all; a lone surrogate's escape, ill-formed UTF-8, UTF-16
-and a byte order mark are refused; arrays and objects nest 512 deep.
+`1ef36fa01286573e846ac449e8683f8833c5b26a`, MIT; `test_parsing` of it, which
+`json/fetch.py` takes out of the commit's archive (SHA-256 `32ab2fb3…7680dcdcc`).
+Each document is read whole, in pieces of some sizes, as a tree and as a
+decoder, which must agree, and what is accepted is written, printed and read
+again; every number of the tree must be the number written, exactly. `run.py`
+lists under `DECISIONS` what is made of the `i_` documents, which RFC 8259
+leaves open: any number of its grammar is taken, and kept exactly by the tree
+(a `BigNumber` where an F64 does not hold it), though an F64 is not made of
+one past them all; a lone surrogate's escape, ill-formed UTF-8, UTF-16 and a
+byte order mark are refused; arrays and objects nest 512 deep. All 318
+pass.
 
 ## jsonpath: the JSONPath Compliance Test Suite
 

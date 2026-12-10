@@ -6,7 +6,10 @@
 Every y_ document must be accepted and every n_ one refused, by the reader,
 the reader given it in pieces, the parser and the decoder alike; what is
 accepted must come back the same from the writer and the printer. An i_ one,
-which RFC 8259 leaves to the implementation, must be what DECISIONS says."""
+which RFC 8259 leaves to the implementation, must be what DECISIONS says.
+Every number of the tree must be the number written, exactly.
+
+    python3 -I tools/conformance/json/fetch.py <JSONTestSuite> downloads it."""
 
 import argparse
 import pathlib
@@ -15,19 +18,19 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from common import Tally, ask, build
 
-# What RFC 8259 leaves open, as decided: the reader takes any number its
-# grammar has, as .NET's does, and only a caller that wants an F64 of one
-# past them all is refused; text must be well-formed Unicode, so a surrogate
-# alone, ill-formed UTF-8, UTF-16 and a byte order mark are refused; arrays
-# and objects nest 512 deep.
-NUMBER = "accept, but not as a tree"
+# What RFC 8259 leaves open, as decided: any number its grammar has is
+# taken, as .NET's JsonElement takes it, and the tree keeps it exactly, so
+# that it is printed as the same number; only a caller that wants an F64 of
+# one past them all is refused. Text must be well-formed Unicode, so a
+# surrogate alone, ill-formed UTF-8, UTF-16 and a byte order mark are
+# refused; arrays and objects nest 512 deep.
 DECISIONS = {
     "i_number_double_huge_neg_exp": "accept",
-    "i_number_huge_exp": NUMBER,
-    "i_number_neg_int_huge_exp": NUMBER,
-    "i_number_pos_double_huge_exp": NUMBER,
-    "i_number_real_neg_overflow": NUMBER,
-    "i_number_real_pos_overflow": NUMBER,
+    "i_number_huge_exp": "accept",
+    "i_number_neg_int_huge_exp": "accept",
+    "i_number_pos_double_huge_exp": "accept",
+    "i_number_real_neg_overflow": "accept",
+    "i_number_real_pos_overflow": "accept",
     "i_number_real_underflow": "accept",
     "i_number_too_big_neg_int": "accept",
     "i_number_too_big_pos_int": "accept",

@@ -18,10 +18,12 @@ fn tokens(_ bytes: U8[>..]) -> String[>..] {
         while let token = try reader.next() {
             lines.append(try line(reader, token))
         }
+
         lines.append(reader.isAtEnd ? "end" : "not at the end")
     } catch {
         lines.append("error \(error.description())")
     }
+
     return lines
 }
 
@@ -30,6 +32,7 @@ fn line(_ reader: JsonReader, _ token: JsonToken) throws(JsonError) -> String {
     if token == .String || token == .Key {
         return "\(token) \(place) \(try reader.string())"
     }
+
     return "\(token) \(place) \(reader.rawValue.toString())"
 }
 
@@ -52,10 +55,12 @@ fn tokens(_ bytes: U8[>..], size: Int) -> String[>..] {
                 reader.finish()
             }
         }
+
         lines.append("end")
     } catch {
         lines.append("error \(error.description())")
     }
+
     return lines
 }
 
@@ -77,7 +82,113 @@ fn rewritten(_ bytes: U8[>..], _ options: PrintOptions) throws(JsonError) -> U8[
             default           => writer.writeNull()
         }
     }
+
     return writer.takeBytes()
+}
+
+// A number as its digits with no zero first or last, and where its point is
+// from the first: equal numbers alike, however written.
+fn decimal(_ text: String) -> String {
+    let bytes = text.utf8Bytes()
+    var digits: U8[>..] = []
+    var places = 0
+    var afterPoint = false
+    var i = bytes[0] == 0x2D ? 1 : 0
+    var zeros = 0
+    while i < bytes.count && bytes[i] != 0x65 && bytes[i] != 0x45 {
+        let byte = bytes[i]
+        if byte == 0x2E {
+            afterPoint = true
+        } else if byte == 0x30 && digits.isEmpty {
+            if afterPoint {
+                places -= 1
+            }
+        } else {
+            if byte == 0x30 {
+                zeros += 1
+            } else {
+                for _ in 0..<zeros {
+                    digits.append(0x30)
+                }
+
+                zeros = 0
+                digits.append(byte)
+            }
+
+            if !afterPoint {
+                places += 1
+            }
+        }
+
+        i += 1
+    }
+
+    if digits.isEmpty {
+        return "0"
+    }
+
+    // The exponent as its digits, with no zero first, and its sign; one
+    // too long for an Int is kept as text beside the places.
+    var minus = false
+    var power: U8[>..] = []
+    if i < bytes.count {
+        i += 1
+        minus = bytes[i] == 0x2D
+        if bytes[i] == 0x2D || bytes[i] == 0x2B {
+            i += 1
+        }
+
+        while i < bytes.count {
+            if !(power.isEmpty && bytes[i] == 0x30) {
+                power.append(bytes[i])
+            }
+
+            i += 1
+        }
+    }
+
+    let sign = bytes[0] == 0x2D ? "-" : ""
+    if power.count > 15 {
+        return "\(sign)\(digits.toString())@\(minus ? "-" : "")\(power.toString())+\(places)"
+    }
+
+    var exponent = 0
+    for byte in power {
+        exponent = exponent * 10 + Int(byte) - 0x30
+    }
+
+    return "\(sign)\(digits.toString())@\(places + (minus ? -exponent : exponent))"
+}
+
+// The tree's numbers, in order.
+fn numbers(_ value: JsonValue, _ found: inout String[>..]) {
+    match value {
+        case .Number(_), .BigNumber(_) => found.append(decimal(render(value)))
+        case .Array(let items) => {
+            for item in items {
+                numbers(item, &found)
+            }
+        }
+        case .Object(let members) => {
+            for m in members {
+                numbers(m.value, &found)
+            }
+        }
+        default => { }
+    }
+}
+
+// The document's numbers, as its tokens write them.
+fn written(_ bytes: U8[>..]) throws(JsonError) -> String[>..] {
+    var found: String[>..] = []
+    var reader = JsonReader(bytes)
+    while let token = try reader.next() {
+        if token == .Number {
+            found.append(decimal(reader.rawValue.toString()))
+        }
+    }
+
+    return found
 }
 
 // The tokens without their places.
@@ -87,6 +198,7 @@ fn values(_ bytes: U8[>..]) throws(JsonError) -> String[>..] {
     while let token = try reader.next() {
         lines.append(token == .String || token == .Key ? "\(token) \(try reader.string())" : "\(token) \(reader.rawValue.toString())")
     }
+
     return lines
 }
 
@@ -98,27 +210,39 @@ fn answer(_ bytes: U8[>..]) -> String {
             return "differs in pieces of \(size): \(pieces[pieces.count - 1]) and \(whole[whole.count - 1])"
         }
     }
+
     let refused = whole[whole.count - 1].hasPrefix("error")
     let tree = try? parse(bytes: bytes)
     let decoder = try? JsonDecoder.parse(bytes: bytes)
     if (decoder == none) != refused {
         return "differs as a decoder"
     }
+
     if refused {
         return tree == none ? "refuse \(whole[whole.count - 1])" : "differs as a tree"
     }
+
     do {
         for options in [compact(), pretty(3), PrintOptions(asciiOnly: true, spaced: true), PrintOptions(indent: 1, tabs: true)] {
             if try values(bytes) != values(try rewritten(bytes, options)) {
                 return "differs when written"
             }
         }
+
         if let value = tree {
             if render(try parse(render(value))) != render(value) {
                 return "differs when printed"
             }
+
+            var found: String[>..] = []
+            numbers(value, &found)
+            if found != (try written(bytes)) {
+                return "a number differs in the tree: \(found) and \(try written(bytes))"
+            }
+
             return "accept"
         }
+
         return "accept, but not as a tree"
     } catch {
         return "differs when written: \(error.description())"

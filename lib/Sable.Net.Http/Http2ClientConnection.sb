@@ -46,6 +46,13 @@ struct Http2State {
     /// The last stream the server will answer, once it sent GOAWAY.
     var goawayLastStream: Int? = none
 
+    /// Whether the pool let go of it, its lifetime over: it starts no
+    /// stream, and closes once its last has ended.
+    var retired: Bool = false
+
+    /// Whether no stream is left of a connection that is ending.
+    var isSpent: Bool => (goawayLastStream != none || retired) && streams.isEmpty
+
     /// Why the connection ended, once it has.
     var failure: HttpError? = none
 
@@ -116,7 +123,18 @@ final class Http2ClientConnection {
     }
 
     /// Whether a new stream may be started on it.
-    var isUsable: Bool => state.withLock { $0.failure == none && $0.goawayLastStream == none && $0.nextStreamId < 0x7FFFFFFF }
+    var isUsable: Bool => state.withLock { $0.failure == none && $0.goawayLastStream == none && !$0.retired && $0.nextStreamId < 0x7FFFFFFF }
+
+    /// No stream started on it from now on, and the connection closed once
+    /// those it has end: its pooled lifetime is over.
+    fn retire() {
+        if state.withLock({ all in
+            all.retired = true
+            return all.streams.isEmpty
+        }) {
+            close()
+        }
+    }
 
     /// The connection ended: every stream fails, and the transport closes.
     fn close() {
@@ -170,6 +188,9 @@ final class Http2ClientConnection {
 
         if had {
             try? await write(Http2Frame.rstStream(streamId, code).encoded())
+            if state.withLock({ $0.retired && $0.streams.isEmpty }) {
+                close()
+            }
         }
     }
 
@@ -622,9 +643,9 @@ final class Http2ClientConnection {
                     default => { }
                 }
 
-                // A connection the server is ending is closed once its last
-                // stream has.
-                if state.withLock({ $0.goawayLastStream != none && $0.streams.isEmpty }) {
+                // A connection the server is ending, or the pool let go of,
+                // is closed once its last stream has.
+                if state.withLock({ $0.isSpent }) {
                     fail(.Protocol(.noError, "the server ended the connection"))
                     return
                 }

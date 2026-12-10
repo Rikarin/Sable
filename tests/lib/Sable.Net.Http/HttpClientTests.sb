@@ -669,3 +669,93 @@ fn thrown(_ body: async () throws(HttpError) -> ()) async -> String {
         return error.description()
     }
 }
+
+/// A handler on the test clock, its connections used for ten seconds.
+fn shortLived(_ clock: TestClock<Instant>) -> HttpClientHandler {
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    options.pooledConnectionLifetime = .seconds(10)
+    return HttpClientHandler(options: options, clock: clock)
+}
+
+@test
+fn aConnectionPastItsLifetimeIsNotUsedAgain() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, connections: 2, log: log) { request in Reply(.ok, text: "n") }
+    }
+
+    let clock = TestClock()
+    let connections = shortLived(clock)
+    let client = HttpClient(connections)
+    expect(try await client.getText(base(listener) + "/") == "n")
+    await clock.advance(by: .seconds(9))
+    expect(try await client.getText(base(listener) + "/") == "n")
+    await clock.advance(by: .seconds(1))
+    expect(try await client.getText(base(listener) + "/") == "n")
+    expect(connections.idleConnectionCount == 1)
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 3)
+    expect(log.requests.map { $0.connection } == [0, 0, 1])
+}
+
+@test
+fn aConnectionThatOutlivesItsLifetimeInUseIsClosedWhenGivenBack() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, connections: 2, log: log) { request in Reply(.ok, text: "n") }
+    }
+
+    let clock = TestClock()
+    let connections = shortLived(clock)
+    let client = HttpClient(connections)
+    let response = try await client.get(base(listener) + "/")
+    await clock.advance(by: .seconds(10))
+    expect(try await response.body.text() == "n")
+    expect(connections.idleConnectionCount == 0)
+    expect(try await client.getText(base(listener) + "/") == "n")
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 2)
+    expect(log.requests.map { $0.connection } == [0, 1])
+}
+
+@test(timeout: .seconds(60))
+fn aRequestPastTheServersConnectionsWaitsForOne() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, connections: 2, log: log) { request in Reply(.ok, text: request.head.target) }
+    }
+
+    let connections = directHandler { $0.maxConnectionsPerServer = 1 }
+    let client = HttpClient(connections)
+    let first = try await client.get(base(listener) + "/1")
+    let url = base(listener) + "/2"
+    let second = Task.spawn { (try? await client.getText(url)) ?? "failed" }
+    expect(try await first.body.text() == "/1")
+    expect(await second.value == "/2")
+    // A body let go of unread closes its connection, and gives its room up.
+    let third = try await client.get(base(listener) + "/3")
+    third.body.close()
+    expect(try await client.getText(base(listener) + "/4") == "/4")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(log.requests.map { $0.connection } == [0, 0, 0, 1])
+}
+
+@test
+fn aConnectionThatCouldNotBeMadeGivesItsRoomBack() async throws {
+    let listener = listen()
+    let port = listener.port
+    listener.close()
+    let connections = directHandler { $0.maxConnectionsPerServer = 1 }
+    let client = HttpClient(connections)
+    for _ in 0..<2 {
+        expect((try? await client.get("http://127.0.0.1:\(port)/")) == none)
+    }
+}

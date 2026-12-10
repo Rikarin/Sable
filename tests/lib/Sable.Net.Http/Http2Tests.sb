@@ -593,3 +593,29 @@ fn aRequestTheServerWillNotAnswerIsSentOnANewConnection() async throws {
     listener.close()
     expect(await server.value == 2)
 }
+
+@test
+fn anHttp2ConnectionPastItsLifetimeIsReplacedAndClosed() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, connections: 2, log: log, http2: true) { request in Reply(.ok, text: "h2") }
+    }
+
+    let clock = TestClock()
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    options.pooledConnectionLifetime = .seconds(10)
+    let connections = HttpClientHandler(options: options, clock: clock)
+    let client = HttpClient(connections)
+    expect(try await client.send(priorKnowledge(.get, base(listener) + "/")).body.text() == "h2")
+    let held = try await client.send(priorKnowledge(.get, base(listener) + "/"))
+    await clock.advance(by: .seconds(10))
+    expect(try await client.send(priorKnowledge(.get, base(listener) + "/")).body.text() == "h2")
+    // The old connection, let go of, ended once its last stream had.
+    expect(try await held.body.text() == "h2")
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 3)
+    expect(log.requests.map { $0.connection } == [0, 0, 1])
+}

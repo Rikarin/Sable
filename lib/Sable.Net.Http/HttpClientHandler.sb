@@ -37,7 +37,7 @@ public final class HttpClientHandler: HttpHandler {
     public init<C: Clock>(options: HttpConnectionOptions = HttpConnectionOptions(), clock: C) {
         self.options = options
         let start = clock.now()
-        pool = ConnectionPool(idleTimeout: options.pooledConnectionIdleTimeout, now: { clock.now().durationSince(start) })
+        pool = ConnectionPool(idleTimeout: options.pooledConnectionIdleTimeout, lifetime: options.pooledConnectionLifetime, maxPerOrigin: options.maxConnectionsPerServer ?? Int.max, now: { clock.now().durationSince(start) })
     }
 
     /// A handler of the options, on the monotonic clock.
@@ -342,17 +342,28 @@ public final class HttpClientHandler: HttpHandler {
             }
         }
 
+        // An idle HTTP/1.1 connection, or room for a new one: where the
+        // origin has as many as it may, a wait for one to come back.
+        var reserved = false
         if !(request.version >= .Http2 && request.versionPolicy != .OrLower) {
-            while let idle = pool.takeIdle(key) {
-                if let response = try await sendHttp1(idle, request, key, proxy, reused: true) {
-                    return response
+            while !reserved {
+                while let idle = pool.takeIdle(key) {
+                    if let response = try await sendHttp1(idle, request, key, proxy, reused: true) {
+                        return response
+                    }
+
+                    idle.close()
+                    if let body = request.body {
+                        if !body.isReplayable {
+                            throw .Io(.UnexpectedEof)
+                        }
+                    }
                 }
 
-                idle.close()
-                if let body = request.body {
-                    if !body.isReplayable {
-                        throw .Io(.UnexpectedEof)
-                    }
+                if let waiter = pool.reserve(key) {
+                    _ = await waiter.receive()
+                } else {
+                    reserved = true
                 }
             }
         }
@@ -366,6 +377,10 @@ public final class HttpClientHandler: HttpHandler {
             lock = opening
             if let shared = pool.http2(key) {
                 opening.unlock()
+                if reserved {
+                    pool.release(key)
+                }
+
                 if let response = try await sendShared(shared, request, last: attempt >= 3) {
                     return response
                 }
@@ -379,12 +394,20 @@ public final class HttpClientHandler: HttpHandler {
             opened = try await open(request, key, proxy)
         } catch {
             lock?.unlock()
+            if reserved {
+                pool.release(key)
+            }
+
             throw error
         }
 
         if let http2 = opened.http2 {
             let shared = pool.adoptHttp2(key, http2)
             lock?.unlock()
+            if reserved {
+                pool.release(key)
+            }
+
             if let response = try await sendShared(shared, request, last: attempt >= 3) {
                 return response
             }
@@ -393,6 +416,9 @@ public final class HttpClientHandler: HttpHandler {
         }
 
         lock?.unlock()
+        if reserved {
+            pool.count(key, opened.http1!)
+        }
 
         if request.version >= .Http2 && request.versionPolicy != .OrLower {
             opened.http1!.close()

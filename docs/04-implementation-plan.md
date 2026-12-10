@@ -3299,7 +3299,11 @@ loaded in any test.
   parameter and result types, a local's annotation, generic arguments, a
   no-op `as`, `.Some(x)`, a type before an implicit member; each is checked
   by binding the member again without the type and comparing the bound
-  bodies, so only bodies are looked at). Deprecated use, unknown and misplaced
+  bodies, so only bodies are looked at). Then (#792) `unused_private` also
+  reports private properties, constants and variables never read, and
+  `unused_internal` (S3315) declarations not public that no file of their
+  module uses, and the cases of an enum or a union not public that nothing
+  makes. Deprecated use, unknown and misplaced
   attributes are the compiler's (S3095, S3092, S3093), and a `catch` whose
   `do` throws nothing has its body reported unreachable (S6005). A lint's
   report can carry a fix (`Diagnostic.Fixes`, text edits): prefixing `_`,

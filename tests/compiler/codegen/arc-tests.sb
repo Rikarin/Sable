@@ -708,6 +708,125 @@ fn main() {
     print(p.tagged(2, true))
     print("\(t.styles[1].a) \(t.styles[3].list.count) \(t.tagged[2].a)")
 }
+//=== a-plain-element-lent-out-of-line-across-a-call-that-may-write-its-array-is-read-where-the-array-holds-it
+// 'let style = tree.styles[i]', lent to a function out of line, then a
+// callback that may write the array, then a field read (#788). The element
+// is lent where the array holds it, and the fields read after the callback
+// are loaded before it: no slot, no copy ('bound', 'branched', 'heavy').
+// The callback writes the element it is given; the fields read after it
+// are as they were bound. 'wholeAfter' hands the element on after the
+// callback, so it keeps a copy, made once, straight into its slot; 'writes'
+// lends it to a function that writes the array, so keeps a copy too.
+module Test
+struct Style {
+    var a: F32 = 0
+    var b: F32 = 0
+    var edges: F32[8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    var c: F32 = 0
+}
+
+struct Heavy {
+    var a: F32 = 0
+    var b: F32 = 0
+    var edges: F32[8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    var list: Int[>..] = []
+}
+
+final class Tree {
+    var styles: Style[>..] = []
+    var heavies: Heavy[>..] = []
+    var measure: (Int) -> F32 = { _ in 0 }
+}
+
+var current: Tree? = none
+
+@inline(never)
+fn readA(_ style: Style) -> F32 { return style.a + style.edges[3] }
+
+@inline(never)
+fn readHeavy(_ heavy: Heavy) -> F32 { return heavy.a + F32(heavy.list.count) }
+
+@inline(never)
+fn restyle(_ style: Style, _ i: Int) -> F32 {
+    current!.styles[i] = Style(a: 70, b: 80, c: 90)
+    return style.a
+}
+
+struct Pass {
+    let tree: Tree
+
+    @inline(never)
+    fn bound(_ i: Int) -> F32 {
+        let style = tree.styles[i]
+        let a = readA(style)
+        let m = tree.measure(i)
+        return a + m + style.b + style.edges[5]
+    }
+
+    @inline(never)
+    fn branched(_ i: Int, _ late: Bool) -> F32 {
+        let style = tree.styles[i]
+        let a = readA(style)
+        let m = tree.measure(i)
+        if late {
+            return a + m + style.c
+        }
+
+        return a + m + style.b
+    }
+
+    @inline(never)
+    fn heavy(_ i: Int) -> F32 {
+        let h = tree.heavies[i]
+        let a = readHeavy(h)
+        let m = tree.measure(i)
+        return a + m + h.b
+    }
+
+    @inline(never)
+    fn wholeAfter(_ i: Int) -> F32 {
+        let style = tree.styles[i]
+        let a = readA(style)
+        let m = tree.measure(i)
+        return a + m + readA(style) + style.b
+    }
+
+    @inline(never)
+    fn writes(_ i: Int) -> F32 {
+        let style = tree.styles[i]
+        let a = restyle(style, i)
+        return a + style.b
+    }
+}
+
+@main
+fn main() {
+    let t = Tree()
+    current = t
+    for i in 0..<6 {
+        var style = Style(a: F32(i), b: F32(i * 10), c: F32(i * 100))
+        style.edges[3] = F32(i + 1)
+        style.edges[5] = F32(i + 2)
+        t.styles.append(style)
+        t.heavies.append(Heavy(a: F32(i), b: F32(i * 10), list: [i]))
+    }
+
+    // The callback writes the element bound, and the heavy one beside it.
+    t.measure = { i in
+        current!.styles[i] = Style(a: 1000, b: 2000, c: 3000)
+        current!.heavies[i] = Heavy(a: 1000, b: 2000, list: [1, 2, 3])
+        return 0.5
+    }
+    let p = Pass(tree: t)
+    print(p.bound(1))
+    print(p.branched(2, true))
+    print(p.branched(3, false))
+    print(p.heavy(4))
+    print(p.wholeAfter(5))
+    print(p.writes(0))
+    print("\(t.styles[1].b) \(t.styles[5].a) \(t.styles[0].b) \(t.heavies[4].list.count)")
+    current = none
+}
 //=== an-element-copied-over-a-value-of-any-layout-is-copied-once-and-what-it-held-let-go-of-after
 // 'node = node.kids[0]' writes an element over the value that holds the
 // array it is read from, and alone a mark that goes then: what the slot
@@ -1936,6 +2055,18 @@ fn main() {
 //=== an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read-copied-once
 //@ source: an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read
 //@ run: dump ir -O --after-llvm --function Test.Pass.handingOn --function Test.Pass.tagged
+//@ view: grep -c llvm\.mem(move|cpy)\.p0
+//=== a-plain-element-lent-out-of-line-across-a-call-that-may-write-its-array-is-read-where-the-array-holds-it-in-optimised-sil
+//@ source: a-plain-element-lent-out-of-line-across-a-call-that-may-write-its-array-is-read-where-the-array-holds-it
+//@ run: dump sil -O --function Test.Pass.bound --function Test.Pass.branched --function Test.Pass.heavy --function Test.Pass.wholeAfter --function Test.Pass.writes
+//@ view: grep ^sil @|alloc_stack|"array_get_borrowed"|"array_get"|end_borrow|destroy_|copy_value|struct_extract %\d+, #[bc]
+//=== a-plain-element-lent-out-of-line-across-a-call-that-may-write-its-array-is-read-where-the-array-holds-it-in-optimised-ir
+//@ source: a-plain-element-lent-out-of-line-across-a-call-that-may-write-its-array-is-read-where-the-array-holds-it
+//@ run: dump ir -O --after-llvm --function Test.Pass.bound --function Test.Pass.branched --function Test.Pass.heavy
+//@ view: grep -c llvm\.mem(move|cpy)\.p0
+//=== a-plain-element-lent-out-of-line-across-a-call-that-may-write-its-array-is-read-where-the-array-holds-it-copied-once
+//@ source: a-plain-element-lent-out-of-line-across-a-call-that-may-write-its-array-is-read-where-the-array-holds-it
+//@ run: dump ir -O --function Test.Pass.wholeAfter --function Test.Pass.writes
 //@ view: grep -c llvm\.mem(move|cpy)\.p0
 //=== a-closure-made-in-the-frame-retains-nothing-it-captures-in-optimised-sil-contexts
 //@ source: a-closure-made-in-the-frame-retains-nothing-it-captures

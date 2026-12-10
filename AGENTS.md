@@ -145,6 +145,12 @@ others. Mistakes that have broken CI before:
 ## Language habits
 
 - `_ = expr` discards a value; `let _ = expr` is a lint warning.
+- A function called for what it does, whose result is extra information
+  (a collection's `insert`/`remove`/`removeLast`, a writer's `write`/`flush`,
+  a builder returning itself), is `@discardable`, and its calls write no
+  `_ =`. A function whose result is the point (a query, a parse, a handle,
+  task, process or file to keep or close) is not, so dropping it is still
+  caught (S3308). One method name gets one answer across types (#791).
 - An `if let`/`while let` binding ends with the statement or the loop turn.
 
 ## Commits and issues

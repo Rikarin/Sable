@@ -229,6 +229,15 @@ of the directory). Its layout ([docs/06 §6.4](docs/06-runtime-and-stdlib.md)):
 - **Tests** are Sable, with `@test`: `tests/lib/<Module>/<Type>Tests.sb`, one
   file per type, one behaviour per test, named as a sentence. Each module's
   tests are built as one program; `tools/library-tests.py` runs every module's.
+- **`@discardable`** on a function called for what it does, whose result
+  is extra information: a collection's `insert` (whether it was new),
+  `remove`/`removeLast` (what went), a writer's `write`/`flush` (a count),
+  a builder returning itself. Callers then write the call alone, not
+  `_ = f()`. Not on a function whose result is the point: a query, a parse
+  or decode, or something to keep or release (a handle, a task, a process,
+  a file, a subscription), whose result dropped is likely a bug the
+  unused-result lint (S3308) should keep catching. A method name means the
+  same in every type that has it, so it gets the same answer in each.
 - **Doc comments** on every public declaration, with a ```` ```sable ````
   example where useful. `sable test --doc lib/<Module>` runs a module's
   examples as tests, as CI does for every module, and `sable test --doc

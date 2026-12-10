@@ -505,26 +505,35 @@ fn pets() -> Pet[>..] {
 fn joinPairsEachElementWithEachOfTheOthersWithItsKey() {
     let pairs = people().join(pets(), on: { $0.id }, equals: { $0.owner })
     expect(pairs.map { "\($0.0.name) \($0.1.name)" } == ["Ann Rex", "Ann Fin", "Cy Tom"])
+    let viewed = people().lazy.join(pets(), on: { $0.id }, equals: { $0.owner })
+    expect(viewed.map { "\($0.0.name) \($0.1.name)" }.toArray() == ["Ann Rex", "Ann Fin", "Cy Tom"])
     let nobody: Person[>..] = []
     assertEqual(nobody.join(pets(), on: { $0.id }, equals: { $0.owner }).count, 0)
+    assertEqual(nobody.lazy.join(pets(), on: { $0.id }, equals: { $0.owner }).count(where: { _ in true }), 0)
 }
 
 @test
 fn groupJoinGivesEachElementAllItsMatches() {
     let groups = people().groupJoin(pets(), on: { $0.id }, equals: { $0.owner })
     expect(groups.map { "\($0.0.name) \($0.1.map { $0.name }.joined(separator: ","))" } == ["Ann Rex,Fin", "Bo ", "Cy Tom"])
+    let viewed = people().lazy.groupJoin(pets(), on: { $0.id }, equals: { $0.owner })
+    expect(viewed.map { "\($0.0.name) \($0.1.map { $0.name }.joined(separator: ","))" }.toArray() == ["Ann Rex,Fin", "Bo ", "Cy Tom"])
 }
 
 @test
 fn leftJoinKeepsTheElementsWithNoMatch() {
     let rows = people().leftJoin(pets(), on: { $0.id }, equals: { $0.owner })
     expect(rows.map { "\($0.0.name) \($0.1?.name ?? "-")" } == ["Ann Rex", "Ann Fin", "Bo -", "Cy Tom"])
+    let viewed = people().lazy.leftJoin(pets(), on: { $0.id }, equals: { $0.owner })
+    expect(viewed.map { "\($0.0.name) \($0.1?.name ?? "-")" }.toArray() == ["Ann Rex", "Ann Fin", "Bo -", "Cy Tom"])
 }
 
 @test
 fn rightJoinKeepsTheOthersWithNoMatch() {
     let rows = people().rightJoin(pets(), on: { $0.id }, equals: { $0.owner })
     expect(rows.map { "\($0.0?.name ?? "-") \($0.1.name)" } == ["Cy Tom", "Ann Rex", "- Zed", "Ann Fin"])
+    let viewed = people().lazy.rightJoin(pets(), on: { $0.id }, equals: { $0.owner })
+    expect(viewed.map { "\($0.0?.name ?? "-") \($0.1.name)" }.toArray() == ["Cy Tom", "Ann Rex", "- Zed", "Ann Fin"])
 }
 
 @test
@@ -532,6 +541,35 @@ fn joinsOfOwnSequencesHashTheirKeys() {
     // Each of the countdown's elements with the numbers whose tens it is.
     let pairs = Countdown { from: 3 }.join([10, 25, 30, 20, 21], on: { $0 }, equals: { $0 / 10 })
     expect(pairs.map { $0.1 } == [30, 25, 20, 21, 10])
+    expect(Countdown { from: 3 }.lazy.join([10, 25, 30, 20, 21], on: { $0 }, equals: { $0 / 10 }).map { $0.1 }.toArray() == [30, 25, 20, 21, 10])
+    let tens = [10, 25, 30, 20, 21].lazy.rightJoin(Countdown { from: 4 }, on: { $0 / 10 }, equals: { $0 })
+    expect(tens.map { $0.0 ?? -1 }.toArray() == [-1, 30, 25, 20, 21, 10])
+}
+
+@test
+fn aLazyJoinHashesWhenItIsFirstGoneThrough() {
+    // A view hashes its side when an iterator is first asked for a pair,
+    // and again for each iterator, as LINQ's Join does.
+    var hashed = 0
+    let view = [1, 2].lazy.join([2, 2, 3], on: { $0 }, equals: { (key: Int) -> Int in
+        hashed += 1
+        return key
+    })
+
+    var pairs = view.makeIterator()
+    assertEqual(hashed, 0)
+    expect(pairs.next()!.1 == 2)
+    assertEqual(hashed, 3)
+    expect(pairs.next()!.0 == 2)
+    expect(pairs.next() == none, "two pairs, then none")
+    assertEqual(hashed, 3)
+    assertEqual(view.count(where: { _ in true }), 2)
+    assertEqual(hashed, 6)
+
+    // Its pairs come as they are asked for: the first, of a long run, is
+    // there before the rest are made.
+    let first = (1...1000).lazy.join(1...1000, on: { $0 % 2 }, equals: { $0 % 2 }).first(where: { _ in true })
+    expect(first!.0 == 1 && first!.1 == 1)
 }
 
 @test
@@ -567,6 +605,23 @@ fn joinsGiveWhatComparingEveryPairGives() {
 
         expect(left.groupJoin(right, on: { $0.1 }, equals: { $0.1 }).map { $0.1.reduce("", { $0 + "\($1.0)," }) } == grouped)
         expect(Countdown { from: 3 }.join(right, on: { $0 }, equals: { $0.1 }).count == right.filter { $0.1 >= 1 && $0.1 <= 3 }.count)
+
+        // The views give what the arrays hold.
+        expect(left.lazy.join(right, on: { $0.1 }, equals: { $0.1 }).map { "\($0.0.0)-\($0.1.0)" }.toArray() == inner)
+        expect(left.lazy.leftJoin(right, on: { $0.1 }, equals: { $0.1 }).map { row in
+            if let other = row.1 {
+                return "\(row.0.0)-\(other.0)"
+            }
+
+            return "\(row.0.0)-"
+        }.toArray() == outer)
+
+        expect(left.lazy.groupJoin(right, on: { $0.1 }, equals: { $0.1 }).map { $0.1.reduce("", { $0 + "\($1.0)," }) }.toArray() == grouped)
+        let rightRows = left.rightJoin(right, on: { $0.1 }, equals: { $0.1 }).map { "\($0.0?.0 ?? -1)-\($0.1.0)" }
+        expect(left.lazy.rightJoin(right, on: { $0.1 }, equals: { $0.1 }).map { "\($0.0?.0 ?? -1)-\($0.1.0)" }.toArray() == rightRows)
+        expect(xs.lazy.union(ys, byKey: { $0 }).toArray() == xs.union(ys, byKey: { $0 }))
+        expect(xs.lazy.intersection(ys, byKey: { $0 }).toArray() == xs.intersection(ys, byKey: { $0 }))
+        expect(xs.lazy.subtracting(ys, byKey: { $0 }).toArray() == xs.subtracting(ys, byKey: { $0 }))
     }
 }
 
@@ -588,6 +643,9 @@ fn unionKeepsTheFirstOfEachKeyFromBoth() {
     expect(a.union(b, byKey: { $0.first! }) == ["apple", "bean", "cherry"])
     let empty: String[>..] = []
     expect(empty.union(b, byKey: { $0.first! }) == ["blueberry", "cherry"])
+    expect(a.lazy.union(b, byKey: { $0.first! }).toArray() == ["apple", "bean", "cherry"])
+    expect(empty.lazy.union(b, byKey: { $0.first! }).toArray() == ["blueberry", "cherry"])
+    expect(Countdown { from: 3 }.lazy.union(Countdown { from: 5 }, byKey: { $0 }).toArray() == [3, 2, 1, 5, 4])
 }
 
 @test(arguments: [
@@ -601,6 +659,8 @@ fn intersectionAndSubtractingAreByTheKeysGiven(_ keys: Int[>..], _ kept: String[
     let words: String[>..] = ["fig", "pear", "plum", "kiwi", "nut"]
     expect(words.intersection(keys, byKey: { $0.count }) == kept)
     expect(words.subtracting(keys, byKey: { $0.count }) == left)
+    expect(words.lazy.intersection(keys, byKey: { $0.count }).toArray() == kept)
+    expect(words.lazy.subtracting(keys, byKey: { $0.count }).toArray() == left)
 }
 
 // ---- Three in step --------------------------------------------------------

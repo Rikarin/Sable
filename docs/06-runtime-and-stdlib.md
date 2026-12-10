@@ -1678,7 +1678,10 @@ Sable.Hosting       ApplicationBuilder and Host (services started in order,
                     timeout; signals; failure policies), HostedService,
                     ApplicationLifetime, recurring jobs (CronExpression,
                     intervals, overlap policies), HostClock (any Clock),
-                    Systemd (sd_notify), WindowsService
+                    Systemd (sd_notify), WindowsService; HealthChecks
+                    (HealthCheck, reports), publishers of a worker's health
+                    (addHealthChecks, HealthCheckPublisher,
+                    LogHealthCheckPublisher)
 Sable.CommandLine   ArgumentParser (options, flags, arguments by position,
                     subcommands; environment fallbacks, defaults, choices,
                     response files; help, usage, --version; errors that
@@ -4385,7 +4388,7 @@ on another (`HttpServerRequest.replacing`, `context.request`).
 | `ExceptionHandlerMiddleware`, `DeveloperExceptionPageMiddleware`, `StatusCodePagesMiddleware` | `UseExceptionHandler`, `UseDeveloperExceptionPage`, `UseStatusCodePages` | a 500 that says nothing of the error; the developer page (development only) hides `Authorization` and `Cookie`; empty errors get a problem's details |
 | `AntiforgeryMiddleware` (`Antiforgery`) | `UseAntiforgery` | form posts (and `text/plain`, which a cross-site form can send) need the page's token: an HMAC of an `HttpOnly`, `SameSite=Strict` cookie's random token, compared in constant time |
 | `SessionMiddleware` (`Session`) | `UseSession` | `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS; 20 idle minutes; an unknown identifier never taken up; `renew()` on sign-in; no cookie until something is set; any `DistributedCache` as the store |
-| `mapHealthChecks` (`HealthChecks`, `DistributedCacheHealthCheck`, `ClosureHealthCheck`) | `MapHealthChecks` | text of the status by default (the JSON report, `detailed`, says more than a stranger should know); 503 when unhealthy; `no-store`; each check within its timeout |
+| `mapHealthChecks` (Sable.Hosting's `HealthChecks` and `ClosureHealthCheck`, `DistributedCacheHealthCheck`) | `MapHealthChecks` | text of the status by default (the JSON report, `detailed`, says more than a stranger should know); 503 when unhealthy; `no-store`; each check within its timeout |
 
 Time is a clock each is given (a test's `TestClock`). Not here: a
 database's own health check (there is no database module: a

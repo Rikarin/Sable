@@ -1,0 +1,192 @@
+module Sable.Hosting
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Time
+
+/// What is told each report of a host's health checks, as
+/// `HostedServices.addHealthChecks` runs them: a file a probe reads, a
+/// log, a metric, a service that watches. .NET's `IHealthCheckPublisher`.
+/// What it throws is logged, and the next report is published all the
+/// same.
+public protocol HealthCheckPublisher: Sendable {
+    /// Tells of the report.
+    async fn publish(_ report: HealthReport) throws
+}
+
+/// A publisher that is a closure.
+@immutable
+public final class ClosureHealthCheckPublisher: HealthCheckPublisher {
+    let body: async (HealthReport) throws -> Void
+
+    public init(_ body: @escaping @Sendable async (HealthReport) throws -> Void) {
+        self.body = body
+    }
+
+    public async fn publish(_ report: HealthReport) throws {
+        try await body(report)
+    }
+}
+
+/// Logs the health as it changes: the first report, then each whose status
+/// is not the one before's, at Information for healthy, Warning for
+/// degraded and Error for unhealthy, with the checks that are not healthy
+/// and what they said.
+///
+/// ```sable
+/// let log = Logger("health")
+/// log.keepLines()
+/// let publisher = LogHealthCheckPublisher(log)
+/// let checks = HealthChecks()
+/// checks.add("disk") { HealthCheckResult.degraded("90% full") }
+/// try! await publisher.publish(await checks.report())
+/// try! await publisher.publish(await checks.report())
+/// assert(log.lines() == ["WARN health: health is Degraded disk=\"Degraded: 90% full\""])
+/// ```
+@immutable
+public final class LogHealthCheckPublisher: HealthCheckPublisher {
+    /// Where it logs.
+    public let logger: Logger
+    let last: Mutex<HealthStatus?>
+
+    public init(_ logger: Logger) {
+        self.logger = logger
+        let nothing: HealthStatus? = none
+        last = Mutex(nothing)
+    }
+
+    public async fn publish(_ report: HealthReport) throws {
+        let changed = last.withLock { (status: inout HealthStatus?) -> Bool in
+            let changed = status != report.status
+            status = report.status
+            return changed
+        }
+
+        if !changed {
+            return
+        }
+
+        var fields: Field[>..] = []
+        for entry in report.entries {
+            if entry.status != HealthStatus.Healthy.name {
+                var said = entry.status
+                if let description = entry.description {
+                    said += ": " + description
+                }
+
+                if let error = entry.error {
+                    said += " (" + error + ")"
+                }
+
+                fields.append(field(entry.name, said))
+            }
+        }
+
+        let message = "health is \(report.status.name)"
+        match report.status {
+            case .Healthy   => logger.info(message, fields)
+            case .Degraded  => logger.warning(message, fields)
+            case .Unhealthy => logger.error(message, fields)
+        }
+    }
+}
+
+/// When a host's health checks run for its publishers: .NET's
+/// `HealthCheckPublisherOptions`.
+public struct HealthCheckPublishing: Sendable {
+    /// How long after the host starts the checks first run.
+    public var delay: Duration
+
+    /// How long after a report the next is made.
+    public var period: Duration
+
+    /// The checks five seconds after the host starts, then each thirty, as
+    /// .NET's.
+    public init(delay: Duration = .seconds(5), period: Duration = .seconds(30)) {
+        self.delay = delay
+        self.period = period
+    }
+}
+
+extension HostedServices {
+    /// A service, "health checks", that runs the checks the predicate takes
+    /// (all of them, unless it says) on the host's clock as the publishing
+    /// options say, and tells the publishers of
+    /// each report, one after another: the health of a worker, which
+    /// answers no HTTP probe (`mapHealthChecks` of Sable.Web is a web
+    /// application's). .NET's `HealthCheckPublisherHostedService`.
+    ///
+    /// ```sable
+    /// let checks = HealthChecks()
+    /// checks.add("queue") { HealthCheckResult.healthy() }
+    /// let builder = ApplicationBuilder()
+    /// builder.services.addHealthChecks(checks, publishers: [LogHealthCheckPublisher(Logger("health"))])
+    /// assert(builder.services.names == ["health checks"])
+    /// ```
+    public fn addHealthChecks(
+        _ checks: HealthChecks, publishers: (any HealthCheckPublisher)[>..], options: HealthCheckPublishing = HealthCheckPublishing(),
+        _ predicate: @escaping @Sendable (HealthCheckRegistration) -> Bool = { _ in true }
+    ) {
+        add("health checks", make: { context in
+            HealthPublisherService(checks, publishers, options, predicate, context.clock, context.logging.logger("Sable.Hosting.HealthChecks"))
+        })
+    }
+}
+
+// Runs the checks for the publishers.
+@immutable
+final class HealthPublisherService: HostedService {
+    let checks: HealthChecks
+    let publishers: (any HealthCheckPublisher)[>..]
+    let options: HealthCheckPublishing
+    let predicate: (HealthCheckRegistration) -> Bool
+    let clock: HostClock
+    let logger: Logger
+
+    init(
+        _ checks: HealthChecks, _ publishers: (any HealthCheckPublisher)[>..], _ options: HealthCheckPublishing,
+        _ predicate: @escaping @Sendable (HealthCheckRegistration) -> Bool, _ clock: HostClock, _ logger: Logger
+    ) {
+        self.checks = checks
+        self.publishers = publishers
+        self.options = options
+        self.predicate = predicate
+        self.clock = clock
+        self.logger = logger
+    }
+
+    async fn run(cancellation: CancellationToken) throws {
+        var wait = options.delay
+        while !cancellation.isCancellationRequested {
+            let due = clock.now().adding(wait)
+            if !(await HealthPublisherService.sleep(clock, until: due, cancellation)) {
+                return
+            }
+
+            let report = await checks.report(predicate)
+            for publisher in publishers {
+                do {
+                    try await publisher.publish(report)
+                } catch {
+                    logger.error("a health check publisher failed", [field("error", error.description())])
+                }
+            }
+
+            wait = options.period
+        }
+    }
+
+    // Sleeps until the time, or until the token is cancelled: whether it
+    // was the time.
+    static async fn sleep(_ clock: HostClock, until due: UtcDateTime, _ cancellation: CancellationToken) async -> Bool {
+        do {
+            try await withCancellation(cancellation) {
+                try await clock.sleep(until: due)
+            }
+
+            return true
+        } catch {
+            return false
+        }
+    }
+}

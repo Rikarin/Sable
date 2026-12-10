@@ -1,0 +1,128 @@
+module HealthChecksTests
+
+// Health checks of a host (Sable.Hosting): HealthChecks and its reports,
+// the publishers, and the service that runs them on the host's clock.
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Hosting
+import Sable.Testing
+import Sable.Time
+
+import HostingSupport
+
+struct Failing: HealthCheck {
+    async fn check() throws -> HealthCheckResult {
+        throw TestError("no connection")
+    }
+}
+
+@test
+fn aResultSaysItsStatus() {
+    expect(HealthCheckResult.healthy("up").status == .Healthy && HealthCheckResult.healthy().description == none)
+    expect(HealthCheckResult.degraded().status == .Degraded)
+    let unhealthy = HealthCheckResult.unhealthy("down", error: "e")
+    expect(unhealthy.status.name == "Unhealthy" && unhealthy.error == "e" && unhealthy.description == "down")
+    expect(HealthStatus.Unhealthy.rank == 0 && HealthStatus.Degraded.rank == 1 && HealthStatus.Healthy.rank == 2)
+    expect(HealthStatus.Healthy.name == "Healthy" && HealthStatus.Degraded.name == "Degraded")
+}
+
+@test
+async fn aReportIsTheWorstOfTheChecks() throws {
+    let clock = TestClock()
+    let checks = HealthChecks(clock: clock)
+    checks.add("self", tags: ["live"]) { HealthCheckResult.healthy("up") }
+    checks.add(HealthCheckRegistration("database", Failing(), tags: ["ready"], failureStatus: .Degraded))
+    checks.add("disk", tags: ["ready"]) {
+        var result = HealthCheckResult.healthy()
+        result.data["free"] = "40%"
+        return result
+    }
+
+    checks.add("slow", tags: ["slow"], timeout: .seconds(1)) {
+        try await clock.sleep(for: .seconds(5))
+        return .healthy()
+    }
+
+    checks.add("quick", tags: ["quick"], timeout: .seconds(1)) { HealthCheckResult.healthy() }
+    expect(checks.all.count == 5)
+    let ready = await checks.report { $0.tags.contains("ready") }
+    expect(ready.status == .Degraded && ready.entries.count == 2)
+    expect(ready.entries[0].name == "database" && ready.entries[0].error == "no connection" && ready.entries[0].description == "the check failed")
+    expect(ready.entries[1].status == "Healthy" && ready.entries[1].data["free"] == "40%" && ready.entries[1].tags == ["ready"])
+    let json = ready.json()
+    expect(json.contains("\"status\":\"Degraded\"") && json.contains("\"free\":\"40%\""))
+    expect((await checks.report { $0.tags.contains("quick") }).status == .Healthy)
+    let slow = Task.spawn { await checks.report { $0.tags.contains("slow") } }
+    try await clock.waitForSleepers(2)
+    await clock.advance(by: .seconds(1))
+    let report = await slow.value
+    expect(report.status == .Unhealthy && report.entries[0].description == "the check took longer than 1s")
+    expect((await HealthChecks().report()).status == .Healthy)
+}
+
+@test
+async fn aCheckThatIsAClosure() throws {
+    let check = ClosureHealthCheck { HealthCheckResult.degraded("busy") }
+    expect(try await check.check().description == "busy")
+}
+
+@test
+async fn aLogPublisherLogsTheHealthAsItChanges() throws {
+    let log = Logger("health")
+    log.keepLines()
+    let publisher = LogHealthCheckPublisher(log)
+    let state = Mutex(HealthStatus.Healthy)
+    let checks = HealthChecks()
+    checks.add("db") {
+        let status = state.withLock { $0 }
+        return HealthCheckResult(status, description: "said so", error: status == .Unhealthy ? "refused" : none)
+    }
+
+    checks.add("self") { HealthCheckResult.healthy() }
+    for status in [HealthStatus.Healthy, .Healthy, .Degraded, .Unhealthy, .Unhealthy, .Healthy] {
+        state.withLock { $0 = status }
+        try await publisher.publish(await checks.report())
+    }
+
+    expect(log.lines() == [
+        "INFO health: health is Healthy",
+        "WARN health: health is Degraded db=\"Degraded: said so\"",
+        "ERROR health: health is Unhealthy db=\"Unhealthy: said so (refused)\"",
+        "INFO health: health is Healthy",
+    ])
+    expect(publisher.logger.name == "health")
+}
+
+@test
+async fn aHostPublishesItsHealthOnItsClock() async {
+    let clock = FakeHostClock()
+    let record = Record()
+    let checks = HealthChecks()
+    checks.add("queue", tags: ["ready"]) { HealthCheckResult.degraded() }
+    checks.add("self", tags: ["live"]) { HealthCheckResult.healthy() }
+    let builder = quietBuilder(clock)
+    let publisher = ClosureHealthCheckPublisher { report in record.add("\(report.status.name) \(report.entries.count)") }
+    let failing = ClosureHealthCheckPublisher { _report in
+        throw TestError("full")
+    }
+
+    builder.services.addHealthChecks(checks, publishers: [failing, publisher], options: HealthCheckPublishing(delay: .seconds(2), period: .minutes(1))) { $0.tags.contains("ready") }
+    expect(builder.services.names == ["health checks"])
+    let host = try! await builder.build()
+    let running = Task.spawn { await outcome(host) }
+    await clock.pass(.seconds(2))
+    await record.awaitLine("Degraded 1", 1)
+    await clock.pass(.minutes(1))
+    await record.awaitLine("Degraded 1", 2)
+    await clock.awaitSleep(.minutes(1))
+    host.lifetime.requestStop()
+    assertEqual(await running.value, "")
+    expect(record.count("Degraded 1") == 2)
+}
+
+@test
+fn publishingIsEveryThirtySecondsAfterFiveByDefault() {
+    let options = HealthCheckPublishing()
+    expect(options.delay == .seconds(5) && options.period == .seconds(30))
+}

@@ -1,0 +1,313 @@
+module Sable.Hosting
+
+import Sable.Concurrency
+import Sable.Serialize
+import Sable.Time
+
+/// How healthy something is, worst first: ASP.NET Core's `HealthStatus`.
+@derive(Equatable, Debug)
+public enum HealthStatus: Sendable {
+    Unhealthy
+    Degraded
+    Healthy
+
+    /// Its name, as a report says it.
+    public var name: String => match self {
+        case .Unhealthy => "Unhealthy"
+        case .Degraded  => "Degraded"
+        case .Healthy   => "Healthy"
+    }
+
+    /// Its rank: 0 for unhealthy, 2 for healthy.
+    public var rank: Int => match self {
+        case .Unhealthy => 0
+        case .Degraded  => 1
+        case .Healthy   => 2
+    }
+}
+
+/// What a check found: ASP.NET Core's `HealthCheckResult`.
+///
+/// ```sable
+/// let result = HealthCheckResult.degraded("slow replies")
+/// assert(result.status == .Degraded && result.description == "slow replies")
+/// ```
+public struct HealthCheckResult: Sendable {
+    public var status: HealthStatus
+    public var description: String?
+
+    /// The error that made it unhealthy, described.
+    public var error: String?
+
+    /// What else the check reports, by name.
+    public var data: Dictionary<String, String> = Dictionary()
+
+    public init(_ status: HealthStatus, description: String? = none, error: String? = none) {
+        self.status = status
+        self.description = description
+        self.error = error
+    }
+
+    public static fn healthy(_ description: String? = none) -> HealthCheckResult {
+        return HealthCheckResult(.Healthy, description: description)
+    }
+
+    public static fn degraded(_ description: String? = none) -> HealthCheckResult {
+        return HealthCheckResult(.Degraded, description: description)
+    }
+
+    public static fn unhealthy(_ description: String? = none, error: String? = none) -> HealthCheckResult {
+        return HealthCheckResult(.Unhealthy, description: description, error: error)
+    }
+}
+
+/// A check of something the application needs, a database, a cache, a
+/// service it calls: ASP.NET Core's `IHealthCheck`. One that throws is
+/// unhealthy, as its registration's `failureStatus` says.
+public protocol HealthCheck: Sendable {
+    async fn check() throws -> HealthCheckResult
+}
+
+/// A check that is a closure: a database's is one that runs a query
+/// ("SELECT 1") on a connection of its pool.
+@immutable
+public final class ClosureHealthCheck: HealthCheck {
+    let body: async () throws -> HealthCheckResult
+
+    public init(_ body: @escaping @Sendable async () throws -> HealthCheckResult) {
+        self.body = body
+    }
+
+    public async fn check() throws -> HealthCheckResult {
+        return try await body()
+    }
+}
+
+/// A check, its name, its tags ("live", "ready"), how long it may take,
+/// and what its failure counts as.
+public struct HealthCheckRegistration: Sendable {
+    public var name: String
+    public var check: any HealthCheck
+    public var tags: String[>..] = []
+
+    /// How long it may take before it counts as failed; none for as long
+    /// as it takes.
+    public var timeout: Duration? = none
+
+    /// What a check that throws or takes too long counts as.
+    public var failureStatus: HealthStatus = .Unhealthy
+
+    public init(_ name: String, _ check: any HealthCheck, tags: String[>..] = [], timeout: Duration? = none, failureStatus: HealthStatus = .Unhealthy) {
+        self.name = name
+        self.check = check
+        self.tags = tags
+        self.timeout = timeout
+        self.failureStatus = failureStatus
+    }
+}
+
+/// One check's part of a report.
+@derive(Serializable)
+public struct HealthReportEntry: Sendable {
+    public var name: String
+    public var status: String
+    public var description: String?
+    public var durationMilliseconds: F64
+    public var error: String?
+    public var tags: String[>..]
+    public var data: Dictionary<String, String>
+}
+
+/// What the checks found: the worst status of them, and each one's.
+/// ASP.NET Core's `HealthReport`.
+public struct HealthReport: Sendable {
+    public var status: HealthStatus
+    public var entries: HealthReportEntry[>..]
+    public var totalDuration: Duration
+
+    /// The report as JSON: `{"status":"Healthy","totalDurationMilliseconds":…,"entries":[…]}`.
+    public fn json() -> String {
+        let shown = HealthReportJson(status: status.name, totalDurationMilliseconds: totalDuration.inMilliseconds, entries: entries)
+        return (try? Json.encode(shown)) ?? "{\"status\":\"\(status.name)\"}"
+    }
+}
+
+@derive(Serializable)
+struct HealthReportJson {
+    var status: String
+    var totalDurationMilliseconds: F64
+    var entries: HealthReportEntry[>..]
+}
+
+/// The application's health checks: ASP.NET Core's `HealthCheckService`.
+/// They run at once, each within its timeout, on the clock.
+///
+/// ```sable
+/// let checks = HealthChecks()
+/// checks.add("self", tags: ["live"]) { HealthCheckResult.healthy() }
+/// checks.add("queue", tags: ["ready"]) { HealthCheckResult.degraded("backlog") }
+/// assert((await checks.report()).status == .Degraded)
+/// assert((await checks.report { $0.tags.contains("live") }).status == .Healthy)
+/// ```
+@immutable
+public final class HealthChecks: Sendable {
+    let registrations: Mutex<HealthCheckRegistration[>..]> = Mutex([])
+    let clock: HealthClock
+
+    public init<C: Clock>(clock: C) {
+        self.clock = HealthClock(clock)
+    }
+
+    public convenience init() {
+        self.init(clock: MonotonicClock())
+    }
+
+    /// The check added.
+    public fn add(_ registration: HealthCheckRegistration) {
+        registrations.withLock { $0.append(registration) }
+    }
+
+    /// The closure added as a check.
+    public fn add(_ name: String, tags: String[>..] = [], timeout: Duration? = none, _ body: @escaping @Sendable async () throws -> HealthCheckResult) {
+        add(HealthCheckRegistration(name, ClosureHealthCheck(body), tags: tags, timeout: timeout))
+    }
+
+    /// The checks there are.
+    public var all: HealthCheckRegistration[>..] => registrations.withLock { $0 }
+
+    /// What the checks the predicate takes (all of them, for none) find.
+    public fn report(_ predicate: ((HealthCheckRegistration) -> Bool)? = none) async -> HealthReport {
+        var chosen: HealthCheckRegistration[>..] = []
+        for registration in all {
+            if let take = predicate {
+                if !take(registration) {
+                    continue
+                }
+            }
+
+            chosen.append(registration)
+        }
+
+        let start = clock.now()
+        let clock = self.clock
+        let entries = await withTaskGroup(of: (Int, HealthReportEntry).self) { group in
+            var i = 0
+            for registration in chosen {
+                let index = i
+                group.spawn {
+                    return (index, await HealthChecks.run(registration, clock))
+                }
+
+                i += 1
+            }
+
+            var found: HealthReportEntry?[>..] = []
+            for _ in 0..<chosen.count {
+                found.append(none)
+            }
+
+            while let each = await group.next() {
+                found[each.0] = each.1
+            }
+
+            var all: HealthReportEntry[>..] = []
+            for entry in found {
+                all.append(entry!)
+            }
+
+            return all
+        }
+
+        var status = HealthStatus.Healthy
+        for entry in entries {
+            let each = HealthChecks.status(entry.status)
+            if each.rank < status.rank {
+                status = each
+            }
+        }
+
+        return HealthReport(status: status, entries: entries, totalDuration: clock.now() - start)
+    }
+
+    static fn status(_ name: String) -> HealthStatus {
+        return match name {
+            case "Healthy"  => .Healthy
+            case "Degraded" => .Degraded
+            default         => .Unhealthy
+        }
+    }
+
+    /// One check run, within its timeout.
+    static async fn run(_ registration: HealthCheckRegistration, _ clock: HealthClock) async -> HealthReportEntry {
+        let start = clock.now()
+        var result = HealthCheckResult(registration.failureStatus)
+        let check = registration.check
+        if let limit = registration.timeout {
+            let slot = Mutex<HealthCheckResult?>(none)
+            let finished = await withTaskGroup(of: Bool.self) { group in
+                group.spawn {
+                    let got = await HealthChecks.outcome(check, registration.failureStatus)
+                    slot.withLock { $0 = got }
+                    return true
+                }
+
+                group.spawn {
+                    _ = await clock.sleep(for: limit)
+                    return false
+                }
+
+                let first = await group.next()!
+                group.cancelAll()
+                return first
+            }
+
+            if finished {
+                result = slot.withLock { $0 }!
+            } else {
+                result = HealthCheckResult(registration.failureStatus, description: "the check took longer than \(limit)")
+            }
+        } else {
+            result = await HealthChecks.outcome(check, registration.failureStatus)
+        }
+
+        return HealthReportEntry(
+            name: registration.name, status: result.status.name, description: result.description, durationMilliseconds: (clock.now() - start).inMilliseconds,
+            error: result.error, tags: registration.tags, data: result.data)
+    }
+
+    static async fn outcome(_ check: any HealthCheck, _ failure: HealthStatus) async -> HealthCheckResult {
+        do {
+            return try await check.check()
+        } catch {
+            return HealthCheckResult(failure, description: "the check failed", error: error.description())
+        }
+    }
+}
+
+// The time a health check takes, on any clock.
+@immutable
+final class HealthClock {
+    let elapsed: () -> Duration
+    let sleeper: async (Duration) throws -> ()
+
+    init<C: Clock>(_ clock: C) {
+        let start = clock.now()
+        elapsed = { clock.now().durationSince(start) }
+        sleeper = { span in try await clock.sleep(for: span) }
+    }
+
+    // How long since the clock was made.
+    fn now() -> Duration {
+        return elapsed()
+    }
+
+    // Waits so long: false if the wait was cancelled.
+    fn sleep(for span: Duration) async -> Bool {
+        do {
+            try await sleeper(span)
+            return true
+        } catch {
+            return false
+        }
+    }
+}

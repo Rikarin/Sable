@@ -1,0 +1,153 @@
+module MlKemTests
+
+// ML-KEM (Sable.Crypto): NIST's keys of a seed, C2SP's accumulated vectors,
+// implicit rejection and what is refused. Run with tools/stdlib-coverage.sh
+// Sable.Crypto; NIST's ACVP vectors and Wycheproof's are
+// tools/conformance/pqc.
+
+import CryptoSupport
+import Sable.Crypto
+import Sable.Testing
+import Sable.Text
+
+fn checkSeed<P: MlKemParameters>(_ parameters: P.Type, _ seed: String, publicKey: String, expanded: String) {
+    let key = try! MlKemPrivateKey<P>(seed: hex(seed))
+    expect(Hex.encode(Sha3_256.hash(key.publicKey.bytes).bytes) == publicKey)
+    expect(Hex.encode(Sha3_256.hash(key.expanded()).bytes) == expanded)
+    expect(key.seed()! == hex(seed))
+}
+
+// The first keys of ACVP's ML-KEM-keyGen-FIPS203, by their SHA3-256 hashes.
+@test
+fn nistsKeysAreMadeOfTheirSeeds() {
+    checkSeed(MlKem512.self, "65c47c5081a788044013aebd3f969bb255f31333e028c5ea76aeb049ba086a67f79e9f443ea5c7a8e687ab79cf36ac521f40b777bb09730508baf649506e8cec",
+        publicKey: "a40cee75ef2579d6967434938ec07aea908da0071f2bf67055db084ca0243099", expanded: "41aff4274f42d029dedd49210b51939dd594a20a4414d2dbdef84c12c13e5c8c")
+    checkSeed(MlKem768.self, "662f991d44c84d2580dd89393968ec2ddd33b905195c3596ec5293cd714f78cbc843f5583d31b7593c28859da3a127764d124352b6a7cc5b87d74ffc22894e05",
+        publicKey: "fc9cb40f71a8c3d42287012fa224bba234ce4ca619b72a9a5641e610ebb871e5", expanded: "9a9ad7b1d349aebd64272a4a9a7deca30d83b4be65ce0468f87295025bfb4def")
+    checkSeed(MlKem1024.self, "7c8871d318c2c067887104c7e51c86d10f91ce1ebbfdc1c05584468e878d1114ef0634e59c78932b723a17fd4053a08b61ceaa9abef3b2b16e0d4babee33a2a0",
+        publicKey: "7317f1a84d2704463868105b28de355928f470034babb4002af8db751a5b20a0", expanded: "3b987086d8bfeb3085d160d86f7dbf5e0e6bcf1d5acdbacbf05dddb120fabb0e")
+}
+
+// C2SP's accumulated vectors (CCTV/ML-KEM), as Go's crypto/mlkem runs them:
+// seeds, messages and wrong ciphertexts read from SHAKE128 of nothing, and
+// the public keys, ciphertexts and secrets hashed by another.
+@test
+fn theAccumulatedVectorsHashAsGosDo() {
+    var random = Shake128().reader()
+    var hash = Shake128()
+    var i = 0
+    while i < 100 {
+        let key = try! MlKemPrivateKey<MlKem768>(seed: random.read(count: 64))
+        hash.update(key.publicKey.bytes)
+        let (secret, ciphertext) = try! key.publicKey.encapsulate(randomness: random.read(count: 32))
+        hash.update(ciphertext)
+        hash.update(secret.bytes())
+        expect(try! key.decapsulate(ciphertext) == secret)
+        hash.update(try! key.decapsulate(random.read(count: 1088)).bytes())
+        i += 1
+    }
+
+    expect(Hex.encode(hash.finalize(count: 32)) == "1114b1b6699ed191734fa339376afa7e285c9e6acf6ff0177d346696ce564415")
+}
+
+fn roundTrip<P: MlKemParameters>(_ parameters: P.Type) {
+    let key = MlKemPrivateKey<P>.generate()
+    let (secret, ciphertext) = key.publicKey.encapsulate()
+    expect(ciphertext.count == P.parameterSet.ciphertextByteCount)
+    expect(try! key.decapsulate(ciphertext) == secret)
+    let read = try! MlKemPrivateKey<P>(expanded: key.expanded())
+    expect(read == key && read.seed() == none)
+    expect(try! read.decapsulate(ciphertext) == secret)
+    expect(try! MlKemPublicKey<P>(key.publicKey.bytes) == key.publicKey)
+    expect(key != MlKemPrivateKey<P>.generate())
+}
+
+@test
+fn eachParameterSetAgrees() {
+    roundTrip(MlKem512.self)
+    roundTrip(MlKem768.self)
+    roundTrip(MlKem1024.self)
+}
+
+// A ciphertext that is not the key's gives SHAKE256(z ‖ c), z the seed's
+// last 32 bytes (FIPS 203 Algorithm 18).
+fn rejects<P: MlKemParameters>(_ parameters: P.Type) {
+    let seed = message(64)
+    let key = try! MlKemPrivateKey<P>(seed: seed)
+    let (secret, ciphertext) = try! key.publicKey.encapsulate(randomness: message(32))
+    var i = 0
+    while i < ciphertext.count {
+        var changed = ciphertext
+        changed[i] = changed[i] ^ 0x10
+        var rejection = Shake256()
+        rejection.update(seed[32...])
+        rejection.update(changed)
+        let got = try! key.decapsulate(changed)
+        expect(got != secret, "byte \(i)")
+        expect(got.bytes() == rejection.finalize(count: 32), "byte \(i)")
+        i += 97
+    }
+
+    expect(try! key.decapsulate(ciphertext) == secret)
+}
+
+@test
+fn aChangedCiphertextIsImplicitlyRejected() {
+    rejects(MlKem512.self)
+    rejects(MlKem768.self)
+    rejects(MlKem1024.self)
+}
+
+@test
+fn theSameRandomnessIsTheSameCiphertext() {
+    let key = MlKemPrivateKey<MlKem1024>.generate().publicKey
+    let (secret, ciphertext) = try! key.encapsulate(randomness: message(32))
+    let (again, same) = try! key.encapsulate(randomness: message(32))
+    expect(secret == again && ciphertext == same)
+}
+
+@test
+fn wrongLengthsAreRefused() {
+    let key = MlKemPrivateKey<MlKem768>.generate()
+    expectThrows(saying: "an ML-KEM seed of 63 bytes, not 64") { _ = try MlKemPrivateKey<MlKem768>(seed: message(63)) }
+    expectThrows(saying: "an ML-KEM-768 private key of 10 bytes, not 2400") { _ = try MlKemPrivateKey<MlKem768>(expanded: message(10)) }
+    expectThrows(saying: "an ML-KEM-512 public key of 1184 bytes, not 800") { _ = try MlKemPublicKey<MlKem512>(key.publicKey.bytes) }
+    expectThrows(saying: "an ML-KEM-768 ciphertext of 1087 bytes, not 1088") { _ = try key.decapsulate(message(1087)) }
+    expectThrows(saying: "ML-KEM's randomness is of 32 bytes, not 31") { _ = try key.publicKey.encapsulate(randomness: message(31)) }
+}
+
+// A coefficient of q, 3329 = 0xD01, in the first 12 bits.
+@test
+fn aCoefficientOfQOrMoreIsRefused() {
+    let key = MlKemPrivateKey<MlKem512>.generate()
+    var bytes = key.publicKey.bytes
+    bytes[0] = 0x01
+    bytes[1] = (bytes[1] & 0xF0) | 0x0D
+    expectThrows(saying: "an ML-KEM-512 public key with a coefficient of q or more") { _ = try MlKemPublicKey<MlKem512>(bytes) }
+    var expanded = key.expanded()
+    expanded[768] = 0x01
+    expanded[769] = (expanded[769] & 0xF0) | 0x0D
+    expectThrows(saying: "an ML-KEM-512 private key whose public key has a coefficient of q or more") { _ = try MlKemPrivateKey<MlKem512>(expanded: expanded) }
+}
+
+@test
+fn aPrivateKeyMustHoldItsPublicKeysHash() {
+    var expanded = MlKemPrivateKey<MlKem768>.generate().expanded()
+    expanded[2400 - 64] = expanded[2400 - 64] ^ 1
+    expectThrows(saying: "an ML-KEM-768 private key whose public key's hash is not in it") { _ = try MlKemPrivateKey<MlKem768>(expanded: expanded) }
+}
+
+@test
+fn theParameterSetsSayTheirSizes() {
+    expect(MlKemParameterSet.MlKem512.publicKeyByteCount == 800 && MlKemParameterSet.MlKem512.expandedKeyByteCount == 1632)
+    expect(MlKemParameterSet.MlKem768.expandedKeyByteCount == 2400 && MlKemParameterSet.MlKem1024.expandedKeyByteCount == 3168)
+    expect(MlKemParameterSet.MlKem1024.publicKeyByteCount == 1568 && MlKem1024.parameterSet.description() == "ML-KEM-1024")
+    expect(MlKem512.parameterSet.description() == "ML-KEM-512")
+}
+
+@test
+fn aKeyDoesNotSayItsSecret() {
+    let key = MlKemPrivateKey<MlKem512>.generate()
+    expect(key.debugDescription() == "MlKemPrivateKey<ML-KEM-512>")
+    expect(key.publicKey.debugDescription().hasPrefix("MlKemPublicKey<ML-KEM-512>("))
+}

@@ -11,6 +11,8 @@ compiler's command).
 python3 -I tools/conformance/crypto/run.py data/
 python3 -I tools/conformance/ciphers/run.py data/
 python3 -I tools/conformance/publickey/run.py data/wycheproof
+python3 -I tools/conformance/pqc/fetch.py data/pqc
+python3 -I tools/conformance/pqc/run.py data/pqc
 python3 -I tools/conformance/x509/run.py data/limbo.json
 python3 -I tools/conformance/jose/run.py fetch data/jose
 python3 -I tools/conformance/jose/run.py write data/jose [--check]
@@ -123,6 +125,21 @@ X25519, RSA signatures (PSS and PKCS #1 v1.5) and the keys of each in PEM, DER
 and JWK. What is valid must be taken and what is invalid refused; what is
 "acceptable" may be either. What the library has nothing for is counted as
 skipped, with what it is.
+
+## pqc: NIST's ACVP and Wycheproof, post-quantum
+
+`fetch.py` downloads what `run.py` reads, each file checked against its
+SHA-256: `data/pqc/acvp/<name>.json`, the `internalProjection.json` of
+ML-KEM-keyGen-FIPS203 and ML-KEM-encapDecap-FIPS203 of
+https://github.com/usnistgov/ACVP-Server at
+`c719d09ba78c58c8a2083f0967c23fafb2e088bc` (public domain in the United
+States), and `data/pqc/wycheproof/mlkem_*.json`, the ML-KEM files of
+https://github.com/C2SP/wycheproof's `testvectors_v1` at
+`c0cfeee0654850a5f407628a00381e6e685227cd` (Apache-2.0).
+
+ML-KEM's keys are made of their seeds and of their expanded form, secrets
+encapsulated with the randomness given and decapsulated, and keys that fail
+FIPS 203's checks (§7.2, §7.3) refused.
 
 ## x509: x509-limbo
 

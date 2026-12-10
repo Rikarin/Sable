@@ -187,6 +187,12 @@ of CI each. Several issues go to master through one pull request:
 sharded `tests/compiler`, the library's tests and doc examples on it on Linux, macOS and Windows (`tools/library-tests.py`,
 sharded), the bootstrap, WASI, iOS, Android, the VS Code extension, the
 NumPy conformance job) runs on every push to master and every pull request.
+A pull request runs what its change reaches (docs/05 §5.2.17, #629): the
+`select` job (`tools/ci/select.py`) builds the shards and platform jobs from
+`sable test --affected`, skipping what nothing reaches, and runs macOS and
+Windows only for platform-sensitive changes (`PLATFORM_PATHS` there, a file
+with `#if os(...)` or named for a system; #773). Label it `ci:full` (or
+dispatch) to run everything; master runs everything after the merge.
 `coverage.yml` (the thresholds), `benchmarks.yml` (the comparison tables),
 `compiler-tests.yml` (the `tests/compiler` cases marked `nightly`) and
 `fuzz.yml` run nightly at 03:42 UTC on master. All can be

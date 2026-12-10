@@ -1428,56 +1428,152 @@ otherwise the filter names the files selected or, shorter, excludes those
 not, and one still too long for a command line (Windows takes 32,767
 characters) gives way to running the whole harness.
 
-*What imports do not show* is declared in the manifest:
+*What imports do not show* is declared in the manifest: the test programs,
+and what a change selects beyond imports, each a `TestReach` of `code` and
+the `tests` a change to it selects.
 
 ```sable
 let manifest = Package {
     name: "parser",
     version: "0.1.0",
     tests: TestSelection {
-        // A change to these selects every test.
-        inputs: [".github/workflows/", "../shared/schema.json"],
         // Each a test program of its own.
         programs: ["examples/*"],
-        // What a test module reads as it runs: a change selects it alone.
-        data: ["GrammarTests": ["tests/grammars/"]],
+        reaches: [
+            // With no tests named: every test.
+            TestReach { code: ["ci/", "../shared/schema.json"] },
+            // What a test module reads as it runs selects it alone.
+            TestReach { code: ["tests/grammars/"], tests: ["tests/GrammarTests.sb"] },
+        ],
     },
 }
 ```
 
 Each is a pattern as `include` takes, relative to the package, which may go
-up out of it first (`../`). The global inputs are, besides those declared,
-the package's manifest, the workspace's, the lock file and the toolchain's
-pin (`sable-toolchain`): the toolchain, the standard library with it, is one
-input of a user's package. A file under a package that maps to no unit and
-no declared input is listed as *unmapped*: never selected, never passed over
-in silence.
+up out of it first (`../`). A pattern of `tests` names tests by their files:
+the test modules, programs and library modules holding a file it matches,
+which are selected (with what depends on them, as for any change) and run.
+One that names no test `sable test` builds is *run apart*: `--list` says so,
+and `--list --json` lists it in `apart`, for the tool that runs those tests
+(this repository's `tests/compiler`, run by `tools/compiler-tests.py`) to
+take from there; `sable test` runs nothing for it. Tests are named by their
+files rather than by module because a test of another tool has no module,
+and because one spelling then serves both. The global inputs, a change to
+which selects every test, are the package's manifest, the workspace's, the
+lock file and the toolchain's pin (`sable-toolchain`): the toolchain, the
+standard library with it, is one input of a user's package. A file under a
+package that maps to no unit and that no reach's code names is listed as
+*unmapped*: never selected, never passed over in silence.
+
+There is no other spelling of "a change here selects these tests": what were
+`inputs` (every test) and `data` (a test module's fixtures) are reaches, with
+no tests named and with the module's file named. The canonical TOML has them
+as `[[tests.reaches]]` tables of `code` and `tests`.
+
+*The lock file* is compared by package: its version at the merge base with
+its version now, entry by entry. A package added, gone, or locked otherwise
+(its version, source, checksum or dependencies) has changed, and so has every
+package that depends on one that has, directly or through others, in either
+version; the units of the workspace's members among them are touched, and
+nothing else. A lock file that cannot be read in one of its versions is a
+global input as a whole.
+
+*Code followed through its dependencies.* A reach's code may name the
+package's own sources: a compiler's code generator, whose tests are the
+programs the compiler builds, which need running only when a change reaches
+the code that makes them.
+
+```sable
+tests: TestSelection {
+    reaches: [TestReach { code: ["src/CodeGen/", "src/Lowering/", "../runtime/"], tests: ["../tests/e2e/"] }],
+}
+```
+
+A change to a file it names, or to a source file of the package those depend
+on, selects the reach's tests; `--list` says which change and how
+(`reached:`), and `--list --json` lists each reach reached in `reached`.
+Modules are too coarse for this, as a compiler's lints may share a module
+with its binder and its language server one with its driver, so the graph is
+of files, built only for a package whose reaches name a source file of its
+own. A file depends on another, of a module it sees (its own and those it
+imports), that declares at the top level a name it writes; on a file
+extending a type the closure declares (or one of another package) when a
+file of the closure writes one of the extension's members, or at once when
+the extension adds what is used unnamed (a conformance, an initialiser, a
+subscript, an operator); and on a file that puts on a type an attribute a
+generator of the standard library answers to (`@syntax`), whose
+declarations no file has, when it sees its module. That reaches more than
+is used, never less but by a name no file writes (one a package's own
+generator writes, which is not followed). A file gone, whose module the
+code is in, reaches it too; and every reach naming tests is reached when
+every test is selected.
 
 *Systems.* A file whose whole body, after its module and imports, is one
 `#if os(a) || os(b)` without an `#else` is built for those systems alone, and
 what it reaches is selected on them alone.
 
 *Output.* With `--list`, the selection and, for each test, the changed file
-that reached it; with `--list --json`, one object for CI: `count`, the
-`platforms` the whole needs (`["all"]`, or the systems named), the `tests`
-(each `name`, `package`, `kind` — `tests`, `program`, `generator` (a
-snapshot case, named `generators/tests/<case>`) or `library` —
-`directory`, `reason` and `platforms`), the `changed` files, the `unmapped`
-ones, and `everything`, why every test was selected, or null. An empty
-selection succeeds and says so.
+that reached it, each reach reached and its tests run apart; with `--list
+--json`, one object for CI: `count`, the `platforms` the whole needs
+(`["all"]`, or the systems named), the `tests` (each `name`, `package`,
+`kind` — `tests`, `program`, `generator` (a snapshot case, named
+`generators/tests/<case>`) or `library` — `directory`, `reason` and
+`platforms`), the `changed` files, the `unmapped` ones, `everything`, why
+every test was selected, or null, and `reached`: each reach naming tests that
+a change reached, its `package`, `reason`, `tests` and `apart` (patterns
+relative to the repository's root). An empty selection succeeds and says so.
 
 *In this repository* `lib/package.sb` declares the standard library's
 selection, run in `lib/`: each directory of `tests/lib/` is a program, and
-the compiler and the runtime (`../src/`, `../runtime/`) are inputs of every
-test, until the compiler is written in Sable and is units of the graph
-(#496). `tools/affected-tests.py` takes the library's part of its plan from
-`sable test --affected --list --json`.
+the runtime (`../runtime/`) reaches every test. `compiler/package.sb`
+declares the compiler's, run in `compiler/`: its unit tests (`tests/`)
+through the graph of its modules, the fuzz seeds (`fuzz/`) and the syntax's
+sources reaching the tests that read them, and its code generator: the
+lowering and its passes (`src/SIL/`), the emitter and the native build
+(`src/CodeGen/`), the choice of the library's files a program is built with
+(`src/Library.sb`), and the runtime, which reach the programs built with the
+compiler, `../tests/compiler/`, `../tests/lib/` and `../lib/` (the library's
+tests and doc examples), all run apart. A change to the formatter, a lint,
+the language server or the driver's commands does not reach them.
+`tools/affected-tests.py` takes the library's part of its plan from the
+selection in `lib/`, and from the one in `compiler/` whether to add the test
+files that build the library and the examples.
 
-*Not done yet* (#629): CI's selfhost-tests and library-tests jobs, whose
-shards are not yet built from the selection; the lock file diffed by package
-rather than as a whole;
-the self-hosted compiler's units (#496), with the end-to-end set run only
-for a change code generation depends on.
+*In CI.* A pull request runs what its change reaches. `ci.yml`'s first job,
+`select`, fetches the pinned release and runs `tools/ci/select.py`, which
+makes both selections against the pull request's base (the checkout has the
+whole history, for the merge base) and writes the jobs' matrices: with the
+end-to-end set, every file of `tests/compiler`, every module's tests and doc
+examples, and every platform's job; otherwise the files of `tests/compiler`
+`tools/affected-tests.py` maps the change to, the modules the selection in
+`lib/` reaches, the compiler's unit tests when the selection in `compiler/`
+has one (or the change reaches a module the compiler imports), and each
+platform's job (WASI, iOS, Android, the cross-builds, ThreadSanitizer,
+NumPy, the editors) when what it runs is reached. The shards are the full
+run's, cut in proportion to the weight of what is selected; a job with
+nothing to run is skipped, not started. The compiler's build, the syntax's
+generated files and the bootstrap always run. macOS and Windows run only for
+a change that reaches platform-sensitive code (#773): a file of
+`select.py`'s `PLATFORM_PATHS`, the one list of them (the runtime, the
+compiler's native build and link and its discovery of toolchains and
+sysroots, the debuggers' scripts, the bootstrap, CI), a source file with an
+`#if os(...)` or named for a system (`TimeZone+Windows.sb`, `_posix`), or a
+test the selection says is for some systems alone; any other change runs
+Linux's jobs alone, and the build, the bootstrap, the tests, iOS and the
+cross-build run on Windows are not started on the others. A push
+to master, the nightly workflows, a dispatch, and a pull request labelled
+`ci:full` run everything on every platform, and so does a change to CI's own workings
+(`.github/`, the test scripts, the bootstrap), a missing merge base, or a
+selection that fails; the job's summary says what was selected, why, and
+what was not run. `select.py` takes the end-to-end set from the reach
+of `compiler/` that is reached and whose tests run apart under
+`tests/compiler/`, `tests/lib/` or `lib/`. A release before `reached` says
+nothing of reaches, and `select.py` then takes any change to `compiler/src/`
+to reach the code generator, until the pin is a release that has it.
+
+*Not done yet* (#629): CI's time on three pull requests (one of the library
+alone, one of the front end, one of code generation), with the selection
+against a full run, which only CI's runs of them can measure.
 
 ### Deliberate departures from Cargo
 

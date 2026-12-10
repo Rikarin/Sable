@@ -10,6 +10,8 @@ module Main
 //
 //     sable test compiler/src compiler/tests
 
+import Compiler.Symbols
+import Compiler.Syntax
 import Sable.Collections
 import Sable.IO
 import Sable.Testing
@@ -50,7 +52,7 @@ fn hasGit() -> Bool {
 /// repository whose branch 'main' holds them; its directory.
 fn affectedRepository(_ root: String) throws -> String {
     let files: (path: String, text: String)[>..] = [
-        (path: "package.sb", text: "import Sable.Build\n\nlet manifest = Package {\n    name: \"app\",\n    version: \"0.1.0\",\n    tests: TestSelection { inputs: [\"ci/\"], data: [\"ParserTests\": [\"tests/grammars/\"]] },\n}\n"),
+        (path: "package.sb", text: "import Sable.Build\n\nlet manifest = Package {\n    name: \"app\",\n    version: \"0.1.0\",\n    tests: TestSelection { reaches: [TestReach { code: [\"ci/\"] }, TestReach { code: [\"tests/grammars/\"], tests: [\"tests/ParserTests.sb\"] }] },\n}\n"),
         (path: "src/lexer.sb", text: "module Lexer\n\npublic fn lex() -> Int {\n    return 1\n}\n"),
         (path: "src/parser.sb", text: "module Parser\n\nimport Lexer\n\npublic fn parse() -> Int {\n    return lex() + 1\n}\n"),
         (path: "src/checker.sb", text: "module Checker\n\nimport Parser\n\npublic fn check() -> Int {\n    return parse() + 1\n}\n"),
@@ -150,4 +152,87 @@ fn aFilterTooLongRunsTheWholeHarness() throws {
         expect(runs[0].arguments == whole, "\(runs[0].arguments)")
         expect(runs[0].label.contains("every test run"), runs[0].label)
     })
+}
+
+/// A file's declarations, read as 'sable test --affected' reads them.
+fn declarationsOf(_ path: String, _ text: String) -> FileDeclarations =>
+    FileDeclarations.of(path, SourceFile(path, ParsedFile.parse(text, AffectedScopes.parseOptions)), FileDeclarations.generatorAttributes())
+
+/// The files of a code generator (#629): what the entry names, an extension
+/// whose member it writes, and a file a generator writes from; not a file
+/// of the same module nothing names, an extension whose members nothing
+/// writes, or a module the closure does not see.
+@test
+fn theCodeGeneratorIsWhatItsEntryReaches() {
+    let files: FileDeclarations[>..] = [
+        declarationsOf("src/emit.sb", "module Back\n\nstruct Emitter {\n    fn emit() -> Int {\n        return Lower.lower() + Lower().widened()\n    }\n}\n"),
+        declarationsOf("src/lower.sb", "module Back\n\nstruct Lower {\n    static fn lower() -> Int {\n        return 1\n    }\n}\n"),
+        declarationsOf("src/used.sb", "module Back\n\nextension Lower {\n    fn widened() -> Int {\n        return 2\n    }\n}\n"),
+        declarationsOf("src/unused.sb", "module Back\n\nextension Lower {\n    fn narrowed() -> Int {\n        return 0\n    }\n}\n"),
+        declarationsOf("src/equatable.sb", "module Back\n\nextension Lower: Equatable {}\n"),
+        declarationsOf("src/lint.sb", "module Back\n\nstruct Lint {\n    static fn check() -> Int {\n        return Lower.lower()\n    }\n}\n"),
+        declarationsOf("src/kinds.sb", "module Back\n\n@syntax\npublic union Kinds {\n    A\n}\n"),
+        declarationsOf("src/driver.sb", "module Main\n\nimport Back\n\nstruct Lower {\n}\n"),
+    ]
+    let reached = TestReaches.closure(files, [0])
+    var names: String[>..] = []
+    for i in 0..<files.count where reached[i] != none {
+        names.append(files[i].path)
+    }
+
+    expect(names == ["src/emit.sb", "src/lower.sb", "src/used.sb", "src/equatable.sb", "src/kinds.sb"], "\(names)")
+    expect(reached[1] == "src/emit.sb names Lower", reached[1] ?? "")
+}
+
+/// A '[[tests.reaches]]' (#629): a change to a file its code names, or to
+/// one those depend on, reaches it, and says how; a change to another file
+/// of the module does not. Its tests are said relative to the root.
+@test
+fn aReachIsReachedThroughWhatItsCodeDependsOn() {
+    let files: FileDeclarations[>..] = [
+        declarationsOf("cc/src/emit/emitter.sb", "module Back\n\nstruct Emitter {\n    fn emit() -> Int {\n        return Lower.lower()\n    }\n}\n"),
+        declarationsOf("cc/src/lower.sb", "module Back\n\nstruct Lower {\n    static fn lower() -> Int {\n        return 1\n    }\n}\n"),
+        declarationsOf("cc/src/lint.sb", "module Back\n\nstruct Lint {\n}\n"),
+    ]
+    let reach = ReachScope(packageName: "cc", code: PathPatterns(directory: "cc", patterns: ["src/emit/", "../runtime/"]), tests: PathPatterns(directory: "cc", patterns: ["../tests/e2e/"]), named: ["tests/e2e/"], files: files)
+
+    expect(TestReaches.reached(reach, [AffectedChange(path: "cc/src/lint.sb")]) == none)
+    let lowered = TestReaches.reached(reach, [AffectedChange(path: "cc/src/lint.sb"), AffectedChange(path: "cc/src/lower.sb")])
+    require(lowered != none)
+    expect(TestReaches.why(reach, lowered!.path, lowered!.how) == "cc/src/lower.sb selects tests/e2e/ (cc/src/emit/emitter.sb names Lower)")
+    let runtime = TestReaches.reached(reach, [AffectedChange(path: "runtime/gc.c")])
+    require(runtime != none)
+    expect(TestReaches.why(reach, runtime!.path, runtime!.how) == "runtime/gc.c selects tests/e2e/")
+}
+
+@test(arguments: [
+    ("compiler", "../tests/compiler/", "tests/compiler/"),
+    ("a/b", "../../x/*.sb", "x/*.sb"),
+    ("", "ci/", "ci/"),
+    ("lib", "Sable.Core/", "lib/Sable.Core/"),
+])
+fn aReachsTestsAreSaidRelativeToTheRoot(_ directory: String, _ pattern: String, _ expected: String) {
+    expect(AffectedTests.joined(directory, pattern) == expected, AffectedTests.joined(directory, pattern))
+}
+
+/// A lock file compared by package (#629): the packages locked otherwise
+/// and those depending on them, through others too; none for the same.
+@test
+fn aLockFileIsComparedByPackage() {
+    let before: LockedPackage[>..] = [
+        LockedPackage(name: "a", version: Version(0, 1, 0), source: "path+a", checksum: none, dependencies: ["json 1.0.0"]),
+        LockedPackage(name: "b", version: Version(0, 1, 0), source: "path+b", checksum: none, dependencies: ["text 2.0.0"]),
+        LockedPackage(name: "json", version: Version(1, 0, 0), source: "registry", checksum: "aa", dependencies: ["unicode 1.0.0"]),
+        LockedPackage(name: "text", version: Version(2, 0, 0), source: "registry", checksum: "bb", dependencies: []),
+        LockedPackage(name: "unicode", version: Version(1, 0, 0), source: "registry", checksum: "cc", dependencies: []),
+    ]
+    var after = before
+    after[4] = LockedPackage(name: "unicode", version: Version(1, 1, 0), source: "registry", checksum: "dd", dependencies: [])
+    let changed = AffectedScopes.lockDifference(before, after)
+    expect(changed == Set<String>(["unicode", "json", "a"]), "\(changed)")
+    expect(AffectedScopes.lockDifference(before, before).isEmpty)
+    var more = before
+    more.append(LockedPackage(name: "new", version: Version(1, 0, 0), source: "registry", checksum: "ff", dependencies: []))
+    let added = AffectedScopes.lockDifference(before, more)
+    expect(added == Set<String>(["new"]), "\(added)")
 }

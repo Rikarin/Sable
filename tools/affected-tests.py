@@ -19,9 +19,13 @@ and new files. Each changed file is mapped to what tests it:
   tests/compiler/syntax/, symbols/, sil/ or lsp/, and codegen/, cli/ and
   packages/ for CodeGen and the Driver (compiler/src/main.sb and
   Library.sb too); to the test files of the other layers whose name shares
-  a word of its file's name; and, since a change to the front end or the
-  back end reaches every program, to a fixed set of test files that build
-  the library and the examples;
+  a word of its file's name; and, when the change reaches the compiler's
+  code generator, to a fixed set of test files that build the library and
+  the examples. Whether it does is `sable test --affected <base> --list
+  --json`'s `reached`, run in compiler/: the reach of compiler/package.sb
+  whose tests, run apart, are tests/compiler/ and the library's (docs/05
+  §5.2.17, end_to_end_of); without it, a change to the front end or the
+  back end is taken to;
 - a runtime file to the codegen/ test files that build native code, those
   its name matches, and the library modules it serves;
 - a library module's file (lib/Sable.<M>/...) to that module's tests in each
@@ -150,9 +154,12 @@ IMPORT = re.compile(r"^import (Sable\.[A-Za-z0-9.]+)", re.M)
 
 
 def words(name: str) -> set[str]:
-    """'StackPromotionTests' -> {'stack', 'promotion'}; 'platform_ipc_posix' -> {'ipc'}."""
+    """'StackPromotionTests' -> {'stack', 'promotion'}; 'platform_ipc_posix' -> {'ipc'};
+    a plural is its singular too: 'LintsMore' -> {'lints', 'lint', 'more'}."""
     parts = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+", name.replace("_", " ").replace(".", " "))
-    return {p.lower() for p in parts if len(p) >= 3} - COMMON_WORDS
+    found = {p.lower() for p in parts if len(p) >= 3}
+    found |= {p[:-1] for p in found if len(p) >= 5 and p.endswith("s") and not p.endswith("ss")}
+    return found - COMMON_WORDS
 
 
 def git(*args: str) -> str:
@@ -259,7 +266,43 @@ class Plan:
             self.importers[module].add(why)
 
 
-def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | None = None) -> Plan:
+# What compiler/package.sb's code generator reaches, run apart by this
+# repository's tools: a reach reached whose tests take in one of these is
+# the end-to-end set.
+END_TO_END = ("tests/compiler/", "tests/lib/", "lib/")
+
+
+def end_to_end_of(selection: dict) -> str | bool | None:
+    """Why the selection of compiler/ (`--list --json`) reaches the code
+    generator: the reason of a reach reached whose tests run apart take in
+    END_TO_END; False when none does; None from a sable before `reached`."""
+    if "reached" not in selection:
+        return None
+    for reach in selection["reached"]:
+        if any(pattern.startswith(END_TO_END) for pattern in reach.get("apart", [])):
+            return reach["reason"]
+    return False
+
+
+def compiler_selection(base: str | None) -> str | bool | None:
+    """Whether the change since `base` reaches the compiler's code generator:
+    why, False when it does not, None when the selection in compiler/ is not
+    to be had (no compiler built, a command without it, a failure)."""
+    base = base or default_base()
+    if base is None or not SABLE.exists():
+        return None
+    result = subprocess.run([str(SABLE), "test", "--affected", base, "--list", "--json"],
+                            cwd=ROOT / "compiler", capture_output=True, text=True, encoding="utf-8")
+    if result.returncode != 0 or "{" not in result.stdout:
+        return None
+    return end_to_end_of(json.loads(result.stdout[result.stdout.index("{"):]))
+
+
+def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | None = None,
+             end_to_end: str | bool | None = None) -> Plan:
+    """The plan for the changed files. `end_to_end` says whether they reach
+    the compiler's code generator (compiler_selection): a reason or True,
+    False, or None when that is not known and the layers decide."""
     plan = Plan()
     # What depends on a changed library module, from the command's selection.
     for module, reasons in (selection or {}).items():
@@ -295,7 +338,7 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
             others = [d for d in sorted({d for ds in LAYERS.values() for d in ds}) if d not in own]
             for test in index.by_words(path.stem, others):
                 plan.add_test(test, f)
-            if layer in ("Syntax", "Symbols", "SIL", "CodeGen"):
+            if end_to_end is None and layer in ("Syntax", "Symbols", "SIL", "CodeGen"):
                 for test in COMPILER_SMOKE:
                     plan.add_test(test, f"{f} (a compiler change)")
             mapped = True
@@ -343,6 +386,10 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
             mapped = True   # checked by the coverage runs the plan has, if any
         if not mapped and not f.endswith(".md"):
             plan.unmapped.append(f"{f}: nothing here maps it to tests")
+    if end_to_end:
+        why = end_to_end if isinstance(end_to_end, str) else "the compiler's code generator changed"
+        for test in COMPILER_SMOKE:
+            plan.add_test(test, why)
     for module in list(plan.importers):
         if module in plan.modules:
             del plan.importers[module]
@@ -506,7 +553,10 @@ def main() -> int:
     selection = None if args.files else library_selection(args.base)
     if selection is None and not args.files:
         print("(the library's dependents from its imports: sable test --affected was not used)")
-    plan = plan_for(files, Index(), selection)
+    end_to_end = None if args.files else compiler_selection(args.base)
+    if end_to_end:
+        print(f"(the end-to-end set: {end_to_end})")
+    plan = plan_for(files, Index(), selection, end_to_end)
     print(f"{len(files)} changed file(s).", end="")
     show(plan, modes)
     return run(plan, modes) if args.run else 0

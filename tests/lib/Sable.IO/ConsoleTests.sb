@@ -7,6 +7,8 @@ module ConsoleTests
 // isUnderTerminal() says it is that process, and looks on from here.
 
 import IoSupport
+import Sable.CommandLine
+import Sable.Concurrency
 import Sable.IO
 import Sable.Process
 import Sable.Testing
@@ -112,6 +114,96 @@ fn flushWritesWhatPrintHeldBackToAPipe() async throws {
     let output = try await child.stdout!.readText()
     expect(output.contains("first"), "what was printed and flushed was not read: \(output:?)")
 }
+// The lines read and written as they are: the test is run again with its
+// streams piped, reads two lines, then the rest, and writes them back to
+// standard output and standard error.
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+fn linesAreReadAndWrittenThroughPipes() async throws {
+    if Runtime.environment("SABLE_TEST_LINES") == "1" {
+        let first = Console.readLine() ?? "none"
+        let second = Console.readLine() ?? "none"
+        let rest = Console.readLines()
+        Console.write("<\(first)>")
+        Console.writeLine("<\(second)>")
+        Console.writeError("rest \(rest.count): ")
+        Console.writeErrorLine(rest.joined(separator: ","))
+        Console.writeLine("after \(Console.readLine() ?? "the end")")
+        return
+    }
+
+    let child = try Command(Runtime.executablePath())
+        .arguments(["--run-test", "ConsoleTests.linesAreReadAndWrittenThroughPipes"])
+        .environment("SABLE_TEST_LINES", "1")
+        .stdin(.Piped)
+        .stdout(.Piped)
+        .stderr(.Piped)
+        .spawn()
+    try await child.stdin!.write("one\ntwo\nthree\nfour\n")
+    child.stdin!.close()
+    let output = try await child.stdout!.readText()
+    let errors = try await child.stderr!.readText()
+    expect((try await child.wait()).success)
+    expect(output.contains("<one><two>\n"), "\(output:?)")
+    expect(output.contains("after the end\n"), "\(output:?)")
+    expect(errors.contains("rest 2: three,four\n"), "\(errors:?)")
+}
+
+// ---- Lines of status ------------------------------------------------------------------
+
+// The lines of status at the foot of standard error (Console.statusLines,
+// which Sable.CommandLine's progress bars set as they are drawn) are erased
+// however the program ends: the test is run again with standard error piped,
+// draws its bars there all the same ('force'), and exits or panics with them
+// up; the runtime writes what erases them last, or before the panic's
+// report. Bars finished are left as they are, and nothing is erased. A
+// hidden cursor (CLICOLOR_FORCE has the pipe take styles) stays hidden as
+// the lines are set: the two are kept apart.
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+fn statusLinesLeftAreErasedAsTheProgramEnds() async throws {
+    if let asked = Runtime.environment("SABLE_TEST_STATUS_LINES") {
+        Console.isCursorVisible = false
+        let group = ProgressGroup(target: ProgressTarget.standardError(force: true), clock: TestClock())
+        let bars = asked.hasSuffix("3") ? 3 : asked.hasSuffix("2") ? 2 : 1
+        for i in 0..<bars {
+            group.add(total: 3, label: "Bar \(i)").advance()
+        }
+
+        group.suspend { Console.writeError("hidden \(!Console.isCursorVisible)\n") }
+        if asked.hasPrefix("panic") {
+            fatalError("on purpose")
+        }
+
+        if asked.hasPrefix("finish") {
+            group.finish()
+        }
+
+        Runtime.exit(3)
+    }
+
+    let escape = "\u{1B}"
+    for (ending, erasing) in [("exit 1", "\r\(escape)[J"), ("exit 3", "\(escape)[2A\r\(escape)[J"), ("panic 2", "\(escape)[1A\r\(escape)[J"), ("finish 2", "")] {
+        let child = try Command(Runtime.executablePath())
+            .arguments(["--run-test", "ConsoleTests.statusLinesLeftAreErasedAsTheProgramEnds"])
+            .environment("SABLE_TEST_STATUS_LINES", ending)
+            .environment("CLICOLOR_FORCE", "1")
+            .stdin(.Null)
+            .stdout(.Null)
+            .stderr(.Piped)
+            .spawn()
+        let written = try await child.stderr!.readText()
+        _ = try await child.wait()
+        require(written.contains("hidden true\n"), "\(ending): \(written:?)")
+        if ending.hasPrefix("panic") {
+            let report = require(written.firstRange(of: "fatal error: on purpose"), "\(ending): \(written:?)")
+            expect(String(written[..<report.lowerBound]).hasSuffix(erasing), "\(ending): \(written:?)")
+        } else if erasing.isEmpty {
+            expect(written.hasSuffix("\n") && written.contains("Bar 1"), "\(ending): \(written:?)")
+        } else {
+            expect(written.hasSuffix(erasing), "\(ending): \(written:?)")
+        }
+    }
+}
+
 
 // ---- Redirected ----------------------------------------------------------------------
 

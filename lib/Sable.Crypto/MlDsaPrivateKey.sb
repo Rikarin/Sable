@@ -1,0 +1,190 @@
+module Sable.Crypto
+
+/// An ML-DSA key to sign with (FIPS 204): signatures that a quantum computer
+/// is not known to forge. ML-DSA-65 is the parameter set to choose.
+///
+/// A signature is hedged: of the key, the message and fresh randomness, so
+/// that it differs each time, and a fault or a weak random source does not
+/// give the key away. 32 zero bytes of randomness make it FIPS 204's
+/// deterministic variant. A context of up to 255 bytes, which the verifier
+/// must give too, keeps signatures for one purpose from passing for another.
+///
+/// A key is kept as FIPS 204 gives it, expanded, and as the seed of 32 bytes
+/// it was made from, where it was; the seed is what to store.
+///
+/// ```sable
+/// let key = MlDsaPrivateKey<MlDsa65>.generate()
+/// let message = "a message".utf8.toArray()
+/// let signature = try! key.sign(message)
+/// assert(key.publicKey.isValid(signature, for: message))
+/// assert(!key.publicKey.isValid(signature, for: "another".utf8.toArray()))
+/// ```
+public struct MlDsaPrivateKey<Parameters: MlDsaParameters>: Equatable, Debug, Sendable {
+    // The key, expanded: ρ, K, tr, s₁, s₂ and t₀; then the seed ξ, if there
+    // is one.
+    let memory: SecretMemory
+    let seeded: Bool
+
+    /// The key others check the signatures with.
+    public let publicKey: MlDsaPublicKey<Parameters>
+
+    /// The key of a seed ξ of 32 bytes (FIPS 204's ML-DSA.KeyGen_internal):
+    /// the same seed is the same key.
+    ///
+    /// ```sable
+    /// let seed = U8[>..](repeating: 7, count: 32)
+    /// let key = try! MlDsaPrivateKey<MlDsa44>(seed: seed)
+    /// assert(key.seed() == seed && key == (try! MlDsaPrivateKey<MlDsa44>(seed: seed)))
+    /// ```
+    public init(seed: U8[:]) throws(CryptoError) {
+        if seed.count != 32 {
+            throw .InvalidKey(reason: "an ML-DSA seed of \(seed.count) bytes, not 32")
+        }
+
+        self.init(checked: seed)
+    }
+
+    init(checked seed: U8[:]) {
+        let set = Parameters.parameterSet
+        let (expanded, publicBytes) = MlDsaScheme(set).generate(seed)
+        let memory = SecretMemory(count: set.expandedKeyByteCount + 32)
+        unsafe {
+            NativeMemory.copy(from: RawPtr<U8>(address: expanded.address), to: RawPtr<U8>(address: memory.address), byteCount: set.expandedKeyByteCount)
+            store(seed, at: memory.address + set.expandedKeyByteCount)
+        }
+
+        self.memory = memory
+        seeded = true
+        publicKey = MlDsaPublicKey(checked: publicBytes)
+    }
+
+    /// The key as FIPS 204 encodes it, expanded: ρ, K, tr, s₁, s₂ and t₀.
+    /// Its secret must be one, and its t₀ and tr those it gives.
+    ///
+    /// ```sable
+    /// let key = MlDsaPrivateKey<MlDsa65>.generate()
+    /// let read = try! MlDsaPrivateKey<MlDsa65>(expanded: key.expanded())
+    /// assert(read == key && read.seed() == none)
+    /// ```
+    public init(expanded bytes: U8[:]) throws(CryptoError) {
+        let set = Parameters.parameterSet
+        if bytes.count != set.expandedKeyByteCount {
+            throw .InvalidKey(reason: "an \(set.description()) private key of \(bytes.count) bytes, not \(set.expandedKeyByteCount)")
+        }
+
+        guard let publicBytes = MlDsaScheme(set).publicKey(of: bytes) else {
+            throw .InvalidKey(reason: "an \(set.description()) private key whose parts do not agree, or whose secret is out of range")
+        }
+
+        memory = SecretMemory(count: set.expandedKeyByteCount + 32)
+        unsafe {
+            store(bytes, at: memory.address)
+        }
+
+        seeded = false
+        publicKey = MlDsaPublicKey(checked: publicBytes)
+    }
+
+    /// A new key from the system's random source.
+    public static fn generate() -> MlDsaPrivateKey<Parameters> {
+        var seed = SecureRandom.bytes(32)
+        let key = MlDsaPrivateKey(checked: seed)
+        seed.zeroSecurely()
+        return key
+    }
+
+    /// The seed of 32 bytes the key was made from, if it was made from one
+    /// (and not read expanded).
+    public fn seed() -> U8[>..]? {
+        if !seeded {
+            return none
+        }
+
+        return memory.bytes(from: Parameters.parameterSet.expandedKeyByteCount, count: 32)
+    }
+
+    /// The key as FIPS 204 encodes it, expanded.
+    public fn expanded() -> U8[>..] {
+        return memory.bytes(from: 0, count: Parameters.parameterSet.expandedKeyByteCount)
+    }
+
+    /// The message's signature (ML-DSA.Sign), in a context of up to 255
+    /// bytes. The randomness is 32 bytes, or none for fresh ones; 32 zeros
+    /// make the signature deterministic.
+    ///
+    /// ```sable
+    /// let key = MlDsaPrivateKey<MlDsa44>.generate()
+    /// let context = "invoices".utf8.toArray()
+    /// let signature = try! key.sign([1, 2, 3], context: context)
+    /// assert(key.publicKey.isValid(signature, for: [1, 2, 3], context: context))
+    /// assert(!key.publicKey.isValid(signature, for: [1, 2, 3]))
+    /// let zeros = U8[>..](repeating: 0, count: 32)
+    /// assert((try! key.sign([1], randomness: zeros)) == (try! key.sign([1], randomness: zeros)))
+    /// ```
+    public fn sign(_ message: U8[:], context: U8[:] = [], randomness: U8[:]? = none) throws(CryptoError) -> U8[>..] {
+        let domain = try messagePrefix(context: context, digest: none, hash: none)
+        return try signMu(MlDsaScheme.mu(memory.bytes(from: 64, count: 64), domain, message), randomness)
+    }
+
+    /// The signature of a digest by a hash (HashML-DSA, FIPS 204
+    /// Algorithm 4): of a message too long to hold, hashed as it went by.
+    /// The hash is SHA-256, SHA-384, SHA-512 or SHA-3's; the digest is the
+    /// whole of it.
+    ///
+    /// ```sable
+    /// let key = MlDsaPrivateKey<MlDsa65>.generate()
+    /// let digest = Sha512.hash([1, 2, 3]).bytes
+    /// let signature = try! key.sign(digest: digest, hash: .Sha512)
+    /// assert(key.publicKey.isValid(signature, digest: digest, hash: .Sha512))
+    /// assert(!key.publicKey.isValid(signature, for: [1, 2, 3]))
+    /// ```
+    public fn sign(digest: U8[:], hash: HashAlgorithm, context: U8[:] = [], randomness: U8[:]? = none) throws(CryptoError) -> U8[>..] {
+        let domain = try messagePrefix(context: context, digest: digest, hash: hash)
+        return try signMu(MlDsaScheme.mu(memory.bytes(from: 64, count: 64), domain, digest), randomness)
+    }
+
+    /// The signature of μ, the 64 bytes SHAKE256(tr ‖ M′) that ML-DSA signs
+    /// (FIPS 204's external μ): where μ is worked out away from the key, as a
+    /// hardware module's signature is.
+    ///
+    /// ```sable
+    /// let key = MlDsaPrivateKey<MlDsa44>.generate()
+    /// let mu = try! key.publicKey.mu(for: [1, 2, 3])
+    /// let signature = try! key.sign(mu: mu)
+    /// assert(key.publicKey.isValid(signature, for: [1, 2, 3]))
+    /// assert(key.publicKey.isValid(signature, mu: mu))
+    /// ```
+    public fn sign(mu: U8[:], randomness: U8[:]? = none) throws(CryptoError) -> U8[>..] {
+        if mu.count != 64 {
+            throw .InvalidParameter(reason: "ML-DSA's μ is of 64 bytes, not \(mu.count)")
+        }
+
+        return try signMu(mu, randomness)
+    }
+
+    fn signMu(_ mu: U8[:], _ randomness: U8[:]?) throws(CryptoError) -> U8[>..] {
+        let scheme = MlDsaScheme(Parameters.parameterSet)
+        if let given = randomness {
+            if given.count != 32 {
+                throw .InvalidParameter(reason: "ML-DSA's randomness is of 32 bytes, not \(given.count)")
+            }
+
+            return scheme.sign(memory, mu: mu, randomness: given)
+        }
+
+        var fresh = SecureRandom.bytes(32)
+        let signature = scheme.sign(memory, mu: mu, randomness: fresh)
+        fresh.zeroSecurely()
+        return signature
+    }
+
+    /// Whether the two are the same key, in constant time.
+    public operator == (lhs: MlDsaPrivateKey<Parameters>, rhs: MlDsaPrivateKey<Parameters>) -> Bool {
+        return secretsEqual(lhs.memory, rhs.memory, count: Parameters.parameterSet.expandedKeyByteCount)
+    }
+
+    /// What kind of key it is, and not what it is.
+    public fn debugDescription() -> String {
+        return "MlDsaPrivateKey<\(Parameters.parameterSet.description())>"
+    }
+}

@@ -53,6 +53,75 @@ fn mlKem<P: MlKemParameters>(_ parameters: P.Type, _ words: String[>..]) -> Stri
     }
 }
 
+fn hashAlgorithm(_ name: String) -> HashAlgorithm {
+    return match name {
+        case "SHA2-256" => HashAlgorithm.Sha256
+        case "SHA2-384" => .Sha384
+        case "SHA2-512" => .Sha512
+        case "SHA3-256" => .Sha3_256
+        case "SHA3-384" => .Sha3_384
+        case "SHA3-512" => .Sha3_512
+        case _          => fatalError("hash \(name)")
+    }
+}
+
+// mldsa keygen <set> <ξ>: <pk> <sk>
+// mldsa sign <set> <seed|expanded> <key> <public key> <kind> <context> <rnd> <data> <hash>: <signature>
+// mldsa verify <set> <public key> <kind> <context> <data> <signature> <hash>: valid or invalid
+// A kind is pure (data is the message), prehash (the message, hashed by
+// <hash>), mu (μ) or internal (M′, of which μ is made here); "-" for no rnd
+// signs deterministically.
+fn mlDsa<P: MlDsaParameters>(_ parameters: P.Type, _ words: String[>..]) -> String {
+    do {
+        match words[1] {
+            case "keygen" => {
+                let key = try MlDsaPrivateKey<P>(seed: bytes(words[3]))
+                return hex(key.publicKey.bytes) + " " + hex(key.expanded())
+            }
+            case "sign" => {
+                let key = words[3] == "seed" ? try MlDsaPrivateKey<P>(seed: bytes(words[4])) : try MlDsaPrivateKey<P>(expanded: bytes(words[4]))
+                if words[5] != "-" && key.publicKey.bytes != bytes(words[5]) {
+                    return "error"
+                }
+
+                let randomness = words[8] == "-" ? U8[>..](repeating: 0, count: 32) : bytes(words[8])
+                let context = bytes(words[7])
+                let data = bytes(words[9])
+                return match words[6] {
+                    case "pure"    => hex(try key.sign(data, context: context, randomness: randomness))
+                    case "prehash" => hex(try key.sign(digest: hashAlgorithm(words[10]).digest(of: data).bytes, hash: hashAlgorithm(words[10]), context: context, randomness: randomness))
+                    case "mu"      => hex(try key.sign(mu: data, randomness: randomness))
+                    case _         => hex(try key.sign(mu: internalMu(key.publicKey.bytes, data), randomness: randomness))
+                }
+            }
+            case _ => {
+                let key = try MlDsaPublicKey<P>(bytes(words[3]))
+                let context = bytes(words[5])
+                let data = bytes(words[6])
+                let signature = bytes(words[7])
+                let valid = match words[4] {
+                    case "pure"    => key.isValid(signature, for: data, context: context)
+                    case "prehash" => key.isValid(signature, digest: hashAlgorithm(words[8]).digest(of: data).bytes, hash: hashAlgorithm(words[8]), context: context)
+                    case "mu"      => key.isValid(signature, mu: data)
+                    case _         => key.isValid(signature, mu: internalMu(key.bytes, data))
+                }
+
+                return valid ? "valid" : "invalid"
+            }
+        }
+    } catch {
+        return "error"
+    }
+}
+
+// μ of M′ as it is, without ML-DSA.Sign's domain separation.
+fn internalMu(_ publicKey: U8[:], _ message: U8[:]) -> U8[>..] {
+    var hash = Shake256()
+    hash.update(Shake256.hash(publicKey, count: 64))
+    hash.update(message)
+    return hash.finalize(count: 64)
+}
+
 fn answer(_ words: String[>..]) -> String {
     match words[0] {
         case "mlkem" => {
@@ -60,6 +129,13 @@ fn answer(_ words: String[>..]) -> String {
                 case "512" => mlKem(MlKem512.self, words)
                 case "768" => mlKem(MlKem768.self, words)
                 case _     => mlKem(MlKem1024.self, words)
+            }
+        }
+        case "mldsa" => {
+            return match words[2] {
+                case "44" => mlDsa(MlDsa44.self, words)
+                case "65" => mlDsa(MlDsa65.self, words)
+                case _    => mlDsa(MlDsa87.self, words)
             }
         }
         case _ => { return "unknown" }

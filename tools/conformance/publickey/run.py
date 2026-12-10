@@ -25,7 +25,7 @@ OTHERS = {
     "JsonWebCrypto": "JWS and JWE", "JsonWebEncryption": "JWE", "HpkeTest": "HPKE", "HpkeEncapTest": "HPKE", "HpkeSequenceTest": "HPKE",
     "EddsaToXdh": "Ed25519 keys made X25519 ones", "EcCurveTest": "curves by their parameters",
     "BlsSigVerify": "BLS", "BlsHashToG2": "BLS", "BlsAggregateVerify": "BLS", "RistrettoScalarTest": "Ristretto",
-    "PrimalityTest": "a primality test of its own, which keys' making is not", "MlDsaVerify": "#124", "MlDsaSign": "#124",
+    "PrimalityTest": "a primality test of its own, which keys' making is not", "MlDsaVerify": "pqc/run.py's", "MlDsaSign": "pqc/run.py's",
     "MLKEMEncapsTest": "pqc/run.py's", "MLKEMTest": "pqc/run.py's", "MLKEMKeyGen": "pqc/run.py's", "MLKEMDecapsValidationTest": "pqc/run.py's",
 }
 

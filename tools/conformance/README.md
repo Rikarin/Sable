@@ -130,16 +130,22 @@ skipped, with what it is.
 
 `fetch.py` downloads what `run.py` reads, each file checked against its
 SHA-256: `data/pqc/acvp/<name>.json`, the `internalProjection.json` of
-ML-KEM-keyGen-FIPS203 and ML-KEM-encapDecap-FIPS203 of
+ML-KEM-keyGen-FIPS203, ML-KEM-encapDecap-FIPS203, ML-DSA-keyGen-FIPS204,
+ML-DSA-sigGen-FIPS204 and ML-DSA-sigVer-FIPS204 of
 https://github.com/usnistgov/ACVP-Server at
 `c719d09ba78c58c8a2083f0967c23fafb2e088bc` (public domain in the United
-States), and `data/pqc/wycheproof/mlkem_*.json`, the ML-KEM files of
-https://github.com/C2SP/wycheproof's `testvectors_v1` at
-`c0cfeee0654850a5f407628a00381e6e685227cd` (Apache-2.0).
+States), and `data/pqc/wycheproof/mlkem_*.json` and `mldsa_*.json`, the
+ML-KEM and ML-DSA files of https://github.com/C2SP/wycheproof's
+`testvectors_v1` at `c0cfeee0654850a5f407628a00381e6e685227cd` (Apache-2.0).
 
 ML-KEM's keys are made of their seeds and of their expanded form, secrets
 encapsulated with the randomness given and decapsulated, and keys that fail
-FIPS 203's checks (§7.2, §7.3) refused.
+FIPS 203's checks (§7.2, §7.3) refused. ML-DSA's keys are made of their seeds,
+and signatures made and checked of messages in a context, of digests
+(HashML-DSA), of μ given, and of M′ given (the internal interface, μ made by
+the script's program); deterministically or with the randomness given.
+Skipped are the digests of hashes the library has not: SHA-224, SHA-512/224,
+SHA-512/256, SHA3-224 and SHAKE.
 
 ## x509: x509-limbo
 

@@ -29,7 +29,7 @@ def equals(expected):
 
 
 def word(value):
-    return value.lower() or "-"
+    return (value or "").lower() or "-"
 
 
 def size(parameter_set):
@@ -76,14 +76,72 @@ def wycheproof_ml_kem(file, data):
                 tally.skip(kind, "of a kind the script does not know")
 
 
+HASHES = {"SHA2-256", "SHA2-384", "SHA2-512", "SHA3-256", "SHA3-384", "SHA3-512"}
+
+
+def signature_kind(group):
+    """How an ACVP group's message is signed: pure, prehash, mu or internal."""
+    if group.get("externalMu"):
+        return "mu"
+    if group.get("signatureInterface") == "internal":
+        return "internal"
+    return "prehash" if group.get("preHash") == "preHash" else "pure"
+
+
+def acvp_ml_dsa(data):
+    for group in data.get("ML-DSA-keyGen-FIPS204", {}).get("testGroups", []):
+        set = size(group["parameterSet"])
+        for test in group["tests"]:
+            ask("ACVP ML-DSA keyGen", f"mldsa keygen {set} {word(test['seed'])}", equals(test["pk"] + " " + test["sk"]), f"{group['parameterSet']} {test['tcId']}")
+    for mode in ("sigGen", "sigVer"):
+        for group in data.get(f"ML-DSA-{mode}-FIPS204", {}).get("testGroups", []):
+            set, kind = size(group["parameterSet"]), signature_kind(group)
+            part = f"ACVP ML-DSA {mode} {kind}"
+            for test in group["tests"]:
+                hash = test.get("hashAlg", "none")
+                if kind == "prehash" and hash not in HASHES:
+                    tally.skip(part, f"of {hash}, which the library has not")
+                    continue
+                data_word = word(test["mu"] if kind == "mu" else test["message"])
+                describe = f"{group['parameterSet']} {test['tcId']}: {test.get('reason', '')}"
+                if mode == "sigGen":
+                    rnd = word(test.get("rnd", "")) if not group["deterministic"] else "-"
+                    ask(part, f"mldsa sign {set} expanded {word(test['sk'])} - {kind} {word(test.get('context', ''))} {rnd} {data_word} {hash}", equals(test["signature"]), describe)
+                else:
+                    ask(part, f"mldsa verify {set} {word(test['pk'])} {kind} {word(test.get('context', ''))} {data_word} {word(test['signature'])} {hash}", equals("valid" if test["testPassed"] else "invalid"), describe)
+
+
+def wycheproof_ml_dsa(file, data):
+    for group in data["testGroups"]:
+        set, kind = data["algorithm"].split("-")[-1], group["type"]
+        for test in group["tests"]:
+            describe = f"{file} {test['tcId']}: {test['result']}: {test.get('comment', '')} {test.get('flags', [])}"
+            result = test["result"]
+            form = "pure" if "msg" in test else "mu"
+            data_word = word(test["msg"] if form == "pure" else test["mu"])
+            if kind == "MlDsaSign":
+                key = ("seed", group["privateSeed"]) if "privateSeed" in group else ("expanded", group["privateKey"])
+                expected = test["sig"].lower() if result == "valid" else "error"
+                check = (lambda answer: True) if result == "acceptable" else equals(expected)
+                ask("Wycheproof ML-DSA sign", f"mldsa sign {set} {key[0]} {word(key[1])} {word(group['publicKey'])} {form} {word(test.get('ctx', ''))} {word(test.get('rnd', ''))} {data_word} none", check, describe)
+            elif kind == "MlDsaVerify":
+                check = (lambda answer: True) if result == "acceptable" else (lambda answer, valid=result == "valid": (answer == "valid") == valid)
+                ask("Wycheproof ML-DSA verify", f"mldsa verify {set} {word(group['publicKey'])} {form} {word(test.get('ctx', ''))} {data_word} {word(test['sig'])} none", check, describe)
+            else:
+                tally.skip(kind, "of a kind the script does not know")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("data", type=pathlib.Path)
     arguments = parser.parse_args()
     acvp = {file.stem: json.loads(file.read_text(encoding="utf-8")) for file in sorted((arguments.data / "acvp").glob("*.json"))}
     acvp_ml_kem(acvp)
+    acvp_ml_dsa(acvp)
     for file in sorted((arguments.data / "wycheproof").glob("mlkem_*.json")):
         wycheproof_ml_kem(file.name, json.loads(file.read_text(encoding="utf-8")))
+    for file in sorted((arguments.data / "wycheproof").glob("mldsa_*.json")):
+        wycheproof_ml_dsa(file.name, json.loads(file.read_text(encoding="utf-8")))
     answers = common.ask(common.build(HERE / "answer.sb"), [line for _, line, _, _ in asked])
     for (part, line, check, describe), answer in zip(asked, answers):
         tally.check(part, check(answer), f"{describe}: answered {answer[:200]}")

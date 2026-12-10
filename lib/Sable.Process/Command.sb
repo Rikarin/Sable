@@ -1,5 +1,6 @@
 module Sable.Process
 
+import Sable.Concurrency
 import Sable.IO
 
 /// A program to run, and how: Rust's `Command`, .NET's `ProcessStartInfo`.
@@ -33,6 +34,16 @@ public struct Command {
     var directory: String
     var streams: Stdio?[>..]
 
+    // How it is started, platform.h's ProcessSpec: none for as this
+    // program is.
+    var detaching: Bool
+    var windowless: Bool
+    var group: Int?
+    var user: Int?
+    var userGroup: Int?
+    var scheduling: ThreadPriority?
+    var processors: Int[>..]?
+
     /// The program run with no arguments, as this program is run: its
     /// directory, its variables, its streams.
     public init(_ program: String) {
@@ -43,6 +54,13 @@ public struct Command {
         cleared = false
         directory = ""
         streams = [none, none, none]
+        detaching = false
+        windowless = false
+        group = none
+        user = none
+        userGroup = none
+        scheduling = none
+        processors = none
     }
 
     /// The arguments it is given, after its own name, as text: what in one
@@ -138,6 +156,187 @@ public struct Command {
         return command
     }
 
+    // ---- How it is started -------------------------------------------------
+
+    /// Started detached, a daemon that outlives this program and is not
+    /// ended with it: in a session of its own on POSIX (`setsid`), so no
+    /// terminal's hangup or Ctrl-C reaches it, and on Windows with no
+    /// console (`DETACHED_PROCESS`) and out of a job this program is in,
+    /// where the job lets it leave. Its streams not said to be anything are
+    /// nothing (`Stdio.Null`), not this program's, which a program reading
+    /// them would otherwise wait on. It leads its own process group, so
+    /// `Child.signalGroup` reaches what it starts; and is a `Child` as any
+    /// other is, to be waited for while this program runs, or let go.
+    ///
+    /// ```sable
+    /// fn startServer() throws -> Int {
+    ///     let server = try Command("server").arguments(["--port", "8080"]).stdout(.File(path: "server.log")).detached().spawn()
+    ///     return server.id
+    /// }
+    /// ```
+    public fn detached() -> Command {
+        var command = self
+        command.detaching = true
+        return command
+    }
+
+    /// Started in a process group: of its own for 0 (it leads it, its id the
+    /// group's), else the group of that id, which must be one of this
+    /// program's session: POSIX's `setpgid`, Rust's `process_group`. Ctrl-C
+    /// at a terminal reaches the terminal's foreground group alone, and
+    /// `Child.signalGroup` reaches all of the group. Windows starts it in a
+    /// group of its own (`CREATE_NEW_PROCESS_GROUP`, which no Ctrl-C
+    /// reaches) and has no other to join: one given throws Unsupported.
+    ///
+    /// ```sable
+    /// // Interrupted, as Ctrl-C would, with the compilers it started.
+    /// fn interrupt(_ build: Child) throws {
+    ///     _ = try build.signalGroup(.Interrupt)
+    /// }
+    ///
+    /// let make = Command("make").argument("-j8").processGroup(0)
+    /// assert(make.argumentList == ["-j8"])
+    /// ```
+    public fn processGroup(_ id: Int) -> Command {
+        var command = self
+        command.group = id
+        return command
+    }
+
+    /// Started with no console window on Windows (`CREATE_NO_WINDOW`): a
+    /// console program a GUI program starts shows none. Its streams are
+    /// still what they are said to be. Elsewhere, where no program is given
+    /// a window by being started, it is started as it would be.
+    ///
+    /// ```sable
+    /// let command = Command("git").arguments(["status", "--short"]).noWindow()
+    /// assert(command.program == "git")
+    /// ```
+    public fn noWindow() -> Command {
+        var command = self
+        command.windowless = true
+        return command
+    }
+
+    /// Run as the user of the id (POSIX's `setuid`, Rust's `uid`): only
+    /// root may give it another than its own, and root's other groups are
+    /// then not its. Windows, which starts a program as another user only
+    /// with the user's password, throws Unsupported.
+    ///
+    /// ```sable
+    /// fn runAsNobody() async throws -> Bool {
+    ///     return try await Command("id").userId(65534).groupId(65534).status().success
+    /// }
+    /// ```
+    public fn userId(_ id: Int) -> Command {
+        var command = self
+        command.user = id
+        return command
+    }
+
+    /// Run in the group of the id (POSIX's `setgid`, Rust's `gid`): only
+    /// root may give it one that is not its own. Windows throws Unsupported.
+    public fn groupId(_ id: Int) -> Command {
+        var command = self
+        command.userGroup = id
+        return command
+    }
+
+    /// Run at the priority: as `ThreadPriority` says for a thread, the nice
+    /// value on POSIX (19, 10, 0, -5, -10, `Lowest` to `Highest`) and on
+    /// Windows the priority class (idle, below normal, normal, above
+    /// normal, high), .NET's `PriorityClass`. On POSIX one above this
+    /// program's own, as any above `Normal` is, needs privilege, and its
+    /// start is refused without it (PermissionDenied).
+    ///
+    /// ```sable
+    /// fn compress() async throws -> Bool {
+    ///     return try await Command("xz").argument("backup.tar").priority(.Lowest).status().success
+    /// }
+    /// ```
+    public fn priority(_ priority: ThreadPriority) -> Command {
+        var command = self
+        command.scheduling = priority
+        return command
+    }
+
+    /// Run on the processors alone, by id (`LogicalProcessor.id`), as
+    /// `Thread.setAffinity` binds a thread: Linux's `sched_setaffinity`,
+    /// Windows' process affinity mask, which has the ids below 64 of its
+    /// processor group. A set none of the machine's processors is of
+    /// throws. macOS binds no process to processors, and throws
+    /// Unsupported.
+    ///
+    /// ```sable
+    /// fn benchmark() async throws -> Bool {
+    ///     return try await Command("bench").affinity([0, 1]).status().success
+    /// }
+    /// ```
+    public fn affinity(_ processors: Int[>..]) -> Command {
+        var command = self
+        command.processors = processors
+        return command
+    }
+
+    // What 'files' has after the streams' for the runtime, as
+    // sable_process_spawn reads it, and the flags that say so.
+    fn startFlags(_ files: inout String[>..]) throws(ProcessError) -> Int {
+        var flags = (detaching ? 1024 : 0) | (windowless ? 2048 : 0)
+        if group == none && user == none && userGroup == none && scheduling == none && processors == none {
+            return flags
+        }
+
+        for id in [group, user, userGroup] {
+            if let id = id {
+                if id < 0 || id > 0x7FFF_FFFF {
+                    throw ProcessError.InvalidArgument(text: "\(id)")
+                }
+            }
+        }
+
+        var ids: String[>..] = []
+        if let processors = processors {
+            if processors.isEmpty {
+                throw ProcessError.InvalidArgument(text: "no processor")
+            }
+
+            for id in processors {
+                if id < 0 {
+                    throw ProcessError.InvalidArgument(text: "\(id)")
+                }
+
+                ids.append("\(id)")
+            }
+        }
+
+        flags = flags | 4096
+        files.append(Command.number(group))
+        files.append(Command.number(user))
+        files.append(Command.number(userGroup))
+        files.append(Command.number(scheduling.map { Command.level($0) }))
+        files.append(ids.joined(separator: ","))
+        return flags
+    }
+
+    static fn number(_ value: Int?) -> String {
+        if let value = value {
+            return "\(value)"
+        }
+
+        return ""
+    }
+
+    // Sable.Concurrency's ThreadPriority's level, -2 to 2.
+    static fn level(_ priority: ThreadPriority) -> Int {
+        return match priority {
+            case .Lowest  => -2
+            case .Low     => -1
+            case .Normal  => 0
+            case .High    => 1
+            case .Highest => 2
+        }
+    }
+
     // ---- Running it --------------------------------------------------------
 
     /// Started, and running as this program goes on.
@@ -163,7 +362,7 @@ public struct Command {
         var files: String[>..] = []
         var i = 0
         for stream in streams {
-            let chosen = stream ?? Stdio.Inherit
+            let chosen = stream ?? (detaching ? Stdio.Null : Stdio.Inherit)
             try ProcessError.check(chosen.path)
             flags = flags | (chosen.kind << (2 * i))
             if chosen.isPipe {
@@ -183,6 +382,8 @@ public struct Command {
             flags = flags | 64
             entries = try environmentEntries()
         }
+
+        flags = flags | (try startFlags(&files))
 
         let handle = Runtime.spawn(program, given.map { Command.system($0) }, entries, flags, directory, files)
         if handle == 0 {

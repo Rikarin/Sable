@@ -794,6 +794,7 @@ enum {
     PROCESS_ERROR_FILE = 5, // a stream's file; 'code' is which stream, 0 to 2
     PROCESS_ERROR_UNSUPPORTED = 6,
     PROCESS_ERROR_OTHER = 7,
+    PROCESS_ERROR_NO_APPLICATION = 8, // nothing opens the file, or not by the verb (process_open)
 };
 
 typedef struct ProcessError {
@@ -809,10 +810,21 @@ typedef struct ProcessSpec {
     int stdio[3];
     const char *files[3];  // for STDIO_FILE: read (0), or made and emptied (1, 2)
     intptr_t handles[3];   // for STDIO_HANDLE: a descriptor, or a HANDLE, this program keeps
+    bool session;          // in a session of its own (setsid), or on Windows with no console (DETACHED_PROCESS)
+    bool no_window;        // Windows: a console program given no window (CREATE_NO_WINDOW)
+    int64_t group;         // its process group: 0 this program's, PROCESS_GROUP_OWN one it leads, else that one
+    bool has_user, has_user_group;
+    int64_t user, user_group; // POSIX: the user and group it runs as
+    bool has_priority;
+    int priority;             // Sable.Concurrency's ThreadPriority's level, -2 to 2
+    const char *processors;   // the processors it may run on, their ids with ',' between; NULL: this program's
 } ProcessSpec;
+
+#define PROCESS_GROUP_OWN (-1)
 
 typedef struct PlatformProcess {
     int64_t id;
+    int64_t group; // the process group it was started in, its own or one given; 0: this program's
 #ifdef _WIN32
     HANDLE process;
     HANDLE job; // the child and what it starts; NULL if it could not be put in one
@@ -838,6 +850,15 @@ static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signa
 static bool process_signal(const PlatformProcess *process, int signal);
 // A process not yet reaped killed, with every process it started and they did.
 static bool process_kill_tree(const PlatformProcess *process);
+// The process group it was started in sent a signal (on Windows 9 and 15
+// alone, which end its job): 0 sent, 1 none of it is left, 2 it may not be,
+// 3 the signal is not this system's.
+static int process_signal_group(const PlatformProcess *process, int signal);
+// The file or URL opened by the application the system has for it, by the
+// verb ("open", "edit", "print"; NULL for its default) where the system has
+// verbs: Windows' ShellExecuteEx. False, with why, where it cannot be, or
+// the system opens nothing so (POSIX, whose opener Sable.Process runs).
+static bool process_open(const char *target, const char *verb, ProcessError *error);
 
 // A process of the machine's, any program's, as the system tells of it
 // (Sable.Process's RunningProcess). A number it does not say is -1, the

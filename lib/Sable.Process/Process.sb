@@ -89,6 +89,118 @@ public struct Process {
         return try Process.list().filter { RunningProcess.comparable($0.name) == wanted }
     }
 
+    /// The file, directory or URL opened by the application the system has
+    /// for it, as a double-click or a link does: .NET's `UseShellExecute`.
+    /// It is not waited for. A path that is not there throws NotFound; one
+    /// that is not a URL (a scheme of two letters or more, and ':') is a
+    /// path, from this program's directory.
+    ///
+    /// - **Windows** asks the shell (`ShellExecuteEx`), by the verb where
+    ///   one is given (`"edit"`, `"print"`: the file's type's own), else by
+    ///   its default; it shows no dialog, and throws NoApplication where
+    ///   nothing opens it so.
+    /// - **macOS** runs `open`, and **Linux** and the other systems
+    ///   `xdg-open`, as `openCommand` gives them, detached; they say
+    ///   nothing of an application they could not find. A verb but
+    ///   `"open"` throws Unsupported, as does WASI.
+    ///
+    /// ```sable
+    /// fn showReport() throws {
+    ///     try Process.open("report.html")
+    ///     try Process.open("https://example.com/docs")
+    /// }
+    /// ```
+    public static fn open(_ target: String, verb: String? = none) throws(ProcessError) {
+        if target.isEmpty {
+            throw ProcessError.InvalidArgument(text: target)
+        }
+
+        try ProcessError.check(target)
+        if let verb = verb {
+            try ProcessError.check(verb)
+        }
+
+        if !Process.isUrl(target) && !File.exists(target) && !Directory.exists(target) {
+            throw ProcessError.NotFound(program: target)
+        }
+
+        #if os(windows)
+        if Process.shellOpen(target, verb: verb) != 0 {
+            throw ProcessError.last(program: target, directory: "", files: [])
+        }
+        #elseif os(wasi)
+        throw ProcessError.Unsupported
+        #else
+        if verb != none && verb != "open" {
+            throw ProcessError.Unsupported
+        }
+
+        _ = try Process.openCommand(target)!.spawn()
+        #endif
+    }
+
+    /// The command `open` runs to open the file or URL: `open` on macOS,
+    /// `xdg-open` on Linux and the other systems, given the target (a path
+    /// that starts with '-' with "./" before it, not to be read as an
+    /// option), detached. None on Windows, where the shell opens it itself,
+    /// and WASI, which starts no program. Run it to wait for the opener, or
+    /// to read what it says.
+    ///
+    /// ```sable
+    /// if let command = Process.openCommand("-notes.txt") {
+    ///     assert(command.program == "open" || command.program == "xdg-open")
+    ///     assert(command.argumentList == ["./-notes.txt"])
+    /// }
+    /// ```
+    public static fn openCommand(_ target: String) -> Command? {
+        let argument = target.hasPrefix("-") ? "./\(target)" : target
+        #if os(windows) || os(wasi)
+        _ = argument
+        return none
+        #elseif os(macos)
+        return Command("open").argument(argument).detached()
+        #else
+        return Command("xdg-open").argument(argument).detached()
+        #endif
+    }
+
+    // A URL's scheme: a letter, then letters, digits, '+', '-' or '.', and
+    // ':'. One letter alone is a Windows drive's.
+    static fn isUrl(_ target: String) -> Bool {
+        var count = 0
+        for byte in target.utf8 {
+            let value = Int(byte)
+            let letter = (value >= 0x41 && value <= 0x5A) || (value >= 0x61 && value <= 0x7A)
+            if value == 0x3A {
+                return count >= 2
+            }
+
+            let other = (value >= 0x30 && value <= 0x39) || value == 0x2B || value == 0x2D || value == 0x2E
+            if !letter && (count == 0 || !other) {
+                return false
+            }
+
+            count += 1
+        }
+
+        return false
+    }
+
+    #if os(windows)
+    // The runtime's ShellExecuteEx, given each text with a NUL after it.
+    static fn shellOpen(_ target: String, verb: String?) -> Int {
+        var file = target.utf8.toArray()
+        file.append(0)
+        var how = (verb ?? "").utf8.toArray()
+        how.append(0)
+        let given = verb != none
+        return file.withMutablePointer { (start: RawPtr<U8>) -> Int in
+            let at = start.address
+            return how.withMutablePointer { (verbStart: RawPtr<U8>) -> Int in openFile(at, given ? verbStart.address : 0) }
+        }
+    }
+    #endif
+
     /// The program ended here, with the status (0 to 255 everywhere): what
     /// it printed is written out, and nothing else it was doing is finished.
     /// No deinit runs, and no 'defer'.
@@ -102,3 +214,11 @@ public struct Process {
         Runtime.abort()
     }
 }
+
+// The runtime's sable_process_open, as '@builtin' will call it once the
+// release tools/bootstrap/release.txt pins calls a runtime function by its
+// name: until then '@extern', which the interpreter cannot call (#751).
+// Integers alone, each text's address among them, so that no table entry is
+// needed then.
+@extern("c", "sable_process_open")
+fn openFile(_ target: Int, _ verb: Int) -> Int

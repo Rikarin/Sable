@@ -1390,6 +1390,19 @@ static int process_signal_id(int64_t id, int signal) {
     return 3;
 }
 
+static int process_signal_group(const PlatformProcess *process, int signal) {
+    (void)process, (void)signal;
+    return 3;
+}
+
+// Nor opens a file with another program.
+static bool process_open(const char *target, const char *verb, ProcessError *error) {
+    (void)target, (void)verb;
+    error->kind = PROCESS_ERROR_UNSUPPORTED;
+    error->code = 0;
+    return false;
+}
+
 static int64_t pipe_read(PlatformPipe pipe, void *bytes, int64_t size) {
     (void)pipe;
     (void)bytes;

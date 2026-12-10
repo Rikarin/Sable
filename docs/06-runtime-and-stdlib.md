@@ -1604,9 +1604,11 @@ Sable.Time          Instant Duration (checked, saturating, ISO 8601),
                     .NET custom/standard patterns, RFC 3339, RFC 2822,
                     ISO 8601, RFC 9557
 Sable.Process       Command (arguments, environment, directory, streams;
-                    spawn, output, status), Child (piped streams, wait,
-                    tryWait, kill, kill(tree:), signal), ExitStatus, Signal,
-                    Signals (on, handle, raise), Process (run, exit, abort,
+                    detached, processGroup, noWindow, userId, groupId,
+                    priority, affinity; spawn, output, status), Child (piped
+                    streams, wait, tryWait, kill, kill(tree:), signal,
+                    signalGroup), ExitStatus, Signal, Signals (on, handle,
+                    raise), Process (run, open, openCommand, exit, abort,
                     list, find), RunningProcess (id, parent, name, path,
                     arguments, start, user, CPU, memory, threads,
                     priority; refreshed, kill, signal, wait)
@@ -3163,6 +3165,25 @@ place.
   but a parent of an end, so `wait` asks again, at most every 50 ms. Both
   are called by `@extern` until the pinned release calls a runtime function
   by its name (#751).
+- **How a program is started.** `detached` starts it in a session of its
+  own (`setsid`), or on Windows with no console (`DETACHED_PROCESS`) and out
+  of a job this program is in where the job lets it, its unsaid streams
+  `Null`; `processGroup` in a group (`setpgid`, `CREATE_NEW_PROCESS_GROUP`),
+  which `Child.signalGroup` signals (`kill(-group)`; on Windows its job
+  ended, `sable_process_signal_group`); `noWindow` with
+  `CREATE_NO_WINDOW`; `userId`, `groupId` (POSIX), `priority` (nice, or a
+  priority class) and `affinity` (`sched_setaffinity`, an affinity mask)
+  as it is asked. Linux sets them in its vfork child, the ids by the
+  system call itself; macOS forks for them, as `posix_spawn` cannot, and
+  binds no process to processors. They go to `sable_process_spawn` as
+  flags and as texts after the streams' files.
+- **Opening a file.** `Process.open` opens a file or URL with the
+  application the system has for it: `ShellExecuteEx` on Windows
+  (`sable_process_open`), which is asked first whether any application
+  does (`AssocQueryString`, a URL scheme's key), as the shell otherwise
+  offers to find one; `open` on macOS and `xdg-open` elsewhere
+  (`openCommand`), detached. `sable_process_signal_group` and
+  `sable_process_open` are called by `@extern` too (#751).
 
 ### The terminal
 

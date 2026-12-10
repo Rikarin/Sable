@@ -189,7 +189,11 @@ static void child_main(void *argument) {
 // next, whether the environment is the one given rather than this
 // program's; and one for each stream (128 for the first) that is a handle
 // of this program's (STDIO_HANDLE), its number in 'files'. An empty
-// directory is this program's.
+// directory is this program's. 1024: in a session of its own (detached);
+// 2048: with no window; 4096: 'files' has five more after the streams' —
+// its process group, user, user's group, priority and processors (as
+// ProcessSpec has them, the group's 0 one of its own), each empty for this
+// program's.
 int64_t sable_process_spawn(const SableString *program, const SableArray *arguments, const SableArray *environment, int64_t flags,
     const SableString *directory, const SableArray *files) {
     ProcessSpec spec = { .argv = c_strings(program, arguments) };
@@ -202,6 +206,23 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
         spec.stdio[i] = (flags & (128 << i)) != 0 ? STDIO_HANDLE : (int)(flags >> (2 * i)) & 3;
         spec.files[i] = names[i];
         spec.handles[i] = spec.stdio[i] == STDIO_HANDLE ? (intptr_t)strtoll(names[i], NULL, 10) : -1;
+    }
+
+    spec.session = (flags & 1024) != 0;
+    spec.no_window = (flags & 2048) != 0;
+    if ((flags & 4096) != 0 && files->count >= 8) {
+        if (names[3][0] != '\0') {
+            int64_t group = strtoll(names[3], NULL, 10);
+            spec.group = group == 0 ? PROCESS_GROUP_OWN : group;
+        }
+
+        spec.has_user = names[4][0] != '\0';
+        spec.user = strtoll(names[4], NULL, 10);
+        spec.has_user_group = names[5][0] != '\0';
+        spec.user_group = strtoll(names[5], NULL, 10);
+        spec.has_priority = names[6][0] != '\0';
+        spec.priority = (int)strtol(names[6], NULL, 10);
+        spec.processors = names[7][0] != '\0' ? names[7] : NULL;
     }
 
     ChildProcess *child = calloc(1, sizeof *child);
@@ -328,6 +349,30 @@ int64_t sable_process_signal(int64_t handle, int64_t signal) {
 // The Child let go of: the process runs on, and is reaped all the same.
 void sable_process_release(int64_t handle) {
     child_release(child_of(handle));
+}
+
+// The process group the child was started in (Command.processGroup, or
+// detached) sent the signal: process_signal_group, and what it gives; 3 too
+// for a child started in this program's group, which is not signalled. The
+// group outlives its first process while any other is in it, so it is sent
+// whether or not the child has ended. (Integers alone, so that it may be
+// '@builtin' once the pinned release calls the runtime's functions by
+// name, #751.)
+int64_t sable_process_signal_group(int64_t handle, int64_t signal) {
+    ChildProcess *child = child_of(handle);
+    mutex_lock(&child->lock);
+    int64_t result = child->process.group == 0 ? 3 : process_signal_group(&child->process, (int)signal);
+    mutex_unlock(&child->lock);
+    return result;
+}
+
+// The file or URL, and the verb, each NUL-ended UTF-8 at the address (the
+// verb's 0 for the default), opened by the application the system has for
+// them: process_open. PROCESS_ERROR_NONE, or why not, sable_process_error_code
+// saying the system's own. (Integers alone, for '@builtin' then, #751.)
+int64_t sable_process_open(int64_t target, int64_t verb) {
+    bool opened = process_open((const char *)(intptr_t)target, verb == 0 ? NULL : (const char *)(intptr_t)verb, &process_last_failure);
+    return opened ? PROCESS_ERROR_NONE : process_last_failure.kind;
 }
 
 // ---- Other processes -----------------------------------------------------------

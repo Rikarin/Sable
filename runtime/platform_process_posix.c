@@ -13,13 +13,21 @@
 // descriptor the child is not to have from it, whoever opened it
 // (POSIX_SPAWN_CLOEXEC_DEFAULT); by fork and exec elsewhere, which says why
 // an exec failed on every libc and under emulation. (-DPROCESS_FORK=1 has
-// macOS fork too, which is how that path is tried off Linux.)
+// macOS fork too, which is how that path is tried off Linux.) macOS forks
+// as well for what posix_spawn cannot do: a session or process group, a
+// user, a priority (PROCESS_CAN_FORK).
 #ifndef PROCESS_FORK
 #if defined(__APPLE__)
 #define PROCESS_FORK 0
 #else
 #define PROCESS_FORK 1
 #endif
+#endif
+
+#if PROCESS_FORK || (defined(__APPLE__) && !SABLE_IOS)
+#define PROCESS_CAN_FORK 1
+#else
+#define PROCESS_CAN_FORK 0
 #endif
 
 // ---- Pipes -----------------------------------------------------------------
@@ -248,18 +256,36 @@ static void close_all(int *fds, int count) {
     }
 }
 
-#if PROCESS_FORK
-// Where the child stopped, and why, for the parent.
+#if PROCESS_CAN_FORK
+// Where the child stopped — its exec, its directory, or becoming what it was
+// asked to be — and why, for the parent.
+enum { START_AT_EXEC = 0, START_AT_DIRECTORY = 1, START_AT_SETUP = 2 };
+
 typedef struct StartFailure {
-    int at_directory;
+    int at;
     int code;
 } StartFailure;
 
+// A user's and a group's ids, and a process's groups, set by the system
+// call itself on Linux: glibc's functions have every thread of the program
+// set them too, and a vfork child is no program of its own until its exec.
+#if defined(__linux__)
+#define child_setgid(id) syscall(SYS_setgid, (long)(id))
+#define child_setuid(id) syscall(SYS_setuid, (long)(id))
+#define child_drop_groups() syscall(SYS_setgroups, 0L, (long)0)
+#else
+#define child_setgid(id) setgid(id)
+#define child_setuid(id) setuid(id)
+#define child_drop_groups() setgroups(0, NULL)
+#endif
+
 // What the child does, every call safe after a fork of a program with many
 // threads: no memory made, no lock taken. 'failed' is closed by the exec,
-// which is how the parent hears it was done.
-__attribute__((noinline)) _Noreturn static void child_start(const ProcessSpec *spec, const char *program, char **environment, const int streams[3], int failed) {
-    StartFailure failure = { 0, 0 };
+// which is how the parent hears it was done. 'processors' is Linux's
+// cpu_set_t of those it may run on, or NULL.
+__attribute__((noinline)) _Noreturn static void child_start(const ProcessSpec *spec, const char *program, char **environment, const int streams[3],
+    const void *processors, int failed) {
+    StartFailure failure = { START_AT_SETUP, 0 };
 
     // This program's handlers are not the new one's, and are not to run
     // here: signals are blocked until they are all gone. A signal it
@@ -278,6 +304,39 @@ __attribute__((noinline)) _Noreturn static void child_start(const ProcessSpec *s
     sigemptyset(&none);
     sigprocmask(SIG_SETMASK, &none, NULL);
 
+    // Its session or group, and its priority and processors, while it is
+    // still this program's user, who may have more of them than it will.
+    if (spec->session ? setsid() < 0 : spec->group != 0 && setpgid(0, spec->group == PROCESS_GROUP_OWN ? 0 : (pid_t)spec->group) != 0) {
+        goto stopped;
+    }
+
+    if (spec->has_priority) {
+        // Sable.Concurrency's ThreadPriority's nice values, Lowest to Highest.
+        static const int nice_values[] = { 19, 10, 0, -5, -10 };
+        if (setpriority(PRIO_PROCESS, 0, nice_values[spec->priority + 2]) != 0) {
+            goto stopped;
+        }
+    }
+
+#if defined(__linux__)
+    if (processors != NULL && sched_setaffinity(0, sizeof(cpu_set_t), processors) != 0) {
+        goto stopped;
+    }
+#else
+    (void)processors;
+#endif
+
+    // Its group, then its user: once that is not root, nothing else may be
+    // changed. Root's other groups are not given to another user.
+    if (spec->has_user_group && child_setgid((gid_t)spec->user_group) != 0) {
+        goto stopped;
+    }
+
+    if (spec->has_user && ((getuid() == 0 && child_drop_groups() != 0) || child_setuid((uid_t)spec->user) != 0)) {
+        goto stopped;
+    }
+
+    failure.at = START_AT_EXEC;
     for (int i = 0; i < 3; i++) {
         if (streams[i] >= 0) {
             while (dup2(streams[i], i) < 0) {
@@ -295,10 +354,17 @@ __attribute__((noinline)) _Noreturn static void child_start(const ProcessSpec *s
 #define SYS_close_range 436
 #endif
     syscall(SYS_close_range, 3u, ~0u, 4u /* CLOSE_RANGE_CLOEXEC */);
+#elif defined(__APPLE__)
+    // macOS has no close_range: each that may be open marked, one by one,
+    // as far as a program may open them by default.
+    int last = getdtablesize();
+    for (int fd = 3; fd < (last < 65536 ? last : 65536); fd++) {
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
 #endif
 
     if (spec->directory != NULL && chdir(spec->directory) != 0) {
-        failure.at_directory = 1;
+        failure.at = START_AT_DIRECTORY;
         goto stopped;
     }
 
@@ -333,7 +399,8 @@ stopped:
 #endif
 
 // Under the spawn lock: the child forked, and its exec waited for.
-static bool start_child(const ProcessSpec *spec, const char *program, char **environment, const int streams[3], pid_t *pid, ProcessError *error) {
+static bool fork_child(const ProcessSpec *spec, const char *program, char **environment, const int streams[3], const void *processors, pid_t *pid,
+    ProcessError *error) {
     int failed[2];
     if (!make_pipe(failed)) {
         return process_failed(error, PROCESS_ERROR_OTHER, errno);
@@ -345,7 +412,7 @@ static bool start_child(const ProcessSpec *spec, const char *program, char **env
     pthread_sigmask(SIG_SETMASK, &all, &before);
     pid_t child = failed[1] < 0 ? -1 : fork_to_exec();
     if (child == 0) {
-        child_start(spec, program, environment, streams, failed[1]);
+        child_start(spec, program, environment, streams, processors, failed[1]);
     }
 
     int code = errno;
@@ -379,12 +446,21 @@ static bool start_child(const ProcessSpec *spec, const char *program, char **env
     while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {
     }
 
-    return failure.at_directory ? process_failed(error, PROCESS_ERROR_DIRECTORY, failure.code)
-                                : process_failed(error, exec_error(failure.code), failure.code);
+    switch (failure.at) {
+    case START_AT_DIRECTORY:
+        return process_failed(error, PROCESS_ERROR_DIRECTORY, failure.code);
+    case START_AT_SETUP:
+        // Its user, group or priority refused: this user may not give them.
+        return process_failed(error, failure.code == EPERM || failure.code == EACCES ? PROCESS_ERROR_PERMISSION : PROCESS_ERROR_OTHER, failure.code);
+    default:
+        return process_failed(error, exec_error(failure.code), failure.code);
+    }
 }
-#else
+#endif
+
+#if !PROCESS_FORK
 // Under the spawn lock: the child started, or why it could not be.
-static bool start_child(const ProcessSpec *spec, const char *program, char **environment, const int streams[3], pid_t *pid, ProcessError *error) {
+static bool spawn_child(const ProcessSpec *spec, const char *program, char **environment, const int streams[3], pid_t *pid, ProcessError *error) {
     // posix_spawn gives one error for a directory it cannot start in and a
     // program it cannot run: which it was, asked first.
     if (spec->directory != NULL && (!is_directory(spec->directory) || access(spec->directory, X_OK) != 0)) {
@@ -428,6 +504,43 @@ static bool start_child(const ProcessSpec *spec, const char *program, char **env
     posix_spawnattr_destroy(&attributes);
     posix_spawn_file_actions_destroy(&actions);
     return code == 0 || process_failed(error, exec_error(code), code);
+}
+#endif
+
+// Under the spawn lock: the child started, or why it could not be.
+static bool start_child(const ProcessSpec *spec, const char *program, char **environment, const int streams[3], const void *processors, pid_t *pid,
+    ProcessError *error) {
+#if PROCESS_FORK
+    return fork_child(spec, program, environment, streams, processors, pid, error);
+#else
+#if PROCESS_CAN_FORK
+    // What posix_spawn cannot give it, a fork can.
+    if (spec->session || spec->group != 0 || spec->has_user || spec->has_user_group || spec->has_priority) {
+        return fork_child(spec, program, environment, streams, processors, pid, error);
+    }
+#endif
+    (void)processors;
+    return spawn_child(spec, program, environment, streams, pid, error);
+#endif
+}
+
+#if defined(__linux__)
+// The processors' ids, with ',' between, as a set; false for an id that is
+// none.
+static bool processor_set(const char *ids, cpu_set_t *set) {
+    CPU_ZERO(set);
+    while (*ids != '\0') {
+        char *end;
+        long id = strtol(ids, &end, 10);
+        if (end == ids || id < 0 || id >= CPU_SETSIZE || (*end != ',' && *end != '\0')) {
+            return false;
+        }
+
+        CPU_SET((int)id, set);
+        ids = *end == ',' ? end + 1 : end;
+    }
+
+    return true;
 }
 #endif
 
@@ -476,6 +589,23 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
     // spawn through, as WASI has none.
     return process_failed(error, PROCESS_ERROR_UNSUPPORTED, 0);
 #endif
+    const void *processors = NULL;
+#if defined(__linux__)
+    cpu_set_t allowed;
+    if (spec->processors != NULL) {
+        if (!processor_set(spec->processors, &allowed)) {
+            return process_failed(error, PROCESS_ERROR_OTHER, EINVAL);
+        }
+
+        processors = &allowed;
+    }
+#else
+    // macOS binds no process to processors.
+    if (spec->processors != NULL) {
+        return process_failed(error, PROCESS_ERROR_UNSUPPORTED, 0);
+    }
+#endif
+
     char *program = find_program(spec->argv[0]);
     if (program == NULL) {
         bool there = strchr(spec->argv[0], '/') != NULL && file_exists(spec->argv[0]);
@@ -511,7 +641,7 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
         }
     }
 
-    started = started && start_child(spec, program, spec->environment != NULL ? spec->environment : environ, streams, &pid, error);
+    started = started && start_child(spec, program, spec->environment != NULL ? spec->environment : environ, streams, processors, &pid, error);
     pthread_mutex_unlock(&spawn_lock);
     close_all(streams, 3);
     free(program);
@@ -525,6 +655,7 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
     }
 
     process->id = pid;
+    process->group = spec->session || spec->group == PROCESS_GROUP_OWN ? pid : spec->group;
     return started;
 }
 
@@ -679,6 +810,20 @@ static void kill_tree(pid_t root) {
 static bool process_kill_tree(const PlatformProcess *process) {
     kill_tree((pid_t)process->id);
     return true;
+}
+
+static int process_signal_group(const PlatformProcess *process, int signal) {
+    if (kill(-(pid_t)process->group, signal) == 0) {
+        return 0;
+    }
+
+    return errno == ESRCH ? 1 : errno == EPERM ? 2 : 3;
+}
+
+// The system has a program for it, which Sable.Process runs: xdg-open, open.
+static bool process_open(const char *target, const char *verb, ProcessError *error) {
+    (void)target, (void)verb;
+    return process_failed(error, PROCESS_ERROR_UNSUPPORTED, 0);
 }
 
 // ---- Other processes -------------------------------------------------------

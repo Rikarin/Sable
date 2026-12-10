@@ -476,9 +476,39 @@ static wchar_t *environment_block(char **environment) {
     return block;
 }
 
+// The processors' ids, with ',' between, as the mask of the process's
+// processor group: 0 for an id that is none, or past the group's 64.
+static DWORD_PTR processor_mask(const char *ids) {
+    DWORD_PTR mask = 0;
+    while (*ids != '\0') {
+        char *end;
+        long id = strtol(ids, &end, 10);
+        if (end == ids || id < 0 || id >= (long)(8 * sizeof mask) || (*end != ',' && *end != '\0')) {
+            return 0;
+        }
+
+        mask |= (DWORD_PTR)1 << id;
+        ids = *end == ',' ? end + 1 : end;
+    }
+
+    return mask;
+}
+
+// Sable.Concurrency's ThreadPriority's classes, Lowest to Highest.
+static DWORD priority_class(const ProcessSpec *spec) {
+    static const DWORD classes[] = { IDLE_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS,
+        HIGH_PRIORITY_CLASS };
+    return spec->has_priority ? classes[spec->priority + 2] : 0;
+}
+
 // Suspended until it is in its job, which then has everything it starts.
-static bool create_process(const wchar_t *program, wchar_t *command, wchar_t *environment, const wchar_t *directory, const HANDLE streams[3],
-    PlatformProcess *process, ProcessError *error) {
+static bool create_process(const ProcessSpec *spec, const wchar_t *program, wchar_t *command, wchar_t *environment, const wchar_t *directory,
+    const HANDLE streams[3], PlatformProcess *process, ProcessError *error) {
+    DWORD_PTR processors = spec->processors == NULL ? 0 : processor_mask(spec->processors);
+    if (spec->processors != NULL && processors == 0) {
+        return process_failed(error, PROCESS_ERROR_OTHER, ERROR_INVALID_PARAMETER);
+    }
+
     // The handles it inherits, and no others, however many this program
     // has to be inherited; each named once.
     HANDLE inherited[3];
@@ -509,10 +539,20 @@ static bool create_process(const wchar_t *program, wchar_t *command, wchar_t *en
     }
 
     startup.lpAttributeList = attributes;
+    // Detached, it has no console, and leaves a job this program is in
+    // where the job lets it, so that it outlives this program.
+    DWORD how = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | priority_class(spec)
+                | (spec->session ? DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP : 0) | (spec->group == PROCESS_GROUP_OWN ? CREATE_NEW_PROCESS_GROUP : 0)
+                | (spec->no_window && !spec->session ? CREATE_NO_WINDOW : 0);
     PROCESS_INFORMATION child = { 0 };
     bool started = ready
-                   && CreateProcessW(program, command, NULL, NULL, count > 0, CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-                          environment, directory, &startup.StartupInfo, &child) != FALSE;
+                   && CreateProcessW(program, command, NULL, NULL, count > 0, how | (spec->session ? CREATE_BREAKAWAY_FROM_JOB : 0), environment, directory,
+                          &startup.StartupInfo, &child) != FALSE;
+    if (ready && !started && spec->session && GetLastError() == ERROR_ACCESS_DENIED) {
+        // A job that lets nothing leave it.
+        started = CreateProcessW(program, command, NULL, NULL, count > 0, how, environment, directory, &startup.StartupInfo, &child) != FALSE;
+    }
+
     DWORD code = GetLastError();
     if (listed) {
         DeleteProcThreadAttributeList(attributes);
@@ -537,6 +577,15 @@ static bool create_process(const wchar_t *program, wchar_t *command, wchar_t *en
         }
     }
 
+    if (processors != 0 && !SetProcessAffinityMask(child.hProcess, processors)) {
+        // None of the processors is the machine's: it never runs.
+        code = GetLastError();
+        TerminateProcess(child.hProcess, 1);
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+        return process_failed(error, PROCESS_ERROR_OTHER, code);
+    }
+
     HANDLE job = CreateJobObjectW(NULL, NULL);
     if (job != NULL && !AssignProcessToJobObject(job, child.hProcess)) {
         CloseHandle(job);
@@ -548,6 +597,7 @@ static bool create_process(const wchar_t *program, wchar_t *command, wchar_t *en
     process->id = (int64_t)child.dwProcessId;
     process->process = child.hProcess;
     process->job = job;
+    process->group = spec->session || spec->group == PROCESS_GROUP_OWN ? process->id : 0;
     return true;
 }
 
@@ -557,6 +607,13 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
     pipes[0] = pipes[1] = pipes[2] = PIPE_NONE;
     if (spec->directory != NULL && !is_directory(spec->directory)) {
         return process_failed(error, PROCESS_ERROR_DIRECTORY, ERROR_DIRECTORY);
+    }
+
+    // A user is another's by a password, which is not given; a group to
+    // join is not Windows' (whose groups are each one program's and those it
+    // starts).
+    if (spec->has_user || spec->has_user_group || spec->group > 0) {
+        return process_failed(error, PROCESS_ERROR_UNSUPPORTED, 0);
     }
 
     wchar_t *program = find_program(spec->argv[0]);
@@ -595,7 +652,7 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
 
     fflush(stdout);
     fflush(stderr);
-    started = started && create_process(program, command, environment, directory, streams, process, error);
+    started = started && create_process(spec, program, command, environment, directory, streams, process, error);
     for (int i = 0; i < 3; i++) {
         if (streams[i] != NULL) {
             CloseHandle(streams[i]);
@@ -650,6 +707,130 @@ static bool process_kill_tree(const PlatformProcess *process) {
     }
 
     return process_signal(process, 9);
+}
+
+// Its group is its job's: what it started, and they did. Once it has been
+// reaped, its job is let go, and none is left to signal.
+static int process_signal_group(const PlatformProcess *process, int signal) {
+    if (signal != 9 && signal != 15) {
+        return 3;
+    }
+
+    if (process->process == NULL) {
+        return 1;
+    }
+
+    return process_kill_tree(process) ? 0 : 2;
+}
+
+// Whether an application opens the file, URL or directory by the verb (NULL
+// for the default): asked first, as the shell offers to find one where none
+// does — a window, which no dialog being asked for does not keep away. A
+// file's type is its extension's, a URL's its scheme's.
+static bool has_application(const wchar_t *file, const wchar_t *verb) {
+    DWORD attributes = GetFileAttributesW(file);
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        // Explorer's.
+        return true;
+    }
+
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const wchar_t *colon = wcschr(file, L':');
+        size_t length = colon == NULL ? 0 : (size_t)(colon - file);
+        wchar_t scheme[64];
+        if (length == 0 || length >= sizeof scheme / sizeof *scheme) {
+            return false;
+        }
+
+        memcpy(scheme, file, length * sizeof *scheme);
+        scheme[length] = L'\0';
+        HKEY key;
+        if (RegOpenKeyExW(HKEY_CLASSES_ROOT, scheme, 0, KEY_READ, &key) != ERROR_SUCCESS) {
+            return false;
+        }
+
+        RegCloseKey(key);
+        return true;
+    }
+
+    // shlwapi's AssocQueryStringW, loaded as it is needed: the command, or
+    // the COM object an app's type has instead (ASSOCSTR_COMMAND,
+    // ASSOCSTR_DELEGATEEXECUTE), with no unknown type's (ASSOCF_INIT_IGNOREUNKNOWN).
+    typedef HRESULT(WINAPI * QueryCall)(DWORD, int, LPCWSTR, LPCWSTR, LPWSTR, DWORD *);
+    HMODULE shell = LoadLibraryExW(L"shlwapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    QueryCall query = shell == NULL ? NULL : (QueryCall)(void *)GetProcAddress(shell, "AssocQueryStringW");
+    if (query == NULL) {
+        // Not to be asked: the shell is.
+        return true;
+    }
+
+    const wchar_t *name = file;
+    for (const wchar_t *at = file; *at != L'\0'; at++) {
+        if (*at == L'\\' || *at == L'/') {
+            name = at + 1;
+        }
+    }
+
+    const wchar_t *extension = wcsrchr(name, L'.');
+    if (extension == NULL) {
+        return false;
+    }
+
+    DWORD size = 0;
+    return query(0x400, 1, extension, verb, NULL, &size) == S_FALSE || (size = 0, query(0x400, 18, extension, verb, NULL, &size)) == S_FALSE;
+}
+
+static bool process_open(const char *target, const char *verb, ProcessError *error) {
+    error->kind = PROCESS_ERROR_NONE;
+    error->code = 0;
+    wchar_t *file = to_wide(target);
+    wchar_t *how = verb == NULL ? NULL : to_wide(verb);
+    if (!has_application(file, how)) {
+        free(how);
+        free(file);
+        return process_failed(error, PROCESS_ERROR_NO_APPLICATION, ERROR_NO_ASSOCIATION);
+    }
+
+    // The shell's extensions may be COM's, in an apartment of the thread's;
+    // ole32 loaded as it is needed (COINIT_APARTMENTTHREADED,
+    // COINIT_DISABLE_OLE1DDE).
+    typedef HRESULT(WINAPI * InitializeCall)(LPVOID, DWORD);
+    typedef void(WINAPI * UninitializeCall)(void);
+    HMODULE ole = LoadLibraryExW(L"ole32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    InitializeCall initialize = ole == NULL ? NULL : (InitializeCall)(void *)GetProcAddress(ole, "CoInitializeEx");
+    UninitializeCall uninitialize = ole == NULL ? NULL : (UninitializeCall)(void *)GetProcAddress(ole, "CoUninitialize");
+    bool initialized = initialize != NULL && uninitialize != NULL && SUCCEEDED(initialize(NULL, 0x2 | 0x4));
+    // No dialog: not for a file nothing opens, nor for an error. Done
+    // before it returns, should this program end soon after.
+    SHELLEXECUTEINFOW info = { 0 };
+    info.cbSize = sizeof info;
+    info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = how;
+    info.lpFile = file;
+    info.nShow = SW_SHOWNORMAL;
+    bool opened = ShellExecuteExW(&info) != FALSE;
+    DWORD code = opened ? 0 : GetLastError();
+    free(how);
+    free(file);
+    if (initialized) {
+        uninitialize();
+    }
+
+    if (opened) {
+        return true;
+    }
+
+    switch (code) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+        return process_failed(error, PROCESS_ERROR_NOT_FOUND, code);
+    case ERROR_ACCESS_DENIED:
+        return process_failed(error, PROCESS_ERROR_PERMISSION, code);
+    case ERROR_NO_ASSOCIATION:
+        return process_failed(error, PROCESS_ERROR_NO_APPLICATION, code);
+    default:
+        return process_failed(error, PROCESS_ERROR_OTHER, code);
+    }
 }
 
 // ---- Other processes -------------------------------------------------------

@@ -1182,7 +1182,9 @@ Sable.Core          ── always linked, no dependencies
   portable SIMD: SIMD<T, N> and SIMDMask<N>, LLVM's vectors
   Platform (the target's constants, and at run time the operating system
   and architecture, OS version and isAtLeast, processors, page size,
-  memory, host and user names, newline) and MemoryStatistics
+  memory, host and user names, newline), DottedVersion (.NET's
+  System.Version: OS, file and protocol versions of two to four numbers)
+  and MemoryStatistics
 
 Sable.Collections   List Dictionary Set Deque OrderedDictionary
                     PriorityQueue BitSet InlineArray SmallVec ArrayVec,

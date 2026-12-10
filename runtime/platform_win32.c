@@ -2625,6 +2625,15 @@ static char *os_version(void) {
 
     char text[64];
     snprintf(text, sizeof text, "%lu.%lu.%lu", info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber);
+    // The update build revision, which only the registry has (Windows 10
+    // and later): 10.0.22631.4602. Without it, the three parts.
+    DWORD revision = 0;
+    DWORD size = sizeof revision;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"UBR", RRF_RT_REG_DWORD, NULL, &revision, &size) == ERROR_SUCCESS) {
+        size_t length = strlen(text);
+        snprintf(text + length, sizeof text - length, ".%lu", revision);
+    }
+
     return strdup(text);
 }
 

@@ -839,6 +839,34 @@ static bool process_signal(const PlatformProcess *process, int signal);
 // A process not yet reaped killed, with every process it started and they did.
 static bool process_kill_tree(const PlatformProcess *process);
 
+// A process of the machine's, any program's, as the system tells of it
+// (Sable.Process's RunningProcess). A number it does not say is -1, the
+// priority INT64_MIN; a text it does not say NULL.
+typedef struct ProcessRecord {
+    int64_t id, parent;
+    int64_t started, started_nanosecond; // seconds since 1970, and into the second
+    int64_t processor;                   // nanoseconds of processor time, the user's and the system's
+    int64_t resident, private_bytes;     // its resident set (working set), and what is its own of it
+    int64_t threads;
+    int64_t priority;                    // its nice on POSIX, its base priority on Windows
+    const char *name, *path, *user;
+    const char *arguments;               // each with a NUL after it
+    size_t arguments_length;
+} ProcessRecord;
+
+// What processes_list tells of each process, the record's texts the
+// platform's until it returns.
+typedef void ProcessFound(void *context, const ProcessRecord *record);
+
+// Each process the system lists, or (id >= 0) that one alone, told to
+// 'found': how many, or -1 where the system lists none (WASI, iOS). One
+// that has ended, though it is not yet reaped, is not among them.
+static int64_t processes_list(int64_t id, ProcessFound *found, void *context);
+// The process of the identifier, this program's child or not, sent a signal
+// (on Windows 9 and 15 alone, which end it): 0 sent, 1 there is none, 2 it
+// may not be, 3 the signal is not this system's.
+static int process_signal_id(int64_t id, int signal);
+
 // Bytes read (0 at the end) or written; or IO_WOULD_BLOCK, IO_FAILED. A
 // write to a pipe no one reads fails, and raises no signal. A write that
 // would block is tried again with the same bytes.

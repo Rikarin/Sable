@@ -330,6 +330,77 @@ void sable_process_release(int64_t handle) {
     child_release(child_of(handle));
 }
 
+// ---- Other processes -----------------------------------------------------------
+
+// Where sable_process_list writes: as many bytes as fit, all of them counted.
+typedef struct ProcessWriter {
+    uint8_t *bytes;
+    int64_t capacity, length;
+} ProcessWriter;
+
+static void process_write(ProcessWriter *writer, const void *bytes, int64_t length) {
+    if (writer->length <= writer->capacity && length <= writer->capacity - writer->length) {
+        memcpy(writer->bytes + writer->length, bytes, (size_t)length);
+    }
+
+    writer->length += length;
+}
+
+// Eight bytes, little-endian whatever the machine.
+static void process_write_number(ProcessWriter *writer, int64_t number) {
+    uint8_t bytes[8];
+    for (int i = 0; i < 8; i++) {
+        bytes[i] = (uint8_t)((uint64_t)number >> (8 * i));
+    }
+
+    process_write(writer, bytes, 8);
+}
+
+// Its length (-1 for none), and its bytes.
+static void process_write_text(ProcessWriter *writer, const char *text, size_t length) {
+    process_write_number(writer, text == NULL ? -1 : (int64_t)length);
+    if (text != NULL) {
+        process_write(writer, text, (int64_t)length);
+    }
+}
+
+static void process_record_write(void *context, const ProcessRecord *record) {
+    ProcessWriter *writer = context;
+    int64_t numbers[] = { record->id, record->parent, record->started, record->started_nanosecond, record->processor,
+        record->resident, record->private_bytes, record->threads, record->priority };
+    for (size_t i = 0; i < sizeof numbers / sizeof numbers[0]; i++) {
+        process_write_number(writer, numbers[i]);
+    }
+
+    process_write_text(writer, record->name, record->name == NULL ? 0 : strlen(record->name));
+    process_write_text(writer, record->path, record->path == NULL ? 0 : strlen(record->path));
+    process_write_text(writer, record->user, record->user == NULL ? 0 : strlen(record->user));
+    process_write_text(writer, record->arguments, record->arguments_length);
+}
+
+// Each process, or (id >= 0) that one alone, written to the 'capacity'
+// bytes at 'buffer' as Sable.Process's RunningProcess reads them: of each,
+// the numbers of a ProcessRecord, eight bytes each, and its name, path, user
+// and arguments, each its length (-1 for none) and its bytes. How many bytes
+// all of them take, which were written only if they fit; or -1 where the
+// system lists none. (Integers alone, so that it may be '@builtin' once the
+// pinned release calls the runtime's functions by name, #751.)
+int64_t sable_process_list(int64_t id, int64_t buffer, int64_t capacity) {
+    ProcessWriter writer = { (uint8_t *)(intptr_t)buffer, capacity < 0 ? 0 : capacity, 0 };
+    if (processes_list(id, process_record_write, &writer) < 0) {
+        return -1;
+    }
+
+    return writer.length;
+}
+
+// The process of the identifier sent the signal: process_signal_id, and
+// what it gives. An identifier of no one process (0 or less: a group, or
+// every process) is none.
+int64_t sable_process_signal_id(int64_t id, int64_t signal) {
+    return id <= 0 || id > INT32_MAX ? 1 : process_signal_id(id, (int)signal);
+}
+
 // ---- Signals -----------------------------------------------------------------
 
 // Who listens for signals (Sable.Process's Signals): each for some, as bits,

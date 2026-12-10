@@ -1597,7 +1597,10 @@ Sable.Time          Instant Duration (checked, saturating, ISO 8601),
 Sable.Process       Command (arguments, environment, directory, streams;
                     spawn, output, status), Child (piped streams, wait,
                     tryWait, kill, kill(tree:), signal), ExitStatus, Signal,
-                    Signals (on, handle, raise), Process (run, exit, abort)
+                    Signals (on, handle, raise), Process (run, exit, abort,
+                    list, find), RunningProcess (id, parent, name, path,
+                    arguments, start, user, CPU, memory, threads,
+                    priority; refreshed, kill, signal, wait)
 Sable.Hosting       ApplicationBuilder and Host (services started in order,
                     run side by side and stopped in reverse within a
                     timeout; signals; failure policies), HostedService,
@@ -3139,6 +3142,18 @@ place.
   a program going once main has returned, as one waiting for a socket does.
 - **Cancellation.** `wait` throws `Cancelled`, and the child runs on:
   `withTimeout` limits a wait. `output` and `status` kill theirs.
+- **Other processes.** `Process.list` and `find` read what the system says
+  of every process this user may see (`runtime/process.c`'s
+  `sable_process_list`, over `processes_list`): Linux's `/proc`, macOS's
+  libproc and `sysctl` (`KERN_PROCARGS2`), Windows' Toolhelp snapshot and
+  each process opened for its times, memory, image, token and command line
+  (`NtQueryInformationProcess`); WASI and iOS throw `Unsupported`. What the
+  system withholds is none. A `RunningProcess` is the process of its
+  identifier and start, so one whose identifier is another's since is not
+  signalled (`sable_process_signal_id`) and has ended; no system tells any
+  but a parent of an end, so `wait` asks again, at most every 50 ms. Both
+  are called by `@extern` until the pinned release calls a runtime function
+  by its name (#751).
 
 ### The terminal
 

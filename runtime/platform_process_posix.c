@@ -681,6 +681,370 @@ static bool process_kill_tree(const PlatformProcess *process) {
     return true;
 }
 
+// ---- Other processes -------------------------------------------------------
+
+static int process_signal_id(int64_t id, int signal) {
+    if (kill((pid_t)id, signal) == 0) {
+        return 0;
+    }
+
+    return errno == ESRCH ? 1 : errno == EPERM ? 2 : 3;
+}
+
+// The name of the user of the identifier, into 'name': NULL where the user
+// database has none.
+static const char *process_user(uid_t user, char *name, size_t size) {
+    struct passwd entry, *found = NULL;
+    char text[1024];
+    if (getpwuid_r(user, &entry, text, sizeof text, &found) != 0 || found == NULL || found->pw_name == NULL) {
+        return NULL;
+    }
+
+    snprintf(name, size, "%s", found->pw_name);
+    return name;
+}
+
+#if SABLE_IOS
+
+// An iOS app sees no other process.
+static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
+    (void)id, (void)found, (void)context;
+    return -1;
+}
+
+#elif defined(__APPLE__)
+
+#include <mach/mach_time.h>
+
+#ifndef SZOMB
+#define SZOMB 5 // sys/proc.h's: ended, and not yet reaped
+#endif
+
+// What libproc and sysctl say of the process: false for one that is no more,
+// or has ended and is not yet reaped.
+static bool process_record_apple(pid_t pid, ProcessFound *found, void *context, const mach_timebase_info_data_t *timebase) {
+    ProcessRecord record = { .id = pid, .parent = -1, .started = -1, .started_nanosecond = -1, .processor = -1,
+        .resident = -1, .private_bytes = -1, .threads = -1, .priority = INT64_MIN };
+    char name[2 * MAXCOMLEN + 1];
+    uid_t user;
+    struct proc_bsdinfo bsd;
+    struct proc_bsdshortinfo brief;
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, PROC_PIDTBSDINFO_SIZE) == PROC_PIDTBSDINFO_SIZE) {
+        if (bsd.pbi_status == SZOMB) {
+            return false;
+        }
+
+        record.parent = bsd.pbi_ppid;
+        record.started = (int64_t)bsd.pbi_start_tvsec;
+        record.started_nanosecond = (int64_t)bsd.pbi_start_tvusec * 1000;
+        record.priority = bsd.pbi_nice;
+        user = bsd.pbi_uid;
+        snprintf(name, sizeof name, "%s", bsd.pbi_name[0] != '\0' ? bsd.pbi_name : bsd.pbi_comm);
+    } else if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &brief, PROC_PIDT_SHORTBSDINFO_SIZE) == PROC_PIDT_SHORTBSDINFO_SIZE) {
+        if (brief.pbsi_status == SZOMB) {
+            return false;
+        }
+
+        record.parent = brief.pbsi_ppid;
+        user = brief.pbsi_uid;
+        snprintf(name, sizeof name, "%s", brief.pbsi_comm);
+    } else {
+        return false;
+    }
+
+    record.name = name;
+    // Another user's are told of to root alone.
+    struct proc_taskinfo task;
+    if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, PROC_PIDTASKINFO_SIZE) == PROC_PIDTASKINFO_SIZE) {
+        record.resident = (int64_t)task.pti_resident_size;
+        record.threads = task.pti_threadnum;
+        // In the clock's ticks, which are not nanoseconds on arm64.
+        uint64_t ticks = task.pti_total_user + task.pti_total_system;
+        record.processor = (int64_t)(ticks / timebase->denom * timebase->numer + ticks % timebase->denom * timebase->numer / timebase->denom);
+    }
+
+    struct rusage_info_v2 usage;
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&usage) == 0) {
+        record.private_bytes = (int64_t)usage.ri_phys_footprint;
+    }
+
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    if (proc_pidpath(pid, path, sizeof path) > 0) {
+        record.path = path;
+    }
+
+    char who[256];
+    record.user = process_user(user, who, sizeof who);
+    // Its arguments as exec gave them: their count, the executable's path,
+    // NULs, and the arguments, each with a NUL after it, then its variables.
+    int most = 0;
+    size_t size = sizeof most;
+    int mib_most[] = { CTL_KERN, KERN_ARGMAX };
+    char *all = NULL;
+    if (sysctl(mib_most, 2, &most, &size, NULL, 0) == 0 && most > 0 && (all = malloc((size_t)most)) != NULL) {
+        int mib[] = { CTL_KERN, KERN_PROCARGS2, pid };
+        size = (size_t)most;
+        int count;
+        if (sysctl(mib, 3, all, &size, NULL, 0) == 0 && size >= sizeof count) {
+            memcpy(&count, all, sizeof count);
+            char *at = all + sizeof count, *end = all + size;
+            at = memchr(at, '\0', (size_t)(end - at));
+            while (at != NULL && at < end && *at == '\0') {
+                at++;
+            }
+
+            char *start = at;
+            for (int i = 0; at != NULL && i < count && at < end; i++) {
+                char *after = memchr(at, '\0', (size_t)(end - at));
+                at = after == NULL ? NULL : after + 1;
+            }
+
+            if (at != NULL && start != NULL) {
+                record.arguments = start;
+                record.arguments_length = (size_t)(at - start);
+            }
+        }
+    }
+
+    found(context, &record);
+    free(all);
+    return true;
+}
+
+static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
+    mach_timebase_info_data_t timebase;
+    if (mach_timebase_info(&timebase) != KERN_SUCCESS || timebase.denom == 0) {
+        timebase.numer = timebase.denom = 1;
+    }
+
+    if (id >= 0) {
+        return id <= INT32_MAX && process_record_apple((pid_t)id, found, context, &timebase) ? 1 : 0;
+    }
+
+    // Room for more than there are, or as many as there was room for.
+    int capacity = 1024, count = 0;
+    pid_t *pids = NULL;
+    while (true) {
+        free(pids);
+        pids = malloc((size_t)capacity * sizeof(pid_t));
+        if (pids == NULL) {
+            return -1;
+        }
+
+        count = proc_listallpids(pids, capacity * (int)sizeof(pid_t));
+        if (count < capacity) {
+            break;
+        }
+
+        capacity *= 2;
+    }
+
+    int64_t told = 0;
+    for (int i = 0; i < count; i++) {
+        told += process_record_apple(pids[i], found, context, &timebase) ? 1 : 0;
+    }
+
+    free(pids);
+    return count < 0 ? -1 : told;
+}
+
+#else
+
+// The whole of a file of /proc/<id>/ (of /proc for an id -1), a NUL after
+// it, in memory the caller frees: NULL where it cannot be read.
+static char *proc_file(int64_t id, const char *what, size_t *length) {
+    char name[64];
+    if (id < 0) {
+        snprintf(name, sizeof name, "/proc/%s", what);
+    } else {
+        snprintf(name, sizeof name, "/proc/%lld/%s", (long long)id, what);
+    }
+
+    int file = open(name, O_RDONLY | O_CLOEXEC);
+    if (file < 0) {
+        return NULL;
+    }
+
+    size_t capacity = 4096, used = 0;
+    char *text = malloc(capacity);
+    while (text != NULL) {
+        ssize_t got = read(file, text + used, capacity - used - 1);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+
+        if (got <= 0) {
+            if (got < 0) {
+                free(text);
+                text = NULL;
+            }
+
+            break;
+        }
+
+        used += (size_t)got;
+        if (used + 1 == capacity) {
+            char *grown = realloc(text, capacity * 2);
+            if (grown == NULL) {
+                free(text);
+            }
+
+            text = grown;
+            capacity *= 2;
+        }
+    }
+
+    close(file);
+    if (text != NULL) {
+        text[used] = '\0';
+        *length = used;
+    }
+
+    return text;
+}
+
+// The line of /proc/<id>/status that starts with the key, its number: -1
+// where there is none.
+static int64_t proc_status_number(const char *status, const char *key) {
+    size_t length = strlen(key);
+    for (const char *line = status; line != NULL && *line != '\0';) {
+        if (strncmp(line, key, length) == 0) {
+            return strtoll(line + length, NULL, 10);
+        }
+
+        line = strchr(line, '\n');
+        line = line == NULL ? NULL : line + 1;
+    }
+
+    return -1;
+}
+
+// What /proc says of the process: false for one that is no more, or a
+// zombie. 'boot' is when the system started, in seconds since 1970.
+static bool process_record_linux(int64_t id, ProcessFound *found, void *context, int64_t boot) {
+    size_t length;
+    char *fields = proc_file(id, "stat", &length);
+    if (fields == NULL) {
+        return false;
+    }
+
+    // "id (name) state parent ...", and the name may hold anything. Its
+    // state, parent, processor time, nice, threads, start and resident
+    // pages are fields 3, 4, 14, 15, 19, 20, 22 and 24 of proc(5).
+    char *opening = strchr(fields, '('), *closing = strrchr(fields, ')');
+    char state = 0;
+    long long parent = -1, threads = -1, nice = 0, resident = -1;
+    unsigned long long user_ticks = 0, system_ticks = 0, start_ticks = 0;
+    int parsed = opening == NULL || closing == NULL || closing < opening ? 0
+        : sscanf(closing + 1, " %c %lld %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu %*s %*s %*s %lld %lld %*s %llu %*s %lld",
+            &state, &parent, &user_ticks, &system_ticks, &nice, &threads, &start_ticks, &resident);
+    if (parsed < 2 || state == 'Z' || state == 'X' || state == 'x') {
+        free(fields);
+        return false;
+    }
+
+    *closing = '\0';
+    ProcessRecord record = { .id = id, .parent = parent, .started = -1, .started_nanosecond = -1, .processor = -1,
+        .resident = -1, .private_bytes = -1, .threads = -1, .priority = INT64_MIN, .name = opening + 1 };
+    if (parsed == 8) {
+        long hertz = sysconf(_SC_CLK_TCK);
+        long page = sysconf(_SC_PAGESIZE);
+        record.threads = threads;
+        record.priority = nice;
+        record.resident = page > 0 ? resident * page : -1;
+        if (hertz > 0) {
+            unsigned long long tick = 1000000000ULL / (unsigned long long)hertz;
+            record.processor = (int64_t)((user_ticks + system_ticks) * tick);
+            if (boot >= 0) {
+                record.started = boot + (int64_t)(start_ticks / (unsigned long long)hertz);
+                record.started_nanosecond = (int64_t)(start_ticks % (unsigned long long)hertz * tick);
+            }
+        }
+    }
+
+    char *status = proc_file(id, "status", &length);
+    char who[256];
+    int64_t group = status == NULL ? -1 : proc_status_number(status, "Tgid:");
+    if (group >= 0 && group != id) {
+        // A thread's, which /proc has too, though it lists only processes.
+        free(status);
+        free(fields);
+        return false;
+    }
+
+    if (status != NULL) {
+        // What is its own of its resident set: its anonymous pages (Linux 4.5).
+        int64_t anonymous = proc_status_number(status, "RssAnon:");
+        record.private_bytes = anonymous < 0 ? -1 : anonymous * 1024;
+        int64_t user = proc_status_number(status, "Uid:");
+        record.user = user < 0 ? NULL : process_user((uid_t)user, who, sizeof who);
+    }
+
+    char exe[64], path[PATH_MAX + 1];
+    snprintf(exe, sizeof exe, "/proc/%lld/exe", (long long)id);
+    ssize_t linked = readlink(exe, path, sizeof path - 1);
+    if (linked > 0) {
+        path[linked] = '\0';
+        record.path = path;
+    }
+
+    char *arguments = proc_file(id, "cmdline", &record.arguments_length);
+    record.arguments = arguments;
+    // The kernel keeps 15 bytes of a name: the program's own, where that
+    // is longer and begins with them.
+    char *program = NULL;
+    if (strlen(record.name) == 15 && arguments != NULL && record.arguments_length > 0) {
+        const char *slash = strrchr(arguments, '/');
+        const char *base = slash == NULL ? arguments : slash + 1;
+        if (strncmp(base, record.name, 15) == 0 && (program = strdup(base)) != NULL) {
+            record.name = program;
+        }
+    }
+
+    found(context, &record);
+    free(program);
+    free(arguments);
+    free(status);
+    free(fields);
+    return true;
+}
+
+static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
+    // When the system started, from which /proc counts a process's start.
+    int64_t boot = -1;
+    size_t length;
+    char *stat = proc_file(-1, "stat", &length);
+    const char *line = stat == NULL ? NULL : strstr(stat, "\nbtime ");
+    if (line != NULL) {
+        boot = strtoll(line + 7, NULL, 10);
+    }
+
+    free(stat);
+    if (id >= 0) {
+        return process_record_linux(id, found, context, boot) ? 1 : 0;
+    }
+
+    DIR *processes = opendir("/proc");
+    if (processes == NULL) {
+        return -1;
+    }
+
+    int64_t told = 0;
+    struct dirent *entry;
+    while ((entry = readdir(processes)) != NULL) {
+        char *end;
+        long long each = strtoll(entry->d_name, &end, 10);
+        if (each > 0 && *end == '\0') {
+            told += process_record_linux(each, found, context, boot) ? 1 : 0;
+        }
+    }
+
+    closedir(processes);
+    return told;
+}
+
+#endif
+
 // ---- Signals ---------------------------------------------------------------
 
 // The handler notes which signal came and writes a byte to a pipe, the two

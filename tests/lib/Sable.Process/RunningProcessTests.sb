@@ -1,0 +1,189 @@
+module RunningProcessTests
+
+// RunningProcess, and Process.list and find (Sable.Process), tested with
+// '@test': run with
+//     tools/stdlib-coverage.sh Sable.Process
+//
+// The child each test starts is 'sort', on POSIX and Windows alike: it reads
+// its input to the end before it does anything else, so it runs until the
+// test closes its input or ends it. Nothing is asked of another process.
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Testing
+import Sable.Time
+
+// The interpreter has no program to run again, nor the runtime's call.
+fn interpreted() -> Bool {
+    return Runtime.executablePath().isEmpty
+}
+
+#if os(wasi)
+
+@test
+fn noOtherProcessIsSeen() {
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try Process.list() }
+}
+
+#else
+
+/// A child that runs until its input is closed.
+fn reading() throws -> Child {
+    return try Command("sort").stdin(.Piped).stdout(.Null).spawn()
+}
+
+// As the system names it, to compare a name with: without '.exe', of either
+// case, on Windows.
+fn comparable(_ name: String) -> String {
+    #if os(windows)
+    return name.lowercased().trimmingSuffix(".exe")
+    #else
+    return name
+    #endif
+}
+
+fn ended(_ child: Child) async {
+    child.stdin!.close()
+    _ = try! await child.wait()
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn aChildIsFoundByItsIdWithWhatItIs() async throws {
+    let child = try reading()
+    let me = require(try Process.find(id: Process.id()))
+    let found = require(try Process.find(id: child.id))
+    assertEqual(found.id, child.id)
+    assertEqual(found.parentId, Process.id())
+    assertEqual(comparable(found.name), "sort")
+    let path = require(found.executablePath)
+    expect(comparable(path).hasSuffix("sort"))
+    assertEqual(require(found.arguments), ["sort"])
+    assertEqual(found.user, me.user)
+    expect(found.user != none)
+    // Its start is this program's, or after it: Linux says when to the
+    // tick, and the system's start to the second.
+    let started = require(found.startTime)
+    expect(started >= require(me.startTime).adding(Duration.seconds(-2)))
+    expect(require(found.processorTime) >= Duration.nanoseconds(0))
+    expect(require(found.residentBytes) > 0)
+    expect(require(found.privateBytes) > 0)
+    expect(require(found.threadCount) >= 1)
+    expect(found.priority != none)
+    expect(!found.hasExited())
+    await ended(child)
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn aChildIsFoundByItsNameAndInTheList() async throws {
+    let child = try reading()
+    let named = try Process.find(named: "sort")
+    expect(named.contains { $0.id == child.id })
+    #if os(windows)
+    expect(try Process.find(named: "SORT.exe").contains { $0.id == child.id })
+    #endif
+    let all = try Process.list()
+    expect(all.contains { $0.id == child.id })
+    expect(all.contains { $0.id == Process.id() })
+    expect(try Process.find(named: "surely-no-such-program-runs").isEmpty)
+    await ended(child)
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn thisProcessIsItsOwn() throws {
+    let me = require(try Process.find(id: Process.id()))
+    expect(!me.name.isEmpty)
+    expect(require(me.threadCount) >= 1)
+    expect(require(me.residentBytes) > 0)
+    let again = require(try me.refreshed())
+    expect(again == me)
+    expect(try Process.find(id: -1) == none)
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn oneThatHasEndedIsNoMore() async throws {
+    let child = try reading()
+    let found = require(try Process.find(id: child.id))
+    await ended(child)
+    expect(found.hasExited())
+    expect(try found.refreshed() == none)
+    // Its identifier, another's by now perhaps, is not signalled.
+    expect(!(try found.kill()))
+    // And waiting for it is done at once.
+    try await found.wait()
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn oneIsKilled() async throws {
+    let child = try reading()
+    let found = require(try Process.find(id: child.id))
+    expect(try found.kill())
+    let status = try await child.wait()
+    expect(!status.success)
+    try await found.wait()
+    expect(found.hasExited())
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn anotherTaskWaitsForItsEnd() async throws {
+    let child = try reading()
+    let found = require(try Process.find(id: child.id))
+    let waiting = Task.spawn { try! await found.wait() }
+    child.stdin!.close()
+    expect(try await child.wait() == ExitStatus(code: 0))
+    await waiting.value
+    expect(found.hasExited())
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn aWaitCancelledThrows() async throws {
+    let child = try reading()
+    let found = require(try Process.find(id: child.id))
+    let waiting = Task.spawn { () async -> ProcessError? in
+        do {
+            try await found.wait()
+            return none
+        } catch let error {
+            return error
+        }
+    }
+
+    waiting.cancel()
+    let error = await waiting.value
+    expect(error?.description() == ProcessError.Cancelled.description())
+    await ended(child)
+}
+
+#if os(windows)
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn windowsHasNoSignalsButTheEnds() async throws {
+    let child = try reading()
+    let found = require(try Process.find(id: child.id))
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try found.signal(.Interrupt) }
+    expect(try found.signal(.Terminate))
+    expect(try await child.wait() == ExitStatus(code: 1))
+}
+
+#else
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn aSignalIsSent() async throws {
+    let child = try reading()
+    let found = require(try Process.find(id: child.id))
+    expect(try found.signal(.Terminate))
+    expect(try await child.wait() == ExitStatus(signal: .Terminate))
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn anotherUsersProcessMayNotBeSignalled() throws {
+    // Process 1, init or launchd, is root's: another user may not send it
+    // a signal. (In a container it may be this user's own.)
+    let first = require(try Process.find(id: 1))
+    try skip(if: Platform.userName == "root" || first.user != "root", "process 1 is this user's to signal")
+    expectThrows(saying: ProcessError.PermissionDenied(program: first.name).description()) { _ = try first.signal(.Child) }
+}
+
+#endif
+
+#endif

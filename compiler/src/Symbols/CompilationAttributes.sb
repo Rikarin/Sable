@@ -36,6 +36,7 @@ struct AttributeTargets {
     static let parameter: Int = 1 << 19
     static let genericParameter: Int = 1 << 20
     static let unit: Int = 1 << 21
+    static let local: Int = 1 << 22
 
     static let type: Int = structure | classType | actorType | proto | unionType | enumeration
     static let callable: Int = function | initializer | deinitializer | subscripts | operatorDeclaration | accessor
@@ -49,7 +50,7 @@ extension Compilation {
     /// Every attribute there is, with where it may go and how that place is
     /// described (the C#'s KnownAttributes).
     static fn knownAttribute(_ name: String) -> (Int, String)? {
-        let declarations = AttributeTargets.anything & ~AttributeTargets.unit
+        let declarations = AttributeTargets.anything & ~AttributeTargets.unit & ~AttributeTargets.local
         return match name {
             case "inline"        => (AttributeTargets.callable, "a function")
             case "inlinable"     => (AttributeTargets.callable, "a function")
@@ -92,7 +93,8 @@ extension Compilation {
             // runtime, which are checked where they are read.
             case "allow"   => (AttributeTargets.anything, "a declaration")
             case "warn"    => (AttributeTargets.anything, "a declaration")
-            case "builtin" => (AttributeTargets.anything, "a declaration")
+            case "deny"    => (AttributeTargets.anything, "a declaration")
+            case "builtin" => (AttributeTargets.anything & ~AttributeTargets.local, "a declaration")
             default        => none
         }
     }
@@ -203,6 +205,10 @@ extension Compilation {
             return (AttributeTargets.unit, "a module declaration")
         }
 
+        if LocalDeclarationStatementSyntax.cast(node) != none {
+            return (AttributeTargets.local, "a local")
+        }
+
         if AttributedTypeSyntax.cast(node) != none {
             if let parent = Compilation.syntaxParent(node) {
                 // 'f(_ k: @escaping () -> Int)': the parameter's, written on its type.
@@ -233,7 +239,7 @@ extension Compilation {
     /// lints or protocols of its own. (A second '@builtin', '@extern' or
     /// '@export' is reported where it is read.)
     static fn isRepeatableAttribute(_ name: String) -> Bool {
-        return name == "allow" || name == "warn" || name == "derive" || name == "builtin" || name == "extern" || name == "export"
+        return name == "allow" || name == "warn" || name == "deny" || name == "derive" || name == "builtin" || name == "extern" || name == "export"
     }
 
     /// An attribute's name as written: 'inline' for '@inline(always)'.
@@ -323,6 +329,13 @@ extension Compilation {
             }
 
             guard let known = Compilation.knownAttribute(name) else {
+                // A local has nothing for an attribute of the program's own,
+                // or a generator's, to be read from.
+                if let parent = Compilation.syntaxParent(attribute.node), LocalDeclarationStatementSyntax.cast(parent) != none {
+                    reportDeclaration(.ERR_AttributeDoesNotApply, attribute.node.span, "'@\(name)' does not apply to a local: a local takes '@allow', '@warn' and '@deny'")
+                    continue
+                }
+
                 let generator = Compilation.isGeneratorAttribute(tree, attribute, name)
                 if generator.0 {
                     if let problem = generator.1 {

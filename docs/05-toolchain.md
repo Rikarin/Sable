@@ -695,7 +695,8 @@ let manifest = Package {
 - `lints:` sets each lint's level by its name, as `sable lint --list` names
   them: `"allow"`, `"warn"`, `"error"` or `"deny"` (the same as `"error"`),
   over the lint's default and the workspace's shared levels (§5.2.3), with
-  `@allow(...)` and `@warn(...)` over it in the code (§5.7). `sable check`,
+  `@allow(...)`, `@warn(...)` and `@deny(...)` over it in the code, on a
+  declaration or a local (§5.7). `sable check`,
   `lint`, `fix`, `build` and the language server read them. A name the
   compiler has no lint by, or a level there is not, is an error at its line,
   as S3399 is for `@allow`; the editor completes the names and the levels.

@@ -288,6 +288,35 @@ struct BuildOutcome {
     }
 }
 
+/// How a caller says a build's warnings (BuildOutcome.warnings), handed to
+/// the build so that, while its progress bar is drawn (BuildProgress), it
+/// says them as soon as the front end has found them, above the bar, rather
+/// than once the bar is erased at the end (#711). Where no bar is drawn the
+/// build says nothing early, and 'rest' says the outcome's, as before.
+final class BuildWarnings {
+    let say: (String[>..]) -> Void
+    var said: Bool = false
+
+    init(_ say: @escaping (String[>..]) -> Void) {
+        self.say = say
+    }
+
+    /// The warnings said now, above the bar.
+    fn early(_ warnings: String[>..]) {
+        if !said {
+            said = true
+            say(warnings)
+        }
+    }
+
+    /// The outcome's warnings said, where they were not already.
+    fn rest(_ warnings: String[>..]) {
+        if !said {
+            say(warnings)
+        }
+    }
+}
+
 /// The program's trees, each unit's parsed from its source or, where its
 /// '.sbi' was found, from its interface — and from its source again once
 /// that is needed: to compile the unit, to work its interface out, or to
@@ -575,8 +604,9 @@ struct IncrementalBuild {
     /// Builds 'given' — the first holding the entry point — into
     /// 'executable', keeping what can be kept in 'cacheDirectory'; 'cache'
     /// is the build cache every project shares, where the runtime's and
-    /// the standard library's archives are kept.
-    static fn build(_ given: UnitPlan[>..], _ settings: BuildSettings, _ executable: String, _ cacheDirectory: String, timings: BuildTimings? = none, cache given_cache: BuildCache? = none) -> BuildOutcome {
+    /// the standard library's archives are kept. Where a progress bar is
+    /// drawn, 'warned' is given the warnings as soon as they are found.
+    static fn build(_ given: UnitPlan[>..], _ settings: BuildSettings, _ executable: String, _ cacheDirectory: String, timings: BuildTimings? = none, cache given_cache: BuildCache? = none, warned: BuildWarnings? = none) -> BuildOutcome {
         var units: UnitPlan[>..] = []
         for unit in given {
             if !unit.files.isEmpty {
@@ -676,7 +706,7 @@ struct IncrementalBuild {
         BuildTimings.end(timings, "library source", started)
 
         let outcome = settings.separate
-            ? IncrementalBuild.separately(sources, known, fileHashes, library, settings, settingsKey, executable, cacheDirectory, cache, timings)
+            ? IncrementalBuild.separately(sources, known, fileHashes, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned)
             : IncrementalBuild.whole(sources.program, settings, executable, cache, timings)
 
         if outcome.succeeded {
@@ -833,7 +863,7 @@ struct IncrementalBuild {
 
     static fn separately(
         _ sources: ProgramSources, _ known: InterfaceFile?[>..], _ fileHashes: String[>..][>..], _ library: SourceFile[>..], _ settings: BuildSettings,
-        _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?
+        _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?, _ warned: BuildWarnings?
     ) -> BuildOutcome {
         let objects = Path.join(cacheDirectory, "objects")
         _ = try? Directory.create(objects, recursive: true)
@@ -1190,6 +1220,12 @@ struct IncrementalBuild {
             BuildTimings.end(timings, "bind", started)
             if !errors.isEmpty {
                 return BuildOutcome.failed(errors, warnings: warnings)
+            }
+
+            // Said now, above the bar, while the units are lowered and
+            // compiled; with no bar, by the caller once the build is done.
+            if progress != none && !warnings.isEmpty {
+                warned?.early(warnings)
             }
 
             progress?.checked()

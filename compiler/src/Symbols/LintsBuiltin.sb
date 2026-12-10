@@ -301,6 +301,16 @@ final class UnusedLocalLint: Lint {
                     default                                   => local.isMutable ? "variable" : "constant"
                 }
 
+                // Assigned after its declaration, never read: the writes are
+                // dead, or are there for what the value's lifetime does (a
+                // value held to be destroyed later). Renaming the declaration
+                // alone would leave the assignments naming nothing, so there
+                // is no fix (#800).
+                if facts.changed.contains(local) {
+                    context.report(declarations[0], "\(what) '\(local.name)' is written to, but never read; remove it with its assignments, or start its name with '_' where the writes are meant")
+                    continue
+                }
+
                 let message = "\(what) '\(local.name)' is never read; use '_' for a value nobody needs"
                 if let name = BodyFacts.nameToken(declarations[0], local.name) {
                     context.report(declarations[0], message, LintContext.fix("Prefix '\(local.name)' with '_'", [TextChange(TextSpan(start: name.span.start, length: 0), "_")]))
@@ -990,28 +1000,63 @@ final class UnusedResultLint: Lint {
 
     public override fn check(_ context: LintContext) {
         for body in context.bodies {
-            UnusedResultLint.walk(context, body.body)
+            UnusedResultLint.eachStatement(body.body, false) { statement, isValue in
+                if isValue {
+                    return
+                }
+
+                // 'try f()' and 'try? f()' discard what f gives as much as
+                // 'f()' does.
+                var expression = statement.expression
+                while let attempt = expression as? BoundTry {
+                    expression = attempt.expression
+                }
+
+                if let call = expression as? BoundCall, UnusedResultLint.discards(context.compilation, call) {
+                    let name = call.function.name
+                    context.report(call.syntax, "the result of '\(name)' is unused; write '_ = ...' if that is meant, or mark '\(name)' '@discardable'",
+                        LintContext.fix("Drop the result with '_ ='", [TextChange(TextSpan(start: statement.syntax.span.start, length: 0), "_ = ")]))
+                }
+            }
         }
     }
 
-    static fn walk(_ context: LintContext, _ node: BoundNode) {
+    /// Each expression statement under a node, with whether it is the value
+    /// of a block whose value is used: the last line of 'unsafe { … }' or of
+    /// a branch of an 'if' that gives a value, which is not left unused
+    /// (#799).
+    static fn eachStatement(_ node: BoundNode, _ isValue: Bool, _ visit: (BoundExpressionStatement, Bool) -> Void) {
         if let statement = node as? BoundExpressionStatement {
-            // 'try f()' and 'try? f()' discard what f gives as much as 'f()'
-            // does.
-            var expression = statement.expression
-            while let attempt = expression as? BoundTry {
-                expression = attempt.expression
-            }
-
-            if let call = expression as? BoundCall, UnusedResultLint.discards(context.compilation, call) {
-                let name = call.function.name
-                context.report(call.syntax, "the result of '\(name)' is unused; write '_ = ...' if that is meant, or mark '\(name)' '@discardable'",
-                    LintContext.fix("Drop the result with '_ ='", [TextChange(TextSpan(start: node.syntax.span.start, length: 0), "_ = ")]))
-            }
+            visit(statement, isValue)
+        } else if let value = node as? BoundUnsafeExpression {
+            UnusedResultLint.eachValueStatement(value.body.body, visit)
+            return
+        } else if let value = node as? BoundIfExpression {
+            UnusedResultLint.eachValueStatement(value.body, visit)
+            return
         }
 
         for child in node.children {
-            UnusedResultLint.walk(context, child)
+            UnusedResultLint.eachStatement(child, false, visit)
+        }
+    }
+
+    /// A block, or a branch of an 'if', that gives a value: its last line is
+    /// that value.
+    static fn eachValueStatement(_ branch: BoundStatement, _ visit: (BoundExpressionStatement, Bool) -> Void) {
+        if let choice = branch as? BoundIf {
+            UnusedResultLint.eachStatement(choice.condition, false, visit)
+            UnusedResultLint.eachValueStatement(choice.consequence, visit)
+            if let other = choice.alternative {
+                UnusedResultLint.eachValueStatement(other, visit)
+            }
+        } else if let block = branch as? BoundBlock {
+            let statements = block.statements
+            for (i, statement) in statements.enumerated() {
+                UnusedResultLint.eachStatement(statement, i == statements.count - 1, visit)
+            }
+        } else {
+            UnusedResultLint.eachStatement(branch, false, visit)
         }
     }
 
@@ -1059,21 +1104,17 @@ final class NeedlessDiscardLint: Lint {
 
     public override fn check(_ context: LintContext) {
         for body in context.bodies {
-            NeedlessDiscardLint.walk(context, body.body)
-        }
-    }
-
-    static fn walk(_ context: LintContext, _ node: BoundNode) {
-        if let statement = node as? BoundExpressionStatement, let discard = statement.expression as? BoundDiscard,
-            let assignment = AssignmentExpressionSyntax.cast(discard.syntax), let call = NeedlessDiscardLint.call(discard.value),
-            call.function.functionKind == .Ordinary && UnusedResultLint.isDiscardable(call.function) && !NeedlessDiscardLint.isClosureValue(statement.syntax) {
-            let name = call.function.name
-            context.report(discard.syntax, "'\(name)' is '@discardable': its result needs no '_ ='",
-                LintContext.fix("Remove '_ ='", [TextChange(TextSpan(from: assignment.left.node.span.start, to: assignment.right.node.span.start), "")]))
-        }
-
-        for child in node.children {
-            NeedlessDiscardLint.walk(context, child)
+            // '_ = f()' as the value of a block whose value is used makes it
+            // 'Void': without '_ =' it would give f's result.
+            UnusedResultLint.eachStatement(body.body, false) { statement, isValue in
+                if !isValue, let discard = statement.expression as? BoundDiscard, let assignment = AssignmentExpressionSyntax.cast(discard.syntax),
+                    let call = NeedlessDiscardLint.call(discard.value),
+                    call.function.functionKind == .Ordinary && UnusedResultLint.isDiscardable(call.function) && !NeedlessDiscardLint.isClosureValue(statement.syntax) {
+                    let name = call.function.name
+                    context.report(discard.syntax, "'\(name)' is '@discardable': its result needs no '_ ='",
+                        LintContext.fix("Remove '_ ='", [TextChange(TextSpan(from: assignment.left.node.span.start, to: assignment.right.node.span.start), "")]))
+                }
+            }
         }
     }
 

@@ -2091,10 +2091,18 @@ static void io_cancel(SableTask *task, bool resume) {
 // worker waits: 'await Task.blocking { … }' suspends its task, the work
 // runs on a blocking thread, and the task is queued again once it is done.
 // Threads are made as work comes and none is free, up to BLOCKING_MOST
-// (or SABLE_BLOCKING_THREADS), and kept, waiting for more.
+// (or SABLE_BLOCKING_THREADS), and kept, waiting for more. The runtime's
+// own work that blocks runs there too, as a job (blocking_job) of no task:
+// a file read or write that a task waits for the event of (io.c).
 enum { BLOCKING_MOST = 512 };
 
+typedef struct BlockingJob {
+    void (*run)(struct BlockingJob *job);
+    struct BlockingJob *next;
+} BlockingJob;
+
 static SableTask *blocking_head, *blocking_tail;
+static BlockingJob *jobs_head, *jobs_tail;
 static int32_t blocking_threads, blocking_idle, blocking_queued, blocking_most;
 
 // The work of a task in the blocking pool, run; the task queued again.
@@ -2114,21 +2122,62 @@ static void blocking_main(void *argument) {
     (void)argument;
     for (;;) {
         mutex_lock(&blocking_lock);
-        while (blocking_head == NULL) {
+        while (blocking_head == NULL && jobs_head == NULL) {
             blocking_idle++;
             condition_wait(&blocking_condition, &blocking_lock, -1);
             blocking_idle--;
         }
 
+        blocking_queued--;
         SableTask *task = blocking_head;
+        if (task == NULL) {
+            BlockingJob *job = jobs_head;
+            jobs_head = job->next;
+            if (jobs_head == NULL) {
+                jobs_tail = NULL;
+            }
+
+            mutex_unlock(&blocking_lock);
+            job->run(job);
+            continue;
+        }
+
         blocking_head = task->next_blocking;
         if (blocking_head == NULL) {
             blocking_tail = NULL;
         }
 
-        blocking_queued--;
         mutex_unlock(&blocking_lock);
         blocking_work(task);
+    }
+}
+
+// Under the blocking lock, work just queued: a thread woken for it, and
+// whether one is to be made, none being free.
+static bool blocking_queued_one(void) {
+    if (blocking_most == 0) {
+        const char *setting = getenv("SABLE_BLOCKING_THREADS");
+        blocking_most = setting != NULL && atoi(setting) > 0 ? atoi(setting) : BLOCKING_MOST;
+    }
+
+    blocking_queued++;
+    bool more = blocking_queued > blocking_idle && blocking_threads < blocking_most;
+    if (more) {
+        blocking_threads++;
+    }
+
+    condition_signal(&blocking_condition);
+    return more;
+}
+
+// A thread made for the blocking pool, if one is to be.
+static void blocking_grow(bool more) {
+    if (more) {
+        sable_threads_begin();
+    }
+
+    if (more && !thread_start(blocking_main, NULL)) {
+        sable_trap("cannot start a thread for blocking work");
     }
 }
 
@@ -2141,11 +2190,6 @@ static void blocking_submit(SableTask *task) {
     }
 
     mutex_lock(&blocking_lock);
-    if (blocking_most == 0) {
-        const char *setting = getenv("SABLE_BLOCKING_THREADS");
-        blocking_most = setting != NULL && atoi(setting) > 0 ? atoi(setting) : BLOCKING_MOST;
-    }
-
     task->next_blocking = NULL;
     if (blocking_tail != NULL) {
         blocking_tail->next_blocking = task;
@@ -2154,21 +2198,31 @@ static void blocking_submit(SableTask *task) {
     }
 
     blocking_tail = task;
-    blocking_queued++;
-    bool more = blocking_queued > blocking_idle && blocking_threads < blocking_most;
-    if (more) {
-        blocking_threads++;
-    }
-
-    condition_signal(&blocking_condition);
+    bool more = blocking_queued_one();
     mutex_unlock(&blocking_lock);
-    if (more) {
-        sable_threads_begin();
+    blocking_grow(more);
+}
+
+// The runtime's own work run on the blocking pool, after the tasks' queued
+// before it; here, now, where there is no thread to give it to.
+static void blocking_job(BlockingJob *job) {
+    if (!PLATFORM_THREADS) {
+        job->run(job);
+        return;
     }
 
-    if (more && !thread_start(blocking_main, NULL)) {
-        sable_trap("cannot start a thread for blocking work");
+    mutex_lock(&blocking_lock);
+    job->next = NULL;
+    if (jobs_tail != NULL) {
+        jobs_tail->next = job;
+    } else {
+        jobs_head = job;
     }
+
+    jobs_tail = job;
+    bool more = blocking_queued_one();
+    mutex_unlock(&blocking_lock);
+    blocking_grow(more);
 }
 
 // 'await Task.blocking { … }': the running task suspends, and 'run(context)'

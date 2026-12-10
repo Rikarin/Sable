@@ -1,0 +1,302 @@
+module AsyncFileHandleTests
+
+// AsyncFileHandle (Sable.IO): files of its own beside the tests, and pipes
+// read as files, whose reads wait for what is written to them — what shows
+// that a read pending holds no worker. Run with
+//     tools/stdlib-coverage.sh Sable.IO
+
+import Sable.Concurrency
+import Sable.Interop
+import Sable.IO
+import Sable.Process
+import Sable.Testing
+
+fn unique(_ name: String) -> String {
+    return "sable-test-async-file-\(name)-\(Process.id()).bin"
+}
+
+// The interpreter cannot call the runtime's file requests (#751).
+fn interpreted() -> Bool {
+    return Runtime.executablePath().isEmpty
+}
+
+fn opened(_ path: String, _ options: OpenOptions = OpenOptions.reading) throws(IoError) -> AsyncFileHandle {
+    return try AsyncFileHandle(taking: try File.open(path, options: options))
+}
+
+fn invalid(_ path: String) -> String {
+    return IoError.InvalidInput(path: path).description()
+}
+
+fn readWrite() -> OpenOptions {
+    var options = OpenOptions.writing
+    options.read = true
+    return options
+}
+
+// Every byte from the position to the end, through the protocol.
+fn drained<R: AsyncReader>(_ reader: R) async throws(IoError) -> U8[>..] {
+    var all: U8[>..] = []
+    var buffer = U8[>..](repeating: 0, count: 3)
+    while true {
+        let got = try await reader.read(into: &buffer[0...])
+        if got == 0 {
+            return all
+        }
+
+        all.append(contentsOf: buffer[0..<got])
+    }
+}
+
+@test(skip(if: interpreted(), "the interpreter has no file requests"))
+fn writesAndReadsAtThePosition() async throws {
+    let path = unique("position")
+    let file = try opened(path, readWrite())
+    expect(file.isOpen)
+    assertEqual(file.path, path)
+    try await file.write([1, 2, 3, 4, 5, 6, 7])
+    assertEqual(try file.metadata().size, 7)
+    assertEqual(try file.seek(0, from: .Start), 0)
+    var buffer = U8[>..](repeating: 0, count: 4)
+    assertEqual(try await file.read(into: &buffer[0...]), 4)
+    assertEqual(buffer, [1, 2, 3, 4])
+    assertEqual(try await file.read(upTo: 2), [5, 6])
+    assertEqual(try await drained(file), [7])
+    assertEqual(try await file.read(into: &buffer[0...]), 0)
+    expect(try await file.read(upTo: 8).isEmpty)
+    assertEqual(try file.seek(-6, from: .End), 1)
+    assertEqual(try file.seek(1, from: .Current), 2)
+    assertEqual(try await drained(file), [3, 4, 5, 6, 7])
+    try await file.sync()
+    file.close()
+    expect(!file.isOpen)
+    file.close()
+    assertEqual(try File.readBytes(path), [1, 2, 3, 4, 5, 6, 7])
+    try File.remove(path)
+}
+
+@test(skip(if: interpreted(), "the interpreter has no file requests"))
+fn readsAndWritesAtOffsets() async throws {
+    let path = unique("offsets")
+    let file = try opened(path, readWrite())
+    try await file.write(at: 4, [5, 6])
+    try await file.write(at: 0, [1, 2, 3, 4])
+    var buffer = U8[>..](repeating: 0, count: 8)
+    assertEqual(try await file.read(at: 2, into: &buffer[0...]), 4)
+    assertEqual(buffer[0..<4].toArray(), [3, 4, 5, 6])
+    assertEqual(try await file.read(at: 6, into: &buffer[0...]), 0)
+    assertEqual(try await file.read(at: 100, into: &buffer[0..<2]), 0)
+    file.close()
+    assertEqual(try File.readBytes(path), [1, 2, 3, 4, 5, 6])
+    try File.remove(path)
+}
+
+@test(skip(if: interpreted(), "the interpreter has no file requests"))
+fn tasksShareOneHandleReadingAtOffsets() async throws {
+    let path = unique("shared")
+    var bytes = U8[>..](repeating: 0, count: 300000)
+    for i in 0..<bytes.count {
+        bytes[i] = U8(i * 7 % 251)
+    }
+
+    try File.writeBytes(path, bytes)
+    let file = try opened(path)
+    let pieces = 4
+    let size = bytes.count / pieces
+    var tasks: Task<U8[>..]?>[>..] = []
+    for piece in 0..<pieces {
+        tasks.append(Task.spawn { () async -> U8[>..]? in
+            var back = U8[>..](repeating: 0, count: size)
+            var used = 0
+            while used < size {
+                guard let got = try? await file.read(at: piece * size + used, into: &back[used...]), got > 0 else {
+                    return none
+                }
+
+                used += got
+            }
+
+            return back
+        })
+    }
+
+    for piece in 0..<pieces {
+        assertEqual(await tasks[piece].value, bytes[piece * size..<(piece + 1) * size].toArray())
+    }
+
+    file.close()
+    try File.remove(path)
+}
+
+@test(skip(if: interpreted(), "the interpreter has no file requests"))
+fn nothingAskedForIsNothingDone() async throws {
+    let path = unique("nothing")
+    let file = try opened(path, readWrite())
+    var empty: U8[>..] = []
+    assertEqual(try await file.read(into: &empty[0...]), 0)
+    expect(try await file.read(upTo: 0).isEmpty)
+    try await file.write([])
+    try await file.write(at: 3, [])
+    expect(try File.readBytes(path).isEmpty)
+    file.close()
+    try File.remove(path)
+}
+
+@test(skip(if: interpreted(), "the interpreter has no file requests"))
+fn whatCannotBeDoneThrows() async throws {
+    let path = unique("refused")
+    try File.writeBytes(path, [1, 2, 3])
+    let file = try opened(path)
+    var buffer = U8[>..](repeating: 0, count: 2)
+    await expectThrows(saying: invalid(path)) { _ = try await file.read(at: -1, into: &buffer[0...]) }
+    await expectThrows(saying: invalid(path)) { try await file.write(at: -1, [1]) }
+    // Opened to read alone: the system refuses the write.
+    await expectThrows { try await file.write([9]) }
+    file.close()
+    await expectThrows(saying: invalid(path)) { _ = try await file.read(into: &buffer[0...]) }
+    await expectThrows(saying: invalid(path)) { _ = try await file.read(upTo: 0) }
+    await expectThrows(saying: invalid(path)) { try await file.write([1]) }
+    await expectThrows(saying: invalid(path)) { try await file.sync() }
+    expectThrows(saying: invalid(path)) { _ = try file.seek(0, from: .Start) }
+    expectThrows(saying: invalid(path)) { _ = try file.metadata() }
+    assertEqual(try File.readBytes(path), [1, 2, 3])
+    // A standard stream's handle is not the file's to give.
+    expectThrows(saying: invalid("<standard output>")) { _ = try AsyncFileHandle(taking: Console.standardOutput) }
+    try File.remove(path)
+}
+
+@test(skip(if: interpreted(), "the interpreter has no file requests"))
+fn aTaskCancelledBeforeItBeginsThrowsCancelled() async throws {
+    let path = unique("cancelled")
+    try File.writeBytes(path, [1, 2, 3])
+    var options = OpenOptions.reading
+    options.write = true
+    let file = try opened(path, options)
+    let readGate = Oneshot<Bool>()
+    let writeGate = Oneshot<Bool>()
+    // Each waits, cancelled, at its gate, then reads or writes.
+    let reader = Task.spawn { () async -> String? in
+        _ = await readGate.receive()
+        var buffer = U8[>..](repeating: 0, count: 2)
+        do {
+            _ = try await file.read(into: &buffer[0...])
+            return none
+        } catch {
+            return error.description()
+        }
+    }
+
+    let writer = Task.spawn { () async -> String? in
+        _ = await writeGate.receive()
+        do {
+            try await file.write([4])
+            return none
+        } catch {
+            return error.description()
+        }
+    }
+
+    reader.cancel()
+    writer.cancel()
+    readGate.send(true)
+    writeGate.send(true)
+    assertEqual(await reader.value, IoError.Cancelled.description())
+    assertEqual(await writer.value, IoError.Cancelled.description())
+    file.close()
+    assertEqual(try File.readBytes(path), [1, 2, 3])
+    try File.remove(path)
+}
+
+#if !os(wasi)
+// A pipe's two ends, as files of their own whose reads wait for what is
+// written: each a duplicate of the end's handle, which the end keeps.
+fn pipeFiles() throws -> (AsyncFileHandle, FileHandle) {
+    let (readEnd, writeEnd) = try OsPipe.betweenChildren()
+    return (try AsyncFileHandle(taking: try duplicated(readEnd, "pipe-read")), try duplicated(writeEnd, "pipe-write"))
+}
+
+fn duplicated(_ end: PipeEnd, _ path: String) throws -> FileHandle {
+    #if os(windows)
+    unsafe {
+        var borrowed = OwnedHandle.taking(RawPtr<Opaque>(address: end.handle))
+        var copy = try borrowed.duplicate()
+        _ = borrowed.release()
+        return .owning(handle: copy.release().address, path: path)
+    }
+    #else
+    unsafe {
+        var borrowed = OwnedFd.taking(CInt(end.handle))
+        let copy = try borrowed.duplicate()
+        _ = borrowed.release()
+        return FileHandle.owning(copy, path: path)
+    }
+    #endif
+}
+
+// Until the runtime says that many more tasks are suspended for their I/O
+// than before: the test's, once each is. A process runs its tests one at
+// a time.
+fn untilWaiting(_ count: Int, more before: Int) async {
+    while TaskStatistics.current().waitingForIO < before + count {
+        await Task.yield()
+    }
+}
+
+@test(skip(if: interpreted(), "the interpreter has no file requests"))
+fn aReadPendingHoldsNoWorker() async throws {
+    // A read more than there are workers, each waiting for a pipe nothing
+    // has been written to yet: had each blocked its worker, none would be
+    // left to run the task below, nor the last read.
+    let count = WorkerPool.count + 1
+    let before = TaskStatistics.current().waitingForIO
+    var writers: FileHandle[>..] = []
+    var readers: Task<U8[>..]?>[>..] = []
+    for _ in 0..<count {
+        let (file, writer) = try pipeFiles()
+        writers.append(writer)
+        readers.append(Task.spawn {
+            defer {
+                file.close()
+            }
+
+            return try? await file.read(upTo: 4)
+        })
+    }
+
+    // Each reading task suspended for its read, none running.
+    await untilWaiting(count, more: before)
+    let other = Task.spawn { 6 * 7 }
+    assertEqual(await other.value, 42)
+
+    // The gates opened, the last first: each read gets what was written to it.
+    for i in (0..<count).reversed() {
+        try writers[i].write([U8(i), 9])
+        writers[i].close()
+    }
+
+    for i in 0..<count {
+        assertEqual(await readers[i].value, [U8(i), 9])
+    }
+}
+
+@test(skip(if: interpreted(), "the interpreter has no file requests"))
+fn aTaskCancelledWhileItsReadIsPendingGetsWhatItRead() async throws {
+    let (file, writer) = try pipeFiles()
+    let before = TaskStatistics.current().waitingForIO
+    let reader = Task.spawn { () async -> U8[>..]? in
+        var buffer = U8[>..](repeating: 0, count: 4)
+        guard let got = try? await file.read(into: &buffer[0...]) else {
+            return none
+        }
+
+        return buffer[0..<got].toArray()
+    }
+
+    await untilWaiting(1, more: before)
+    reader.cancel()
+    try writer.write([7, 8])
+    writer.close()
+    assertEqual(await reader.value, [7, 8])
+    file.close()
+}
+#endif

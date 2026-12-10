@@ -1315,7 +1315,10 @@ Sable.Math.Sparse   SparseMatrix<T> (CSR; F32, F64, Complex),
 Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
                     OpenOptions (positional reads and writes, metadata,
                     setLength, sync, shared and exclusive locks on the
-                    file or a range: FileLockKind, below), BufferedReader BufferedWriter
+                    file or a range: FileLockKind, below), AsyncFileHandle
+                    (a file read and written, at the position or at
+                    offsets, by a task that suspends while the blocking
+                    pool does it: no worker waits), BufferedReader BufferedWriter
                     MemoryStream TextReader EncodingWriter, NullStream,
                     TakeReader and ChainReader (take, chain), BinaryReader
                     and BinaryWriter (typed values over a stream, as
@@ -5206,7 +5209,12 @@ closure runs and a panic in it is reported as not caught.
   WASI preview 2's sockets — which the
   parked worker waits in until the earliest timer: a task waiting for a
   socket, a child's pipe, its end or a signal suspends, and no worker blocks. Work that must block runs on a
-  blocking pool (`Task.blocking`). (See docs/04, "Async, as implemented".)
+  blocking pool (`Task.blocking`); so do the runtime's own jobs, a file's
+  read or write for `AsyncFileHandle`, whose task waits for an event the
+  job sets once it is done, as for a socket (runtime/io.c; no system has a
+  readiness for files; IOCP needs a handle opened overlapped, and io_uring
+  is yet to be measured against the pool). On WASI, with no thread to give it to, the job is done at once.
+  (See docs/04, "Async, as implemented".)
 - Tasks are heap-allocated with a growable stack segment chain; `async`
   functions are compiled to state machines so a suspended task costs only its
   live state, not a full stack. (As built: frames on a bump-allocated slab of

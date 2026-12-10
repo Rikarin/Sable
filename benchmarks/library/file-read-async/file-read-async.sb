@@ -1,0 +1,107 @@
+module FileReadAsyncBench
+
+import Sable.IO
+import Sable.Testing
+
+// Sixteen megabytes read by a task that suspends for each read rather than
+// blocking its worker: "stream" from the position through one buffer of 64
+// KiB, kept from read to read (.NET's FileStream opened for async, and its
+// ReadAsync); "offsets" at the offsets, four tasks a quarter each, every
+// one with a buffer of its own (.NET's RandomAccess.ReadAsync). What it
+// comes to is the bytes read and a sum of every 4096th. The path is
+// absolute, as resolving a relative one is costly in .NET.
+
+fn text() -> U8[>..] {
+    var bytes: U8[>..] = []
+    var i = 0
+    while bytes.count < 16_000_000 {
+        bytes.append(contentsOf: "line \(i) of the file, with some more text after it\n".utf8Bytes())
+        i += 1
+    }
+
+    return bytes
+}
+
+// Every 4096th byte of the file among those read at 'at', summed.
+fn sampled(_ buffer: U8[:], at: Int) -> Int {
+    var sum = 0
+    var i = (4096 - at % 4096) % 4096
+    while i < buffer.count {
+        sum += Int(buffer[i])
+        i += 4096
+    }
+
+    return sum
+}
+
+fn stream(_ path: FilePath) async throws(IoError) -> String {
+    let file = try AsyncFileHandle(taking: try File.open(path))
+    defer {
+        file.close()
+    }
+
+    var buffer = U8[>..](repeating: 0, count: 65536)
+    var total = 0
+    var sum = 0
+    while true {
+        let got = try await file.read(into: &buffer[0...])
+        if got == 0 {
+            return "\(total) \(sum)"
+        }
+
+        sum += sampled(buffer[0..<got], at: total)
+        total += got
+    }
+}
+
+// A quarter of the file from 'start' to 'end': the bytes read and the sum.
+fn quarter(_ file: AsyncFileHandle, _ start: Int, _ end: Int) async -> (Int, Int) {
+    var buffer = U8[>..](repeating: 0, count: 65536)
+    var at = start
+    var sum = 0
+    while at < end {
+        let wanted = (end - at).min(other: buffer.count)
+        guard let got = try? await file.read(at: at, into: &buffer[0..<wanted]), got > 0 else {
+            break
+        }
+
+        sum += sampled(buffer[0..<got], at: at)
+        at += got
+    }
+
+    return (at - start, sum)
+}
+
+fn offsets(_ path: FilePath) async throws(IoError) -> String {
+    let file = try AsyncFileHandle(taking: try File.open(path))
+    defer {
+        file.close()
+    }
+
+    let size = try file.metadata().size
+    let piece = (size + 3) / 4
+    var tasks: Task<(Int, Int)>[>..] = []
+    for i in 0..<4 {
+        let start = (i * piece).min(other: size)
+        let end = ((i + 1) * piece).min(other: size)
+        tasks.append(Task.spawn { await quarter(file, start, end) })
+    }
+
+    var total = 0
+    var sum = 0
+    for task in tasks {
+        let (read, part) = await task.value
+        total += read
+        sum += part
+    }
+
+    return "\(total) \(sum)"
+}
+
+@bench(arguments: ["stream", "offsets"])
+fn measure(_ b: Bencher, _ mode: String) async {
+    let path = FilePath("file-read-async-sable-\(mode).bin").absolute()
+    try! File.writeBytes(path, text())
+    b.check(await b.iterateAsync { mode == "stream" ? try! await stream(path) : try! await offsets(path) })
+    try! File.remove(path)
+}

@@ -538,6 +538,105 @@ int64_t sable_file_write(int64_t file, const SableArray *buffer, int64_t start, 
     return file_write(file, slice_bytes(buffer, start), count, offset, error);
 }
 
+#if SABLE_RUNTIME_STANDARD
+// ---- File reads and writes a task waits for (Sable.IO's AsyncFileHandle) ----
+//
+// A read or write of a file, which may block for as long as the disk takes,
+// done on the blocking pool (tasks.c) while the task that asked for it
+// waits for its event as for a socket's: no worker waits. No system offers
+// a readiness for a file that a reactor could watch, and the handle is one
+// opened for synchronous use, which Windows' completion port cannot take;
+// io_uring and IOCP may take over here, where measured to be worth it.
+//
+// The request is the caller's to end once it is done (file_request_end),
+// and the bytes are the caller's till then: the task keeps them while it
+// waits, and waits for the request to be done even once cancelled. With no
+// event to wait for (WASI, whose reactor there is none of) or no thread to
+// do it on, it is done at once, here.
+typedef struct FileRequest {
+    BlockingJob job;
+    int64_t file, count, offset, result;
+    char *bytes;
+    bool writing;
+    bool done;
+    int64_t event;
+    FileError error;
+} FileRequest;
+
+static void file_request_run(BlockingJob *job) {
+    FileRequest *request = (FileRequest *)job;
+    int64_t done;
+    if (request->writing) {
+        FileError *error = file_error_cleared();
+        if (is_standard(request->file, 1)) {
+            fflush(stdout);
+        } else if (is_standard(request->file, 2)) {
+            fflush(stderr);
+        }
+
+        done = request->count == 0 ? 0 : file_write(request->file, request->bytes, request->count, request->offset, error);
+    } else {
+        done = sable_file_read_into(request->file, request->bytes, request->count, request->offset);
+    }
+
+    request->result = done < 0 ? -1 : done;
+    request->error = file_last_error;
+    // Once done, the request may be ended and freed: the event is read first.
+    int64_t event = request->event;
+    __atomic_store_n(&request->done, true, __ATOMIC_RELEASE);
+    io_event(event);
+}
+
+// 'count' bytes at the address read into (or written from) the file at
+// its position (an offset of -1) or the offset, on the blocking pool: the
+// request, which file_request_end ends.
+int64_t sable_file_request(int64_t file, int64_t address, int64_t count, int64_t offset, int64_t writing) {
+    FileRequest *request = calloc(1, sizeof *request);
+    if (request == NULL) {
+        sable_trap("out of memory");
+    }
+
+    request->file = file;
+    request->bytes = (char *)(intptr_t)address;
+    request->count = count;
+    request->offset = offset;
+    request->writing = writing != 0;
+    request->job.run = file_request_run;
+    request->event = count > 0 ? io_event_open(false) : 0;
+    if (request->event == 0) {
+        file_request_run(&request->job);
+    } else {
+        blocking_job(&request->job);
+    }
+
+    return (int64_t)(intptr_t)request;
+}
+
+// What the request waits for: its event, ready once it is done.
+int64_t sable_file_request_event(int64_t handle) {
+    return ((FileRequest *)(intptr_t)handle)->event;
+}
+
+// The request ended, if it is done: how many bytes it read or wrote, or -1,
+// which sable_file_error then says why; -2, and nothing ended, while it is
+// not done yet.
+int64_t sable_file_request_end(int64_t handle) {
+    FileRequest *request = (FileRequest *)(intptr_t)handle;
+    if (!__atomic_load_n(&request->done, __ATOMIC_ACQUIRE)) {
+        return -2;
+    }
+
+    int64_t result = request->result;
+    file_last_error = request->error;
+    if (request->event != 0) {
+        io_source_close(request->event);
+    }
+
+    free(request);
+    return result;
+}
+#endif
+
 int64_t sable_file_seek(int64_t file, int64_t offset, int64_t whence) {
     return file_seek(file, offset, (int)whence, file_error_cleared());
 }

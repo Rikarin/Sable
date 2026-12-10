@@ -71,6 +71,14 @@ import Sable.Collections
 /// cannot trap ('[in_bounds]'), and the loop as written runs otherwise, to
 /// trap where it did.
 ///
+/// A loop may also count down, 'while i >= lo { …a[i]…; i = i - 1 }' (a
+/// division of limbs from the top, #774): its header tests 'i < lo' and
+/// leaves when it holds, and every way round takes one from 'i'. Its
+/// indices are 'start', 'start - 1', …, 'lo', all in range exactly when
+/// 'lo >= 0' and 'start < a.count'; the offsets, scales and second
+/// variables above are taken the same way, the second variables going down
+/// by one with it, and the bound may be a literal the header makes.
+///
 /// Values the loop works out and the code after it uses (a sum, an index
 /// found) leave either version through a block that takes them as
 /// arguments; only trivial ones are allowed, so that nothing owned has two
@@ -157,6 +165,12 @@ public final class VersionLoops: SilPass {
         /// indexed by: in the copy they cannot overflow.
         var shadowSteps: BuiltinInst[>..] = []
 
+        /// Whether the loop counts down: its test's true edge leaves it, and each step takes one away.
+        var descending = false
+
+        /// The induction variable's steps, one a way round: in the copy of a loop that counts down they cannot overflow.
+        var steps: BuiltinInst[>..] = []
+
         init(
             _ header: SilBlock,
             _ body: Body,
@@ -239,6 +253,23 @@ public final class VersionLoops: SilPass {
 
     /// Whether the list holds the access, by identity.
     static fn holds(_ list: BuiltinInst[>..], _ value: SilValue) -> Bool => list.contains(where: { $0 === value })
+
+    /// The block a loop's header test goes into the body by: its true edge, or its false edge counting down.
+    static fn entered(_ test: CondBranchInst, _ descending: Bool) -> SilBlock => descending ? test.whenFalse : test.whenTrue
+
+    /// The block a loop's header test leaves by, and what it hands that block.
+    static fn left(_ test: CondBranchInst, _ descending: Bool) -> SilBlock => descending ? test.whenTrue : test.whenFalse
+
+    static fn leftArguments(_ test: CondBranchInst, _ descending: Bool) -> SilValue[>..] => descending ? test.trueArguments : test.falseArguments
+
+    /// The header's test with its way out going to 'exit', handed 'arguments', instead.
+    static fn leaving(_ test: CondBranchInst, _ descending: Bool, _ exit: SilBlock, _ arguments: SilValue[>..]) -> CondBranchInst {
+        if descending {
+            return CondBranchInst(test.condition, exit, arguments, test.whenFalse, test.falseArguments)
+        }
+
+        return CondBranchInst(test.condition, test.whenTrue, test.trueArguments, exit, arguments)
+    }
 
     static fn find(_ function: SilFunction, _ done: inout Set<SilBlock>, _ mayWrite: @escaping (Body) -> Bool, strict: Bool) -> Loop? {
         let dominators = SilVerifier.dominators(function)
@@ -344,17 +375,22 @@ public final class VersionLoops: SilPass {
 
         let preheader = outside[0]
 
-        // The header tests 'i < n'; what it leads into is reached from it
-        // alone, and leads to all the rest. Other ways out (a search's
-        // 'return' when it finds) only stop the loop sooner.
+        // The header tests 'i < n' and goes in when it holds, or, counting
+        // down, tests 'i < lo' and leaves; what it leads into is reached
+        // from it alone, and leads to all the rest. Other ways out (a
+        // search's 'return' when it finds) only stop the loop sooner.
         guard let test = header.terminator as? CondBranchInst, let less = test.condition as? BuiltinInst, less.name == "cmp_lt_Int", less.block === header,
             let index = less.operands[0] as? SilArgument, index.block === header else {
             return none
         }
 
-        if !body.contains(test.whenTrue) || body.contains(test.whenFalse) || test.trueArgumentCount != 0
-            || predecessors[test.whenTrue]!.count != 1
-            || body.blocks.contains(where: { b in b !== header && !dominators[b]!.contains(test.whenTrue) }) {
+        let descending = body.contains(test.whenFalse) && !body.contains(test.whenTrue)
+        let enter = VersionLoops.entered(test, descending)
+        let leave = VersionLoops.left(test, descending)
+        let enterArguments = descending ? test.falseArguments.count : test.trueArgumentCount
+        if !body.contains(enter) || body.contains(leave) || enterArguments != 0
+            || predecessors[enter]!.count != 1
+            || body.blocks.contains(where: { b in b !== header && !dominators[b]!.contains(enter) }) {
             return none
         }
 
@@ -398,24 +434,32 @@ public final class VersionLoops: SilPass {
         }
 
         // What leaves the loop as an argument of the exit is left alone when it is not trivial.
-        if test.whenFalse.arguments.contains(where: { !$0.type.isTrivial }) {
+        if leave.arguments.contains(where: { !$0.type.isTrivial }) {
             return none
         }
 
-        // The induction variable: one more every way round.
+        // The induction variable: one more every way round, or one less, checked or not, counting down.
         let position = CanonicalLoops.argumentIndex(header.arguments, index)
+        var indexSteps: BuiltinInst[>..] = []
         for latch in predecessors[header]! {
             if !body.contains(latch) {
                 continue
             }
 
-            guard let back = latch.terminator as? BranchInst, let step = back.operands[position] as? BuiltinInst, step.name == "add_Int", step.operands[0] === index,
+            guard let back = latch.terminator as? BranchInst, let step = back.operands[position] as? BuiltinInst, step.operands[0] === index,
                 let one = step.operands[1] as? IntegerLiteralInst, one.wideValue == I128(1) else {
                 return none
             }
+
+            let stepped = descending ? step.name == "sub_Int" || step.name == "wrapping_sub_Int" : step.name == "add_Int"
+            if !stepped {
+                return none
+            }
+
+            indexSteps.append(step)
         }
 
-        // Variables that go up by one with it, each way round: the index at an offset (#770).
+        // Variables that go up (or down) by one with it, each way round: the index at an offset (#770).
         var shadows: (argument: SilArgument, steps: BuiltinInst[>..])[>..] = []
         for argument in header.arguments {
             if argument === index || argument.type != SilType.int {
@@ -429,7 +473,8 @@ public final class VersionLoops: SilPass {
                     continue
                 }
 
-                if let back = latch.terminator as? BranchInst, let step = back.operands[at] as? BuiltinInst, step.name == "add_Int" || step.name == "wrapping_add_Int",
+                if let back = latch.terminator as? BranchInst, let step = back.operands[at] as? BuiltinInst,
+                    descending ? step.name == "sub_Int" || step.name == "wrapping_sub_Int" : step.name == "add_Int" || step.name == "wrapping_add_Int",
                     step.operands[0] === argument, let one = step.operands[1] as? IntegerLiteralInst, one.wideValue == I128(1) {
                     steps.append(step)
                 } else {
@@ -455,11 +500,18 @@ public final class VersionLoops: SilPass {
             return found
         }
 
-        // The bound: from outside the loop, or the count of an array the loop does not resize.
+        // The bound: from outside the loop, or the count of an array the loop does not resize; counting down, a
+        // literal the header makes ('while i >= 0').
         let bound = less.operands[1]
         if VersionLoops.inside(bound, body) {
-            guard let count = bound as? BuiltinInst, count.name == "array_count", VersionLoops.arrayOf(count.operands[0], body, fieldWrites) != none else {
-                return none
+            if descending {
+                if VersionLoops.literal(bound) == none {
+                    return none
+                }
+            } else {
+                guard let count = bound as? BuiltinInst, count.name == "array_count", VersionLoops.arrayOf(count.operands[0], body, fieldWrites) != none else {
+                    return none
+                }
             }
         }
 
@@ -546,7 +598,7 @@ public final class VersionLoops: SilPass {
 
         // A loop that appends saves a call and the array's header read again at each append, whatever it checks.
         if strict && !extended && !VersionLoops.divides(body) && appends.isEmpty {
-            let plan = VersionLoops.plan(header, body.set, test.whenTrue, index, { VersionLoops.holds(accesses, $0) })
+            let plan = VersionLoops.plan(header, body.set, enter, index, { VersionLoops.holds(accesses, $0) })
             var planned = 0
             if let found = plan {
                 planned = found.sites.count
@@ -611,6 +663,8 @@ public final class VersionLoops: SilPass {
         let loop = Loop(header, body, preheader, test, index, bound, accesses, arrays, offsets, liveOut)
         loop.appends = appends
         loop.appended = appended
+        loop.descending = descending
+        loop.steps = indexSteps
         for each in shadows {
             if arrays.contains(where: { a in a.shadow != none && a.shadow! === each.argument }) {
                 loop.shadowSteps.append(contentsOf: each.steps)
@@ -915,6 +969,7 @@ public final class VersionLoops: SilPass {
         _ entry: SilValue[>..],
         _ start: SilValue,
         _ limit: SilValue,
+        _ descending: Bool,
         _ before: @escaping (SilInstruction) -> SilInstruction
     ) -> SilValue[>..] {
         guard let plan = VersionLoops.plan(header, body, first, index, { $0.inBounds }), plan.sites.count > 0 else {
@@ -1137,6 +1192,8 @@ public final class VersionLoops: SilPass {
 
         // On the way out, before anything else, what the loop as written would have done.
         let test = header.terminator as! CondBranchInst
+        let exit = VersionLoops.left(test, descending)
+        let exitArguments = VersionLoops.leftArguments(test, descending)
         let check = function.addBlock()
         fn add(_ instruction: SilInstruction) -> SilInstruction {
             if instruction.location == none {
@@ -1178,7 +1235,7 @@ public final class VersionLoops: SilPass {
             // One operation: it traps if it ever overflowed.
             let site = firsts[0].site
             fail(overflowed(site, firsts[0].first), site)
-            _ = add(BranchInst(test.whenFalse, test.falseArguments))
+            _ = add(BranchInst(exit, exitArguments))
         } else if byTurn {
             let never = add(IntegerLiteralInst(SilType.int, Int.max))
             // Every overflow of one iteration: the earliest traps.
@@ -1194,7 +1251,7 @@ public final class VersionLoops: SilPass {
                 fail(fails, each.site)
             }
 
-            _ = add(BranchInst(test.whenFalse, test.falseArguments))
+            _ = add(BranchInst(exit, exitArguments))
         } else {
             // Anything that might have overflowed: the loop as written, again.
             var again: SilValue? = none
@@ -1220,7 +1277,8 @@ public final class VersionLoops: SilPass {
 
             // Fewer turns than 2^31 for an Int total, 2^15 for an I32, and a start within 2^62 or 2^30 either way.
             if totals.count > 0 {
-                let trips = add(BuiltinInst("wrapping_sub_Int", SilType.int, [limit, start]))
+                // Counting down, the turns are one more than 'start - limit'.
+                let trips = add(BuiltinInst("wrapping_sub_Int", SilType.int, descending ? [start, limit] : [limit, start]))
                 var fewest = Int.max
                 for t in totals {
                     let b = VersionLoops.bits(t.total.type)
@@ -1230,7 +1288,7 @@ public final class VersionLoops: SilPass {
                 }
 
                 let turns = 1 << (fewest / 2 - 1)
-                let most = add(IntegerLiteralInst(SilType.int, turns))
+                let most = add(IntegerLiteralInst(SilType.int, descending ? turns - 1 : turns))
                 let many = add(BuiltinInst("cmp_ge_Int", SilType.bool, [trips, most]))
                 alsoIf(many)
             }
@@ -1246,10 +1304,10 @@ public final class VersionLoops: SilPass {
                 alsoIf(add(BuiltinInst("or_Bool", SilType.bool, [above, below])))
             }
 
-            _ = add(CondBranchInst(again!, original, entry, test.whenFalse, test.falseArguments))
+            _ = add(CondBranchInst(again!, original, entry, exit, exitArguments))
         }
 
-        header.instructions[header.instructions.count - 1] = SilEdit.placed(CondBranchInst(test.condition, test.whenTrue, test.trueArguments, check, []), header, test.location)
+        header.instructions[header.instructions.count - 1] = SilEdit.placed(VersionLoops.leaving(test, descending, check, []), header, test.location)
         return initial
     }
 
@@ -1344,6 +1402,11 @@ public final class VersionLoops: SilPass {
             if let builtin = instruction as? BuiltinInst {
                 // The induction step: one more than an index below the bound, which cannot overflow.
                 if builtin.name == "add_Int" && builtin.operands[0] === index && builtin.operands[1] is IntegerLiteralInst {
+                    continue
+                }
+
+                // Or one less than an index at least 'lo >= 0', counting down.
+                if builtin.name == "sub_Int" && builtin.operands[0] === index && VersionLoops.literal(builtin.operands[1]) == 1 {
                     continue
                 }
 
@@ -1576,9 +1639,14 @@ public final class VersionLoops: SilPass {
                     }
                 }
 
-                // A variable that goes up with the index and is indexed by stays in range there too.
+                // A variable that goes up (or down) with the index and is indexed by stays in range there too.
                 if let stepped = copy as? BuiltinInst, VersionLoops.holds(loop.shadowSteps, instruction) {
-                    stepped.rename("wrapping_add_Int")
+                    stepped.rename(loop.descending ? "wrapping_sub_Int" : "wrapping_add_Int")
+                }
+
+                // Counting down, the index is at least 'lo >= 0' where it steps: one less cannot overflow.
+                if let stepped = copy as? BuiltinInst, loop.descending, VersionLoops.holds(loop.steps, instruction) {
+                    stepped.rename("wrapping_sub_Int")
                 }
 
                 // An index at an offset is in range there, so cannot have overflowed.
@@ -1607,7 +1675,7 @@ public final class VersionLoops: SilPass {
         // Both ways out meet in a block that takes, besides the exit's own
         // arguments, what the code after uses of the loop's work.
         if liveOut.count > 0 {
-            let exit = test.whenFalse
+            let exit = VersionLoops.left(test, loop.descending)
             let join = function.addBlock()
             var passed: SilValue[>..] = []
             for a in exit.arguments {
@@ -1640,13 +1708,13 @@ public final class VersionLoops: SilPass {
             for which in 0..<2 {
                 let from = which == 0 ? header : blocks[header]!
                 let branch = from.terminator as! CondBranchInst
-                var falseArguments = branch.falseArguments
+                var exitArguments = VersionLoops.leftArguments(branch, loop.descending)
                 for v in liveOut {
-                    falseArguments.append(which == 0 ? v : values[v] ?? v)
+                    exitArguments.append(which == 0 ? v : values[v] ?? v)
                 }
 
                 from.instructions[from.instructions.count - 1] = SilEdit.placed(
-                    CondBranchInst(branch.condition, branch.whenTrue, branch.trueArguments, join, falseArguments),
+                    VersionLoops.leaving(branch, loop.descending, join, exitArguments),
                     from,
                     branch.location
                 )
@@ -1682,11 +1750,19 @@ public final class VersionLoops: SilPass {
             return count
         }
 
+        let descending = loop.descending
         let zero = add(IntegerLiteralInst(SilType.int, 0))
-        var ok: SilValue = add(BuiltinInst("cmp_ge_Int", SilType.bool, [start, zero]))
         var counts: (array: SilValue, count: SilValue)[>..] = []
         var limit = bound
-        if VersionLoops.inside(bound, body) {
+        if descending && VersionLoops.inside(bound, body) {
+            // A literal the header makes, made again before the loop.
+            limit = add(IntegerLiteralInst(SilType.int, VersionLoops.literal(bound)!))
+        }
+
+        // The lowest index the loop sees: where it starts, or, counting down, the bound it stops below.
+        let lowest = descending ? limit : start
+        var ok: SilValue = add(BuiltinInst("cmp_ge_Int", SilType.bool, [lowest, zero]))
+        if !descending && VersionLoops.inside(bound, body) {
             let counted = VersionLoops.arrayOf((bound as! BuiltinInst).operands[0], body, { false })!
             limit = countOf(counted)
             counts.append((array: counted, count: limit))
@@ -1714,6 +1790,9 @@ public final class VersionLoops: SilPass {
             // 'start >= offset' and 'n <= count', and 'i - offset' lies between 0 and 'i'.
             // A variable that goes up with the index from 'k0': 'k0 >= start', so that it is the index at the offset
             // 'k0 - start', which cannot overflow, and 'n <= count - (k0 - start)'.
+            // Counting down from 'start' to 'lo', the same with 'lo' for 'start' where the indices are least, and
+            // 'start < count' for 'n <= count' where they are most; a second variable going down with the index
+            // from 'k0' is at the offset 'k0 - start' all the same.
             if let shadow = each.shadow {
                 let first = entry.operands[CanonicalLoops.argumentIndex(header.arguments, shadow)]
                 let after = add(BuiltinInst("cmp_ge_Int", SilType.bool, [first, start]))
@@ -1726,7 +1805,7 @@ public final class VersionLoops: SilPass {
                 let positive = add(BuiltinInst("cmp_ge_Int", SilType.bool, [offset, zero]))
                 ok = add(BuiltinInst("and_Bool", SilType.bool, [ok, positive]))
                 if each.below {
-                    let after = add(BuiltinInst("cmp_ge_Int", SilType.bool, [start, offset]))
+                    let after = add(BuiltinInst("cmp_ge_Int", SilType.bool, [lowest, offset]))
                     ok = add(BuiltinInst("and_Bool", SilType.bool, [ok, after]))
                 } else {
                     count = add(BuiltinInst("wrapping_sub_Int", SilType.int, [count, offset]))
@@ -1739,7 +1818,7 @@ public final class VersionLoops: SilPass {
                 count = add(BuiltinInst("div_Int", SilType.int, [count, scale]))
             }
 
-            let fits = add(BuiltinInst("cmp_le_Int", SilType.bool, [limit, count]))
+            let fits = add(descending ? BuiltinInst("cmp_lt_Int", SilType.bool, [start, count]) : BuiltinInst("cmp_le_Int", SilType.bool, [limit, count]))
             ok = add(BuiltinInst("and_Bool", SilType.bool, [ok, fits]))
         }
 
@@ -1753,8 +1832,9 @@ public final class VersionLoops: SilPass {
                 turns = add(BuiltinInst("div_Int", SilType.int, [room, perTurn]))
             }
 
-            let trips = add(BuiltinInst("wrapping_sub_Int", SilType.int, [limit, start]))
-            let fits = add(BuiltinInst("cmp_le_Int", SilType.bool, [trips, turns]))
+            // Counting down, 'start - lo < room / perTurn': the turns are one more than 'start - lo'.
+            let trips = add(BuiltinInst("wrapping_sub_Int", SilType.int, descending ? [start, limit] : [limit, start]))
+            let fits = add(BuiltinInst(descending ? "cmp_lt_Int" : "cmp_le_Int", SilType.bool, [trips, turns]))
             ok = add(BuiltinInst("and_Bool", SilType.bool, [ok, fits]))
         }
 
@@ -1781,12 +1861,13 @@ public final class VersionLoops: SilPass {
             function,
             blocks[header]!,
             copiedBody,
-            blocks[test.whenTrue]!,
+            blocks[VersionLoops.entered(test, descending)]!,
             values[index]! as! SilArgument,
             header,
             entry.operands,
             start,
             limit,
+            descending,
             { add($0) }
         )
 
@@ -1795,8 +1876,8 @@ public final class VersionLoops: SilPass {
         // turns it makes, and a short one has nothing to vectorise (narrowSum's
         // tail, of fewer than 16 I32s and often none, 200,000 times a run).
         if deferred.count > 0 {
-            let trips = add(BuiltinInst("wrapping_sub_Int", SilType.int, [limit, start]))
-            let fewest = add(IntegerLiteralInst(SilType.int, VersionLoops.shortLoop))
+            let trips = add(BuiltinInst("wrapping_sub_Int", SilType.int, descending ? [start, limit] : [limit, start]))
+            let fewest = add(IntegerLiteralInst(SilType.int, descending ? VersionLoops.shortLoop - 1 : VersionLoops.shortLoop))
             let many = add(BuiltinInst("cmp_ge_Int", SilType.bool, [trips, fewest]))
             ok = add(BuiltinInst("and_Bool", SilType.bool, [ok, many]))
         }

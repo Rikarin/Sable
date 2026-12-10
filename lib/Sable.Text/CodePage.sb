@@ -1,20 +1,32 @@
 module Sable.Text
 
-/// A legacy single-byte encoding, as the WHATWG Encoding Standard has it,
-/// which is what browsers and .NET's `CodePagesEncodingProvider` read: the
-/// Windows code pages, the ISO-8859 parts, KOI8 and the Mac's. Each is
-/// ASCII below 0x80 and a table above. `String.fromCodePage` reads one;
-/// `codePageBytes` writes one.
+/// A legacy encoding, as the WHATWG Encoding Standard has it, which is what
+/// browsers and .NET's `CodePagesEncodingProvider` read: the single-byte
+/// Windows code pages, ISO-8859 parts, KOI8 and the Mac's, each ASCII below
+/// 0x80 and a table above; and the multi-byte ones of East Asia: Shift_JIS,
+/// EUC-JP and ISO-2022-JP, GBK and gb18030, Big5, EUC-KR.
+/// `String.fromCodePage` reads one; `codePageBytes` writes one;
+/// CodePageDecoder and CodePageEncoder do either a piece at a time.
+///
+/// An optimised program has the tables of the code pages it names where it
+/// calls these, and no other's: Shift_JIS has JIS X 0208's (20 KB) and not
+/// gb18030's (39 KB); the single-byte code pages share one of 14 KB. One
+/// that takes its code page from a value made as it runs (`named`,
+/// `of(number:)`) has them all.
 ///
 /// Its labels are WHATWG's, so "latin1", "iso-8859-1" and "ascii" name
-/// windows-1252, as in a browser; Latin-1 itself is `String.fromLatin1`.
+/// windows-1252, "gb2312" GBK and "ks_c_5601-1987" EUC-KR, as in a browser;
+/// Latin-1 itself is `String.fromLatin1`.
 ///
 /// ```sable
 /// let page = CodePage.named("windows-1251")!
 /// assert(String.fromCodePage([0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2], page) == "Привет")
 /// assert("€5".codePageBytes(.Windows1252)! == [0x80, 0x35])
+/// assert(String.fromCodePage([0x93, 0xFA, 0x96, 0x7B], .ShiftJis) == "日本")
+/// assert("中文".codePageBytes(.Gb18030)! == [0xD6, 0xD0, 0xCE, 0xC4])
 /// assert(CodePage.Windows1252.number == 1252 && CodePage.Koi8R.name == "KOI8-R")
 /// ```
+@derive(Equatable, Hashable, Debug)
 public enum CodePage: U8 {
     /// IBM866: DOS Cyrillic.
     Ibm866
@@ -100,6 +112,33 @@ public enum CodePage: U8 {
     /// x-mac-cyrillic: Mac OS Cyrillic.
     MacCyrillic
 
+    /// Shift_JIS: Japanese, as Windows' code page 932 has it, JIS X 0208
+    /// with NEC's and IBM's extensions.
+    ShiftJis
+
+    /// EUC-JP: Japanese in Unix's encoding; it reads JIS X 0212 as well,
+    /// but writes only JIS X 0208.
+    EucJp
+
+    /// ISO-2022-JP: Japanese in 7 bits, switched by escape sequences, as
+    /// mail has it.
+    Iso2022Jp
+
+    /// GBK: simplified Chinese, Windows' code page 936; reads as gb18030
+    /// does, and writes no four-byte sequence.
+    Gbk
+
+    /// gb18030: simplified Chinese, GB 18030-2022, which has every scalar.
+    Gb18030
+
+    /// Big5: traditional Chinese, with the Hong Kong Supplementary
+    /// Character Set.
+    Big5
+
+    /// EUC-KR: Korean, as Windows' code page 949 has it, KS X 1001 and every
+    /// other Hangul syllable.
+    EucKr
+
     /// Every code page, in order.
     public static var all: CodePage[>..] {
         get {
@@ -121,8 +160,16 @@ public enum CodePage: U8 {
         }
     }
 
+    /// Whether each character is one byte: false for the seven of East
+    /// Asia. .NET's `Encoding.IsSingleByte`.
+    ///
+    /// ```sable
+    /// assert(CodePage.Koi8R.isSingleByte && !CodePage.Big5.isSingleByte)
+    /// ```
+    public var isSingleByte: Bool => Int(self as U8) < singleByteCodePageCount
+
     /// Its number as Windows and .NET know it: 1252, 20866 for KOI8-R,
-    /// 28592 for ISO-8859-2.
+    /// 28592 for ISO-8859-2, 932 for Shift_JIS.
     public var number: Int {
         get {
             return codePageNumbers[Int(self as U8)]
@@ -168,44 +215,79 @@ public enum CodePage: U8 {
         return none
     }
 
-    /// The scalar the byte stands for, or none for a byte it has none for.
+    /// The scalar the byte stands for alone, or none for a byte that
+    /// stands for none so: in a multi-byte code page, one that begins a
+    /// sequence of more.
+    ///
+    /// ```sable
+    /// assert(CodePage.Windows1251.decode(0xC0) == 'А')
+    /// assert(CodePage.ShiftJis.decode(0xB1) == 'ｱ' && CodePage.ShiftJis.decode(0x93) == none)
+    /// ```
+    @inline(always)
     public fn decode(_ byte: U8) -> Char? {
-        if byte < 0x80 {
+        if byte < 0x80 && self != .Iso2022Jp {
             return Char.fromCodePoint(Int(byte))
         }
 
-        let code = codePageCode(Int(self as U8), Int(byte) - 0x80)
-        return code == 0 ? none : Char.fromCodePoint(code)
+        if isSingleByte {
+            let code = codePageCode(Int(self as U8), Int(byte) - 0x80)
+            return code == 0 ? none : Char.fromCodePoint(code)
+        }
+
+        var decoder = CodePageDecoder(self)
+        let text = decoder.decode([byte]) + decoder.finish()
+        return decoder.sawInvalid || text.utf8Count == 0 ? none : text.first
     }
 
-    /// The byte that stands for the scalar, or none for one it has none for.
+    /// The byte that stands for the scalar alone, or none for one that
+    /// has none, or more than one.
+    ///
+    /// ```sable
+    /// assert(CodePage.Windows1252.encode('€') == 0x80)
+    /// assert(CodePage.Gbk.encode('€') == 0x80 && CodePage.Gb18030.encode('€') == none)
+    /// ```
+    @inline(always)
     public fn encode(_ scalar: Char) -> U8? {
         let code = scalar.codePoint
-        if code < 0x80 {
+        if code < 0x80 && self != .Iso2022Jp {
             return U8(code)
         }
 
-        let page = Int(self as U8)
-        var pointer = 0
-        while pointer < 128 {
-            if codePageCode(page, pointer) == code {
-                return U8(0x80 + pointer)
+        if isSingleByte {
+            let page = Int(self as U8)
+            var pointer = 0
+            while pointer < 128 {
+                if codePageCode(page, pointer) == code {
+                    return U8(0x80 + pointer)
+                }
+
+                pointer += 1
             }
 
-            pointer += 1
+            return none
         }
 
-        return none
+        var encoder = CodePageEncoder(self)
+        var bytes: U8[>..] = []
+        if !encoder.encode(scalar, into: &bytes) {
+            return none
+        }
+
+        encoder.finish(into: &bytes)
+        return bytes.count == 1 ? bytes[0] : none
     }
 }
 
 /// How many code pages there are.
-const codePageCount = 28
+const codePageCount = 35
+
+/// How many of them, the first, are single-byte.
+const singleByteCodePageCount = 28
 
 /// Each code page's Windows number, in CodePage's order.
 let codePageNumbers: Int[>..] = [
     866, 28592, 28593, 28594, 28595, 28596, 28597, 28598, 38598, 28600, 28603, 28604, 28605, 28606, 20866, 21866, 10000, 874, 1250, 1251,
-    1252, 1253, 1254, 1255, 1256, 1257, 1258, 10007,
+    1252, 1253, 1254, 1255, 1256, 1257, 1258, 10007, 932, 51932, 50220, 936, 54936, 950, 949,
 ]
 
 /// The code point of the pointer (the byte less 0x80) in the code page's
@@ -217,47 +299,39 @@ fn codePageCode(_ page: Int, _ pointer: Int) -> Int {
 }
 
 extension String {
-    /// The text of bytes in a legacy code page, U+FFFD for each byte it
-    /// has no character for. .NET's `Encoding.GetEncoding(1252).GetString`.
+    /// The text of bytes in a legacy code page, U+FFFD for each byte or
+    /// sequence it has no character for, as the Encoding Standard's
+    /// decoder makes it. .NET's `Encoding.GetEncoding(1252).GetString`.
     ///
     /// ```sable
     /// assert(String.fromCodePage([0x93, 0x63, 0x61, 0x66, 0xE9, 0x94], .Windows1252) == "“café”")
     /// assert(String.fromCodePage([0xAA], .Windows1253) == "\u{FFFD}")
+    /// assert(String.fromCodePage([0xB0, 0xA1, 0xB0], .EucKr) == "가\u{FFFD}")
     /// ```
+    @inline(always)
     public static fn fromCodePage(_ bytes: U8[:], _ page: CodePage) -> String {
-        var text: U8[>..] = []
-        text.reserveCapacity(bytes.count)
-        for byte in bytes {
-            if byte < 0x80 {
-                text.append(byte)
-            } else {
-                (page.decode(byte) ?? '\u{FFFD}').encodeUtf8(into: &text)
-            }
-        }
-
-        unsafe {
-            return String.fromUtf8Unchecked(text)
-        }
+        var decoder = CodePageDecoder(page)
+        return decoder.run(bytes, end: true)
     }
 
     /// The string's bytes in a legacy code page; none when it has a
-    /// character the code page has not, as `latin1Bytes` is.
+    /// character the code page has not, as `latin1Bytes` is. In
+    /// ISO-2022-JP they end in ASCII.
     ///
     /// ```sable
     /// assert("Grüße".codePageBytes(.Iso8859_15)! == [0x47, 0x72, 0xFC, 0xDF, 0x65])
     /// assert("日本".codePageBytes(.Windows1252) == none)
+    /// assert("日本".codePageBytes(.EucJp)! == [0xC6, 0xFC, 0xCB, 0xDC])
     /// ```
+    @inline(always)
     public fn codePageBytes(_ page: CodePage) -> U8[>..]? {
+        var encoder = CodePageEncoder(page)
         var bytes: U8[>..] = []
-        bytes.reserveCapacity(self.utf8Count)
-        for scalar in self {
-            guard let byte = page.encode(scalar) else {
-                return none
-            }
-
-            bytes.append(byte)
+        if !encoder.encode(self, into: &bytes) {
+            return none
         }
 
+        encoder.finish(into: &bytes)
         return bytes
     }
 }

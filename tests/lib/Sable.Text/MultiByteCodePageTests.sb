@@ -1,0 +1,217 @@
+module MultiByteCodePageTests
+
+// The multi-byte code pages (Sable.Text's CodePage, CodePageDecoder and
+// CodePageEncoder) at the WHATWG Encoding Standard's edges: errors, the
+// encoders' exclusions, gb18030's four bytes, ISO-2022-JP's escapes, a
+// sequence split between chunks. tools/conformance/text/codepages.py checks
+// every index entry both ways.
+
+import Sable.Testing
+import Sable.Text
+
+@test(arguments: [
+    (CodePage.ShiftJis, [0x93, 0xFA, 0x96, 0x7B] as U8[>..], "日本"), (CodePage.EucJp, [0xC6, 0xFC, 0xCB, 0xDC] as U8[>..], "日本"),
+    (CodePage.Iso2022Jp, [0x1B, 0x24, 0x42, 0x46, 0x7C, 0x4B, 0x5C, 0x1B, 0x28, 0x42] as U8[>..], "日本"),
+    (CodePage.Gbk, [0xD6, 0xD0, 0xCE, 0xC4] as U8[>..], "中文"), (CodePage.Gb18030, [0xD6, 0xD0, 0xCE, 0xC4] as U8[>..], "中文"),
+    (CodePage.Big5, [0xA4, 0xA4, 0xA4, 0xE5] as U8[>..], "中文"), (CodePage.EucKr, [0xC7, 0xD1, 0xB1, 0xB9] as U8[>..], "한국"),
+    (CodePage.ShiftJis, [0x41, 0xB1, 0x5C, 0x7E] as U8[>..], "Aｱ\\~"), (CodePage.EucJp, [0x8E, 0xB1, 0x5C] as U8[>..], "ｱ\\"),
+])
+fn aMultiByteCodePageReadsAndWritesItsText(_ page: CodePage, _ bytes: U8[>..], _ text: String) {
+    assertEqual(String.fromCodePage(bytes, page), text)
+    assertEqual(text.codePageBytes(page)!, bytes, page.name)
+}
+
+@test
+fn eucJpReadsJisX0212ButDoesNotWriteIt() {
+    assertEqual(String.fromCodePage([0x8F, 0xA2, 0xAF], .EucJp), "˘")
+    expect("˘".codePageBytes(.EucJp) == none)
+    assertEqual("¥‾".codePageBytes(.EucJp)!, [0x5C, 0x7E])
+}
+
+@test(arguments: [
+    // A sequence cut short: the byte that cuts it is read again when it is ASCII.
+    (CodePage.ShiftJis, [0x81, 0x20] as U8[>..], "\u{FFFD} "), (CodePage.ShiftJis, [0x93] as U8[>..], "\u{FFFD}"),
+    (CodePage.ShiftJis, [0xA0, 0x80] as U8[>..], "\u{FFFD}\u{80}"), (CodePage.EucKr, [0x81, 0x20] as U8[>..], "\u{FFFD} "),
+    (CodePage.EucKr, [0xFF, 0x41] as U8[>..], "\u{FFFD}A"), (CodePage.Big5, [0x80, 0xA4] as U8[>..], "\u{FFFD}\u{FFFD}"),
+    (CodePage.Big5, [0xA4, 0x30] as U8[>..], "\u{FFFD}0"), (CodePage.EucJp, [0x8F, 0xA1, 0x41] as U8[>..], "\u{FFFD}A"),
+    (CodePage.EucJp, [0x8E, 0xE0] as U8[>..], "\u{FFFD}"), (CodePage.EucJp, [0x80] as U8[>..], "\u{FFFD}"),
+    (CodePage.Gb18030, [0xFF, 0x80] as U8[>..], "\u{FFFD}€"), (CodePage.Gbk, [0x81, 0x7F] as U8[>..], "\u{FFFD}\u{7F}"),
+    // Windows' end-user-defined characters in Shift_JIS; Big5's two code points.
+    (CodePage.ShiftJis, [0xF0, 0x40] as U8[>..], "\u{E000}"), (CodePage.Big5, [0x88, 0x62, 0x88, 0x64] as U8[>..], "\u{CA}\u{304}\u{CA}\u{30C}"),
+])
+fn anInvalidSequenceIsAReplacement(_ page: CodePage, _ bytes: U8[>..], _ text: String) {
+    var decoder = CodePageDecoder(page)
+    assertEqual(decoder.decode(bytes) + decoder.finish(), text)
+    expect(decoder.sawInvalid == text.contains("\u{FFFD}"))
+    expect(decoder.page == page)
+}
+
+@test(arguments: [
+    ([0x81, 0x30, 0x81, 0x30] as U8[>..], "\u{80}"), ([0x90, 0x30, 0x81, 0x30] as U8[>..], "\u{10000}"),
+    ([0xE3, 0x32, 0x9A, 0x35] as U8[>..], "\u{10FFFF}"), ([0x81, 0x35, 0xF4, 0x37] as U8[>..], "\u{E7C7}"),
+    ([0x84, 0x31, 0xA4, 0x39] as U8[>..], "\u{FFFF}"), ([0x94, 0x39, 0xFC, 0x36] as U8[>..], "😀"),
+    // Past the ranges, and four bytes cut short, the rest read again.
+    ([0x84, 0x31, 0xA5, 0x30] as U8[>..], "\u{FFFD}"), ([0xE3, 0x32, 0x9A, 0x36] as U8[>..], "\u{FFFD}"),
+    ([0x81, 0x30, 0x81, 0x41] as U8[>..], "\u{FFFD}0丄"), ([0x81, 0x30, 0x41] as U8[>..], "\u{FFFD}0A"),
+    ([0x81, 0x30, 0x81] as U8[>..], "\u{FFFD}"),
+])
+fn gb18030HasFourByteRanges(_ bytes: U8[>..], _ text: String) {
+    assertEqual(String.fromCodePage(bytes, .Gb18030), text)
+    if !text.contains("\u{FFFD}") {
+        assertEqual(text.codePageBytes(.Gb18030)!, bytes)
+    }
+}
+
+@test
+fn gbkAndGb18030WriteAsTheStandardSays() {
+    assertEqual("€".codePageBytes(.Gbk)!, [0x80])
+    assertEqual("€".codePageBytes(.Gb18030)!, [0xA2, 0xE3])
+    assertEqual("é".codePageBytes(.Gbk)!, [0xA8, 0xA6])
+    expect("😀".codePageBytes(.Gbk) == none)
+    // U+E5E5 is not written; U+E78D is as GB 18030-2005 had it.
+    expect("\u{E5E5}".codePageBytes(.Gb18030) == none)
+    assertEqual("\u{E78D}\u{E864}".codePageBytes(.Gb18030)!, [0xA6, 0xD9, 0xFE, 0xA0])
+    assertEqual(String.fromCodePage([0xA3, 0xA0], .Gb18030), "\u{3000}")
+}
+
+@test
+fn encodersLeaveOutWhatTheStandardExcludes() {
+    // Big5: not Hong Kong's below 0xA1 0x40; the last pointer of ═ and 十.
+    assertEqual("═十║".codePageBytes(.Big5)!, [0xF9, 0xF9, 0xA4, 0x51, 0xF9, 0xF8])
+    expect("\u{43F0}".codePageBytes(.Big5) == none)
+    assertEqual(String.fromCodePage([0x87, 0x40], .Big5), "\u{43F0}")
+    // Shift_JIS: IBM's 纊, not NEC's selection of it, which EUC-JP writes.
+    assertEqual("纊".codePageBytes(.ShiftJis)!, [0xFA, 0x5C])
+    assertEqual("纊".codePageBytes(.EucJp)!, [0xF9, 0xA1])
+    assertEqual("−".codePageBytes(.ShiftJis)!, [0x81, 0x7C])
+    assertEqual("−".codePageBytes(.EucJp)!, [0xA1, 0xDD])
+    expect("\u{E000}".codePageBytes(.ShiftJis) == none)
+    expect("ア".codePageBytes(.EucKr) != none && "가".codePageBytes(.EucJp) == none)
+    expect("가".codePageBytes(.Big5) == none)
+}
+
+@test(arguments: [
+    ([0x1B, 0x28, 0x4A, 0x5C, 0x7E, 0x41] as U8[>..], "¥‾A"), ([0x1B, 0x28, 0x49, 0x31] as U8[>..], "ｱ"),
+    ([0x1B, 0x24, 0x40, 0x46, 0x7C] as U8[>..], "日"), ([0x1B, 0x28, 0x42, 0x1B, 0x28, 0x42, 0x61] as U8[>..], "\u{FFFD}a"),
+    ([0x1B, 0x28, 0x41, 0x62] as U8[>..], "\u{FFFD}(Ab"), ([0x61, 0x0E, 0x62] as U8[>..], "a\u{FFFD}b"),
+    ([0x1B, 0x24, 0x42, 0x46] as U8[>..], "\u{FFFD}"), ([0x1B, 0x24, 0x42, 0x46, 0x1B, 0x28, 0x42, 0x61] as U8[>..], "\u{FFFD}a"),
+    ([0x1B] as U8[>..], "\u{FFFD}"), ([0x1B, 0x24] as U8[>..], "\u{FFFD}$"), ([0xA4] as U8[>..], "\u{FFFD}"),
+    ([0x1B, 0x28, 0x49, 0x60, 0x1B, 0x28, 0x4A, 0x0F] as U8[>..], "\u{FFFD}\u{FFFD}"),
+    ([0x1B, 0x24, 0x42, 0x0A, 0x22, 0x22] as U8[>..], "\u{FFFD}□"), ([0x1B, 0x24, 0x42, 0x22, 0x0A] as U8[>..], "\u{FFFD}"),
+])
+fn iso2022JpSwitchesByEscapes(_ bytes: U8[>..], _ text: String) {
+    assertEqual(String.fromCodePage(bytes, .Iso2022Jp), text)
+}
+
+@test
+fn iso2022JpWritesEscapesAsItNeedsThem() {
+    assertEqual("¥a日ｱ".codePageBytes(.Iso2022Jp)!, [0x1B, 0x28, 0x4A, 0x5C, 0x61, 0x1B, 0x24, 0x42, 0x46, 0x7C, 0x25, 0x22, 0x1B, 0x28, 0x42])
+    assertEqual("‾\\".codePageBytes(.Iso2022Jp)!, [0x1B, 0x28, 0x4A, 0x7E, 0x1B, 0x28, 0x42, 0x5C])
+    expect("a\u{0E}".codePageBytes(.Iso2022Jp) == none)
+    expect("日\u{1B}".codePageBytes(.Iso2022Jp) == none)
+    var encoder = CodePageEncoder(.Iso2022Jp)
+    var bytes: U8[>..] = []
+    expect(encoder.encode('日', into: &bytes))
+    // What JIS X 0208 has not goes back to ASCII first.
+    expect(!encoder.encode('😀', into: &bytes))
+    encoder.finish(into: &bytes)
+    assertEqual(bytes, [0x1B, 0x24, 0x42, 0x46, 0x7C, 0x1B, 0x28, 0x42])
+    assertEqual("".codePageBytes(.Iso2022Jp)!.count, 0)
+    expect(encoder.page == .Iso2022Jp)
+}
+
+@test
+fn aByteAloneIsACharacterOnlyWhereItStandsForOne() {
+    expect(CodePage.ShiftJis.decode(0xB1) == 'ｱ')
+    expect(CodePage.ShiftJis.decode(0x81) == none)
+    expect(CodePage.Iso2022Jp.decode(0x41) == 'A' && CodePage.Iso2022Jp.decode(0x1B) == none)
+    expect(CodePage.Iso2022Jp.encode('A') == 0x41 && CodePage.Iso2022Jp.encode('¥') == none)
+    expect(CodePage.ShiftJis.encode('¥') == 0x5C && CodePage.EucKr.encode('가') == none)
+    expect(CodePage.Gb18030.decode(0x80) == '€' && CodePage.Gbk.encode('€') == 0x80)
+}
+
+@test(arguments: [CodePage.ShiftJis, CodePage.EucJp, CodePage.Iso2022Jp, CodePage.Gbk, CodePage.Gb18030, CodePage.Big5, CodePage.EucKr])
+fn aDecoderKeepsASequenceSplitBetweenChunks(_ page: CodePage) {
+    let text = match page {
+        case .Big5      => "中文 and 繁體字"
+        case .EucKr     => "한국어 and 漢字"
+        case .Gb18030   => "中文 and 😀 ¥"
+        case .Gbk       => "中文 and €"
+        case .Iso2022Jp => "日本語 and ¥‾"
+        case _          => "日本語 and ｶﾅ"
+    }
+
+    let bytes = text.codePageBytes(page)!
+    var decoder = CodePageDecoder(page)
+    var read = ""
+    for byte in bytes {
+        read = read + decoder.decode([byte])
+    }
+
+    assertEqual(read + decoder.finish(), text, page.name)
+    expect(!decoder.sawInvalid)
+}
+
+@test
+fn aDecoderFinishesWhatIsLeftAndStartsAgain() {
+    var decoder = CodePageDecoder(.Iso2022Jp)
+    assertEqual(decoder.decode([0x1B, 0x24, 0x42, 0x46]), "")
+    assertEqual(decoder.finish(), "\u{FFFD}")
+    // Back in ASCII: "a" wants no escape.
+    assertEqual(decoder.decode([0x61]) + decoder.finish(), "a")
+    expect(decoder.sawInvalid)
+}
+
+@test(arguments: [CodePage.ShiftJis, CodePage.EucJp, CodePage.Iso2022Jp, CodePage.Gbk, CodePage.Gb18030, CodePage.Big5, CodePage.EucKr, CodePage.Windows1251])
+fn aTextIsWrittenAsItsScalarsAreAndReadBackInPieces(_ page: CodePage) {
+    // Runs of ASCII longer than eight bytes and shorter, and scalars of
+    // two, three and four bytes of UTF-8, some the page has not.
+    let text = "plain ASCII words, then ¥é α Привет 日本語 中文 한국 ｶﾅ 😀 € — and ASCII again: 0123456789. ".repeated(5)
+    var whole = CodePageEncoder(page)
+    var bytes: U8[>..] = []
+    expect(whole.encode(text, into: &bytes, replacement: 0x3F))
+    whole.finish(into: &bytes)
+
+    var alone = CodePageEncoder(page)
+    var expected: U8[>..] = []
+    for scalar in text {
+        if !alone.encode(scalar, into: &expected) {
+            expect(alone.encode('?', into: &expected))
+        }
+    }
+
+    alone.finish(into: &expected)
+    assertEqual(bytes, expected, page.name)
+
+    // Read back whole, and in pieces of three and of seven bytes, which cut
+    // sequences: the same text.
+    let read = String.fromCodePage(bytes, page)
+    for size in [3, 7] {
+        var decoder = CodePageDecoder(page)
+        var pieces = ""
+        var at = 0
+        while at < bytes.count {
+            let end = at + size < bytes.count ? at + size : bytes.count
+            pieces = pieces + decoder.decode(bytes[at..<end])
+            at = end
+        }
+
+        assertEqual(pieces + decoder.finish(), read, "\(page.name) in pieces of \(size)")
+    }
+}
+
+@test
+fn aTextStopsAtWhatTheCodePageHasNotOrHasItsReplacement() {
+    var encoder = CodePageEncoder(.ShiftJis)
+    var bytes: U8[>..] = []
+    expect(!encoder.encode("日本😀語", into: &bytes))
+    // What came before it is written.
+    assertEqual(bytes, [0x93, 0xFA, 0x96, 0x7B])
+
+    var iso = CodePageEncoder(.Iso2022Jp)
+    bytes = []
+    expect(iso.encode("a😀日", into: &bytes, replacement: 0x3F))
+    iso.finish(into: &bytes)
+    assertEqual(bytes, [0x61, 0x3F, 0x1B, 0x24, 0x42, 0x46, 0x7C, 0x1B, 0x28, 0x42])
+    expect("".codePageBytes(.Big5)! == [] && String.fromCodePage([], .Big5) == "")
+}

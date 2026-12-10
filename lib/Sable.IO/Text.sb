@@ -3,15 +3,40 @@ module Sable.IO
 import Sable.Text
 
 /// How text is written as bytes: what a TextReader decodes and an
-/// EncodingWriter encodes. Ill-formed input is read as U+FFFD; a scalar Latin-1
-/// cannot write is written as '?'.
-public enum TextEncoding {
+/// EncodingWriter encodes. Ill-formed input is read as U+FFFD; a scalar
+/// Latin-1 or a code page cannot write is written as '?'.
+///
+/// ```sable
+/// var reader = TextReader(MemoryStream([0xA4, 0xA4, 0xA4, 0xE5]), encoding: .codePage(.Big5))
+/// assert(try! reader.readToEnd() == "中文")
+/// ```
+@derive(Equatable)
+public union TextEncoding {
     Utf8
     Utf16LittleEndian
     Utf16BigEndian
     Utf32LittleEndian
     Utf32BigEndian
     Latin1
+
+    /// A legacy code page of Sable.Text's: windows-1252, Shift_JIS, GBK.
+    /// `codePage(_:)` makes one.
+    CodePage(CodePageEncoding)
+
+    /// The encoding of a legacy code page. A program has a code page's
+    /// tables only where it calls this, not wherever it reads text, and,
+    /// optimised, only those of the code pages it names here.
+    ///
+    /// ```sable
+    /// let encoding = TextEncoding.codePage(.ShiftJis)
+    /// assert(encoding == .codePage(.ShiftJis) && encoding != .codePage(.EucJp))
+    /// ```
+    @inline(always)
+    public static fn codePage(_ page: CodePage) -> TextEncoding {
+        let decoder = CodePageDecoder(page)
+        let encoder = CodePageEncoder(page)
+        return .CodePage(CodePageEncoding(page: page, decodeRunner: decoder.runner, scalarRunner: encoder.scalarRunner, textRunner: encoder.textRunner))
+    }
 
     /// The encoding the byte order mark the bytes start with names, and
     /// how long the mark is; none when they start with none. .NET's
@@ -73,6 +98,9 @@ public struct TextReader<Inner: Reader> {
     var utf8: Utf8Decoder
     var utf16: Utf16Decoder
 
+    // A code page's decoder, once the first chunk in one is read.
+    var codePage: CodePageDecoder?
+
     // Whether the first bytes are still to be looked at for a byte order mark.
     var detecting: Bool
 
@@ -91,6 +119,7 @@ public struct TextReader<Inner: Reader> {
         self.encoding = encoding
         self.utf8 = Utf8Decoder()
         self.utf16 = Utf16Decoder()
+        self.codePage = none
         self.detecting = detectingByteOrderMark
         self.leftover = []
         self.pending = ""
@@ -144,12 +173,13 @@ public struct TextReader<Inner: Reader> {
 
     mutating fn decode(_ bytes: U8[:]) -> String {
         return match encoding {
-            case .Utf8              => utf8.decode(bytes)
-            case .Latin1            => String.fromLatin1(bytes)
-            case .Utf16LittleEndian => utf16.decode(units(bytes, littleEndian: true))
-            case .Utf16BigEndian    => utf16.decode(units(bytes, littleEndian: false))
-            case .Utf32LittleEndian => scalars(bytes, littleEndian: true)
-            case .Utf32BigEndian    => scalars(bytes, littleEndian: false)
+            case .Utf8                 => utf8.decode(bytes)
+            case .Latin1               => String.fromLatin1(bytes)
+            case .Utf16LittleEndian    => utf16.decode(units(bytes, littleEndian: true))
+            case .Utf16BigEndian       => utf16.decode(units(bytes, littleEndian: false))
+            case .Utf32LittleEndian    => scalars(bytes, littleEndian: true)
+            case .Utf32BigEndian       => scalars(bytes, littleEndian: false)
+            case .CodePage(let legacy) => inCodePage(bytes, legacy, end: false)
         }
     }
 
@@ -158,12 +188,21 @@ public struct TextReader<Inner: Reader> {
         let part = leftover.isEmpty ? "" : "\u{FFFD}"
         leftover = []
         return match encoding {
-            case .Utf8              => utf8.finish()
-            case .Latin1            => ""
-            case .Utf16LittleEndian => utf16.finish() + part
-            case .Utf16BigEndian    => utf16.finish() + part
-            case _                  => part
+            case .Utf8                 => utf8.finish()
+            case .Latin1               => ""
+            case .Utf16LittleEndian    => utf16.finish() + part
+            case .Utf16BigEndian       => utf16.finish() + part
+            case .CodePage(let legacy) => inCodePage([], legacy, end: true)
+            case _                     => part
         }
+    }
+
+    // The bytes in the code page, and the end of them if `end`.
+    mutating fn inCodePage(_ bytes: U8[:], _ legacy: CodePageEncoding, end: Bool) -> String {
+        var decoder = codePage ?? CodePageDecoder(legacy.page, runner: legacy.decodeRunner)
+        let text = end ? decoder.finish() : decoder.decode(bytes)
+        codePage = decoder
+        return text
     }
 
     /// The leftover bytes and these, but for the last that are not a whole
@@ -263,20 +302,32 @@ public struct TextReader<Inner: Reader> {
 }
 
 /// Text written to a writer of bytes in an encoding: .NET's `StreamWriter`.
+/// In ISO-2022-JP, whose escapes switch between ASCII and Japanese, a line
+/// feed is written in ASCII and `flush` returns to it.
 ///
 /// ```sable
 /// var text = EncodingWriter(MemoryStream(), encoding: .Utf16BigEndian)
 /// try! text.write("hi")
 /// assert(text.inner.bytes == [0x00, 0x68, 0x00, 0x69])
+/// var japanese = EncodingWriter(MemoryStream(), encoding: .codePage(.ShiftJis))
+/// try! japanese.write("ｶﾅ")
+/// assert(japanese.inner.bytes == [0xB6, 0xC5])
 /// ```
 public struct EncodingWriter<Inner: Writer> {
     /// The writer it writes to.
     public var inner: Inner
     let encoding: TextEncoding
 
+    // A code page's encoder, which keeps ISO-2022-JP's state between writes.
+    var codePage: CodePageEncoder?
+
     public init(_ inner: Inner, encoding: TextEncoding = .Utf8) {
         self.inner = inner
         self.encoding = encoding
+        self.codePage = none
+        if case .CodePage(let legacy) = encoding {
+            self.codePage = CodePageEncoder(legacy.page, scalarRunner: legacy.scalarRunner, textRunner: legacy.textRunner)
+        }
     }
 
     /// The text, encoded and written.
@@ -288,6 +339,7 @@ public struct EncodingWriter<Inner: Writer> {
             case .Utf16BigEndian    => EncodingWriter.utf16(text, littleEndian: false)
             case .Utf32LittleEndian => EncodingWriter.utf32(text, littleEndian: true)
             case .Utf32BigEndian    => EncodingWriter.utf32(text, littleEndian: false)
+            case .CodePage(_)       => encoded(text)
         }
 
         try inner.write(bytes)
@@ -299,8 +351,28 @@ public struct EncodingWriter<Inner: Writer> {
         try write("\n")
     }
 
+    /// What is written so far flushed, an ISO-2022-JP writer back in ASCII
+    /// first.
     public mutating fn flush() throws(IoError) {
+        if var encoder = codePage {
+            var bytes: U8[>..] = []
+            encoder.finish(into: &bytes)
+            codePage = encoder
+            if !bytes.isEmpty {
+                try inner.write(bytes)
+            }
+        }
+
         try inner.flush()
+    }
+
+    // The text in the code page, '?' for each scalar it has not.
+    mutating fn encoded(_ text: String) -> U8[>..] {
+        var encoder = codePage!
+        var bytes: U8[>..] = []
+        _ = encoder.encode(text, into: &bytes, replacement: 0x3F)
+        codePage = encoder
+        return bytes
     }
 
     static fn latin1(_ text: String) -> U8[>..] {
@@ -343,5 +415,28 @@ public struct EncodingWriter<Inner: Writer> {
         }
 
         return bytes
+    }
+}
+
+/// A legacy code page as a TextEncoding has it (`TextEncoding.codePage`):
+/// the code page, and the loops its decoder and encoder run, which only a
+/// call of `codePage` brings into a program.
+///
+/// ```sable
+/// if case .CodePage(let legacy) = TextEncoding.codePage(.Big5) {
+///     assert(legacy.page == .Big5)
+/// }
+/// ```
+public struct CodePageEncoding: Equatable {
+    /// The code page.
+    public let page: CodePage
+
+    // What a TextReader's decoder, and an EncodingWriter's encoder, run.
+    let decodeRunner: (inout CodePageDecoder, U8[:], Bool) -> String
+    let scalarRunner: (inout CodePageEncoder, Int, inout U8[>..]) -> Bool
+    let textRunner: (inout CodePageEncoder, String, inout U8[>..], Int) -> Bool
+
+    public operator == (lhs: CodePageEncoding, rhs: CodePageEncoding) -> Bool {
+        return lhs.page == rhs.page
     }
 }

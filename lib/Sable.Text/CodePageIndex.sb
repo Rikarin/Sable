@@ -1,0 +1,472 @@
+module Sable.Text
+
+// The code pages' indexes (CodePageTables.sb, which
+// tools/conformance/text/codepages.py writes and says the layout of), each
+// made into arrays the first time a decoder or an encoder wants it, and
+// kept for the rest of the run: the code point of each pointer, and the
+// UTF-8 of each pair of bytes, for a decoder; the bytes of each code point
+// below U+10000 by an encoder's rules, and Big5's entries of those past it,
+// for an encoder. Each index, inverse and table of pairs has a function of
+// its own, which names its table alone, so that a program has the tables of
+// the code pages it uses and no other.
+
+/// The indexes, by their place in codePageCodeSlots.
+const jis0208Index = 0
+const jis0212Index = 1
+const gb18030Index = 2
+const big5Index = 3
+const eucKrIndex = 4
+
+/// Each index's code point of each pointer, 0 for none: made the first
+/// time it is wanted.
+static let codePageCodeSlots: OnceSlots<U32[>..]> = OnceSlots<U32[>..]>(count: 5)
+
+/// JIS X 0208's code point of each pointer, with Windows' extensions.
+fn jis0208Codes() -> U32[>..] {
+    return codePageCodeSlots.getOrInit(jis0208Index) {
+        return expandCodePageIndex(codePageJis0208, codePageJis0208Count)
+    }
+}
+
+/// JIS X 0212's code point of each pointer, which EUC-JP reads.
+fn jis0212Codes() -> U32[>..] {
+    return codePageCodeSlots.getOrInit(jis0212Index) {
+        return expandCodePageIndex(codePageJis0212, codePageJis0212Count)
+    }
+}
+
+/// gb18030's code point of each two-byte pointer.
+fn gb18030Codes() -> U32[>..] {
+    return codePageCodeSlots.getOrInit(gb18030Index) {
+        return expandCodePageIndex(codePageGb18030, codePageGb18030Count)
+    }
+}
+
+/// Big5's code point of each pointer, Hong Kong's set's with them.
+fn big5Codes() -> U32[>..] {
+    return codePageCodeSlots.getOrInit(big5Index) {
+        return expandCodePageIndex(codePageBig5, codePageBig5Count)
+    }
+}
+
+/// EUC-KR's code point of each pointer.
+fn eucKrCodes() -> U32[>..] {
+    return codePageCodeSlots.getOrInit(eucKrIndex) {
+        return expandCodePageIndex(codePageEucKr, codePageEucKrCount)
+    }
+}
+
+/// Big5's entries of code points past U+FFFF (no other index has any), as
+/// `code point << 16 | pointer`, in order, so those of a code point are
+/// together, its first pointer first: made the first time wanted.
+static let big5EntrySlot: OnceSlots<Int[>..]> = OnceSlots<Int[>..]>(count: 1)
+
+/// Big5's entries of code points past U+FFFF, `code point << 16 |
+/// pointer`, in order.
+fn big5Entries() -> Int[>..] {
+    return big5EntrySlot.getOrInit(0) {
+        let codes = big5Codes()
+        var entries: Int[>..] = []
+        var pointer = 0
+        while pointer < codes.count {
+            if codes[pointer] > 0xFFFF {
+                entries.append(Int(codes[pointer]) << 16 | pointer)
+            }
+
+            pointer += 1
+        }
+
+        sortCodePageEntries(&entries)
+        return entries
+    }
+}
+
+/// The inverses, by their place in codePageInverseSlots: an encoder's
+/// bytes of each code point below U+10000, by the pointer its rules pick.
+/// EUC-JP's (and ISO-2022-JP's, each byte less 0x80) is jis0208's first;
+/// Shift_JIS's the first not of NEC's selection of IBM's extensions, 8272 to
+/// 8835, which IBM's own come after; Big5's the first not of Hong Kong's,
+/// below 0xA1 0x40, but the last of six (big5TakesLast).
+const eucJpInverseSlot = 0
+const shiftJisInverseSlot = 1
+const gb18030InverseSlot = 2
+const big5InverseSlot = 3
+const eucKrInverseSlot = 4
+
+/// Big5's first pointer that is not Hong Kong's: 0xA1 0x40's.
+const big5FirstPointer = (0xA1 - 0x81) * 157
+
+/// Each inverse, the two bytes of each code point below U+10000, the first
+/// the high one, or the one byte below 0x100, 0 for none: made the first
+/// time an encoder wants it, and kept, as encoding then reads the bytes from
+/// it with nothing worked out. Each has its encoder's own cases too: those
+/// Shift_JIS and EUC-JP write before they look in the index (0x80, U+00A5,
+/// U+203E, the half-width katakana, U+2212 as U+FF0D), gb18030's of its own
+/// table, and none for U+E5E5.
+static let codePageInverseSlots: OnceSlots<U16[>..]> = OnceSlots<U16[>..]>(count: 5)
+
+/// EUC-JP's bytes of each code point, which ISO-2022-JP's are less 0x80.
+fn eucJpInverse() -> U16[>..] {
+    return codePageInverseSlots.getOrInit(eucJpInverseSlot) {
+        return invertCodePageIndex(jis0208Codes(), eucJpKind, skipBelow: 0, skipFrom: 0, skipTo: -1)
+    }
+}
+
+/// Shift_JIS's bytes of each code point.
+fn shiftJisInverse() -> U16[>..] {
+    return codePageInverseSlots.getOrInit(shiftJisInverseSlot) {
+        return invertCodePageIndex(jis0208Codes(), shiftJisKind, skipBelow: 0, skipFrom: 8272, skipTo: 8835)
+    }
+}
+
+/// gb18030's and GBK's two bytes of each code point that has two.
+fn gb18030Inverse() -> U16[>..] {
+    return codePageInverseSlots.getOrInit(gb18030InverseSlot) {
+        return invertCodePageIndex(gb18030Codes(), gb18030Kind, skipBelow: 0, skipFrom: 0, skipTo: -1)
+    }
+}
+
+/// Big5's bytes of each code point.
+fn big5Inverse() -> U16[>..] {
+    return codePageInverseSlots.getOrInit(big5InverseSlot) {
+        return invertCodePageIndex(big5Codes(), big5Kind, skipBelow: big5FirstPointer, skipFrom: 0, skipTo: -1)
+    }
+}
+
+/// EUC-KR's bytes of each code point.
+fn eucKrInverse() -> U16[>..] {
+    return codePageInverseSlots.getOrInit(eucKrInverseSlot) {
+        return invertCodePageIndex(eucKrCodes(), eucKrKind, skipBelow: 0, skipFrom: 0, skipTo: -1)
+    }
+}
+
+/// The kind's bytes of each code point below U+10000 in the index, 0 for
+/// none: those of its first pointer, leaving out the pointers below one and
+/// those of a range; Big5's of the last of the six it takes so.
+fn invertCodePageIndex(_ codes: U32[>..], _ kind: Int, skipBelow: Int, skipFrom: Int, skipTo: Int) -> U16[>..] {
+    var inverse = U16[>..](repeating: 0, count: 0x10000)
+    var pointer = skipBelow
+    while pointer < codes.count {
+        let code = Int(codes[pointer])
+        if code != 0 && code <= 0xFFFF && (pointer < skipFrom || pointer > skipTo) && (inverse[code] == 0 || (kind == big5Kind && big5TakesLast(code))) {
+            inverse[code] = U16(pointerBytes(pointer, kind))
+        }
+
+        pointer += 1
+    }
+
+    if kind == shiftJisKind || kind == eucJpKind {
+        inverse[0xA5] = 0x5C
+        inverse[0x203E] = 0x7E
+        inverse[0x2212] = inverse[0xFF0D]
+        var code = 0xFF61
+        while code <= 0xFF9F {
+            inverse[code] = U16((kind == eucJpKind ? 0x8E00 : 0) | code - 0xFF61 + 0xA1)
+            code += 1
+        }
+
+        if kind == shiftJisKind {
+            inverse[0x80] = 0x80
+        }
+    } else if kind == gb18030Kind {
+        // 0xA3 0xA0 reads as U+3000, which it is written as.
+        inverse[0xE5E5] = 0
+        var code = 0xE78D
+        while code <= 0xE864 {
+            let found = gb18030PrivateUse(code)
+            if found != 0 {
+                inverse[code] = U16(found)
+            }
+
+            code += 1
+        }
+    }
+
+    return inverse
+}
+
+/// The two bytes of the kind's pointer, the first the high one.
+fn pointerBytes(_ pointer: Int, _ kind: Int) -> Int {
+    if kind == shiftJisKind {
+        let leading = pointer / 188
+        let trailing = pointer % 188
+        return (leading + (leading < 0x1F ? 0x81 : 0xC1)) << 8 | trailing + (trailing < 0x3F ? 0x40 : 0x41)
+    } else if kind == gb18030Kind {
+        let trailing = pointer % 190
+        return (pointer / 190 + 0x81) << 8 | trailing + (trailing < 0x3F ? 0x40 : 0x41)
+    } else if kind == big5Kind {
+        let trailing = pointer % 157
+        return (pointer / 157 + 0x81) << 8 | trailing + (trailing < 0x3F ? 0x40 : 0x62)
+    } else if kind == eucKrKind {
+        return (pointer / 190 + 0x81) << 8 | pointer % 190 + 0x41
+    }
+
+    return (pointer / 94 + 0xA1) << 8 | pointer % 94 + 0xA1
+}
+
+/// Each kind's text of each pair of bytes from 0x80 0x00 to 0xFF 0xFF, by
+/// kind: what its decoder reads a pair of bytes as when no sequence is
+/// begun, at `(first - 0x80) << 8 | second`, as the UTF-8 of its code point,
+/// the first byte the lowest, and how many bytes that is in the highest
+/// eight bits; 0 where the pair is not a whole sequence with one code point
+/// below U+10000, which the decoder's handler then reads. Made the first
+/// time wanted, and kept.
+static let codePagePairSlots: OnceSlots<U32[>..]> = OnceSlots<U32[>..]>(count: 7)
+
+/// Shift_JIS's text of each pair of bytes.
+fn shiftJisPairs() -> U32[>..] {
+    return codePagePairSlots.getOrInit(shiftJisKind) {
+        return codePagePairs(jis0208Codes(), shiftJisKind)
+    }
+}
+
+/// EUC-JP's text of each pair of bytes of JIS X 0208.
+fn eucJpPairs() -> U32[>..] {
+    return codePagePairSlots.getOrInit(eucJpKind) {
+        return codePagePairs(jis0208Codes(), eucJpKind)
+    }
+}
+
+/// gb18030's and GBK's text of each pair of bytes.
+fn gb18030Pairs() -> U32[>..] {
+    return codePagePairSlots.getOrInit(gb18030Kind) {
+        return codePagePairs(gb18030Codes(), gb18030Kind)
+    }
+}
+
+/// Big5's text of each pair of bytes.
+fn big5Pairs() -> U32[>..] {
+    return codePagePairSlots.getOrInit(big5Kind) {
+        return codePagePairs(big5Codes(), big5Kind)
+    }
+}
+
+/// EUC-KR's text of each pair of bytes.
+fn eucKrPairs() -> U32[>..] {
+    return codePagePairSlots.getOrInit(eucKrKind) {
+        return codePagePairs(eucKrCodes(), eucKrKind)
+    }
+}
+
+/// The kind's text of each pair of bytes, from its index.
+fn codePagePairs(_ codes: U32[>..], _ kind: Int) -> U32[>..] {
+    var pairs = U32[>..](repeating: 0, count: 0x8000)
+    var leading = 0x81
+    while leading <= 0xFE {
+        var trailing = 0
+        while trailing <= 0xFF {
+            let code = pairCodePoint(leading, trailing, kind, codes)
+            var utf8 = 0
+            if code == 0 || code > 0xFFFF {
+                utf8 = 0
+            } else if code < 0x80 {
+                utf8 = 1 << 24 | code
+            } else if code < 0x800 {
+                utf8 = 2 << 24 | (0x80 | code & 0x3F) << 8 | 0xC0 | code >> 6
+            } else {
+                utf8 = 3 << 24 | (0x80 | code & 0x3F) << 16 | (0x80 | code >> 6 & 0x3F) << 8 | 0xE0 | code >> 12
+            }
+
+            pairs[(leading - 0x80) << 8 | trailing] = U32(utf8)
+
+            trailing += 1
+        }
+
+        leading += 1
+    }
+
+    return pairs
+}
+
+/// The code point of the two bytes as a whole sequence of the kind's, by
+/// its index, or 0 where they are not one with a code point: the Standard's
+/// handlers, for a leading byte and the byte after it.
+fn pairCodePoint(_ leading: Int, _ trailing: Int, _ kind: Int, _ codes: U32[>..]) -> Int {
+    var pointer = -1
+    if kind == shiftJisKind {
+        if ((leading >= 0x81 && leading <= 0x9F) || (leading >= 0xE0 && leading <= 0xFC)) && ((trailing >= 0x40 && trailing <= 0x7E) || (trailing >= 0x80 && trailing <= 0xFC)) {
+            pointer = (leading - (leading < 0xA0 ? 0x81 : 0xC1)) * 188 + trailing - (trailing < 0x7F ? 0x40 : 0x41)
+            if pointer >= 8836 && pointer <= 10715 {
+                return 0xE000 - 8836 + pointer
+            }
+        }
+    } else if kind == gb18030Kind {
+        if leading >= 0x81 && leading <= 0xFE && ((trailing >= 0x40 && trailing <= 0x7E) || (trailing >= 0x80 && trailing <= 0xFE)) {
+            pointer = (leading - 0x81) * 190 + trailing - (trailing < 0x7F ? 0x40 : 0x41)
+        }
+    } else if kind == big5Kind {
+        if leading >= 0x81 && leading <= 0xFE && ((trailing >= 0x40 && trailing <= 0x7E) || (trailing >= 0xA1 && trailing <= 0xFE)) {
+            pointer = (leading - 0x81) * 157 + trailing - (trailing < 0x7F ? 0x40 : 0x62)
+            if pointer == 1133 || pointer == 1135 || pointer == 1164 || pointer == 1166 {
+                // Two code points each, which the handler writes.
+                return 0
+            }
+        }
+    } else if kind == eucJpKind {
+        if leading >= 0xA1 && leading <= 0xFE && trailing >= 0xA1 && trailing <= 0xFE {
+            pointer = (leading - 0xA1) * 94 + trailing - 0xA1
+        }
+    } else if kind == eucKrKind {
+        if leading >= 0x81 && leading <= 0xFE && trailing >= 0x41 && trailing <= 0xFE {
+            pointer = (leading - 0x81) * 190 + trailing - 0x41
+        }
+    }
+
+    return pointer >= 0 && pointer < codes.count ? Int(codes[pointer]) : 0
+}
+
+/// Whether Big5 writes the code point by its last pointer: three box
+/// drawings and two numerals Hong Kong's set has again.
+fn big5TakesLast(_ code: Int) -> Bool {
+    return code == 0x2550 || code == 0x255E || code == 0x2561 || code == 0x256A || code == 0x5341 || code == 0x5345
+}
+
+/// A table's numbers read into the code point of each of its pointers.
+fn expandCodePageIndex(_ table: String, _ count: Int) -> U32[>..] {
+    var codes = U32[>..](repeating: 0, count: count)
+    let bytes = table.utf8
+    let length = table.utf8Count
+    var at = 0
+    var value = 0
+    var pointer = 0
+    var previous = -1
+    while at < length {
+        let digit = Int(bytes[at]) - 0x30
+        at += 1
+        if digit < 0 {
+            // A line feed between lines.
+            continue
+        }
+
+        if digit >= 16 {
+            value = value << 4 | (digit - 16)
+            continue
+        }
+
+        value = value << 4 | digit
+        if (value & 1) == 1 {
+            pointer += value >> 1
+        } else {
+            let zigzag = value >> 1
+            previous += 1 + ((zigzag & 1) == 0 ? zigzag >> 1 : -((zigzag + 1) >> 1))
+            codes[pointer] = U32(previous)
+            pointer += 1
+        }
+
+        value = 0
+    }
+
+    return codes
+}
+
+/// A single-byte code page's byte of each code point it has past ASCII,
+/// in a table of 256 slots by singleByteSlot, each `code point << 8 |
+/// byte - 0x80`, 0 for none, a code point in the slot after the one it
+/// would have where that one is taken: made for each encoder that wants
+/// it, as it is small, and quick to make.
+fn singleByteSlots(_ page: Int) -> U32[>..] {
+    var slots = U32[>..](repeating: 0, count: 256)
+    var pointer = 0
+    while pointer < 128 {
+        let code = codePageCode(page, pointer)
+        if code != 0 {
+            var slot = singleByteSlot(code)
+            while slots[slot] != 0 && Int(slots[slot]) >> 8 != code {
+                slot = (slot + 1) & 0xFF
+            }
+
+            if slots[slot] == 0 {
+                slots[slot] = U32(code << 8 | pointer)
+            }
+        }
+
+        pointer += 1
+    }
+
+    return slots
+}
+
+/// The slot a code point starts at in singleByteSlots.
+@inline(always)
+fn singleByteSlot(_ code: Int) -> Int {
+    return (code * 0x9E37_79B1) >> 24 & 0xFF
+}
+
+/// A number of the gb18030 ranges' records: the pointer (0) or the code
+/// point (1) of the record.
+fn gb18030Range(_ record: Int, _ field: Int) -> Int {
+    let at = record * 8 + record / 16 + field * 4
+    let digits = codePageGb18030Ranges.utf8Window(at) &- 0x3030_3030
+    return Int(digits & 0x1F) << 15 | Int(digits >> 8 & 0x1F) << 10 | Int(digits >> 16 & 0x1F) << 5 | Int(digits >> 24 & 0x1F)
+}
+
+/// How many records the gb18030 ranges have.
+fn gb18030RangeCount() -> Int {
+    let length = codePageGb18030Ranges.utf8Count
+    return (length + 1) * 16 / 129
+}
+
+/// The index gb18030 ranges code point of the pointer, or -1 for none.
+fn gb18030RangesCode(_ pointer: Int) -> Int {
+    if (pointer > 39419 && pointer < 189000) || pointer > 1237575 {
+        return -1
+    }
+
+    if pointer == 7457 {
+        return 0xE7C7
+    }
+
+    let record = lastGb18030Range(pointer, 0)
+    return gb18030Range(record, 1) + pointer - gb18030Range(record, 0)
+}
+
+/// The index gb18030 ranges pointer of the code point.
+fn gb18030RangesPointer(_ code: Int) -> Int {
+    if code == 0xE7C7 {
+        return 7457
+    }
+
+    let record = lastGb18030Range(code, 1)
+    return gb18030Range(record, 0) + code - gb18030Range(record, 1)
+}
+
+/// The last record whose field is at or below the value.
+fn lastGb18030Range(_ value: Int, _ field: Int) -> Int {
+    var low = 0
+    var high = gb18030RangeCount()
+    while high - low > 1 {
+        let middle = (low + high) >> 1
+        if gb18030Range(middle, field) <= value {
+            low = middle
+        } else {
+            high = middle
+        }
+    }
+
+    return low
+}
+
+/// The fullwidth katakana of a halfwidth one, U+FF61 to U+FF9F, as the
+/// ISO-2022-JP encoder writes it.
+fn fullwidthKatakana(_ code: Int) -> Int {
+    let digits = codePageIso2022JpKatakana.utf8Window((code - 0xFF61) * 4) &- 0x3030_3030
+    return Int(digits & 0x1F) << 15 | Int(digits >> 8 & 0x1F) << 10 | Int(digits >> 16 & 0x1F) << 5 | Int(digits >> 24 & 0x1F)
+}
+
+/// The entries in order, by insertion: they are made once, and few (Big5's
+/// are under two thousand), and the library's sort would add more to a
+/// program than the table it orders.
+fn sortCodePageEntries(_ entries: inout Int[>..]) {
+    var i = 1
+    while i < entries.count {
+        let entry = entries[i]
+        var j = i
+        while j > 0 && entries[j - 1] > entry {
+            entries[j] = entries[j - 1]
+            j -= 1
+        }
+
+        entries[j] = entry
+        i += 1
+    }
+}

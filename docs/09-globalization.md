@@ -135,6 +135,20 @@ as a space, which the tests allow for. The UCA's own conformance files
   under an accent); every other language cases as String's own
   `uppercased()`, `lowercased()` and `titlecased()` (Sable.Text: Unicode's
   toTitlecase over UAX #29 words) do.
+- **Legacy code pages**: Sable.Text's `CodePage` is every legacy encoding
+  of the WHATWG Encoding Standard, as browsers and .NET's
+  `CodePagesEncodingProvider` read them: the 28 single-byte ones, and
+  Shift_JIS, EUC-JP, ISO-2022-JP, GBK, gb18030, Big5 and EUC-KR, decoded
+  and encoded by the Standard's algorithms (U+FFFD for an error, its
+  encoders' exclusions, gb18030's four-byte ranges, ISO-2022-JP's escapes).
+  `String.fromCodePage` and `codePageBytes` read and write a whole text,
+  `CodePageDecoder` and `CodePageEncoder` a piece at a time, and Sable.IO's
+  `TextReader` and `EncodingWriter` a stream, with
+  `TextEncoding.codePage(_:)`. The multi-byte indexes, some 73,000 code
+  points, are 144 KB of generated tables (CodePageTables.sb), made into
+  arrays the first time a code page wants them; a program has them only if
+  it calls one of those. tools/conformance/text/codepages.py round-trips
+  every index entry.
 
 ## 9.4 What there is not
 
@@ -161,13 +175,6 @@ as a space, which the tests allow for. The UCA's own conformance files
 - Han order: ideographs sort in UTS #10's implicit order, not by radical, and
   there is no pinyin, stroke, JIS or Hanja tailoring, each a table larger
   than all the rest.
-- Legacy multi-byte encodings (Shift_JIS, EUC-JP, ISO-2022-JP, GBK and
-  gb18030, Big5, EUC-KR): Sable.Text's `CodePage` has the WHATWG Encoding
-  Standard's single-byte ones only; the multi-byte indexes, some 80,000
-  code points, are not yet generated (#601). `TextReader` and
-  `EncodingWriter` (Sable.IO) take a `TextEncoding`, which has no code
-  pages: a code page is read with `String.fromCodePage` and written with
-  `codePageBytes`.
 - A collator's kana and width switches (.NET's `IgnoreKanaType` and
   `IgnoreWidth`): hiragana and katakana, and full and half widths, differ
   at the tertiary strength and are the same at the secondary, as the UCA

@@ -278,6 +278,60 @@ fn anEmptyStreamHasNoText() throws {
     assertEqual(try empty.read(), "")
 }
 
+@test(arguments: [
+    TextEncoding.codePage(.ShiftJis), TextEncoding.codePage(.EucJp), TextEncoding.codePage(.Iso2022Jp), TextEncoding.codePage(.Gb18030),
+    TextEncoding.codePage(.Big5), TextEncoding.codePage(.EucKr),
+])
+fn textRoundTripsThroughACodePage(_ encoding: TextEncoding) throws {
+    var writer = EncodingWriter(MemoryStream(), encoding: encoding)
+    try writer.write("日本, мир\r\n")
+    try writer.writeLine("second line")
+    try writer.write("third 中")
+    try writer.flush()
+    // A byte or a few a read: every sequence is split somewhere.
+    var whole = TextReader(trickle(writer.inner.bytes, [1]), encoding: encoding)
+    assertEqual(try whole.readToEnd(), "日本, мир\r\nsecond line\nthird 中")
+    expect(whole.encoding == encoding)
+    var lines = TextReader(trickle(writer.inner.bytes, [1, 4, 2]), encoding: encoding)
+    assertEqual(try lines.readLine(), "日本, мир")
+    assertEqual(try lines.readLine(), "second line")
+    assertEqual(try lines.readLine(), "third 中")
+    expect(try lines.readLine() == none)
+}
+
+@test
+fn aCodePageHasAQuestionMarkForWhatItHasNot() throws {
+    var western = EncodingWriter(MemoryStream(), encoding: .codePage(.Windows1252))
+    try western.write("café 日")
+    assertEqual(western.inner.bytes, [99, 97, 102, 0xE9, 32, 63])
+    var japanese = EncodingWriter(MemoryStream(), encoding: .codePage(.Iso2022Jp))
+    try japanese.write("日😀日")
+    assertEqual(japanese.inner.bytes, [0x1B, 0x24, 0x42, 0x46, 0x7C, 0x1B, 0x28, 0x42, 0x3F, 0x1B, 0x24, 0x42, 0x46, 0x7C])
+    // Flushed, it is back in ASCII.
+    try japanese.flush()
+    try japanese.flush()
+    assertEqual(japanese.inner.bytes.count, 17)
+    var back = TextReader(MemoryStream(japanese.inner.bytes), encoding: .codePage(.Iso2022Jp))
+    assertEqual(try back.readToEnd(), "日?日")
+}
+
+@test
+fn aReaderInACodePageEndsWithAReplacementForWhatIsCut() throws {
+    var cut = TextReader(trickle([0x41, 0x93], [1]), encoding: .codePage(.ShiftJis))
+    assertEqual(try cut.readToEnd(), "A\u{FFFD}")
+    // A byte order mark says UTF-8, over the code page.
+    var marked = TextReader(MemoryStream([0xEF, 0xBB, 0xBF, 0xE6, 0x97, 0xA5]), encoding: .codePage(.ShiftJis))
+    assertEqual(try marked.readToEnd(), "日")
+    expect(marked.encoding == .Utf8)
+    expect(TextEncoding.codePage(.Big5) != .codePage(.Gbk) && TextEncoding.codePage(.Big5) != .Utf8)
+    guard case .CodePage(let encoding) = TextEncoding.codePage(.Big5) else {
+        fail("a code page's encoding is .CodePage")
+        return
+    }
+
+    expect(encoding.page == .Big5)
+}
+
 /// An async reader with only `read(upTo:)`, a few bytes at a time: it fills
 /// a slice by `AsyncReader`'s default `read(into:)`.
 final class AsyncTrickle: AsyncReader {

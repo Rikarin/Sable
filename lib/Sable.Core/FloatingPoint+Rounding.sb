@@ -1,7 +1,9 @@
 module Sable.Core
 
 // Rounding to an integer by any of the rules, over the floor, ceiling,
-// truncation and the two roundings to the nearest the builtins give.
+// truncation and the two roundings to the nearest the builtins give; and
+// rounding to a decimal place, from the exact value, to the float nearest
+// the decimal that gives.
 
 extension FloatingPoint {
     /// The value rounded to an integer by the rule; an infinity, NaN or a
@@ -23,4 +25,167 @@ extension FloatingPoint {
             case .AwayFromZero            => self < Self.zero ? self.floor() : self.ceiling()
         }
     }
+
+    /// The value rounded to `places` decimal places by the rule — to a
+    /// multiple of 10^-places, so a negative count rounds to tens, hundreds —
+    /// as Decimal's `rounded(scale:_:)` rounds: .NET's `Math.Round(x, digits,
+    /// mode)`. Correctly rounded: the rule is applied to the float's exact
+    /// value, not to a product with a power of ten that has been rounded
+    /// already, and the decimal it gives is then rounded once to the
+    /// nearest float. So 2.675, which is a little below 2.675 as a float,
+    /// rounds to 2.67, and 0.125, which is exact, to 0.12 by the default
+    /// rule; 0.1, a little above 0.1 as a float, rounds up to 0.2, and 0.3,
+    /// a little below, down to 0.2. An infinity, NaN or zero is itself, and
+    /// a value that rounds to zero keeps its sign.
+    ///
+    /// ```sable
+    /// assert((3.14159).rounded(scale: 2) == 3.14)
+    /// assert((0.125).rounded(scale: 2) == 0.12)
+    /// assert((0.125).rounded(scale: 2, .ToNearestOrAwayFromZero) == 0.13)
+    /// assert((2.675).rounded(scale: 2, .ToNearestOrAwayFromZero) == 2.67)
+    /// assert((-1.231).rounded(scale: 2, .Down) == -1.24)
+    /// assert((0.1).rounded(scale: 1, .Up) == 0.2)
+    /// assert((1250.0).rounded(scale: -2) == 1200.0)
+    /// assert((1.25 as F32).rounded(scale: 1) == 1.2)
+    /// ```
+    public fn rounded(scale places: Int, _ rule: RoundingRule = .ToNearestOrEven) -> Self {
+        if !self.isFinite || self == Self.zero {
+            return self
+        }
+
+        let wide = self.wideValue
+        let negative = wide < 0.0
+        // The rule for the distance from zero.
+        let toward: RoundingRule = match rule {
+            case .Up   => negative ? RoundingRule.TowardZero : RoundingRule.AwayFromZero
+            case .Down => negative ? RoundingRule.AwayFromZero : RoundingRule.TowardZero
+            case _     => rule
+        }
+
+        let magnitude = wide.abs()
+        let rounded = Self.roundedMagnitude(magnitude, places, toward) ?? self.abs()
+        return negative ? -rounded : rounded
+    }
+
+    /// A positive, finite magnitude rounded to the places by a rule for
+    /// distances from zero; none when it has no digits past them.
+    static fn roundedMagnitude(_ magnitude: F64, _ places: Int, _ rule: RoundingRule) -> Self? {
+        if let (integer, exact) = scaledInteger(magnitude, places, rule) {
+            if exact {
+                return none
+            }
+
+            // Both exact, so one division rounds the decimal once.
+            let scale = exactPowerOfTen(places)
+            let nearest = integer / scale
+            return Self.nearest(nearest, { (value: F64) -> Int in
+                // The sign of value - integer / scale, exactly.
+                let scaled = value * scale
+                let difference = (scaled - integer) + value.fusedMultiplyAdd(scale, 0.0 - scaled)
+                return difference > 0.0 ? 1 : difference < 0.0 ? -1 : 0
+            })
+        }
+
+        // Any other: its exact decimal digits, rounded there, read back.
+        let (exact, point) = exactDecimal(magnitude)
+        if point + places >= exact.count {
+            return none
+        }
+
+        let (digits, at) = roundedDecimal(exact, point, places, rule)
+        if digits.isEmpty {
+            return Self.zero
+        }
+
+        // Too large for an F64, the text reads as an infinity, which only
+        // an F64 is rounded to: a narrower type's greatest is far below.
+        let nearest = try! F64.parse("0.\(digits)e\(at)")
+        return Self.nearest(nearest, { (value: F64) -> Int in
+            // Both without zeros at either end: the points first, then
+            // the digits, as text.
+            let (written, writtenPoint) = exactDecimal(value)
+            if writtenPoint != at {
+                return writtenPoint < at ? -1 : 1
+            }
+
+            let order = Runtime.compareStrings(written, digits)
+            return order < 0 ? -1 : order > 0 ? 1 : 0
+        })
+    }
+
+    /// The value of the type nearest a decimal, from the F64 nearest it and
+    /// how an F64 compares with the decimal (its sign): rounding the F64 to
+    /// a narrower type is right unless it lies on a midpoint of that type's
+    /// values, where the decimal's side of it decides.
+    static fn nearest(_ wide: F64, _ compare: (F64) -> Int) -> Self {
+        let precision = 1 - Self.epsilon.exponent
+        if precision >= 53 {
+            return Self.rounding(wideValue: wide)
+        }
+
+        let below = Self.rounding(wideValue: wide.nextDown)
+        let above = Self.rounding(wideValue: wide.nextUp)
+        if below == above {
+            return Self.rounding(wideValue: wide)
+        }
+
+        let side = compare(wide)
+        return side > 0 ? below : side < 0 ? above : Self.rounding(wideValue: wide)
+    }
+}
+
+/// A positive, finite magnitude times 10^places rounded to an integer by a
+/// rule for distances from zero, and whether the product was one already:
+/// for most values, where the places are from 0 to 22 and the product is
+/// below 2^52. The power of ten is exact, and so is the error in the
+/// product, which a fused multiply-add gives; together they say where the
+/// exact product lies between two integers. None for any other value, which
+/// takes its exact digits.
+fn scaledInteger(_ magnitude: F64, _ places: Int, _ rule: RoundingRule) -> (F64, Bool)? {
+    if places < 0 || places > 22 {
+        return none
+    }
+
+    let scale = exactPowerOfTen(places)
+    let product = magnitude * scale
+    if product >= 4503599627370496.0 {
+        return none
+    }
+
+    let error = magnitude.fusedMultiplyAdd(scale, 0.0 - product)
+    let whole = product.floor()
+    let fraction = product - whole
+    if fraction == 0.0 && error == 0.0 {
+        return (whole, true)
+    }
+
+    if rule == .TowardZero {
+        return (fraction == 0.0 && error < 0.0 ? whole - 1.0 : whole, false)
+    }
+
+    if rule == .AwayFromZero {
+        return (fraction > 0.0 || error > 0.0 ? whole + 1.0 : whole, false)
+    }
+
+    // The exact fraction against a half: f - 0.5 is exact wherever it can
+    // be near nothing, and the sum of two exact values is zero only if they
+    // cancel.
+    let beyond = (fraction - 0.5) + error
+    if beyond > 0.0 || beyond == 0.0 && (rule == .ToNearestOrAwayFromZero || whole.truncatingRemainder(dividingBy: 2.0) == 1.0) {
+        return (whole + 1.0, false)
+    }
+
+    return (whole, false)
+}
+
+/// 10^n, for n up to 22: every one of them an F64 exactly.
+fn exactPowerOfTen(_ n: Int) -> F64 {
+    var power = 1.0
+    var i = 0
+    while i < n {
+        power = power * 10.0
+        i = i + 1
+    }
+
+    return power
 }

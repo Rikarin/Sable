@@ -1170,7 +1170,10 @@ Sable.Core          ── always linked, no dependencies
   pointers, Iterator/Sequence and the Collection family (Bidirectional,
   RandomAccess, Mutable, RangeReplaceable), FromSequence, and the
   sequence algorithms, eager and behind '.lazy',
-  Formattable/FormatSpec (what "\(x:spec)" writes through),
+  Formattable/FormatSpec (what "\(x:spec)" writes through), FormatTemplate
+  (a template given at run time, .NET's composite formatting) and
+  NumberPattern (.NET's custom numeric format strings and the CLDR's decimal
+  patterns, one parser, which Sable.Globalization reads its locales' with),
   Parsable/ParseError/NumberStyles (text back to values), and
   RandomNumberGenerator with the system's generator and seeded ones
   (xoshiro256**, PCG XSL RR 128/64, ChaCha20, SplitMix64; the same stream on

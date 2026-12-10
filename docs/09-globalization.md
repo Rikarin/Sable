@@ -98,8 +98,9 @@ as a space, which the tests allow for. The UCA's own conformance files
   macOS and Windows are set to; the `nu`, `ca`, `hc`, `co`, `kn`, `kf`, `ks`
   and `ka` keywords.
 - **Numbers**: plain, percentages, scientific, money, for every integer and
-  float, `Decimal` and `BigInt` (`LocalizableNumber`), by a `NumberFormat` or
-  a `FormatSpec`. Digits and rounding are the library's own formatting (§6.4,
+  float, `Decimal` and `BigInt` (`LocalizableNumber`), by a `NumberFormat`, a
+  `FormatSpec` or a `NumberPattern` (`pattern.format(x, locale:)`, as .NET's
+  custom format strings take a culture). Digits and rounding are the library's own formatting (§6.4,
   ties to even, exact); the locale gives the digits' shapes, groups (Indian
   ones too), signs and symbols. Reading turns the text to plain digits and
   hands it to the type's own `parse`. It is lenient about which space or

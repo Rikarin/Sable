@@ -1,0 +1,91 @@
+module Sable.Security
+
+/// What enriches or maps a principal once a scheme has authenticated it,
+/// before anything is authorized: roles looked up in the program's own
+/// store, a provider's claim renamed. .NET's `IClaimsTransformation`. It
+/// may run more than once for one principal, so it adds nothing twice.
+///
+/// ```sable
+/// struct Admins: ClaimsTransformation {
+///     async fn transform(_ principal: Principal) throws -> Principal {
+///         guard var identity = principal.identity, principal.name == "ada", !principal.isInRole("admin") else {
+///             return principal
+///         }
+///         identity.claims.append(Claim(.role, "admin"))
+///         return Principal(identity)
+///     }
+/// }
+/// let ada = try! await Admins().transform(Principal.authenticated("ada"))
+/// assert(ada.isInRole("admin"))
+/// ```
+public protocol ClaimsTransformation: Sendable {
+    async fn transform(_ principal: Principal) throws -> Principal
+}
+
+/// Transformations run one after another, each given what the one before
+/// it made.
+///
+/// ```sable
+/// let renamed = ClaimRenaming(["perm": .scope])
+/// let both = ClaimsTransformations([renamed, renamed])
+/// let reader = Principal(Identity(scheme: "Bearer", claims: [Claim("perm", "orders:read")]))
+/// assert(try! await both.transform(reader).hasClaim(.scope, "orders:read"))
+/// ```
+public struct ClaimsTransformations: ClaimsTransformation {
+    public let steps: (any ClaimsTransformation)[>..]
+
+    public init(_ steps: (any ClaimsTransformation)[>..]) {
+        self.steps = steps
+    }
+
+    public async fn transform(_ principal: Principal) throws -> Principal {
+        var transformed = principal
+        for step in steps {
+            transformed = try await step.transform(transformed)
+        }
+
+        return transformed
+    }
+}
+
+/// A transformation that gives claims of some types another type, in every
+/// identity: a provider's own name for a role or a scope, mapped to the one
+/// the program's policies ask for.
+///
+/// ```sable
+/// let renaming = ClaimRenaming(["https://example.com/roles": .role])
+/// let ada = Principal(Identity(scheme: "Bearer", claims: [Claim("https://example.com/roles", "admin")]))
+/// assert(renaming.renamed(ada).isInRole("admin"))
+/// ```
+public struct ClaimRenaming: ClaimsTransformation {
+    /// The types renamed, by the name of the one each is now.
+    public let types: [String: ClaimType]
+
+    public init(_ types: [String: ClaimType]) {
+        self.types = types
+    }
+
+    /// The principal with the claims renamed.
+    public fn renamed(_ principal: Principal) -> Principal {
+        var identities: Identity[>..] = []
+        for identity in principal.identities {
+            var renamed = identity
+            renamed.claims = []
+            for claim in identity.claims {
+                if let type = types[claim.type.text] {
+                    renamed.claims.append(Claim(type, claim.value, valueType: claim.valueType, issuer: claim.issuer, originalIssuer: claim.originalIssuer, properties: claim.properties))
+                } else {
+                    renamed.claims.append(claim)
+                }
+            }
+
+            identities.append(renamed)
+        }
+
+        return Principal(identities: identities)
+    }
+
+    public async fn transform(_ principal: Principal) throws -> Principal {
+        return renamed(principal)
+    }
+}

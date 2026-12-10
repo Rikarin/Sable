@@ -1,0 +1,262 @@
+module AuthorizationTests
+
+// Policy, Authorizer and ResourceHandler (Sable.Security), tested with
+// '@test': run with
+//     tools/stdlib-coverage.sh Sable.Security
+
+import Sable.Security
+import Sable.Testing
+
+fn admin() -> Principal => Principal.authenticated("ada", roles: ["admin"])
+fn writer() -> Principal => Principal.authenticated("bob", claims: [Claim(.scope, "orders:write")])
+fn nobody() -> Principal => Principal.authenticated("eve")
+
+// ---- Policies as values ------------------------------------------------------
+
+@test
+fn theIssuesPolicyAllowsAnAdminOrAWriter() {
+    let policy = Policy.require(authenticated: true).requireRole("admin").or(.claim("scope", "orders:write"))
+    expect(policy.allows(admin()) && policy.allows(writer()))
+    expect(!policy.allows(nobody()))
+    // A guest with the role is no admin: it is not authenticated.
+    expect(!policy.allows(Principal(Identity(claims: [Claim(.role, "admin")]))))
+    assertEqual(policy.description, "(authenticated and role admin) or claim scope of orders:write")
+}
+
+@test
+fn theRequirementsAskWhatTheySay() {
+    let guest = Principal(Identity(claims: [Claim(.name, "gus")]))
+    expect(Policy.require(authenticated: false).allows(guest))
+    expect(!Policy.authenticated.allows(guest) && Policy.authenticated.allows(nobody()))
+    expect(Policy.role("auditor", "admin").allows(admin()) && !Policy.role("auditor").allows(admin()))
+    expect(Policy.claim(.scope).allows(writer()) && !Policy.claim(.scope).allows(admin()))
+    expect(Policy.claim(.scope, "orders:read", "orders:write").allows(writer()))
+    expect(!Policy.claim(.scope, "orders:read").allows(writer()))
+    expect(Policy.claim("sub", "bob").allows(writer()))
+    expect(Policy.scheme("Test").allows(admin()) && !Policy.scheme("Bearer").allows(admin()))
+    expect(!Policy.scheme("Test").allows(guest))
+    expect(Policy.check("named ada") { $0.name == "ada" }.allows(admin()))
+    expect(!Policy.requirement("owner").allows(admin()))
+}
+
+@test
+fn policiesCompose() {
+    let both = Policy.all([.role("admin"), .claim(.scope, "orders:write")])
+    expect(!both.allows(admin()) && !both.allows(writer()))
+    let either = Policy.any([.role("admin"), .claim(.scope, "orders:write")])
+    expect(either.allows(admin()) && either.allows(writer()) && !either.allows(nobody()))
+    let notAdmin = Policy.not(.role("admin"))
+    expect(!notAdmin.allows(admin()) && notAdmin.allows(writer()))
+    // 'and' and 'or' add to a policy of their own kind rather than nest.
+    assertEqual(Policy.authenticated.and(.role("a")).and(.role("b")).description, "authenticated and role a and role b")
+    assertEqual(Policy.role("a").or(.role("b")).or(.role("c")).description, "role a or role b or role c")
+    expect(Policy.all([]).allows(nobody()) && !Policy.any([]).allows(admin()))
+}
+
+@test
+fn aPolicyDescribesItself() {
+    assertEqual(Policy.require(authenticated: false).description, "anyone")
+    assertEqual(Policy.role("a", "b").description, "role a or b")
+    assertEqual(Policy.claim(.email).description, "claim email")
+    assertEqual(Policy.scheme("Bearer", "Cookies").description, "scheme Bearer or Cookies")
+    assertEqual(Policy.check("staff") { _ in true }.description, "staff")
+    assertEqual(Policy.authenticated.requireNamed("owner").description, "authenticated and requirement owner")
+    assertEqual(Policy.not(Policy.role("guest").or(.role("banned"))).description, "not (role guest or role banned)")
+    assertEqual(Policy.all([.role("x")]).description, "role x")
+    assertEqual(Policy.all([]).description, "anyone")
+    assertEqual(Policy.any([]).description, "no one")
+    assertEqual(Policy.authenticated.requireClaim(.scope, "w").requireClaim("tenant").description, "authenticated and claim scope of w and claim tenant")
+}
+
+// ---- Denials and their reasons -------------------------------------------------
+
+@test(arguments: [
+    (Policy.authenticated, "not authenticated"),
+    (Policy.role("admin", "owner"), "not in role admin or owner"),
+    (Policy.claim(.email), "no claim email"),
+    (Policy.claim(.scope, "orders:write"), "no claim scope of orders:write"),
+    (Policy.scheme("Bearer"), "not authenticated by scheme Bearer"),
+    (Policy.check("an example.com address") { _ in false }, "not an example.com address"),
+    (Policy.requirement("owner"), "requirement owner: no handler decides it here"),
+    (Policy.not(.require(authenticated: false)), "must not be anyone"),
+    (Policy.not(Policy.role("a").or(.require(authenticated: false))), "must not be (role a or anyone)"),
+])
+fn aDenialSaysWhy(_ policy: Policy, _ reason: String) {
+    let anonymous = Principal()
+    let result = Authorizer().evaluate(anonymous, policy)
+    expect(!result.allowed)
+    assertEqual(result.reasons, [reason])
+}
+
+@test
+fn aDenialOfSeveralPartsGivesEachReason() {
+    let authorizer = Authorizer()
+    let all = authorizer.evaluate(nobody(), Policy.authenticated.requireRole("admin").requireClaim(.scope, "orders:write"))
+    assertEqual(all.reasons, ["not in role admin", "no claim scope of orders:write"])
+    let either = authorizer.evaluate(nobody(), Policy.role("admin").or(.claim(.scope, "orders:write")))
+    assertEqual(either.reasons, ["not in role admin", "no claim scope of orders:write"])
+    let allowed = authorizer.evaluate(admin(), Policy.role("admin").or(.claim(.scope, "orders:write")))
+    expect(allowed.allowed && allowed.reasons.isEmpty)
+    expect(authorizer.evaluate(writer(), Policy.not(.role("admin"))).allowed)
+}
+
+@test
+fn theCurrentPrincipalIsEvaluatedWhereNoneIsGiven() {
+    let authorizer = Authorizer()
+    expect(!authorizer.evaluate(Policy.authenticated).allowed)
+    expect(admin().with { authorizer.evaluate(Policy.role("admin")).allowed })
+}
+
+@test
+fn aResultIsMadeOfItsParts() {
+    expect(AuthorizationResult.success.allowed)
+    assertEqual(AuthorizationResult.denied("a", "b").reasons, ["a", "b"])
+    // An allowed result has no reasons.
+    assertEqual(AuthorizationResult(allowed: true, reasons: ["ignored"]), AuthorizationResult.success)
+}
+
+// ---- Handlers of resources ---------------------------------------------------------
+
+struct Order: Sendable {
+    let owner: String
+    let locked: Bool
+}
+
+struct OwnsOrder: ResourceHandler {
+    var requirement: String => "edit"
+
+    async fn decide(_ principal: Principal, _ order: Order) throws -> AuthorizationDecision {
+        return principal.name == order.owner ? .Allow : .Abstain
+    }
+}
+
+struct AdminEdits: ResourceHandler {
+    var requirement: String => "edit"
+
+    async fn decide(_ principal: Principal, _ order: Order) throws -> AuthorizationDecision {
+        return principal.isInRole("admin") ? .Allow : .Abstain
+    }
+}
+
+struct LockedOrders: ResourceHandler {
+    var requirement: String => "edit"
+
+    async fn decide(_ principal: Principal, _ order: Order) throws -> AuthorizationDecision {
+        return order.locked ? .Deny(reason: "the order is locked") : .Abstain
+    }
+}
+
+// A handler of another resource's: never asked of an order.
+struct InvoiceEdits: ResourceHandler {
+    var requirement: String => "edit"
+
+    async fn decide(_ principal: Principal, _ invoice: Int) throws -> AuthorizationDecision {
+        return .Deny(reason: "invoices are never edited")
+    }
+}
+
+struct Unavailable: Error { }
+
+struct Failing: ResourceHandler {
+    var requirement: String => "audit"
+
+    async fn decide(_ principal: Principal, _ nothing: Void) throws -> AuthorizationDecision {
+        throw Unavailable()
+    }
+}
+
+struct BusinessHours: ResourceHandler {
+    var requirement: String => "hours"
+
+    async fn decide(_ principal: Principal, _ nothing: Void) throws -> AuthorizationDecision {
+        return .Allow
+    }
+}
+
+fn authorizer() -> Authorizer {
+    let authorizer = Authorizer()
+    authorizer.add(OwnsOrder())
+    authorizer.add(AdminEdits())
+    authorizer.add(LockedOrders())
+    authorizer.add(InvoiceEdits())
+    return authorizer
+}
+
+@test
+async fn aResourceHandlerDecidesItsRequirementOfTheResource() throws {
+    let edit = Policy.authenticated.requireNamed("edit")
+    let unlocked = Order(owner: "bob", locked: false)
+    expect(try await authorizer().check(writer(), edit, resource: unlocked).allowed)
+    expect(try await authorizer().check(admin(), edit, resource: unlocked).allowed)
+    let stranger = try await authorizer().check(nobody(), edit, resource: unlocked)
+    assertEqual(stranger.reasons, ["requirement edit: no handler allowed it"])
+}
+
+@test
+async fn aDenialByAnyHandlerDenies() throws {
+    let locked = Order(owner: "bob", locked: true)
+    let result = try await authorizer().check(writer(), Policy.requirement("edit"), resource: locked)
+    expect(!result.allowed)
+    assertEqual(result.reasons, ["requirement edit: the order is locked"])
+}
+
+@test
+async fn onlyTheHandlersOfTheResourcesTypeAreAsked() throws {
+    let invoice = try await authorizer().check(admin(), Policy.requirement("edit"), resource: 7)
+    assertEqual(invoice.reasons, ["requirement edit: invoices are never edited"])
+    let text = try await authorizer().check(admin(), Policy.requirement("edit"), resource: "an order")
+    expect(!text.allowed)
+    expect(text.reasons[0].hasPrefix("requirement edit: no handler decides it of"))
+    let unknown = try await authorizer().check(admin(), Policy.requirement("delete"), resource: Order(owner: "ada", locked: false))
+    expect(unknown.reasons[0].hasPrefix("requirement delete: no handler decides it of"))
+}
+
+@test
+async fn resourceDecisionsCompose() throws {
+    let authorizer = authorizer()
+    let locked = Order(owner: "bob", locked: true)
+    let adminOrEdit = Policy.role("admin").or(.requirement("edit"))
+    expect(try await authorizer.check(admin(), adminOrEdit, resource: locked).allowed)
+    let denied = try await authorizer.check(writer(), adminOrEdit, resource: locked)
+    assertEqual(denied.reasons, ["not in role admin", "requirement edit: the order is locked"])
+    let notEditable = Policy.not(.requirement("edit"))
+    expect(try await authorizer.check(writer(), notEditable, resource: locked).allowed)
+    let editable = try await authorizer.check(writer(), notEditable, resource: Order(owner: "bob", locked: false))
+    assertEqual(editable.reasons, ["must not be requirement edit"])
+    let all = try await authorizer.check(nobody(), Policy.all([.role("admin"), .requirement("edit")]), resource: locked)
+    assertEqual(all.reasons, ["not in role admin", "requirement edit: the order is locked"])
+}
+
+@test
+async fn aCheckWithoutAResourceAsksTheHandlersOfNone() throws {
+    let authorizer = Authorizer()
+    authorizer.add(BusinessHours())
+    authorizer.add(Failing())
+    expect(try await authorizer.check(nobody(), Policy.requirement("hours")).allowed)
+    var threw = false
+    do {
+        _ = try await authorizer.check(nobody(), Policy.requirement("audit"))
+    } catch {
+        threw = error is Unavailable
+    }
+
+    expect(threw)
+}
+
+@test
+async fn theSharedAuthorizerChecksTheCurrentPrincipal() throws {
+    let result = try await admin().with {
+        try await Authorizer.shared.check(Policy.role("admin"), resource: Order(owner: "bob", locked: false))
+    }
+
+    expect(result.allowed)
+    let anonymous = try await Authorizer.shared.check(Policy.authenticated, resource: 1)
+    assertEqual(anonymous.reasons, ["not authenticated"])
+}
+
+@test
+fn aDecisionIsComparedByItsCase() {
+    expect(AuthorizationDecision.Allow == .Allow)
+    expect(AuthorizationDecision.Deny(reason: "a") != .Deny(reason: "b"))
+    expect(AuthorizationDecision.Abstain != .Allow)
+}

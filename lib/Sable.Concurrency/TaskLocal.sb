@@ -16,7 +16,8 @@ module Sable.Concurrency
 /// ```
 ///
 /// A detached task begins with none, and so does a thread. `Task.blocking`'s
-/// work has its task's, and a parallel loop's that of the code that began it.
+/// work has its task's, a parallel loop's that of the code that began it,
+/// and a dataflow block's that of the code that made it (`TaskLocals`).
 /// Where nothing is bound, a task costs nothing more.
 @immutable
 public final class TaskLocal<Value: Sendable> {
@@ -29,6 +30,7 @@ public final class TaskLocal<Value: Sendable> {
     public init(_ initial: Value) {
         self.initial = initial
         key = Runtime.taskLocalKey()
+        TaskLocals.readers.withLock { $0.append(TaskLocalReader<Value>(key)) }
     }
 
     /// The value bound where this is called, the innermost, or the initial
@@ -99,5 +101,149 @@ final class TaskLocalCell<Value> {
 
     init(_ value: Value) {
         self.value = value
+    }
+}
+
+/// The task-locals bound where it was taken, to run other work with later,
+/// elsewhere: in a detached task, which begins with none. A dataflow block
+/// runs its work with those of the code that made it so. .NET's
+/// `ExecutionContext.Capture` and `ExecutionContext.Run`.
+///
+/// ```sable
+/// let request = TaskLocal("none")
+/// let kept = request.withValue("r-17") { TaskLocals.capture() }
+/// assert(request.value == "none" && !kept.isEmpty)
+/// assert(kept.run { request.value } == "r-17")
+/// assert(request.value == "none")
+/// ```
+public struct TaskLocals: Sendable {
+    let bindings: (any TaskLocalBinding)[>..]
+
+    // A reader of each task-local made, by its key alone: none holds the
+    // task-local itself.
+    static let readers: Mutex<(any TaskLocalKeyReader)[>..]> = Mutex([])
+
+    init(_ bindings: (any TaskLocalBinding)[>..]) {
+        self.bindings = bindings
+    }
+
+    /// The values bound where this is called, of every task-local bound.
+    public static fn capture() -> TaskLocals {
+        let readers = TaskLocals.readers.withLock { $0 }
+        var bindings: (any TaskLocalBinding)[>..] = []
+        for reader in readers {
+            if let binding = reader.read() {
+                bindings.append(binding)
+            }
+        }
+
+        return TaskLocals(bindings)
+    }
+
+    /// Whether none was bound where it was taken.
+    public var isEmpty: Bool => bindings.isEmpty
+
+    /// Runs the body with the values taken bound, over whatever is bound
+    /// where it runs, and those again after: what the body gives, or throws.
+    public fn run<R, E: Error>(_ body: () throws(E) -> R) throws(E) -> R {
+        if bindings.isEmpty {
+            return try body()
+        }
+
+        bind()
+        do {
+            let result = try body()
+            unbind()
+            return result
+        } catch {
+            unbind()
+            throw error
+        }
+    }
+
+    /// Runs the async body with the values taken bound.
+    ///
+    /// ```sable
+    /// let user = TaskLocal("nobody")
+    /// let kept = user.withValue("ada") { TaskLocals.capture() }
+    /// let seen = await Task.detached {
+    ///     await kept.run {
+    ///         await Task.yield()
+    ///         return user.value
+    ///     }
+    /// }.value
+    /// assert(seen == "ada")
+    /// ```
+    public fn run<R, E: Error>(_ body: async () throws(E) -> R) async throws(E) -> R {
+        if bindings.isEmpty {
+            return try await body()
+        }
+
+        bind()
+        do {
+            let result = try await body()
+            unbind()
+            return result
+        } catch {
+            unbind()
+            throw error
+        }
+    }
+
+    fn bind() {
+        for binding in bindings {
+            binding.bind()
+        }
+    }
+
+    fn unbind() {
+        for _ in 0..<bindings.count {
+            Runtime.popTaskLocal()
+        }
+    }
+}
+
+// What reads a task-local's value where it is bound, by its key.
+protocol TaskLocalKeyReader: Sendable {
+    fn read() -> (any TaskLocalBinding)?
+}
+
+@immutable
+final class TaskLocalReader<Value: Sendable>: TaskLocalKeyReader {
+    let key: Int
+
+    init(_ key: Int) {
+        self.key = key
+    }
+
+    fn read() -> (any TaskLocalBinding)? {
+        let place = Runtime.taskLocalFind(key)
+        if place == 0 {
+            return none
+        }
+
+        unsafe {
+            return TaskLocalValue(key, RawPtr<Value>(address: place).load())
+        }
+    }
+}
+
+// A task-local's value, taken, to bind again.
+protocol TaskLocalBinding: Sendable {
+    fn bind()
+}
+
+@immutable
+final class TaskLocalValue<Value: Sendable>: TaskLocalBinding {
+    let key: Int
+    let value: Value
+
+    init(_ key: Int, _ value: Value) {
+        self.key = key
+        self.value = value
+    }
+
+    fn bind() {
+        Runtime.pushTaskLocal(key, keeping: TaskLocalCell(value))
     }
 }

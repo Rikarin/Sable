@@ -1,0 +1,236 @@
+module Sable.Security
+
+/// What a principal must be for access: a value, made of requirements and
+/// composed with `and`, `or` and `not`, which an `Authorizer` evaluates
+/// with no HTTP or other transport in it. ASP.NET Core's
+/// `AuthorizationPolicy`, its builder and its requirements.
+///
+/// ```sable
+/// let policy = Policy.require(authenticated: true).requireRole("admin").or(.claim("scope", "orders:write"))
+/// assert(policy.description == "(authenticated and role admin) or claim scope of orders:write")
+/// let writer = Principal.authenticated("bob", claims: [Claim(.scope, "orders:write")])
+/// assert(policy.allows(writer) && !policy.allows(Principal.authenticated("eve")))
+/// ```
+///
+/// A requirement a principal alone cannot decide, the order's owner say,
+/// is named (`Policy.requirement`) and decided by the authorizer's
+/// handlers for it, of the resource the check is of.
+public union Policy {
+    /// Anyone, authenticated or not.
+    Anyone
+
+    /// An authenticated principal.
+    Authenticated
+
+    /// A principal in one of the roles.
+    Role(roles: String[>..])
+
+    /// A principal with a claim of the type, of one of the values if any
+    /// are given.
+    HasClaim(type: ClaimType, values: String[>..])
+
+    /// A principal one of whose identities a scheme of these authenticated.
+    Scheme(schemes: String[>..])
+
+    /// What the closure says of the principal, described so.
+    Check(description: String, check: PrincipalCheck)
+
+    /// What the authorizer's handlers for the name decide, of the resource.
+    Requirement(name: String)
+
+    /// Every one of the policies.
+    All(policies: Policy[>..])
+
+    /// One of the policies at least.
+    AnyOf(policies: Policy[>..])
+
+    /// Not the policy.
+    Not(policy: Policy)
+
+    /// An authenticated principal, if asked; anyone, if not.
+    public static fn require(authenticated: Bool) -> Policy => authenticated ? .Authenticated : .Anyone
+
+    /// An authenticated principal.
+    public static var authenticated: Policy => .Authenticated
+
+    /// A principal in one of the roles.
+    public static fn role(_ roles: String...) -> Policy => .Role(roles: roles.toArray())
+
+    /// A principal with a claim of the type, of one of the values if any
+    /// are given.
+    public static fn claim(_ type: ClaimType, _ values: String...) -> Policy => .HasClaim(type: type, values: values.toArray())
+
+    /// A principal with a claim of the type of the name, of one of the
+    /// values if any are given.
+    public static fn claim(_ type: String, _ values: String...) -> Policy => .HasClaim(type: ClaimType(type), values: values.toArray())
+
+    /// A principal one of the schemes authenticated.
+    public static fn scheme(_ schemes: String...) -> Policy => .Scheme(schemes: schemes.toArray())
+
+    /// What the authorizer's handlers for the requirement of the name decide.
+    public static fn requirement(_ name: String) -> Policy => .Requirement(name: name)
+
+    /// What the closure says of the principal, described so in a denial.
+    ///
+    /// ```sable
+    /// let staff = Policy.check("an example.com address") { principal in
+    ///     principal.first(.email)?.value.hasSuffix("@example.com") ?? false
+    /// }
+    /// assert(staff.allows(Principal.authenticated("ada", claims: [Claim(.email, "ada@example.com")])))
+    /// ```
+    public static fn check(_ description: String, _ check: @escaping @Sendable (Principal) -> Bool) -> Policy => .Check(description: description, check: PrincipalCheck(check))
+
+    /// Every one of the policies.
+    public static fn all(_ policies: Policy[>..]) -> Policy => .All(policies: policies)
+
+    /// One of the policies at least.
+    public static fn any(_ policies: Policy[>..]) -> Policy => .AnyOf(policies: policies)
+
+    /// Not the policy.
+    ///
+    /// ```sable
+    /// let notGuest = Policy.not(.role("guest"))
+    /// assert(notGuest.allows(Principal.authenticated("ada")) && !notGuest.allows(Principal.authenticated("gus", roles: ["guest"])))
+    /// ```
+    public static fn not(_ policy: Policy) -> Policy => .Not(policy: policy)
+
+    /// This policy and the other.
+    public fn and(_ other: Policy) -> Policy {
+        if case .All(let policies) = self {
+            var all = policies
+            all.append(other)
+            return .All(policies: all)
+        }
+
+        return .All(policies: [self, other])
+    }
+
+    /// This policy, or else the other.
+    public fn or(_ other: Policy) -> Policy {
+        if case .AnyOf(let policies) = self {
+            var all = policies
+            all.append(other)
+            return .AnyOf(policies: all)
+        }
+
+        return .AnyOf(policies: [self, other])
+    }
+
+    /// This policy and a role of the roles.
+    public fn requireRole(_ roles: String...) -> Policy => and(.Role(roles: roles.toArray()))
+
+    /// This policy and a claim of the type, of one of the values if any
+    /// are given.
+    public fn requireClaim(_ type: ClaimType, _ values: String...) -> Policy => and(.HasClaim(type: type, values: values.toArray()))
+
+    /// This policy and a claim of the type of the name, of one of the
+    /// values if any are given.
+    public fn requireClaim(_ type: String, _ values: String...) -> Policy => and(.HasClaim(type: ClaimType(type), values: values.toArray()))
+
+    /// This policy and the requirement of the name.
+    public fn requireNamed(_ name: String) -> Policy => and(.Requirement(name: name))
+
+    /// Whether the principal meets the policy where no handler is asked:
+    /// a named requirement is not met.
+    public fn allows(_ principal: Principal) -> Bool {
+        return match self {
+            case .Anyone                         => true
+            case .Authenticated                  => principal.isAuthenticated
+            case .Role(let roles)                => Policy.inRole(principal, roles)
+            case .HasClaim(let type, let values) => Policy.hasClaim(principal, type, values)
+            case .Scheme(let schemes)            => Policy.byScheme(principal, schemes)
+            case .Check(_, let check)            => check.body(principal)
+            case .Requirement(_)                 => false
+            case .All(let policies)              => policies.allSatisfy { $0.allows(principal) }
+            case .AnyOf(let policies)            => policies.contains { $0.allows(principal) }
+            case .Not(let policy)                => !policy.allows(principal)
+        }
+    }
+
+    /// The policy as words, for a log or a denial.
+    public var description: String {
+        get {
+            return match self {
+                case .Anyone                         => "anyone"
+                case .Authenticated                  => "authenticated"
+                case .Role(let roles)                => "role " + roles.joined(separator: " or ")
+                case .HasClaim(let type, let values) => values.isEmpty ? "claim \(type.text)" : "claim \(type.text) of " + values.joined(separator: " or ")
+                case .Scheme(let schemes)            => "scheme " + schemes.joined(separator: " or ")
+                case .Check(let description, _)      => description
+                case .Requirement(let name)          => "requirement \(name)"
+                case .All(let policies)              => Policy.joined(policies, " and ")
+                case .AnyOf(let policies)            => Policy.joined(policies, " or ")
+                case .Not(let policy)                => "not " + policy.part
+            }
+        }
+    }
+
+    // The description, in parentheses where it is made of others.
+    var part: String {
+        get {
+            return match self {
+                case .All(_), .AnyOf(_), .Not(_) => "(" + description + ")"
+                default                          => description
+            }
+        }
+    }
+
+    static fn joined(_ policies: Policy[>..], _ separator: String) -> String {
+        if policies.isEmpty {
+            return separator == " and " ? "anyone" : "no one"
+        }
+
+        var parts: String[>..] = []
+        for policy in policies {
+            parts.append(policies.count == 1 ? policy.description : policy.part)
+        }
+
+        return parts.joined(separator: separator)
+    }
+
+    static fn inRole(_ principal: Principal, _ roles: String[>..]) -> Bool {
+        for role in roles {
+            if principal.isInRole(role) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn hasClaim(_ principal: Principal, _ type: ClaimType, _ values: String[>..]) -> Bool {
+        if values.isEmpty {
+            return principal.hasClaim(type)
+        }
+
+        for value in values {
+            if principal.hasClaim(type, value) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn byScheme(_ principal: Principal, _ schemes: String[>..]) -> Bool {
+        for identity in principal.identities {
+            if let scheme = identity.scheme {
+                if identity.isAuthenticated && schemes.contains(scheme) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+}
+
+/// A policy's check of a principal, held.
+@immutable
+public final class PrincipalCheck: Sendable {
+    let body: (Principal) -> Bool
+
+    public init(_ body: @escaping @Sendable (Principal) -> Bool) {
+        self.body = body
+    }
+}

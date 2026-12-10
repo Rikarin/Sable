@@ -1,0 +1,216 @@
+module Sable.Security
+
+import Sable.Serialize
+
+/// How a token's claims, as the JSON object a JWT's payload or an OpenID
+/// Connect UserInfo response is, become an identity's: which names are
+/// which claim types, which strings are lists, where a provider keeps its
+/// roles deeper in. Each member of the object becomes a claim, a string as
+/// it is, a number or a Bool as its text, an array as a claim of each of
+/// its elements, an object as its JSON (`ClaimValueType.json`); `act` is
+/// the identity's acting party (RFC 8693), and `iss` the claims' issuer. No token
+/// is read or checked here: what verifies one (a JWT's signature, its
+/// lifetime, its audience) gives the claims it vouches for to `identity`.
+///
+/// ```sable
+/// let payload = try! parse("{\"iss\":\"https://login.example.com\",\"sub\":\"u_123\",\"name\":\"Ada\",\"roles\":[\"admin\"],\"scope\":\"orders:read orders:write\"}")
+/// let ada = ClaimMapping.standard.identity(from: payload, scheme: "Bearer")!
+/// assert(ada.name == "Ada" && ada.isInRole("admin"))
+/// assert(ada.values(.scope) == ["orders:read", "orders:write"])
+/// assert(ada.first(.subject)?.issuer == "https://login.example.com")
+/// ```
+public struct ClaimMapping: Sendable {
+    /// The claim type each name of the token is, where it is not the
+    /// type of the name (`ClaimType(name)`).
+    public var types: [String: ClaimType]
+
+    /// The names whose string is a list, separated by spaces: OAuth's
+    /// `scope`, Entra ID's `scp`.
+    public var spaceSeparated: String[>..]
+
+    /// Prefixes taken from names that begin with one: the namespace Auth0
+    /// asks its custom claims to have ("https://example.com/").
+    public var namespaces: String[>..]
+
+    /// Lists deeper in the object, each a claim of a type: Keycloak's
+    /// roles, in `realm_access.roles` and `resource_access.<client>.roles`.
+    public var nested: ClaimPath[>..]
+
+    /// The identity's name type.
+    public var nameType: ClaimType
+
+    /// The identity's role type.
+    public var roleType: ClaimType
+
+    public init(types: [String: ClaimType] = [:], spaceSeparated: String[>..] = [], namespaces: String[>..] = [], nested: ClaimPath[>..] = [], nameType: ClaimType = .name, roleType: ClaimType = .role) {
+        self.types = types
+        self.spaceSeparated = spaceSeparated
+        self.namespaces = namespaces
+        self.nested = nested
+        self.nameType = nameType
+        self.roleType = roleType
+    }
+
+    /// OpenID Connect's claims as they are, with `roles` a role each and
+    /// `scope` and `scp` a scope each: what Microsoft Entra ID's tokens
+    /// need, and the start of the others'.
+    public static var standard: ClaimMapping => ClaimMapping(types: ["roles": .role, "scp": .scope], spaceSeparated: ["scope", "scp"])
+
+    /// Auth0's: the standard mapping, with the namespace of the program's
+    /// custom claims taken off their names, so that
+    /// "https://example.com/roles" is a role each.
+    ///
+    /// ```sable
+    /// let payload = try! parse("{\"sub\":\"auth0|42\",\"https://example.com/roles\":[\"editor\"],\"permissions\":[\"read:orders\"]}")
+    /// let user = ClaimMapping.auth0(namespace: "https://example.com/").identity(from: payload, scheme: "Bearer")!
+    /// assert(user.isInRole("editor") && user.hasClaim("permissions", "read:orders"))
+    /// ```
+    public static fn auth0(namespace: String) -> ClaimMapping {
+        var mapping = ClaimMapping.standard
+        mapping.namespaces = [namespace]
+        return mapping
+    }
+
+    /// Keycloak's: the standard mapping, with the realm's roles a role each,
+    /// and the client's too if one is named; the name is
+    /// `preferred_username`, as Keycloak gives every token one.
+    ///
+    /// ```sable
+    /// let payload = try! parse("{\"preferred_username\":\"ada\",\"realm_access\":{\"roles\":[\"user\"]},\"resource_access\":{\"orders\":{\"roles\":[\"writer\"]}}}")
+    /// let ada = ClaimMapping.keycloak(client: "orders").identity(from: payload, scheme: "Bearer")!
+    /// assert(ada.name == "ada" && ada.isInRole("user") && ada.isInRole("writer"))
+    /// ```
+    public static fn keycloak(client: String? = none) -> ClaimMapping {
+        var mapping = ClaimMapping.standard
+        mapping.nested = [ClaimPath(["realm_access", "roles"], .role)]
+        if let client = client {
+            mapping.nested.append(ClaimPath(["resource_access", client, "roles"], .role))
+        }
+
+        mapping.nameType = .preferredUsername
+        return mapping
+    }
+
+    /// The identity the claims make, authenticated by the scheme: none if
+    /// they are no JSON object.
+    public fn identity(from claims: JsonValue, scheme: String? = none) -> Identity? {
+        return identity(claims, scheme, Claim.localAuthority)
+    }
+
+    /// The claims the JSON object makes, in its order: none if it is no
+    /// object. Its `act` is none of them.
+    public fn claims(from object: JsonValue) -> Claim[>..]? {
+        guard let identity = identity(object, none, Claim.localAuthority) else {
+            return none
+        }
+
+        return identity.claims
+    }
+
+    fn identity(_ object: JsonValue, _ scheme: String?, _ outerIssuer: String) -> Identity? {
+        guard case .Object(let members) = object else {
+            return none
+        }
+
+        var issuer = outerIssuer
+        if let named = field(object, "iss") {
+            if let text = asText(named) {
+                issuer = text
+            }
+        }
+
+        var claims: Claim[>..] = []
+        var actingParty: Identity? = none
+        for member in members {
+            if member.key == "act" {
+                actingParty = identity(member.value, scheme, issuer)
+                if actingParty != none {
+                    continue
+                }
+            }
+
+            add(member.key, member.value, issuer, &claims)
+        }
+
+        for path in nested {
+            var at: JsonValue? = object
+            for step in path.path {
+                if let inside = at {
+                    at = field(inside, step)
+                }
+            }
+
+            if let found = at {
+                values(found, path.type, false, issuer, &claims)
+            }
+        }
+
+        return Identity(scheme: scheme, claims: claims, nameType: nameType, roleType: roleType, actingParty: actingParty)
+    }
+
+    // The claims of a member of the token.
+    fn add(_ name: String, _ value: JsonValue, _ issuer: String, _ claims: inout Claim[>..]) {
+        var local = name
+        for namespace in namespaces {
+            if local.hasPrefix(namespace) && local.utf8Count > namespace.utf8Count {
+                local = local.slice(from: namespace.count, to: local.count)
+                break
+            }
+        }
+
+        let type = types[local] ?? ClaimType(local)
+        values(value, type, spaceSeparated.contains(local), issuer, &claims)
+    }
+
+    // A claim of each value: an array's elements each.
+    fn values(_ value: JsonValue, _ type: ClaimType, _ split: Bool, _ issuer: String, _ claims: inout Claim[>..]) {
+        match value {
+            case .Array(let items) => {
+                for item in items {
+                    if case .Array(_) = item {
+                        claims.append(Claim(type, render(item), valueType: .json, issuer: issuer))
+                    } else {
+                        values(item, type, split, issuer, &claims)
+                    }
+                }
+            }
+            case .Text(let text) => {
+                if split {
+                    for part in text.split(separator: ' ') {
+                        if !part.isEmpty {
+                            claims.append(Claim(type, part, issuer: issuer))
+                        }
+                    }
+                } else {
+                    claims.append(Claim(type, text, issuer: issuer))
+                }
+            }
+            case .Bool(let flag) => claims.append(Claim(type, flag ? "true" : "false", valueType: .boolean, issuer: issuer))
+            case .Number(let number) => {
+                let text = formatNumber(number)
+                let whole = !text.contains(".") && !text.contains("e") && !text.contains("E")
+                claims.append(Claim(type, text, valueType: whole ? .integer : .double, issuer: issuer))
+            }
+            case .Object(_) => claims.append(Claim(type, render(value), valueType: .json, issuer: issuer))
+            default         => { }
+        }
+    }
+}
+
+/// Where in a token's claims a list lies, by the names of the objects that
+/// hold it, and the type of a claim of each of its values.
+///
+/// ```sable
+/// let path = ClaimPath(["realm_access", "roles"], .role)
+/// assert(path.path.count == 2 && path.type == .role)
+/// ```
+@derive(Equatable, Debug)
+public struct ClaimPath: Sendable {
+    public let path: String[>..]
+    public let type: ClaimType
+
+    public init(_ path: String[>..], _ type: ClaimType) {
+        self.path = path
+        self.type = type
+    }
+}

@@ -1633,7 +1633,9 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     BlockingQueue (bounded or not, completed, consumed
                     by a for loop),
                     Thread (spawn, scope, park, blockOn), JoinHandle,
-                    ThreadLocal, TaskLocal, parallelFor parallelInvoke
+                    ThreadLocal, TaskLocal, TaskLocals (captured, run
+                    elsewhere; a dataflow block's work has its maker's),
+                    parallelFor parallelInvoke
                     parallelForEach, an array's and a range's parallel,
                     parallelModify parallelSplit parallelSort (§6.7),
                     ConcurrentDictionary (sharded)
@@ -1792,6 +1794,14 @@ Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
 Sable.Crypto.X509   Certificate, CertificateVerifier (RFC 5280 paths, name
                     constraints, host names, revocation lists), TrustStore
                     (the system's), CertificateBuilder, CertificateRequest
+Sable.Security      Claim, ClaimType (OIDC names, .NET's URIs), Identity
+                    (scheme, name and role types, acting party), Principal
+                    (identities; current per task: Principal.with),
+                    ClaimMapping (a token's JSON claims: Entra ID, Auth0,
+                    Keycloak), ClaimsTransformation, ClaimRenaming; Policy
+                    (and, or, not; roles, claims, schemes, checks, named
+                    requirements), Authorizer, ResourceHandler,
+                    AuthorizationResult (why denied)
 Sable.Diagnostics   Logger (structured, with the current span's ids;
                     Logger.Of<T>, of T's name, which a container injects
                     through Sable.DependencyInjection; scopes in a
@@ -3964,6 +3974,43 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   in `Content-Language` unless it says one of its own.
 - **What is not here**: Fluent's isolation marks around placeables, and
   `DATETIME`.
+
+### Claims, principals and authorization
+
+`Sable.Security` is .NET's `System.Security.Claims` with the evaluation of
+ASP.NET Core's authorization policies, and nothing of HTTP (issue #279), so
+that a web handler, a gRPC service, a message's consumer, a job and a test
+share one model of who is calling.
+
+- **Values.** `Claim` (type, value, value type, issuer, original issuer,
+  properties), `Identity` (the scheme that authenticated it, its claims,
+  which type is its name and which its roles, the identity acting for it,
+  RFC 8693's `act`) and `Principal` (one or more identities) are
+  `Sendable`, `Serializable` and `Equatable`. A `ClaimType` is the OpenID
+  Connect name (`sub`, `email`, `role`); .NET's URIs are read as the name
+  they stand for, and `uri` gives them back.
+- **The current principal is task-local.** `principal.with { }` binds it
+  for the body, across every `await` and into the tasks spawned there; a
+  detached task begins anonymous. A dataflow block's work runs with the
+  task-locals of the code that made it (`TaskLocals`, Sable.Concurrency),
+  so a pipeline made under a principal works as it. Nothing is global or a
+  thread's.
+- **Tokens' claims.** `ClaimMapping` turns the JSON object a token
+  vouches for into an identity: `roles` a role each, `scope` and `scp` a
+  scope each, `act` the acting party, `iss` the issuer; `.auth0(namespace:)`
+  and `.keycloak(client:)` add those providers' ways (namespaced claims,
+  `realm_access` and `resource_access` roles). Reading and verifying a JWT
+  is the JOSE module's (#96), which gives it the payload.
+  `ClaimsTransformation` enriches a principal after authentication.
+- **Policies are values.** `Policy` is a union of requirements (authenticated,
+  roles, claims, schemes, a closure, a named requirement) composed with
+  `and`, `or` and `not`; `Authorizer` evaluates one, asking a named
+  requirement of its `ResourceHandler`s of the resource's type (generic
+  over it; any denial denies, else one allowing allows), and its
+  `AuthorizationResult` says why access was denied.
+- **What is not here**: attribute-based (Cedar-style) policies, a
+  `BootstrapContext`, and the web layer's authentication middleware (#102),
+  which binds the principal and calls an authorizer.
 
 ### Rate limiting
 

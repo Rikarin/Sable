@@ -3376,6 +3376,20 @@ void sable_task_cancel(void *handle) {
     free(handlers.items);
 }
 
+// A Task's 'isFinished' and 'isCancelled', by its handle, which the Task
+// keeps alive (its reference, "the program's"): whether it has finished,
+// children and all, and whether it was asked to stop. A handle of none has
+// no task running for it.
+bool sable_task_handle_finished(int64_t handle) {
+    SableTask *task = (SableTask *)(intptr_t)handle;
+    return task == NULL || __atomic_load_n(&task->done, __ATOMIC_ACQUIRE);
+}
+
+bool sable_task_handle_cancelled(int64_t handle) {
+    SableTask *task = (SableTask *)(intptr_t)handle;
+    return task != NULL && __atomic_load_n(&task->cancelled, __ATOMIC_ACQUIRE);
+}
+
 // 'Task.isCancelled': whether the running task has been cancelled.
 bool sable_task_is_cancelled(void) {
     return __atomic_load_n(&current_task->cancelled, __ATOMIC_ACQUIRE);

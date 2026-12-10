@@ -36,7 +36,93 @@ public final class RwLock<Value> {
     /// What the closure makes of the value, read alongside any other
     /// readers, while no one writes.
     public fn read<R, E: Error>(_ body: (Value) throws(E) -> R) throws(E) -> R {
-        let counted = Runtime.rwLockRead(lock)
+        return try reading(Runtime.rwLockRead(lock), body)
+    }
+
+    /// As 'read', if no writer writes or waits now: none, without waiting
+    /// and the closure not run, if one does — Rust's `try_read`, .NET's
+    /// `TryEnterReadLock(0)`.
+    ///
+    /// ```sable
+    /// let name = RwLock<String>("sable")
+    /// assert(name.readIfAvailable { $0.count } == 5)
+    /// ```
+    public fn readIfAvailable<R, E: Error>(_ body: (Value) throws(E) -> R) throws(E) -> R? {
+        let counted = Runtime.rwLockTryRead(lock)
+        if counted == 0 {
+            return none
+        }
+
+        return try reading(counted, body)
+    }
+
+    /// As 'read', if the writers are gone within so many nanoseconds: none,
+    /// the closure not run, if one writes or waits all that time. .NET's
+    /// `TryEnterReadLock(TimeSpan)`. No time or less only tries.
+    ///
+    /// ```sable
+    /// let name = RwLock<String>("sable")
+    /// assert(name.read(within: 1_000_000) { $0.count } == 5)
+    /// ```
+    public fn read<R, E: Error>(within nanoseconds: Int, _ body: (Value) throws(E) -> R) throws(E) -> R? {
+        let counted = Runtime.rwLockRead(lock, within: nanoseconds)
+        if counted == 0 {
+            return none
+        }
+
+        return try reading(counted, body)
+    }
+
+    /// What the closure makes of the value, read and changed alone: no one
+    /// else reads or writes until it is done.
+    public fn write<R, E: Error>(_ body: (inout Value) throws(E) -> R) throws(E) -> R {
+        Runtime.rwLockWrite(lock)
+        return try written(body)
+    }
+
+    /// As 'write', if no one reads or writes now: none, without waiting and
+    /// the closure not run, if someone does — Rust's `try_write`, .NET's
+    /// `TryEnterWriteLock(0)`.
+    ///
+    /// ```sable
+    /// let count = RwLock<Int>(1)
+    /// assert(count.writeIfAvailable { $0 += 1 } != none)
+    /// assert(count.read { $0 } == 2)
+    /// ```
+    public fn writeIfAvailable<R, E: Error>(_ body: (inout Value) throws(E) -> R) throws(E) -> R? {
+        if !Runtime.rwLockTryWrite(lock) {
+            return none
+        }
+
+        return try written(body)
+    }
+
+    /// As 'write', if the readers and writers are gone within so many
+    /// nanoseconds: none, the closure not run, if not. .NET's
+    /// `TryEnterWriteLock(TimeSpan)`. While it waits, readers that come
+    /// wait behind it, as for 'write'; no time or less only tries.
+    ///
+    /// ```sable
+    /// let count = RwLock<Int>(1)
+    /// assert(count.write(within: 1_000_000) { value -> Int in
+    ///     value += 1
+    ///     return value
+    /// } == 2)
+    /// ```
+    public fn write<R, E: Error>(within nanoseconds: Int, _ body: (inout Value) throws(E) -> R) throws(E) -> R? {
+        if !Runtime.rwLockWrite(lock, within: nanoseconds) {
+            return none
+        }
+
+        return try written(body)
+    }
+}
+
+extension RwLock {
+    // The closure run on the value, the lock taken to read already (where
+    // the reader counted itself); the lock let go after, whether it returns
+    // or throws.
+    fn reading<R, E: Error>(_ counted: Int, _ body: (Value) throws(E) -> R) throws(E) -> R {
         do {
             let result = try body(peek())
             Runtime.rwLockReadDone(lock, counted)
@@ -47,10 +133,9 @@ public final class RwLock<Value> {
         }
     }
 
-    /// What the closure makes of the value, read and changed alone: no one
-    /// else reads or writes until it is done.
-    public fn write<R, E: Error>(_ body: (inout Value) throws(E) -> R) throws(E) -> R {
-        Runtime.rwLockWrite(lock)
+    // The closure run on the value, the lock taken to write already; the
+    // value put back and the lock let go after, whether it returns or throws.
+    fn written<R, E: Error>(_ body: (inout Value) throws(E) -> R) throws(E) -> R {
         var value = take()
         do {
             let result = try body(&value)
@@ -63,9 +148,7 @@ public final class RwLock<Value> {
             throw error
         }
     }
-}
 
-extension RwLock {
     fn peek() -> Value {
         unsafe {
             return cell.load()

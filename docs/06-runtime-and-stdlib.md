@@ -1324,7 +1324,8 @@ Sable.IO.Ipc        LocalListener LocalStream (a Unix domain socket, or a
                     Windows named pipe, by name; LocalAccess, peer
                     credentials, Windows' messages), SharedMemory
                     (shm_open, a paging file's mapping), NamedSemaphore,
-                    NamedMutex NamedMutexGuard (below)
+                    NamedMutex NamedMutexGuard, NamedEvent (manual or
+                    auto reset: below)
 Sable.IO.Ports      SerialPort (termios, a COM port's DCB: rate, frames,
                     flow control, control lines, break, queues, the ports
                     there are), SerialOptions Parity StopBits FlowControl
@@ -1584,7 +1585,10 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     turn, idle timeout and maximum lifetime on a
                     Clock, validation, drained as it closes: what an
                     HTTP client's connections need),
-                    Mutex RwLock Condition Semaphore Barrier (phase
+                    Mutex RwLock (each tried, and timed: glibc's
+                    pthread_mutex_clocklock, elsewhere a condition the
+                    release wakes, runtime/locks.c)
+                    Condition Semaphore Barrier (phase
                     action, participants joining and leaving)
                     CountdownLatch (add, reset) ManualResetEvent
                     AutoResetEvent Once Lazy, AsyncMutex AsyncSemaphore,
@@ -1603,7 +1607,8 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     withTimeout, race, whenAll/whenAny/whenEach,
                     Task.sleep(for:), Timer, Interval, TestClock; each, and
                     the timed operators and cancel(after:), on any Clock
-                    (Task, TaskGroup, WaitList, AsyncSequence with map,
+                    (Task (isFinished, isCancellationRequested),
+                    TaskGroup, WaitList, AsyncSequence with map,
                     filter, compactMap, flatMap, prefix, dropFirst,
                     drop(while:), enumerated, scan, chained, distinct,
                     chunked, reduce, first(where:), allSatisfy, count,
@@ -3636,6 +3641,17 @@ throws `Unsupported`.
   shared with no one (Windows): a holder that ends lets it go, as .NET's
   abandoned mutex, and a thread-affine Windows mutex is no use to tasks that
   move between threads. Waiting polls as a semaphore's does.
+- **NamedEvent.** Shared memory of the name (64 bytes: a magic word, the
+  mode, a state word), every operation one compare-and-swap of the state:
+  for manual reset the set bit and a count of sets (a waiter goes once set,
+  or set since it began), for auto reset the set bit, the waiters and the
+  sets given to waiters (a set with a waiter there gives it one, which a
+  reset does not take back). So it is exact, and the same, on every system
+  with shared memory; Windows' `CreateEvent` would be exact only to a thread
+  blocked in a kernel wait, and a task does not block its thread. Waiting
+  polls as a semaphore's does. An auto event's waiter in a process that ends
+  leaves its count, so a set may go to it; WASI and Android (no shared
+  memory by name) are Unsupported.
 - **SerialPort.** POSIX opens the device O_NOCTTY and nonblocking, takes it
   with TIOCEXCL, and sets it raw (cfmakeraw, VMIN 1) with the frame, CRTSCTS
   or IXON/IXOFF; Linux takes termios's named rates and any other by

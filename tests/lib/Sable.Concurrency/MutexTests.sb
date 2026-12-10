@@ -109,6 +109,104 @@ fn aHeldMutexIsNotAvailable() {
     assertEqual(n.withLockIfAvailable { $0 }, 2)
 }
 
+// ---- Timed acquires ------------------------------------------------------------
+// The holder is another thread, which takes the lock and then waits at a
+// gate the test opens: a wait that must fail is a millisecond long against
+// a lock that is held all that time, one that must succeed is given a
+// minute and ended by the holder letting go.
+
+@test
+fn aTimedAcquireGivesUpWhileAnotherThreadHoldsTheLock() {
+    let n = Mutex<Int>(1)
+    let held = ManualResetEvent()
+    let letGo = ManualResetEvent()
+    let holder = Thread.spawn {
+        n.withLock { value in
+            value += 1
+            held.set()
+            letGo.wait()
+        }
+    }
+
+    held.wait()
+    expect(n.withLock(within: 1_000_000) { $0 } == none)
+    expect(n.withLock(within: 0) { $0 } == none)
+    expect(n.withLock(within: -5) { $0 } == none)
+    letGo.set()
+    holder.join()
+    assertEqual(n.withLock(within: 1_000_000) { $0 }, 2)
+    assertEqual(n.withLock(within: 0) { $0 }, 2)
+}
+
+@test(arguments: [1, 4])
+fn timedAcquiresTakeTheLockOnceTheHolderLetsGo(waiters: Int) {
+    let n = Mutex<Int>(0)
+    let held = ManualResetEvent()
+    let letGo = ManualResetEvent()
+    let holder = Thread.spawn {
+        n.withLock { value in
+            held.set()
+            letGo.wait()
+            value = 5
+        }
+    }
+
+    held.wait()
+    let waiting = (0..<waiters).map { _ in
+        Thread.spawn { () -> Int in
+            return n.withLock(within: 60_000_000_000) { value -> Int in
+                value += 1
+                return value
+            } ?? -1
+        }
+    }
+
+    letGo.set()
+    holder.join()
+    var seen: Int[>..] = []
+    var expected: Int[>..] = []
+    for thread in waiting {
+        seen.append(thread.join())
+        expected.append(6 + expected.count)
+    }
+
+    assertEqual(seen.sorted(), expected)
+}
+
+@test
+fn aTimedAcquireTakesALockLetGoByAConditionsWait() {
+    // The other thread lets the lock go by waiting on the condition, which
+    // does not go through the mutex's own release: the timed waiter finds
+    // it free all the same.
+    let n = Mutex<Int>(0)
+    let ready = Condition()
+    let waiter = Thread.spawn { () -> Int in
+        return n.withLock(when: ready, { $0 > 0 }) { $0 }
+    }
+
+    let taken = n.withLock(within: 60_000_000_000) { value -> Bool in
+        value = 3
+        return true
+    }
+
+    ready.notifyAll()
+    expect(taken == true)
+    assertEqual(waiter.join(), 3)
+}
+
+@test
+fn aTimedAcquireKeepsWhatAThrowingClosureLeft() {
+    let n = Mutex<Int>(1)
+    expectThrows {
+        _ = try n.withLock(within: 1_000_000) { value -> Int in
+            value = 9
+            throw Failure()
+        }
+    }
+
+    assertEqual(n.withLock { $0 }, 9)
+}
+
 // Counts down as it goes.
 final class Held {
     let live: Atomic<Int>

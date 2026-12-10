@@ -171,6 +171,158 @@ fn aWriterWaitsForTheReadersAndGoesBeforeLaterOnes() async {
     await first.value
 }
 
+// ---- Tried and timed acquires --------------------------------------------------
+// The holder is another thread, which takes the lock and then waits at a
+// gate the test opens: a wait that must fail is a millisecond long against
+// a lock held all that time, one that must succeed is given a minute and
+// ended by the holder letting go.
+
+// A thread holding the lock, to read or to write, until 'letGo' is set.
+fn holding(_ table: RwLock<Int>, writes: Bool, _ held: ManualResetEvent, _ letGo: ManualResetEvent) -> JoinHandle<(), Never> {
+    return Thread.spawn {
+        if writes {
+            table.write { value in
+                held.set()
+                letGo.wait()
+                value += 10
+            }
+        } else {
+            table.read { _ in
+                held.set()
+                letGo.wait()
+            }
+        }
+    }
+}
+
+@test
+fn aWriterHeldOffMakesTriedAndTimedAcquiresGiveUp() {
+    let table = RwLock<Int>(1)
+    let held = ManualResetEvent()
+    let letGo = ManualResetEvent()
+    let writer = holding(table, writes: true, held, letGo)
+    held.wait()
+    expect(table.readIfAvailable { $0 } == none)
+    expect(table.read(within: 1_000_000) { $0 } == none)
+    expect(table.read(within: 0) { $0 } == none)
+    expect(table.writeIfAvailable { $0 } == none)
+    expect(table.write(within: 1_000_000) { $0 } == none)
+    expect(table.write(within: -1) { $0 } == none)
+    letGo.set()
+    writer.join()
+    assertEqual(table.readIfAvailable { $0 }, 11)
+    assertEqual(table.writeIfAvailable { value -> Int in
+        value += 1
+        return value
+    }, 12)
+}
+
+@test
+fn aReaderHeldOffMakesWritersGiveUpAndLetsOtherReadersIn() {
+    let table = RwLock<Int>(1)
+    let held = ManualResetEvent()
+    let letGo = ManualResetEvent()
+    let reader = holding(table, writes: false, held, letGo)
+    held.wait()
+    expect(table.writeIfAvailable { $0 } == none)
+    expect(table.write(within: 1_000_000) { $0 } == none)
+    // The writers gave up: readers are not held back by them.
+    assertEqual(table.readIfAvailable { $0 }, 1)
+    assertEqual(table.read(within: 1_000_000) { $0 }, 1)
+    letGo.set()
+    reader.join()
+    assertEqual(table.write(within: 1_000_000) { value -> Int in
+        value += 1
+        return value
+    }, 2)
+}
+
+@test
+fn aTimedReaderGetsInOnceTheWriterLetsGo() {
+    let table = RwLock<Int>(1)
+    let held = ManualResetEvent()
+    let letGo = ManualResetEvent()
+    let writer = holding(table, writes: true, held, letGo)
+    held.wait()
+    let reader = Thread.spawn { () -> Int in
+        return table.read(within: 60_000_000_000) { $0 } ?? -1
+    }
+
+    letGo.set()
+    writer.join()
+    assertEqual(reader.join(), 11)
+}
+
+@test
+fn aTimedWriterGetsInOnceTheReaderLetsGo() {
+    let table = RwLock<Int>(1)
+    let held = ManualResetEvent()
+    let letGo = ManualResetEvent()
+    let reader = holding(table, writes: false, held, letGo)
+    held.wait()
+    let writer = Thread.spawn { () -> Int in
+        return table.write(within: 60_000_000_000) { value -> Int in
+            value += 1
+            return value
+        } ?? -1
+    }
+
+    letGo.set()
+    reader.join()
+    assertEqual(writer.join(), 2)
+}
+
+@test
+fn aTimedWriterGetsInOnceTheWriterBeforeItLetsGo() {
+    let table = RwLock<Int>(1)
+    let held = ManualResetEvent()
+    let letGo = ManualResetEvent()
+    let first = holding(table, writes: true, held, letGo)
+    held.wait()
+    let second = Thread.spawn { () -> Int in
+        return table.write(within: 60_000_000_000) { value -> Int in
+            value += 1
+            return value
+        } ?? -1
+    }
+
+    letGo.set()
+    first.join()
+    assertEqual(second.join(), 12)
+}
+
+@test
+fn triedAndTimedAcquiresLetTheLockGoWhenTheyThrow() {
+    let n = RwLock<Int>(1)
+    expectThrows {
+        _ = try n.readIfAvailable { value -> Int in
+            throw Failure()
+        }
+    }
+
+    expectThrows {
+        _ = try n.read(within: 1_000_000) { value -> Int in
+            throw Failure()
+        }
+    }
+
+    expectThrows {
+        _ = try n.writeIfAvailable { value -> Int in
+            value = 4
+            throw Failure()
+        }
+    }
+
+    expectThrows {
+        _ = try n.write(within: 1_000_000) { value -> Int in
+            value += 1
+            throw Failure()
+        }
+    }
+
+    assertEqual(n.writeIfAvailable { $0 }, 5)
+}
+
 struct Tally {
     var count: Int
     var text: String

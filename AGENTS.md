@@ -189,7 +189,7 @@ sharded), the bootstrap, WASI, iOS, Android, the VS Code extension, the
 NumPy conformance job) runs on every push to master and every pull request.
 `coverage.yml` (the thresholds), `benchmarks.yml` (the comparison tables),
 `compiler-tests.yml` (the `tests/compiler` cases marked `nightly`) and
-`fuzz.yml` run nightly at 04:00 UTC on master. All can be
+`fuzz.yml` run nightly at 03:42 UTC on master. All can be
 dispatched on a pushed branch (`gh workflow run <file> --ref <branch>`)
 before merging to master: dispatch coverage for library changes and
 benchmarks for changes that can move them, rather than waiting for the night.

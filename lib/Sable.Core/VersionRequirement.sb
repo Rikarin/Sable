@@ -183,26 +183,27 @@ public struct VersionRequirement {
         return VersionRequirement(text: "\(text) || \(other.text)", alternatives: result)
     }
 
-    // One more than the number, or Overflow: past the largest there is no next version.
-    static fn next(_ n: Int) throws(ParseError) -> Int {
+    // One more than the number: past the largest there is no next version,
+    // and the comparator at 'at' cannot end a range there.
+    static fn next(_ n: Int, at: Int) throws(ParseError) -> Int {
         if n == Int.max {
-            throw .Overflow
+            throw .Malformed(at: at, reason: "its numbers are too large to have a next version")
         }
 
         return n + 1
     }
 
     // The first version past what a partial version names: past 1.2 is 1.3.0.
-    static fn past(_ numbers: Int[>..]) throws(ParseError) -> Version {
+    static fn past(_ numbers: Int[>..], at: Int) throws(ParseError) -> Version {
         if numbers.count == 1 {
-            return Version(try VersionRequirement.next(numbers[0]), 0, 0)
+            return Version(try VersionRequirement.next(numbers[0], at: at), 0, 0)
         }
 
         if numbers.count == 2 {
-            return Version(numbers[0], try VersionRequirement.next(numbers[1]), 0)
+            return Version(numbers[0], try VersionRequirement.next(numbers[1], at: at), 0)
         }
 
-        return Version(numbers[0], numbers[1], try VersionRequirement.next(numbers[2]))
+        return Version(numbers[0], numbers[1], try VersionRequirement.next(numbers[2], at: at))
     }
 
     // The version, whole or partial, from..<to: up to three numbers, the
@@ -211,7 +212,7 @@ public struct VersionRequirement {
     // which is checked and dropped.
     static fn partial(_ scalars: Char[>..], _ from: Int, _ to: Int) throws(ParseError) -> PartialVersion {
         if from >= to {
-            throw .Invalid(at: from)
+            throw .Malformed(at: from, reason: "a version is missing")
         }
 
         // Build metadata goes first: a '-' in it ('1.0.0+b-2') starts no
@@ -230,7 +231,7 @@ public struct VersionRequirement {
             let stop = Version.find(scalars, '.', at, dash)
             parts += 1
             if parts > 3 {
-                throw .Invalid(at: at)
+                throw .Malformed(at: at, reason: "a version has at most major.minor.patch")
             }
 
             let c = scalars[at]
@@ -238,7 +239,7 @@ public struct VersionRequirement {
                 wildcard = true
             } else if wildcard {
                 // Nothing but a wildcard may follow one.
-                throw .Invalid(at: at)
+                throw .Malformed(at: at, reason: "nothing may follow a wildcard")
             } else {
                 numbers.append(try Version.number(scalars, at, stop))
             }
@@ -249,13 +250,13 @@ public struct VersionRequirement {
 
             at = stop + 1
             if at >= dash {
-                throw .InvalidDigit(at: at)
+                throw .Malformed(at: at, reason: "a number is missing after a '.'")
             }
         }
 
         if dash < plus && numbers.count < 3 {
             // A pre-release needs major.minor.patch.
-            throw .Invalid(at: dash)
+            throw .Malformed(at: dash, reason: "a pre-release needs major.minor.patch")
         }
 
         let preRelease = dash < plus ? try Version.identifiers(scalars, dash + 1, plus, preRelease: true) : []
@@ -290,14 +291,14 @@ public struct VersionRequirement {
         }
 
         if start >= to {
-            throw .Invalid(at: start)
+            throw .Malformed(at: start, reason: op.count > 0 ? "'\(op)' has no version after it" : "a version is missing")
         }
 
         let version = try VersionRequirement.partial(scalars, start, to)
         let numbers = version.numbers
         if numbers.count == 0 {
             if op.count > 0 && !npm {
-                throw .Invalid(at: start)
+                throw .Malformed(at: start, reason: "a wildcard cannot follow '\(op)'")
             }
 
             // Nothing is below or above every version.
@@ -305,7 +306,7 @@ public struct VersionRequirement {
         }
 
         if version.wildcard && op.count > 0 && !npm {
-            throw .Invalid(at: start)
+            throw .Malformed(at: start, reason: "a wildcard cannot follow '\(op)'")
         }
 
         let major = numbers[0]
@@ -314,28 +315,28 @@ public struct VersionRequirement {
         let exact = numbers.count == 3
         var result = VersionBounds.everything("")
         if version.wildcard && op == "" {
-            result = VersionBounds.range(low, try VersionRequirement.past(numbers))
+            result = VersionBounds.range(low, try VersionRequirement.past(numbers, at: start))
         } else if op == "^" || (op == "" && !npm) {
-            let high = major > 0 ? Version(try VersionRequirement.next(major), 0, 0)
+            let high = major > 0 ? Version(try VersionRequirement.next(major, at: start), 0, 0)
                 : numbers.count == 1 ? Version(1, 0, 0)
-                : minor > 0 ? Version(0, try VersionRequirement.next(minor), 0)
+                : minor > 0 ? Version(0, try VersionRequirement.next(minor, at: start), 0)
                 : numbers.count == 2 ? Version(0, 1, 0)
-                : Version(0, 0, try VersionRequirement.next(numbers[2]))
+                : Version(0, 0, try VersionRequirement.next(numbers[2], at: start))
             result = VersionBounds.range(low, high)
         } else if op == "~" {
-            result = VersionBounds.range(low, numbers.count == 1 ? Version(try VersionRequirement.next(major), 0, 0) : Version(major, try VersionRequirement.next(minor), 0))
+            result = VersionBounds.range(low, numbers.count == 1 ? Version(try VersionRequirement.next(major, at: start), 0, 0) : Version(major, try VersionRequirement.next(minor, at: start), 0))
         } else if op == "=" || op == "" {
-            result = exact ? VersionBounds.bounded(low, true, low, true) : VersionBounds.range(low, try VersionRequirement.past(numbers))
+            result = exact ? VersionBounds.bounded(low, true, low, true) : VersionBounds.range(low, try VersionRequirement.past(numbers, at: start))
         } else if op == ">=" {
             result = VersionBounds.bounded(low, true, none, false)
         } else if op == ">" {
-            result = exact ? VersionBounds.bounded(low, false, none, false) : VersionBounds.bounded(try VersionRequirement.past(numbers), true, none, false)
+            result = exact ? VersionBounds.bounded(low, false, none, false) : VersionBounds.bounded(try VersionRequirement.past(numbers, at: start), true, none, false)
         } else if op == "<" {
             // Cargo's '<1.2.3' refuses 1.2.3's pre-releases; npm's leaves
             // them to its rule for pre-releases.
             result = VersionBounds.bounded(none, false, exact && (npm || low.isPreRelease) ? low : low.firstPreRelease, false)
         } else {
-            result = exact ? VersionBounds.bounded(none, false, low, true) : VersionBounds.bounded(none, false, (try VersionRequirement.past(numbers)).firstPreRelease, false)
+            result = exact ? VersionBounds.bounded(none, false, low, true) : VersionBounds.bounded(none, false, (try VersionRequirement.past(numbers, at: start)).firstPreRelease, false)
         }
 
         return result.naming(low, npm: npm)
@@ -353,7 +354,7 @@ public struct VersionRequirement {
             upper = last.low
             upperInclusive = true
         } else if last.numbers.count > 0 {
-            upper = (try VersionRequirement.past(last.numbers)).firstPreRelease
+            upper = (try VersionRequirement.past(last.numbers, at: bFrom)).firstPreRelease
         }
 
         var result = VersionBounds.bounded(lower, true, upper, upperInclusive)
@@ -369,7 +370,7 @@ public struct VersionRequirement {
         let opening = scalars[from]
         let close = scalars[to - 1]
         if to - from < 3 || (close != ']' && close != ')') {
-            throw .Invalid(at: to - 1)
+            throw .Malformed(at: to - 1, reason: "an interval ends with ']' or ')'")
         }
 
         let comma = Version.find(scalars, ',', from + 1, to - 1)
@@ -377,11 +378,11 @@ public struct VersionRequirement {
         if comma == to - 1 {
             // '[1.2]': that version alone.
             guard let only = lower else {
-                throw .Invalid(at: from)
+                throw .Malformed(at: from, reason: "an interval needs a version")
             }
 
             if opening != '[' || close != ']' {
-                throw .Invalid(at: from)
+                throw .Malformed(at: from, reason: "an interval of one version is written '[x.y.z]'")
             }
 
             return VersionBounds.bounded(only, true, only, true).naming(only, npm: npm)
@@ -389,7 +390,7 @@ public struct VersionRequirement {
 
         let upper = try VersionRequirement.intervalEnd(scalars, comma + 1, to - 1)
         if lower == none && upper == none {
-            throw .Invalid(at: from)
+            throw .Malformed(at: from, reason: "an interval needs at least one end")
         }
 
         var result = VersionBounds.bounded(lower, opening == '[', upper, close == ']')
@@ -423,7 +424,7 @@ public struct VersionRequirement {
 
         let version = try VersionRequirement.partial(scalars, first, last)
         if version.wildcard {
-            throw .Invalid(at: first)
+            throw .Malformed(at: first, reason: "an interval's end cannot be a wildcard")
         }
 
         return version.low
@@ -471,7 +472,7 @@ public struct VersionRequirement {
             }
 
             if from == to {
-                throw .Invalid(at: from)
+                throw .Malformed(at: from, reason: "it has an empty comparator")
             }
 
             result = result.intersection(try VersionRequirement.single(scalars, from, to, npm: false))
@@ -567,7 +568,7 @@ public struct VersionRequirement {
         }
 
         if first == last && !npm {
-            throw .Empty
+            throw .Malformed(at: first, reason: "it is empty")
         }
 
         var alternatives: VersionBounds[>..] = []
@@ -588,7 +589,7 @@ public struct VersionRequirement {
             if npm {
                 bounds = try VersionRequirement.npmAlternative(scalars, from, to)
             } else if from == to {
-                throw .Invalid(at: from)
+                throw .Malformed(at: from, reason: "it has an empty alternative")
             } else {
                 bounds = try VersionRequirement.cargoAlternative(scalars, from, to)
             }

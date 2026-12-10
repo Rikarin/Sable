@@ -66,14 +66,13 @@ struct PackageOperations {
             throw PackageError("'\(name)' is not a package name")
         }
 
-        var requirement: VersionReq? = none
+        var requirement: VersionRequirement? = none
         if let text = requirementText {
-            let (parsed, error) = VersionReq.parse(text)
-            guard let made = parsed else {
-                throw PackageError("'\(text)': \(error)")
+            do {
+                requirement = try VersionRequirement.parse(text)
+            } catch {
+                throw PackageError("'\(text)' is not a version requirement: \(error.description())")
             }
-
-            requirement = made
         }
 
         var value = ""
@@ -110,25 +109,25 @@ struct PackageOperations {
 
             if let wanted = requirement {
                 if !available.contains(where: { wanted.matches($0.version) }) {
-                    throw PackageError("no version of \(name) matches '\(wanted.text)'; there are \(available.map { $0.version.description }.joined(separator: ", "))")
+                    throw PackageError("no version of \(name) matches '\(wanted.text)'; there are \(available.map { $0.version.toString() }.joined(separator: ", "))")
                 }
             } else {
-                var latest: SemVersion? = none
+                var latest: Version? = none
                 for entry in available {
-                    if !entry.version.isPrerelease && (latest == none || entry.version.compare(latest) > 0) {
+                    if !entry.version.isPreRelease && (latest == none || entry.version > latest) {
                         latest = entry.version
                     }
                 }
 
                 if latest == none {
                     for entry in available {
-                        if latest == none || entry.version.compare(latest) > 0 {
+                        if latest == none || entry.version > latest {
                             latest = entry.version
                         }
                     }
                 }
 
-                requirement = VersionReq.parse(latest!.description).0
+                requirement = try! VersionRequirement.parse(latest!.toString())
             }
 
             value = TomlText.quote(requirement!.text)
@@ -195,7 +194,7 @@ struct PackageOperations {
 
         let graph = try PackageGraph.resolve(workspace, ResolveOptions(update: wanted))
         var changes: String[>..] = []
-        var old: Dictionary<String, SemVersion> = [:]
+        var old: Dictionary<String, Version> = [:]
         if let held = before {
             for pkg in held.packages {
                 old[pkg.name] = pkg.version
@@ -205,10 +204,10 @@ struct PackageOperations {
         for pkg in graph.lock.packages {
             if let version = old[pkg.name] {
                 if version != pkg.version {
-                    changes.append("    Updating \(pkg.name) v\(version.description) -> v\(pkg.version.description)")
+                    changes.append("    Updating \(pkg.name) v\(version) -> v\(pkg.version)")
                 }
             } else {
-                changes.append("      Adding \(pkg.name) v\(pkg.version.description)")
+                changes.append("      Adding \(pkg.name) v\(pkg.version)")
             }
         }
 
@@ -221,7 +220,7 @@ struct PackageOperations {
 
         gone.sort()
         for name in gone {
-            changes.append("    Removing \(name) v\(old[name]!.description)")
+            changes.append("    Removing \(name) v\(old[name]!)")
         }
 
         for change in changes {
@@ -358,7 +357,7 @@ struct PackageOperations {
     /// What a dry run prints: every file and its size, the checksum, and
     /// the dependencies recorded.
     static fn describe(_ plan: PublishPlan) -> String {
-        var text = "   Packaging \(plan.pkg.name) v\(plan.pkg.version.description) (\(plan.pkg.directory))\n"
+        var text = "   Packaging \(plan.pkg.name) v\(plan.pkg.version) (\(plan.pkg.directory))\n"
         var paths: String[>..] = []
         for (path, _) in plan.files {
             paths.append(path)
@@ -404,13 +403,13 @@ struct PackageOperations {
             let wanted = PackageOperations.versionTags(pkg)
             if !tags.contains(where: { wanted.contains($0) }) {
                 let has = tags.isEmpty ? "it has none" : "it has \(tags.joined(separator: ", "))"
-                throw PackageError("the commit being published has no tag for \(pkg.version.description) (\(has)); tag it with 'git tag \(wanted[0])', or pass --allow-untagged")
+                throw PackageError("the commit being published has no tag for \(pkg.version) (\(has)); tag it with 'git tag \(wanted[0])', or pass --allow-untagged")
             }
         }
 
         let registry = given ?? (try PackageEnvironment.registryFor(workspace))
         if try registry.entry(pkg.name, pkg.version) != none {
-            throw PackageError("\(pkg.name) \(pkg.version.description) is already published, and a published version never changes: publish a new version")
+            throw PackageError("\(pkg.name) \(pkg.version) is already published, and a published version never changes: publish a new version")
         }
 
         var plan = try PackageOperations.plan(workspace, pkg)
@@ -426,7 +425,7 @@ struct PackageOperations {
 
         let key = try Registry.loadOrCreateKey(PackageEnvironment.keyPath, log: true)
         plan.entry = try registry.publish(plan.entry, plan.archive, key)
-        GlobalOptions.status("   Published \(pkg.name) v\(pkg.version.description) to \(registry.location)")
+        GlobalOptions.status("   Published \(pkg.name) v\(pkg.version) to \(registry.location)")
         return plan
     }
 
@@ -465,7 +464,7 @@ struct PackageOperations {
             throw PackageError("internal error: the tests of \(pkg.name) did not build:\n\(build.output)")
         }
 
-        GlobalOptions.status("     Testing \(pkg.name) v\(pkg.version.description): \(result.testCount) test(s)")
+        GlobalOptions.status("     Testing \(pkg.name) v\(pkg.version): \(result.testCount) test(s)")
         var completed: Completed? = none
         do {
             completed = try Thread.blockOn {
@@ -483,7 +482,7 @@ struct PackageOperations {
     /// The tag names that mark a version.
     static fn versionTags(_ pkg: LocalPackage) -> String[>..] {
         let name = LocalPackage.binaryName(pkg.name)
-        let v = pkg.version.description
+        let v = pkg.version.toString()
         return ["v\(v)", v, "\(name)-v\(v)", "\(name)@\(v)", "\(pkg.name)@\(v)"]
     }
 
@@ -499,7 +498,7 @@ struct PackageOperations {
         }
 
         var tags: String[>..] = []
-        for line in SemVersion.splitAll(output, '\n') {
+        for line in output.split(separator: '\n') {
             if !line.isEmpty {
                 tags.append(line.trimmed())
             }
@@ -544,7 +543,7 @@ struct PackageOperations {
     }
 
     /// 'sable yank <pkg>@<version> [--undo]'.
-    static fn yank(_ workspace: Workspace?, _ name: String, _ version: SemVersion, _ undo: Bool, registry given: (any PackageRegistry)?) throws(PackageError) {
+    static fn yank(_ workspace: Workspace?, _ name: String, _ version: Version, _ undo: Bool, registry given: (any PackageRegistry)?) throws(PackageError) {
         let registry = given ?? (try PackageEnvironment.open(PackageEnvironment.registryLocation(workspace)))
         if !File.exists(PackageEnvironment.keyPath) {
             throw PackageError("there is no publishing key at \(PackageEnvironment.keyPath); only the package's owner may yank it")
@@ -552,7 +551,7 @@ struct PackageOperations {
 
         let key = try Registry.loadOrCreateKey(PackageEnvironment.keyPath)
         try registry.yank(name, version, key, !undo)
-        GlobalOptions.status("\(undo ? "   Unyanked" : "      Yanked") \(name) v\(version.description)")
+        GlobalOptions.status("\(undo ? "   Unyanked" : "      Yanked") \(name) v\(version)")
     }
 
     /// 'sable vendor': copies every registry package the lock file holds
@@ -582,8 +581,8 @@ struct PackageOperations {
                 }
             }
 
-            vendored.append("\(locked.name) v\(locked.version.description)")
-            GlobalOptions.status("   Vendoring \(locked.name) v\(locked.version.description) to \(workspace.relative(target))")
+            vendored.append("\(locked.name) v\(locked.version)")
+            GlobalOptions.status("   Vendoring \(locked.name) v\(locked.version) to \(workspace.relative(target))")
         }
 
         if Directory.exists(workspace.vendorDirectory) {

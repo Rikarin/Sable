@@ -80,7 +80,7 @@ struct GitReference {
 /// A dependency as a manifest declares it.
 struct DependencySpec {
     var name: String
-    var version: VersionReq?
+    var version: VersionRequirement?
     var path: String?
     var git: String?
     var optional: Bool
@@ -93,7 +93,7 @@ struct DependencySpec {
 
     /// What a resolver holds it to: the version written, or any version of a
     /// path dependency.
-    var requirement: VersionReq => version ?? VersionReq.anything
+    var requirement: VersionRequirement => version ?? VersionRequirement.anyVersion
 
     /// Whether it applies to a build for this machine: always, unless its
     /// 'when' names another operating system or architecture.
@@ -131,12 +131,10 @@ struct DependencyCondition {
     }
 
     static fn parse(_ text: String) -> (String, String)? {
-        guard let opening = SemVersion.indexOf(text, '('), opening > 0, text.hasSuffix(")") else {
+        guard let (kind, inside) = text.splitOnce("("), !kind.isEmpty, text.hasSuffix(")") else {
             return none
         }
 
-        let kind = SemVersion.before(text, opening)
-        let inside = SemVersion.after(text, opening)
         let value = String(inside.prefix(inside.count - 1))
         if kind == "os" && ["macos", "linux", "windows", "wasi", "browser", "ios", "android"].contains(value) {
             return (kind, value)
@@ -295,7 +293,7 @@ struct BuildSpec {
 /// '[package]'.
 struct PackageInfo {
     let name: String
-    let version: SemVersion
+    let version: Version
     let edition: String
     let authors: String[>..]
     let license: String?
@@ -509,7 +507,7 @@ final class Manifest {
 
     /// '^([a-z][a-z0-9_-]*/)?[a-z][a-z0-9_-]*$'.
     static fn isValidPackageName(_ name: String) -> Bool {
-        let parts = SemVersion.splitAll(name, '/')
+        let parts = name.split(separator: '/')
         if parts.count > 2 {
             return false
         }
@@ -995,20 +993,19 @@ final class ManifestReader {
         }
 
         let versionText = string(table, "version", "package.version")
-        var version: SemVersion? = none
+        var version: Version? = none
         if versionText == none && table.get("version") == none {
             error(table, "package", "package.version", "a package needs a version")
         } else if let text = versionText {
-            let (parsed, problem) = SemVersion.parse(text)
-            if let v = parsed {
-                version = v
-            } else {
-                error(table, "version", "package.version", "'\(text)' is not a semantic version: \(problem)")
+            do {
+                version = try Version.parse(text)
+            } catch {
+                self.error(table, "version", "package.version", "'\(text)' is not a semantic version: \(error.description())")
             }
         }
 
         let edition = string(table, "edition", "package.edition") ?? Manifest.defaultEdition
-        if edition.count != 4 || !SemVersion.allDigits(edition) {
+        if edition.count != 4 || !edition.toArray().allSatisfy({ $0.isAsciiDigit }) {
             error(table, "edition", "package.edition", "'\(edition)' is not an edition: an edition is a year, like \"\(Manifest.defaultEdition)\"")
         }
 
@@ -1061,7 +1058,7 @@ final class ManifestReader {
     }
 
     static fn isRelativeWithin(_ path: String) -> Bool =>
-        !path.isEmpty && !FileGlob.isRooted(path) && !SemVersion.splitAll(path.replacing("\\", with: "/"), '/').contains("..")
+        !path.isEmpty && !FileGlob.isRooted(path) && !path.replacing("\\", with: "/").split(separator: '/').contains("..")
 
     fn readWorkspace(_ table: TomlValue) -> WorkspaceSpec {
         for key in table.keys {
@@ -1090,9 +1087,10 @@ final class ManifestReader {
             }
 
             if let version = shared.get("version"), version.isString {
-                let (_, problem) = SemVersion.parse(version.text)
-                if !problem.isEmpty {
-                    error(shared, "version", "workspace.package.version", "'\(version.text)' is not a semantic version: \(problem)")
+                do {
+                    _ = try Version.parse(version.text)
+                } catch {
+                    self.error(shared, "version", "workspace.package.version", "'\(version.text)' is not a semantic version: \(error.description())")
                 }
             }
         }
@@ -1175,7 +1173,7 @@ final class ManifestReader {
             }
 
             let versionText = string(detail, "version", "\(path).version")
-            var version: VersionReq? = none
+            var version: VersionRequirement? = none
             if let text = versionText {
                 version = requirement(text, detail.get("version")!, "\(path).version")
             }
@@ -1275,14 +1273,13 @@ final class ManifestReader {
         return made
     }
 
-    fn requirement(_ text: String, _ value: TomlValue, _ path: String) -> VersionReq? {
-        let (requirement, problem) = VersionReq.parse(text)
-        if let found = requirement {
-            return found
+    fn requirement(_ text: String, _ value: TomlValue, _ path: String) -> VersionRequirement? {
+        do {
+            return try VersionRequirement.parse(text)
+        } catch {
+            errorAt(value, path, "'\(text)' is not a version requirement: \(error.description())")
+            return none
         }
-
-        errorAt(value, path, problem)
-        return none
     }
 
     fn readFeatures(_ root: TomlValue, _ dependencies: DependencySpec[>..]) -> Dictionary<String, String[>..]> {
@@ -1321,8 +1318,8 @@ final class ManifestReader {
                     if !optional.contains(named) {
                         error(featureTable, name, path, all.contains(named) ? "'\(value)' names a dependency that is not optional: mark it 'optional = true'" : "'\(value)' names no dependency")
                     }
-                } else if let slash = SemVersion.indexOf(value, '/'), slash > 0 {
-                    var dependency = SemVersion.before(value, slash)
+                } else if let (before, _) = value.splitOnce("/"), !before.isEmpty {
+                    var dependency = before
                     while dependency.hasSuffix("?") {
                         dependency = String(dependency.prefix(dependency.count - 1))
                     }

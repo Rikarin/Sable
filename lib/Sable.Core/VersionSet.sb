@@ -1,0 +1,450 @@
+module Sable.Core
+
+/// A set of versions, as a union of disjoint intervals: closed under union,
+/// intersection, complement and difference, which a `VersionRequirement`
+/// is not (the versions below `^1.2` are no requirement). It is the algebra
+/// a dependency resolver needs (PubGrub's terms), and what
+/// `VersionRequirement.versions` gives: the versions between a
+/// requirement's bounds, pre-releases and all, its rule for pre-releases
+/// left to whoever uses the set.
+///
+/// ```sable
+/// let a = (try! VersionRequirement.parse("^1.2")).versions
+/// let b = (try! VersionRequirement.parse(">=1.5, <3")).versions
+/// assert(a.intersection(b).toString() == "^1.5.0")
+/// assert(a.union(b).complement().toString() == "<1.2.0 or >=3.0.0-0")
+/// assert(a.subtracting(b).isDisjoint(with: b) && a.intersection(b).isSubset(of: a))
+/// assert(a.contains(try! Version.parse("1.9.0-rc.1")))
+/// ```
+public struct VersionSet {
+    // Sorted by their lower bounds, none empty, none touching the next.
+    let intervals: VersionInterval[>..]
+
+    init(intervals: VersionInterval[>..]) {
+        self.intervals = intervals
+    }
+
+    /// Every version.
+    ///
+    /// ```sable
+    /// assert(VersionSet.anyVersion.contains(Version(0, 0, 0)) && VersionSet.anyVersion.isAnyVersion)
+    /// ```
+    public static var anyVersion: VersionSet {
+        get {
+            return VersionSet(intervals: [VersionInterval(lower: none, lowerInclusive: false, upper: none, upperInclusive: false)])
+        }
+    }
+
+    /// No version.
+    ///
+    /// ```sable
+    /// assert(VersionSet.noVersion.isEmpty && VersionSet.noVersion.complement().isAnyVersion)
+    /// ```
+    public static var noVersion: VersionSet {
+        get {
+            return VersionSet(intervals: [])
+        }
+    }
+
+    /// That version alone.
+    ///
+    /// ```sable
+    /// let one = VersionSet.exactly(Version(1, 4, 0))
+    /// assert(one.single == Version(1, 4, 0) && one.toString() == "1.4.0")
+    /// ```
+    public static fn exactly(_ version: Version) -> VersionSet {
+        return VersionSet(intervals: [VersionInterval(lower: version, lowerInclusive: true, upper: version, upperInclusive: true)])
+    }
+
+    /// The versions from `lower` to `upper`, each end included where it
+    /// says so; `none` for an end leaves that side unbounded.
+    ///
+    /// ```sable
+    /// let set = VersionSet.between(Version(1, 0, 0), lowerInclusive: false, Version(2, 0, 0), upperInclusive: true)
+    /// assert(!set.contains(Version(1, 0, 0)) && set.contains(Version(2, 0, 0)))
+    /// assert(VersionSet.between(Version(2, 0, 0), lowerInclusive: true, Version(1, 0, 0), upperInclusive: true).isEmpty)
+    /// ```
+    public static fn between(_ lower: Version?, lowerInclusive: Bool, _ upper: Version?, upperInclusive: Bool) -> VersionSet {
+        return VersionSet.normalised([VersionInterval(lower: lower, lowerInclusive: lowerInclusive, upper: upper, upperInclusive: upperInclusive)])
+    }
+
+    /// The version and every version above it.
+    ///
+    /// ```sable
+    /// assert(VersionSet.atLeast(Version(1, 2, 0)).toString() == ">=1.2.0")
+    /// ```
+    public static fn atLeast(_ version: Version) -> VersionSet {
+        return VersionSet.between(version, lowerInclusive: true, none, upperInclusive: false)
+    }
+
+    /// Every version below this one.
+    ///
+    /// ```sable
+    /// assert(VersionSet.below(Version(2, 0, 0)).contains(try! Version.parse("2.0.0-rc.1")))
+    /// ```
+    public static fn below(_ version: Version) -> VersionSet {
+        return VersionSet.between(none, lowerInclusive: false, version, upperInclusive: false)
+    }
+
+    /// Whether it holds no version.
+    public var isEmpty: Bool => intervals.isEmpty
+
+    /// Whether it holds every version.
+    public var isAnyVersion: Bool => intervals.count == 1 && intervals[0].lower == none && intervals[0].upper == none
+
+    /// The one version it holds, if it holds exactly one.
+    ///
+    /// ```sable
+    /// assert((try! VersionRequirement.parse("=1.2.3")).versions.single == Version(1, 2, 3))
+    /// assert((try! VersionRequirement.parse("=1.2")).versions.single == none)
+    /// ```
+    public var single: Version? {
+        get {
+            if intervals.count == 1 && intervals[0].lowerInclusive && intervals[0].upperInclusive {
+                if let low = intervals[0].lower {
+                    if let high = intervals[0].upper {
+                        if low == high {
+                            return low
+                        }
+                    }
+                }
+            }
+
+            return none
+        }
+    }
+
+    /// The lowest bound it has: `none` when it is empty or has no lower
+    /// bound. The bound itself may be left out (`>1.0.0`).
+    ///
+    /// ```sable
+    /// assert((try! VersionRequirement.parse("~1.2 || >=3")).versions.lowerBound == Version(1, 2, 0))
+    /// assert(VersionSet.below(Version(1, 0, 0)).lowerBound == none)
+    /// ```
+    public var lowerBound: Version? {
+        get {
+            return intervals.isEmpty ? none : intervals[0].lower
+        }
+    }
+
+    /// Whether it holds the version.
+    public fn contains(_ version: Version) -> Bool {
+        for interval in intervals {
+            if interval.contains(version) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The versions in either.
+    public fn union(_ other: VersionSet) -> VersionSet {
+        var all = intervals
+        for interval in other.intervals {
+            all.append(interval)
+        }
+
+        return VersionSet.normalised(all)
+    }
+
+    /// The versions it does not hold.
+    ///
+    /// ```sable
+    /// assert((try! VersionRequirement.parse("^1.2")).versions.complement().toString() == "<1.2.0 or >=2.0.0-0")
+    /// ```
+    public fn complement() -> VersionSet {
+        var result: VersionInterval[>..] = []
+        var lower: Version? = none
+        var lowerInclusive = false
+        for interval in intervals {
+            if interval.lower != none {
+                result.append(VersionInterval(lower: lower, lowerInclusive: lowerInclusive, upper: interval.lower, upperInclusive: !interval.lowerInclusive))
+            }
+
+            guard let upper = interval.upper else {
+                return VersionSet.normalised(result)
+            }
+
+            lower = upper
+            lowerInclusive = !interval.upperInclusive
+        }
+
+        result.append(VersionInterval(lower: lower, lowerInclusive: lowerInclusive, upper: none, upperInclusive: false))
+        return VersionSet.normalised(result)
+    }
+
+    /// The versions in both.
+    public fn intersection(_ other: VersionSet) -> VersionSet {
+        return complement().union(other.complement()).complement()
+    }
+
+    /// The versions it holds and the other does not.
+    public fn subtracting(_ other: VersionSet) -> VersionSet {
+        return intersection(other.complement())
+    }
+
+    /// Whether every version it holds the other holds too.
+    public fn isSubset(of other: VersionSet) -> Bool {
+        return subtracting(other).isEmpty
+    }
+
+    /// Whether no version is in both.
+    public fn isDisjoint(with other: VersionSet) -> Bool {
+        return intersection(other).isEmpty
+    }
+
+    // The intervals sorted by lower bound, the empty ones dropped and those
+    // that overlap or abut merged.
+    static fn normalised(_ given: VersionInterval[>..]) -> VersionSet {
+        // A stable insertion sort: the lists are a handful long.
+        var sorted: VersionInterval[>..] = []
+        for interval in given {
+            if interval.isEmpty {
+                continue
+            }
+
+            var at = sorted.count
+            while at > 0 && VersionSet.compareLower(sorted[at - 1], interval) == .Greater {
+                at -= 1
+            }
+
+            sorted.insert(interval, at: at)
+        }
+
+        var merged: VersionInterval[>..] = []
+        for interval in sorted {
+            if merged.count > 0 && VersionSet.touches(merged[merged.count - 1], interval) {
+                let last = merged[merged.count - 1]
+                merged[merged.count - 1] = VersionSet.joined(last, interval)
+            } else {
+                merged.append(interval)
+            }
+        }
+
+        return VersionSet(intervals: merged)
+    }
+
+    // The order of two intervals' lower bounds: none lowest, an included
+    // bound below the same one left out.
+    static fn compareLower(_ x: VersionInterval, _ y: VersionInterval) -> Ordering {
+        guard let xl = x.lower else {
+            return y.lower == none ? .Equal : .Less
+        }
+
+        guard let yl = y.lower else {
+            return .Greater
+        }
+
+        let c = xl.compare(yl)
+        if c != .Equal || x.lowerInclusive == y.lowerInclusive {
+            return c
+        }
+
+        return x.lowerInclusive ? .Less : .Greater
+    }
+
+    // Whether 'b', starting no earlier than 'a', overlaps or abuts it.
+    static fn touches(_ a: VersionInterval, _ b: VersionInterval) -> Bool {
+        guard let upper = a.upper, let lower = b.lower else {
+            return true
+        }
+
+        let c = lower.compare(upper)
+        return c == .Less || (c == .Equal && (a.upperInclusive || b.lowerInclusive))
+    }
+
+    // 'a' reaching as far as 'a' or 'b' does: 'b' starts no earlier and touches it.
+    static fn joined(_ a: VersionInterval, _ b: VersionInterval) -> VersionInterval {
+        var upper = a.upper
+        var upperInclusive = a.upperInclusive
+        if let au = a.upper {
+            if let bu = b.upper {
+                let c = au.compare(bu)
+                if c == .Less {
+                    upper = bu
+                    upperInclusive = b.upperInclusive
+                } else if c == .Equal {
+                    upperInclusive = a.upperInclusive || b.upperInclusive
+                }
+            } else {
+                upper = none
+                upperInclusive = false
+            }
+        }
+
+        return VersionInterval(lower: a.lower, lowerInclusive: a.lowerInclusive, upper: upper, upperInclusive: upperInclusive)
+    }
+}
+
+extension VersionSet: Equatable {
+    /// The same versions.
+    public operator == (lhs: VersionSet, rhs: VersionSet) -> Bool {
+        if lhs.intervals.count != rhs.intervals.count {
+            return false
+        }
+
+        for i in 0..<lhs.intervals.count {
+            if !lhs.intervals[i].same(rhs.intervals[i]) {
+                return false
+            }
+        }
+
+        return true
+    }
+}
+
+extension VersionSet: Formattable {
+    /// The set written as requirements would be.
+    public fn format(_ spec: FormatSpec) -> String {
+        return spec.padded(toString())
+    }
+
+    /// The set written the way requirements would be, its intervals joined
+    /// by ` or `: `^1.2.0`, `~1.2.3`, `1.4.0`, `>=1.0.0, <1.5.0`; and
+    /// `any version` or `no version`. An upper bound `x.y.z-0`, below
+    /// `x.y.z` and its pre-releases, is written `<x.y.z`, as a requirement
+    /// means it.
+    ///
+    /// ```sable
+    /// assert((try! VersionRequirement.parse("0.6")).versions.toString() == "^0.6.0")
+    /// assert((try! VersionRequirement.parse("1.2.*")).versions.toString() == "~1.2.0")
+    /// assert(VersionSet.anyVersion.toString() == "any version" && VersionSet.noVersion.toString() == "no version")
+    /// ```
+    public fn toString() -> String {
+        if isEmpty {
+            return "no version"
+        }
+
+        if isAnyVersion {
+            return "any version"
+        }
+
+        var parts: String[>..] = []
+        for interval in intervals {
+            parts.append(interval.toString())
+        }
+
+        return parts.joined(separator: " or ")
+    }
+}
+
+extension VersionSet: Debug {
+    public fn debugDescription() -> String {
+        return toString()
+    }
+}
+
+extension VersionRequirement {
+    /// The versions between its bounds: those of its alternatives, joined.
+    /// Its rule for pre-releases is not in the set, which holds the
+    /// pre-releases between the bounds too; `matches` applies it.
+    ///
+    /// ```sable
+    /// let req = try! VersionRequirement.parse(">=1.0, <1.5 || ^2")
+    /// assert(req.versions.toString() == ">=1.0.0, <1.5.0 or ^2.0.0")
+    /// assert(req.versions.contains(try! Version.parse("2.1.0-rc.1")) && !req.matches(try! Version.parse("2.1.0-rc.1")))
+    /// ```
+    public var versions: VersionSet {
+        get {
+            var intervals: VersionInterval[>..] = []
+            for bounds in alternatives {
+                intervals.append(VersionInterval(lower: bounds.lower, lowerInclusive: bounds.lowerInclusive, upper: bounds.upper, upperInclusive: bounds.upperInclusive))
+            }
+
+            return VersionSet.normalised(intervals)
+        }
+    }
+}
+
+// An interval of versions: either end may be open (none), and each may
+// include its bound.
+struct VersionInterval {
+    let lower: Version?
+    let lowerInclusive: Bool
+    let upper: Version?
+    let upperInclusive: Bool
+
+    fn contains(_ version: Version) -> Bool {
+        if let low = lower {
+            if lowerInclusive ? version < low : version <= low {
+                return false
+            }
+        }
+
+        if let high = upper {
+            if upperInclusive ? version > high : version >= high {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    var isEmpty: Bool {
+        get {
+            if let low = lower {
+                if let high = upper {
+                    let c = low.compare(high)
+                    return c == .Greater || (c == .Equal && !(lowerInclusive && upperInclusive))
+                }
+            }
+
+            return false
+        }
+    }
+
+    // The same bounds, each included or not alike.
+    fn same(_ other: VersionInterval) -> Bool {
+        return lower == other.lower && upper == other.upper && lowerInclusive == other.lowerInclusive && upperInclusive == other.upperInclusive
+    }
+
+    // Whether the version is x.y.z-0, the lowest of x.y.z's pre-releases.
+    static fn isFirstPreRelease(_ version: Version) -> Bool {
+        return version.preRelease.count == 1 && version.preRelease[0] == "0"
+    }
+
+    // The interval written as a requirement would be: ^ or ~ where it is
+    // one, else its comparators. No release follows the largest number.
+    fn toString() -> String {
+        if let l = lower {
+            if let u = upper {
+                if l == u {
+                    return l.toString()
+                }
+
+                if lowerInclusive && !upperInclusive && (!u.isPreRelease || VersionInterval.isFirstPreRelease(u)) {
+                    let top = VersionInterval.isFirstPreRelease(u) ? u.release : u
+                    if l.major > 0 && l.major != Int.max && top == l.release.nextMajor {
+                        return "^\(l)"
+                    }
+
+                    if l.major == 0 && l.minor > 0 && l.minor != Int.max && top == l.release.nextMinor {
+                        return "^\(l)"
+                    }
+
+                    if l.major == 0 && l.minor == 0 && l.patch != Int.max && top == l.release.nextPatch {
+                        return "^\(l)"
+                    }
+
+                    if l.minor != Int.max && top == l.release.nextMinor {
+                        return "~\(l)"
+                    }
+                }
+            }
+        }
+
+        var parts: String[>..] = []
+        if let l = lower {
+            parts.append("\(lowerInclusive ? ">=" : ">")\(l)")
+        }
+
+        if let u = upper {
+            // The upper bound x.y.z-0 is 'below x.y.z and its pre-releases': written as <x.y.z.
+            let written = VersionInterval.isFirstPreRelease(u) ? u.release : u
+            parts.append("\(upperInclusive ? "<=" : "<")\(written)")
+        }
+
+        return parts.joined(separator: ", ")
+    }
+}

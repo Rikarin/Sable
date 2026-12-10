@@ -199,11 +199,11 @@ function notFound(error, cwd) {
     : error;
 }
 
-/** The files a package's manifest may be in: Sable first (docs/05 §5.2), then the canonical TOML. */
-const MANIFESTS = ["package.sb", "sable.toml"];
+/** The file a package's manifest is in (docs/05 §5.2). */
+const MANIFESTS = ["package.sb"];
 
 /** A glob for every package manifest in the workspace. */
-const MANIFEST_GLOB = "**/{package.sb,sable.toml}";
+const MANIFEST_GLOB = "**/package.sb";
 
 /**
  * The package manifest in a directory, if it has one.
@@ -246,19 +246,11 @@ function packageRoot(uri) {
 
 /**
  * Whether a manifest describes a package: every package.sb does; a
- * sable.toml when it has a [package] table (a workspace root's may not).
+ * workspace.sb does not.
  * @param {string} manifest
  */
 function isPackage(manifest) {
-  if (path.basename(manifest) === "package.sb") {
-    return true;
-  }
-
-  try {
-    return /^\s*\[package\]\s*$/m.test(fs.readFileSync(manifest, "utf8"));
-  } catch {
-    return false;
-  }
+  return path.basename(manifest) === "package.sb";
 }
 
 /**

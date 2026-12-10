@@ -70,9 +70,8 @@ through `sable` too.
   elements, and a union its case.
 - **Snippets**, and highlighting for Sable code blocks in Markdown.
 - **Manifests**: `package.sb` and `workspace.sb` are Sable, so they get the
-  same completion, hover and errors as any other file. (A canonical
-  `sable.toml` still gets completion and validation with
-  [Even Better TOML](https://marketplace.visualstudio.com/items?itemName=tamasfe.even-better-toml).)
+  same completion, hover and errors as any other file, and the names of the
+  lints and their levels complete in `lints:`.
 
 ## Requirements
 

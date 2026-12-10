@@ -17,7 +17,7 @@ each case, `--keep` keeps each case's directory, `--times` says how long each
 test file's runs took, the slowest first, `--list` names the cases it would
 run. Run from the repository root. The directory names the compiler's layer: `syntax/`, `symbols/`,
 `sil/`, `codegen/`, `lsp/`. Command-line behaviour is under `cli/`, packages
-(cases of several files with a `sable.toml`) under `packages/`.
+(cases of several files with a `package.sb`) under `packages/`.
 
 A program's test builds it natively and runs it (`sable run`, an optimised
 build, as a user's is), with `env: SABLE_CHECK_LEAKS=1` so that it must free
@@ -114,7 +114,7 @@ between cases is the first case's last line; `//@ no-final-newline` takes the
 case's last newline off), written to `<name>.sb` in a directory of its own, the command's
 working directory: the line and the offset an output gives are within the
 case, and paths are `<name>.sb`. A case of several files has a
-`//--- <path>` line before each file after the first (`//--- sable.toml`,
+`//--- <path>` line before each file after the first (`//--- package.sb`,
 `//--- src/other.sb`); the first file stays `<name>.sb`.
 
 Names are letters, digits and `_ . + -`. A case's name is what `--filter`
@@ -124,7 +124,7 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 
 | Directive | Meaning |
 | --- | --- |
-| `//@ run: <arguments>` | the `sable` command line (required, but for `steps`). `{file}` is the case's main file, appended when not written, the case has no `sable.toml`, `package.sb` or `workspace.sb` (a package's command runs on the package in its directory), no argument names a directory (`run: check .` checks a case's files as one program, `run: check {root}/tests/corpus` a directory of the repository) and there is no `no-file`; `{case}` the case's directory, `{root}` the repository's, `{sable}` the `sable` under test (also in `env:`: a program that runs a command of it). Split as a POSIX shell splits it. |
+| `//@ run: <arguments>` | the `sable` command line (required, but for `steps`). `{file}` is the case's main file, appended when not written, the case has no `package.sb` or `workspace.sb` (a package's command runs on the package in its directory), no argument names a directory (`run: check .` checks a case's files as one program, `run: check {root}/tests/corpus` a directory of the repository) and there is no `no-file`; `{case}` the case's directory, `{root}` the repository's, `{sable}` the `sable` under test (also in `env:`: a program that runs a command of it). Split as a POSIX shell splits it. |
 | `//@ no-file` | nothing is appended to the command line: `run: --version`, `run: completions bash`, a package's `run: build` in the case's directory. The main file is still written |
 | `//@ agree: <arguments>` | a second command line, run on its own copy of the case, that must give the same output, standard error and exit status as `run:` (the interpreter beside the native program: `run: run`, `agree: interpret`); what the view keeps of it, or with `view: none` all of it |
 | `//@ agree-env: NAME=value...` | variables for the `agree:` command alone, after `env:`'s (the standard library's declarations from its source beside its symbols: `env: SABLE_LIBRARY_SYMBOLS=interface`, `agree-env: SABLE_LIBRARY_SYMBOLS=source`) |
@@ -377,7 +377,7 @@ $ target/dev/app
 copy edits/lib.sb lib/src/lib.sb
 sable build --timings | grep unit\(s\) compiled
 $ target/dev/app
-//--- sable.toml
+//--- package.sb
 ...
 ```
 

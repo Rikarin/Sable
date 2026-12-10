@@ -2687,8 +2687,9 @@ Full design in [05-toolchain.md](05-toolchain.md).
 - A manifest, `sable.lock`, semver resolution (PubGrub), workspaces,
   feature flags, build scripts with a capability sandbox. The manifest is
   `package.sb` (and `workspace.sb`) — Sable, evaluated in the interpreter
-  under docs/05 §5.2.4's rules to the canonical `sable.toml`, which is cached
-  by content and published in its place; `sable new`, `init`, `add` and
+  under docs/05 §5.2.4's rules to canonical TOML, which is cached by
+  content; a package is published with its `package.sb`, and no
+  `sable.toml` is read as a manifest (#801); `sable new`, `init`, `add` and
   `remove` write and edit it through the syntax tree
 - Registry: content-addressed, immutable versions, signed, with a mirror story
 - **Incremental compilation** on a query-based engine (Salsa / `rustc`-style),
@@ -2874,8 +2875,8 @@ In `src/Sable.Driver/Packages/`, with a command per file under `Commands/`.
   arrays, comments; dates checked and kept as text) whose errors carry file,
   line and column, held to the library's parser (Sable.Serialize's Toml) by
   `TomlAgreementTests`: the driver reads its manifests before it can compile
-  a library to read them with. `sable.toml` (written by hand, or what a `package.sb` evaluates
-  to) is read into a `Manifest` — `[package]`, `[lib]`,
+  a library to read them with. What a `package.sb` evaluates to is read
+  into a `Manifest` — `[package]`, `[lib]`,
   `[[bin]]`, the three dependency tables, `[features]`, `[profile.dev]` and
   `[profile.release]`, `[workspace]`, `[build]`, `[registry] path` — and
   every validation error names the file, the line and the key. Profiles act
@@ -2986,7 +2987,7 @@ merge; the cache has no garbage collection; there is no network registry.
 JSON-RPC 2.0 over stdio with `Content-Length` framing, System.Text.Json and
 nothing else. The workspace is the open documents plus the `.sb` files under
 the root (less `target/`, `vendor/` and hidden directories). Each package
-under the root — found by its manifest, `package.sb` or `sable.toml`, and
+under the root — found by its manifest, `package.sb` or `workspace.sb`, and
 resolved as `sable check` resolves it — is a compilation of its own: its
 files, parsed with the features it is built with by default, and every
 library file of every package it depends on (path, registry or vendored,
@@ -3006,7 +3007,7 @@ member at a time.
   member. Declaration and signature diagnostics carry no file
   (`GetAllDiagnosticsByFile` says so); they are placed by span and the name
   their message quotes. The type errors go out first; then the lints (at the
-  package's `[lints]` levels, on a file with no errors of its own) and the
+  levels of the package's `lints:`, on a file with no errors of its own) and the
   checks on SIL (moves, exclusivity, roots: each package lowered once its types
   are right). Each diagnostic links to its `docs/diagnostics/` page
   (`codeDescription`) when it has one; unused code is tagged as such. A client
@@ -3017,7 +3018,7 @@ member at a time.
 - The workspace is every folder the editor has open, kept as folders are added
   and removed (`didChangeWorkspaceFolders`); a manifest saved, changed on disk
   or the lock file changing reads the packages again. A client that allows it
-  is asked to watch `*.sb`, `sable.toml` and `sable.lock`; one that shows
+  is asked to watch `*.sb` and `sable.lock`; one that shows
   progress is shown the loading. The setting `sable.diagnostics.workspace`
   (initialisation options or `didChangeConfiguration`) turns off the files
   nobody opened.
@@ -3154,8 +3155,10 @@ the toolchain:
   the new `sable debug --write-plugin`, and becomes an `lldb-dap` (or
   CodeLLDB) configuration that imports the plugin.
 - A grammar (raw and multi-line strings, interpolation, directives, doc
-  comments), Sable blocks in Markdown, snippets (each checked to type-check),
-  and a `sable.toml` schema for Even Better TOML.
+  comments), Sable blocks in Markdown, and snippets (each checked to
+  type-check). The names of the lints complete in a manifest's `lints:` from
+  the language server, whose list is the compiler's; the `sable.toml`
+  schema it shipped went with `sable.toml` (#801).
 
 `npm test` runs the grammar under `vscode-textmate` against 50 expectations
 and over every `.sb` file in the repository, and checks that none ends inside
@@ -3252,14 +3255,14 @@ loaded in any test.
   takes their modules (`--no-package` for a session without).
 - **Lints** (`src/Sable.Symbols/Lints/`): `Lint` over a file's
   `SemanticModel` and bound bodies, `LintConfiguration` (levels by name,
-  `FromTable` for a `[lints]` table), `@allow(name)`/`@warn(name)` on any
+  `fromTable` for a manifest's levels), `@allow(name)`/`@warn(name)` on any
   declaration, unknown names reported (S3399). Five lints, S3300-S3304:
   `unused_local`, `unused_parameter` (not for overrides or protocol
   requirements), `unused_import`, `var_never_mutated`, `shadowed_parameter`.
   Unreachable code is already the compiler's warning S6005. Entry point
   `Lints.Run(compilation, configuration)`. `sable check` runs them over the
   package's own files (not its dependencies'), at the levels of the
-  manifest's `[lints]` table, once the package type-checks; a lint at
+  manifest's `lints:` (and its workspace's shared ones), once the package type-checks; a lint at
   `error` fails the check. `sable lint` does the same without the rest of
   the check, with levels from the command line over the manifest's; `sable
   lint <paths>` lints loose files with levels given on the command line.

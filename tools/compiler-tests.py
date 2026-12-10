@@ -247,7 +247,7 @@ def files_cases(test, case, prefix=""):
     return cases
 
 
-PACKAGE_MANIFESTS = ("sable.toml", "package.sb", "workspace.sb")
+PACKAGE_MANIFESTS = ("package.sb", "workspace.sb")
 
 SKIPPED = {".git", ".claude", "node_modules", "bin", "obj", "target", "artifacts", "TestResults"}
 
@@ -1007,7 +1007,7 @@ def files_shown(case, name, arguments, place):
                     found.append(relative)
         return "".join(path + "\n" for path in sorted(found))
     if not arguments:
-        raise BadTest(f"{case.name}: 'file' needs a path: 'file sable.toml'")
+        raise BadTest(f"{case.name}: 'file' needs a path: 'file package.sb'")
     pieces = []
     for given in arguments:
         full = resolve(given)

@@ -488,7 +488,8 @@ runtime profile), `--profile-generate[=<file>]` and `--profile-use
 hint at `sable explain` (`DiagnosticDocs.writeHint`). Without a file they
 build the package found from the current directory (`Packages/`: the
 manifest, `package.sb` evaluated by the SIL interpreter into its
-canonical TOML and cached in `$SABLE_HOME/manifests`, or `sable.toml`;
+canonical TOML and cached in `$SABLE_HOME/manifests` (a `sable.toml`
+was read too until #801);
 `-p`, `--bin`, `--features`, `--no-default-features`, `--all-features`,
 `--locked`, `--`, `--release`, `--profile`, `--target`, `--min-os`,
 `--sysroot`, `--runtime`, `--deny-reflection`, `--deny-unsafe`), each
@@ -527,8 +528,8 @@ packages fetched into `$SABLE_HOME/cache` or read from `vendor/`,
 `--offline` and `-q`; and `sable new`, `init`, `add`, `remove`, `update`,
 `vendor`, `publish`, `yank`, `search`, `owner`, `login` (asking for the
 token on a terminal), `logout`, `install`, `uninstall` and
-`registry serve|token`, `package.sb` edited through its syntax tree and
-`sable.toml` as text, as the C#'s are.
+`registry serve|token`, `package.sb` edited through its syntax tree, as
+the C#'s is (and `sable.toml` as text, until #801).
 
 Where it stands, on Windows x86_64 (`buildcmp.py`, kept beside
 `ircmp.py`: each program built by the C# driver and by the port at `-O0`

@@ -36,9 +36,9 @@ const tasks = require("./tasks");
  */
 
 /** The manifests whose directories hold a package or a workspace. */
-const ROOT_GLOB = "**/{package.sb,sable.toml,workspace.sb}";
+const ROOT_GLOB = "**/{package.sb,workspace.sb}";
 const EXCLUDE = "**/{target,vendor,node_modules,.git}/**";
-const MANIFEST_NAMES = ["package.sb", "sable.toml", "workspace.sb"];
+const MANIFEST_NAMES = ["package.sb", "workspace.sb"];
 
 /** @type {Node[]} */
 let roots = [];
@@ -75,7 +75,7 @@ function register(context) {
   command("sable.packages.remove", (/** @type {Node} */ node) => remove(node));
   command("sable.packages.resolve", (/** @type {Node} */ node) => resolve(node));
 
-  const watcher = vscode.workspace.createFileSystemWatcher("**/{package.sb,sable.toml,workspace.sb,sable.lock}");
+  const watcher = vscode.workspace.createFileSystemWatcher("**/{package.sb,workspace.sb,sable.lock}");
   const later = () => scheduleRefresh();
   context.subscriptions.push(
     watcher,

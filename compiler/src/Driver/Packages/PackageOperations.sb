@@ -22,8 +22,6 @@ struct PublishPlan {
 }
 
 struct PackageOperations {
-    static var dependencySections: String[>..] => ["dependencies", "dev-dependencies", "build-dependencies"]
-
     /// 'name@requirement' split at its '@' (Manifest.SplitSpecification);
     /// an '@' first is the name's.
     static fn splitSpecification(_ specification: String) -> (name: String, version: String?) {
@@ -60,7 +58,7 @@ struct PackageOperations {
     /// 'sable add <pkg>[@<req>] [--dev] [--path <dir>]': writes the
     /// dependency into the manifest, and resolves to bring the lock file up
     /// to date. Undone when it does not resolve.
-    static fn add(_ workspace: Workspace, _ member: LocalPackage, _ specification: String, _ dev: Bool, _ path: String?) throws(PackageError) -> String {
+    static fn add(_ workspace: Workspace, _ member: LocalPackage, _ specification: String, _ dev: Bool, _ path: String?) throws(PackageError) {
         let (name, requirementText) = PackageOperations.splitSpecification(specification)
         if !Manifest.isValidPackageName(name) {
             throw PackageError("'\(name)' is not a package name")
@@ -75,7 +73,6 @@ struct PackageOperations {
             }
         }
 
-        var value = ""
         var element = ""
         if let given = path {
             let directory = NativeBuild.fullPath(Path.join(member.directory, given))
@@ -90,11 +87,6 @@ struct PackageOperations {
 
             let relative = Workspace.relativePath(directory, member.directory)
             element = SableManifestEditor.element(name, requirement?.text, relative)
-            if let wanted = requirement {
-                value = "{ version = \(TomlText.quote(wanted.text)), path = \(TomlText.quote(relative)) }"
-            } else {
-                value = "{ path = \(TomlText.quote(relative)) }"
-            }
         } else {
             let registry = try PackageEnvironment.registryFor(workspace)
             if registry.offline {
@@ -130,17 +122,12 @@ struct PackageOperations {
                 requirement = try! VersionRequirement.parse(latest!.toString())
             }
 
-            value = TomlText.quote(requirement!.text)
             element = SableManifestEditor.element(name, requirement!.text, none)
         }
 
         let original = Library.source(member.manifestPath)
-        if member.manifestPath.hasSuffix(".sb") {
-            let edited = try SableManifestEditor.set(original, member.manifestPath, SableManifestEditor.fieldFor(dev), name, element)
-            try PackageOperations.saveSable(member.manifestPath, original, edited)
-        } else {
-            try ManifestEditor.setDependency(member.manifestPath, dev ? "dev-dependencies" : "dependencies", name, value)
-        }
+        let edited = try SableManifestEditor.set(original, member.manifestPath, SableManifestEditor.fieldFor(dev), name, element)
+        try PackageOperations.saveSable(member.manifestPath, original, edited)
 
         do {
             _ = try PackageGraph.resolve(try Workspace.load(member.directory))
@@ -150,22 +137,17 @@ struct PackageOperations {
         }
 
         GlobalOptions.status("      Adding \(name) \(path != none ? "(path \(path!))" : requirement!.text) to \(dev ? "dev-dependencies" : "dependencies")")
-        return value
     }
 
     /// 'sable remove <pkg>': takes the dependency out of the manifest and
     /// the lock file.
     static fn remove(_ member: LocalPackage, _ name: String) throws(PackageError) {
-        if member.manifestPath.hasSuffix(".sb") {
-            let original = Library.source(member.manifestPath)
-            guard let edited = try SableManifestEditor.remove(original, member.manifestPath, name) else {
-                throw PackageError("\(member.name) has no dependency called '\(name)'")
-            }
-
-            try PackageOperations.saveSable(member.manifestPath, original, edited)
-        } else if !(try ManifestEditor.removeDependency(member.manifestPath, name, PackageOperations.dependencySections)) {
+        let original = Library.source(member.manifestPath)
+        guard let edited = try SableManifestEditor.remove(original, member.manifestPath, name) else {
             throw PackageError("\(member.name) has no dependency called '\(name)'")
         }
+
+        try PackageOperations.saveSable(member.manifestPath, original, edited)
 
         _ = try PackageGraph.resolve(try Workspace.load(member.directory))
         GlobalOptions.status("    Removing \(name) from \(member.name)")
@@ -236,7 +218,7 @@ struct PackageOperations {
     static fn plan(_ workspace: Workspace, _ pkg: LocalPackage) throws(PackageError) -> PublishPlan {
         let manifest = pkg.manifest
         if let info = manifest.pkg, !info.publish {
-            throw PackageError("\(pkg.manifestPath): \(pkg.name) says 'publish = false', so it is not published")
+            throw PackageError("\(pkg.manifestPath): \(pkg.name) says 'publish: false', so it is not published")
         }
 
         var dependencies: IndexDependency[>..] = []
@@ -251,10 +233,10 @@ struct PackageOperations {
                     }
 
                     if let url = spec.git {
-                        throw PackageError("\(pkg.manifestPath):\(spec.line): \(kind) dependency '\(spec.name)' comes only from git; a published package needs a version requirement for it, which the registry must have, like { version = \"1.0\", git = \"\(url)\" }")
+                        throw PackageError("\(pkg.manifestPath):\(spec.line): \(kind) dependency '\(spec.name)' comes only from git; a published package needs a version requirement for it, which the registry must have, as .git(\"\(spec.name)\", \"\(url)\", version: \"1.0\")")
                     }
 
-                    throw PackageError("\(pkg.manifestPath):\(spec.line): \(kind) dependency '\(spec.name)' has only a path; a published package needs a version requirement for it, like { version = \"1.0\", path = \"\(spec.path ?? "")\" }")
+                    throw PackageError("\(pkg.manifestPath):\(spec.line): \(kind) dependency '\(spec.name)' has only a path; a published package needs a version requirement for it, as .path(\"\(spec.name)\", \"\(spec.path ?? "")\", version: \"1.0\")")
                 }
 
                 dependencies.append(IndexDependency(name: spec.name, requirement: version.text, kind: kind, optional: spec.optional, defaultFeatures: spec.defaultFeatures, features: spec.features))
@@ -274,8 +256,8 @@ struct PackageOperations {
         return PublishPlan(pkg: pkg, files: files, archive: archive, entry: entry)
     }
 
-    /// What a package publishes: its files, with a 'package.sb' replaced by
-    /// the canonical 'sable.toml' it evaluates to (docs/05 §5.2.6).
+    /// What a package publishes: its files, its 'package.sb' among them as
+    /// it is written (docs/05 §5.2.6).
     static fn published(_ directory: String) throws(PackageError) -> Dictionary<String, U8[>..]> {
         let manifest = try ManifestFiles.load(directory)
         if manifest.inheritsFromWorkspace {
@@ -294,7 +276,7 @@ struct PackageOperations {
         let include = info?.include ?? []
         let exclude = info?.exclude ?? []
         for (path, bytes) in try PackageOperations.files(directory) {
-            let always = path == ManifestFiles.packageFile || path == ManifestFiles.tomlFile || path == readme
+            let always = path == ManifestFiles.packageFile || path == readme
             if always || ((include.isEmpty || FileGlob.matchesAny(include, path)) && !FileGlob.matchesAny(exclude, path)) {
                 files[path] = bytes
             }
@@ -302,10 +284,6 @@ struct PackageOperations {
 
         if let wanted = readme, files[wanted] == none {
             throw PackageError("\(ManifestFiles.pathIn(directory)): package.readme names '\(info!.readme!)', and the package has no such file")
-        }
-
-        if files.remove(ManifestFiles.packageFile) != none {
-            files[ManifestFiles.tomlFile] = (try ManifestEvaluator.evaluate(Path.join(directory, ManifestFiles.packageFile))).utf8Bytes()
         }
 
         files.remove(ManifestFiles.workspaceFile)

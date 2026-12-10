@@ -161,13 +161,13 @@ def main() -> None:
             deps = sorted(deps[1:] + [p - 1])
         name = f"pkg{p}"
         members.append(name)
-        dep_lines = "".join(f'pkg{d} = {{ path = "../pkg{d}" }}\n' for d in deps)
-        write(f"{root}/{name}/sable.toml", f'[package]\nname = "{name}"\nversion = "0.1.0"\n\n[dependencies]\n{dep_lines}')
+        dependencies = ", ".join(f'.path("pkg{d}", "../pkg{d}")' for d in deps)
+        write(f"{root}/{name}/package.sb", f'import Sable.Build\n\nlet manifest = Package {{ name: "{name}", version: "0.1.0", dependencies: [{dependencies}] }}\n')
         for rel, text in package_sources(p, deps, args.units, args.files).items():
             write(f"{root}/{name}/{rel}", text)
 
-    app_deps = "".join(f'pkg{p} = {{ path = "../pkg{p}" }}\n' for p in range(args.packages))
-    write(f"{root}/app/sable.toml", f'[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\n{app_deps}')
+    app_deps = ", ".join(f'.path("pkg{p}", "../pkg{p}")' for p in range(args.packages))
+    write(f"{root}/app/package.sb", f'import Sable.Build\n\nlet manifest = Package {{ name: "app", version: "0.1.0", dependencies: [{app_deps}] }}\n')
     imports = "".join(f"import Pkg{p}\n" for p in range(args.packages))
     calls = "\n".join(f"    total = total + pkg{p}Value({p})" for p in range(args.packages))
     write(f"{root}/app/src/main.sb", f"""module App
@@ -182,7 +182,7 @@ fn main() {{
 """)
     members.append("app")
     member_list = ", ".join(f'"{m}"' for m in members)
-    write(f"{root}/sable.toml", f"[workspace]\nmembers = [{member_list}]\n")
+    write(f"{root}/workspace.sb", f"import Sable.Build\n\nlet workspace = Workspace {{ members: [{member_list}] }}\n")
 
 
 if __name__ == "__main__":

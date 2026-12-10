@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A package's manifest is `package.sb` (and `workspace.sb`) alone: the extension no longer
+  activates on `sable.toml` or ships its JSON schema. Lint names and levels complete in `lints:`,
+  from the language server, which has the one list of the lints.
 - **The Sable Packages view**: each package's targets, modules and dependencies (`sable tree
   --json`), with build, run, test, bench and debug on each; dependencies added (the registry
   searched with `sable search --json`, or a package on disk), updated and removed through `sable`;

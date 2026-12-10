@@ -1,13 +1,15 @@
 module Main
 
-// src/Sable.Driver/Packages/Manifest.cs: 'sable.toml' (docs/05 §5.2), read
-// and validated. Every error names the file, the line and the key; a
+// src/Sable.Driver/Packages/Manifest.cs: a manifest (docs/05 §5.2) as the
+// canonical TOML 'package.sb' and 'workspace.sb' evaluate to, read and
+// validated. Every error names the file, the line and the key; a
 // manifest with any error is refused whole, with all of them.
 //
-// '[lints]' is read for its levels against the built-in lints' names, as
-// LintConfiguration.FromTable reads it.
+// '[lints]' is read for its levels against the lints the compiler has, as
+// LintConfiguration.fromTable reads them.
 
 import Compiler.CodeGen
+import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
 import Sable.Concurrency
@@ -225,6 +227,10 @@ final class WorkspaceSpec {
     /// workspace's directory.
     var dependencies: DependencySpec[>..] = []
 
+    /// '[workspace.lints]', the `lints:` of a workspace's `shared:`: each
+    /// lint's level for every member, under the member's own.
+    var lints: ManifestLints = ManifestLints()
+
     init(_ members: String[>..], _ exclude: String[>..]) {
         self.members = members
         self.exclude = exclude
@@ -311,8 +317,22 @@ struct PackageInfo {
 struct ManifestLints {
     var levels: (name: String, level: String)[>..] = []
 
-    /// The built-in lints, in the order Lints.All has them.
-    static var names: String[>..] => ["unused_local", "unused_parameter", "unused_import", "var_never_mutated", "shadowed_parameter", "unused_result", "let_discard", "copy_and_write_back", "needless_discard", "empty_count", "filter_first", "filter_count", "sorted_first", "map_joined", "identical_operands", "duplicate_condition", "duplicate_key", "none_coalescing", "wildcard_binding", "unused_enumerated", "force_unwrap", "force_try", "force_cast", "shadowed_local", "self_assignment", "unused_private", "constant_arithmetic", "infinite_recursion", "optional_interpolation", "unused_capture", "redundant_types"]
+    /// The lints the compiler has, in the order it runs them: the one list
+    /// a new lint is added to is its registration (Lints.all).
+    static var names: String[>..] => LintConfiguration.`default`.all.map { $0.name }
+
+    static fn unknown(_ name: String) -> String => "no lint named '\(name)'; 'sable lint --list' lists them"
+
+    static fn notALevel(_ name: String, _ level: String) -> String => "lint '\(name)': '\(level)' is not a level; use \"allow\", \"warn\", \"error\" or \"deny\""
+
+    /// The workspace's levels with these over them: what a member is
+    /// linted at.
+    fn over(_ shared: ManifestLints) -> ManifestLints {
+        var both = ManifestLints()
+        both.levels = shared.levels
+        both.levels.append(contentsOf: levels)
+        return both
+    }
 
     static fn level(_ text: String) -> String? {
         if text == "allow" || text == "warn" {
@@ -327,7 +347,8 @@ struct ManifestLints {
     }
 }
 
-/// 'sable.toml', read and validated.
+/// A manifest, as the canonical TOML its package.sb and workspace.sb
+/// evaluate to, read and validated.
 final class Manifest {
     let file: String
 
@@ -402,45 +423,6 @@ final class Manifest {
         }
 
         return none
-    }
-
-    /// Whether a manifest's text takes anything from its workspace:
-    /// '(^|[\s{,.])workspace\s*=\s*true', matched by hand.
-    static fn usesInheritance(_ text: String) -> Bool {
-        let chars = Toml.charsOf(text)
-        let word = Toml.charsOf("workspace")
-        var i = 0
-        while i + word.count <= chars.count {
-            var matched = true
-            for j in 0..<word.count {
-                if chars[i + j] != word[j] {
-                    matched = false
-                    break
-                }
-            }
-
-            if matched && (i == 0 || chars[i - 1].isWhitespace || chars[i - 1] == '{' || chars[i - 1] == ',' || chars[i - 1] == '.' || chars[i - 1] == '\n') {
-                var k = i + word.count
-                while k < chars.count && chars[k].isWhitespace {
-                    k += 1
-                }
-
-                if k < chars.count && chars[k] == '=' {
-                    k += 1
-                    while k < chars.count && chars[k].isWhitespace {
-                        k += 1
-                    }
-
-                    if k + 4 <= chars.count && chars[k] == 't' && chars[k + 1] == 'r' && chars[k + 2] == 'u' && chars[k + 3] == 'e' {
-                        return true
-                    }
-                }
-            }
-
-            i += 1
-        }
-
-        return false
     }
 
     /// The profile a build asks for by name.
@@ -553,8 +535,8 @@ final class Manifest {
         return true
     }
 
-    /// Reads the manifest TOML 'text', from 'file'.
-    static fn parse(_ text: String, _ file: String = "sable.toml", _ inheritance: WorkspaceInheritance? = none) throws(PackageError) -> Manifest {
+    /// Reads the canonical TOML 'text' a manifest evaluated to, from 'file'.
+    static fn parse(_ text: String, _ file: String = "package.sb", _ inheritance: WorkspaceInheritance? = none) throws(PackageError) -> Manifest {
         var root = TomlValue.table(TomlPosition(line: 1, column: 1))
         do {
             root = try Toml.parse(text, file)
@@ -761,19 +743,7 @@ final class ManifestReader {
 
         var lints = ManifestLints()
         if let lintTable = table(root, "lints", "lints") {
-            for key in lintTable.keys {
-                guard let level = string(lintTable, key, "lints.\(key)") else {
-                    continue
-                }
-
-                if !ManifestLints.names.contains(key) {
-                    errors.append(ManifestError(file: file, line: lintTable.position.line, key: "lints", message: "no lint named '\(key)'; the lints are \(ManifestLints.names.joined(separator: ", "))"))
-                } else if let parsed = ManifestLints.level(level) {
-                    lints.levels.append((name: key, level: parsed))
-                } else {
-                    errors.append(ManifestError(file: file, line: lintTable.position.line, key: "lints", message: "lint '\(key)': '\(level)' is not a level; use \"allow\", \"warn\" or \"error\""))
-                }
-            }
+            lints = readLints(lintTable, "lints")
         }
 
         var generatorInputs: String[>..] = []
@@ -1057,12 +1027,33 @@ final class ManifestReader {
         return patterns
     }
 
+    /// A '[lints]' table: each lint's level, checked against the lints
+    /// there are.
+    fn readLints(_ lintTable: TomlValue, _ path: String) -> ManifestLints {
+        var lints = ManifestLints()
+        for key in lintTable.keys {
+            guard let level = string(lintTable, key, "\(path).\(key)") else {
+                continue
+            }
+
+            if !ManifestLints.names.contains(key) {
+                errors.append(ManifestError(file: file, line: lintTable.position.line, key: path, message: ManifestLints.unknown(key)))
+            } else if let parsed = ManifestLints.level(level) {
+                lints.levels.append((name: key, level: parsed))
+            } else {
+                errors.append(ManifestError(file: file, line: lintTable.position.line, key: path, message: ManifestLints.notALevel(key, level)))
+            }
+        }
+
+        return lints
+    }
+
     static fn isRelativeWithin(_ path: String) -> Bool =>
         !path.isEmpty && !FileGlob.isRooted(path) && !path.replacing("\\", with: "/").split(separator: '/').contains("..")
 
     fn readWorkspace(_ table: TomlValue) -> WorkspaceSpec {
         for key in table.keys {
-            if key == "members" || key == "exclude" || key == "package" || key == "dependencies" {
+            if key == "members" || key == "exclude" || key == "package" || key == "dependencies" || key == "lints" {
                 continue
             }
 
@@ -1105,6 +1096,10 @@ final class ManifestReader {
         let spec = WorkspaceSpec(strings(table, "members", "workspace.members") ?? [], strings(table, "exclude", "workspace.exclude") ?? [])
         spec.pkg = pkg
         spec.dependencies = dependencies
+        if let lintTable = self.table(table, "lints", "workspace.lints") {
+            spec.lints = readLints(lintTable, "workspace.lints")
+        }
+
         return spec
     }
 

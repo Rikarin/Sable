@@ -328,7 +328,7 @@ function create(world = {}) {
     },
     async findFiles(glob, exclude) {
       // Only the globs the extension uses: every package manifest, and with workspace.sb.
-      const names = { "**/{package.sb,sable.toml}": ["package.sb", "sable.toml"], "**/{package.sb,sable.toml,workspace.sb}": ["package.sb", "sable.toml", "workspace.sb"] }[glob];
+      const names = { "**/package.sb": ["package.sb"], "**/{package.sb,workspace.sb}": ["package.sb", "workspace.sb"] }[glob];
       if (!names || !exclude.includes("target")) {
         throw new Error(`the mock does not know the glob ${glob}`);
       }

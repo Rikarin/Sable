@@ -17,6 +17,7 @@ sable build tools/conformance/pqc/timing.sb -o timing && ./timing
 python3 -I tools/conformance/x509/run.py data/limbo.json
 python3 -I tools/conformance/jose/run.py fetch data/jose
 python3 -I tools/conformance/jose/run.py write data/jose [--check]
+python3 -I tools/conformance/pkcs12/make.py path/to/openssl data/pkcs12
 python3 -I tools/conformance/toml/run.py data/toml-test
 python3 -I tools/conformance/csv/run.py data/csv-spectrum
 python3 -I tools/conformance/protobuf/run.py data/protobuf
@@ -195,6 +196,14 @@ repository and which `sable test tests/lib/Sable.Crypto.Jose` checks, and prints
 what it left out and why (RSA encryption, COSE messages of several signers or
 recipients, Ed448, AES-MAC, Partial IVs). `--check` writes nothing and fails if
 either file is not what it would write.
+
+## pkcs12: OpenSSL's PKCS #12, encrypted PKCS #8 and CMS files
+
+Not a suite but the maker of the small files of `tests/lib/Sable.Crypto/pkcs8/`,
+`tests/lib/Sable.Crypto.X509/pkcs12/` and `tests/lib/Sable.Crypto.X509/cms/`:
+OpenSSL 3.4 or later (for PBMAC1, and `-legacy`'s provider for RC2) makes new
+keys, certificates and files of each kind into the directory, which are copied
+over those. The tests know only the password the script uses.
 
 ## compression: brotli's, zstd's, xz's, bzip2's and snappy's own, zlib, 7-Zip and snzip
 

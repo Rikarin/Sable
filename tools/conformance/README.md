@@ -37,6 +37,8 @@ python3 -I tools/conformance/text/run.py data/bidi
 python3 -I tools/conformance/text/scripts.py data/ucd
 python3 -I tools/conformance/text/codepages.py fetch data/whatwg-encoding
 python3 -I tools/conformance/text/codepages.py run data/whatwg-encoding
+python3 -I tools/conformance/semver/run.py fetch data/node-semver
+python3 -I tools/conformance/semver/run.py run data/node-semver
 python3 -I tools/conformance/audio/run.py data/flac-test-files/subset --opus data/opus_newvectors --mp3 data/mp3-reference --vorbis data/vorbis-ogg data/vorbis-ref
 python3 -I tools/conformance/audio/mp3_tables.py data/dist10 data/minimp3/minimp3.h
 python3 -I tools/conformance/websocket/report.py reports/server
@@ -694,6 +696,29 @@ territory's first zone (and for the world's with no territory where that is
 zone, for its Windows id: all 1,472 agree. `run.py --table` writes
 `lib/Sable.Time/WindowsZoneTable.sb`, the table the library compiles in,
 from the same two files.
+
+## semver: node-semver's test fixtures
+
+`data/node-semver/`, which `semver/run.py fetch` downloads: nine files of
+`test/fixtures/` of https://github.com/npm/node-semver at the tag `v7.8.6`
+(`b37b033b585ad5e575afeccadb426ea41bc6cea4`), ISC. They are JavaScript: the
+script reads their arrays of literal tuples with a parser of that subset
+(strings, `'a'.repeat(n)` and `+` of them, numbers, booleans, null, arrays,
+objects, regular expressions as objects) and never runs them; a tuple
+written otherwise (`${MAX_SAFE_INTEGER}`, `new Array(…)`) is skipped. It
+asks `answer.sb` about `Version.parse` (valid-versions, invalid-versions),
+`Version`'s order (comparisons, equality), `VersionRequirement.parse(npm:)`'s
+`matches` (range-include, range-exclude), its reading of each range of
+range-parse.js against node-semver's canonical form of it (both must match
+alike each of the versions about those they name, 22 on average, each, its
+neighbours and their first pre-releases; a canonical `null` must be refused), and `intersection(_:).isEmpty` (range-intersection,
+comparator-intersection). Sable has no `loose` nor `includePrerelease`: a
+case with either is skipped, but a loose one whose versions are all strict,
+where loose changes nothing, is asked. The 6 ranges `run.py` lists under
+`DIFFERS` are read otherwise on purpose: build metadata standing apart from
+its version (`~ +build 1`) and `vvv1`, which node-semver's regular
+expressions let through and its README's grammar has not. All 657 asked pass,
+103 skipped.
 
 ## text: the Unicode Bidirectional Algorithm's tests
 

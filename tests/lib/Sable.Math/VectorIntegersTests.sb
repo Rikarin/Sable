@@ -1,0 +1,134 @@
+module VectorIntegersTests
+
+// TensorPrimitives over integers and bits, and the conversions to and from
+// F16 and BF16 (VectorKernels+Integers.sb), against the scalar operations,
+// at lengths with a tail past the last whole vector. The conversions are
+// exact or correctly rounded, so they must be the scalar conversion's bits.
+
+import Sable.Math
+import Sable.Testing
+
+fn bytes(_ count: Int, _ seed: Int) -> U8[>..] {
+    var values: U8[>..] = []
+    var state = seed
+    for _ in 0..<count {
+        state = (state * 1103515245 + 12345) % 2147483648
+        values.append(U8((state >> 16) & 0xFF))
+    }
+
+    return values
+}
+
+fn words(_ count: Int, _ seed: Int) -> U64[>..] {
+    var values: U64[>..] = []
+    var state = U64(seed)
+    for _ in 0..<count {
+        state = state &* 6364136223846793005 &+ 1442695040888963407
+        values.append(state)
+    }
+
+    return values
+}
+
+@test(arguments: [0, 1, 15, 16, 17, 50])
+fn theBitwiseOperationsAreEachElements(_ count: Int) {
+    let x = bytes(count, 1)
+    let y = bytes(count, 2)
+    var result = U8[>..](repeating: 0, count: count)
+    TensorPrimitives.bitwiseAnd(x, y, into: &result)
+    for i in 0..<count {
+        assertEqual(result[i], x[i] & y[i])
+    }
+
+    TensorPrimitives.bitwiseOr(x, y, into: &result)
+    for i in 0..<count {
+        assertEqual(result[i], x[i] | y[i])
+    }
+
+    TensorPrimitives.xor(x, y, into: &result)
+    for i in 0..<count {
+        assertEqual(result[i], x[i] ^ y[i])
+    }
+
+    TensorPrimitives.onesComplement(x, into: &result)
+    for i in 0..<count {
+        assertEqual(result[i], ~x[i])
+    }
+
+    let a = words(count, 3)
+    let b = words(count, 4)
+    var wide = U64[>..](repeating: 0, count: count)
+    TensorPrimitives.xor(a, b, into: &wide)
+    for i in 0..<count {
+        assertEqual(wide[i], a[i] ^ b[i])
+    }
+}
+
+@test(arguments: [0, 1, 17, 100])
+fn bitsAreCounted(_ count: Int) {
+    let x = bytes(count, 5)
+    let y = bytes(count, 6)
+    var set = 0
+    var differ = 0
+    var elements = 0
+    for i in 0..<count {
+        set += x[i].popCount
+        differ += (x[i] ^ y[i]).popCount
+        if x[i] != y[i] {
+            elements += 1
+        }
+    }
+
+    assertEqual(TensorPrimitives.popCount(x), set)
+    assertEqual(TensorPrimitives.hammingBitDistance(x, y), differ)
+    assertEqual(TensorPrimitives.hammingDistance(x, y), elements)
+    let a = words(count, 7)
+    var wideSet = 0
+    for v in a {
+        wideSet += v.popCount
+    }
+
+    assertEqual(TensorPrimitives.popCount(a), wideSet)
+    assertEqual(TensorPrimitives.hammingBitDistance(a, a), 0)
+}
+
+@test
+fn theCountsTrapOnMismatchedLengths() {
+    let x: U8[>..] = [1, 2, 3]
+    let y: U8[>..] = [1, 2]
+    _ = expectPanic { _ = TensorPrimitives.hammingBitDistance(x, y) }
+    _ = expectPanic { _ = TensorPrimitives.hammingDistance(x, y) }
+    var result = U8[>..](repeating: 0, count: 3)
+    _ = expectPanic { TensorPrimitives.xor(x, y, into: &result) }
+}
+
+@test
+fn conversionsRoundAsTheScalarOnesDo() {
+    var x: F32[>..] = [0, -0.0, 1, 1.5, 65504, 65520, 1e6, -1e6, 6e-8, 3e-8, 1e-40, 0.1, 3.14159265, 1.00390625, 1.01171875]
+    var v: F32 = 1.7e-7
+    while v < 7e4 {
+        x.append(v)
+        x.append(-v * 1.3)
+        v = v * 1.37
+    }
+
+    var halves = F16[>..](repeating: 0, count: x.count)
+    var brains = BF16[>..](repeating: 0, count: x.count)
+    TensorPrimitives.convert(x, into: &halves)
+    TensorPrimitives.convert(x, into: &brains)
+    for i in 0..<x.count {
+        assertEqual(halves[i].bits, F16(x[i]).bits)
+        assertEqual(brains[i].bits, BF16(x[i]).bits)
+    }
+
+    var back = F32[>..](repeating: 0, count: x.count)
+    TensorPrimitives.convert(halves, into: &back)
+    for i in 0..<x.count {
+        assertEqual(back[i].bits, F32(halves[i]).bits)
+    }
+
+    TensorPrimitives.convert(brains, into: &back)
+    for i in 0..<x.count {
+        assertEqual(back[i].bits, F32(brains[i]).bits)
+    }
+}

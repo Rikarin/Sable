@@ -2497,8 +2497,27 @@ M-series machine (arm64, NEON): a dot product, a sum and a multiply over
 time, start-up included, against 84 ms for .NET 11 with
 System.Numerics.Tensors 11.0's TensorPrimitives, steady state (87 ms with 9.0). `softmax` works
 its exponentials out a vector at a time too (`VectorExponential.sb`), within
-two units in the last place rather than as libm's. F16 and BF16 kernels are
-still to come.
+two units in the last place rather than as libm's.
+
+Beyond those (`VectorKernels+Functions.sb`, `VectorKernels+Integers.sb`), each
+into a destination or to a number as .NET's: of each element `abs`, `negate`,
+`squareRoot`, `exp`, `log`, `tanh` and `sigmoid`; arithmetic with a number for
+the second operand; `multiplyAdd` of three arrays, or with a number for the
+multiplier or the addend (rounded twice, as .NET's, not fused); `product`,
+`sumOfSquares`, `sumOfMagnitudes`, `distance`, and `argmax` and `argmin`
+(.NET's `IndexOfMax`, the first NaN where there is one); over integers
+`bitwiseAnd`, `bitwiseOr`, `xor`, `onesComplement`, `popCount`,
+`hammingBitDistance`, and `hammingDistance` of any equatable elements; and
+`convert` between F32 and F16 or BF16. The logarithm, tangent and logistic
+function are Cephes' (`VectorFunctions.sb`), worked out in the lanes'
+arithmetic like the exponential, the last elements in a vector padded with
+zeros, so each is the same number on every processor and wherever it lies:
+within 2 units in the last place for `exp` and `log` and 3 for `tanh` and
+`sigmoid`, held to libm's F64 functions by `tests/lib/Sable.Math`. A
+`Tensor<F32>` or `Tensor<F64>` has them by name (`abs()`, `squareRoot()`,
+`exp()`, `log()`, `tanh()`, `sigmoid()`), over its elements as they lie
+(`benchmarks/library/tensor-functions` against .NET's). Kernels of F16 and
+BF16 elements, rather than conversions to them, are still to come.
 
 **The library's own hot paths** (#229) are loops over `SIMD` too, each with
 its scalar loop for what is left — the last step taken over the last

@@ -1,0 +1,373 @@
+module VectorFunctionsTests
+
+// TensorPrimitives' functions of each element, arithmetic with a number,
+// multiply-add and the reductions beyond the sum (VectorKernels+Functions.sb),
+// each against a scalar reference: the exact operation for what IEEE 754
+// rounds correctly, and for the exponential, logarithm, hyperbolic tangent and
+// logistic function libm's F64 function — within 2, 2, 3 and 4 units in the
+// last place for F64 (libm's own error is in the last two), and of the F64
+// value rounded to F32 within 2, 2, 3 and 3 for F32. Lengths are chosen to
+// leave a tail past the last whole vector.
+
+import Sable.Math
+import Sable.Testing
+import FloatAssertions
+
+/// count values spread from low to high, the ends included.
+fn spread(_ count: Int, from low: F64, to high: F64) -> F64[>..] {
+    var values: F64[>..] = []
+    for i in 0..<count {
+        values.append(low + (high - low) * F64(i) / F64(count - 1))
+    }
+
+    return values
+}
+
+fn joined(_ parts: F64[>..]...) -> F64[>..] {
+    var all: F64[>..] = []
+    for part in parts {
+        all.append(contentsOf: part)
+    }
+
+    return all
+}
+
+fn narrowed(_ values: F64[:]) -> F32[>..] {
+    var result: F32[>..] = []
+    for v in values {
+        result.append(F32(v))
+    }
+
+    return result
+}
+
+/// Positive numbers over the whole range of exponents, subnormals included.
+fn positives64() -> F64[>..] {
+    var values: F64[>..] = [5e-324, 1e-310, 2.2250738585072014e-308, 1e-300, 0.5, 0.70710678118654752, 0.7071067811865476, 1, 1.0000001, 0.9999999, 2, 3, 1e10, 1e300, 1.7976931348623157e308]
+    var x = 1.37e-307
+    while x < 1e307 {
+        values.append(x)
+        x = x * 3.71
+    }
+
+    return values
+}
+
+fn positives32() -> F32[>..] {
+    var values: F32[>..] = [1e-45, 1e-40, 1.17549435e-38, 1e-30, 0.5, 0.70710677, 0.7071068, 1, 1.0000001, 0.99999994, 2, 3, 1e10, 3.4028235e38]
+    var x: F32 = 1.37e-37
+    while x < 1e37 {
+        values.append(x)
+        x = x * 1.91
+    }
+
+    return values
+}
+
+alias Function64 = (F64) -> F64
+
+fn reference(_ name: String) -> Function64 {
+    switch name {
+        case "exp":
+            return { F64.exp($0) }
+        case "log":
+            return { F64.log($0) }
+        case "tanh":
+            return { F64.tanh($0) }
+        default:
+            return { 1 / (1 + F64.exp(-$0)) }
+    }
+}
+
+fn kernel64(_ name: String, _ x: F64[:], _ result: inout F64[>..]) {
+    switch name {
+        case "exp": TensorPrimitives.exp(x, into: &result)
+        case "log": TensorPrimitives.log(x, into: &result)
+        case "tanh": TensorPrimitives.tanh(x, into: &result)
+        default: TensorPrimitives.sigmoid(x, into: &result)
+    }
+}
+
+fn kernel32(_ name: String, _ x: F32[:], _ result: inout F32[>..]) {
+    switch name {
+        case "exp": TensorPrimitives.exp(x, into: &result)
+        case "log": TensorPrimitives.log(x, into: &result)
+        case "tanh": TensorPrimitives.tanh(x, into: &result)
+        default: TensorPrimitives.sigmoid(x, into: &result)
+    }
+}
+
+fn inputs64(_ name: String) -> F64[>..] {
+    switch name {
+        case "exp": return joined(spread(1001, from: -745, to: 709), spread(333, from: -2, to: 2))
+        case "log": return positives64()
+        case "tanh": return joined(spread(1001, from: -25, to: 25), spread(333, from: -0.7, to: 0.7), [1e-300, -1e-300, 0.625, -0.625, 0.62499999])
+        default: return joined(spread(1001, from: -700, to: 700), spread(333, from: -3, to: 3))
+    }
+}
+
+fn inputs32(_ name: String) -> F32[>..] {
+    switch name {
+        case "exp": return narrowed(joined(spread(1001, from: -103, to: 88.7), spread(333, from: -2, to: 2)))
+        case "log": return positives32()
+        case "tanh": return narrowed(joined(spread(1001, from: -12, to: 12), spread(333, from: -0.7, to: 0.7), [1e-30, -1e-30, 0.625, -0.625]))
+        default: return narrowed(joined(spread(1001, from: -80, to: 80), spread(333, from: -3, to: 3)))
+    }
+}
+
+@test(arguments: [("exp", 2), ("log", 2), ("tanh", 3), ("sigmoid", 4)])
+fn theF64FunctionsAreNearLibm(_ name: String, _ ulps: Int) {
+    let x = inputs64(name)
+    var output = F64[>..](repeating: 0, count: x.count)
+    kernel64(name, x, &output)
+    let f = reference(name)
+    for i in 0..<x.count {
+        assertWithin(output[i], f(x[i]), ulps: ulps)
+    }
+}
+
+@test(arguments: [("exp", 2), ("log", 2), ("tanh", 3), ("sigmoid", 3)])
+fn theF32FunctionsAreNearTheRoundedF64(_ name: String, _ ulps: Int) {
+    let x = inputs32(name)
+    var output = F32[>..](repeating: 0, count: x.count)
+    kernel32(name, x, &output)
+    let f = reference(name)
+    for i in 0..<x.count {
+        let expected = F32(f(F64(x[i])))
+        // What is a subnormal F32 has fewer digits; its error is the F32 ulp all the same.
+        assertWithin(output[i], expected, ulps: ulps)
+    }
+}
+
+@test
+fn theFunctionsSpecialValues() {
+    let x: F64[>..] = [0, -0.0, inf, -inf, nan, -1]
+    var output = F64[>..](repeating: 7, count: 6)
+    TensorPrimitives.exp(x, into: &output)
+    assertSame(output[0], 1)
+    assertSame(output[2], inf)
+    assertSame(output[3], 0)
+    assertSame(output[4], nan)
+    TensorPrimitives.log(x, into: &output)
+    assertSame(output[0], -inf)
+    assertSame(output[1], -inf)
+    assertSame(output[2], inf)
+    assertSame(output[3], nan)
+    assertSame(output[4], nan)
+    assertSame(output[5], nan)
+    TensorPrimitives.tanh(x, into: &output)
+    assertSame(output[0], 0)
+    assertSame(output[1], -0.0)
+    assertSame(output[2], 1)
+    assertSame(output[3], -1)
+    assertSame(output[4], nan)
+    TensorPrimitives.sigmoid(x, into: &output)
+    assertSame(output[0], 0.5)
+    assertSame(output[2], 1)
+    assertSame(output[3], 0)
+    assertSame(output[4], nan)
+
+    let y: F32[>..] = [0, -0.0, inf32, -inf32, nan32, -1, 100, -200]
+    var output32 = F32[>..](repeating: 7, count: 8)
+    TensorPrimitives.exp(y, into: &output32)
+    assertSame(output32[2], inf32)
+    assertSame(output32[3], 0)
+    assertSame(output32[6], inf32)
+    assertSame(output32[7], 0)
+    TensorPrimitives.log(y, into: &output32)
+    assertSame(output32[1], -inf32)
+    assertSame(output32[2], inf32)
+    assertSame(output32[4], nan32)
+    assertSame(output32[5], nan32)
+    TensorPrimitives.tanh(y, into: &output32)
+    assertSame(output32[1], -0.0)
+    assertSame(output32[7], -1)
+    TensorPrimitives.sigmoid(y, into: &output32)
+    assertSame(output32[6], 1)
+    assertSame(output32[7], 0)
+}
+
+@test
+fn anElementsFunctionIsTheSameWhereverItLies() {
+    // The tail is worked output in a vector too.
+    let x = spread(53, from: -3, to: 3)
+    var whole = F64[>..](repeating: 0, count: 53)
+    TensorPrimitives.exp(x, into: &whole)
+    for start in 0..<20 {
+        let part = x[start..<53]
+        var output = F64[>..](repeating: 0, count: 53 - start)
+        TensorPrimitives.exp(part, into: &output)
+        for i in 0..<output.count {
+            assertSame(output[i], whole[start + i])
+        }
+    }
+}
+
+@test
+fn theExactOperationsAreTheScalarOnes() {
+    let x = spread(37, from: -9, to: 9)
+    let x32 = narrowed(x)
+    var output = F64[>..](repeating: 0, count: 40)
+    var output32 = F32[>..](repeating: 0, count: 40)
+    TensorPrimitives.abs(x, into: &output)
+    TensorPrimitives.abs(x32, into: &output32)
+    for i in 0..<37 {
+        assertSame(output[i], x[i].abs())
+        assertSame(output32[i], x32[i].abs())
+    }
+
+    TensorPrimitives.negate(x, into: &output)
+    TensorPrimitives.negate(x32, into: &output32)
+    for i in 0..<37 {
+        assertSame(output[i], -x[i])
+        assertSame(output32[i], -x32[i])
+    }
+
+    TensorPrimitives.squareRoot(x, into: &output)
+    TensorPrimitives.squareRoot(x32, into: &output32)
+    for i in 0..<37 {
+        assertSame(output[i], x[i].squareRoot())
+        assertSame(output32[i], x32[i].squareRoot())
+    }
+
+    expect(output[37] == 0 && output32[39] == 0, "past the input, the destination is left alone")
+}
+
+@test
+fn arithmeticWithANumberIsEachElements() {
+    let x = spread(29, from: -5, to: 9)
+    let x32 = narrowed(x)
+    var output = F64[>..](repeating: 0, count: 29)
+    var output32 = F32[>..](repeating: 0, count: 29)
+    TensorPrimitives.add(x, 0.3, into: &output)
+    TensorPrimitives.add(x32, 0.3, into: &output32)
+    for i in 0..<29 {
+        assertSame(output[i], x[i] + 0.3)
+        assertSame(output32[i], x32[i] + 0.3)
+    }
+
+    TensorPrimitives.subtract(x, 0.3, into: &output)
+    TensorPrimitives.subtract(x32, 0.3, into: &output32)
+    for i in 0..<29 {
+        assertSame(output[i], x[i] - 0.3)
+        assertSame(output32[i], x32[i] - 0.3)
+    }
+
+    TensorPrimitives.multiply(x, 0.3, into: &output)
+    TensorPrimitives.multiply(x32, 0.3, into: &output32)
+    for i in 0..<29 {
+        assertSame(output[i], x[i] * 0.3)
+        assertSame(output32[i], x32[i] * 0.3)
+    }
+
+    TensorPrimitives.divide(x, 0.3, into: &output)
+    TensorPrimitives.divide(x32, 0.3, into: &output32)
+    for i in 0..<29 {
+        assertSame(output[i], x[i] / 0.3)
+        assertSame(output32[i], x32[i] / 0.3)
+    }
+}
+
+@test
+fn multiplyAddRoundsTwice() {
+    let x = spread(35, from: -5, to: 9)
+    let y = spread(35, from: 0.1, to: 3.3)
+    let z = spread(35, from: 7, to: -7)
+    let (x32, y32, z32) = (narrowed(x), narrowed(y), narrowed(z))
+    var output = F64[>..](repeating: 0, count: 35)
+    var output32 = F32[>..](repeating: 0, count: 35)
+    TensorPrimitives.multiplyAdd(x, y, z, into: &output)
+    TensorPrimitives.multiplyAdd(x32, y32, z32, into: &output32)
+    for i in 0..<35 {
+        assertSame(output[i], x[i] * y[i] + z[i])
+        assertSame(output32[i], x32[i] * y32[i] + z32[i])
+    }
+
+    TensorPrimitives.multiplyAdd(x, 1.7, z, into: &output)
+    TensorPrimitives.multiplyAdd(x32, 1.7, z32, into: &output32)
+    for i in 0..<35 {
+        assertSame(output[i], x[i] * 1.7 + z[i])
+        assertSame(output32[i], x32[i] * 1.7 + z32[i])
+    }
+
+    TensorPrimitives.multiplyAdd(x, y, -0.25, into: &output)
+    TensorPrimitives.multiplyAdd(x32, y32, -0.25, into: &output32)
+    for i in 0..<35 {
+        assertSame(output[i], x[i] * y[i] - 0.25)
+        assertSame(output32[i], x32[i] * y32[i] - 0.25)
+    }
+}
+
+@test
+fn theReductionsAreTheScalarOnes() {
+    // Small integers, so that every order of adding gives the same.
+    var x: F64[>..] = []
+    var y: F64[>..] = []
+    for i in 0..<45 {
+        x.append(F64(i % 7 - 3))
+        y.append(F64(i % 5 - 2))
+    }
+
+    let (x32, y32) = (narrowed(x), narrowed(y))
+    var squares = 0.0
+    var magnitudes = 0.0
+    var apart = 0.0
+    for i in 0..<45 {
+        squares += x[i] * x[i]
+        magnitudes += x[i].abs()
+        apart += (x[i] - y[i]) * (x[i] - y[i])
+    }
+
+    assertEqual(TensorPrimitives.sumOfSquares(x), squares)
+    assertEqual(TensorPrimitives.sumOfSquares(x32), F32(squares))
+    assertEqual(TensorPrimitives.sumOfMagnitudes(x), magnitudes)
+    assertEqual(TensorPrimitives.sumOfMagnitudes(x32), F32(magnitudes))
+    assertEqual(TensorPrimitives.distance(x, y), apart.squareRoot())
+    assertEqual(TensorPrimitives.distance(x32, y32), F32(apart).squareRoot())
+
+    let powers: F64[>..] = [2, 0.5, 4, 2, 2, 1, 1, 0.25, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3]
+    assertEqual(TensorPrimitives.product(powers), 3 * 4096)
+    assertEqual(TensorPrimitives.product(narrowed(powers)), 3 * 4096)
+    let empty: F64[>..] = []
+    assertEqual(TensorPrimitives.product(empty), 1)
+    assertEqual(TensorPrimitives.sumOfMagnitudes(empty), 0)
+}
+
+@test
+fn argmaxAndArgminFindTheFirstExtremeOrNaN() {
+    var x = spread(41, from: -3, to: 3)
+    x[30] = 9
+    x[35] = 9
+    x[7] = -9
+    x[39] = -9
+    assertEqual(TensorPrimitives.argmax(x), 30)
+    assertEqual(TensorPrimitives.argmin(x), 7)
+    assertEqual(TensorPrimitives.argmax(narrowed(x)), 30)
+    assertEqual(TensorPrimitives.argmin(narrowed(x)), 7)
+    // In the tail.
+    x[40] = 10
+    assertEqual(TensorPrimitives.argmax(x), 40)
+    assertEqual(TensorPrimitives.argmax(narrowed(x)), 40)
+    // A NaN wins, the first of them.
+    x[38] = nan
+    x[33] = nan
+    assertEqual(TensorPrimitives.argmax(x), 33)
+    assertEqual(TensorPrimitives.argmin(x), 33)
+    assertEqual(TensorPrimitives.argmin(narrowed(x)), 33)
+    let one: F32[>..] = [nan32]
+    assertEqual(TensorPrimitives.argmax(one), 0)
+    let few: F64[>..] = [1, 3, 2]
+    assertEqual(TensorPrimitives.argmax(few), 1)
+    assertEqual(TensorPrimitives.argmin(few), 0)
+}
+
+@test
+fn theKernelsTrapOnMismatchedLengths() {
+    let x: F64[>..] = [1, 2, 3]
+    let y: F64[>..] = [1, 2]
+    var output = F64[>..](repeating: 0, count: 2)
+    _ = expectPanic { TensorPrimitives.exp(x, into: &output) }
+    _ = expectPanic { _ = TensorPrimitives.distance(x, y) }
+    _ = expectPanic { TensorPrimitives.multiplyAdd(x, y, x, into: &output) }
+    _ = expectPanic { _ = TensorPrimitives.argmax(y[0..<0]) }
+}

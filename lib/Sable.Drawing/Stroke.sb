@@ -98,34 +98,30 @@ public struct Stroke: Sendable {
         self.dashOffset = dashOffset
     }
 
-    /// The dashes and gaps to use: even in count, or none when they draw
-    /// a solid stroke.
-    var intervals: F32[>..] {
-        get {
-            if dash.isEmpty {
-                return []
+    /// The dashes and gaps to use, written over `result`, whose buffer is
+    /// kept: even in count, or none when they draw a solid stroke.
+    fn intervals(into result: inout F32[>..]) {
+        result.removeAll(keepingCapacity: true)
+        if dash.isEmpty {
+            return
+        }
+
+        var total: F32 = 0
+        for d in dash {
+            if !(d >= 0) {
+                return
             }
 
-            var total: F32 = 0
-            for d in dash {
-                if !(d >= 0) {
-                    return []
-                }
+            total += d
+        }
 
-                total += d
-            }
+        if !(total > 0) || total == F32.infinity {
+            return
+        }
 
-            if !(total > 0) || total == F32.infinity {
-                return []
-            }
-
-            if dash.count % 2 == 0 {
-                return dash
-            }
-
-            var twice = dash
-            twice.append(contentsOf: dash)
-            return twice
+        result.append(contentsOf: dash)
+        if dash.count % 2 != 0 {
+            result.append(contentsOf: dash)
         }
     }
 }
@@ -183,19 +179,28 @@ extension Canvas {
         }
 
         let userTolerance = tolerance / maximumScale(transform)
-        var outliner = Outliner(stroke, half, userTolerance)
-        outliner.add(path, Matrix3x2.identity, userTolerance / 2)
-        fill(outliner.path, with: paint, rule: .NonZero, opacity: opacity)
+        // The kept stroker, taken out while it works: a local's buffers
+        // are worked on faster than the canvas's own.
+        var o = outliner
+        outliner = Outliner()
+        o.reset(stroke, half, userTolerance)
+        o.add(path, Matrix3x2.identity, userTolerance / 2)
+        fill(o.path, with: paint, rule: .NonZero, opacity: opacity)
+        outliner = o
     }
 
     /// The aliased stroke a pixel wide or narrower: its lines, dashed, drawn
     /// a pixel at a time, each pixel once.
     mutating fn hairline(_ path: Path2D, _ stroke: Stroke, _ scale: F32, _ paint: Paint) {
         let userTolerance = tolerance / maximumScale(transform)
-        var outliner = Outliner(stroke, 0.5 / scale, userTolerance)
-        outliner.centreLine = true
-        outliner.add(path, Matrix3x2.identity, userTolerance / 2)
-        guard var window = pixelWindow(outliner.path, transform, surface.width, surface.height) else { return }
+        var o = outliner
+        outliner = Outliner()
+        o.reset(stroke, 0.5 / scale, userTolerance)
+        o.centreLine = true
+        o.add(path, Matrix3x2.identity, userTolerance / 2)
+        outliner = o
+        let lines = o.path
+        guard var window = pixelWindow(lines, transform, surface.width, surface.height) else { return }
         if let bounds = clipBounds {
             guard let inside = window.intersection(bounds) else { return }
             window = inside
@@ -204,13 +209,16 @@ extension Canvas {
         raster.reset(window)
         var plotter = LinePlotter(window, raster.cells)
         raster.cells = []
-        outliner.path.walk(transform, tolerance, &plotter)
+        lines.walk(transform, tolerance, &plotter)
+        // The cells back, the plotter's hold on them let go, so the sweep
+        // below clears them in place rather than in a copy.
         raster.cells = plotter.cells
+        plotter.cells = []
         if rowCoverage.count < window.width {
             rowCoverage.append(contentsOf: U8[>..](repeating: 0, count: window.width - rowCoverage.count))
         }
 
-        let shader = Shader(paint, transform, 1)
+        let shader = Shader(paint, transform, 1, &stops)
         let stride = window.width + 2
         for y in 0..<window.height {
             let lineStart = y * stride
@@ -221,6 +229,8 @@ extension Canvas {
 
             paintCoverage(window, y, shader)
         }
+
+        stops.keep(shader)
     }
 }
 
@@ -390,19 +400,21 @@ fn direction(_ from: Vector2, _ to: Vector2) -> Vector2 {
 }
 
 /// The stroker: takes a path's contours as lines, dashes them, and writes
-/// each contour's outline to `path`.
+/// each contour's outline to `path`. A canvas keeps one, `reset` for each
+/// stroke, so its buffers are reused and a stroke drawn every frame
+/// allocates nothing once they have grown.
 struct Outliner {
-    let cap: LineCap
-    let join: LineJoin
-    let miterLimit: F32
-    let intervals: F32[>..]
-    let dashOffset: F32
+    var cap: LineCap = .Butt
+    var join: LineJoin = .Miter
+    var miterLimit: F32 = 4
+    var intervals: F32[>..] = []
+    var dashOffset: F32 = 0
 
     /// Half the width: how far each side is from the contour.
-    let half: F32
+    var half: F32 = 0.5
 
     /// The angle between points of a round join or cap.
-    let arcStep: F32
+    var arcStep: F32 = F32.pi / 2
 
     /// The outline.
     var path: Path2D = Path2D()
@@ -414,6 +426,12 @@ struct Outliner {
     /// no length.
     var piece: Vector2[>..] = []
 
+    /// A closed contour's first dash, kept to join to its last.
+    var first: Vector2[>..] = []
+
+    /// The buffer a contour or a dash is made distinct points in.
+    var line: Vector2[>..] = []
+
     /// Whether the contour being taken has had a line, so that a contour
     /// of only a start draws nothing, as SVG's does not.
     var drew: Bool = false
@@ -423,12 +441,27 @@ struct Outliner {
     /// line of no length where the cap is not butt.
     var centreLine: Bool = false
 
+    /// A stroker for no stroke yet, to `reset` before it is used.
+    init() { }
+
     init(_ stroke: Stroke, _ half: F32, _ tolerance: F32) {
+        reset(stroke, half, tolerance)
+    }
+
+    /// Ready for the stroke, half `half` wide, with nothing taken and the
+    /// outline empty: its buffers kept.
+    mutating fn reset(_ stroke: Stroke, _ half: F32, _ tolerance: F32) {
         cap = stroke.cap
         join = stroke.join
         miterLimit = stroke.miterLimit
-        intervals = stroke.intervals
+        stroke.intervals(into: &intervals)
         dashOffset = stroke.dashOffset
+        path.removeAll(keepingCapacity: true)
+        points.removeAll(keepingCapacity: true)
+        piece.removeAll(keepingCapacity: true)
+        first.removeAll(keepingCapacity: true)
+        drew = false
+        centreLine = false
         self.half = half
         // A chord of the circle of radius `half` is within the tolerance of
         // its arc when the angle it spans is at most 2 acos(1 - tol / half).
@@ -485,7 +518,7 @@ struct Outliner {
         var remaining = intervals[k] - offset
         var on = k % 2 == 0
         let startsOn = on
-        var first: Vector2[>..] = []
+        first.removeAll(keepingCapacity: true)
         var firstDirection = Vector2(1, 0)
         var started = false
         var cut = false
@@ -511,7 +544,7 @@ struct Outliner {
                 if on {
                     piece.append(at)
                     if !started && startsOn && closed {
-                        first = piece
+                        first.append(contentsOf: piece)
                         firstDirection = pieceDirection
                     } else {
                         let p = piece
@@ -539,7 +572,8 @@ struct Outliner {
 
         if !on {
             if !first.isEmpty {
-                outlineOpen(first, firstDirection)
+                let f = first
+                outlineOpen(f, firstDirection)
             }
 
             return
@@ -568,6 +602,12 @@ struct Outliner {
     /// One point is a dot facing the direction.
     mutating fn outlineOpen(_ pts: Vector2[>..], _ facing: Vector2) {
         var line = distinct(pts)
+        outlineOpenLine(&line, facing)
+        self.line = line
+    }
+
+    /// `outlineOpen` of the points made distinct.
+    mutating fn outlineOpenLine(_ line: inout Vector2[>..], _ facing: Vector2) {
         let n = line.count
         if centreLine {
             if n > 1 || cap != .Butt {
@@ -608,14 +648,21 @@ struct Outliner {
     /// The outline of a closed contour: its left side round, and its right
     /// side round the other way; or the pieces of it.
     mutating fn outlineClosed() {
-        var line = distinct(points)
+        let pts = points
+        var line = distinct(pts)
+        outlineClosedLine(&line)
+        self.line = line
+    }
+
+    /// `outlineClosed` of the points made distinct.
+    mutating fn outlineClosedLine(_ line: inout Vector2[>..]) {
         if centreLine {
             centre(line, true)
             return
         }
 
         if line.count == 1 {
-            outlineOpen(line, Vector2(1, 0))
+            outlineOpenLine(&line, Vector2(1, 0))
             return
         }
 
@@ -706,14 +753,18 @@ struct Outliner {
         }
 
         if !closed && cap != .Butt {
-            for tip in [(line[n - 1], direction(line[n - 2], line[n - 1])), (line[0], direction(line[1], line[0]))] {
-                let side = leftOf(tip.1) * half
-                path.moveTo(PointF(tip.0 + side))
-                capAt(tip.0, tip.1)
-                path.lineTo(PointF(tip.0 - side))
-                path.close()
-            }
+            tip(line[n - 1], direction(line[n - 2], line[n - 1]))
+            tip(line[0], direction(line[1], line[0]))
         }
+    }
+
+    /// The cap at an end facing the direction, as a contour of its own.
+    mutating fn tip(_ end: Vector2, _ facing: Vector2) {
+        let side = leftOf(facing) * half
+        path.moveTo(PointF(end + side))
+        capAt(end, facing)
+        path.lineTo(PointF(end - side))
+        path.close()
     }
 
     /// The left side of an open contour, from its first point's offset to
@@ -840,9 +891,11 @@ struct Outliner {
     }
 
     /// The points, apart from any as near as makes no difference to the
-    /// one before.
-    fn distinct(_ pts: Vector2[>..]) -> Vector2[>..] {
-        var line: Vector2[>..] = []
+    /// one before: in the buffer `line`, taken over until it is given back.
+    mutating fn distinct(_ pts: Vector2[>..]) -> Vector2[>..] {
+        var line = self.line
+        self.line = []
+        line.removeAll(keepingCapacity: true)
         for p in pts {
             if line.isEmpty || line[line.count - 1].distance(to: p) > 1e-6 * (half + 1) {
                 line.append(p)

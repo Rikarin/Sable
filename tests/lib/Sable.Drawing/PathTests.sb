@@ -211,6 +211,94 @@ fn aReservedPathIsBuiltWithoutGrowing() {
     assertEqual(path.steps.count, 43)
 }
 
+/// How many times the body allocates over 16 runs, after two to warm it.
+fn allocations(_ body: () -> Void) -> Int {
+    body()
+    body()
+    let before = Runtime.allocationCount()
+    for _ in 0..<16 {
+        body()
+    }
+
+    return Runtime.allocationCount() - before
+}
+
+@test
+fn measuringMovingAndFlatteningAKeptPathAllocateNothing() {
+    var path = Path2D()
+    var flat = Path2D()
+    var width: F32 = 0
+    let made = allocations {
+        path.removeAll(keepingCapacity: true)
+        buildFrame(&path, 0)
+        path.transform(by: Matrix3x2(scale: Vector2(2, 2)))
+        width += path.bounds.width
+        path.flatten(tolerance: 0.1, into: &flat)
+    }
+
+    expect(made == 0, "16 frames allocated \(made) time(s)")
+    expect(width > 0)
+    var fresh = Path2D()
+    buildFrame(&fresh, 0)
+    fresh = fresh.transformed(by: Matrix3x2(scale: Vector2(2, 2)))
+    assertEqual(path, fresh)
+    assertEqual(flat, fresh.flattened(tolerance: 0.1))
+}
+
+@test
+fn flatteningIntoAPathReplacesWhatWasThere() {
+    var target = Path2D.rect(RectF(x: 50, y: 50, width: 1, height: 1))
+    target.moveTo(PointF(x: 70, y: 70))
+    let circle = Path2D.circle(center: PointF(x: 0, y: 0), radius: 10)
+    circle.flatten(tolerance: 0.5, into: &target)
+    assertEqual(target, circle.flattened(tolerance: 0.5))
+    expect(target.currentPoint == PointF(x: 10, y: 0) && nearRect(target.bounds, RectF(x: -10, y: -10, width: 20, height: 20), 0.01))
+    Path2D().flatten(into: &target)
+    assertEqual(target, Path2D())
+    // An open contour stays open, and a copy taken before is left as it was.
+    var arch = Path2D()
+    arch.moveTo(PointF(x: 0, y: 0))
+    arch.quadTo(PointF(x: 5, y: 10), PointF(x: 10, y: 0))
+    arch.flatten(tolerance: 0.05, into: &target)
+    let copy = target
+    arch.lineTo(PointF(x: 20, y: 0))
+    arch.flatten(tolerance: 0.05, into: &target)
+    assertEqual(target.steps.count, copy.steps.count + 1)
+    expect(!copy.elements.contains(.Close) && target.currentPoint == PointF(x: 20, y: 0))
+}
+
+@test
+fn transformingInPlaceIsTransformedsCopy() {
+    var path = Path2D()
+    buildFrame(&path, 3)
+    let turn = Matrix3x2(rotation: 0.3) * Matrix3x2(translation: Vector2(4, -2))
+    let copy = path
+    let moved = path.transformed(by: turn)
+    path.transform(by: turn)
+    assertEqual(path, moved)
+    assertEqual(copy.transformed(by: turn), moved)
+    expect(copy != moved)
+    var empty = Path2D()
+    empty.transform(by: turn)
+    expect(empty.isEmpty && empty.currentPoint == none && empty.bounds == RectF.zero)
+}
+
+@test
+fn boundsTakeTheCurvesExtremesWithoutAllocating() {
+    // A cubic that turns twice in x, and once in y; a quadratic that turns
+    // in both.
+    var path = Path2D()
+    path.moveTo(PointF(x: 0, y: 0))
+    path.cubicTo(PointF(x: 10, y: 10), PointF(x: -10, y: 10), PointF(x: 0, y: 0))
+    path.quadTo(PointF(x: 4, y: -8), PointF(x: 8, y: 0))
+    path.cubicTo(PointF(x: 8, y: 0), PointF(x: 8, y: 0), PointF(x: 12, y: 0))
+    var box = RectF.zero
+    let made = allocations { box = path.bounds }
+    expect(made == 0, "bounds allocated \(made) time(s)")
+    expect(near(box.y, -4) && near(box.height, 11.5) && near(box.x + box.width, 12), "\(box)")
+    expect(box.x < -1 && box.x > -3)
+}
+
 @test
 fn aLineWithNoContourStartsOneAtTheCurrentPoint() {
     var path = Path2D()

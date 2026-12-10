@@ -144,3 +144,89 @@ fn textsAreOrderedAlikeHoweverTheyAreWritten(_ tag: String) {
         expect(collator.compare(c, d) == order && collator.compare(a, d) == order && collator.compare(c, b) == order)
     }
 }
+
+// ---- Searching as a collator compares ---------------------------------------------
+
+/// Where the pattern is found in the text, as "start-end" byte offsets, or "none".
+fn found(_ text: String, _ pattern: CollationPattern) -> String {
+    guard let range = text.firstRange(of: pattern) else {
+        return "none"
+    }
+
+    return "\(range.lowerBound.utf8Offset)-\(range.upperBound.utf8Offset)"
+}
+
+@test
+fn aCollationPatternFindsWhatTheCollatorFindsEqual() {
+    let primary = Collator(Locale.of("de")!, strength: .Primary)
+    let secondary = Collator(Locale.of("de")!, strength: .Secondary)
+    let tertiary = Collator(Locale.of("de")!)
+    let text = "Die Straße, die RÉSUMÉ heißt"
+    assertEqual(found(text, primary.pattern("strasse")), "4-11")
+    assertEqual(found(text, tertiary.pattern("strasse")), "none")
+    assertEqual(found(text, tertiary.pattern("Straße")), "4-11")
+    assertEqual(found(text, secondary.pattern("résumé")), "17-25")
+    assertEqual(found(text, secondary.pattern("resume")), "none")
+    assertEqual(found(text, primary.pattern("resume")), "17-25")
+    assertEqual(found(text, primary.pattern("die")), "0-3")
+    assertEqual(text.lastRange(of: primary.pattern("die"))!.lowerBound.utf8Offset, 13)
+    assertEqual(text.ranges(of: primary.pattern("DIE")).count, 2)
+    assertEqual(text.count(of: primary.pattern("e")), 6)
+    expect(text.hasPrefix(primary.pattern("DIE")) && !text.hasPrefix(primary.pattern("ie")))
+    expect(text.hasSuffix(primary.pattern("HEISST")) && !text.hasSuffix(primary.pattern("heiss")))
+    expect(!text.hasSuffix(tertiary.pattern("heisst")))
+    assertEqual(primary.pattern("x").text, "x")
+}
+
+@test
+fn aMatchIsWholeGraphemeClusters() {
+    let primary = Collator(.invariant, strength: .Primary)
+    // An 'a' with a combining diaeresis is one cluster: "a" alone is not
+    // all of it at the tertiary strength, and is at the primary.
+    let text = "xa\u{308}y"
+    assertEqual(found(text, Collator(.invariant).pattern("a")), "none")
+    assertEqual(found(text, primary.pattern("a")), "1-4")
+    assertEqual(found(text, primary.pattern("ä")), "1-4")
+    expect(!text.hasSuffix(Collator(.invariant).pattern("\u{308}y")))
+}
+
+@test
+fn contractionsAreMatchedWhole() {
+    let czech = Collator(Locale.of("cs")!)
+    // "ch" is one letter of Czech: an "h" is not in it, nor a "c".
+    assertEqual(found("chata", czech.pattern("h")), "none")
+    assertEqual(found("chata", czech.pattern("c")), "none")
+    assertEqual(found("chata", czech.pattern("cha")), "0-3")
+    assertEqual(found("chata", Collator(.invariant).pattern("h")), "1-2")
+}
+
+@test
+fn anIgnorablePatternMatchesEmptyWhereTheSearchStarts() {
+    let collator = Collator(.invariant)
+    let text = "ab"
+    assertEqual(found(text, collator.pattern("")), "0-0")
+    assertEqual(found(text, collator.pattern("\u{AD}")), "0-0")
+    assertEqual(text.lastRange(of: collator.pattern(""))!.lowerBound.utf8Offset, 2)
+    expect(text.hasPrefix(collator.pattern("")) && text.hasSuffix(collator.pattern("\u{AD}")))
+    // A match does not start with what the collator passes over.
+    assertEqual(found("x\u{AD}ab", collator.pattern("ab")), "3-5")
+}
+
+@test
+fn searchesKeepToTheSubstring() {
+    let primary = Collator(.invariant, strength: .Primary)
+    let text = "abc ABC abc"
+    let middle = text[text.index(text.startIndex, offsetBy: 4)..<text.index(text.startIndex, offsetBy: 7)]
+    assertEqual(middle.firstRange(of: primary.pattern("abc"))!.lowerBound.utf8Offset, 4)
+    assertEqual(middle.lastRange(of: primary.pattern("abc"))!.lowerBound.utf8Offset, 4)
+    expect(middle.hasPrefix(primary.pattern("a")) && middle.hasSuffix(primary.pattern("c")))
+    expect(!middle.contains(primary.pattern("c a")))
+    let pattern = primary.pattern("b")
+    expect(pattern.matchEnd(in: middle, startingAt: text.startIndex) == none)
+    expect(pattern.matchStart(in: middle, endingAt: text.endIndex) == none)
+    expect(pattern.firstMatch(in: middle, from: text.endIndex) == none)
+    expect(pattern.lastMatch(in: middle, before: text.startIndex) == none)
+    // An end between a cluster's scalars is taken as the end of one.
+    let accented = "xa\u{308}"
+    expect(primary.pattern("a").matchStart(in: accented.asSubstring, endingAt: String.Index(utf8Offset: 2)) == String.Index(utf8Offset: 1))
+}

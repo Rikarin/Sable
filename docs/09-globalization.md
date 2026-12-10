@@ -122,14 +122,29 @@ as a space, which the tests allow for. The UCA's own conformance files
   Swedish, Danish, German phonebook, Spanish traditional, Czech, Hungarian,
   Thai, …): contractions near and far, expansions, script reordering,
   backwards accents, strengths, case first, numeric, punctuation ignored;
-  `compare`, and sort keys that compare as it does.
+  `compare`, and sort keys that compare as it does. `Collator.pattern(_:)`
+  is a `Pattern` that matches what the collator finds equal to its text,
+  so String's searches (`firstRange(of:)`, `contains`, `hasPrefix`,
+  `hasSuffix`, `split`, …) are .NET's `CompareInfo.IndexOf`, `IsPrefix`
+  and `IsSuffix`; a match is whole grapheme clusters and never splits a
+  contraction.
+- **Case by language**: `uppercased(locale:)`, `lowercased(locale:)` and
+  `titlecased(locale:)` on String apply SpecialCasing.txt's rules for
+  Turkish and Azeri (dotted and dotless i) and Lithuanian (the dot kept
+  under an accent); every other language cases as String's own
+  `uppercased()`, `lowercased()` and `titlecased()` (Sable.Text: Unicode's
+  toTitlecase over UAX #29 words) do.
 
 ## 9.4 What there is not
 
 - Time zone names: a full or long time ends with the offset as the locale
   writes it ("GMT+1"), where ICU may write "CET".
 - Relative times and intervals; compact notation ("1.2K"); names of
-  currencies, languages and regions.
+  currencies, languages and regions (.NET's `RegionInfo`,
+  `CultureInfo.DisplayName` and `NativeName`), and the readable symbols
+  and month names `NumberFormatInfo` and `DateTimeFormatInfo` expose:
+  each is a table of the CLDR's for every locale, not yet generated
+  (#601).
 - Quarters and weeks (`Q`, `q`, `w`, `W`, `Y`) in patterns and skeletons.
 - Days before 1582 in the Julian calendar, as ICU counts them: the library's
   dates are the proleptic Gregorian's. The Chinese calendars' months outside
@@ -145,7 +160,17 @@ as a space, which the tests allow for. The UCA's own conformance files
 - Han order: ideographs sort in UTS #10's implicit order, not by radical, and
   there is no pinyin, stroke, JIS or Hanja tailoring, each a table larger
   than all the rest.
-- Case mapping by locale (Turkish İ), and locale-aware search.
+- Legacy multi-byte encodings (Shift_JIS, EUC-JP, ISO-2022-JP, GBK and
+  gb18030, Big5, EUC-KR): Sable.Text's `CodePage` has the WHATWG Encoding
+  Standard's single-byte ones only; the multi-byte indexes, some 80,000
+  code points, are not yet generated (#601). `TextReader` and
+  `EncodingWriter` (Sable.IO) take a `TextEncoding`, which has no code
+  pages: a code page is read with `String.fromCodePage` and written with
+  `codePageBytes`.
+- A collator's kana and width switches (.NET's `IgnoreKanaType` and
+  `IgnoreWidth`): hiragana and katakana, and full and half widths, differ
+  at the tertiary strength and are the same at the secondary, as the UCA
+  has them, with no way to tell one apart and not the other (#601).
 - Serbian in Latin letters, and every locale not in `Locale.available`.
 - Characters newer than Unicode 16, the version of Sable.Text's tables, sort
   as unassigned.

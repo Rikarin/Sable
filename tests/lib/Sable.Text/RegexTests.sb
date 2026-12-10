@@ -609,6 +609,113 @@ fn optionsAndPatternAreKept() {
     let regex = try! Regex("a", options: [.IgnoreCase, .Multiline])
     assertEqual(regex.pattern, "a")
     expect(regex.options.contains(.IgnoreCase) && !regex.options.contains(.DotAll))
+    expect(regex.stepLimit == none)
+    assertEqual((try! Regex("a", stepLimit: 5)).stepLimit!, 5)
+}
+
+// ---- Unescaping ---------------------------------------------------------------
+
+@test(arguments: [
+    ("plain", "plain"),
+    (#"\n\t\r\f\v\a\e\0"#, "\n\t\r\u{C}\u{B}\u{7}\u{1B}\u{0}"),
+    (#"\x41B\U00000043\x{1F600}"#, "ABC\u{1F600}"),
+    (#"\.\*\$\\\#\ \-é"#, #".*$\# -é"#),
+])
+fn unescapeUndoesEscapes(_ text: String, _ expected: String) {
+    assertEqual(try! Regex.unescape(text), expected)
+}
+
+@test
+fn unescapeUndoesEscape() {
+    let text = #"a.b*c+d?e(f)g[h]i{j}k|l^m$n\o#p-q&r~s t é"#
+    assertEqual(try! Regex.unescape(Regex.escape(text)), text)
+}
+
+@test(arguments: [(#"ab\"#, 2), (#"\d"#, 0), (#"x\q"#, 1), (#"\x4"#, 0), (#"\u{D800}"#, 0)])
+fn unescapeRejectsWhatIsNoCharacter(_ text: String, _ offset: Int) {
+    let error = expectThrows(RegexError.self) { _ = try Regex.unescape(text) }
+
+    assertEqual(error!.kind, RegexErrorKind.InvalidEscape)
+    assertEqual(error!.offset, offset)
+}
+
+// ---- Substitutions ----------------------------------------------------------
+
+@test(arguments: [
+    ("[$`]", "x[x]z"),
+    ("[$']", "x[z]z"),
+    ("[$_]", "x[xyz]z"),
+    ("[$+]", "x[y]z"),
+    ("[$$']", "x[$']z"),
+    ("[$_x]", "x[]z"),
+    ("[${_}]", "x[]z"),
+])
+fn substitutionsPutInTheTextAround(_ template: String, _ expected: String) {
+    let regex = try! Regex("(y)|(q)")
+    assertEqual("xyz".replacing(regex, with: template), expected)
+}
+
+@test
+fn substitutionsSeeOnlyTheTextSearched() {
+    let text = "ab-cd-ef"
+    let middle = text[text.index(text.startIndex, offsetBy: 3)...]
+    let dash = try! Regex("-")
+    assertEqual(middle.replacing(dash, with: "<$`|$'|$_>"), "cd<cd|ef|cd-ef>ef")
+}
+
+@test
+fn lastGroupIsTheHighestThatMatched() {
+    let regex = try! Regex("(a)(b)?(c)?")
+    assertEqual(regex.captures(in: "ab")!.expand("$+"), "b")
+    assertEqual(regex.captures(in: "abc")!.expand("$+"), "c")
+    assertEqual(regex.captures(in: "a")!.expand("$+"), "a")
+    assertEqual((try! Regex("x")).captures(in: "x")!.expand("[$+]"), "[]")
+    assertEqual((try! Regex("(?<_>x)")).captures(in: "x")!.expand("[$_][${_}]"), "[x][x]")
+}
+
+// ---- A budget of steps --------------------------------------------------------
+
+@test
+fn aBacktrackingSearchStopsAtItsStepLimit() {
+    let manyA = "a".repeated(40)
+    let nested = try! Regex("(a+)+b", options: .Backtracking, stepLimit: 100_000)
+    expect(!nested.isMatch(manyA))
+    expect(nested.exceededStepLimit)
+    expect(nested.firstMatch(in: manyA) == none)
+    expect(nested.exceededStepLimit)
+    expect(nested.isMatch("aaab"))
+    expect(!nested.exceededStepLimit)
+    expect(nested.wholeMatch(manyA) == none)
+    expect(nested.exceededStepLimit)
+    expect(nested.matchStart(in: manyA.asSubstring, endingAt: manyA.endIndex) == none)
+    expect(nested.exceededStepLimit)
+    assertEqual(nested.count(in: manyA), 0)
+    expect(nested.exceededStepLimit)
+}
+
+@test(arguments: ["(?=(a+)+b)", "(?!(a+)+b)", "(?<=(a+)+b)x", "(?<!(a+)+b)x", "(?>(a+)+b)"])
+fn aStepLimitStopsSearchesInsideLookaroundAndAtomicGroups(_ pattern: String) {
+    let regex = try! Regex(pattern, options: .Backtracking, stepLimit: 50_000)
+    expect(!regex.isMatch("a".repeated(40) + "x"))
+    expect(regex.exceededStepLimit)
+}
+
+@test
+fn aMatchFoundBeforeTheLimitIsFound() {
+    let regex = try! Regex("x|(a+)+b", options: .Backtracking, stepLimit: 50_000)
+    expect(regex.isMatch("x" + "a".repeated(40)) && !regex.exceededStepLimit)
+    expect(!regex.isMatch("a".repeated(40) + "x") && regex.exceededStepLimit)
+}
+
+@test
+fn aSearchWithinItsLimitIsUnaffected() {
+    let regex = try! Regex(#"(\w+)@(\w+)\.com"#, options: .Backtracking, stepLimit: 10_000)
+    assertEqual(regex.captures(in: "mail ada@example.com")![2]!.toString(), "example")
+    expect(!regex.exceededStepLimit)
+    // The linear engines need no limit and have none.
+    let linear = try! Regex("(a+)+b", stepLimit: 1)
+    expect(!linear.isMatch("a".repeated(40)) && !linear.exceededStepLimit)
+    expect(linear.isMatch("aab"))
 }
 
 @test

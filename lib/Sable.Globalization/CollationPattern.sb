@@ -1,0 +1,253 @@
+module Sable.Globalization
+
+import Sable.Text
+
+/// A text to search for as a collator compares, not by its scalars:
+/// .NET's `CompareInfo.IndexOf`, `IsPrefix` and `IsSuffix`, ICU's
+/// StringSearch. A piece of the text matches when the collator finds it
+/// equal to the pattern's text — at `.Primary` strength "Strasse" finds
+/// "straße", at `.Secondary` "resume" finds "RESUME" but not "résumé".
+/// Matches start and end between grapheme clusters, so an "a" is not found
+/// inside an "ä" written as 'a' and U+0308, and never inside what the
+/// collator takes as one, as Czech's "ch"; each is the shortest that
+/// starts there. A pattern of characters the collator ignores alone, or an
+/// empty one, matches the empty text where the search starts, as in .NET.
+///
+/// It is a `Pattern`, so String's and Substring's searches take one:
+/// `contains`, `firstRange(of:)`, `hasPrefix`, `hasSuffix`, `split`,
+/// `replacing` and the rest. A search tries the pattern at each cluster, a
+/// few clusters longer than it each time: time in the text's length times
+/// the pattern's, squared.
+///
+/// ```sable
+/// let loose = Collator(Locale.of("de")!, strength: .Primary)
+/// let text = "Die Straße ist lang"
+/// let found = text.firstRange(of: loose.pattern("STRASSE"))!
+/// assert(text[found] == "Straße")
+/// assert(text.hasPrefix(loose.pattern("die")) && text.hasSuffix(loose.pattern("LÄNG")))
+/// assert(!text.contains(Collator(Locale.of("de")!).pattern("strasse")))
+/// ```
+public struct CollationPattern: Pattern {
+    /// The collator that compares.
+    public let collator: Collator
+
+    /// The text searched for.
+    public let text: String
+
+    // How many weights of the first level the text has.
+    let primaries: Int
+
+    init(_ collator: Collator, _ text: String) {
+        self.collator = collator
+        self.text = text
+        primaries = collator.primaryCount(text)
+    }
+
+    public fn firstMatch(in text: Substring, from start: String.Index) -> Range<String.Index>? {
+        let low = start < text.startIndex ? text.startIndex : start
+        if low > text.endIndex {
+            return none
+        }
+
+        if primaries == 0 {
+            return low..<low
+        }
+
+        let bounds = clusterBounds(text, from: low)
+        var i = 0
+        while i + 1 < bounds.count {
+            if let end = endOfMatch(text, bounds, i) {
+                return String.Index(utf8Offset: bounds[i])..<String.Index(utf8Offset: end)
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    public fn lastMatch(in text: Substring, before end: String.Index) -> Range<String.Index>? {
+        let high = end > text.endIndex ? text.endIndex : end
+        if high < text.startIndex {
+            return none
+        }
+
+        if primaries == 0 {
+            return high..<high
+        }
+
+        let bounds = clusterBounds(text, from: text.startIndex)
+        var j = bounds.count - 1
+        while j > 0 {
+            if bounds[j] <= high.utf8Offset {
+                if let start = startOfMatch(text, bounds, j) {
+                    return String.Index(utf8Offset: start)..<String.Index(utf8Offset: bounds[j])
+                }
+            }
+
+            j -= 1
+        }
+
+        return none
+    }
+
+    public fn matchEnd(in text: Substring, startingAt start: String.Index) -> String.Index? {
+        if start < text.startIndex || start > text.endIndex {
+            return none
+        }
+
+        if primaries == 0 {
+            return start
+        }
+
+        let bounds = clusterBounds(text, from: start)
+        if let end = endOfMatch(text, bounds, 0) {
+            return String.Index(utf8Offset: end)
+        }
+
+        return none
+    }
+
+    public fn matchStart(in text: Substring, endingAt end: String.Index) -> String.Index? {
+        if end < text.startIndex || end > text.endIndex {
+            return none
+        }
+
+        if primaries == 0 {
+            return end
+        }
+
+        var bounds = clusterBounds(text, from: text.startIndex)
+        var j = 0
+        while j < bounds.count && bounds[j] < end.utf8Offset {
+            j += 1
+        }
+
+        if j == bounds.count || bounds[j] != end.utf8Offset {
+            // Not between clusters: as if one ended there.
+            bounds.insert(end.utf8Offset, at: j)
+        }
+
+        if let start = startOfMatch(text, bounds, j) {
+            return String.Index(utf8Offset: start)
+        }
+
+        return none
+    }
+
+    /// Where the shortest match from the bound 'i' on ends, or none: the
+    /// pieces from it are tried one cluster longer each time, until one has
+    /// more weights of the first level than the pattern.
+    fn endOfMatch(_ text: Substring, _ bounds: Int[>..], _ i: Int) -> Int? {
+        let base = text.base
+        let first = piece(base, bounds[i], i + 1 < bounds.count ? bounds[i + 1] : bounds[i])
+        if i + 1 < bounds.count && collator.primaryCount(first) == 0 || !splitsNothing(base, bounds, i) {
+            // A match does not start with what the collator passes over,
+            // nor inside what it takes as one.
+            return none
+        }
+
+        var j = i + 1
+        while j < bounds.count {
+            let candidate = piece(base, bounds[i], bounds[j])
+            if collator.compare(candidate, self.text) == .Equal && splitsNothing(base, bounds, j) {
+                return bounds[j]
+            }
+
+            if collator.primaryCount(candidate) > primaries {
+                return none
+            }
+
+            j += 1
+        }
+
+        return none
+    }
+
+    /// Where the shortest match that ends at the bound 'j' starts, or none.
+    fn startOfMatch(_ text: Substring, _ bounds: Int[>..], _ j: Int) -> Int? {
+        let base = text.base
+        if !splitsNothing(base, bounds, j) {
+            return none
+        }
+
+        var i = j - 1
+        while i >= 0 {
+            let candidate = piece(base, bounds[i], bounds[j])
+            if collator.primaryCount(piece(base, bounds[i], bounds[i + 1])) > 0 && collator.compare(candidate, self.text) == .Equal && splitsNothing(base, bounds, i) {
+                return bounds[i]
+            }
+
+            if collator.primaryCount(candidate) > primaries {
+                return none
+            }
+
+            i -= 1
+        }
+
+        return none
+    }
+
+    /// Whether the bound 'k' is between the collator's elements, not inside
+    /// a contraction: the clusters either side of it have the elements
+    /// together that they have apart.
+    fn splitsNothing(_ base: String, _ bounds: Int[>..], _ k: Int) -> Bool {
+        if k == 0 || k + 1 >= bounds.count {
+            return true
+        }
+
+        let together = collator.elements(piece(base, bounds[k - 1], bounds[k + 1]))
+        var apart = collator.elements(piece(base, bounds[k - 1], bounds[k]))
+        apart.append(contentsOf: collator.elements(piece(base, bounds[k], bounds[k + 1])))
+        return together == apart
+    }
+}
+
+/// The text between two byte offsets of the string.
+fn piece(_ base: String, _ from: Int, _ to: Int) -> String {
+    return base[String.Index(utf8Offset: from)..<String.Index(utf8Offset: to)].toString()
+}
+
+/// The offsets between the grapheme clusters of the text from the index
+/// on, the index and the text's end among them; a cluster that goes on past
+/// the text's end ends there.
+fn clusterBounds(_ text: Substring, from start: String.Index) -> Int[>..] {
+    let end = text.endIndex.utf8Offset
+    var bounds: Int[>..] = [start.utf8Offset]
+    var at = start
+    while at.utf8Offset < end {
+        at = text.base.graphemeEnd(from: at)
+        if at.utf8Offset > end {
+            at = text.endIndex
+        }
+
+        bounds.append(at.utf8Offset)
+    }
+
+    return bounds
+}
+
+extension Collator {
+    /// The text as a pattern to search for as this collator compares.
+    ///
+    /// ```sable
+    /// let loose = Collator(.invariant, strength: .Primary)
+    /// assert("Crème brûlée".contains(loose.pattern("BRULEE")))
+    /// assert("Crème brûlée".firstIndex(of: loose.pattern("creme")) == "Crème brûlée".startIndex)
+    /// ```
+    public fn pattern(_ text: String) -> CollationPattern {
+        return CollationPattern(self, text)
+    }
+
+    /// How many weights of the first level the text has.
+    fn primaryCount(_ text: String) -> Int {
+        var count = 0
+        for e in elements(text) {
+            if e >> 20 != 0 {
+                count += 1
+            }
+        }
+
+        return count
+    }
+}

@@ -35,6 +35,8 @@ python3 -I tools/conformance/http/run.py h2spec path/to/h2spec | redbot path/to/
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
 python3 -I tools/conformance/text/run.py data/bidi
 python3 -I tools/conformance/text/scripts.py data/ucd
+python3 -I tools/conformance/text/codepages.py fetch data/whatwg-encoding
+python3 -I tools/conformance/text/codepages.py run data/whatwg-encoding
 python3 -I tools/conformance/audio/run.py data/flac-test-files/subset --opus data/opus_newvectors --mp3 data/mp3-reference --vorbis data/vorbis-ogg data/vorbis-ref
 python3 -I tools/conformance/audio/mp3_tables.py data/dist10 data/minimp3/minimp3.h
 python3 -I tools/conformance/websocket/report.py reports/server

@@ -9,25 +9,75 @@ public enum TextEncoding {
     Utf8
     Utf16LittleEndian
     Utf16BigEndian
+    Utf32LittleEndian
+    Utf32BigEndian
     Latin1
+
+    /// The encoding the byte order mark the bytes start with names, and
+    /// how long the mark is; none when they start with none. .NET's
+    /// `detectEncodingFromByteOrderMarks`: EF BB BF is UTF-8, FE FF and
+    /// FF FE are UTF-16, 00 00 FE FF and FF FE 00 00 are UTF-32 — the
+    /// last before UTF-16's FF FE, as in .NET.
+    ///
+    /// ```sable
+    /// let found = TextEncoding.detect(byteOrderMark: [0xFF, 0xFE, 0x68, 0x00])!
+    /// assert(found.encoding == .Utf16LittleEndian && found.length == 2)
+    /// assert(TextEncoding.detect(byteOrderMark: [0x68, 0x69]) == none)
+    /// ```
+    public static fn detect(byteOrderMark bytes: U8[:]) -> (encoding: TextEncoding, length: Int)? {
+        let count = bytes.count
+        if count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+            return (encoding: .Utf8, length: 3)
+        }
+
+        if count >= 4 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0xFE && bytes[3] == 0xFF {
+            return (encoding: .Utf32BigEndian, length: 4)
+        }
+
+        if count >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+            if count >= 4 && bytes[2] == 0 && bytes[3] == 0 {
+                return (encoding: .Utf32LittleEndian, length: 4)
+            }
+
+            return (encoding: .Utf16LittleEndian, length: 2)
+        }
+
+        if count >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+            return (encoding: .Utf16BigEndian, length: 2)
+        }
+
+        return none
+    }
 }
 
 /// Text read from a reader of bytes in an encoding, a chunk at a time:
 /// .NET's `StreamReader`. A scalar a chunk ends partway through is kept
 /// until the next completes it.
 ///
+/// As .NET's does, it looks first for a byte order mark: one there says
+/// the encoding, over the one given, and is not read as text. Told not
+/// to, it reads every byte in the encoding given, a mark as U+FEFF.
+///
 /// ```sable
 /// var text = TextReader(MemoryStream([0x68, 0x00, 0x69, 0x00]), encoding: .Utf16LittleEndian)
 /// assert(try! text.readToEnd() == "hi")
+/// var marked = TextReader(MemoryStream([0xFE, 0xFF, 0x00, 0x68, 0x00, 0x69]))
+/// assert(try! marked.readToEnd() == "hi" && marked.encoding == .Utf16BigEndian)
 /// ```
 public struct TextReader<Inner: Reader> {
     var inner: Inner
-    let encoding: TextEncoding
+
+    /// The encoding it reads: the one given, or the one a byte order mark
+    /// said, once the first chunk is read.
+    public private(set) var encoding: TextEncoding
     var utf8: Utf8Decoder
     var utf16: Utf16Decoder
 
-    // A byte of a UTF-16 code unit the last chunk ended with: -1 for none.
-    var oddByte: Int
+    // Whether the first bytes are still to be looked at for a byte order mark.
+    var detecting: Bool
+
+    // The bytes of a UTF-16 or UTF-32 code unit the last chunk ended in.
+    var leftover: U8[>..]
 
     // Text decoded and not yet given as a line.
     var pending: String
@@ -36,12 +86,13 @@ public struct TextReader<Inner: Reader> {
     // What each chunk is read into, kept from one to the next.
     var chunk: U8[>..]
 
-    public init(_ inner: Inner, encoding: TextEncoding = .Utf8) {
+    public init(_ inner: Inner, encoding: TextEncoding = .Utf8, detectingByteOrderMark: Bool = true) {
         self.inner = inner
         self.encoding = encoding
         self.utf8 = Utf8Decoder()
         self.utf16 = Utf16Decoder()
-        self.oddByte = -1
+        self.detecting = detectingByteOrderMark
+        self.leftover = []
         self.pending = ""
         self.ended = false
         self.chunk = []
@@ -57,7 +108,32 @@ public struct TextReader<Inner: Reader> {
             chunk = U8[>..](repeating: 0, count: 65536)
         }
 
-        let got = try inner.read(into: &chunk[0...])
+        var got = try inner.read(into: &chunk[0...])
+        if detecting {
+            // A mark is up to four bytes: as many as that, or all there are.
+            detecting = false
+            var head: U8[>..] = []
+            head.append(contentsOf: chunk[0..<got])
+            while got > 0 && head.count < 4 {
+                got = try inner.read(into: &chunk[0...])
+                head.append(contentsOf: chunk[0..<got])
+            }
+
+            var from = 0
+            if let mark = TextEncoding.detect(byteOrderMark: head[0...]) {
+                encoding = mark.encoding
+                from = mark.length
+            }
+
+            let text = decode(head[from...])
+            if got == 0 {
+                ended = true
+                return text + finish()
+            }
+
+            return text
+        }
+
         if got == 0 {
             ended = true
             return finish()
@@ -72,45 +148,76 @@ public struct TextReader<Inner: Reader> {
             case .Latin1            => String.fromLatin1(bytes)
             case .Utf16LittleEndian => utf16.decode(units(bytes, littleEndian: true))
             case .Utf16BigEndian    => utf16.decode(units(bytes, littleEndian: false))
+            case .Utf32LittleEndian => scalars(bytes, littleEndian: true)
+            case .Utf32BigEndian    => scalars(bytes, littleEndian: false)
         }
     }
 
     mutating fn finish() -> String {
+        // Bytes left over are part of a code unit: U+FFFD.
+        let part = leftover.isEmpty ? "" : "\u{FFFD}"
+        leftover = []
         return match encoding {
-            case .Utf8   => utf8.finish()
-            case .Latin1 => ""
-            case _ => {
-                // An odd byte left over is half a code unit: U+FFFD.
-                let half = oddByte >= 0 ? "\u{FFFD}" : ""
-                oddByte = -1
-                return utf16.finish() + half
-            }
+            case .Utf8              => utf8.finish()
+            case .Latin1            => ""
+            case .Utf16LittleEndian => utf16.finish() + part
+            case .Utf16BigEndian    => utf16.finish() + part
+            case _                  => part
         }
+    }
+
+    /// The leftover bytes and these, but for the last that are not a whole
+    /// unit of the width, which are kept as the leftover.
+    mutating fn whole(_ bytes: U8[:], width: Int) -> U8[>..] {
+        var all: U8[>..] = []
+        all.reserveCapacity(leftover.count + bytes.count)
+        all.append(contentsOf: leftover[0...])
+        all.append(contentsOf: bytes)
+        let used = all.count - all.count % width
+        leftover = []
+        leftover.append(contentsOf: all[used...])
+        all.removeLast(all.count - used)
+        return all
     }
 
     // The bytes as UTF-16 code units, a byte left over kept for the next.
     mutating fn units(_ bytes: U8[:], littleEndian: Bool) -> U16[>..] {
-        var all: U8[>..] = []
-        if oddByte >= 0 {
-            all.append(U8.truncating(oddByte))
-            oddByte = -1
-        }
-
-        all.append(contentsOf: bytes)
+        let all = whole(bytes, width: 2)
         var units: U16[>..] = []
+        units.reserveCapacity(all.count / 2)
         var i = 0
-        while i + 1 < all.count {
+        while i < all.count {
             let first = U16(all[i])
             let second = U16(all[i + 1])
             units.append(littleEndian ? first | (second << 8) : (first << 8) | second)
             i = i + 2
         }
 
-        if i < all.count {
-            oddByte = Int(all[i])
+        return units
+    }
+
+    // The bytes as UTF-32 scalars, U+FFFD for a unit that is none, the
+    // bytes of a unit left over kept for the next.
+    mutating fn scalars(_ bytes: U8[:], littleEndian: Bool) -> String {
+        let all = whole(bytes, width: 4)
+        var text: U8[>..] = []
+        text.reserveCapacity(all.count)
+        var i = 0
+        while i < all.count {
+            var code = 0
+            var k = 0
+            while k < 4 {
+                code = code << 8 | Int(all[littleEndian ? i + 3 - k : i + k])
+                k += 1
+            }
+
+            (Char.fromCodePoint(code) ?? '\u{FFFD}').encodeUtf8(into: &text)
+            i += 4
         }
 
-        return units
+        unsafe {
+            return String.fromUtf8Unchecked(text)
+        }
     }
 
     /// Every character to the end.
@@ -179,6 +286,8 @@ public struct EncodingWriter<Inner: Writer> {
             case .Latin1            => EncodingWriter.latin1(text)
             case .Utf16LittleEndian => EncodingWriter.utf16(text, littleEndian: true)
             case .Utf16BigEndian    => EncodingWriter.utf16(text, littleEndian: false)
+            case .Utf32LittleEndian => EncodingWriter.utf32(text, littleEndian: true)
+            case .Utf32BigEndian    => EncodingWriter.utf32(text, littleEndian: false)
         }
 
         try inner.write(bytes)
@@ -215,6 +324,21 @@ public struct EncodingWriter<Inner: Writer> {
             } else {
                 bytes.append(high)
                 bytes.append(low)
+            }
+        }
+
+        return bytes
+    }
+
+    static fn utf32(_ text: String, littleEndian: Bool) -> U8[>..] {
+        var bytes: U8[>..] = []
+        bytes.reserveCapacity(4 * text.utf8Count)
+        for scalar in text {
+            let code = scalar.codePoint
+            var k = 0
+            while k < 4 {
+                bytes.append(U8.truncating(code >> (littleEndian ? 8 * k : 24 - 8 * k)))
+                k += 1
             }
         }
 

@@ -169,7 +169,7 @@ fn aMemoryStreamReadsWritesAndSeeks() throws {
     assertEqual(target.bytes, [5, 6, 7])
 }
 
-let encodings: TextEncoding[>..] = [.Utf8, .Utf16LittleEndian, .Utf16BigEndian]
+let encodings: TextEncoding[>..] = [.Utf8, .Utf16LittleEndian, .Utf16BigEndian, .Utf32LittleEndian, .Utf32BigEndian]
 
 @test(arguments: encodings)
 fn textRoundTripsThroughEveryEncoding(_ encoding: TextEncoding) throws {
@@ -218,6 +218,57 @@ fn whatIsIllFormedIsReadAsAReplacement() throws {
     assertEqual(try odd.readToEnd(), "h\u{FFFD}")
     var bad = TextReader(MemoryStream([0x61, 0xFF]))
     assertEqual(try bad.readToEnd(), "a\u{FFFD}")
+}
+
+@test
+fn aUtf32UnitThatIsNoScalarIsAReplacement() throws {
+    // A surrogate, a unit past U+10FFFF, and three bytes of one at the end.
+    var odd = TextReader(MemoryStream([0x00, 0xD8, 0x00, 0x00, 0x00, 0x00, 0x11, 0x00, 0x41, 0x00, 0x00]), encoding: .Utf32LittleEndian)
+    assertEqual(try odd.readToEnd(), "\u{FFFD}\u{FFFD}\u{FFFD}")
+}
+
+@test(arguments: [
+    ([0xEF, 0xBB, 0xBF, 0x68, 0x69] as U8[>..], TextEncoding.Utf8, 3),
+    ([0xFE, 0xFF, 0x00, 0x68] as U8[>..], TextEncoding.Utf16BigEndian, 2),
+    ([0xFF, 0xFE, 0x68, 0x00] as U8[>..], TextEncoding.Utf16LittleEndian, 2),
+    ([0xFF, 0xFE] as U8[>..], TextEncoding.Utf16LittleEndian, 2),
+    ([0x00, 0x00, 0xFE, 0xFF] as U8[>..], TextEncoding.Utf32BigEndian, 4),
+    ([0xFF, 0xFE, 0x00, 0x00, 0x68, 0x00, 0x00, 0x00] as U8[>..], TextEncoding.Utf32LittleEndian, 4),
+])
+fn aByteOrderMarkSaysItsEncoding(_ bytes: U8[>..], _ encoding: TextEncoding, _ length: Int) {
+    let found = TextEncoding.detect(byteOrderMark: bytes)!
+    expect(found.encoding == encoding)
+    assertEqual(found.length, length)
+}
+
+@test(arguments: [[] as U8[>..], [0xEF, 0xBB] as U8[>..], [0x00, 0x00, 0xFE] as U8[>..], [0xFE] as U8[>..], [0x68, 0x69] as U8[>..]])
+fn bytesWithoutAMarkSayNothing(_ bytes: U8[>..]) {
+    expect(TextEncoding.detect(byteOrderMark: bytes) == none)
+}
+
+@test(arguments: encodings)
+fn aReaderReadsByTheMarkAndDropsIt(_ encoding: TextEncoding) throws {
+    var writer = EncodingWriter(MemoryStream(), encoding: encoding)
+    try writer.write("\u{FEFF}Grüße 😀\nzwei")
+    // Read as Latin-1 unless the mark says otherwise, a byte at a time.
+    var reader = TextReader(trickle(writer.inner.bytes, [1]), encoding: .Latin1)
+    assertEqual(try reader.readLine(), "Grüße 😀")
+    expect(reader.encoding == encoding)
+    assertEqual(try reader.readToEnd(), "zwei")
+}
+
+@test
+fn aReaderToldNotToLookForAMarkReadsItAsText() throws {
+    var kept = TextReader(MemoryStream([0xEF, 0xBB, 0xBF, 0x68]), detectingByteOrderMark: false)
+    assertEqual(try kept.readToEnd(), "\u{FEFF}h")
+    var unmarked = TextReader(MemoryStream([0x68, 0x00]), encoding: .Utf16LittleEndian)
+    assertEqual(try unmarked.readToEnd(), "h")
+    expect(unmarked.encoding == .Utf16LittleEndian)
+    var onlyMark = TextReader(MemoryStream([0x00, 0x00, 0xFE, 0xFF]))
+    assertEqual(try onlyMark.readToEnd(), "")
+    expect(onlyMark.encoding == .Utf32BigEndian)
+    var short = TextReader(MemoryStream([0x68]))
+    assertEqual(try short.readToEnd(), "h")
 }
 
 @test

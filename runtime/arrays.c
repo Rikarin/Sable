@@ -753,10 +753,23 @@ static void frame_array_resize(SableArray **slot, const SableMetadata *type, Sab
 }
 
 // Its elements filling its room, room for one more, by the rule any append
-// grows an array by.
+// grows an array by. Leaving the frame's room, which holds as many as fit in
+// its bytes (5 of 24), it is given what an array of the heap would have by
+// then (8), not twice the room (10): doubled from there, the room would
+// outgrow the heap's by as much as the two differ (1280 for 1024), and an
+// array its own frame keeps would take more than one the heap held (#807).
 SABLE_SLOW void sable_frame_array_grow(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room) {
     int64_t capacity = (*slot)->capacity;
-    frame_array_resize(slot, type, frame, room, capacity < 4 ? growth_least(type->element_size) : capacity * 2);
+    int64_t grown = growth_least(type->element_size);
+    if (*slot == frame && frame->elements == room) {
+        while (grown <= capacity) {
+            grown *= 2;
+        }
+    } else if (capacity >= 4) {
+        grown = capacity * 2;
+    }
+
+    frame_array_resize(slot, type, frame, room, grown);
 }
 
 // Room for at least 'minimum' elements in all (sable_array_reserve).

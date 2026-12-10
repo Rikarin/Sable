@@ -243,6 +243,74 @@ fn attributesAreReadAndSet(temp: TemporaryFiles) throws {
     expectIoError("InvalidInput") { try File.setAttributes("a\u{0}b", .readOnly) }
 }
 
+// What a dot hides is what the path's name says (`fileName`): separators and
+// '.' at the end are no part of it, and '..' is no name. Only elsewhere than
+// on Windows, where the system's attributes say what is hidden.
+@test
+fn aDotStartingTheNameHidesItElsewhereThanWindows(temp: TemporaryFiles) throws {
+    try Directory.create(temp.path.appending("d/.a/b"), recursive: true)
+    var cases = [
+        ("d/.a", true), ("d/.a/", true), ("d/.a/.", true), ("d/.a//./", true),
+        ("d", false), ("d/.a/b", false), ("d/.a/b/", false), ("d/.a/..", false),
+    ]
+    #if os(windows)
+    #else
+    try Directory.create(temp.path.appending("d/..."), recursive: false)
+    cases.append(("d/...", true))
+    #endif
+    for (name, dotted) in cases {
+        let path = temp.path.appending(name)
+        let metadata = try File.metadata(path)
+        #if os(windows)
+        expect(!metadata.isHidden, name)
+        #else
+        expect(metadata.isHidden == dotted, name)
+        expect(metadata.isHidden == (path.fileName?.hasPrefix(".") ?? false), name)
+        #endif
+    }
+}
+
+// #807: whether a dot hides it is read off the path's bytes, with no text or
+// parts made of them: File.metadata allocates what File.exists does, the
+// path's text and the system's numbers.
+@test
+fn metadataMakesNothingOfThePathsName(temp: TemporaryFiles) throws {
+    let path = temp.path.appending(".dotted")
+    try File.write(path, "a")
+    // Once first, for what a first call sets up.
+    _ = File.exists(path)
+    _ = try File.metadata(path)
+    var before = Runtime.allocationCount()
+    let exists = File.exists(path)
+    let existing = Runtime.allocationCount() - before
+    before = Runtime.allocationCount()
+    let size = (try File.metadata(path)).size
+    let reading = Runtime.allocationCount() - before
+    expect(exists && size == 1)
+    expect(reading == existing, "metadata \(reading), exists \(existing)")
+}
+
+// #807: a file's bytes are read into room for the length the system says it
+// has, made once: not a mebibyte doubled until they fit, as for a count a
+// header gives.
+@test
+fn aLargeFileIsReadIntoRoomMadeOnce(temp: TemporaryFiles) throws {
+    let small = temp.path.appending("small")
+    let large = temp.path.appending("large")
+    try File.writeBytes(small, U8[>..](repeating: 7, count: 3000))
+    try File.writeBytes(large, U8[>..](repeating: 9, count: 3_000_000))
+    _ = try File.readBytes(small)
+    var before = Runtime.allocationCount()
+    let few = try File.readBytes(small)
+    let forFew = Runtime.allocationCount() - before
+    before = Runtime.allocationCount()
+    let many = try File.readBytes(large)
+    let forMany = Runtime.allocationCount() - before
+    expect(few.count == 3000 && many.count == 3_000_000)
+    expect(many.capacity == 3_000_000, "room for \(many.capacity)")
+    expect(forMany == forFew, "large \(forMany), small \(forFew)")
+}
+
 @test
 fn whenAFileWasMadeIsSetWhereTheSystemLetsIt(temp: TemporaryFiles) throws {
     let path = temp.path.appending("made")

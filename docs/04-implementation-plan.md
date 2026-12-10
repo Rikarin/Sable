@@ -3274,7 +3274,15 @@ loaded in any test.
   #746: a dictionary's value copied into a `var`, changed and set back
   under the same key, which copies its buffer; the subscript's `modify`
   changes it in place), and `needless_discard` (S3311, #790: `_ = f()`
-  where `f` is `@discardable`, its fix removing `_ =`). Deprecated use, unknown and misplaced
+  where `f` is `@discardable`, its fix removing `_ =`). Then the lints of wasted work and repeats
+  (#794, S3320-S3333): `empty_count`, `filter_first`, `filter_count`,
+  `sorted_first` and `map_joined` name the Sable.Core call that does the
+  work once (`isEmpty`, `first(where:)`, `contains(where:)`, `min()`,
+  `flatMap`); `identical_operands`, `duplicate_condition` and
+  `duplicate_key` the same thing said twice; `none_coalescing`,
+  `wildcard_binding` and `unused_enumerated` code that says
+  nothing; and, off by default, `force_unwrap`, `force_try` and
+  `force_cast`. Deprecated use, unknown and misplaced
   attributes are the compiler's (S3095, S3092, S3093), and a `catch` whose
   `do` throws nothing has its body reported unreachable (S6005). A lint's
   report can carry a fix (`Diagnostic.Fixes`, text edits): prefixing `_`,

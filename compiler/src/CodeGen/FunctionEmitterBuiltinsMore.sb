@@ -812,20 +812,23 @@ extension FunctionEmitter {
                     names[builtin] = element
                 } else if let stored = storedWhereRead(builtin) {
                     // Copied once, into the slot it is stored in, rather
-                    // than into a buffer and moved from there (#784).
-                    // What the slot held is let go of after: its
-                    // references, kept in registers, are released once the
-                    // element is copied in and retained, as a copy then a
-                    // destroy would (#784).
+                    // than into a buffer and moved from there (#784). What
+                    // the slot held is let go of after the element is
+                    // copied in and retained, as a copy then a destroy
+                    // would: a deinit it runs, or the array it holds, is
+                    // after the read. Its references are kept in registers;
+                    // or the parts that hold any, moved aside, and
+                    // destroyed there.
                     let slot = self.name(stored.address)
                     names[builtin] = slot
                     _ = folded.insert(stored)
                     var held: String[>..] = []
+                    var aside: String? = none
                     if stored.kind == .Assign {
                         if let references = emitter.countedReferences(opaqueElement) {
                             held = referencesAt(opaqueElement, slot, references)
                         } else {
-                            own(false, opaqueElement, slot)
+                            aside = moveAside(opaqueElement, slot)
                         }
                     }
 
@@ -833,6 +836,10 @@ extension FunctionEmitter {
                     own(true, opaqueElement, slot)
                     for reference in held {
                         line("call void @sable.release(ptr \(reference))")
+                    }
+
+                    if let old = aside {
+                        own(false, opaqueElement, old)
                     }
                 } else {
                     let buffer = opaqueBuffer(opaqueElement)
@@ -1376,13 +1383,45 @@ extension FunctionEmitter {
         return loaded
     }
 
+    /// What a value held in memory holds that its destroy reads, moved into
+    /// a buffer of its type: a struct's parts that are not bits alone, the
+    /// rest left as it is, which the destroy never reads; any other value
+    /// whole, and a struct with a deinit, which sees it whole. The buffer,
+    /// destroyed, lets go of what the value held.
+    fn moveAside(_ type: SilType, _ value: String) -> String {
+        let buffer = opaqueBuffer(type)
+        guard let structType = type as? StructType, !structType.isInline, structType.deinitFunction == none else {
+            opaqueMove(type, buffer, value)
+            return buffer
+        }
+
+        let llvmType = LlvmEmitter.type(type)
+        let parts = LlvmEmitter.structParts(structType)
+        let slots = LlvmEmitter.layoutOf(structType).slots
+        for i in 0..<parts.count {
+            if SilType.isBitwise(parts[i]) {
+                continue
+            }
+
+            let from = fresh()
+            let to = fresh()
+            line("\(from) = getelementptr inbounds \(llvmType), ptr \(value), i32 0, i32 \(slots[i])")
+            line("\(to) = getelementptr inbounds \(llvmType), ptr \(buffer), i32 0, i32 \(slots[i])")
+            if SilType.isInMemory(parts[i]) {
+                opaqueMove(parts[i], to, from)
+            } else {
+                let part = fresh()
+                line("\(part) = load \(LlvmEmitter.type(parts[i])), ptr \(from)")
+                line("store \(LlvmEmitter.type(parts[i])) \(part), ptr \(to)")
+            }
+        }
+
+        return buffer
+    }
+
     /// The store of an element copied out of an array, held in memory and
     /// of a layout known here, into a stack slot, when nothing but the ends
     /// of borrows comes between: the copy can be made in the slot itself.
-    /// A store over a value whose references are not all counted ones in
-    /// known places is destroyed whole first: not where that may run a
-    /// deinit, which could change the array before it is read, nor where
-    /// the value holds the array.
     fn storedWhereRead(_ read: BuiltinInst) -> StoreInst? {
         if read.name != "array_get" || SilType.isIndirect(read.type) || !SilType.isInMemory(read.type) {
             return none
@@ -1403,58 +1442,7 @@ extension FunctionEmitter {
             return none
         }
 
-        // Nor where the value written over holds the array: 'x = x.items[0]'.
-        if stored.kind == .Assign && emitter.countedReferences(read.type) == none {
-            guard let silModule = function.owningModule, !silModule.mayRunDeinit(read.type), FunctionEmitter.apart(read.operands[0], slot) else {
-                return none
-            }
-        }
-
         return stored
-    }
-
-    /// True when a value is not reached through what a stack slot holds: it
-    /// is borrowed, through fields and objects, from storage that is not the
-    /// slot — a parameter, a global, another slot — or is a value of its own.
-    static fn apart(_ value: SilValue, _ slot: AllocStackInst) -> Bool {
-        var at = value
-        while true {
-            if at === slot {
-                return false
-            }
-
-            if let borrow = at as? LoadBorrowInst {
-                at = borrow.address
-            } else if let field = at as? StructElementAddrInst {
-                at = field.address
-            } else if let element = at as? TupleElementAddrInst {
-                at = element.address
-            } else if let payload = at as? EnumPayloadAddrInst {
-                at = payload.address
-            } else if let field = at as? RefElementAddrInst {
-                at = field.reference
-            } else if let extract = at as? StructExtractInst {
-                at = extract.value
-            } else if let extract = at as? TupleExtractInst {
-                at = extract.value
-            } else if let cast = at as? UpcastInst {
-                at = cast.value
-            } else if let cast = at as? UncheckedRefCastInst {
-                at = cast.value
-            } else {
-                // A root: one of these holds what it reaches itself. A
-                // block's argument that borrows may borrow from the slot.
-                if let load = at as? LoadInst {
-                    return load.kind != .Trivial
-                }
-
-                if let argument = at as? SilArgument {
-                    return !argument.isGuaranteed
-                }
-
-                return at is AllocStackInst || at is GlobalAddrInst || at is ApplyInst
-            }
-        }
     }
 
     /// The C#'s cases from 'region_create' to 'array_clear': regions, and

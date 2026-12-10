@@ -1043,6 +1043,20 @@ inserted into 100 times, allocates 1,123 objects rather than 12,715 — the
 1,023 it is built of and the 100 leaves inserted — and retains none rather
 than 12,820, releasing 12,825 times rather than 25,645.
 
+A union of an empty case and a boxed one (`Leaf`, `Node(Tree, Int,
+Tree)`) is a nullable reference to its box, and is paired as an optional
+class reference is. A `match` takes it apart differently: `case .Node(let
+l, let v, let r) => .Node(bump(l), v + 1, bump(r))` copies the box's
+fields into the bindings' slots and releases the union before the calls,
+where the slots end only after the arms join. The binding is moved into
+its consuming call all the same, its slot left holding the empty case
+(`ForwardCopies.tryMoveLeavingEmpty`), and the release of the union a
+switch has just taken apart is paired across the calls with the box made
+after them (`ReuseMemory.isTakenApart`), the copies of the box's fields
+taken where it is unique. A depth-8 tree bumped 10 times (`reuse-tests`)
+allocates 255 objects rather than 2,805, and retains none rather than
+2,540.
+
 ### 3.8 Exit criteria
 
 - [x] A benchmark suite exists and is tracked per-commit — `benchmarks/`

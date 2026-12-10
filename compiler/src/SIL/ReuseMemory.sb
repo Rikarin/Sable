@@ -73,7 +73,13 @@ public final class ReuseMemory: SilPass {
                 } else if let sizeClass = ReuseMemory.releasedClass(instruction) {
                     pending = (instruction, sizeClass)
                 } else if instruction is ApplyInst || instruction is PartialApplyInst {
-                    // Not held across a call, which may recurse.
+                    // Not held across a call, which may recurse; but for
+                    // a case's payload taken apart (Perceus's reuse token).
+                    if let before = pending, ReuseMemory.isTakenApart(before.release, block) {
+                        i += 1
+                        continue
+                    }
+
                     pending = none
                 }
 
@@ -86,6 +92,84 @@ public final class ReuseMemory: SilPass {
                 ReuseMemory.markTaken(block, release)
             }
         }
+    }
+
+    /// Whether the release is of the value a switch has just taken apart:
+    /// a 'destroy_value' of the enum switched on, in the block of the case
+    /// whose payload — the box — it holds, 'case .Node(let l, let v, let r)
+    /// => .Node(bump(l), v + 1, bump(r))' (#637). The fields are copied
+    /// out, the enum released before the calls on them, so that where it
+    /// was the last reference each reaches its call unique; its memory is
+    /// kept across the calls for the node made after them, as the frame
+    /// held the enum over them before ('releaseEarly' does the same for a
+    /// class's fields): no more than one object a frame.
+    public static fn isTakenApart(_ release: SilInstruction, _ block: SilBlock) -> Bool {
+        guard let destroy = release as? DestroyValueInst, destroy.value.type is EnumType, block.arguments.count == 1, let from = ReuseMemory.onlyPredecessor(block),
+            let switchEnum = from.terminator as? SwitchEnumInst, switchEnum.value == destroy.value else {
+            return false
+        }
+
+        return switchEnum.cases.contains(where: { $0.target === block })
+    }
+
+    /// The copies of a box's fields made in the block before the release at
+    /// 'at' of the union taken apart ('isTakenApart'), each of a class
+    /// reference or a nullable one: '%9 = copy_value (tuple_extract
+    /// (load_borrow (ref_element_addr %box, #value)), 0)', put in a slot
+    /// and nothing more — the binding of 'let l'. Where the box turns out
+    /// unique, they are taken rather than copied and released, as a class's
+    /// fields are ('markTaken'). Not one the block uses otherwise before the
+    /// release, which would see it unretained.
+    public static fn copiedOut(_ block: SilBlock, _ at: Int) -> SilValue[>..] {
+        guard block.arguments.count == 1 else {
+            return []
+        }
+
+        let box = block.arguments[0]
+        var taken: SilValue[>..] = []
+        var elements: Int[>..] = []
+        for j in 0..<at {
+            guard let copy = block.instructions[j] as? CopyValueInst, let element = ReuseMemory.boxElement(copy, box), ForwardCopies.classHeld(copy.type) != none, !elements.contains(element) else {
+                continue
+            }
+
+            // Its one use, before the release: a store into a slot, which
+            // nothing uses again before the release.
+            var users: SilInstruction[>..] = []
+            for k in 0..<block.instructions.count {
+                if block.instructions[k].operands.contains(where: { $0 == copy }) {
+                    users.append(block.instructions[k])
+                }
+            }
+
+            guard users.count == 1, let store = users[0] as? StoreInst, store.value == copy, let slot = ReuseMemory.ownedSlot(store.address),
+                let stored = block.instructions.firstIndex(of: store), stored > j && stored < at else {
+                continue
+            }
+
+            if (stored + 1..<at).contains(where: { k in
+                block.instructions[k].operands.contains(where: { $0 == slot })
+            }) {
+                continue
+            }
+
+            elements.append(element)
+            taken.append(copy)
+        }
+
+        return taken
+    }
+
+    /// The element of the box's payload tuple the copy is of, where it is
+    /// one: 'copy_value (tuple_extract (load_borrow (ref_element_addr
+    /// %box, #0)), n)'.
+    public static fn boxElement(_ copy: CopyValueInst, _ box: SilValue) -> Int? {
+        guard let extract = copy.value as? TupleExtractInst, let borrow = extract.value as? LoadBorrowInst, let field = borrow.address as? RefElementAddrInst,
+            field.reference == box, field.fieldIndex == 0, let classType = box.type as? ClassType, classType.ownsField(0) else {
+            return none
+        }
+
+        return extract.element
     }
 
     /// Moves a paired release up past the calls before it, to just after
@@ -196,6 +280,11 @@ public final class ReuseMemory: SilPass {
     /// they are taken rather than copied and released ('taking').
     static fn markTaken(_ block: SilBlock, _ release: SilInstruction) {
         guard let (root, _) = ReuseMemory.released(release), let at = block.instructions.firstIndex(of: release) else {
+            return
+        }
+
+        if ReuseMemory.isTakenApart(release, block), let destroy = release as? DestroyValueInst {
+            destroy.taking = ReuseMemory.copiedOut(block, at)
             return
         }
 
@@ -341,16 +430,11 @@ public final class ReuseMemory: SilPass {
 
     /// The class of an object a release of a value of the type may free,
     /// with no deinit of its own nor of a superclass's: a class reference,
-    /// or an optional one.
+    /// or a nullable one — an optional, or a union of an empty case and one
+    /// whose payload is boxed ('Leaf', 'Node(Tree, Int, Tree)'), the box
+    /// the object.
     static fn releasedType(_ type: SilType) -> ClassType? {
-        var found: ClassType? = none
-        if let classType = type as? ClassType {
-            found = classType
-        } else if SilVerifier.isOptionalClass(type), let optional = type as? EnumType {
-            found = optional.cases[0].payload as? ClassType
-        }
-
-        guard let released = found, !released.isCoroutineFrame else {
+        guard let released = ForwardCopies.classHeld(type), !released.isCoroutineFrame else {
             return none
         }
 

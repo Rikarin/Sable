@@ -419,7 +419,11 @@ extension FunctionEmitter {
 
         if let copy = instruction as? CopyValueInst {
             names[copy] = name(copy.value)
-            own(true, copy.type, names[copy]!)
+            // One a release takes (ReuseMemory.copiedOut) is retained there, where the box is not unique.
+            if !isTakenCopy(copy) {
+                own(true, copy.type, names[copy]!)
+            }
+
             return
         }
 
@@ -927,7 +931,8 @@ extension FunctionEmitter {
     /// the object if it turns out the last after all.
     fn takeFields(_ destroy: SilInstruction, _ object: String, _ alloc: AllocRefInst) {
         let taken = takenLoads(destroy)
-        if taken.isEmpty {
+        let copies = takenCopies(destroy)
+        if taken.isEmpty && copies.isEmpty {
             return
         }
 
@@ -942,14 +947,67 @@ extension FunctionEmitter {
             line("store ptr null, ptr \(name(load.address))\(LlvmEmitter.accessAlign(load.address, load.type))\(LlvmEmitter.tbaaAt(load.address, load.type))")
         }
 
+        // A box's payload element, emptied where it is in the box.
+        for copy in copies {
+            let extract = copy.value as! TupleExtractInst
+            let field = (extract.value as! LoadBorrowInst).address
+            let at = fresh()
+            line("\(at) = getelementptr inbounds \(LlvmEmitter.type(extract.value.type)), ptr \(name(field)), i32 0, i32 \(extract.element)")
+            line("store ptr null, ptr \(at)")
+        }
+
         line("br label %\(done)")
         continueAt(share)
         for load in taken {
             own(true, load.type, name(load))
         }
 
+        for copy in copies {
+            own(true, copy.type, name(copy))
+        }
+
         line("br label %\(done)")
         continueAt(done)
+    }
+
+    /// The copies of a box's payload elements a paired release of the union
+    /// taken apart takes (ReuseMemory.copiedOut), where its 'taking' list
+    /// still holds as ReuseMemory made it; otherwise none.
+    fn takenCopies(_ destroy: SilInstruction) -> CopyValueInst[>..] {
+        guard let release = destroy as? DestroyValueInst, release.reuse, !release.taking.isEmpty, LlvmEmitter.type(release.value.type) == "ptr", let block = release.block,
+            ReuseMemory.isTakenApart(release, block), reusingAlloc(release) != none, let at = block.instructions.firstIndex(of: release) else {
+            return []
+        }
+
+        let found = ReuseMemory.copiedOut(block, at)
+        var copies: CopyValueInst[>..] = []
+        for value in release.taking {
+            guard let copy = value as? CopyValueInst, found.contains(where: { $0 == copy }), LlvmEmitter.type(copy.type) == "ptr", let extract = copy.value as? TupleExtractInst,
+                !SilType.isInMemory(extract.value.type) else {
+                return []
+            }
+
+            copies.append(copy)
+        }
+
+        return copies
+    }
+
+    /// Whether a release after the copy in its block takes it
+    /// ('takenCopies'): its retain is then made there, where the box is
+    /// not unique.
+    fn isTakenCopy(_ copy: CopyValueInst) -> Bool {
+        guard let block = copy.block, let at = block.instructions.firstIndex(of: copy) else {
+            return false
+        }
+
+        for k in (at + 1)..<block.instructions.count {
+            if let release = block.instructions[k] as? DestroyValueInst, release.reuse, release.taking.contains(where: { $0 == copy }) {
+                return takenCopies(release).contains(where: { $0 === copy })
+            }
+        }
+
+        return false
     }
 
     /// The loads a paired release takes, where all of its 'taking' list

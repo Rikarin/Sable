@@ -1785,7 +1785,77 @@ public final class ForwardCopies: SilPass {
             k += 1
         }
 
-        return false
+        return ForwardCopies.tryMoveLeavingEmpty(function, block, index, load, slot)
+    }
+
+    /// A move into a consuming call, as 'tryMoveToConsumer' makes, of a
+    /// nullable value whose slot is not ended in the load's block: a match's
+    /// binding, 'case .Node(let l, let v, let r) => .Node(bump(l), v,
+    /// bump(r))', whose slot is destroyed where the arms join (#637). The
+    /// slot is left holding the empty case, which its end then finds. Only
+    /// where nothing but its ends uses the slot outside the block, and the
+    /// block stores into it before any other use: on no path is the value
+    /// read again.
+    static fn tryMoveLeavingEmpty(_ function: SilFunction, _ block: SilBlock, _ index: Int, _ load: LoadInst, _ slot: AllocStackInst) -> Bool {
+        guard let nullable = slot.elementType as? EnumType, TypeLayout.isNullable(nullable), ForwardCopies.classHeld(nullable) != none else {
+            return false
+        }
+
+        let usesSlot: (SilInstruction) -> Bool = { instruction in
+            instruction.operands.contains(where: { o in
+                if !(o.type is AddressType) {
+                    return false
+                }
+
+                if let under = ForwardCopies.slotUnder(o) {
+                    return under === slot
+                }
+
+                return false
+            })
+        }
+
+        var stored = false
+        for j in 0..<index {
+            let instruction = block.instructions[j]
+            if usesSlot(instruction) {
+                if let store = instruction as? StoreInst, store.address === slot {
+                    stored = true
+                }
+
+                break
+            }
+        }
+
+        if !stored {
+            return false
+        }
+
+        for other in function.blocks {
+            if other === block {
+                continue
+            }
+
+            for instruction in other.instructions {
+                if !usesSlot(instruction) || instruction is DeallocStackInst {
+                    continue
+                }
+
+                if let destroy = instruction as? DestroyAddrInst, !destroy.uncounted {
+                    continue
+                }
+
+                return false
+            }
+        }
+
+        let taken = SilEdit.placed(LoadInst(slot, .Take), block, load.location)
+        block.instructions[index] = taken
+        Uses.replace(function, load, taken)
+        let empty = SilEdit.placed(EnumInst(nullable, 1 - TypeLayout.someCase(nullable), none), block, load.location)
+        block.instructions.insert(empty, at: index + 1)
+        block.instructions.insert(SilEdit.placed(StoreInst(empty, slot, .Init), block, load.location), at: index + 2)
+        return true
     }
 
     /// Whether moving a value of the type, a class reference or an optional
@@ -1817,16 +1887,14 @@ public final class ForwardCopies: SilPass {
             }
 
             for field in reached[i].fields {
-                guard let held = ForwardCopies.classHeld(field.type) else {
-                    if !ForwardCopies.holdsNoObject(field.type) && !field.type.isTrivial {
-                        return false
-                    }
-
-                    continue
+                guard let classes = ForwardCopies.classesHeld(field.type) else {
+                    return false
                 }
 
-                if !reached.contains(where: { $0 === held }) {
-                    reached.append(held)
+                for held in classes {
+                    if !reached.contains(where: { $0 === held }) {
+                        reached.append(held)
+                    }
                 }
             }
 
@@ -1836,17 +1904,43 @@ public final class ForwardCopies: SilPass {
         return true
     }
 
-    /// The class of a class reference or an optional one.
+    /// The class of a class reference or a nullable one: an optional, or a
+    /// union of two cases, one empty and one holding an object alone —
+    /// 'Leaf' and 'Node(Tree, Int, Tree)', whose payload is boxed (#637).
     static fn classHeld(_ type: SilType) -> ClassType? {
         if let classType = type as? ClassType {
             return classType
         }
 
-        if SilVerifier.isOptionalClass(type), let optional = type as? EnumType {
-            return optional.cases[0].payload as? ClassType
+        if let nullable = type as? EnumType, TypeLayout.isNullable(nullable) {
+            return nullable.cases[TypeLayout.someCase(nullable)].payload as? ClassType
         }
 
         return none
+    }
+
+    /// The classes of what a field of the type holds: a class reference or
+    /// a nullable one, or such in a tuple (a box's payload); none where it
+    /// holds an object of another kind.
+    static fn classesHeld(_ type: SilType, _ depth: Int = 0) -> ClassType[>..]? {
+        if let held = ForwardCopies.classHeld(type) {
+            return [held]
+        }
+
+        if let tuple = type as? TupleType, depth < 4 {
+            var found: ClassType[>..] = []
+            for element in tuple.elements {
+                guard let each = ForwardCopies.classesHeld(element, depth + 1) else {
+                    return none
+                }
+
+                found.append(contentsOf: each)
+            }
+
+            return found
+        }
+
+        return ForwardCopies.holdsNoObject(type) || type.isTrivial ? [] : none
     }
 
     /// Whether a value holds nothing that can be referred to but by it: trivial bits, strings, arrays of such, and aggregates of them.

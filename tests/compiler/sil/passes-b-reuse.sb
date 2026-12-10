@@ -324,3 +324,101 @@ fn main() {
 //@ run: dump sil -O2
 //@ view: sil sil:M.bump sil:M.counted sil:M.loud
 //@ check: clean
+//=== a-union-taken-apart
+//@ run: interpret -O2
+//@ check: clean
+// A union's boxed case, matched (bump): the parameter stays owned, each
+// binding is moved into its call ('load [take]', its slot then '.Leaf'),
+// and the release of the union, after its fields are copied out, is
+// paired with the box made after the calls. A union whose payload holds an
+// object with a deinit (noisy) is paired where its release already was,
+// with the Loud of the same size class made after the call, but its next
+// link is copied into the call, not moved: the move could be seen. A union
+// only read, released at the end with no call before the box made (later),
+// is paired as a class reference is. Not paired: a case whose rebuilt box is
+// of another size class (widen).
+module M
+union Tree {
+    Leaf
+    Node(Tree, Int, Tree)
+}
+
+union Wide {
+    Empty
+    Full(Wide, Int, Int, Int, Int, Int, Int, Int, Int)
+}
+
+class Loud {
+    let value: Int
+    init(_ value: Int) {
+        self.value = value
+    }
+    deinit {
+        print("gone \(value)")
+    }
+}
+
+union Noisy {
+    End
+    Link(Noisy, Loud)
+}
+
+fn bump(_ tree: consuming Tree) -> Tree {
+    return match tree {
+        case .Leaf => .Leaf
+        case .Node(let l, let v, let r) => .Node(bump(l), v + 1, bump(r))
+    }
+}
+
+fn widen(_ tree: consuming Tree) -> Wide {
+    return match tree {
+        case .Leaf => .Empty
+        case .Node(_, let v, _) => .Full(.Empty, v, v, v, v, v, v, v, v)
+    }
+}
+
+fn noisy(_ list: consuming Noisy) -> Noisy {
+    return match list {
+        case .End => .End
+        case .Link(let next, let loud) => .Link(noisy(next), Loud(loud.value + 1))
+    }
+}
+
+@inline(never)
+fn twice(_ x: Int) -> Int {
+    return x * 2
+}
+
+fn later(_ tree: consuming Tree, _ x: Int) -> Tree {
+    let n = sum(tree)
+    let y = twice(x + n)
+    return .Node(.Leaf, y, .Leaf)
+}
+
+fn sum(_ tree: Tree) -> Int {
+    return match tree {
+        case .Leaf => 0
+        case .Node(let l, let v, let r) => sum(l) + v + sum(r)
+    }
+}
+
+fn main() {
+    let t = bump(.Node(.Node(.Leaf, 1, .Leaf), 2, .Leaf))
+    let w = widen(.Node(.Leaf, 3, .Leaf))
+    let n = noisy(.Link(.End, Loud(4)))
+    let l = later(.Node(.Leaf, 5, .Leaf), 6)
+    let full = match w {
+        case .Empty => 0
+        case .Full(_, let v, _, _, _, _, _, _, _) => v
+    }
+    let loud = match n {
+        case .End => 0
+        case .Link(_, let x) => x.value
+    }
+    print("\(sum(t)) \(full) \(loud) \(sum(l))")
+}
+//=== a-union-taken-apart-sil
+//@ source: a-union-taken-apart
+//@ run: dump sil -O2
+//@ view: sil sil:M.bump sil:M.widen sil:M.noisy sil:M.later
+//@ check: clean

@@ -209,8 +209,8 @@ incremental reparse to give the tree and diagnostics a full parse gives.
 - A token's value and whether a statement ends after it are the green
   token's (`GreenNode.value`, `isFlagged`); a string's parts are scanned
   again from its text when asked for (`Lexer.partsOf`).
-- What a member's parse read is kept by the index of its first token, not by
-  its node: Sable has no hashing by identity (gap 3 below, #578).
+- What a member's parse read is kept by its node, by identity
+  (`ObjectIdentity`), as the C# keys it by reference.
 
 Where it stands (step 1): over the default corpus (6,028 files of lib/,
 tests/, examples/, benchmarks/ and tools/fuzz/), `tokens` and `tree` are
@@ -2122,9 +2122,10 @@ casts: in Sable a `union` of value kinds.
    ~0.2 s, so it is done once per executable and kept in
    `$SABLE_HOME/cache/compiler-identity/<hash of its path, size and time>`.
 3. **Hashing by identity**: ~170 `ReferenceEqualityComparer` uses key maps
-   and sets by object. Nothing in Sable hashes a class reference by address
-   (#578).
-4. **Weak-keyed caches** (`ConditionalWeakTable`, 15 files; #578).
+   and sets by object. Closed by Sable.Core's `ObjectIdentity` (#578): an
+   object's identity as a `Hashable` key, equal exactly when `===` is.
+4. **Weak-keyed caches** (`ConditionalWeakTable`, 15 files): closed by
+   Sable.Collections' `WeakKeyDictionary` (#578).
 5. **Surviving a crash**: 88 `catch (Exception)`, 16 in the language server,
    keep it alive after a bug in analysis. `Task.catchingPanic`
    (Sable.Diagnostics, #579) catches a panic on the calling thread; the

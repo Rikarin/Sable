@@ -1,0 +1,294 @@
+module OtlpProtoTests
+
+// OtlpProto (Sable.Diagnostics.OpenTelemetry): every message '@protobuf'
+// generated, each field of it set, read back from the bytes and the JSON
+// that Sable.Serialize.Protobuf's reflective ProtoMessage writes, and its
+// own written back and read by ProtoMessage; nulls, fields given twice,
+// two fields of a oneof, unknown fields and the enums' names. Run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics.OpenTelemetry
+
+import Sable.Diagnostics.OpenTelemetry
+import Sable.Serialize.Protobuf
+import Sable.Testing
+
+/// A value of the field's type, none where a message would nest too deep.
+/// The variant picks an enum's number: a named one, or one the `.proto`
+/// file does not name.
+fn sample(_ field: ProtoField, _ registry: ProtoRegistry, _ depth: Int, _ variant: Int) -> ProtoValue? {
+    return match field.type {
+        case .Double, .Float                                        => .Float(value: 1.5)
+        case .Int64, .Int32, .SInt32, .SInt64, .SFixed32, .SFixed64 => .Signed(value: -7)
+        case .UInt64, .UInt32, .Fixed64, .Fixed32                   => .Unsigned(value: 7)
+        case .Bool                                                  => .Bool(value: true)
+        case .String                                                => .Text(value: "é \"x\"")
+        case .Bytes                                                 => .Bytes(value: [0, 0xFF, 7])
+        case .Enum                                                  => .Signed(value: variant % 2 == 0 ? 1 : 99)
+        case .Message, .Group                                       => depth >= 3 ? none : .Message(value: filled(registry.message(field.typeName)!, registry, depth + 1, variant))
+    }
+}
+
+/// A message of the descriptor with every field set, a repeated one to two
+/// values, and of each oneof the field the variant picks.
+fn filled(_ descriptor: ProtoMessageDescriptor, _ registry: ProtoRegistry, _ depth: Int, _ variant: Int) -> ProtoMessage {
+    let message = ProtoMessage(descriptor, registry: registry)
+    for field in descriptor.fields {
+        if let oneof = field.oneof {
+            let members = descriptor.fields.filter { $0.oneof == oneof }
+            if members[variant % members.count].name != field.name {
+                continue
+            }
+        }
+
+        guard let value = sample(field, registry, depth, variant) else {
+            continue
+        }
+
+        message.set(field.name, field.isRepeated ? .List(items: [value, value]) : value)
+    }
+
+    return message
+}
+
+/// JSON of a value of the field's type, for a field alone.
+fn jsonOf(_ field: ProtoField) -> String {
+    if field.isRepeated {
+        return "[]"
+    }
+
+    return match field.type {
+        case .Message, .Group => "{}"
+        case .String, .Bytes  => "\"\""
+        case .Bool            => "true"
+        case _                => "0"
+    }
+}
+
+fn options(names: Bool = false, defaults: Bool = false, ignoring: Bool = false) -> ProtoJsonOptions {
+    var made = ProtoJsonOptions()
+    made.preserveNames = names
+    made.emitDefaults = defaults
+    made.ignoreUnknownFields = ignoring
+    return made
+}
+
+/// What is wrong with the type's code, as the reflective ProtoMessage reads
+/// and writes the same messages: nothing when it is right.
+fn checked<T: ProtoCodable & Equatable>(_ empty: T) -> String[>..] {
+    var wrong: String[>..] = []
+    let descriptor = T.protoDescriptor
+    let registry = T.protoRegistry
+    let name = descriptor.fullName
+    do {
+        for variant in 0..<8 {
+            let message = filled(descriptor, registry, 0, variant)
+            let bytes = message.serialize()
+            let read = try T.parse(bytes)
+            if read == empty && !bytes.isEmpty {
+                wrong.append("\(name) \(variant): nothing read")
+            }
+
+            let written = read.serializedBytes()
+            if written.count != read.serializedSize() {
+                wrong.append("\(name) \(variant): \(read.serializedSize()) bytes counted, \(written.count) written")
+            }
+
+            if try T.parse(written) != read {
+                wrong.append("\(name) \(variant): its bytes read back differ")
+            }
+
+            if try ProtoMessage.parse(written, as: descriptor, registry: registry).serialize() != bytes {
+                wrong.append("\(name) \(variant): ProtoMessage reads other bytes")
+            }
+
+            // Each field read twice: scalars replaced, lists added to,
+            // messages merged, as ProtoMessage does it. (A oneof's field is
+            // written where the oneof's first is, so the bytes are compared
+            // as ProtoMessage orders them.)
+            var doubled = bytes
+            doubled.append(contentsOf: bytes)
+            let twice = try T.parse(doubled).serializedBytes()
+            if try ProtoMessage.parse(twice, as: descriptor, registry: registry).serialize() != (try ProtoMessage.parse(doubled, as: descriptor, registry: registry)).serialize() {
+                wrong.append("\(name) \(variant): merged otherwise than ProtoMessage merges")
+            }
+
+            for chosen in [options(), options(names: true), options(defaults: true)] {
+                let json = try read.jsonString(options: chosen)
+                if try T.parse(json: json) != read {
+                    wrong.append("\(name) \(variant): its JSON read back differs: \(json)")
+                }
+
+                if try ProtoJson.read(json, as: descriptor, registry: registry).serialize() != bytes {
+                    wrong.append("\(name) \(variant): ProtoJson reads its JSON otherwise: \(json)")
+                }
+
+                if try T.parse(json: try ProtoJson.write(message, options: chosen), options: chosen) != read {
+                    wrong.append("\(name) \(variant): ProtoJson's JSON is read otherwise")
+                }
+            }
+        }
+
+        if try T.parse(json: try empty.jsonString(options: options(defaults: true))) != empty {
+            wrong.append("\(name): its defaults read back are not")
+        }
+
+        // Unknown fields are kept as they were: one of a number it has
+        // not, and each of its own of another wire type.
+        var unknown: U8[>..] = [0xF8, 0xFF, 0x03, 0x01]
+        for field in descriptor.fields {
+            var writer = ProtoWriter()
+            if field.type.wire == .Fixed32 {
+                writer.writeFixed64(field.number, 1)
+            } else {
+                writer.writeFixed32(field.number, 1)
+            }
+
+            unknown.append(contentsOf: writer.bytes)
+        }
+
+        let kept = try T.parse(unknown)
+        if kept.unknownFields != unknown || kept.serializedBytes() != unknown {
+            wrong.append("\(name): unknown fields not kept")
+        }
+
+        var nulls: String[>..] = []
+        for field in descriptor.fields {
+            nulls.append("\"\(field.jsonName)\":null")
+            if (try? T.parse(json: "{\"\(field.jsonName)\":null,\"\(field.name)\":null}")) != none {
+                wrong.append("\(name): \(field.name) given twice is read")
+            }
+
+            if let oneof = field.oneof {
+                for other in descriptor.fields where other.oneof == oneof && other.name != field.name {
+                    if (try? T.parse(json: "{\"\(field.jsonName)\":\(jsonOf(field)),\"\(other.jsonName)\":\(jsonOf(other))}")) != none {
+                        wrong.append("\(name): \(field.name) and \(other.name) of a oneof are read")
+                    }
+                }
+            }
+        }
+
+        if try T.parse(json: "{\(nulls.joined(separator: ","))}") != empty {
+            wrong.append("\(name): its fields null are not its defaults")
+        }
+
+        if (try? T.parse(json: "{\"noSuchField\":1}")) != none {
+            wrong.append("\(name): an unknown field is read")
+        }
+
+        if try T.parse(json: "{\"noSuchField\":[1,{}]}", options: options(ignoring: true)) != empty {
+            wrong.append("\(name): an unknown field is not ignored")
+        }
+    } catch {
+        wrong.append("\(name): \(error)")
+    }
+
+    return wrong
+}
+
+@test
+fn tracesMessagesAreReadAndWritten() {
+    var wrong = checked(OtlpProto.ExportTraceServiceRequest())
+    wrong.append(contentsOf: checked(OtlpProto.ExportTraceServiceResponse()))
+    wrong.append(contentsOf: checked(OtlpProto.ExportTracePartialSuccess()))
+    wrong.append(contentsOf: checked(OtlpProto.TracesData()))
+    wrong.append(contentsOf: checked(OtlpProto.ResourceSpans()))
+    wrong.append(contentsOf: checked(OtlpProto.ScopeSpans()))
+    wrong.append(contentsOf: checked(OtlpProto.Span()))
+    wrong.append(contentsOf: checked(OtlpProto.Span.Event()))
+    wrong.append(contentsOf: checked(OtlpProto.Span.Link()))
+    wrong.append(contentsOf: checked(OtlpProto.Status()))
+    expect(wrong.isEmpty, wrong.joined(separator: "\n"))
+}
+
+@test
+fn commonMessagesAreReadAndWritten() {
+    var wrong = checked(OtlpProto.AnyValue())
+    wrong.append(contentsOf: checked(OtlpProto.ArrayValue()))
+    wrong.append(contentsOf: checked(OtlpProto.KeyValueList()))
+    wrong.append(contentsOf: checked(OtlpProto.KeyValue()))
+    wrong.append(contentsOf: checked(OtlpProto.InstrumentationScope()))
+    wrong.append(contentsOf: checked(OtlpProto.EntityRef()))
+    wrong.append(contentsOf: checked(OtlpProto.Resource()))
+    expect(wrong.isEmpty, wrong.joined(separator: "\n"))
+}
+
+@test
+fn metricsMessagesAreReadAndWritten() {
+    var wrong = checked(OtlpProto.ExportMetricsServiceRequest())
+    wrong.append(contentsOf: checked(OtlpProto.ExportMetricsServiceResponse()))
+    wrong.append(contentsOf: checked(OtlpProto.ExportMetricsPartialSuccess()))
+    wrong.append(contentsOf: checked(OtlpProto.MetricsData()))
+    wrong.append(contentsOf: checked(OtlpProto.ResourceMetrics()))
+    wrong.append(contentsOf: checked(OtlpProto.ScopeMetrics()))
+    wrong.append(contentsOf: checked(OtlpProto.Metric()))
+    wrong.append(contentsOf: checked(OtlpProto.Gauge()))
+    wrong.append(contentsOf: checked(OtlpProto.Sum()))
+    wrong.append(contentsOf: checked(OtlpProto.Histogram()))
+    wrong.append(contentsOf: checked(OtlpProto.ExponentialHistogram()))
+    wrong.append(contentsOf: checked(OtlpProto.Summary()))
+    wrong.append(contentsOf: checked(OtlpProto.NumberDataPoint()))
+    wrong.append(contentsOf: checked(OtlpProto.HistogramDataPoint()))
+    wrong.append(contentsOf: checked(OtlpProto.ExponentialHistogramDataPoint()))
+    wrong.append(contentsOf: checked(OtlpProto.ExponentialHistogramDataPoint.Buckets()))
+    wrong.append(contentsOf: checked(OtlpProto.SummaryDataPoint()))
+    wrong.append(contentsOf: checked(OtlpProto.SummaryDataPoint.ValueAtQuantile()))
+    wrong.append(contentsOf: checked(OtlpProto.Exemplar()))
+    expect(wrong.isEmpty, wrong.joined(separator: "\n"))
+}
+
+@test
+fn logsMessagesAreReadAndWritten() {
+    var wrong = checked(OtlpProto.ExportLogsServiceRequest())
+    wrong.append(contentsOf: checked(OtlpProto.ExportLogsServiceResponse()))
+    wrong.append(contentsOf: checked(OtlpProto.ExportLogsPartialSuccess()))
+    wrong.append(contentsOf: checked(OtlpProto.LogsData()))
+    wrong.append(contentsOf: checked(OtlpProto.ResourceLogs()))
+    wrong.append(contentsOf: checked(OtlpProto.ScopeLogs()))
+    wrong.append(contentsOf: checked(OtlpProto.LogRecord()))
+    expect(wrong.isEmpty, wrong.joined(separator: "\n"))
+}
+
+@test
+fn samplingMessagesAreReadAndWritten() {
+    var wrong = checked(OtlpProto.ProbabilisticSamplingStrategy())
+    wrong.append(contentsOf: checked(OtlpProto.RateLimitingSamplingStrategy()))
+    wrong.append(contentsOf: checked(OtlpProto.OperationSamplingStrategy()))
+    wrong.append(contentsOf: checked(OtlpProto.PerOperationSamplingStrategies()))
+    wrong.append(contentsOf: checked(OtlpProto.SamplingStrategyResponse()))
+    wrong.append(contentsOf: checked(OtlpProto.SamplingStrategyParameters()))
+    expect(wrong.isEmpty, wrong.joined(separator: "\n"))
+}
+
+/// Each value's name, as its enum's descriptor has it; none of a number it
+/// does not name.
+@test
+fn anEnumsValuesHaveTheirNames() {
+    let kinds = [OtlpProto.Span.SpanKind.unspecified, .`internal`, .server, .client, .producer, .consumer]
+    expect(kinds.map { $0.name ?? "" } == OtlpProto.Span.SpanKind.protoDescriptor.values.map { $0.name })
+    let codes = [OtlpProto.Status.StatusCode.unset, .ok, .error]
+    expect(codes.map { $0.name ?? "" } == OtlpProto.Status.StatusCode.protoDescriptor.values.map { $0.name })
+    let spanFlags = [OtlpProto.SpanFlags.doNotUse, .traceFlagsMask, .contextHasIsRemoteMask, .contextIsRemoteMask]
+    expect(spanFlags.map { $0.name ?? "" } == OtlpProto.SpanFlags.protoDescriptor.values.map { $0.name })
+    let temporalities = [OtlpProto.AggregationTemporality.unspecified, .delta, .cumulative]
+    expect(temporalities.map { $0.name ?? "" } == OtlpProto.AggregationTemporality.protoDescriptor.values.map { $0.name })
+    let pointFlags = [OtlpProto.DataPointFlags.doNotUse, .noRecordedValueMask]
+    expect(pointFlags.map { $0.name ?? "" } == OtlpProto.DataPointFlags.protoDescriptor.values.map { $0.name })
+    let severities = [
+        OtlpProto.SeverityNumber.unspecified, .trace, .trace2, .trace3, .trace4, .debug, .debug2, .debug3, .debug4, .info, .info2, .info3, .info4,
+        .warn, .warn2, .warn3, .warn4, .error, .error2, .error3, .error4, .fatal, .fatal2, .fatal3, .fatal4,
+    ]
+    expect(severities.map { $0.name ?? "" } == OtlpProto.SeverityNumber.protoDescriptor.values.map { $0.name })
+    let recordFlags = [OtlpProto.LogRecordFlags.doNotUse, .traceFlagsMask]
+    expect(recordFlags.map { $0.name ?? "" } == OtlpProto.LogRecordFlags.protoDescriptor.values.map { $0.name })
+    let strategies = [OtlpProto.SamplingStrategyType.probabilistic, .rateLimiting]
+    expect(strategies.map { $0.name ?? "" } == OtlpProto.SamplingStrategyType.protoDescriptor.values.map { $0.name })
+    expect(OtlpProto.SeverityNumber(rawValue: 99).name == none)
+}
+
+@test
+fn theProtoFilesAreDescribed() {
+    let files = OtlpProto.protoFiles()
+    expect(!files.isEmpty)
+    let symbols = files.flatMap { $0.symbols }
+    expect(symbols.contains("opentelemetry.proto.trace.v1.Span"), "\(symbols:?)")
+    expect(symbols.contains("jaeger.api_v2.SamplingManager"), "\(symbols:?)")
+}

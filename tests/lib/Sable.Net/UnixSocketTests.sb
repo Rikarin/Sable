@@ -5,6 +5,7 @@ module UnixSocketTests
 
 import NetSupport
 import Sable.Concurrency
+import Sable.Diagnostics
 import Sable.IO
 import Sable.Net
 import Sable.Process
@@ -169,6 +170,45 @@ fn closingAStreamWakesItsRead(socket: SocketPath) async throws {
     client.close()
     assertEqual(await reading.value, "the connection failed or was closed")
     server.close()
+}
+
+@test
+fn aReadIntoASliceFillsItsStart(socket: SocketPath) async throws {
+    let listener = try UnixListener.bind(socket.path)
+    let client = try await UnixStream.connect(socket.path)
+    let server = try await listener.accept()
+    try await client.write([1, 2, 3])
+    client.finishWriting()
+    var buffer = U8[>..](repeating: 0, count: 5)
+    assertEqual(try await server.read(into: &buffer[0..<0]), 0)
+    var got = 0
+    while got < 3 {
+        let count = try await server.read(into: &buffer[got...])
+        require(count > 0)
+        got += count
+    }
+
+    assertEqual(buffer, [1, 2, 3, 0, 0])
+    assertEqual(try await server.read(into: &buffer[0...]), 0)
+    client.close()
+    server.close()
+}
+
+@test
+fn theConnectionsMadeAndAcceptedAreCounted(socket: SocketPath) async throws {
+    let reader = MetricReader()
+    let listener = try UnixListener.bind(socket.path)
+    let made = try await UnixStream.connect(socket.path)
+    let accepted = try await listener.accept()
+    made.close()
+    accepted.close()
+    let data = reader.collect()
+    reader.shutdown()
+    let established = data.filter { $0.name == "sable.net.connections.established" }
+    require(established.count == 1)
+    let incoming = established[0].point([KeyValue("network.transport", "unix"), KeyValue("sable.net.connection.direction", "incoming")])
+    let outgoing = established[0].point([KeyValue("network.transport", "unix"), KeyValue("sable.net.connection.direction", "outgoing")])
+    expect((incoming?.number ?? 0.0) >= 1.0 && (outgoing?.number ?? 0.0) >= 1.0)
 }
 
 #if os(windows)

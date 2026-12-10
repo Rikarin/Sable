@@ -434,12 +434,43 @@ fn rootGivesAChildAnotherUser() async throws {
     assertEqual(try await said(sh("id -u; id -G").stdout(.Piped).userId(65534).groupId(65534)), "65534\n65534")
 }
 
-@test
+// Whether this program may raise a process's priority, as the system
+// says when asked to: a shell of its own renices itself to -10 (High's
+// nice is -5, Highest's -10). Root may, and so may another user where the
+// system lets it (Linux's RLIMIT_NICE, or a macOS that does), which the
+// user's id alone does not say.
+fn mayRaisePriority() async throws -> Bool {
+    return try await sh("renice -n -10 -p $$").stdout(.Null).stderr(.Null).status().success
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
 fn aHigherPriorityNeedsPrivilege() async throws {
-    let user = require((try await said(sh("id -u").stdout(.Piped))).toInt())
-    try skip(if: user == 0, "root may raise a child's priority")
-    expectThrows(saying: ProcessError.PermissionDenied(program: "true").description()) { _ = try Command("true").priority(.Highest).spawn() }
-    expectThrows(saying: ProcessError.PermissionDenied(program: "true").description()) { _ = try Command("true").priority(.High).spawn() }
+    try skip(if: try await mayRaisePriority(), "this user may raise a process's priority (renice -n -10 succeeded)")
+    for priority in [ThreadPriority.Highest, ThreadPriority.High] {
+        do {
+            let child = try Command("sort").stdin(.Piped).stdout(.Null).priority(priority).spawn()
+            // Started where renice was refused: said with the nice it has,
+            // to tell a raise the system let through from one not made.
+            let nice = try Process.find(id: child.id)?.priority
+            child.stdin!.close()
+            _ = try await child.wait()
+            expect(false, "started at \(priority) though renice was refused: its nice is \(nice)")
+        } catch .PermissionDenied(let program) {
+            assertEqual(program, "sort")
+        }
+    }
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn aHigherPriorityIsGivenWithPrivilege() async throws {
+    try skip(if: !(try await mayRaisePriority()), "only a user who may raise a process's priority (renice -n -10) may give it to a child")
+    for (priority, expected) in [(ThreadPriority.Highest, -10), (ThreadPriority.High, -5)] {
+        let child = try Command("sort").stdin(.Piped).stdout(.Null).priority(priority).spawn()
+        let found = require(try Process.find(id: child.id))
+        assertEqual(found.priority, expected)
+        child.stdin!.close()
+        expect(try await child.wait().success)
+    }
 }
 
 #endif

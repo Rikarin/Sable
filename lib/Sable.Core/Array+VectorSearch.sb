@@ -74,6 +74,20 @@ extension<Element: SIMDScalar> Element[:] {
         return at < 0 ? none : at..<at + other.count
     }
 
+    /// Where the other array's elements last occur in this one, or none:
+    /// as 'firstRange(of:)' finds them, a vector of candidate starts at a
+    /// time, from the end (.NET's LastIndexOf of a span).
+    ///
+    /// ```sable
+    /// let body: U8[>..] = [0x0D, 0x0A, 0x61, 0x0D, 0x0A, 0x62]
+    /// assert(body.lastRange(of: [0x0D, 0x0A]) == 3..<5)
+    /// assert(body.lastRange(of: []) == 6..<6)
+    /// ```
+    public fn lastRange(of other: Element[:]) -> Range<Int>? {
+        let at = lastOccurrence(self, other)
+        return at < 0 ? none : at..<at + other.count
+    }
+
     /// Whether the other array's elements occur in this one, in order and
     /// together.
     ///
@@ -470,6 +484,74 @@ fn firstOccurrence<T: SIMDScalar, N: Int>(_ xs: T[:], _ needle: T[:], _ first: S
         }
 
         i += 1
+    }
+
+    return -1
+}
+
+// Where the needle last occurs, or -1; the array's count when it is empty.
+@vectorised
+fn lastOccurrence<T: SIMDScalar>(_ xs: T[:], _ needle: T[:]) -> Int {
+    let size = needle.count
+    if size < 2 {
+        return size == 0 ? xs.count : few(xs) ? lastEqualNarrow(xs, needle[0]) : lastEqual(xs, needle[0])
+    }
+
+    let first = needle[0]
+    let last = needle[size - 1]
+    let width = T.preferredVectorWidth
+    if widest(xs.count, width) {
+        return width == 16 ? lastOccurrence(xs, needle, SIMD<T, 64>(repeating: first), SIMD<T, 64>(repeating: last))
+            : width == 8 ? lastOccurrence(xs, needle, SIMD<T, 32>(repeating: first), SIMD<T, 32>(repeating: last))
+            : width == 4 ? lastOccurrence(xs, needle, SIMD<T, 16>(repeating: first), SIMD<T, 16>(repeating: last))
+            : lastOccurrence(xs, needle, SIMD<T, 8>(repeating: first), SIMD<T, 8>(repeating: last))
+    }
+
+    return width == 16 ? lastOccurrence(xs, needle, SIMD<T, 32>(repeating: first), SIMD<T, 32>(repeating: last))
+        : width == 8 ? lastOccurrence(xs, needle, SIMD<T, 16>(repeating: first), SIMD<T, 16>(repeating: last))
+        : width == 4 ? lastOccurrence(xs, needle, SIMD<T, 8>(repeating: first), SIMD<T, 8>(repeating: last))
+        : lastOccurrence(xs, needle, SIMD<T, 4>(repeating: first), SIMD<T, 4>(repeating: last))
+}
+
+// As 'firstOccurrence' finds the first, from the end: a vector of the
+// candidate starts below 'end' at a time, the highest lane first; the
+// starts below a whole vector are tried one at a time.
+@inline(always)
+fn lastOccurrence<T: SIMDScalar, N: Int>(_ xs: T[:], _ needle: T[:], _ first: SIMD<T, N>, _ last: SIMD<T, N>) -> Int {
+    let size = needle.count
+    var end = xs.count - size + 1
+    while end >= N {
+        var bits: U64 = 0
+        while end >= N {
+            bits = (SIMD<T, N>.load(from: xs, at: end - N).lanesEqual(first) & SIMD<T, N>.load(from: xs, at: end - N + size - 1).lanesEqual(last)).bits
+            if bits != 0 {
+                break
+            }
+
+            end -= N
+        }
+
+        while bits != 0 {
+            let lane = 63 - bits.leadingZeroCount
+            let at = end - N + lane
+            if xs.slice(from: at + 1, to: at + size - 1).commonPrefixLength(with: needle.slice(from: 1, to: size - 1)) == size - 2 {
+                return at
+            }
+
+            bits = bits ^ (U64(1) << U64(lane))
+        }
+
+        if end >= N {
+            end -= N
+        }
+    }
+
+    let head = needle[0]
+    while end > 0 {
+        end -= 1
+        if xs[end] == head && xs.slice(from: end, to: end + size).commonPrefixLength(with: needle) == size {
+            return end
+        }
     }
 
     return -1

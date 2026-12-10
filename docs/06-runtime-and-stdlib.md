@@ -3549,14 +3549,13 @@ throws `Unsupported`.
   closes its own, or the other end never reads to its end. `betweenChildren`
   is an anonymous pipe, as a shell's `|`.
 - **File locks.** `FileHandle.lock`/`tryLock`/`unlock`, on the whole file or
-  a range (`runtime/io.c`'s `sable_file_lock`, called by `@extern` until the
-  pinned release takes `@builtin("file_lock")`, #751). Linux, macOS and iOS
-  have open file description locks (`F_OFD_SETLK`; Apple's kernels since
-  macOS 12, its SDKs declaring them since macOS 14, so the runtime gives an
-  older SDK the numbers), the handle's as Windows' `LockFileEx` locks are,
-  so two handles of one process conflict as two processes do; where there
-  are none the whole file is `flock`'s, the handle's, and a range
-  `fcntl`'s, the process's. POSIX's locks are advisory, Windows'
+  a range (`runtime/io.c`'s `sable_file_lock`, `@builtin("file_lock")`).
+  Linux, macOS and iOS have open file description locks (`F_OFD_SETLK`;
+  Apple's kernels since macOS 12, its SDKs declaring them since macOS 14, so
+  the runtime gives an older SDK the numbers), the handle's as Windows'
+  `LockFileEx` locks are, so two handles of one process conflict as two
+  processes do; where there are none the whole file is `flock`'s, the
+  handle's, and a range `fcntl`'s, the process's. POSIX's locks are advisory, Windows'
   mandatory (another handle's read or write of a locked range fails). A
   waiting `lock` blocks its thread, as a file handle's reads do. WASI throws
   `Unsupported`.

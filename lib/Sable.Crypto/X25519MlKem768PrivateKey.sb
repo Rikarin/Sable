@@ -1,0 +1,90 @@
+module Sable.Crypto
+
+/// An X25519MLKEM768 key to decapsulate with, TLS's hybrid key exchange
+/// (draft-ietf-tls-ecdhe-mlkem): an ML-KEM-768 key and an X25519 key. Its
+/// public key is the client's key share, a ciphertext the server's, and the
+/// shared secret the 64 bytes of both secrets, ML-KEM's first, as TLS's key
+/// schedule takes it.
+///
+/// ```sable
+/// let client = X25519MlKem768PrivateKey.generate()
+/// let (secret, serverShare) = try! client.publicKey.encapsulate()
+/// assert(try! client.decapsulate(serverShare) == secret)
+/// assert(secret.byteCount == 64)
+/// ```
+public struct X25519MlKem768PrivateKey: Equatable, Debug, Sendable {
+    /// Its ML-KEM-768 key.
+    public let mlKem: MlKemPrivateKey<MlKem768>
+
+    /// Its X25519 key.
+    public let x25519: X25519PrivateKey
+
+    /// The key share others encapsulate secrets to.
+    public let publicKey: X25519MlKem768PublicKey
+
+    /// The key of its two parts.
+    ///
+    /// ```sable
+    /// let key = X25519MlKem768PrivateKey.generate()
+    /// assert(X25519MlKem768PrivateKey(mlKem: key.mlKem, x25519: key.x25519) == key)
+    /// ```
+    public init(mlKem: MlKemPrivateKey<MlKem768>, x25519: X25519PrivateKey) {
+        self.mlKem = mlKem
+        self.x25519 = x25519
+        var bytes = mlKem.publicKey.bytes
+        bytes.append(contentsOf: x25519.publicKey.bytes)
+        publicKey = X25519MlKem768PublicKey(checked: bytes)
+    }
+
+    /// A new key from the system's random source.
+    public static fn generate() -> X25519MlKem768PrivateKey {
+        return X25519MlKem768PrivateKey(mlKem: .generate(), x25519: .generate())
+    }
+
+    /// The secret of 64 bytes a ciphertext of 1120 bytes, the server's key
+    /// share, encapsulates. It throws where X25519's part is a point of
+    /// small order, as TLS refuses it.
+    ///
+    /// ```sable
+    /// let key = X25519MlKem768PrivateKey.generate()
+    /// var share = key.publicKey.bytes[..<1120].toArray()
+    /// for i in 1088..<1120 {
+    ///     share[i] = 0
+    /// }
+    /// assert((try? key.decapsulate(share)) == none)
+    /// ```
+    public fn decapsulate(_ ciphertext: U8[:]) throws(CryptoError) -> SymmetricKey {
+        if ciphertext.count != 1120 {
+            throw .InvalidParameter(reason: "an X25519MLKEM768 ciphertext of \(ciphertext.count) bytes, not 1120")
+        }
+
+        let secretM = try mlKem.decapsulate(ciphertext[..<1088])
+        let secretX = try x25519.sharedSecret(with: X25519PublicKey(checked: ciphertext[1088...].toArray()))
+        return hybridSecret(secretM, secretX)
+    }
+
+    /// Whether the two are the same key, in constant time.
+    public operator == (lhs: X25519MlKem768PrivateKey, rhs: X25519MlKem768PrivateKey) -> Bool {
+        let sameMlKem = lhs.mlKem == rhs.mlKem
+        let sameX25519 = lhs.x25519 == rhs.x25519
+        return sameMlKem && sameX25519
+    }
+
+    /// What kind of key it is, and not what it is.
+    public fn debugDescription() -> String {
+        return "X25519MlKem768PrivateKey"
+    }
+}
+
+/// The two secrets one after the other.
+fn hybridSecret(_ first: SymmetricKey, _ second: SymmetricKey) -> SymmetricKey {
+    let memory = SecretMemory(count: first.byteCount + second.byteCount)
+    var bytes = first.bytes()
+    bytes.append(contentsOf: second.bytes())
+    unsafe {
+        store(bytes, at: memory.address)
+    }
+
+    bytes.zeroSecurely()
+    return SymmetricKey(memory: memory)
+}

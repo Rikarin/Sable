@@ -813,15 +813,27 @@ extension FunctionEmitter {
                 } else if let stored = storedWhereRead(builtin) {
                     // Copied once, into the slot it is stored in, rather
                     // than into a buffer and moved from there (#784).
+                    // What the slot held is let go of after: its
+                    // references, kept in registers, are released once the
+                    // element is copied in and retained, as a copy then a
+                    // destroy would (#784).
                     let slot = self.name(stored.address)
                     names[builtin] = slot
                     _ = folded.insert(stored)
+                    var held: String[>..] = []
                     if stored.kind == .Assign {
-                        own(false, opaqueElement, slot)
+                        if let references = emitter.countedReferences(opaqueElement) {
+                            held = referencesAt(opaqueElement, slot, references)
+                        } else {
+                            own(false, opaqueElement, slot)
+                        }
                     }
 
                     opaqueMove(opaqueElement, slot, element)
                     own(true, opaqueElement, slot)
+                    for reference in held {
+                        line("call void @sable.release(ptr \(reference))")
+                    }
                 } else {
                     let buffer = opaqueBuffer(opaqueElement)
                     names[builtin] = buffer
@@ -1343,11 +1355,34 @@ extension FunctionEmitter {
         return false
     }
 
+    /// The references a value held in memory holds, loaded from where it is,
+    /// at the paths 'countedReferences' gives.
+    fn referencesAt(_ type: SilType, _ value: String, _ references: Int[>..][>..]) -> String[>..] {
+        let llvmType = LlvmEmitter.type(type)
+        var loaded: String[>..] = []
+        for path in references {
+            var steps: String[>..] = []
+            for index in path {
+                steps.append("i32 \(index)")
+            }
+
+            let at = fresh()
+            let reference = fresh()
+            line("\(at) = getelementptr inbounds \(llvmType), ptr \(value), i32 0, \(steps.joined(separator: ", "))")
+            line("\(reference) = load ptr, ptr \(at)")
+            loaded.append(reference)
+        }
+
+        return loaded
+    }
+
     /// The store of an element copied out of an array, held in memory and
     /// of a layout known here, into a stack slot, when nothing but the ends
     /// of borrows comes between: the copy can be made in the slot itself.
-    /// A store over a value is not, where destroying that value may run a
-    /// deinit, which could change the array before it is read.
+    /// A store over a value whose references are not all counted ones in
+    /// known places is destroyed whole first: not where that may run a
+    /// deinit, which could change the array before it is read, nor where
+    /// the value holds the array.
     fn storedWhereRead(_ read: BuiltinInst) -> StoreInst? {
         if read.name != "array_get" || SilType.isIndirect(read.type) || !SilType.isInMemory(read.type) {
             return none
@@ -1369,7 +1404,7 @@ extension FunctionEmitter {
         }
 
         // Nor where the value written over holds the array: 'x = x.items[0]'.
-        if stored.kind == .Assign {
+        if stored.kind == .Assign && emitter.countedReferences(read.type) == none {
             guard let silModule = function.owningModule, !silModule.mayRunDeinit(read.type), FunctionEmitter.apart(read.operands[0], slot) else {
                 return none
             }

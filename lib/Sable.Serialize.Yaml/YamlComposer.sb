@@ -102,6 +102,15 @@ final class YamlComposer {
         }
 
         if kind == .Scalar {
+            if parser.options.schema == .Yaml11 && made.style == .Plain && made.tag == none {
+                if let old = yaml11Plain(made.value) {
+                    made.value = old.value
+                    if old.isString {
+                        made.style = .DoubleQuoted
+                    }
+                }
+            }
+
             place(made, event, event.end)
             return made
         }
@@ -135,8 +144,60 @@ final class YamlComposer {
         }
 
         made.isOpen = false
+        if kind == .Mapping && (parser.options.mergeKeys || parser.options.schema == .Yaml11) && !editable {
+            try merge(made, event)
+        }
+
         place(made, event, end)
         return made
+    }
+
+    // The mapping with each key '<<' (https://yaml.org/type/merge.html)
+    // replaced by the entries of the mapping its value is, or of each of the
+    // sequence of mappings, in turn, that the mapping has no key of yet.
+    fn merge(_ mapping: YamlNode, _ event: YamlEvent) throws(YamlError) {
+        var merges = false
+        var keys = YamlKeys()
+        for entry in mapping.entries {
+            if yamlIsMergeKey(entry.key) {
+                merges = true
+            } else {
+                _ = keys.add(entry.key)
+            }
+        }
+
+        if !merges {
+            return
+        }
+
+        var entries: YamlEntry[>..] = []
+        for entry in mapping.entries {
+            if !yamlIsMergeKey(entry.key) {
+                entries.append(entry)
+                continue
+            }
+
+            let value = entry.value.resolved
+            var sources: YamlNode[>..] = [value]
+            if value.kind == .Sequence {
+                sources = value.items
+            }
+
+            for source in sources {
+                let from = source.resolved
+                if from.kind != .Mapping {
+                    throw parser.error(event.start, "a merge key's value is a mapping or a sequence of mappings", kind: .Structure)
+                }
+
+                for merged in from.entries {
+                    if keys.add(merged.key) {
+                        entries.append(YamlEntry(merged.key, merged.value))
+                    }
+                }
+            }
+        }
+
+        mapping.entries = entries
     }
 
     // The node's origin, for a stream that can be edited.
@@ -188,4 +249,9 @@ struct YamlKeys {
         others[hash, default: []].append(node)
         return true
     }
+}
+
+// Whether the key is a merge key: '<<' plain, or tagged so.
+fn yamlIsMergeKey(_ key: YamlNode) -> Bool {
+    return key.kind == .Scalar && key.value == "<<" && (key.tag == none && key.style == .Plain || key.tag == "tag:yaml.org,2002:merge")
 }

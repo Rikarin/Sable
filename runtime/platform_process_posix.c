@@ -584,6 +584,11 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
     error->kind = PROCESS_ERROR_NONE;
     error->code = 0;
     pipes[0] = pipes[1] = pipes[2] = PIPE_NONE;
+    // A user is another's here by privilege (its uid), not by a password.
+    if (spec->logon_user != NULL) {
+        return process_failed(error, PROCESS_ERROR_UNSUPPORTED, 0);
+    }
+
 #if SABLE_IOS
     // An iOS app starts no other program: its sandbox lets no fork or
     // spawn through, as WASI has none.

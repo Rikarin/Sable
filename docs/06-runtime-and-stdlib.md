@@ -1619,7 +1619,7 @@ Sable.Time          Instant Duration (checked, saturating, ISO 8601),
                     ISO 8601, RFC 9557
 Sable.Process       Command (arguments, environment, directory, streams;
                     detached, processGroup, noWindow, userId, groupId,
-                    priority, affinity; spawn, output, status), Child (piped
+                    user(_:password:), priority, affinity; spawn, output, status), Child (piped
                     streams, wait, tryWait, kill, kill(tree:), signal,
                     signalGroup), ExitStatus, Signal, Signals (on, handle,
                     raise), Process (run, open, openCommand, exit, abort,
@@ -3188,7 +3188,11 @@ place.
   `Null`; `processGroup` in a group (`setpgid`, `CREATE_NEW_PROCESS_GROUP`),
   which `Child.signalGroup` signals (`kill(-group)`; on Windows its job
   ended, `sable_process_signal_group`); `noWindow` with
-  `CREATE_NO_WINDOW`; `userId`, `groupId` (POSIX), `priority` (nice, or a
+  `CREATE_NO_WINDOW`; `userId`, `groupId` (POSIX), `user(_:password:)`
+  (Windows' `CreateProcessWithLogonW`, its UTF-8 and UTF-16 copies of the
+  password zeroed once the system has it; POSIX throws `Unsupported`,
+  starting a program as another user by privilege, not a password, and
+  `ProcessError.Logon` the refusal), `priority` (nice, or a
   priority class) and `affinity` (`sched_setaffinity`, an affinity mask)
   as it is asked. Linux sets them in its vfork child, the ids by the
   system call itself; macOS forks for them, as `posix_spawn` cannot, and
@@ -3200,7 +3204,7 @@ place.
   does (`AssocQueryString`, a URL scheme's key), as the shell otherwise
   offers to find one; `open` on macOS and `xdg-open` elsewhere
   (`openCommand`), detached. `sable_process_signal_group` and
-  `sable_process_open` are called by `@extern` too (#751).
+  `sable_process_open` are builtins the compiler knows by name alone.
 
 ### The terminal
 

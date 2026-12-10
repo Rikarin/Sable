@@ -1,7 +1,7 @@
 module StartTests
 
 // How a program is started (Command's detached, processGroup, noWindow,
-// userId, groupId, priority and affinity; Child.signalGroup) and a file
+// userId, groupId, user, priority and affinity; Child.signalGroup) and a file
 // opened by its application (Process.open, openCommand), from
 // Sable.Process, tested with '@test': run with
 //     tools/stdlib-coverage.sh Sable.Process
@@ -156,6 +156,42 @@ fn aGroupIdIsNotNegative() {
     expectThrows(saying: ProcessError.InvalidArgument(text: "4294967296").description()) { _ = try Command("sort").groupId(4294967296).spawn() }
 }
 
+// ---- Another user ----------------------------------------------------------------
+
+// No account of this machine's: no password logs it on, and none is locked
+// out by trying.
+fn nobody() -> String {
+    return "sable-nobody-\(Process.id())"
+}
+
+@test
+fn anAccountIsNamed() {
+    expectThrows(saying: ProcessError.InvalidArgument(text: "").description()) { _ = try Command("whoami").user("", password: "x").spawn() }
+    expectThrows(saying: ProcessError.InvalidArgument(text: "a\u{0}b").description()) { _ = try Command("whoami").user("a\u{0}b", password: "x").spawn() }
+    expect(Command("whoami").userName == none)
+    expect(Command("whoami").user("CORP\\build", password: "x").userName == "CORP\\build")
+}
+
+@test
+fn aCommandPrintedDoesNotShowItsPassword() {
+    let command = Command("whoami").user("build", password: "hunter2-secret")
+    let printed = "\(command)"
+    expect(printed.contains("build"))
+    expect(!printed.contains("hunter2"))
+    expect(!Reflect.fieldDescriptions(command).contains { $0.contains("hunter2") })
+}
+
+@test
+fn aPasswordWithANulIsRefusedUnshown() {
+    do {
+        _ = try Command("whoami").user(nobody(), password: "secret\u{0}word").spawn()
+        expect(false)
+    } catch {
+        expect(error.description() == ProcessError.InvalidArgument(text: "a password with a NUL in it").description())
+        expect(!error.description().contains("secret"))
+    }
+}
+
 // ---- Priority and processors -------------------------------------------------------
 
 @test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
@@ -222,6 +258,60 @@ fn windowsJoinsNoOtherGroupNorRunsAsAnotherUser() {
     expectThrows(saying: ProcessError.Unsupported.description()) { _ = try Command("sort").groupId(0).spawn() }
 }
 
+@test(skip(if: interpreted(), "the interpreter cannot start a program as another user"))
+fn aWrongPasswordIsRefused() async throws {
+    for name in [nobody(), ".\\\(nobody())", "\(nobody())@sable.invalid"] {
+        do {
+            _ = try Command("whoami").stdout(.Null).user(name, password: "not-the-password").spawn()
+            expect(false)
+        } catch .Logon(let user, let code) {
+            expect(user == name)
+            expect(code != 0)
+            expect(!ProcessError.Logon(user: user, code: code).description().contains("not-the-password"))
+        } catch {
+            expect(false, "\(error.description())")
+        }
+    }
+
+    // Nothing else is said of the program till the user is logged on.
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try Command("whoami").user(nobody(), password: "x").userId(0).spawn() }
+}
+
+// Whether this program may make an account: an administrator's, elevated
+// (the high mandatory level, S-1-16-12288).
+fn elevated() -> Bool {
+    if let done = try? Process.run("whoami", ["/groups"], input: "") {
+        return done.succeeded && done.output.contains("S-1-16-12288")
+    }
+
+    return false
+}
+
+// Whether the test may make an account, and remove it after: only where it
+// is asked to, on a CI runner (CI set) or by SABLE_TEST_MAKE_ACCOUNTS=1,
+// never on a machine just because its shell is elevated; and only there in
+// an elevated shell, without which making one fails.
+fn mayMakeAccounts() -> Bool {
+    let asked = Environment.variable("SABLE_TEST_MAKE_ACCOUNTS") == "1" || !(Environment.variable("CI") ?? "").isEmpty
+    return asked && elevated()
+}
+
+@test(skip(if: interpreted() || !mayMakeAccounts(), "making an account to run as is done only when asked (CI, or SABLE_TEST_MAKE_ACCOUNTS=1), in an administrator's elevated shell"))
+fn aProgramRunsAsTheUserGiven() async throws {
+    let name = "sable\(Process.id() % 1_000_000)"
+    let password = "Sb-\(Int.random(in: 100_000_000..<1_000_000_000))!x"
+    let made = try await Command("net").arguments(["user", name, password, "/add"]).output()
+    require(made.succeeded, "net user /add: \(made.errors)")
+    defer {
+        _ = try? Process.run("net", ["user", name, "/delete"], input: "")
+    }
+
+    let root = Environment.variable("SystemRoot") ?? "C:\\Windows"
+    let done = try await Command("whoami").workingDirectory(root).user(name, password: password).output()
+    expect(done.succeeded, "\(done.errors)")
+    expect(done.output.trimmed().lowercased().hasSuffix("\\\(name)"))
+}
+
 @test(skip(if: interpreted(), "the interpreter cannot call the runtime's group signal"))
 fn aGroupIsEndedByItsJob() async throws {
     let child = try Command("sort").stdin(.Piped).stdout(.Null).processGroup(0).spawn()
@@ -242,6 +332,11 @@ fn aDetachedChildLeadsAGroup() async throws {
 #else
 
 // ---- POSIX -----------------------------------------------------------------------
+
+@test
+fn posixRunsAsAnotherUserByIdNotByPassword() {
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try Command("sort").user(nobody(), password: "x").spawn() }
+}
 
 fn sh(_ script: String) -> Command {
     return Command("sh").arguments(["-c", script])

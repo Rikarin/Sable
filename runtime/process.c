@@ -193,7 +193,10 @@ static void child_main(void *argument) {
 // 2048: with no window; 4096: 'files' has five more after the streams' —
 // its process group, user, user's group, priority and processors (as
 // ProcessSpec has them, the group's 0 one of its own), each empty for this
-// program's.
+// program's. 8192: three more after those — the account's name it runs as
+// (Windows), its password's address, at which are its UTF-8 bytes and a
+// NUL, and their count; the bytes are zeroed here once it is started, or
+// is not.
 int64_t sable_process_spawn(const SableString *program, const SableArray *arguments, const SableArray *environment, int64_t flags,
     const SableString *directory, const SableArray *files) {
     ProcessSpec spec = { .argv = c_strings(program, arguments) };
@@ -225,6 +228,15 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
         spec.processors = names[7][0] != '\0' ? names[7] : NULL;
     }
 
+    char *password = NULL;
+    int64_t password_length = 0;
+    if ((flags & 8192) != 0 && (flags & 4096) != 0 && files->count >= 11) {
+        password = (char *)(intptr_t)strtoll(names[9], NULL, 10);
+        password_length = strtoll(names[10], NULL, 10);
+        spec.logon_user = names[8];
+        spec.logon_password = password;
+    }
+
     ChildProcess *child = calloc(1, sizeof *child);
     if (child == NULL) {
         sable_trap("out of memory");
@@ -232,6 +244,10 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
 
     PlatformPipe pipes[3];
     bool started = process_start(&spec, &child->process, pipes, &process_last_failure);
+    if (password != NULL && password_length > 0) {
+        sable_secure_zero(password, password_length);
+    }
+
     free_strings(spec.argv);
     free_strings(names);
     free(start);
@@ -355,9 +371,7 @@ void sable_process_release(int64_t handle) {
 // detached) sent the signal: process_signal_group, and what it gives; 3 too
 // for a child started in this program's group, which is not signalled. The
 // group outlives its first process while any other is in it, so it is sent
-// whether or not the child has ended. (Integers alone, so that it may be
-// '@builtin' once the pinned release calls the runtime's functions by
-// name, #751.)
+// whether or not the child has ended.
 int64_t sable_process_signal_group(int64_t handle, int64_t signal) {
     ChildProcess *child = child_of(handle);
     mutex_lock(&child->lock);
@@ -369,7 +383,7 @@ int64_t sable_process_signal_group(int64_t handle, int64_t signal) {
 // The file or URL, and the verb, each NUL-ended UTF-8 at the address (the
 // verb's 0 for the default), opened by the application the system has for
 // them: process_open. PROCESS_ERROR_NONE, or why not, sable_process_error_code
-// saying the system's own. (Integers alone, for '@builtin' then, #751.)
+// saying the system's own.
 int64_t sable_process_open(int64_t target, int64_t verb) {
     bool opened = process_open((const char *)(intptr_t)target, verb == 0 ? NULL : (const char *)(intptr_t)verb, &process_last_failure);
     return opened ? PROCESS_ERROR_NONE : process_last_failure.kind;

@@ -501,6 +501,66 @@ static DWORD priority_class(const ProcessSpec *spec) {
     return spec->has_priority ? classes[spec->priority + 2] : 0;
 }
 
+// Whether the system would not log the user on: the name or password, or
+// what the account may do.
+static bool is_logon_error(DWORD code) {
+    switch (code) {
+    case ERROR_LOGON_FAILURE:
+    case ERROR_ACCOUNT_RESTRICTION:
+    case ERROR_INVALID_LOGON_HOURS:
+    case ERROR_INVALID_WORKSTATION:
+    case ERROR_PASSWORD_EXPIRED:
+    case ERROR_ACCOUNT_DISABLED:
+    case ERROR_ACCOUNT_EXPIRED:
+    case ERROR_PASSWORD_MUST_CHANGE:
+    case ERROR_ACCOUNT_LOCKED_OUT:
+    case ERROR_LOGON_TYPE_NOT_GRANTED:
+    case ERROR_NO_SUCH_USER:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The program started as the account of spec->logon_user, logged on by
+// its password (CreateProcessWithLogonW), which is made UTF-16 here alone
+// and zeroed after. The service that starts it gives it copies of the
+// streams, and the window station and desktop to the account; it has no
+// list of handles to inherit, and no job to leave.
+static bool create_process_logon(const ProcessSpec *spec, const wchar_t *program, wchar_t *command, wchar_t *environment, const wchar_t *directory,
+    STARTUPINFOW *startup, DWORD how, PROCESS_INFORMATION *child) {
+    // "DOMAIN\name"; "name@domain", a principal's, with no domain apart;
+    // else the name of an account of this machine's, ".".
+    wchar_t *user = to_wide(spec->logon_user);
+    wchar_t *name = user;
+    const wchar_t *domain = L".";
+    wchar_t *slash = wcschr(user, L'\\');
+    if (slash != NULL) {
+        *slash = L'\0';
+        domain = user;
+        name = slash + 1;
+    } else if (wcschr(user, L'@') != NULL) {
+        domain = NULL;
+    }
+
+    int units = MultiByteToWideChar(CP_UTF8, 0, spec->logon_password, -1, NULL, 0);
+    wchar_t *password = units > 0 ? calloc((size_t)units, sizeof *password) : NULL;
+    if (password == NULL || MultiByteToWideChar(CP_UTF8, 0, spec->logon_password, -1, password, units) != units) {
+        free(password);
+        free(user);
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+
+    bool started = CreateProcessWithLogonW(name, domain, password, 0, program, command, how, environment, directory, startup, child) != FALSE;
+    DWORD code = GetLastError();
+    SecureZeroMemory(password, (size_t)units * sizeof *password);
+    free(password);
+    free(user);
+    SetLastError(code);
+    return started;
+}
+
 // Suspended until it is in its job, which then has everything it starts.
 static bool create_process(const ProcessSpec *spec, const wchar_t *program, wchar_t *command, wchar_t *environment, const wchar_t *directory,
     const HANDLE streams[3], PlatformProcess *process, ProcessError *error) {
@@ -545,10 +605,18 @@ static bool create_process(const ProcessSpec *spec, const wchar_t *program, wcha
                 | (spec->session ? DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP : 0) | (spec->group == PROCESS_GROUP_OWN ? CREATE_NEW_PROCESS_GROUP : 0)
                 | (spec->no_window && !spec->session ? CREATE_NO_WINDOW : 0);
     PROCESS_INFORMATION child = { 0 };
-    bool started = ready
-                   && CreateProcessW(program, command, NULL, NULL, count > 0, how | (spec->session ? CREATE_BREAKAWAY_FROM_JOB : 0), environment, directory,
-                          &startup.StartupInfo, &child) != FALSE;
-    if (ready && !started && spec->session && GetLastError() == ERROR_ACCESS_DENIED) {
+    bool started = false;
+    if (spec->logon_user != NULL) {
+        startup.StartupInfo.cb = sizeof startup.StartupInfo;
+        started = create_process_logon(spec, program, command, environment, directory, &startup.StartupInfo, how & ~(DWORD)EXTENDED_STARTUPINFO_PRESENT,
+            &child);
+    } else {
+        started = ready
+                  && CreateProcessW(program, command, NULL, NULL, count > 0, how | (spec->session ? CREATE_BREAKAWAY_FROM_JOB : 0), environment, directory,
+                         &startup.StartupInfo, &child) != FALSE;
+    }
+
+    if (ready && !started && spec->logon_user == NULL && spec->session && GetLastError() == ERROR_ACCESS_DENIED) {
         // A job that lets nothing leave it.
         started = CreateProcessW(program, command, NULL, NULL, count > 0, how, environment, directory, &startup.StartupInfo, &child) != FALSE;
     }
@@ -560,6 +628,10 @@ static bool create_process(const ProcessSpec *spec, const wchar_t *program, wcha
 
     free(attributes);
     if (!started) {
+        if (spec->logon_user != NULL && is_logon_error(code)) {
+            return process_failed(error, PROCESS_ERROR_LOGON, code);
+        }
+
         switch (code) {
         case ERROR_FILE_NOT_FOUND:
         case ERROR_PATH_NOT_FOUND:
@@ -609,9 +681,9 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
         return process_failed(error, PROCESS_ERROR_DIRECTORY, ERROR_DIRECTORY);
     }
 
-    // A user is another's by a password, which is not given; a group to
-    // join is not Windows' (whose groups are each one program's and those it
-    // starts).
+    // A user is another's by a password (spec->logon_user), not an id; a
+    // group to join is not Windows' (whose groups are each one program's and
+    // those it starts).
     if (spec->has_user || spec->has_user_group || spec->group > 0) {
         return process_failed(error, PROCESS_ERROR_UNSUPPORTED, 0);
     }

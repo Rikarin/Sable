@@ -44,6 +44,12 @@ public struct Command {
     var scheduling: ThreadPriority?
     var processors: Int[>..]?
 
+    // The account it runs as on Windows, and its password: a function's
+    // result, which no description of the command (Reflect's, which a
+    // value printed is) shows, where a text would be.
+    var account: String?
+    var secret: (() -> String)?
+
     /// The program run with no arguments, as this program is run: its
     /// directory, its variables, its streams.
     public init(_ program: String) {
@@ -61,6 +67,8 @@ public struct Command {
         userGroup = none
         scheduling = none
         processors = none
+        account = none
+        secret = none
     }
 
     /// The arguments it is given, after its own name, as text: what in one
@@ -220,8 +228,9 @@ public struct Command {
 
     /// Run as the user of the id (POSIX's `setuid`, Rust's `uid`): only
     /// root may give it another than its own, and root's other groups are
-    /// then not its. Windows, which starts a program as another user only
-    /// with the user's password, throws Unsupported.
+    /// then not its. Windows, which has no user ids and starts a program as
+    /// another user by the user's password, `user(_:password:)`, throws
+    /// Unsupported.
     ///
     /// ```sable
     /// fn runAsNobody() async throws -> Bool {
@@ -241,6 +250,45 @@ public struct Command {
         command.userGroup = id
         return command
     }
+
+    /// Run as the Windows account of the name, logged on by its password:
+    /// .NET's `UserName`, `Domain` and `Password`, Windows'
+    /// `CreateProcessWithLogonW`. The name is the account's on this machine
+    /// ("build"), a domain's ("CORP\\build") or a principal's
+    /// ("build@corp.example"). Its profile is not loaded, as .NET's is not
+    /// unless asked; its environment is the account's own, unless the
+    /// command is given one (`environment`, `clearEnvironment`), and its
+    /// directory must be one the account may enter. A name or password the
+    /// system will not log on by, or an account that may not log on
+    /// (disabled, expired, locked out), is refused with `ProcessError.Logon`;
+    /// a program running as the system's own account (LocalSystem, a
+    /// service's) may not start one so.
+    ///
+    /// The password is kept by the command, as the text given is, until it
+    /// is started; the copies made to start it are zeroed once the system
+    /// has it, and it is never shown: not by an error, not in a description.
+    ///
+    /// POSIX starts a program as another user by privilege, not by a
+    /// password (`userId(_:)` and `groupId(_:)`, as root), and has no call
+    /// that checks one but PAM, a library: it throws Unsupported there.
+    ///
+    /// ```sable
+    /// fn runAsBuild(_ password: String) async throws -> Bool {
+    ///     return try await Command("cmd.exe").arguments(["/c", "whoami"]).user("build", password: password).status().success
+    /// }
+    ///
+    /// let command = Command("whoami").user("CORP\\build", password: "not shown")
+    /// assert(command.userName == "CORP\\build")
+    /// ```
+    public fn user(_ name: String, password: String) -> Command {
+        var command = self
+        command.account = name
+        command.secret = { password }
+        return command
+    }
+
+    /// The account it is to run as (`user(_:password:)`), if one is given.
+    public var userName: String? => account
 
     /// Run at the priority: as `ThreadPriority` says for a thread, the nice
     /// value on POSIX (19, 10, 0, -5, -10, `Lowest` to `Highest`) and on
@@ -282,7 +330,7 @@ public struct Command {
     // sable_process_spawn reads it, and the flags that say so.
     fn startFlags(_ files: inout String[>..]) throws(ProcessError) -> Int {
         var flags = (detaching ? 1024 : 0) | (windowless ? 2048 : 0)
-        if group == none && user == none && userGroup == none && scheduling == none && processors == none {
+        if group == none && user == none && userGroup == none && scheduling == none && processors == none && account == none {
             return flags
         }
 
@@ -316,6 +364,22 @@ public struct Command {
         files.append(Command.number(scheduling.map { Command.level($0) }))
         files.append(ids.joined(separator: ","))
         return flags
+    }
+
+    // The account's name refused where the system could not log on by it.
+    fn checkAccount() throws(ProcessError) {
+        if let name = account {
+            if name.isEmpty || name.contains('\u{0}') {
+                throw ProcessError.InvalidArgument(text: name)
+            }
+
+            if let secret = secret {
+                if secret().contains('\u{0}') {
+                    // Not the password itself, which nothing shows.
+                    throw ProcessError.InvalidArgument(text: "a password with a NUL in it")
+                }
+            }
+        }
     }
 
     static fn number(_ value: Int?) -> String {
@@ -384,10 +448,33 @@ public struct Command {
         }
 
         flags = flags | (try startFlags(&files))
+        try checkAccount()
+        let arguments = given.map { Command.system($0) }
+        var handle = 0
+        if let name = account {
+            // The password's bytes, with a NUL after them, read by the runtime
+            // by their address while it starts the program, which then zeroes
+            // them: no text of them is made, and the array never grows, so
+            // no copy of them is let go of unzeroed.
+            let password = secret.map { $0() } ?? ""
+            let count = password.utf8.count
+            var bytes: U8[>..] = []
+            bytes.reserveCapacity(count + 1)
+            bytes.append(contentsOf: password.utf8)
+            bytes.append(0)
+            files.append(name)
+            handle = bytes.withMutablePointer { (start: RawPtr<U8>) -> Int in
+                var all = files
+                all.append("\(start.address)")
+                all.append("\(count)")
+                return Runtime.spawn(program, arguments, entries, flags | 8192, directory, all)
+            }
+        } else {
+            handle = Runtime.spawn(program, arguments, entries, flags, directory, files)
+        }
 
-        let handle = Runtime.spawn(program, given.map { Command.system($0) }, entries, flags, directory, files)
         if handle == 0 {
-            throw ProcessError.last(program: program, directory: directory, files: files)
+            throw ProcessError.last(program: program, directory: directory, files: files, user: account ?? "")
         }
 
         return Child(handle: handle)

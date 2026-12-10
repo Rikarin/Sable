@@ -858,6 +858,7 @@ enum {
     PROCESS_ERROR_UNSUPPORTED = 6,
     PROCESS_ERROR_OTHER = 7,
     PROCESS_ERROR_NO_APPLICATION = 8, // nothing opens the file, or not by the verb (process_open)
+    PROCESS_ERROR_LOGON = 9,          // the user could not be logged on by the password given (Windows)
 };
 
 typedef struct ProcessError {
@@ -881,6 +882,11 @@ typedef struct ProcessSpec {
     bool has_priority;
     int priority;             // Sable.Concurrency's ThreadPriority's level, -2 to 2
     const char *processors;   // the processors it may run on, their ids with ',' between; NULL: this program's
+    // Windows: the account it runs as ("name", "DOMAIN\\name" or
+    // "name@domain"), logged on by the password, its UTF-8 bytes with a NUL
+    // after them, which the caller zeroes after; NULL: this program's.
+    const char *logon_user;
+    const char *logon_password;
 } ProcessSpec;
 
 #define PROCESS_GROUP_OWN (-1)

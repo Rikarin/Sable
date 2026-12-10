@@ -3291,8 +3291,12 @@ loaded in any test.
   a variable written and never read is one never read. The type checker
   warns of a checked cast or an `is` whose answer the types give (S3240,
   S3241) and an `await` over nothing that suspends (S3242, the twin of
-  S3036), and refuses `x == none` of an `x` that cannot be none (S3009).
-  Deprecated use, unknown and misplaced
+  S3036), and refuses `x == none` of an `x` that cannot be none (S3009). Then `redundant_types` (S3340, #795: a type
+  written where it would be inferred the same without it: a closure's
+  parameter and result types, a local's annotation, generic arguments, a
+  no-op `as`, `.Some(x)`, a type before an implicit member; each is checked
+  by binding the member again without the type and comparing the bound
+  bodies, so only bodies are looked at). Deprecated use, unknown and misplaced
   attributes are the compiler's (S3095, S3092, S3093), and a `catch` whose
   `do` throws nothing has its body reported unreachable (S6005). A lint's
   report can carry a fix (`Diagnostic.Fixes`, text edits): prefixing `_`,

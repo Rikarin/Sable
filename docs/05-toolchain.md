@@ -44,6 +44,7 @@ sable toolchain <install|list|default|pin|uninstall>  manage toolchain versions
 sable target <add|list|remove>     provide another machine's C library (§5.2.14)
 sable completions <bash|zsh|fish>  print a shell completion script
 sable help <command>               a command's arguments, as <command> --help
+sable <name> [args...]             a package's command: runs sable-<name> (below)
 ```
 
 Every command also takes, before or after its name: `-q` (no status lines),
@@ -53,6 +54,38 @@ object a line on standard output — `severity`, `code`, `message`, `file`,
 `line`, `column`, `rendered` — for editors and CI), `-j <n>` and
 `--offline`; and `sable -V` prints the version. None of them changes what a
 build produces.
+
+**Commands of packages.** A name that is no built-in command runs the
+executable `sable-<name>`, as git and cargo run theirs (#786): `sable db
+migrate` is `sable-db migrate`. It is looked for, in order, among the
+`tools:` of the workspace's member this directory is in (§5.2.2), built for
+this machine at the version the lock file holds on first use, as `sable tool
+run` builds it, and found up to date after; then in `$SABLE_HOME/bin`, where
+`sable install` puts a published package's binaries (`sable-<name>.exe` on
+Windows). A built-in always wins: a `sable-build` is never run. A workspace
+that pins another toolchain hands the call to that one first, as it does
+every command. The command is given the arguments after its name as they
+are, options among them; sable's own options, written before the name,
+through the environment: `SABLE_COLOR` (`auto`, `always`, `never`; `never`
+sets `NO_COLOR` too), `SABLE_VERBOSITY` (`quiet`, `normal`, `verbose`),
+`SABLE_MESSAGE_FORMAT`, `SABLE_JOBS` and `SABLE_OFFLINE=1` when given; `SABLE`,
+the path of the compiler running, to call back into the same toolchain; and
+`SABLE_WORKSPACE_ROOT`, in a workspace. Its exit status is sable's. `sable
+--help` lists the commands found from where it is run, `sable help <name>`
+runs `sable-<name> --help`, and `sable completions` writes their names into
+the script. Listing resolves, builds and fetches nothing, so that it is
+instant and works offline: it reads the manifests on disk alone, so a tool's
+command is listed when its `executables` names it or the tool is a `.path`
+package. A registry or git tool that names none is left out, though `sable
+<name>` still runs it. A name found nowhere is `sable: no command '<name>'`, as for any
+unknown command, followed by where it was looked for.
+
+`PATH` is not looked in. Build scripts refuse `PATH` on purpose (§5.6,
+`allowExec`), and for the same reason here: what `sable <name>` runs is what
+the workspace locked or what `sable install` put in place, the same on every
+machine the workspace is built on, never whatever executable of that name a
+`PATH` happens to reach first. A command meant for every workspace is
+installed with `sable install`; one a workspace needs is one of its tools.
 
 Where standard error is a terminal, `sable build` draws a progress line
 while units compile (`Building [====>   ] 14/31 Sable.Collections, clang
@@ -617,7 +650,10 @@ let manifest = Package {
   binary is. It is built when it is first needed, by `sable tool run <name>
   [args...]`, `sable tool list` or a build script that runs it (§5.6), and
   found up to date after; there is no separate restore step. `sable install`
-  (the global tools in `$SABLE_HOME/bin`) is apart from this.
+  (the global tools in `$SABLE_HOME/bin`) is apart from this. A tool's
+  executable called `sable-<name>`, like one `sable install` put in
+  `$SABLE_HOME/bin`, is also run as `sable <name>` (§5.1, "Commands of
+  packages"), the tool first.
 - `.library(path:, native: .staticLibrary)` (or `.dynamicLibrary`; in TOML,
   `[lib] kind = "static"` or `"dynamic"`) also builds the library as one C
   links: `sable build` writes `libname.a` or `libname.so`/`.dylib`

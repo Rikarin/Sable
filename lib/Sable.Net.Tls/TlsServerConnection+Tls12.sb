@@ -1,0 +1,217 @@
+module Sable.Net.Tls
+
+import Sable.Crypto
+import Sable.Crypto.X509
+
+// The server's handshake of TLS 1.2 (RFC 5246 §7.3): its ServerHello,
+// Certificate, ServerKeyExchange, any CertificateRequest and ServerHelloDone
+// for the ClientHello; then the client's Certificate if asked,
+// ClientKeyExchange, CertificateVerify if it sent a certificate,
+// change_cipher_spec and Finished; then the server's change_cipher_spec and
+// Finished.
+
+extension TlsServerConnection {
+    /// The server's flight for a ClientHello of TLS 1.2, which is in the
+    /// transcript.
+    mutating fn answerTls12(_ hello: ClientHello) throws(TlsError) {
+        if let named = options.certificate(for: hello.serverName) {
+            chain = named.certificateChain
+            key = named.privateKey
+        }
+
+        if chain.isEmpty {
+            throw .Failed(.internalError, reason: "a server with no certificate")
+        }
+
+        // An ECDSA key's curve must be one of the client's groups, if it
+        // names any (RFC 8422 §5.1).
+        let publicKey = key!.publicKey
+        let curve = match publicKey {
+            case .P256(_) => TlsGroup.P256.code
+            case .P384(_) => TlsGroup.P384.code
+            default       => 0
+        }
+
+        let signs = curve == 0 || hello.groups.isEmpty || hello.groups.contains(curve)
+        var chosenSuite: TlsCipherSuite? = none
+        for suite in options.cipherSuites {
+            if chosenSuite == none && signs && suite.version == .Tls12 && hello.cipherSuites.contains(suite.code) && suite.isSigned(by: publicKey) {
+                chosenSuite = suite
+            }
+        }
+
+        guard let suite = chosenSuite else {
+            throw .Failed(.handshakeFailure, reason: "no cipher suite of TLS 1.2 the client offers is signed by the server's key")
+        }
+
+        if !hello.extendedMasterSecret {
+            throw .Failed(.handshakeFailure, reason: "a client of TLS 1.2 without the extended master secret (RFC 7627)")
+        }
+
+        if let info = hello.renegotiationInfo, !info.isEmpty {
+            throw .Failed(.handshakeFailure, reason: "a renegotiation_info of a renegotiation")
+        }
+
+        guard let scheme = TlsServerConnection.signatureScheme(for: key!, offered: hello.signatureSchemes, tls12: true) else {
+            throw .Failed(.handshakeFailure, reason: "the client takes no signature the server's key makes")
+        }
+
+        // A client that names no groups takes any (RFC 8422 §4).
+        var chosenGroup: TlsGroup? = none
+        for each in options.groups {
+            if chosenGroup == none && (hello.groups.isEmpty || hello.groups.contains(each.code)) {
+                chosenGroup = each
+            }
+        }
+
+        guard let group = chosenGroup else {
+            throw .Failed(.handshakeFailure, reason: "the client takes no group the server does")
+        }
+
+        try chooseApplicationProtocol(hello)
+        serverName = hello.serverName
+        version = .Tls12
+        cipherSuite = suite
+        records.suite = suite
+        records.isTls12 = true
+        var serverRandom = random
+        if speaks(.Tls13) {
+            let sentinel = downgradeSentinel()
+            for i in 0..<8 {
+                serverRandom[24 + i] = sentinel[i]
+            }
+        }
+
+        var share: TlsKeyShare? = none
+        for each in keyShares {
+            if share == none && each.group == group {
+                share = each
+            }
+        }
+
+        let handshake = Tls12Handshake(clientRandom: transcript[6..<38], serverRandom: serverRandom, share: share ?? TlsKeyShare.generate(group))
+        var body: U8[>..] = [3, 3]
+        body.append(contentsOf: serverRandom)
+        body.append(0)
+        appendNumber(&body, suite.code, 2)
+        body.append(0)
+        var extensions: U8[>..] = []
+        appendExtension(&extensions, 0xFF01, [0])
+        appendExtension(&extensions, 23, [])
+        appendExtension(&extensions, 11, [1, 0])
+        if hello.serverName != none {
+            appendExtension(&extensions, 0, [])
+        }
+
+        if let name = applicationProtocol {
+            var names: U8[>..] = []
+            appendVector(&names, name.utf8Bytes(), 1)
+            var list: U8[>..] = []
+            appendVector(&list, names, 2)
+            appendExtension(&extensions, 16, list)
+        }
+
+        appendVector(&body, extensions, 2)
+        var flight: U8[>..] = []
+        add(&flight, handshakeMessage(2, body))
+        add(&flight, tls12CertificateMessage(chain))
+        var exchange = handshake.serverKeyExchangeParameters()
+        let signature = TlsServerConnection.sign(handshake.serverKeyExchangeContent(exchange), scheme: scheme, key: key!)
+        appendNumber(&exchange, scheme, 2)
+        appendVector(&exchange, signature, 2)
+        add(&flight, handshakeMessage(12, exchange))
+        let verifier = options.clientAuthentication.verifier
+        if let asking = verifier {
+            add(&flight, tls12CertificateRequest(asking))
+        }
+
+        add(&flight, handshakeMessage(14, []))
+        try records.send(flight)
+        tls12 = handshake
+        state = verifier != none ? .Tls12Certificate : .Tls12KeyExchange
+    }
+
+    /// A message of TLS 1.2's handshake after the ClientHello.
+    mutating fn readTls12Message(_ type: Int, _ message: U8[>..], _ body: inout TlsReader) throws(TlsError) {
+        match state {
+            case .Tls12Certificate => {
+                try expect(type, 11, "Certificate")
+                let certificates = try readTls12CertificateMessage(&body)
+                transcript.append(contentsOf: message)
+                if certificates.isEmpty {
+                    // TLS 1.2 has no certificate_required (RFC 5246 §7.4.6).
+                    if case .Required(_) = options.clientAuthentication {
+                        throw .Failed(.handshakeFailure, reason: "a client with no certificate")
+                    }
+                } else {
+                    do {
+                        _ = try options.clientAuthentication.verifier!.verify(certificates[0], intermediates: certificates[1..<certificates.count], purpose: .clientAuth, at: time)
+                    } catch {
+                        throw .UntrustedCertificate(error)
+                    }
+
+                    peerCertificates = certificates
+                    tls12!.peerKey = try certificateKey(certificates[0])
+                }
+
+                state = .Tls12KeyExchange
+            }
+            case .Tls12KeyExchange => {
+                try expect(type, 16, "ClientKeyExchange")
+                let point = try body.vector(1)
+                try body.finish()
+                let shared = try tls12!.share.sharedSecret(with: point)
+                transcript.append(contentsOf: message)
+                let suite = cipherSuite!
+                let master = TlsKeySchedule.masterSecret(suite, sharedSecret: shared, sessionHash: transcriptHash())
+                let (client, server) = TlsKeySchedule.recordCiphers(suite, master: master, clientRandom: tls12!.clientRandom, serverRandom: tls12!.serverRandom)
+                records.pendingReader = client
+                tls12!.master = master
+                tls12!.ownCipher = server
+                state = peerCertificates.isEmpty ? .Tls12Finished : .Tls12CertificateVerify
+            }
+            case .Tls12CertificateVerify => {
+                try expect(type, 15, "CertificateVerify")
+                let scheme = try body.number(2)
+                let signature = try body.vector(2)
+                try body.finish()
+                if !TlsClientConnection.isValid(signature, scheme: scheme, of: transcript, key: tls12!.peerKey!, tls12: true) {
+                    throw .Failed(.decryptError, reason: "a CertificateVerify that is no signature of its certificate's key")
+                }
+
+                transcript.append(contentsOf: message)
+                state = .Tls12Finished
+            }
+            case .Tls12Finished => {
+                try expect(type, 20, "Finished")
+                if records.reader == none {
+                    throw .Failed(.unexpectedMessage, reason: "a Finished before change_cipher_spec")
+                }
+
+                let suite = cipherSuite!
+                let master = tls12!.master!
+                let data = try body.take(body.remaining)
+                if !constantTimeEquals(data, TlsKeySchedule.finishedData(suite, master: master, client: true, transcriptHash: transcriptHash())) {
+                    throw .Failed(.decryptError, reason: "the client's Finished is not the handshake's")
+                }
+
+                transcript.append(contentsOf: message)
+                records.outgoing.append(contentsOf: [20, 3, 3, 0, 1, 1])
+                records.writer = tls12!.ownCipher
+                let finished = handshakeMessage(20, TlsKeySchedule.finishedData(suite, master: master, client: false, transcriptHash: transcriptHash()))
+                try records.send(finished)
+                transcript.append(contentsOf: finished)
+                tls12 = none
+                records.isConnected = true
+                state = .Connected
+            }
+            default => throw .Failed(.internalError, reason: "a handshake of TLS 1.2 in a state of TLS 1.3's")
+        }
+    }
+
+    fn expect(_ type: Int, _ wanted: Int, _ name: String) throws(TlsError) {
+        if type != wanted {
+            throw .Failed(.unexpectedMessage, reason: "a handshake message of type \(type) where a \(name) should be")
+        }
+    }
+}

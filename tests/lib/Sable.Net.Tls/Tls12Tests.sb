@@ -1,0 +1,469 @@
+module Tls12Tests
+
+// TLS 1.2 in Sable.Net.Tls (RFC 5246, RFC 8422, RFC 7627): a client and a
+// server of the library's driven by hand against each other, in each suite
+// and group, the version both speak chosen, a downgrade to TLS 1.2 seen
+// (RFC 8446 §4.1.3), and clients' certificates; and over TCP on loopback.
+// Run with
+//     tools/stdlib-coverage.sh Sable.Net.Tls
+
+import Rfc8448
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Net
+import Sable.Net.Tls
+import Sable.Testing
+import TlsSupport
+
+/// A key of the kind: "rsa" the trace's, of 1024 bits, which no verifier
+/// takes, so a client of it pins the certificate.
+fn key(_ kind: String) -> PrivateKey {
+    return match kind {
+        case "rsa"     => .Rsa(Rfc8448.serverRsaKey())
+        case "p384"    => EcdsaPrivateKey<P384>.generate().anyKey
+        case "ed25519" => .Ed25519(.generate())
+        default        => EcdsaPrivateKey<P256>.generate().anyKey
+    }
+}
+
+/// A client that trusts the PKI's server, of the kind of its key.
+fn clientOptions(_ pki: TestPki, _ kind: String) -> TlsClientOptions {
+    if kind != "rsa" {
+        return pki.clientOptions()
+    }
+
+    var options = TlsClientOptions(trust: .Pinned([pki.leaf]))
+    options.time = pki.clientOptions().time
+    return options
+}
+
+/// A client of TLS 1.2 alone that trusts the PKI.
+fn tls12Client(_ pki: TestPki) -> TlsClientConnection {
+    var options = pki.clientOptions()
+    options.maximumVersion = .Tls12
+    return TlsClientConnection(host: "localhost", options: options)
+}
+
+/// The bytes with the first run of 'old' after 'from' made 'new', of the
+/// same length.
+fn replacing(_ bytes: U8[>..], _ old: U8[:], _ new: U8[:], from: Int = 0) -> U8[>..] {
+    var changed = bytes
+    var at = from
+    while at + old.count <= bytes.count {
+        if bytes[at..<at + old.count] == old {
+            for i in 0..<new.count {
+                changed[at + i] = new[i]
+            }
+
+            return changed
+        }
+
+        at += 1
+    }
+
+    expect(false, "no \(old) in the bytes")
+    return changed
+}
+
+/// Some bytes, each of them the one before plus one.
+fn counting(_ count: Int) -> U8[>..] {
+    var bytes: U8[>..] = []
+    for i in 0..<count {
+        bytes.append(U8(i % 251))
+    }
+
+    return bytes
+}
+
+@test(arguments: [
+    (TlsCipherSuite.EcdheEcdsaAes128GcmSha256, "p256"),
+    (TlsCipherSuite.EcdheEcdsaAes256GcmSha384, "p384"),
+    (TlsCipherSuite.EcdheEcdsaChaCha20Poly1305Sha256, "ed25519"),
+    (TlsCipherSuite.EcdheRsaAes128GcmSha256, "rsa"),
+    (TlsCipherSuite.EcdheRsaAes256GcmSha384, "rsa"),
+    (TlsCipherSuite.EcdheRsaChaCha20Poly1305Sha256, "rsa"),
+])
+fn everySuiteOfTls12CarriesDataBothWays(_ suite: TlsCipherSuite, _ kind: String) throws {
+    let pki = TestPki(key: key(kind))
+    var options = pki.serverOptions()
+    options.cipherSuites = [suite]
+    var server = TlsServerConnection(options: options)
+    var client = TlsClientConnection(host: "localhost", options: clientOptions(pki, kind))
+    try exchange(&client, &server)
+    require(client.isHandshakeComplete && server.isHandshakeComplete)
+    expect(client.version == .Tls12 && server.version == .Tls12)
+    expect(client.cipherSuite == suite && server.cipherSuite == suite)
+    expect(client.peerCertificates == [pki.leaf] && server.serverName == "localhost")
+    let big = counting(40_000)
+    try client.write(big)
+    try server.receive(client.takeOutgoing())
+    assertEqual(server.takeReceived(), big)
+    try server.write(big[0..<100])
+    try server.write([])
+    try client.receive(server.takeOutgoing())
+    assertEqual(client.takeReceived(), big[0..<100].toArray())
+}
+
+@test(arguments: [TlsGroup.X25519, TlsGroup.P256, TlsGroup.P384])
+fn everyGroupOfTls12ExchangesKeys(_ group: TlsGroup) throws {
+    let pki = TestPki(key: key("p256"))
+    var options = pki.serverOptions()
+    options.groups = [group]
+    var server = TlsServerConnection(options: options)
+    var client = tls12Client(pki)
+    try exchange(&client, &server)
+    require(client.isHandshakeComplete && server.isHandshakeComplete)
+    try server.write([7, 8, 9])
+    try client.receive(server.takeOutgoing())
+    assertEqual(client.takeReceived(), [7, 8, 9])
+}
+
+@test(arguments: [
+    (TlsVersion.Tls12, TlsVersion.Tls13, TlsVersion.Tls12, TlsVersion.Tls13, "TLS 1.3"),
+    (TlsVersion.Tls12, TlsVersion.Tls12, TlsVersion.Tls12, TlsVersion.Tls13, "TLS 1.2"),
+    (TlsVersion.Tls12, TlsVersion.Tls13, TlsVersion.Tls12, TlsVersion.Tls12, "TLS 1.2"),
+    (TlsVersion.Tls13, TlsVersion.Tls13, TlsVersion.Tls12, TlsVersion.Tls12, "protocol_version"),
+    (TlsVersion.Tls12, TlsVersion.Tls12, TlsVersion.Tls13, TlsVersion.Tls13, "protocol_version"),
+])
+fn theHighestVersionBothSpeakIsSpoken(_ clientLeast: TlsVersion, _ clientMost: TlsVersion, _ serverLeast: TlsVersion, _ serverMost: TlsVersion, _ spoken: String) {
+    let pki = TestPki(key: key("p256"))
+    var options = pki.serverOptions()
+    options.minimumVersion = serverLeast
+    options.maximumVersion = serverMost
+    var server = TlsServerConnection(options: options)
+    var asking = pki.clientOptions()
+    asking.minimumVersion = clientLeast
+    asking.maximumVersion = clientMost
+    var client = TlsClientConnection(host: "localhost", options: asking)
+    do {
+        try exchange(&client, &server)
+        expect(client.isHandshakeComplete && "\(client.version!)" == spoken && server.version == client.version)
+    } catch {
+        expect(spoken == "protocol_version" && error.alert == .protocolVersion, error.description())
+    }
+}
+
+@test
+fn aServerOfSuitesOfTls13AloneSpeaksTls13AloneAndAClientOfTls12IsRefused() {
+    let pki = TestPki(key: key("p256"))
+    var options = pki.serverOptions()
+    options.cipherSuites = [.Aes128GcmSha256]
+    var server = TlsServerConnection(options: options)
+    var client = tls12Client(pki)
+    let error = expectThrows(TlsError.self) { try exchange(&client, &server) }
+    expect(error?.alert == .protocolVersion && error?.description() == "protocol_version: a client that does not speak TLS 1.3")
+}
+
+/// The ClientHello's supported_versions of TLS 1.3 and 1.2 made one of
+/// TLS 1.2 twice, of the same length: what an attacker in the middle does
+/// to make the two ends speak TLS 1.2, the hello otherwise the client's.
+fn downgraded(_ hello: U8[>..]) -> U8[>..] {
+    return replacing(hello, [0, 43, 0, 5, 4, 3, 4, 3, 3], [0, 43, 0, 5, 4, 3, 3, 3, 3])
+}
+
+@test
+fn aClientOfTls13RefusesAServerOfTls13DowngradedToTls12() throws {
+    let pki = TestPki(key: key("p256"))
+    var server = TlsServerConnection(options: pki.serverOptions())
+    var client = TlsClientConnection(host: "localhost", options: pki.clientOptions())
+    try server.receive(downgraded(client.takeOutgoing()))
+    expect(server.version == .Tls12)
+    let error = expectThrows(TlsError.self) { try client.receive(server.takeOutgoing()) }
+    expect(error?.alert == .illegalParameter, error?.description() ?? "nothing thrown")
+    assertEqual(client.takeOutgoing(), [21, 3, 3, 0, 2, 2, 47])
+}
+
+@test
+fn aDowngradeWhoseSentinelIsTakenOutFailsTheSignatureOfTheRandoms() throws {
+    let pki = TestPki(key: key("p256"))
+    var server = TlsServerConnection(options: pki.serverOptions())
+    var client = TlsClientConnection(host: "localhost", options: pki.clientOptions())
+    try server.receive(downgraded(client.takeOutgoing()))
+    // The ServerHello's random, from byte 11 of the record, ends in the
+    // sentinel: zeros in its place.
+    var flight = server.takeOutgoing()
+    for i in 35..<43 {
+        flight[i] = 0
+    }
+
+    let error = expectThrows(TlsError.self) { try client.receive(flight) }
+    expect(error?.alert == .decryptError, error?.description() ?? "nothing thrown")
+}
+
+@test(arguments: [(TlsVersion.Tls13, true), (TlsVersion.Tls12, false)])
+fn aServerThatSpeaksTls13SaysSoInTheRandomOfTls12(_ most: TlsVersion, _ said: Bool) throws {
+    let pki = TestPki(key: key("p256"))
+    var options = pki.serverOptions()
+    options.maximumVersion = most
+    var server = TlsServerConnection(options: options)
+    var client = tls12Client(pki)
+    try server.receive(client.takeOutgoing())
+    let flight = server.takeOutgoing()
+    expect(flight[5] == 2 && (flight[35..<43] == [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x01]) == said)
+    // A client of TLS 1.2 alone takes it, sentinel or not.
+    try client.receive(flight)
+    try exchange(&client, &server)
+    expect(client.isHandshakeComplete && server.isHandshakeComplete)
+}
+
+@test
+fn aClientWithoutTheExtendedMasterSecretIsRefused() throws {
+    let pki = TestPki(key: key("p256"))
+    var server = TlsServerConnection(options: pki.serverOptions())
+    var client = tls12Client(pki)
+    let hello = replacing(client.takeOutgoing(), [0, 23, 0, 0], [0x7A, 0x7A, 0, 0], from: 43)
+    let error = expectThrows(TlsError.self) { try server.receive(hello) }
+    expect(error?.alert == .handshakeFailure, error?.description() ?? "nothing thrown")
+}
+
+@test
+fn aServerWithoutTheExtendedMasterSecretIsRefused() throws {
+    let pki = TestPki(key: key("p256"))
+    var server = TlsServerConnection(options: pki.serverOptions())
+    var client = tls12Client(pki)
+    try server.receive(client.takeOutgoing())
+    let flight = replacing(server.takeOutgoing(), [0, 23, 0, 0], [0x7A, 0x7A, 0, 0], from: 43)
+    let error = expectThrows(TlsError.self) { try client.receive(flight) }
+    expect(error?.alert == .unsupportedExtension, error?.description() ?? "nothing thrown")
+    var other = tls12Client(pki)
+    var again = TlsServerConnection(options: pki.serverOptions())
+    try again.receive(other.takeOutgoing())
+    let refused = expectThrows(TlsError.self) { try other.receive(withoutExtendedMasterSecret(again.takeOutgoing())) }
+    expect(refused?.alert == .handshakeFailure, refused?.description() ?? "nothing thrown")
+}
+
+/// The server's flight with extended_master_secret taken out of its
+/// ServerHello, the lengths of the record, of the message and of its
+/// extensions made shorter for it: the ServerHello's extensions are from
+/// byte 47 of the record, its session id empty.
+fn withoutExtendedMasterSecret(_ flight: U8[>..]) -> U8[>..] {
+    var at = 49
+    while flight[at..<at + 4] != [0, 23, 0, 0] {
+        at += 4 + (Int(flight[at + 2]) << 8 | Int(flight[at + 3]))
+    }
+
+    var shorter = flight[0..<at].toArray()
+    shorter.append(contentsOf: flight[at + 4..<flight.count])
+    let record = (Int(shorter[3]) << 8 | Int(shorter[4])) - 4
+    shorter[3] = U8(record >> 8)
+    shorter[4] = U8(record & 0xFF)
+    let message = (Int(shorter[7]) << 8 | Int(shorter[8])) - 4
+    shorter[7] = U8(message >> 8)
+    shorter[8] = U8(message & 0xFF)
+    let extensions = (Int(shorter[47]) << 8 | Int(shorter[48])) - 4
+    shorter[47] = U8(extensions >> 8)
+    shorter[48] = U8(extensions & 0xFF)
+    return shorter
+}
+
+@test
+fn aServerWhoseKeySignsNoSuiteOfferedIsRefused() {
+    let pki = TestPki(key: key("rsa"))
+    var server = TlsServerConnection(options: pki.serverOptions())
+    var asking = clientOptions(pki, "rsa")
+    asking.maximumVersion = .Tls12
+    asking.cipherSuites = [.EcdheEcdsaAes128GcmSha256]
+    var client = TlsClientConnection(host: "localhost", options: asking)
+    let error = expectThrows(TlsError.self) { try exchange(&client, &server) }
+    expect(error?.alert == .handshakeFailure)
+}
+
+@test
+fn aServerWhoseCurveIsNoneOfTheClientsGroupsIsRefused() throws {
+    let pki = TestPki(key: key("p384"))
+    var server = TlsServerConnection(options: pki.serverOptions())
+    var asking = pki.clientOptions()
+    asking.maximumVersion = .Tls12
+    asking.groups = [.X25519, .P256]
+    var client = TlsClientConnection(host: "localhost", options: asking)
+    let error = expectThrows(TlsError.self) { try exchange(&client, &server) }
+    expect(error?.alert == .handshakeFailure)
+    asking.groups = [.X25519, .P384]
+    var other = TlsClientConnection(host: "localhost", options: asking)
+    var again = TlsServerConnection(options: pki.serverOptions())
+    try exchange(&other, &again)
+    expect(other.isHandshakeComplete)
+}
+
+@test
+fn aSecondChangeCipherSpecIsRefused() throws {
+    let pki = TestPki(key: key("p256"))
+    var server = TlsServerConnection(options: pki.serverOptions())
+    var client = tls12Client(pki)
+    try server.receive(client.takeOutgoing())
+    try client.receive(server.takeOutgoing())
+    let flight = client.takeOutgoing()
+    let at = 5 + (Int(flight[3]) << 8 | Int(flight[4]))
+    expect(flight[at..<at + 6] == [20, 3, 3, 0, 1, 1])
+    var twice = flight[0..<at + 6].toArray()
+    twice.append(contentsOf: flight[at..<flight.count])
+    let error = expectThrows(TlsError.self) { try server.receive(twice) }
+    expect(error?.alert == .unexpectedMessage, error?.description() ?? "nothing thrown")
+}
+
+@test
+fn aRecordChangedOnTheWayIsRefused() throws {
+    let pki = TestPki(key: key("p256"))
+    var server = TlsServerConnection(options: pki.serverOptions())
+    var client = tls12Client(pki)
+    try exchange(&client, &server)
+    try client.write([1, 2, 3])
+    var record = client.takeOutgoing()
+    record[record.count - 1] = record[record.count - 1] ^ 1
+    let error = expectThrows(TlsError.self) { try server.receive(record) }
+    expect(error?.alert == .badRecordMac)
+    let heard = expectThrows(TlsError.self) { try client.receive(server.takeOutgoing()) }
+    expect(heard?.alert == .badRecordMac)
+}
+
+@test
+fn eachEndClosesAndTheOtherHearsIt() throws {
+    let pki = TestPki(key: key("p256"))
+    var options = pki.serverOptions()
+    options.applicationProtocols = ["h2", "http/1.1"]
+    var server = TlsServerConnection(options: options)
+    var asking = pki.clientOptions()
+    asking.maximumVersion = .Tls12
+    asking.applicationProtocols = ["http/1.1"]
+    var client = TlsClientConnection(host: "localhost", options: asking)
+    try exchange(&client, &server)
+    expect(client.applicationProtocol == "http/1.1" && server.applicationProtocol == "http/1.1")
+    client.close()
+    try server.receive(client.takeOutgoing())
+    expect(server.isPeerClosed && client.isClosedForWriting)
+    server.close()
+    try client.receive(server.takeOutgoing())
+    expect(client.isPeerClosed)
+}
+
+/// A client of TLS 1.2 alone of the PKI's that sends the certificate of
+/// the key.
+fn identified(_ pki: TestPki, _ key: PrivateKey) -> TlsClientOptions {
+    var options = pki.clientOptions()
+    options.maximumVersion = .Tls12
+    options.certificateChain = [pki.clientCertificate("alice", key: key)]
+    options.privateKey = key
+    return options
+}
+
+@test(arguments: ["p256", "p384", "ed25519"])
+fn aServerOfTls12VerifiesTheClientsCertificate(_ kind: String) throws {
+    let pki = TestPki(key: key("p256"))
+    let options = identified(pki, key(kind))
+    var server = TlsServerConnection(options: pki.verifyingServerOptions())
+    var client = TlsClientConnection(host: "localhost", options: options)
+    try exchange(&client, &server)
+    require(client.isHandshakeComplete && server.isHandshakeComplete)
+    expect(server.version == .Tls12 && server.peerCertificates == options.certificateChain)
+    try client.write([5])
+    try server.receive(client.takeOutgoing())
+    assertEqual(server.takeReceived(), [5])
+}
+
+@test
+fn aServerOfTls12DemandingACertificateRefusesAClientOfNone() throws {
+    let pki = TestPki(key: key("p256"))
+    var server = TlsServerConnection(options: pki.verifyingServerOptions())
+    var client = tls12Client(pki)
+    let error = expectThrows(TlsError.self) { try exchange(&client, &server) }
+    expect(error?.alert == .handshakeFailure && !server.isHandshakeComplete)
+    var asking = TlsServerConnection(options: pki.verifyingServerOptions(demanding: false))
+    var other = tls12Client(pki)
+    try exchange(&other, &asking)
+    expect(asking.isHandshakeComplete && asking.peerCertificates.isEmpty)
+}
+
+@test
+fn aClientsCertificateVerifyByAnotherKeyIsRefused() {
+    let pki = TestPki(key: key("p256"))
+    var options = identified(pki, key("p256"))
+    options.privateKey = key("p256")
+    var server = TlsServerConnection(options: pki.verifyingServerOptions())
+    var client = TlsClientConnection(host: "localhost", options: options)
+    let error = expectThrows(TlsError.self) { try exchange(&client, &server) }
+    expect(error?.alert == .decryptError, error?.description() ?? "nothing thrown")
+}
+
+@test(arguments: [(TlsVersion.Tls12, 0x0303, "TLS 1.2"), (TlsVersion.Tls13, 0x0304, "TLS 1.3")])
+fn eachVersionHasItsNumberAndName(_ version: TlsVersion, _ code: Int, _ name: String) {
+    expect(version.code == code && TlsVersion.of(code: code) == version && "\(version)" == name)
+    expect(TlsVersion.of(code: code - 2) == none && (version == .Tls12) == (version < .Tls13))
+}
+
+@test
+fn theKeyScheduleOfTls12IsTheRfcs() {
+    // The PRF's output for the secret, label and seed below, as OpenSSL's
+    // TLS1-PRF gives it.
+    let secret = SymmetricKey(hex("9bbe436ba940f017b17652849a71db35"))
+    let seed = hex("a0ba9f936cda311827a6f796ffd5198c")
+    assertEqual(TlsKeySchedule.prf(.EcdheRsaAes128GcmSha256, secret, "test label", seed: seed, byteCount: 100), hex("e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff70187347b66"))
+    assertEqual(TlsKeySchedule.prf(.EcdheEcdsaAes256GcmSha384, secret, "test label", seed: seed, byteCount: 100), hex("dd88775cd827187b67a3f7652b5c13f715791cc46e0274a6d3fb16651103defc544cd8afb68369a219bb918b8b21ddb1764af0a70339e6dec085e574f655851ba692513203536bdfc3675e53768210f0a2389dd324311a440c7c30ef44b391d914c3b0c7"))
+}
+
+/// Accepts one connection, reads all the client sends till it closes, and
+/// sends it back before closing; the suite and version spoken.
+fn echoOnce(_ listener: TcpListener, _ options: TlsServerOptions) async throws -> String {
+    let tcp = try await listener.accept()
+    let tls = try await TlsStream.accept(tcp, options: options)
+    var bytes: U8[>..] = []
+    while true {
+        let got = try await tls.read(upTo: 65536)
+        if got.isEmpty {
+            break
+        }
+
+        bytes.append(contentsOf: got)
+    }
+
+    try await tls.write(bytes)
+    try await tls.close()
+    tcp.close()
+    return "\(tls.version) \(tls.cipherSuite)"
+}
+
+@test(arguments: [
+    (TlsCipherSuite.EcdheEcdsaAes128GcmSha256, "p256"),
+    (TlsCipherSuite.EcdheEcdsaAes256GcmSha384, "p256"),
+    (TlsCipherSuite.EcdheEcdsaChaCha20Poly1305Sha256, "p256"),
+    (TlsCipherSuite.EcdheRsaAes128GcmSha256, "rsa"),
+    (TlsCipherSuite.EcdheRsaAes256GcmSha384, "rsa"),
+    (TlsCipherSuite.EcdheRsaChaCha20Poly1305Sha256, "rsa"),
+])
+fn streamsOfTls12OverTcpEchoInEachSuite(_ suite: TlsCipherSuite, _ kind: String) async throws {
+    let pki = TestPki(key: key(kind))
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    var options = pki.serverOptions()
+    options.cipherSuites = [suite]
+    let serving = options
+    let server = Task.spawn {
+        do {
+            return try await echoOnce(listener, serving)
+        } catch {
+            return error.description()
+        }
+    }
+
+    let tcp = try await TcpStream.connect(host: "127.0.0.1", port: listener.port)
+    var asking = clientOptions(pki, kind)
+    asking.maximumVersion = .Tls12
+    let tls = try await TlsStream.connect(tcp, host: "localhost", options: asking)
+    expect(tls.version == .Tls12 && tls.cipherSuite == suite)
+    let bytes = counting(50_000)
+    try await tls.write(bytes)
+    try await tls.close()
+    var reply: U8[>..] = []
+    while true {
+        let got = try await tls.read(upTo: 65536)
+        if got.isEmpty {
+            break
+        }
+
+        reply.append(contentsOf: got)
+    }
+
+    assertEqual(reply, bytes)
+    let heard = await server.value
+    expect(heard == "TLS 1.2 \(suite)", heard)
+    tcp.close()
+}

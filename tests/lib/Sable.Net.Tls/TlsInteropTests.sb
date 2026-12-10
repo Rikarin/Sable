@@ -239,9 +239,10 @@ fn opensslsClientTalksToTheServer(_ group: String, _ suite: String, _ kind: Stri
 }
 
 /// `s_server` of the PKI's files, answering so many connections, started in
-/// the directory; and the port it took.
-fn sServer(_ directory: TempDirectory, _ count: Int, _ more: String[>..] = []) async throws -> (Child, ChildLinesIterator, Int)? {
-    var arguments: String[>..] = ["s_server", "-accept", "0", "-naccept", "\(count)", "-cert", "cert.pem", "-key", "key.pem", "-rev", "-tls1_3"]
+/// the directory, of TLS 1.3 alone unless the version's option says another;
+/// and the port it took.
+fn sServer(_ directory: TempDirectory, _ count: Int, _ more: String[>..] = [], version: String = "-tls1_3") async throws -> (Child, ChildLinesIterator, Int)? {
+    var arguments: String[>..] = ["s_server", "-accept", "0", "-naccept", "\(count)", "-cert", "cert.pem", "-key", "key.pem", "-rev", version]
     arguments.append(contentsOf: more)
     // -rev: an echo of each line reversed, and no reading of stdin, whose end would close the connection.
     let child = try Command("openssl")
@@ -500,6 +501,61 @@ fn theServerAsksOpensslsClientForAnotherShare(_ offered: String, _ taken: String
     }
 
     expect(said, output)
+    expect(await server.value == "full ")
+    try? directory.remove()
+}
+
+/// A client of TLS 1.2 and 1.3, which a server of TLS 1.2 alone answers in
+/// TLS 1.2: its suite and its group as `-cipher` and `-groups` say.
+@test(arguments: [
+    ("p256", "ECDHE-ECDSA-AES128-GCM-SHA256", "X25519", TlsCipherSuite.EcdheEcdsaAes128GcmSha256),
+    ("p256", "ECDHE-ECDSA-CHACHA20-POLY1305", "P-384", TlsCipherSuite.EcdheEcdsaChaCha20Poly1305Sha256),
+    ("rsa", "ECDHE-RSA-AES256-GCM-SHA384", "P-256", TlsCipherSuite.EcdheRsaAes256GcmSha384),
+])
+fn theClientTalksTls12ToOpensslsServer(_ kind: String, _ cipher: String, _ group: String, _ suite: TlsCipherSuite) async throws {
+    try skip(if: !(await hasOpenssl()), "no OpenSSL openssl program (LibreSSL lacks options these use)")
+    let pki = TestPki(key: kind == "p256" ? EcdsaPrivateKey<P256>.generate().anyKey : .Rsa(.generate(bits: 2048)))
+    let directory = try written(pki)
+    guard let (child, start, port) = try await sServer(directory, 1, ["-cipher", cipher, "-groups", group, "-alpn", "h2"], version: "-tls1_2") else {
+        expect(false, "s_server said no port")
+        return
+    }
+
+    var lines = start
+    var options = pki.clientOptions()
+    options.applicationProtocols = ["h2"]
+    let tcp = try await TcpStream.connect(host: "127.0.0.1", port: port)
+    let tls = try await TlsStream.connect(tcp, host: "localhost", options: options)
+    expect(tls.version == .Tls12 && tls.cipherSuite == suite && tls.applicationProtocol == "h2")
+    expect((try await reversed(tls)).contains("olleh"))
+    try await tls.close()
+    tcp.close()
+    await drain(&lines)
+    expect(await ended(child) != none)
+    try? directory.remove()
+}
+
+@test(arguments: [
+    ("X25519:P-256", "ECDHE-ECDSA-AES256-GCM-SHA384", "p256"),
+    ("P-384", "ECDHE-ECDSA-AES128-GCM-SHA256", "ed25519"),
+    ("P-256", "ECDHE-RSA-CHACHA20-POLY1305", "rsa"),
+])
+fn opensslsClientTalksTls12ToTheServer(_ group: String, _ cipher: String, _ kind: String) async throws {
+    try skip(if: !(await hasOpenssl()), "no OpenSSL openssl program (LibreSSL lacks options these use)")
+    let key = match kind {
+        case "p256"    => EcdsaPrivateKey<P256>.generate().anyKey
+        case "ed25519" => .Ed25519(.generate())
+        default        => .Rsa(.generate(bits: 2048))
+    }
+
+    let pki = TestPki(key: key)
+    let directory = try written(pki)
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let serving = pki.serverOptions()
+    let server = Task.spawn { await pongEach(listener, serving, 1) }
+    let (output, well) = try await sClient(directory, listener.port, ["-tls1_2", "-cipher", cipher, "-groups", group])
+    expect(well && output.contains("pong"), output)
+    expect(output.contains("New, TLSv1.2, Cipher is \(cipher)") && output.contains("Extended master secret: yes"), output)
     expect(await server.value == "full ")
     try? directory.remove()
 }

@@ -5,7 +5,11 @@ import Sable.Crypto
 /// One direction's record protection (RFC 8446 §5.2–5.3): records sealed
 /// with the suite's AEAD under the key and IV of a traffic secret, each
 /// with its own nonce, the IV and the record's sequence number together.
-/// The content's type is sealed with it, and so are any padding zeros.
+/// The content's type is sealed with it, and so are any padding zeros. A
+/// suite of TLS 1.2 seals as RFC 5246 §6.2.3.3 says instead: the type in
+/// the record's header, the sequence number, the type, the version and the
+/// length its associated data, and AES-GCM's nonce partly sent in the
+/// record (RFC 5288); it has its key and IV of the key block.
 ///
 /// ```sable
 /// let secret = SymmetricKey(U8[>..](repeating: 9, count: 32))
@@ -38,23 +42,38 @@ public struct TlsRecordCipher: Sendable {
     var tag: U8[16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     var header: U8[5] = [23, 3, 3, 0, 0]
 
-    /// The cipher of a traffic secret: its key and IV derived as §7.3 says.
+    /// TLS 1.2's associated data of the record being sealed or opened.
+    var associatedData: U8[13] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 0, 0]
+
+    /// The cipher of a traffic secret of a suite of TLS 1.3: its key and IV
+    /// derived as §7.3 says.
     public init(_ suite: TlsCipherSuite, trafficSecret: SymmetricKey) {
-        self.suite = suite
         let key = TlsKeySchedule.expandLabel(suite, trafficSecret, "key", context: [], byteCount: suite.keyByteCount)
         // Written where it is kept, no key made of it.
         var iv: U8[12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         TlsKeySchedule.expandLabel(suite, trafficSecret, "iv", into: &iv)
-        self.iv = iv
-        self.aead = match suite {
-            case .ChaCha20Poly1305Sha256 => .ChaCha(try! ChaCha20Poly1305(key: key))
-            default                      => .Gcm(try! AesGcm(key: key))
+        self.init(suite, key: key, iv: iv)
+    }
+
+    /// The cipher of a key and an IV: of TLS 1.2's key block, where the IV
+    /// of AES-GCM is its four bytes of salt, the rest of it zeros.
+    init(_ suite: TlsCipherSuite, key: SymmetricKey, iv salt: U8[:]) {
+        self.suite = suite
+        var iv: U8[12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        for i in 0..<salt.count {
+            iv[i] = salt[i]
         }
 
+        self.iv = iv
+        self.aead = suite.isChaCha ? .ChaCha(try! ChaCha20Poly1305(key: key)) : .Gcm(try! AesGcm(key: key))
         for i in 0..<12 {
-            nonce[i] = self.iv[i]
+            nonce[i] = iv[i]
         }
     }
+
+    /// How many bytes of the nonce a record of TLS 1.2 carries before its
+    /// sealed content: AES-GCM's eight (RFC 5288 §3), none of ChaCha20's.
+    var explicitNonceByteCount: Int => suite.version == .Tls12 && !suite.isChaCha ? 8 : 0
 
     /// A whole record of the content, header and all, with so many zeros of
     /// padding sealed after it.
@@ -69,6 +88,11 @@ public struct TlsRecordCipher: Sendable {
     mutating fn seal(_ content: U8[:], type: TlsContentType, padding: Int = 0, appendingTo records: inout U8[>..]) throws(TlsError) {
         if content.count > TlsRecordCipher.maximumContentByteCount || padding < 0 || content.count + 1 + padding > TlsRecordCipher.maximumContentByteCount + 1 {
             throw .Failed(.internalError, reason: "a record of \(content.count) bytes and \(padding) of padding is too long")
+        }
+
+        if suite.version == .Tls12 {
+            try sealTls12(content, type: type, appendingTo: &records)
+            return
         }
 
         let length = content.count + 1 + padding + 16
@@ -97,9 +121,61 @@ public struct TlsRecordCipher: Sendable {
         records.append(contentsOf: tag)
     }
 
+    /// A record of TLS 1.2 sealed at the end of 'records' (RFC 5246
+    /// §6.2.3.3): AES-GCM's explicit nonce the sequence number.
+    mutating fn sealTls12(_ content: U8[:], type: TlsContentType, appendingTo records: inout U8[>..]) throws(TlsError) {
+        let explicit = explicitNonceByteCount
+        let length = explicit + content.count + 16
+        header[0] = U8(type.code)
+        header[3] = U8(length >> 8)
+        header[4] = U8(length & 0xFF)
+        setAssociatedData(type.code, content.count)
+        nextNonce()
+        let start = records.count
+        let end = start + 5 + length
+        if records.capacity < end {
+            records.reserveCapacity(end > 2 * records.capacity ? end : 2 * records.capacity)
+        }
+
+        records.append(contentsOf: header)
+        for i in 12 - explicit..<12 {
+            records.append(nonce[i])
+        }
+
+        records.append(contentsOf: content)
+        do {
+            try aead.seal(inPlace: &records[start + 5 + explicit..<end - 16], nonce: nonce, associatedData: associatedData, tag: &tag)
+        } catch {
+            records.removeLast(records.count - start)
+            throw error
+        }
+
+        records.append(contentsOf: tag)
+    }
+
+    /// TLS 1.2's associated data of the next record of the type and the
+    /// content's length: seq_num, type, version, length.
+    mutating fn setAssociatedData(_ type: Int, _ length: Int) {
+        var number = sequenceNumber
+        var i = 7
+        while i >= 0 {
+            associatedData[i] = U8(number & 0xFF)
+            number = number >> 8
+            i -= 1
+        }
+
+        associatedData[8] = U8(type)
+        associatedData[11] = U8(length >> 8)
+        associatedData[12] = U8(length & 0xFF)
+    }
+
     /// The type and content of a whole record, header and all; bad_record_mac
     /// if it is not one sealed under this key, in this place.
     public mutating fn open(_ record: U8[:]) throws(TlsError) -> (TlsContentType, U8[>..]) {
+        if suite.version == .Tls12 {
+            return try openTls12(record)
+        }
+
         if record.count < 5 + 17 {
             throw .Failed(.decodeError, reason: "a protected record of \(record.count) bytes")
         }
@@ -140,6 +216,39 @@ public struct TlsRecordCipher: Sendable {
         }
 
         content.removeLast(content.count - end + 1)
+        return (type, content)
+    }
+
+    /// A record of TLS 1.2 opened: its type the header's.
+    mutating fn openTls12(_ record: U8[:]) throws(TlsError) -> (TlsContentType, U8[>..]) {
+        let explicit = explicitNonceByteCount
+        if record.count < 5 + explicit + 16 {
+            throw .Failed(.badRecordMac, reason: "a protected record of \(record.count) bytes")
+        }
+
+        let length = record.count - 5 - explicit - 16
+        if length > TlsRecordCipher.maximumContentByteCount {
+            throw .Failed(.recordOverflow, reason: "a protected record of \(length) bytes")
+        }
+
+        guard let type = TlsContentType.of(code: Int(record[0])) else {
+            throw .Failed(.unexpectedMessage, reason: "a record of type \(record[0])")
+        }
+
+        setAssociatedData(type.code, length)
+        nextNonce()
+        for i in 0..<explicit {
+            nonce[4 + i] = record[5 + i]
+        }
+
+        var content = U8[>..](repeating: 0, count: length)
+        do {
+            try aead.open(record[5 + explicit..<record.count - 16], into: &content, nonce: nonce, tag: record[record.count - 16..<record.count], associatedData: associatedData)
+        } catch {
+            secureZero(&content)
+            throw .Failed(.badRecordMac, reason: "a record that does not open")
+        }
+
         return (type, content)
     }
 

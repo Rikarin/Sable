@@ -1,0 +1,227 @@
+module Sable.Math.Tensors
+
+/// The singular value decomposition of an m x n matrix, NumPy's
+/// `linalg.svd(full_matrices=False)`: A = U Σ Vᵀ, U of m x k and V of n x k
+/// with orthonormal columns, Σ the k singular values on a diagonal, from the
+/// greatest down, k the smaller of m and n. By one-sided Jacobi rotations
+/// (Hestenes), which give even the least singular values to nearly the
+/// float's precision. A singular vector's sign is the algorithm's, which need
+/// not be LAPACK's: U's column and V's change sign together.
+///
+/// ```sable
+/// let a = Tensor<F64>(shape: [2, 2], elements: [3, 0, 0, -4])
+/// let svd = SingularValueDecomposition.factor(a)
+/// assert(svd.singularValues == [4, 3])
+/// let s = Tensor<F64>(shape: [2, 2], elements: [4, 0, 0, 3])
+/// let back = Tensor.matmul(Tensor.matmul(svd.u, s), svd.vt).toArray()
+/// assert((back[3] + 4).abs() < 1e-14 && back[1].abs() < 1e-14)
+/// ```
+public struct SingularValueDecomposition<T: BinaryFloatingPoint> {
+    /// U: m x k, its columns the left singular vectors.
+    public let u: Tensor<T>
+
+    /// The singular values, from the greatest down: none negative.
+    public let singularValues: T[>..]
+
+    /// Vᵀ: k x n, its rows the right singular vectors (NumPy's `Vh`).
+    public let vt: Tensor<T>
+
+    /// The decomposition of a matrix: traps unless the tensor is one.
+    public static fn factor(_ matrix: Tensor<T>) -> SingularValueDecomposition<T> {
+        let (m, n, elements) = matrixElements(matrix, square: false, "the singular value decomposition")
+        if m >= n {
+            let (u, s, v) = jacobiDecomposition(elements, m, n, transposed: false)
+            return SingularValueDecomposition(u: Tensor(shape: [m, n], elements: u), singularValues: s, vt: Tensor(shape: [n, n], elements: transpose(v, n, n)))
+        }
+
+        // Aᵀ = U' Σ V'ᵀ, so A = V' Σ U'ᵀ.
+        let (u, s, v) = jacobiDecomposition(elements, n, m, transposed: true)
+        return SingularValueDecomposition(u: Tensor(shape: [m, m], elements: v), singularValues: s, vt: Tensor(shape: [m, n], elements: transpose(u, n, m)))
+    }
+
+    /// How many singular values are greater than the tolerance: by default
+    /// NumPy's `matrix_rank`, the greatest times the larger dimension times the
+    /// float's epsilon.
+    ///
+    /// ```sable
+    /// let a = Tensor<F64>(shape: [2, 2], elements: [1, 2, 2, 4])
+    /// assert(SingularValueDecomposition.factor(a).rank() == 1)
+    /// ```
+    public fn rank(tolerance: T? = none) -> Int {
+        if singularValues.isEmpty {
+            return 0
+        }
+
+        let size = u.shape[0] > vt.shape[1] ? u.shape[0] : vt.shape[1]
+        let limit = tolerance ?? singularValues[0] * T.rounding(wideValue: F64(size)) * T.epsilon
+        var count = 0
+        for s in singularValues {
+            if s > limit {
+                count += 1
+            }
+        }
+
+        return count
+    }
+}
+
+/// The m x n matrix (m at least n; its transpose's elements if 'transposed')
+/// orthogonalised a pair of columns at a time until every pair is at right
+/// angles to the float's precision: U (m x n, row-major), the singular
+/// values, and V (n x n, row-major), the columns in the order of the values.
+fn jacobiDecomposition<T: BinaryFloatingPoint>(_ elements: T[:], _ m: Int, _ n: Int, transposed: Bool) -> (T[>..], T[>..], T[>..]) {
+    // The columns, each contiguous: column j from j * m.
+    var columns = T[>..](repeating: T.zero, count: m * n)
+    for i in 0..<m {
+        for j in 0..<n {
+            columns[j * m + i] = transposed ? elements[j * m + i] : elements[i * n + j]
+        }
+    }
+
+    var v = T[>..](repeating: T.zero, count: n * n)
+    for j in 0..<n {
+        v[j * n + j] = T.one
+    }
+
+    let two = constant(2.0) as T
+    var sweep = 0
+    while sweep < 80 {
+        var rotated = false
+        for p in 0..<n {
+            for q in (p + 1)..<n {
+                var alpha = T.zero
+                var beta = T.zero
+                var gamma = T.zero
+                for i in 0..<m {
+                    let x = columns[p * m + i]
+                    let y = columns[q * m + i]
+                    alpha = alpha + x * x
+                    beta = beta + y * y
+                    gamma = gamma + x * y
+                }
+
+                if gamma == T.zero || gamma.abs() <= T.epsilon * alpha.squareRoot() * beta.squareRoot() {
+                    continue
+                }
+
+                rotated = true
+                let zeta = (beta - alpha) / (two * gamma)
+                let t = (zeta >= T.zero ? T.one : -T.one) / (zeta.abs() + hypotenuse(T.one, zeta))
+                let c = T.one / hypotenuse(T.one, t)
+                let s = c * t
+                for i in 0..<m {
+                    let x = columns[p * m + i]
+                    let y = columns[q * m + i]
+                    columns[p * m + i] = c * x - s * y
+                    columns[q * m + i] = s * x + c * y
+                }
+
+                for i in 0..<n {
+                    let x = v[i * n + p]
+                    let y = v[i * n + q]
+                    v[i * n + p] = c * x - s * y
+                    v[i * n + q] = s * x + c * y
+                }
+            }
+        }
+
+        if !rotated {
+            break
+        }
+
+        sweep += 1
+    }
+
+    var norms = T[>..](repeating: T.zero, count: n)
+    for j in 0..<n {
+        var sum = T.zero
+        for i in 0..<m {
+            sum = hypotenuse(sum, columns[j * m + i])
+        }
+
+        norms[j] = sum
+    }
+
+    // From the greatest down, ties in the columns' order.
+    var order = Int[>..](repeating: 0, count: n)
+    for j in 0..<n {
+        order[j] = j
+    }
+
+    order.sort(by: { norms[$0] > norms[$1] })
+    var u = T[>..](repeating: T.zero, count: m * n)
+    var values = T[>..](repeating: T.zero, count: n)
+    var vectors = T[>..](repeating: T.zero, count: n * n)
+    var missing: Int[>..] = []
+    for k in 0..<n {
+        let j = order[k]
+        values[k] = norms[j]
+        for i in 0..<n {
+            vectors[i * n + k] = v[i * n + j]
+        }
+
+        if norms[j] == T.zero {
+            missing.append(k)
+            continue
+        }
+
+        for i in 0..<m {
+            u[i * n + k] = columns[j * m + i] / norms[j]
+        }
+    }
+
+    // A zero singular value's left vector is any unit vector at right angles
+    // to the others: a unit vector of the standard basis made so.
+    var candidate = 0
+    for k in missing {
+        while candidate < m {
+            var w = T[>..](repeating: T.zero, count: m)
+            w[candidate] = T.one
+            candidate += 1
+            for _ in 0..<2 {
+                for other in 0..<n {
+                    if other == k || (missing.contains(other) && other > k) {
+                        continue
+                    }
+
+                    var dot = T.zero
+                    for i in 0..<m {
+                        dot = dot + u[i * n + other] * w[i]
+                    }
+
+                    for i in 0..<m {
+                        w[i] = w[i] - dot * u[i * n + other]
+                    }
+                }
+            }
+
+            var length = T.zero
+            for i in 0..<m {
+                length = hypotenuse(length, w[i])
+            }
+
+            if length > constant(0.5) {
+                for i in 0..<m {
+                    u[i * n + k] = w[i] / length
+                }
+
+                break
+            }
+        }
+    }
+
+    return (u, values, vectors)
+}
+
+/// The transpose of a rows x columns row-major matrix.
+fn transpose<T>(_ elements: T[:], _ rows: Int, _ columns: Int) -> T[>..] {
+    var result: T[>..] = []
+    result.reserveCapacity(rows * columns)
+    for j in 0..<columns {
+        for i in 0..<rows {
+            result.append(elements[i * columns + j])
+        }
+    }
+
+    return result
+}

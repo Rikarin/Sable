@@ -1295,7 +1295,10 @@ Sable.Math.Tensors  Tensor<T> (n-dimensional, row- or column-major), TensorView
                     broadcasting and basic indexing, reductions along an axis,
                     matmul, softmax, reshape, transpose, permute, squeeze,
                     concatenate, stack, split, gather; DLPack in and out;
-                    Array2D, Array3D (below)
+                    exp, log, tanh, sigmoid, abs, squareRoot by name;
+                    dense linear algebra (LU, Cholesky, QR, SVD, symmetric
+                    eigendecomposition, eigenvalues, determinant, inverse,
+                    solve, least squares); Array2D, Array3D (below)
 Sable.Math.Geometry Vector2, Vector3, Vector4, Matrix3x2, Matrix3x3, Matrix4x4,
                     Quaternion, Plane and Transform of F32s, Int2 to Int4,
                     Vector3D (F64); Ray, BoundingBox, BoundingSphere,
@@ -2984,6 +2987,22 @@ A `Tensor` owns its elements and is a value, copied on write.
   this machine nor CI's image; CI's NumPy job logs NumPy's matmul of the same
   matrices, which is the OpenBLAS its wheel brings. Other number types
   multiply element by element.
+- **Linear algebra** of a matrix of F32s or F64s (generic over
+  `BinaryFloatingPoint`), NumPy's linalg on rank 2: `LUFactorization` (partial
+  pivoting, getrf's), `CholeskyFactorization` (none unless positive definite),
+  `QRFactorization` (Householder, geqrf's reflections, so R's signs are
+  LAPACK's; Q reduced; a least-squares `solve`), `SingularValueDecomposition`
+  (one-sided Jacobi, reduced, with `rank`) and `SymmetricEigendecomposition`
+  (cyclic Jacobi, values from the least up), each made by a static `factor`
+  as Sable.Math.Sparse's are; on the tensor, `determinant()`, `inverse()` and
+  `Tensor.solve` by LU, and `eigenvalues()` of any square matrix (balanced,
+  reduced to Hessenberg form, then Francis' double-shift QR, EISPACK's as
+  Numerical Recipes gives them) as `Complex`es ordered by their parts.
+  `tools/conformance/tensors/numpy_linalg_cases.py` writes
+  `tests/lib/Sable.Math.Tensors/NumpyLinearAlgebraTests.sb` from NumPy's
+  results to ten digits, which F64 results must be within 1e-9 of and F32
+  within 1e-4, scaled by the greatest. They are loops over the elements, not
+  blocked: for the sizes a program solves on the side, not LAPACK's.
 - **Elementwise work** goes a run at a time (`Runs`): the dimensions every
   operand lets it merged, so that two contiguous tensors, or one and a
   number, are one run, and a broadcast operand repeats within a run by a step

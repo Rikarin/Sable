@@ -1,0 +1,199 @@
+module Sable.Math.Tensors
+
+/// The QR factorization of an m x n matrix by Householder reflections,
+/// LAPACK's geqrf and NumPy's `linalg.qr` (its 'reduced' mode): A = Q R, Q of
+/// m x k with orthonormal columns and R of k x n upper triangular, k the
+/// smaller of m and n. Each reflection is LAPACK's, so R's diagonal has the
+/// signs NumPy's has.
+///
+/// ```sable
+/// let a = Tensor<F64>(shape: [2, 2], elements: [3, 1, 4, 2])
+/// let qr = QRFactorization.factor(a)
+/// let r = qr.r.toArray()
+/// assert((r[0] + 5).abs() < 1e-14 && r[2] == 0)
+/// let back = Tensor.matmul(qr.q, qr.r).toArray()
+/// assert((back[2] - 4).abs() < 1e-14)
+/// ```
+public struct QRFactorization<T: BinaryFloatingPoint> {
+    /// The rows of the matrix.
+    public let rows: Int
+
+    /// The columns of the matrix.
+    public let columns: Int
+
+    // R above the diagonal and the reflections' vectors below it (their
+    // first element 1, not kept), row-major; and the reflections' scales.
+    let factors: T[>..]
+    let scales: T[>..]
+
+    /// The factorization of a matrix: traps unless the tensor is one.
+    public static fn factor(_ matrix: Tensor<T>) -> QRFactorization<T> {
+        let (m, n, elements) = matrixElements(matrix, square: false, "the QR factorization")
+        var a = elements
+        let k = m < n ? m : n
+        var scales = T[>..](repeating: T.zero, count: k)
+        for j in 0..<k {
+            // The reflection that takes the column from the diagonal down to
+            // a multiple of the first unit vector: LAPACK's larfg.
+            let alpha = a[j * n + j]
+            var below = T.zero
+            for i in (j + 1)..<m {
+                below = hypotenuse(below, a[i * n + j])
+            }
+
+            if below == T.zero {
+                continue
+            }
+
+            let length = hypotenuse(alpha, below)
+            let beta = alpha >= T.zero ? -length : length
+            let tau = (beta - alpha) / beta
+            let scale = T.one / (alpha - beta)
+            for i in (j + 1)..<m {
+                a[i * n + j] = a[i * n + j] * scale
+            }
+
+            a[j * n + j] = beta
+            scales[j] = tau
+            // H = I - τ v vᵀ to the columns to the right.
+            for c in (j + 1)..<n {
+                var dot = a[j * n + c]
+                for i in (j + 1)..<m {
+                    dot = dot + a[i * n + j] * a[i * n + c]
+                }
+
+                let w = tau * dot
+                a[j * n + c] = a[j * n + c] - w
+                for i in (j + 1)..<m {
+                    a[i * n + c] = a[i * n + c] - w * a[i * n + j]
+                }
+            }
+        }
+
+        return QRFactorization(rows: m, columns: n, factors: a, scales: scales)
+    }
+
+    /// R: k x n, upper triangular.
+    public var r: Tensor<T> {
+        get {
+            let n = columns
+            let k = rows < columns ? rows : columns
+            return Tensor(shape: [k, n], layout: .RowMajor) { (at: Int[:]) -> T in at[0] <= at[1] ? factors[at[0] * n + at[1]] : T.zero }
+        }
+    }
+
+    /// Q: m x k, its columns orthonormal (LAPACK's orgqr): the reflections
+    /// applied to the first k columns of the identity, last first.
+    public var q: Tensor<T> {
+        get {
+            let (m, n) = (rows, columns)
+            let k = m < n ? m : n
+            var q = T[>..](repeating: T.zero, count: m * k)
+            for i in 0..<k {
+                q[i * k + i] = T.one
+            }
+
+            var j = k - 1
+            while j >= 0 {
+                let tau = scales[j]
+                if tau != T.zero {
+                    for c in j..<k {
+                        var dot = q[j * k + c]
+                        for i in (j + 1)..<m {
+                            dot = dot + factors[i * n + j] * q[i * k + c]
+                        }
+
+                        let w = tau * dot
+                        q[j * k + c] = q[j * k + c] - w
+                        for i in (j + 1)..<m {
+                            q[i * k + c] = q[i * k + c] - w * factors[i * n + j]
+                        }
+                    }
+                }
+
+                j -= 1
+            }
+
+            return Tensor(shape: [m, k], elements: q)
+        }
+    }
+
+    /// The least-squares x of A x = b, which makes |A x - b| least, for a
+    /// matrix with at least as many rows as columns, each column of b
+    /// alike; none if R has a zero on its diagonal (the columns are not
+    /// independent). Traps unless b has as many rows as the matrix, or the
+    /// matrix has fewer rows than columns.
+    ///
+    /// ```sable
+    /// // The line through (0, 1), (1, 3) and (2, 5): y = 1 + 2x.
+    /// let a = Tensor<F64>(shape: [3, 2], elements: [1, 0, 1, 1, 1, 2])
+    /// let x = QRFactorization.factor(a).solve(Tensor<F64>(shape: [3], elements: [1, 3, 5]))!
+    /// assert((x[0] - 1).abs() < 1e-14 && (x[1] - 2).abs() < 1e-14)
+    /// ```
+    public fn solve(_ b: Tensor<T>) -> Tensor<T>? {
+        let (m, n) = (rows, columns)
+        if m < n {
+            preconditionFailure("a least-squares solve of a matrix of \(m) rows and \(n) columns")
+        }
+
+        let (_, width, right) = rightHandSide(b, m, "solve")
+        var y = right
+        // Qᵀ b, a reflection at a time.
+        for j in 0..<n {
+            let tau = scales[j]
+            if tau == T.zero {
+                continue
+            }
+
+            for c in 0..<width {
+                var dot = y[j * width + c]
+                for i in (j + 1)..<m {
+                    dot = dot + factors[i * n + j] * y[i * width + c]
+                }
+
+                let w = tau * dot
+                y[j * width + c] = y[j * width + c] - w
+                for i in (j + 1)..<m {
+                    y[i * width + c] = y[i * width + c] - w * factors[i * n + j]
+                }
+            }
+        }
+
+        // R x = the first n of Qᵀ b.
+        var x = T[>..](repeating: T.zero, count: n * width)
+        var i = n - 1
+        while i >= 0 {
+            let diagonal = factors[i * n + i]
+            if diagonal == T.zero {
+                return none
+            }
+
+            for c in 0..<width {
+                var sum = y[i * width + c]
+                for k in (i + 1)..<n {
+                    sum = sum - factors[i * n + k] * x[k * width + c]
+                }
+
+                x[i * width + c] = sum / diagonal
+            }
+
+            i -= 1
+        }
+
+        return b.rank == 1 ? Tensor(shape: [n], elements: x) : Tensor(shape: [n, width], elements: x)
+    }
+}
+
+/// √(a² + b²) without overflowing or underflowing on the way.
+fn hypotenuse<T: BinaryFloatingPoint>(_ a: T, _ b: T) -> T {
+    let x = a.abs()
+    let y = b.abs()
+    let big = x > y ? x : y
+    if big == T.zero || big == T.infinity {
+        return big
+    }
+
+    let small = x > y ? y : x
+    let ratio = small / big
+    return big * (T.one + ratio * ratio).squareRoot()
+}

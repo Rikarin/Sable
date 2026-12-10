@@ -25,11 +25,13 @@ module Compiler.CodeGen
 //   owning, a slot that holds without owning, an array's element (an
 //   appended hole is room, not yet a value), an enum's payload area, and
 //   what raw pointers read;
-// - an integer, a float or an aggregate, but for a length in a live
-//   object's header: as a parameter, a result or a load, any of them may
-//   carry the bits of padding, a union or a buffer's unwritten room that a
-//   raw read gave, which are undefined to LLVM, so 'noundef' on them is
-//   left for when the compiler can tell such values apart;
+// - an aggregate — a struct, a tuple, an enum — as a whole: LLVM's
+//   'noundef' on one says every element is defined, and a struct a raw
+//   read or C gave is frozen, but nothing more is gained by saying it;
+// - a scalar's load from anything but an object's field that holds a
+//   value: not a local's slot (LLVM keeps it in a register, and would gain
+//   nothing), storage a parameter points at (the caller's, which may be
+//   any), an element, a global, an enum's payload or raw memory;
 // - an array's count, which is read frozen (FunctionEmitter.countOf): a
 //   '!noundef' would let LLVM drop the freeze, and a range on a load that
 //   may be poison says nothing through it;
@@ -41,6 +43,50 @@ module Compiler.CodeGen
 // storage may hold null after its value has gone; only a read of a value
 // the SIL says is there — a copy, a borrow, a take — is told it is not
 // null. The destroy's own read, which tests for null, is told nothing.
+//
+// A scalar — an integer, a float, a Bool, a Char — is 'noundef' as a
+// parameter, as a result and where it is loaded from storage that holds a
+// value (#772), because no scalar the emitted code makes is undefined or
+// poison. Each lowering that could make one is defined:
+//
+// - arithmetic: 'add'/'sub'/'mul' and negation trap on overflow (through
+//   'llvm.*.with.overflow'); the wrapping forms carry no flag, but for
+//   'nsw' where ProveNoOverflow proved the operation cannot overflow; the
+//   'nuw nsw' of a count or an index stepped by one is bounded by an
+//   array's length;
+// - division and remainder trap on a zero divisor and on 'min / -1', or
+//   are '[in_bounds]' where VersionLoops checked the divisor first;
+// - a shift traps on an amount of the width or more (Int's, the sized
+//   integers', a vector's lanes'); a rotation is a funnel shift, which
+//   takes its count modulo the width; 'ctlz'/'cttz' are asked to define
+//   a zero's count ('i1 false');
+// - a float to an integer: the checked conversion traps outside the
+//   target's range and on NaN before its 'fptosi'/'fptoui'; 'unchecked as'
+//   is the saturating 'llvm.fpto[su]i.sat'; an integer narrowed by
+//   'unchecked as' is a 'trunc' with no flag;
+// - no float operation carries 'nnan' or 'ninf' ('reassoc' alone makes no
+//   poison);
+// - a vector's lane is read at an index checked first, a swizzle's and a
+//   table's lanes too;
+// - an aggregate built from 'poison' or 'undef' has every part inserted
+//   before it is read (FunctionEmitter.aggregate, makeSlice, a pair of an
+//   atomic exchange); a throwing function's result left 'poison' beside a
+//   thrown error is read only where no error was thrown;
+// - an enum's storage is zeroed before its payload and tag are written,
+//   so a payload read back from it is the bits written (EnumInst,
+//   indirectEnum);
+// - what is read raw — 'raw_load', 'raw_load_unaligned', 'raw_take', and
+//   an atomic's load, exchange or read-modify-write at a raw address — is
+//   frozen: raw memory may never have been written;
+// - what a C function returns through its thunk is frozen
+//   (LlvmEmitterCAbi.foreignFunctions): C may return a struct with a
+//   member it never set, or, once LTO inlines it, a value it never made.
+//
+// Bytes copied from raw memory in bulk ('raw_copy', 'bytes_from_raw',
+// 'array_append_raw') are not frozen, as memory cannot be: their address
+// is an Int, made by the runtime's arithmetic on what 'malloc' gave, so
+// LLVM cannot tell that they were never written. The runtime's own C
+// functions are trusted to return values they made.
 
 import Compiler.SIL
 
@@ -55,19 +101,34 @@ extension LlvmEmitter {
         return classType
     }
 
+    /// Whether a value of the type is one scalar LLVM can be told is never
+    /// undefined (above): an integer, a float, a Bool or a Char.
+    static fn isScalar(_ type: SilType) -> Bool => SilType.isInteger(type) || SilType.isFloat(type) || type == SilType.bool || type == SilType.char
+
     /// What a parameter or a result of the type is said to be: a reference
-    /// that is never null, 'noundef nonnull'; nothing for any other.
-    static fn valueAttributes(_ type: SilType) -> String => LlvmEmitter.nonNullClass(type) == none ? "" : " noundef nonnull"
+    /// that is never null, 'noundef nonnull'; a scalar, 'noundef'; nothing
+    /// for any other.
+    static fn valueAttributes(_ type: SilType) -> String {
+        if LlvmEmitter.nonNullClass(type) != none {
+            return " noundef nonnull"
+        }
+
+        return LlvmEmitter.isScalar(type) ? " noundef" : ""
+    }
 
     /// The same of a function's result, before its type: where the result
-    /// is such a reference returned as itself, not in memory nor beside an
-    /// error.
+    /// is such a reference or a scalar returned as itself, not in memory nor
+    /// beside an error.
     static fn resultAttributes(_ type: FunctionType) -> String {
-        if type.thrown != none || LlvmEmitter.returnsInMemory(type) || LlvmEmitter.nonNullClass(type.result) == none {
+        if type.thrown != none || LlvmEmitter.returnsInMemory(type) {
             return ""
         }
 
-        return "noundef nonnull "
+        if LlvmEmitter.nonNullClass(type.result) != none {
+            return "noundef nonnull "
+        }
+
+        return LlvmEmitter.isScalar(type.result) ? "noundef " : ""
     }
 
     /// The same, at a call through a value of the function type: what the
@@ -77,7 +138,9 @@ extension LlvmEmitter {
     /// unit. Every function such a call reaches is Sable's, defined with
     /// its type's result attributes: an override's result is its base's or
     /// a subclass of it, a closure's code is a function or a thunk of the
-    /// closure's type, and C's functions take and give no references.
+    /// closure's type, and C's functions take and give no references and
+    /// are called through thunks of Sable's signature, which freeze what C
+    /// returns.
     static fn callResultAttributes(_ callee: SilType) -> String {
         if let thin = callee as? FunctionType {
             return LlvmEmitter.resultAttributes(thin)
@@ -99,9 +162,18 @@ extension LlvmEmitter {
     /// What a load of a value of the type from the address is told, after
     /// its TBAA: for a reference that is never null, read from storage that
     /// holds a value of its type whenever the SIL reads it, that it is not
-    /// null, not undefined, and an object's bytes, aligned; otherwise
-    /// nothing.
+    /// null, not undefined, and an object's bytes, aligned; for a scalar in
+    /// an object's field, that it is not undefined; otherwise nothing.
     static fn loadFacts(_ address: SilValue, _ type: SilType) -> String {
+        // A scalar, from an object's field that holds a value: its
+        // initialiser stores one the code made (never undefined, above)
+        // before anything reads it, and so does every later write. Not from
+        // a local's slot, which LLVM keeps in registers anyway, nor from
+        // storage a parameter points at, which the caller chose.
+        if LlvmEmitter.isScalar(type) {
+            return LlvmEmitter.holdsValue(address) && LlvmEmitter.inObject(address) ? ", !noundef !{}" : ""
+        }
+
         guard let classType = LlvmEmitter.nonNullClass(type), LlvmEmitter.holdsValue(address) else {
             return ""
         }
@@ -143,6 +215,23 @@ extension LlvmEmitter {
 
         if let element = address as? TupleElementAddrInst {
             return LlvmEmitter.holdsValue(element.address)
+        }
+
+        return false
+    }
+
+    /// Whether the storage is an object's field, or a part of one.
+    static fn inObject(_ address: SilValue) -> Bool {
+        if address is RefElementAddrInst {
+            return true
+        }
+
+        if let element = address as? StructElementAddrInst {
+            return LlvmEmitter.inObject(element.address)
+        }
+
+        if let element = address as? TupleElementAddrInst {
+            return LlvmEmitter.inObject(element.address)
         }
 
         return false

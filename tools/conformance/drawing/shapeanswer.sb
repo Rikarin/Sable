@@ -3,14 +3,15 @@ module ShapeConformance
 // Answers what shape.py asks of Sable.Drawing's OpenTypeShaper: a line of a
 // request, tabs between its words.
 //
-//     shape <font> <features> <script> <language> <direction> <code points> <size>
+//     shape <font> <features> <script> <language> <direction> <code points> <size> <remove>
 //
 // features are tag=0 or tag=1 between commas, script and language a tag or
 // "-" for none, direction "ltr", "rtl" or "-" for the text's own, the code
 // points hexadecimal between commas, size the em's units of the positions or
-// "-" for the font's (OpenTypeShaper.size). The answer is
-// each glyph as "glyph cluster xAdvance yAdvance xOffset yOffset", a
-// semicolon after each; a font that cannot be read is answered "error" and
+// "-" for the font's (OpenTypeShaper.size), remove "1" to delete the default
+// ignorables as hb-shape's --remove-default-ignorables does or "-". The
+// answer is each glyph as "glyph cluster xAdvance yAdvance xOffset yOffset",
+// a semicolon after each; a font that cannot be read is answered "error" and
 // why.
 
 import Sable.Drawing
@@ -18,9 +19,10 @@ import Sable.IO
 import Sable.Text
 
 fn shape(_ request: String[>..], _ fonts: inout [String: Font]) throws -> String {
-    if request.count < 8 || request[0] != "shape" {
+    if request.count < 9 || request[0] != "shape" {
         return "error a request of no kind known"
     }
+
     var font: Font
     if let known = fonts[request[1]] {
         font = known
@@ -28,6 +30,7 @@ fn shape(_ request: String[>..], _ fonts: inout [String: Font]) throws -> String
         font = try Font.load(request[1])
         fonts[request[1]] = font
     }
+
     var features: [Feature: Bool] = [:]
     for item in request[2].split(separator: ',') {
         let parts = item.split(separator: '=')
@@ -35,19 +38,76 @@ fn shape(_ request: String[>..], _ fonts: inout [String: Font]) throws -> String
             features[Feature(String(parts[0]))] = parts[1] != "0"
         }
     }
+
     var text = ""
     for item in request[6].split(separator: ',') {
         if let c = Char.fromCodePoint(value: try Int.parse(String(item), radix: 16)) {
             text += "\(c)"
         }
     }
+
     let shaper = OpenTypeShaper(features: features, script: request[3] == "-" ? none : request[3], language: request[4] == "-" ? none : request[4], size: request[7] == "-" ? none : try Int.parse(request[7]))
     var answer = ""
     let direction: TextDirection? = request[5] == "rtl" ? .RightToLeft : (request[5] == "ltr" ? .LeftToRight : none)
-    for g in shaper.shape(text, font: font, direction: direction) {
+    var glyphs = shaper.shape(text, font: font, direction: direction)
+    if request[8] == "1" {
+        glyphs = withoutIgnorables(glyphs, font)
+    }
+
+    for g in glyphs {
         answer += "\(g.glyph.value) \(g.cluster) \(g.xAdvance) \(g.yAdvance) \(g.xOffset) \(g.yOffset);"
     }
+
     return answer
+}
+
+// The glyphs without the default ignorables, which the shaper draws by the
+// space without an advance, deleted as HarfBuzz deletes them: one's cluster,
+// where no glyph beside it is of it, merged into the glyphs before it (where
+// its is the lower) or else into those after it, in the text's order.
+fn withoutIgnorables(_ shaped: ShapedGlyph[>..], _ font: Font) -> ShapedGlyph[>..] {
+    guard let space = font.glyph(for: ' ') else { return shaped }
+    var glyphs = shaped
+    let backward = glyphs.count > 1 && glyphs[0].cluster > glyphs[glyphs.count - 1].cluster
+    if backward {
+        glyphs.reverse()
+    }
+
+    var kept: ShapedGlyph[>..] = []
+    for k in 0..<glyphs.count {
+        let g = glyphs[k]
+        if g.glyph != space || g.xAdvance != 0 || g.yAdvance != 0 {
+            kept.append(g)
+            continue
+        }
+
+        let cluster = g.cluster
+        if k + 1 < glyphs.count && glyphs[k + 1].cluster == cluster {
+            continue
+        }
+
+        if !kept.isEmpty {
+            let old = kept[kept.count - 1].cluster
+            var i = kept.count
+            while cluster < old && i > 0 && kept[i - 1].cluster == old {
+                kept[i - 1].cluster = cluster
+                i -= 1
+            }
+        } else if k + 1 < glyphs.count {
+            let next = glyphs[k + 1].cluster
+            var i = k + 1
+            while i < glyphs.count && glyphs[i].cluster == next {
+                glyphs[i].cluster = cluster < next ? cluster : next
+                i += 1
+            }
+        }
+    }
+
+    if backward {
+        kept.reverse()
+    }
+
+    return kept
 }
 
 @main

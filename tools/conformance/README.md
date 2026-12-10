@@ -428,9 +428,12 @@ compare. What the shaper does not do is skipped with its reason: scripts of
 no tier (Hangul's jamo, Ethiopic...), vertical directions, variations, AAT,
 cluster levels 1 to 3, context before or after the text, ranges of
 features, CFF glyph names, and the tests HarfBuzz's `DISABLED` files list. A CFF font's case is shaped from a TrueType-flavoured copy, its
-outlines left out (shaping reads none).
+outlines left out (shaping reads none). Where hb-shape is given
+`--remove-default-ignorables`, the default ignorables the shaper draws as the
+space without an advance are deleted from its answer as HarfBuzz deletes
+them (CMAP-1's unmapped variation selector, #649).
 
-Of 5,923 cases, 1,289 pass, none fails and 4,634 are skipped. A case
+Of 5,923 cases, 1,290 pass, none fails and 4,633 are skipped. A case
 of hb-shape's `--font-size` is shaped at that size (`OpenTypeShaper.size`),
 each of the font's values scaled by itself as HarfBuzz scales it, and
 `--disabled` runs the tests HarfBuzz's `DISABLED` files list too: Unicode's

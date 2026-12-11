@@ -82,6 +82,7 @@ class Case:
         self.text = text              # for 'files:', the text it runs on
         self.repository_file = repository_file  # ...and the repository file that is, if one
         self.file_name = name         # for 'files:', the name without its case's
+        self.unreadable = None        # for 'files:', why the file could not be read
 
     @property
     def id(self):
@@ -229,13 +230,21 @@ def files_cases(test, case, prefix=""):
     matched = {p for p in matched if not any(fnmatch.fnmatchcase(p, x[1:]) for x in patterns if x.startswith("!"))}
     cases = []
     for path in sorted(matched):
+        try:
+            text = read_text(os.path.join(ROOT, path))
+        except (UnicodeDecodeError, OSError) as e:
+            # A file that is not UTF-8 fails its own case, not the whole run.
+            bad = Case(test, path, d, [], text="", repository_file=path)
+            bad.unreadable = f"{path} is not a UTF-8 text file: {e}"
+            cases.append(bad)
+            continue
         if path.endswith(".md"):
-            for n, block in enumerate(markdown_blocks(read_text(os.path.join(ROOT, path)))):
+            for n, block in enumerate(markdown_blocks(text)):
                 cases.append(Case(test, f"{path}#{n}", d, [], text=block))
         else:
-            cases.append(Case(test, path, d, [], text=read_text(os.path.join(ROOT, path)), repository_file=path))
+            cases.append(Case(test, path, d, [], text=text, repository_file=path))
     cuts = int(d.get("cuts") or 0)
-    for each in list(cases):
+    for each in [c for c in cases if c.unreadable is None]:
         # As an editor sees the file being typed: its text cut short.
         for k in range(1, cuts):
             at = len(each.text) * k // cuts
@@ -283,7 +292,7 @@ def units(cases):
     for case in cases:
         d = case.directives
         size = int(d.get("batch") or 0)
-        if size and (case.text is not None or len(case.files) == 1) and "stdin" not in d:
+        if size and case.unreadable is None and (case.text is not None or len(case.files) == 1) and "stdin" not in d:
             alike = tuple(sorted((k, tuple(v) if isinstance(v, list) else v) for k, v in d.items()))
             group = batches.setdefault((case.test, alike), [[]])
             length = len(case_path(case)) + 3  # with its quotes and a space
@@ -302,6 +311,8 @@ def units(cases):
 def run_unit(unit, sable, keep):
     first = unit[0]
     d = first.directives
+    if first.unreadable is not None:
+        return [Result(first, failure=first.unreadable)]
     if "skip" in d:
         return [Result(c, skipped=d["skip"] or "skipped") for c in unit]
     lacking = missing(d.get("requires", []))

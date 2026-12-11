@@ -400,6 +400,79 @@ fn main() {
 //@ view: grep fcmp|convert\.from\.fp16
 //@ check: clean
 // Every other target compares the halves as they are.
+//=== halves-read-widened-and-tested-by-their-bits
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #625: a half, a struct and a vector of them read from raw memory, F16s
+// widened and compared in an '&&', and tests of their bits, run natively
+// (below, their wasm32 IR).
+module Main
+
+struct Pair {
+    var x: F16
+    var y: F16
+
+    init(_ x: F16, _ y: F16) {
+        self.x = x
+        self.y = y
+    }
+}
+
+@inline(never)
+fn read(_ p: RawPtr<F16>, _ q: RawPtr<Pair>, _ r: RawPtr<SIMD<F16, 4>>) -> F16 {
+    unsafe {
+        return p.load(at: 1) + q.load().y + r.load()[2]
+    }
+}
+
+@inline(never)
+fn small(_ a: F16, _ b: F16) -> Bool {
+    return F32(a) < 0.5 && F64(b) > 0.25
+}
+
+@inline(never)
+fn zeroAndInfinite(_ a: F16, _ b: F16) -> Bool {
+    return a.bits == 0 && (b.bits & 0x7fff) == 0x7c00
+}
+
+fn main() {
+    unsafe {
+        let p = RawPtr<F16>.allocate(count: 2)
+        p.initialize(to: 1.5, at: 0)
+        p.initialize(to: 2.25, at: 1)
+        let q = RawPtr<Pair>.allocate(count: 1)
+        q.initialize(to: Pair(3, -4.5))
+        let r = RawPtr<SIMD<F16, 4>>.allocate(count: 1)
+        r.initialize(to: SIMD<F16, 4>([1.0, 2.0, 0.125, 4.0]))
+        print(read(p, q, r))
+        p.deallocate()
+        q.deallocate()
+        r.deallocate()
+    }
+
+    print("\(small(0.25, 0.5)) \(small(0.25, 0.25)) \(small(F16.nan, 1))")
+    print("\(zeroAndInfinite(0, -F16.infinity)) \(zeroAndInfinite(-0.0, F16.infinity)) \(zeroAndInfinite(0, F16.nan))")
+}
+//=== halves-read-widened-and-tested-by-their-bits-on-wasm32
+//@ source: halves-read-widened-and-tested-by-their-bits
+//@ run: build {file} --emit llvm-ir --target wasm32-wasi
+//@ view: grep freeze (half|i16|<4 x (half|i16)>|\{ (half|i16), (half|i16) \})|= load (i16|<4 x i16>|\{ i16, i16 \}),|store \{ i16, i16 \}|= load \{ half, half \}, ptr %t\d+$|bitcast (i16|<4 x i16>) %|bitcast half %p|fpext half %p|call \w+ @llvm\.convert
+//@ check: clean
+// #625: LLVM 19's and 20's WebAssembly backend (wasi-sdk 25's) cannot
+// promote a FREEZE of a half. On wasm32 what raw memory holds is read and
+// frozen as its bits, an i16 for each half, and made halves again; an F16
+// widens through llvm.convert.from.fp16, which InstCombine leaves (an
+// fpext compared with a constant it folds into the half's fcmp); and an
+// F16's bits are llvm.convert.to.fp16 of its fpext, as that backend makes
+// the bitcast, which InstCombine would make an fcmp or an
+// llvm.is.fpclass of the half and the DAG push a freeze through.
+//=== halves-read-widened-and-tested-by-their-bits-elsewhere
+//@ source: halves-read-widened-and-tested-by-their-bits
+//@ run: build {file} --emit llvm-ir --target x86_64-unknown-linux-gnu
+//@ view: grep freeze (half|i16|<4 x (half|i16)>|\{ (half|i16), (half|i16) \})|= load (i16|<4 x i16>|\{ i16, i16 \}),|store \{ i16, i16 \}|= load \{ half, half \}, ptr %t\d+$|bitcast (i16|<4 x i16>) %|bitcast half %p|fpext half %p|call \w+ @llvm\.convert
+//@ check: clean
+// Every other target freezes, widens and takes the bits of halves as they
+// are.
 //=== vectors-of-halves-are-compared-a-lane-at-a-time-on-wasm32
 //@ run: build {file} --emit llvm-ir --target wasm32-wasi
 //@ view: grep -o fcmp \w+ (float|half|<\d+ x half>)|call float @llvm\.convert\.from\.fp16\.f32\(|insertelement <2 x i1>

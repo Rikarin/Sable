@@ -388,6 +388,55 @@ extension FunctionEmitter {
         line("\(result) = fcmp \(predicate) float \(wide[0]), \(wide[1])")
     }
 
+    /// 'result = freeze (load t from at)'. On wasm32 a value that holds a
+    /// half is read and frozen as its bits, an i16 for each half, then made
+    /// halves again (#625): LLVM 19's and 20's WebAssembly backend cannot
+    /// promote a FREEZE of a half, which a freeze of a struct or a vector
+    /// of them becomes. A half, or a vector of them, is the bitcast of its
+    /// frozen bits; an aggregate is put back through a slot of the frame,
+    /// which SROA makes the same bitcasts. Every other target, and every
+    /// other type, is loaded and frozen as it is.
+    fn frozenLoad(_ t: String, _ at: String, _ align: Int, _ result: String) {
+        let loaded = fresh()
+        if emitter.arch != "wasm32" || !t.contains("half") {
+            line("\(loaded) = load \(t), ptr \(at), align \(align)")
+            line("\(result) = freeze \(t) \(loaded)")
+            return
+        }
+
+        let bits = t.replacing("half", with: "i16")
+        let frozen = fresh()
+        line("\(loaded) = load \(bits), ptr \(at), align \(align)")
+        line("\(frozen) = freeze \(bits) \(loaded)")
+        if t == "half" || t.hasPrefix("<") && !t.hasPrefix("<{") {
+            line("\(result) = bitcast \(bits) \(frozen) to \(t)")
+            return
+        }
+
+        let slot = fresh()
+        entryAllocas.append("  \(slot) = alloca \(t)\n")
+        line("store \(bits) \(frozen), ptr \(slot)")
+        line("\(result) = load \(t), ptr \(slot)")
+    }
+
+    /// 'result', an F16 widened exactly to a float or a double ('wide'). On
+    /// wasm32 through 'llvm.convert.from.fp16' (#625), as floatCompare
+    /// widens one: InstCombine folds a comparison of an 'fpext' of a half
+    /// with a constant, or with another such, back into the halves' 'fcmp',
+    /// which the WebAssembly backend of LLVM 19 and 20 cannot build when it
+    /// is the second of an '&&' or '||'.
+    fn widenHalf(_ value: String, _ wide: String, _ result: String) {
+        if emitter.arch != "wasm32" {
+            line("\(result) = fpext half \(value) to \(wide)")
+            return
+        }
+
+        let suffix = wide == "float" ? "f32" : "f64"
+        let bits = fresh()
+        line("\(bits) = bitcast half \(value) to i16")
+        line("\(result) = call \(wide) \(intrinsic("llvm.convert.from.fp16.\(suffix)", wide, ["i16"]))(i16 \(bits))")
+    }
+
     /// A float's or a double's IEEE 754-2019 minimum or maximum on x86-64,
     /// which has no instruction for it below AVX-512: LLVM 18 tests the
     /// signs in general registers and branches on them, many times x86's
@@ -1162,6 +1211,11 @@ extension FunctionEmitter {
             line("\(outside) = xor i1 \(inside), true")
             trapIf(outside, "\(from.description) does not fit in \(to.description)")
             line("\(result) = \(target.signed ? "fptosi" : "fptoui") \(fromType) \(value) to \(toType)")
+            return
+        }
+
+        if from == .f16 && to != .f16 {
+            widenHalf(value, toType, result)
             return
         }
 

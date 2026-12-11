@@ -401,7 +401,11 @@ fn main() async {
 // program's own, optimised, crashed wasi-sdk 25's LLVM 19 ("Do not know
 // how to promote this operator's result"). Built and run, they compare as
 // IEEE says: a NaN equals nothing. So do vectors of halves, and an F16's
-// bounds check before it becomes an Int. Passing is the test.
+// bounds check before it becomes an Int. A half, a struct and a vector of
+// them read from raw memory (frozen as their bits), F16s widened and
+// compared in an '&&', and tests of their bits, which InstCombine would
+// make comparisons of the halves, build and give what they say. Passing is
+// the test.
 module Main
 
 import Sable.Math.Geometry
@@ -409,6 +413,23 @@ import Sable.Math.Geometry
 @inline(never)
 fn bothSame(_ a: F16, _ b: F16, _ c: F16, _ d: F16) -> Bool {
     return a == b && c == d
+}
+
+@inline(never)
+fn read(_ p: RawPtr<F16>, _ q: RawPtr<Half2>, _ r: RawPtr<SIMD<F16, 4>>) -> F16 {
+    unsafe {
+        return p.load(at: 1) + q.load().y + r.load()[2]
+    }
+}
+
+@inline(never)
+fn small(_ a: F16, _ b: F16) -> Bool {
+    return F32(a) < 0.5 && F64(b) > 0.25
+}
+
+@inline(never)
+fn zeroAndInfinite(_ a: F16, _ b: F16) -> Bool {
+    return a.bits == 0 && (b.bits & 0x7fff) == 0x7c00
 }
 
 @inline(never)
@@ -432,5 +453,26 @@ fn main() {
     let c = Half2(0.5, 3)
     if !(a == b) || a == c || !bothSame(1, 1, 2, 2) || bothSame(1, 1, 2, 3) || bothSame(F16.nan, F16.nan, 1, 1) || !bothSame(0, -0, 1, 1) {
         fatalError("F16 compared wrongly")
+    }
+
+    unsafe {
+        let p = RawPtr<F16>.allocate(count: 2)
+        p.initialize(to: 1.5, at: 0)
+        p.initialize(to: 2.25, at: 1)
+        let q = RawPtr<Half2>.allocate(count: 1)
+        q.initialize(to: Half2(3, -4.5))
+        let r = RawPtr<SIMD<F16, 4>>.allocate(count: 1)
+        r.initialize(to: SIMD<F16, 4>([1.0, 2.0, 0.125, 4.0]))
+        let sum = read(p, q, r)
+        p.deallocate()
+        q.deallocate()
+        r.deallocate()
+        if sum != -2.125 {
+            fatalError("F16s read from raw memory wrongly")
+        }
+    }
+
+    if !small(0.25, 0.5) || small(0.25, 0.25) || small(F16.nan, 1) || !zeroAndInfinite(0, -F16.infinity) || zeroAndInfinite(-0.0, F16.infinity) || zeroAndInfinite(0, F16.nan) {
+        fatalError("F16s widened or tested by their bits wrongly")
     }
 }

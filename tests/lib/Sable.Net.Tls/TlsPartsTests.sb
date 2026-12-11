@@ -99,6 +99,57 @@ fn everySuiteSealsAndRefusesAChangedRecord(_ suite: TlsCipherSuite) throws {
     expect(expectThrows(TlsError.self) { _ = try writer.seal([1], type: .ApplicationData, padding: -1) }?.alert == .internalError)
 }
 
+/// A record opened after the bytes given, where it is to stay; one that
+/// does not open leaves them as they were.
+@test(arguments: [TlsCipherSuite.Aes128GcmSha256, TlsCipherSuite.ChaCha20Poly1305Sha256])
+fn aRecordIsOpenedAfterTheBytesGiven(_ suite: TlsCipherSuite) throws {
+    let secret = SymmetricKey(U8[>..](repeating: 6, count: suite.hashAlgorithm.digestByteCount))
+    var writer = TlsRecordCipher(suite, trafficSecret: secret)
+    var reader = TlsRecordCipher(suite, trafficSecret: secret)
+    var data: U8[>..] = [9, 9]
+    expect(try reader.open(try writer.seal([1, 2, 3], type: .ApplicationData, padding: 5), appendingTo: &data) == .ApplicationData)
+    expect(try reader.open(try writer.seal([4], type: .Handshake), appendingTo: &data) == .Handshake)
+    assertEqual(data, [9, 9, 1, 2, 3, 4])
+
+    var changed = try writer.seal([5, 6], type: .ApplicationData)
+    changed[changed.count - 1] = changed[changed.count - 1] ^ 1
+    expect(expectThrows(TlsError.self) { _ = try reader.open(changed, appendingTo: &data) }?.alert == .badRecordMac)
+    assertEqual(data, [9, 9, 1, 2, 3, 4])
+}
+
+/// A record of TLS 1.3 under AES-128-GCM whose inner plaintext is the one
+/// given, content type, padding and all, as a reader of the secret opens
+/// it first.
+fn sealedPlaintext(_ secret: SymmetricKey, _ plaintext: U8[>..]) throws -> U8[>..] {
+    let iv = TlsRecordCipher(.Aes128GcmSha256, trafficSecret: secret).iv
+    let cipher = try AesGcm(key: TlsKeySchedule.expandLabel(.Aes128GcmSha256, secret, "key", context: [], byteCount: 16))
+    var nonce = U8[>..](repeating: 0, count: 12)
+    for i in 0..<12 {
+        nonce[i] = iv[i]
+    }
+
+    var record: U8[>..] = [23, 3, 3, 0, U8(plaintext.count + 16)]
+    var text = plaintext
+    var tag = U8[>..](repeating: 0, count: 16)
+    try cipher.seal(inPlace: &text[0...], nonce: nonce, associatedData: record, tag: &tag[0...])
+    record.append(contentsOf: text)
+    record.append(contentsOf: tag)
+    return record
+}
+
+/// A record whose plaintext is all padding has no type, and one whose type
+/// is none of TLS's is refused: what was opened of either is taken off.
+@test(arguments: [([0, 0, 0] as U8[>..], "a record with no content type"), ([1, 2, 24] as U8[>..], "a record of content type 24")])
+fn aRecordOfNoTypeIsRefusedAndTakenOff(_ plaintext: U8[>..], _ reason: String) throws {
+    let secret = SymmetricKey(U8[>..](repeating: 8, count: 32))
+    var reader = TlsRecordCipher(.Aes128GcmSha256, trafficSecret: secret)
+    var data: U8[>..] = [5]
+    let error = expectThrows(TlsError.self) { _ = try reader.open(try! sealedPlaintext(secret, plaintext), appendingTo: &data) }
+    expect(error?.alert == .unexpectedMessage)
+    expect(error?.description().contains(reason) ?? false, error?.description() ?? "nothing thrown")
+    assertEqual(data, [5])
+}
+
 @test
 fn contentTypesHaveTheirNumbers() {
     for type in [TlsContentType.ChangeCipherSpec, TlsContentType.Alert, TlsContentType.Handshake, TlsContentType.ApplicationData] {

@@ -172,8 +172,26 @@ public struct TlsRecordCipher: Sendable {
     /// The type and content of a whole record, header and all; bad_record_mac
     /// if it is not one sealed under this key, in this place.
     public mutating fn open(_ record: U8[:]) throws(TlsError) -> (TlsContentType, U8[>..]) {
+        var content: U8[>..] = []
+        let type = try self.open(record, appendingTo: &content)
+        return (type, content)
+    }
+
+    /// A whole record opened after the bytes, its content written where it
+    /// is to stay and no array made for it: its type. On a failure the
+    /// bytes are as they were, what was opened zeroed first.
+    ///
+    /// ```sable
+    /// let secret = SymmetricKey(U8[>..](repeating: 9, count: 32))
+    /// var writer = TlsRecordCipher(.Aes128GcmSha256, trafficSecret: secret)
+    /// var reader = TlsRecordCipher(.Aes128GcmSha256, trafficSecret: secret)
+    /// var data: U8[>..] = [7]
+    /// let type = try! reader.open(try! writer.seal([1, 2], type: .ApplicationData), appendingTo: &data)
+    /// assert(type == .ApplicationData && data == [7, 1, 2])
+    /// ```
+    public mutating fn open(_ record: U8[:], appendingTo content: inout U8[>..]) throws(TlsError) -> TlsContentType {
         if suite.version == .Tls12 {
-            return try openTls12(record)
+            return try openTls12(record, appendingTo: &content)
         }
 
         if record.count < 5 + 17 {
@@ -189,38 +207,48 @@ public struct TlsRecordCipher: Sendable {
         }
 
         nextNonce()
-        // Opened straight into the array that is to be its content's.
-        var content = U8[>..](repeating: 0, count: record.count - 5 - 16)
+        let start = content.count
+        content.append(repeating: 0, count: record.count - 5 - 16)
         do {
-            try aead.open(record[5..<record.count - 16], into: &content, nonce: nonce, tag: record[record.count - 16..<record.count], associatedData: record[0..<5])
+            try aead.open(record[5..<record.count - 16], into: &content[start...], nonce: nonce, tag: record[record.count - 16..<record.count], associatedData: record[0..<5])
         } catch {
-            secureZero(&content)
+            TlsRecordCipher.drop(&content, from: start)
             throw .Failed(.badRecordMac, reason: "a record that does not open")
         }
 
         var end = content.count
-        while end > 0 && content[end - 1] == 0 {
+        while end > start && content[end - 1] == 0 {
             end -= 1
         }
 
-        if end == 0 {
+        if end == start {
+            TlsRecordCipher.drop(&content, from: start)
             throw .Failed(.unexpectedMessage, reason: "a record with no content type")
         }
 
-        if end - 1 > TlsRecordCipher.maximumContentByteCount {
-            throw .Failed(.recordOverflow, reason: "a record of \(end - 1) bytes")
+        if end - 1 - start > TlsRecordCipher.maximumContentByteCount {
+            TlsRecordCipher.drop(&content, from: start)
+            throw .Failed(.recordOverflow, reason: "a record of \(end - 1 - start) bytes")
         }
 
         guard let type = TlsContentType.of(code: Int(content[end - 1])) else {
-            throw .Failed(.unexpectedMessage, reason: "a record of content type \(content[end - 1])")
+            let code = content[end - 1]
+            TlsRecordCipher.drop(&content, from: start)
+            throw .Failed(.unexpectedMessage, reason: "a record of content type \(code)")
         }
 
         content.removeLast(content.count - end + 1)
-        return (type, content)
+        return type
     }
 
-    /// A record of TLS 1.2 opened: its type the header's.
-    mutating fn openTls12(_ record: U8[:]) throws(TlsError) -> (TlsContentType, U8[>..]) {
+    /// What was opened after 'start' zeroed and taken off.
+    static fn drop(_ content: inout U8[>..], from start: Int) {
+        secureZero(&content[start...])
+        content.removeLast(content.count - start)
+    }
+
+    /// A record of TLS 1.2 opened after the bytes: its type the header's.
+    mutating fn openTls12(_ record: U8[:], appendingTo content: inout U8[>..]) throws(TlsError) -> TlsContentType {
         let explicit = explicitNonceByteCount
         if record.count < 5 + explicit + 16 {
             throw .Failed(.badRecordMac, reason: "a protected record of \(record.count) bytes")
@@ -241,15 +269,16 @@ public struct TlsRecordCipher: Sendable {
             nonce[4 + i] = record[5 + i]
         }
 
-        var content = U8[>..](repeating: 0, count: length)
+        let start = content.count
+        content.append(repeating: 0, count: length)
         do {
-            try aead.open(record[5 + explicit..<record.count - 16], into: &content, nonce: nonce, tag: record[record.count - 16..<record.count], associatedData: associatedData)
+            try aead.open(record[5 + explicit..<record.count - 16], into: &content[start...], nonce: nonce, tag: record[record.count - 16..<record.count], associatedData: associatedData)
         } catch {
-            secureZero(&content)
+            TlsRecordCipher.drop(&content, from: start)
             throw .Failed(.badRecordMac, reason: "a record that does not open")
         }
 
-        return (type, content)
+        return type
     }
 
     /// The nonce of the next record: the IV, its last eight bytes and the

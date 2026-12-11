@@ -120,14 +120,21 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
 
     var isPeerClosed: Bool => connection.withLock { _ in self.client != none ? self.client!.isPeerClosed : self.server!.isPeerClosed }
 
-    fn takeReceived() -> U8[>..] {
-        return connection.withLock { _ in
+    /// The application data opened taken as the pending, for the room of
+    /// the pending read (emptied by then), which the records are opened
+    /// into next.
+    fn takeReceived() {
+        let room = pending
+        pending = []
+        pending = connection.withLock { _ in
             if self.client != none {
-                return self.client!.records.takeReceivedRecord()
+                return self.client!.records.takeReceived(reusing: room)
             }
 
-            return self.server!.records.takeReceivedRecord()
+            return self.server!.records.takeReceived(reusing: room)
         }
+
+        pendingAt = 0
     }
 
     fn takeOutgoing() -> U8[>..] {
@@ -194,7 +201,9 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
 
     /// Up to as many bytes of application data as the slice has, copied
     /// into its start as soon as any have come, with no array made for
-    /// them: how many. None once the other end has closed the connection,
+    /// them: the records are opened into room kept from one to the next
+    /// (.NET's SslStream opens them in its buffer), and copied from there.
+    /// How many. None once the other end has closed the connection,
     /// or when the slice is empty.
     public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
         if bytes.isEmpty || !(try await self.received()) {
@@ -212,8 +221,7 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     fn received() async throws(IoError) -> Bool {
         while true {
             if pendingAt == pending.count {
-                pending = takeReceived()
-                pendingAt = 0
+                takeReceived()
             }
 
             if pendingAt < pending.count {
@@ -238,11 +246,12 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
         }
     }
 
-    // The pending data taken to 'end', and let go once all of it is.
+    // The pending data taken to 'end', and emptied once all of it is: its
+    // room is given back for the next records to be opened into.
     fn taken(_ end: Int) {
         pendingAt = end
         if pendingAt == pending.count {
-            pending = []
+            pending.removeAll(keepingCapacity: true)
             pendingAt = 0
         }
     }

@@ -13,12 +13,10 @@ struct TlsRecords: Sendable {
     var incoming: U8[>..] = []
     var handshakeBytes: U8[>..] = []
     var outgoing: U8[>..] = []
-    var received: U8[>..] = []
 
-    /// The records' application data come after 'received' while it was
-    /// not taken, from 'receivedNext' on: each its own array, as opened.
-    var receivedAfter: U8[>..][>..] = []
-    var receivedNext = 0
+    /// The application data come and not taken, each record's opened after
+    /// the one before, in room a reader gives back (takeReceived(reusing:)).
+    var received: U8[>..] = []
     var reader: TlsRecordCipher? = none
     var writer: TlsRecordCipher? = none
 
@@ -64,46 +62,12 @@ struct TlsRecords: Sendable {
         }
     }
 
-    /// All the application data come, in one array.
-    mutating fn takeReceived() -> U8[>..] {
-        if receivedNext == receivedAfter.count {
-            return takeReceivedRecord()
-        }
-
-        var count = received.count
-        for i in receivedNext..<receivedAfter.count {
-            count += receivedAfter[i].count
-        }
-
-        var all: U8[>..] = []
-        all.reserveCapacity(count)
-        all.append(contentsOf: received)
-        for i in receivedNext..<receivedAfter.count {
-            all.append(contentsOf: receivedAfter[i])
-        }
-
-        received = []
-        receivedAfter.removeAll(keepingCapacity: true)
-        receivedNext = 0
-        return all
-    }
-
-    /// The application data of the first record come that is not taken:
-    /// each record's array as it was opened, none copied to join them.
-    mutating fn takeReceivedRecord() -> U8[>..] {
+    /// All the application data come, in one array; the room given, empty,
+    /// kept for the records opened next, so that a reader that gives back
+    /// what it has read opens them with no array made a record.
+    mutating fn takeReceived(reusing room: U8[>..] = []) -> U8[>..] {
         let taken = received
-        if receivedNext < receivedAfter.count {
-            received = receivedAfter[receivedNext]
-            receivedAfter[receivedNext] = []
-            receivedNext += 1
-            if receivedNext == receivedAfter.count {
-                receivedAfter.removeAll(keepingCapacity: true)
-                receivedNext = 0
-            }
-        } else {
-            received = []
-        }
-
+        received = room
         return taken
     }
 
@@ -286,27 +250,46 @@ struct TlsRecords: Sendable {
             return
         }
 
-        let (type, content) = try reader!.open(record)
-        if type == .Handshake && handshakeBytes.isEmpty && !content.isEmpty {
-            // The record's messages read where it was opened, not copied.
-            handshakeBytes = content
-            return
-        }
+        if !isConnected {
+            let (type, content) = try reader!.open(record)
+            if type == .Handshake && handshakeBytes.isEmpty && !content.isEmpty {
+                // The record's messages read where it was opened, not copied.
+                handshakeBytes = content
+                return
+            }
 
-        if type != .ApplicationData {
+            if type == .ApplicationData {
+                throw .Failed(.unexpectedMessage, reason: "application data before the handshake is over")
+            }
+
             try readContent(type, content)
             return
         }
 
-        if !isConnected {
-            throw .Failed(.unexpectedMessage, reason: "application data before the handshake is over")
+        // Application data opened where it is kept till it is read, after
+        // what came before it; anything else taken out of there.
+        // The data taken out while it is written, so that it is no other's
+        // to copy.
+        var data = received
+        received = []
+        let start = data.count
+        var type = TlsContentType.ApplicationData
+        do {
+            type = try reader!.open(record, appendingTo: &data)
+        } catch {
+            received = data
+            throw error
         }
 
-        if received.isEmpty {
-            received = content
-        } else if !content.isEmpty {
-            receivedAfter.append(content)
+        if type == .ApplicationData {
+            received = data
+            return
         }
+
+        let content = data[start...].toArray()
+        data.removeLast(data.count - start)
+        received = data
+        try readContent(type, content)
     }
 
     /// TLS 1.2's change_cipher_spec (RFC 5246 §7.1): the records read from

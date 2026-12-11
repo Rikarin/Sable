@@ -62,7 +62,7 @@ extension SilGen {
 
         let conformance = SilGen.conformanceTo(concrete, protocolType) ?? protocolType.originalDefinition
         let table = SilWitnessTable(conformer, name)
-        associatedTypes(table, concrete, conformance)
+        associatedTypes(table, concrete, conformance, at)
         let through = TypeSubstitution.forType(conformance)
         let refines = SilGen.bases(conformance.originalDefinition)
         for refined in refines {
@@ -247,6 +247,8 @@ extension SilGen {
             _ = witnessTable(concrete, value, protocolType, at)
         }
 
+        describable(concrete, value, at)
+
         if concrete is NamedTypeSymbol || concrete is ArrayTypeSymbol || concrete is OptionalTypeSymbol, boxedTypes[value] == none {
             boxedTypes[value] = concrete
             let targets = castTargets
@@ -258,9 +260,59 @@ extension SilGen {
         }
     }
 
+    /// A value an existential holds is written out (#824): from now on, each
+    /// type boxed has its describer and debug describer, as a type code
+    /// compiled once is given does, which 'generic_describe' finds by the
+    /// metadata the box holds.
+    public fn describeHeld() {
+        if describesHeld {
+            return
+        }
+
+        describesHeld = true
+        var i = 0
+        while i < boxedToDescribe.count {
+            let each = boxedToDescribe[i]
+            describeBoxed(each.type, each.value, each.at)
+            i += 1
+        }
+    }
+
+    /// A type whose values a box may hold: one boxed where its type is
+    /// known, or an associated type's, which an existential opened boxes
+    /// where only its metadata is.
+    fn describable(_ concrete: TypeSymbol, _ value: SilType, _ at: SyntaxNode) {
+        if boxedToDescribeSeen.insert(value) {
+            boxedToDescribe.append((type: concrete, value: value, at: at))
+            if describesHeld {
+                describeBoxed(concrete, value, at)
+            }
+        }
+    }
+
+    /// A boxed type's describers; for a class, those of every class of the
+    /// program deriving from it too, as the box holds an object's own class.
+    fn describeBoxed(_ concrete: TypeSymbol, _ value: SilType, _ at: SyntaxNode) {
+        if SilType.mentionsOpaque(value) {
+            return
+        }
+
+        describer(concrete, metadataType(concrete, value), at, debug: true)
+        guard let named = concrete as? NamedTypeSymbol, named.typeKind == .Class, isInherited(named) else {
+            return
+        }
+
+        for derived in conformingTypes(named) {
+            if let lowered = lower(derived), !SilType.mentionsOpaque(lowered) {
+                describer(derived, metadataType(derived, lowered), at, debug: true)
+            }
+        }
+    }
+
     /// A type a function declares, given to code compiled once, which may
     /// box it: as 'boxed'.
     public fn given(_ concrete: NamedTypeSymbol, _ value: SilType, _ at: SyntaxNode) {
+        describable(concrete, value, at)
         if boxedTypes[value] != none {
             return
         }

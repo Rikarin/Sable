@@ -1036,8 +1036,13 @@ type: `Reflectable.mirror()`, a requirement every such type has from its
 extension, is the value's own `Mirror` (as `Mirror<any Any>`), which the
 compiler asks for when a `Reflect` member is given an existential
 (`Reflect.heldCaseName` and the others). Any other value is the existential
-as before: `existential`, `<any Any>`. Only an existential given directly is
-looked into; one that is a part of a value is still written `<any Any>`, so
+as before: `existential`, `any Any`. Only an existential given directly is
+looked into. Its description is another matter: `print`, a hole, `?` and
+`Reflect.describe` of an existential, alone or a part of a value, write out
+what it holds whatever its type, by the describer of the type its box holds
+(`generic_describe`, as code compiled once writes a value), made for every
+type boxed once a program writes an existential out (#824). Describers
+called inside one another stop at eight levels with `...`, as objects do, so
 that a cycle through existentials ends.
 
 *What it costs* (#75; Windows x64, `sable build`, a struct of two public

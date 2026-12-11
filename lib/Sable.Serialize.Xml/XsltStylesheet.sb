@@ -1,0 +1,300 @@
+module Sable.Serialize.Xml
+
+// XSLT 1.0 (https://www.w3.org/TR/1999/REC-xslt-19991116): a stylesheet read
+// into templates of instructions (XsltCompiler.sb), run by XsltContext.sb
+// and written by XsltSerializer.sb. What the stylesheet is made of is here.
+
+let xsltNamespace = "http://www.w3.org/1999/XSL/Transform"
+
+// What an instruction of a template's body does.
+@derive(Equatable, Debug)
+enum XsltKind {
+    Text
+    Literal
+    ApplyTemplates
+    CallTemplate
+    ApplyImports
+    ForEach
+    ValueOf
+    CopyOf
+    Copy
+    Element
+    Attribute
+    Comment
+    ProcessingInstruction
+    If
+    Choose
+    When
+    Otherwise
+    Variable
+    Param
+    Number
+    Message
+    Fallback
+
+    // An element no processor here knows: what its xsl:fallback children
+    // do, or an error, where it is run.
+    Unknown
+}
+
+// A part of an attribute value template (§7.6.2): text, or an expression
+// between braces.
+union XsltAvtPart {
+    Literal(String)
+    Expression(XPathExpression)
+}
+
+struct XsltAvt {
+    var parts: XsltAvtPart[>..]
+}
+
+// An xsl:sort (§10).
+struct XsltSort {
+    var select: XPathExpression
+    var lang: XsltAvt?
+    var dataType: XsltAvt?
+    var order: XsltAvt?
+    var caseOrder: XsltAvt?
+}
+
+// A pattern (§5.2), as its alternatives: each a path from the root of the
+// tree of the nodes it matches, and the default priority it has (§5.5).
+struct XsltPattern {
+    var alternatives: XPathExpression[>..]
+    var priorities: F64[>..]
+
+    // Each alternative's index, by which the nodes it matches are kept.
+    var ids: Int[>..]
+}
+
+// An attribute of a literal result element, its value a template.
+struct XsltLiteralAttribute {
+    var name: String
+    var namespace: String
+    var value: XsltAvt
+}
+
+// An xsl:number's attributes (§7.7).
+struct XsltNumbering {
+    var level: String
+    var count: XsltPattern?
+    var from: XsltPattern?
+    var value: XPathExpression?
+    var format: XsltAvt
+    var groupingSeparator: XsltAvt?
+    var groupingSize: XsltAvt?
+}
+
+// An instruction of a template's body, its attributes read.
+final class XsltInstruction {
+    let kind: XsltKind
+
+    // Where it is, as an error names it: "xsl:value-of", or the literal
+    // result element's name.
+    let at: String
+
+    var children: XsltInstruction[>..] = []
+    var select: XPathExpression? = none
+    var name: XsltAvt? = none
+    var namespace: XsltAvt? = none
+
+    // A text's text; a variable's, a parameter's or a called template's
+    // name; a literal result element's name.
+    var text: String = ""
+    var mode: String? = none
+
+    // disable-output-escaping; an xsl:message's terminate; whether an
+    // xsl:apply-templates has a mode.
+    var flag: Bool = false
+    var params: XsltInstruction[>..] = []
+    var sorts: XsltSort[>..] = []
+    var attributeSets: String[>..] = []
+    var attributes: XsltLiteralAttribute[>..] = []
+
+    // A literal result element's namespace nodes, aliased (§7.1.1).
+    var namespaces: (String, String)[>..] = []
+
+    // The prefixes in scope where it is, for the QNames it names at run time.
+    var scope: [String: String] = [:]
+
+    // A literal result element's namespace.
+    var uri: String = ""
+    var number: XsltNumbering? = none
+
+    // The stylesheet's module it is in, for document() and errors.
+    var base: String = ""
+
+    init(_ kind: XsltKind, _ at: String) {
+        self.kind = kind
+        self.at = at
+    }
+}
+
+// An xsl:template.
+final class XsltTemplate {
+    var name: String? = none
+    var mode: String? = none
+    var pattern: XsltPattern? = none
+    var priority: F64? = none
+    var params: XsltInstruction[>..] = []
+    var body: XsltInstruction[>..] = []
+
+    // Its import precedence, and the least of the stylesheets it imports,
+    // so that xsl:apply-imports finds theirs (§5.6).
+    var precedence: Int = 0
+    var importMin: Int = 0
+
+    // Where it is among all, for the last of equals to win.
+    var position: Int = 0
+}
+
+// A template's alternative of its pattern, as a rule to choose (§5.5).
+struct XsltRule {
+    let template: XsltTemplate
+    let pattern: XPathExpression
+    let priority: F64
+
+    // Which it is, for the nodes it matches, found once a tree.
+    let index: Int
+}
+
+// An xsl:key (§12.2).
+struct XsltKeyDefinition {
+    var pattern: XsltPattern
+    var use: XPathExpression
+}
+
+// An xsl:decimal-format (§12.3).
+struct XsltDecimalFormat {
+    var decimalSeparator: String = "."
+    var groupingSeparator: String = ","
+    var infinity: String = "Infinity"
+    var minusSign: String = "-"
+    var nan: String = "NaN"
+    var percent: String = "%"
+    var perMille: String = "\u{2030}"
+    var zeroDigit: String = "0"
+    var digit: String = "#"
+    var patternSeparator: String = ";"
+}
+
+// xsl:output's attributes (§16), each as the highest precedence has it.
+struct XsltOutputSettings {
+    var method: String? = none
+    var version: String? = none
+    var encoding: String? = none
+    var omitXmlDeclaration: Bool = false
+    var standalone: String? = none
+    var doctypePublic: String? = none
+    var doctypeSystem: String? = none
+    var cdataSectionElements: String[>..] = []
+    var indent: Bool? = none
+    var mediaType: String? = none
+}
+
+// An xsl:strip-space's or xsl:preserve-space's name test (§3.4).
+struct XsltSpaceRule {
+    var namespace: String?
+    var local: String?
+    var strip: Bool
+    var precedence: Int
+    var priority: F64
+}
+
+// A top-level xsl:variable or xsl:param.
+struct XsltGlobal {
+    var instruction: XsltInstruction
+    var precedence: Int
+}
+
+// An xsl:attribute-set: of each element that defines it, in order, the
+// sets it uses first and its attributes.
+struct XsltAttributeSet {
+    var uses: String[>..][>..] = []
+    var attributes: XsltInstruction[>..][>..] = []
+}
+
+// The stylesheet, every module of it read.
+final class XsltStylesheet {
+    var rules: XsltRule[>..] = []
+    var named: [String: XsltTemplate] = [:]
+    var globals: [String: XsltGlobal] = [:]
+    var globalOrder: String[>..] = []
+    var attributeSets: [String: XsltAttributeSet] = [:]
+    var keys: [String: XsltKeyDefinition[>..]] = [:]
+    var decimalFormats: [String: XsltDecimalFormat] = [:]
+
+    // A stylesheet namespace's result prefix and namespace (§7.1.1).
+    var aliases: [String: (String, String)] = [:]
+    var spaceRules: XsltSpaceRule[>..] = []
+    var output: XsltOutputSettings = XsltOutputSettings()
+
+    // Of each attribute of xsl:output, the precedence that set it.
+    var outputPrecedence: [String: Int] = [:]
+
+    // The modules, by their URIs, for document("").
+    var modules: [String: XmlDocument] = [:]
+
+    // The principal module's URI.
+    var base: String = ""
+}
+
+// The QName expanded: its local name, or "{namespace}local" with a prefix
+// the scope binds; none for a prefix it does not.
+fn xsltExpand(_ name: String, _ scope: [String: String]) -> String? {
+    let colon = xmlColon(name)
+    if colon <= 0 {
+        return name
+    }
+
+    guard let namespace = scope[xmlSlice(name, 0, colon)] else {
+        return none
+    }
+
+    return "{\(namespace)}\(xmlLocalName(name))"
+}
+
+// The URI the reference names, from the base: as it is where it is
+// absolute, and otherwise against the base's directory, its '.' and '..'
+// steps resolved.
+fn xsltResolve(_ reference: String, _ base: String) -> String {
+    if reference.isEmpty {
+        return base
+    }
+
+    if xpathFind(base, "\\") >= 0 || xpathFind(reference, "\\") >= 0 {
+        return xsltResolve(reference.replacing("\\", with: "/"), base.replacing("\\", with: "/"))
+    }
+
+    let bytes = reference.utf8
+    if bytes[0] == 0x2F || bytes[0] == 0x5C || xmlColon(reference) > 1 || reference.count > 1 && bytes[1] == 0x3A {
+        return reference
+    }
+
+    var slash = -1
+    var i = 0
+    for b in base.utf8 {
+        if b == 0x2F || b == 0x5C {
+            slash = i
+        }
+
+        i += 1
+    }
+
+    let directory = slash < 0 ? "" : xmlSlice(base, 0, slash + 1)
+    var parts: String[>..] = []
+    for part in (directory + reference).split("/") {
+        if part == "." {
+            continue
+        }
+
+        if part == ".." && !parts.isEmpty && parts[parts.count - 1] != ".." && parts[parts.count - 1] != "" {
+            parts.removeLast()
+            continue
+        }
+
+        parts.append(String(part))
+    }
+
+    return parts.joined(separator: "/")
+}

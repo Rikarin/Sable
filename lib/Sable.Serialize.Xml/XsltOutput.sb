@@ -1,0 +1,778 @@
+module Sable.Serialize.Xml
+
+// Writing a transformation's result tree (§16): the xml, html and text
+// output methods, with the namespace declarations an element's names need;
+// and the numbers of xsl:number (§7.7.1) and format-number() (§12.3).
+
+fn xsltSerialize(_ document: XmlDocument, _ output: XsltOutputSettings) -> String {
+    var method = output.method ?? ""
+    if method.isEmpty {
+        method = "xml"
+        for child in document.children {
+            match child {
+                case .Element(let element) => {
+                    if element.namespace.isEmpty && element.localName.lowercased() == "html" {
+                        method = "html"
+                    }
+
+                    break
+                }
+                case .Text(let text) => {
+                    if !xsltIsSpace(text) {
+                        break
+                    }
+                }
+                case .CData(let text) => {
+                    if !xsltIsSpace(text) {
+                        break
+                    }
+                }
+                default => { }
+            }
+        }
+    }
+
+    let writer = XsltWriter(output, method)
+    if method == "text" {
+        for child in document.children {
+            writer.text(child)
+        }
+
+        return xmlString(writer.bytes)
+    }
+
+    if method == "xml" && !output.omitXmlDeclaration {
+        writer.raw("<?xml version=\"\(output.version ?? "1.0")\" encoding=\"\(output.encoding ?? "UTF-8")\"")
+        if let standalone = output.standalone {
+            writer.raw(" standalone=\"\(standalone)\"")
+        }
+
+        writer.raw("?>")
+        if output.indent ?? false {
+            writer.raw("\n")
+        }
+    }
+
+    var typed = false
+    for child in document.children {
+        if !typed {
+            if let element = child.element {
+                typed = true
+                writer.doctype(element.name)
+            }
+        }
+
+        writer.node(child, [:], 0)
+    }
+
+    return xmlString(writer.bytes)
+}
+
+// The HTML elements with no end tag, and the attributes written as their
+// name alone.
+let xsltEmptyHtml: String[>..] = ["area", "base", "basefont", "br", "col", "frame", "hr", "img", "input", "isindex", "link", "meta", "param"]
+let xsltBooleanHtml: String[>..] = ["checked", "compact", "declare", "defer", "disabled", "ismap", "multiple", "nohref", "noresize", "noshade", "nowrap", "readonly", "selected"]
+
+final class XsltWriter {
+    let output: XsltOutputSettings
+    let method: String
+    var bytes: U8[>..] = []
+
+    // Whether characters past ASCII are written as references.
+    let ascii: Bool
+    var prefixes: Int = 0
+
+    init(_ output: XsltOutputSettings, _ method: String) {
+        self.output = output
+        self.method = method
+        let encoding = (output.encoding ?? "UTF-8").lowercased()
+        ascii = !encoding.hasPrefix("utf")
+    }
+
+    fn raw(_ text: String) {
+        bytes.append(utf8: text)
+    }
+
+    fn doctype(_ name: String) {
+        if let system = output.doctypeSystem {
+            if let pub = output.doctypePublic {
+                raw("<!DOCTYPE \(name) PUBLIC \"\(pub)\" \"\(system)\">\n")
+            } else {
+                raw("<!DOCTYPE \(name) SYSTEM \"\(system)\">\n")
+            }
+        } else if method == "html" {
+            if let pub = output.doctypePublic {
+                raw("<!DOCTYPE html PUBLIC \"\(pub)\">\n")
+            }
+        }
+    }
+
+    // The text of the node and what it holds: the text output method.
+    fn text(_ node: XmlNode) {
+        match node {
+            case .Text(let text)  => raw(text)
+            case .CData(let text) => raw(text)
+            case .Element(let element) => {
+                for child in element.children {
+                    self.text(child)
+                }
+            }
+            default => { }
+        }
+    }
+
+    // The text escaped: `&`, `<`, `>` always; in an attribute `"` and the
+    // white space a parser would change; in HTML's attributes, `&` before
+    // `{` and `<` kept.
+    fn escaped(_ text: String, _ attribute: Bool) {
+        var copy: U8[>..] = []
+        copy.append(utf8: text)
+        var i = 0
+        while i < copy.count {
+            let b = copy[i]
+            if b == 0x26 {
+                if attribute && method == "html" && i + 1 < copy.count && copy[i + 1] == 0x7B {
+                    bytes.append(b)
+                } else {
+                    raw("&amp;")
+                }
+            } else if b == 0x3C {
+                if attribute && method == "html" {
+                    bytes.append(b)
+                } else {
+                    raw("&lt;")
+                }
+            } else if b == 0x3E && !attribute {
+                raw("&gt;")
+            } else if b == 0x22 && attribute {
+                raw("&quot;")
+            } else if b == 0x0A && attribute && method == "xml" {
+                raw("&#10;")
+            } else if b == 0x09 && attribute && method == "xml" {
+                raw("&#9;")
+            } else if b == 0x0D {
+                raw("&#13;")
+            } else if b >= 0x80 && ascii {
+                let code = xmlCode(copy, i)
+                raw("&#\(code);")
+                i += xmlWidth(b)
+                continue
+            } else {
+                bytes.append(b)
+            }
+
+            i += 1
+        }
+    }
+
+    fn node(_ node: XmlNode, _ scope: [String: String], _ level: Int) {
+        match node {
+            case .Text(let text)            => escaped(text, false)
+            case .CData(let text)           => raw(text)
+            case .EntityReference(let name) => raw("&\(name);")
+            case .Comment(let text)         => raw("<!--\(text)-->")
+            case .ProcessingInstruction(let target, let data) => {
+                raw(data.isEmpty ? "<?\(target)" : "<?\(target) \(data)")
+                raw(method == "html" ? ">" : "?>")
+            }
+            case .Element(let element) => self.element(element, scope, level)
+        }
+    }
+
+    fn element(_ element: XmlElement, _ inherited: [String: String], _ level: Int) {
+        var scope = inherited
+        var declared: (String, String)[>..] = []
+        var name = element.name
+        let isHtml = method == "html" && element.namespace.isEmpty
+
+        // The element's own name.
+        var lead = element.prefix
+        if element.namespace.isEmpty {
+            if !lead.isEmpty {
+                lead = ""
+                name = element.localName
+            }
+
+            if !(scope[""] ?? "").isEmpty {
+                declared.append(("", ""))
+                scope[""] = ""
+            }
+        } else if scope[lead] != element.namespace {
+            declared.append((lead, element.namespace))
+            scope[lead] = element.namespace
+        }
+
+        // Its namespace nodes, where they do not clash with its name.
+        for attribute in element.attributes {
+            if !attribute.isNamespaceDeclaration {
+                continue
+            }
+
+            let p = attribute.name == "xmlns" ? "" : attribute.localName
+            var clashes = false
+            for (q, n) in declared {
+                if q == p && n != attribute.value {
+                    clashes = true
+                }
+            }
+
+            if !clashes && scope[p] != attribute.value && !(p.isEmpty && attribute.value.isEmpty && scope[""] == none) {
+                if !(p.isEmpty == false && attribute.value.isEmpty) {
+                    declared.append((p, attribute.value))
+                    scope[p] = attribute.value
+                }
+            }
+        }
+
+        // Its attributes' names.
+        var written: (String, String)[>..] = []
+        for attribute in element.attributes {
+            if attribute.isNamespaceDeclaration {
+                continue
+            }
+
+            if attribute.namespace.isEmpty {
+                written.append((attribute.localName, attribute.value))
+                continue
+            }
+
+            var p = attribute.prefix
+            if p.isEmpty || p == "xmlns" || scope[p] != none && scope[p] != attribute.namespace {
+                p = ""
+                for (q, n) in scope {
+                    if n == attribute.namespace && !q.isEmpty {
+                        p = q
+                    }
+                }
+
+                if p.isEmpty {
+                    while true {
+                        p = "ns\(prefixes)"
+                        prefixes += 1
+                        if scope[p] == none {
+                            break
+                        }
+                    }
+                }
+            }
+
+            if scope[p] != attribute.namespace {
+                declared.append((p, attribute.namespace))
+                scope[p] = attribute.namespace
+            }
+
+            written.append(("\(p):\(attribute.localName)", attribute.value))
+        }
+
+        if (output.indent ?? false) && level > 0 && method != "text" {
+            raw("\n")
+            for _ in 0..<level {
+                raw("  ")
+            }
+        }
+
+        raw("<\(name)")
+        for (p, n) in declared {
+            raw(p.isEmpty ? " xmlns=\"" : " xmlns:\(p)=\"")
+            escaped(n, true)
+            raw("\"")
+        }
+
+        for (n, v) in written {
+            if isHtml && xsltBooleanHtml.contains(n.lowercased()) && n.lowercased() == v.lowercased() {
+                raw(" \(n)")
+                continue
+            }
+
+            raw(" \(n)=\"")
+            escaped(v, true)
+            raw("\"")
+        }
+
+        let lower = element.localName.lowercased()
+        if isHtml {
+            raw(">")
+            if lower == "head" {
+                raw("<META http-equiv=\"Content-Type\" content=\"\(output.mediaType ?? "text/html"); charset=\(output.encoding ?? "UTF-8")\">")
+            }
+
+            if xsltEmptyHtml.contains(lower) {
+                return
+            }
+        } else if element.children.isEmpty {
+            raw(method == "html" ? "></\(name)>" : "/>")
+            return
+        } else {
+            raw(">")
+        }
+
+        let expanded = element.namespace.isEmpty ? element.localName : "{\(element.namespace)}\(element.localName)"
+        let cdata = method == "xml" && output.cdataSectionElements.contains(expanded)
+        var mixed = false
+        for child in element.children {
+            match child {
+                case .Text(_)  => mixed = true
+                case .CData(_) => mixed = true
+                default        => { }
+            }
+        }
+
+        for child in element.children {
+            if cdata {
+                match child {
+                    case .Text(let text) => {
+                        raw("<![CDATA[")
+                        raw(xsltCData(text))
+                        raw("]]>")
+                        continue
+                    }
+                    default => { }
+                }
+            }
+
+            if isHtml && (lower == "script" || lower == "style") {
+                match child {
+                    case .Text(let text) => {
+                        raw(text)
+                        continue
+                    }
+                    default => { }
+                }
+            }
+
+            if mixed {
+                node(child, scope, 0)
+            } else {
+                node(child, scope, level + 1)
+            }
+        }
+
+        if (output.indent ?? false) && !mixed && method != "text" {
+            raw("\n")
+            for _ in 0..<level {
+                raw("  ")
+            }
+        }
+
+        raw("</\(name)>")
+    }
+}
+
+// The text as CDATA's content: a `]]>` in it split across two sections.
+fn xsltCData(_ text: String) -> String {
+    var made = ""
+    var rest = text
+    while true {
+        let at = xpathFind(rest, "]]>")
+        if at < 0 {
+            return made + rest
+        }
+
+        made += xmlSlice(rest, 0, at + 2) + "]]><![CDATA["
+        rest = xmlSlice(rest, at + 2, rest.utf8Count)
+    }
+}
+
+// ---- xsl:number (§7.7.1) --------------------------------------------------
+
+// The numbers formatted by the format string: its tokens of letters and
+// digits, the separators between them, and what is before and after.
+fn xsltFormatNumbers(_ numbers: Int[>..], _ format: String, _ separator: String, _ groupSize: Int) -> String {
+    var codes = xpathScalars(format)
+    var lead: Int[>..] = []
+    var suffix: Int[>..] = []
+    var tokens: Int[>..][>..] = []
+    var separators: Int[>..][>..] = []
+    var i = 0
+    while i < codes.count && !xsltIsAlphanumeric(codes[i]) {
+        lead.append(codes[i])
+        i += 1
+    }
+
+    var end = codes.count
+    while end > i && !xsltIsAlphanumeric(codes[end - 1]) {
+        end -= 1
+    }
+
+    for j in end..<codes.count {
+        suffix.append(codes[j])
+    }
+
+    while i < end {
+        var token: Int[>..] = []
+        while i < end && xsltIsAlphanumeric(codes[i]) {
+            token.append(codes[i])
+            i += 1
+        }
+
+        tokens.append(token)
+        var between: Int[>..] = []
+        while i < end && !xsltIsAlphanumeric(codes[i]) {
+            between.append(codes[i])
+            i += 1
+        }
+
+        if i < end {
+            separators.append(between)
+        }
+    }
+
+    if tokens.isEmpty {
+        tokens.append([0x31])
+    }
+
+    var made = xpathString(lead)
+    for k in 0..<numbers.count {
+        if k > 0 {
+            if separators.isEmpty {
+                made += "."
+            } else {
+                made += xpathString(separators[k - 1 < separators.count ? k - 1 : separators.count - 1])
+            }
+        }
+
+        made += xsltFormatToken(numbers[k], tokens[k < tokens.count ? k : tokens.count - 1], separator, groupSize)
+    }
+
+    if numbers.isEmpty {
+        return made + xpathString(suffix)
+    }
+
+    return made + xpathString(suffix)
+}
+
+fn xsltIsAlphanumeric(_ c: Int) -> Bool {
+    return c >= 0x30 && c <= 0x39 || c >= 0x41 && c <= 0x5A || c >= 0x61 && c <= 0x7A || c > 0x7F
+}
+
+fn xsltFormatToken(_ n: Int, _ token: Int[>..], _ separator: String, _ groupSize: Int) -> String {
+    if token.count == 1 && (token[0] == 0x61 || token[0] == 0x41) && n > 0 {
+        var letters: Int[>..] = []
+        var rest = n
+        while rest > 0 {
+            rest -= 1
+            letters.insert(token[0] + rest % 26, at: 0)
+            rest /= 26
+        }
+
+        return xpathString(letters)
+    }
+
+    if token.count == 1 && (token[0] == 0x69 || token[0] == 0x49) && n > 0 && n < 4000 {
+        let roman = xsltRoman(n)
+        return token[0] == 0x49 ? roman : roman.lowercased()
+    }
+
+    // A decimal token: its width the token's, its zero the token's digit.
+    var width = 1
+    var zero = 0x30
+    if token[token.count - 1] >= 0x30 && token[token.count - 1] <= 0x39 || token.count > 1 {
+        var digits = true
+        for c in token {
+            if !(c >= 0x30 && c <= 0x39) {
+                digits = false
+            }
+        }
+
+        if digits {
+            width = token.count
+        }
+    } else if token[token.count - 1] > 0x7F {
+        zero = token[token.count - 1] - 1
+    }
+
+    var text = "\(n < 0 ? -n : n)"
+    while text.utf8Count < width {
+        text = "0" + text
+    }
+
+    if groupSize > 0 && !separator.isEmpty {
+        var grouped = ""
+        let count = text.utf8Count
+        var k = 0
+        for b in text.utf8 {
+            if k > 0 && (count - k) % groupSize == 0 {
+                grouped += separator
+            }
+
+            grouped += xmlString([b])
+            k += 1
+        }
+
+        text = grouped
+    }
+
+    if zero != 0x30 {
+        var mapped: Int[>..] = []
+        for c in xpathScalars(text) {
+            mapped.append(c >= 0x30 && c <= 0x39 ? zero + c - 0x30 : c)
+        }
+
+        text = xpathString(mapped)
+    }
+
+    return text
+}
+
+fn xsltRoman(_ n: Int) -> String {
+    let values = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+    let symbols = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"]
+    var made = ""
+    var rest = n
+    for i in 0..<values.count {
+        while rest >= values[i] {
+            made += symbols[i]
+            rest -= values[i]
+        }
+    }
+
+    return made
+}
+
+// ---- format-number() (§12.3) --------------------------------------------
+
+// The number written by the pattern, as JDK 1.1's DecimalFormat writes it.
+fn xsltFormatNumber(_ value: F64, _ pattern: String, _ format: XsltDecimalFormat) -> String {
+    if value.isNaN {
+        return format.nan
+    }
+
+    let separator = xpathScalars(format.patternSeparator)
+    let codes = xpathScalars(pattern)
+    var positive: Int[>..] = []
+    var negative: Int[>..] = []
+    var inNegative = false
+    for c in codes {
+        if !separator.isEmpty && c == separator[0] && !inNegative {
+            inNegative = true
+            continue
+        }
+
+        if inNegative {
+            negative.append(c)
+        } else {
+            positive.append(c)
+        }
+    }
+
+    let parts = XsltNumberPattern(positive, format)
+    var lead = parts.lead
+    var suffix = parts.suffix
+    if value < 0 || value == 0 && 1 / value < 0 {
+        if !negative.isEmpty {
+            let other = XsltNumberPattern(negative, format)
+            lead = other.lead
+            suffix = other.suffix
+        } else {
+            lead = format.minusSign + lead
+        }
+    }
+
+    if value.isInfinite {
+        return lead + format.infinity + suffix
+    }
+
+    var magnitude = value < 0 ? -value : value
+    magnitude *= F64(parts.multiplier)
+    var text = xsltRoundDecimal(xpathFormat(magnitude), parts.maxFraction)
+    var integer = text
+    var fraction = ""
+    let point = xpathFind(text, ".")
+    if point >= 0 {
+        integer = xmlSlice(text, 0, point)
+        fraction = xmlSlice(text, point + 1, text.utf8Count)
+    }
+
+    while fraction.utf8Count > parts.minFraction && fraction.hasSuffix("0") {
+        fraction = xmlSlice(fraction, 0, fraction.utf8Count - 1)
+    }
+
+    while fraction.utf8Count < parts.minFraction {
+        fraction += "0"
+    }
+
+    if integer == "0" && parts.minInteger == 0 {
+        integer = fraction.isEmpty ? "0" : ""
+    }
+
+    while integer.utf8Count < parts.minInteger {
+        integer = "0" + integer
+    }
+
+    let zero = xpathScalars(format.zeroDigit)[0]
+    var made: Int[>..] = []
+    let count = integer.utf8Count
+    var k = 0
+    for b in integer.utf8 {
+        if k > 0 && parts.grouping > 0 && (count - k) % parts.grouping == 0 {
+            made.append(contentsOf: xpathScalars(format.groupingSeparator))
+        }
+
+        made.append(zero + Int(b) - 0x30)
+        k += 1
+    }
+
+    if !fraction.isEmpty {
+        made.append(contentsOf: xpathScalars(format.decimalSeparator))
+        for b in fraction.utf8 {
+            made.append(zero + Int(b) - 0x30)
+        }
+    }
+
+    return lead + xpathString(made) + suffix
+}
+
+// A subpattern of format-number(): what is before and after the number,
+// its digits, and the multiplier its % or ‰ gives.
+struct XsltNumberPattern {
+    var lead: String = ""
+    var suffix: String = ""
+    var minInteger: Int = 0
+    var minFraction: Int = 0
+    var maxFraction: Int = 0
+    var grouping: Int = 0
+    var multiplier: Int = 1
+
+    init(_ codes: Int[>..], _ format: XsltDecimalFormat) {
+        let digit = xpathScalars(format.digit)[0]
+        let zero = xpathScalars(format.zeroDigit)[0]
+        let point = xpathScalars(format.decimalSeparator)[0]
+        let group = xpathScalars(format.groupingSeparator)[0]
+        let percent = xpathScalars(format.percent)[0]
+        let perMille = xpathScalars(format.perMille)[0]
+        var i = 0
+        var before: Int[>..] = []
+        while i < codes.count && codes[i] != digit && codes[i] != zero && codes[i] != point && codes[i] != group {
+            before.append(codes[i])
+            i += 1
+        }
+
+        var inFraction = false
+        var sinceGroup = -1
+        while i < codes.count && (codes[i] == digit || codes[i] == zero || codes[i] == point || codes[i] == group) {
+            let c = codes[i]
+            if c == point {
+                inFraction = true
+            } else if c == group {
+                sinceGroup = 0
+            } else if inFraction {
+                maxFraction += 1
+                if c == zero {
+                    minFraction += 1
+                }
+            } else {
+                if c == zero {
+                    minInteger += 1
+                }
+
+                if sinceGroup >= 0 {
+                    sinceGroup += 1
+                }
+            }
+
+            i += 1
+        }
+
+        grouping = sinceGroup > 0 ? sinceGroup : 0
+        var after: Int[>..] = []
+        while i < codes.count {
+            after.append(codes[i])
+            i += 1
+        }
+
+        for c in before {
+            if c == percent {
+                multiplier = 100
+            } else if c == perMille {
+                multiplier = 1000
+            }
+        }
+
+        for c in after {
+            if c == percent {
+                multiplier = 100
+            } else if c == perMille {
+                multiplier = 1000
+            }
+        }
+
+        lead = xpathString(before)
+        suffix = xpathString(after)
+        if minInteger == 0 && maxFraction == 0 {
+            minInteger = 1
+        }
+    }
+}
+
+// The decimal text rounded to that many digits after its point, halves to
+// even.
+fn xsltRoundDecimal(_ text: String, _ places: Int) -> String {
+    let point = xpathFind(text, ".")
+    if point < 0 {
+        return text
+    }
+
+    let fraction = text.utf8Count - point - 1
+    if fraction <= places {
+        return text
+    }
+
+    var digits: U8[>..] = []
+    for b in text.utf8 {
+        if b != 0x2E {
+            digits.append(b)
+        }
+    }
+
+    let keep = point + places
+    let next = digits[keep]
+    var exactHalf = next == 0x35
+    for j in keep + 1..<digits.count {
+        if digits[j] != 0x30 {
+            exactHalf = false
+        }
+    }
+
+    var up = next > 0x35 || next == 0x35 && !exactHalf
+    if exactHalf {
+        up = keep > 0 && (digits[keep - 1] - 0x30) % 2 == 1
+    }
+
+    var kept: U8[>..] = []
+    for j in 0..<keep {
+        kept.append(digits[j])
+    }
+
+    if up {
+        var j = kept.count - 1
+        while j >= 0 {
+            if kept[j] == 0x39 {
+                kept[j] = 0x30
+                j -= 1
+            } else {
+                kept[j] += 1
+                break
+            }
+        }
+
+        if j < 0 {
+            kept.insert(0x31, at: 0)
+        }
+    }
+
+    let integerCount = kept.count - places
+    var made: U8[>..] = []
+    for j in 0..<kept.count {
+        if j == integerCount {
+            made.append(0x2E)
+        }
+
+        made.append(kept[j])
+    }
+
+    if integerCount == 0 {
+        made.insert(0x30, at: 0)
+    }
+
+    return xmlString(made)
+}

@@ -23,6 +23,8 @@ python3 -I tools/conformance/csv/run.py data/csv-spectrum
 python3 -I tools/conformance/protobuf/run.py data/protobuf
 python3 -I tools/conformance/yaml/run.py data/yaml-test-suite
 python3 -I tools/conformance/xml/run.py data/xmlconf
+python3 -I tools/conformance/xml/xslt-fetch.py data/xslt
+python3 -I tools/conformance/xml/xslt-run.py data/xslt [--only id-prefix] [--show N]
 python3 -I tools/conformance/json/fetch.py data/JSONTestSuite
 python3 -I tools/conformance/json/run.py data/JSONTestSuite
 python3 -I tools/conformance/jsonpath/run.py data/jsonpath-compliance-test-suite
@@ -698,6 +700,28 @@ the fifth, the optional `error` cases and cases that need an external
 entity or subset read are skipped, by their reason. At this writing 1727
 pass, none fail and 858 are skipped.
 
+## xml: the OASIS XSLT 1.0 conformance suite
+
+https://www.oasis-open.org/committees/download.php/12171/XSLT-testsuite-04.ZIP
+(SHA-256 `66750e63…c7d736bd7bd5`), the OASIS XSLT/XPath Conformance TC's
+suite of 2004, which `xslt-fetch.py` downloads, checks and unpacks (its
+`TESTS`: the catalog and the Lotus/Xalan and Microsoft cases). `xslt-run.py`
+runs each case of the catalog with `XslTransform`: a `standard` one must give
+the reference output and an `execution-error` one must be an error. Outputs
+are compared as XML where the reference is XML (more than one element or
+text at the top let): names, attributes in any order, text with white space
+at its ends and between elements left out (an indenting processor adds it),
+comments and processing instructions, namespace declarations not compared;
+otherwise as text with white space runs made one. Cases compared by hand
+are skipped, and those `KNOWN` lists, each by why it is not claimed: errors
+XSLT 1.0 lets a processor recover from that the Microsoft cases want
+raised, encodings the reader does not read, external DTDs and URIs
+outside the suite, numbering and sorting by a language's rules, and
+serialization details (HTML entities, encodings, indentation) the
+references have otherwise. At this writing 2724 pass, none fail and 449
+are skipped (Lotus 1626 of 1669, Microsoft 846 standard of 1073 and 252
+execution-error of 431).
+
 ## xpath: System.Xml.XPath
 
 No data to download: `xpath/reference.cs` evaluates 281 XPath 1.0
@@ -709,7 +733,8 @@ written as `string()` writes them). Its head says how to make it again.
 What XPath 1.0 leaves to the implementation is asked only as both must
 agree on it: the namespace axis by count or by name, not by order, and
 `id()`, which with no DTD finds nothing in .NET, not at all (Sable's
-finds elements by `xml:id`). There is no official XPath 1.0 test suite
+finds elements by `xml:id` and by the attributes a DTD declares of type
+ID). There is no official XPath 1.0 test suite
 apart from XSLT's.
 
 ## xmlserializer: System.Xml.Serialization

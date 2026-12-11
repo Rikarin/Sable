@@ -1,0 +1,1231 @@
+module Sable.Serialize.Xml
+
+import Sable.IO
+
+/// An XSLT 1.0 stylesheet, compiled once and applied to any number of
+/// documents (https://www.w3.org/TR/1999/REC-xslt-19991116): .NET's
+/// `XslCompiledTransform`. Templates and modes, named templates and
+/// parameters, variables, keys, `xsl:number`, sorting, `format-number`,
+/// `document()`, imports and includes, attribute sets, namespace aliases,
+/// `xsl:strip-space`, and the xml, html and text output methods; EXSLT's
+/// and MSXML's `node-set()`. Expressions are XPath 1.0, as `XPath` reads
+/// them.
+///
+/// A module the stylesheet imports or includes, and a document `document()`
+/// names, is read by `resolver` from its URI, resolved against the URI of
+/// the module or document that names it; by default from the file system.
+///
+/// ```sable
+/// let stylesheet = try! Xml.parse("""
+///     <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+///       <xsl:output omit-xml-declaration="yes"/>
+///       <xsl:template match="/shop">
+///         <list><xsl:apply-templates select="item"><xsl:sort select="@price" data-type="number"/></xsl:apply-templates></list>
+///       </xsl:template>
+///       <xsl:template match="item"><i><xsl:value-of select="concat(., ':', @price)"/></i></xsl:template>
+///     </xsl:stylesheet>
+///     """)
+/// let transform = try! XslTransform(stylesheet)
+/// let shop = try! Xml.parse("<shop><item price='5'>cake</item><item price='3'>tea</item></shop>")
+/// assert(try! transform.transform(shop) == "<list><i>tea:3</i><i>cake:5</i></list>")
+/// ```
+public final class XslTransform {
+    let sheet: XsltStylesheet
+    let resolver: (String) -> XmlDocument?
+
+    /// What the stylesheet's `xsl:message`s said, in the last transformation.
+    public private(set) var messages: String[>..] = []
+
+    /// The stylesheet compiled, its URI the base its imports, includes and
+    /// `document()` calls are resolved against.
+    public init(_ stylesheet: XmlDocument, uri: String = "", resolver: ((String) -> XmlDocument?)? = none) throws(XsltError) {
+        var reader: (String) -> XmlDocument? = { uri in xsltReadFile(uri) }
+        if let given = resolver {
+            reader = given
+        }
+
+        self.resolver = reader
+        let compiler = XsltCompiler(reader)
+        try compiler.compile(stylesheet, uri)
+        sheet = compiler.sheet
+    }
+
+    /// The document transformed, written as the stylesheet's `xsl:output`
+    /// has it. Parameters are the global `xsl:param`s', by name.
+    ///
+    /// ```sable
+    /// let transform = try! XslTransform(try! Xml.parse("""
+    ///     <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///       <xsl:output method="text"/>
+    ///       <xsl:param name="greeting" select="'hello'"/>
+    ///       <xsl:template match="/"><xsl:value-of select="concat($greeting, ', ', name)"/></xsl:template>
+    ///     </xsl:stylesheet>
+    ///     """))
+    /// let document = try! Xml.parse("<name>world</name>")
+    /// assert(try! transform.transform(document) == "hello, world")
+    /// assert(try! transform.transform(document, parameters: ["greeting": .Text("hi")]) == "hi, world")
+    /// ```
+    public fn transform(_ document: XmlDocument, uri: String = "", parameters: [String: XPathValue] = [:]) throws(XsltError) -> String {
+        let context = XsltContext(sheet, resolver, parameters)
+        let result = try context.run(document, uri)
+        messages = context.messages
+        return xsltSerialize(result, sheet.output)
+    }
+
+    /// The document transformed into a tree: the result's nodes, at the top
+    /// of a document that may hold text and more than one element.
+    public fn transformToDocument(_ document: XmlDocument, uri: String = "", parameters: [String: XPathValue] = [:]) throws(XsltError) -> XmlDocument {
+        let context = XsltContext(sheet, resolver, parameters)
+        let result = try context.run(document, uri)
+        messages = context.messages
+        return result
+    }
+}
+
+// The document at the path, or none where it cannot be read or is not XML.
+fn xsltReadFile(_ uri: String) -> XmlDocument? {
+    var path = uri
+    if path.hasPrefix("file:///") {
+        path = xmlSlice(path, 8, path.utf8Count)
+    } else if path.hasPrefix("file:") {
+        path = xmlSlice(path, 5, path.utf8Count)
+    }
+
+    guard let bytes = try? File.readBytes(path) else {
+        return none
+    }
+
+    return try? Xml.parse(bytes: bytes)
+}
+
+// The names of the instructions (§2.2 and on), for element-available().
+let xsltInstructions: String[>..] = [
+    "apply-templates", "call-template", "apply-imports", "for-each", "value-of", "copy-of", "copy", "element",
+    "attribute", "comment", "processing-instruction", "if", "choose", "variable", "number", "message", "fallback",
+    "text",
+]
+
+// Reads a stylesheet's modules into an XsltStylesheet.
+final class XsltCompiler {
+    let sheet: XsltStylesheet = XsltStylesheet()
+    let resolver: (String) -> XmlDocument?
+    var precedence: Int = 0
+    var templates: XsltTemplate[>..] = []
+    var patterns: Int = 0
+
+    // The modules being read, against an include or import of itself.
+    var reading: String[>..] = []
+
+    init(_ resolver: @escaping (String) -> XmlDocument?) {
+        self.resolver = resolver
+    }
+
+    fn compile(_ document: XmlDocument, _ uri: String) throws(XsltError) {
+        sheet.base = uri
+        guard let root = xsltRootElement(document) else {
+            throw XsltError("a stylesheet with no element")
+        }
+
+        if root.namespace != xsltNamespace || root.localName != "stylesheet" && root.localName != "transform" {
+            try simplified(root, document, uri)
+        } else {
+            _ = try readModule(document, uri)
+        }
+
+        var order: Int[>..] = []
+        for i in 0..<sheet.rules.count {
+            order.append(i)
+        }
+
+        let rules = sheet.rules
+        order.sort { a, b in
+            let x = rules[a]
+            let y = rules[b]
+            if x.template.precedence != y.template.precedence {
+                return x.template.precedence > y.template.precedence
+            }
+
+            if x.priority != y.priority {
+                return x.priority > y.priority
+            }
+
+            return x.template.position > y.template.position
+        }
+
+        var sorted: XsltRule[>..] = []
+        for i in order {
+            sorted.append(rules[i])
+        }
+
+        sheet.rules = sorted
+    }
+
+    // A literal result element as the stylesheet (§2.3): a template for
+    // the root node.
+    fn simplified(_ root: XmlElement, _ document: XmlDocument, _ uri: String) throws(XsltError) {
+        if root.attribute("version", namespace: xsltNamespace) == none {
+            throw XsltError("\(root.name): a stylesheet is xsl:stylesheet, or an element with xsl:version")
+        }
+
+        sheet.modules[uri] = document
+        precedence += 1
+        let template = XsltTemplate()
+        template.precedence = precedence
+        template.importMin = precedence
+        template.position = templates.count
+        templates.append(template)
+        template.pattern = try pattern("/", root, "the stylesheet")
+        template.body = [try instruction(root, uri, false)]
+        addRules(template)
+    }
+
+    // Reads the module and what it imports and includes; its precedence.
+    fn readModule(_ document: XmlDocument, _ uri: String) throws(XsltError) -> Int {
+        if reading.contains(uri) && !uri.isEmpty {
+            throw XsltError("the stylesheet \(uri) imports or includes itself")
+        }
+
+        reading.append(uri)
+        sheet.modules[uri] = document
+        guard let root = xsltRootElement(document) else {
+            throw XsltError("\(uri): a stylesheet with no element")
+        }
+
+        var tops: (XmlElement, String)[>..] = []
+        var imports: (XmlElement, String)[>..] = []
+        try gather(root, uri, &tops, &imports)
+        let least = precedence + 1
+        for (element, base) in imports {
+            let href = try attributeValue(element, "href")
+            let target = xsltResolve(href, base)
+            guard let imported = resolver(target) else {
+                throw XsltError("xsl:import: \(target) cannot be read")
+            }
+
+            if let top = xsltRootElement(imported) {
+                if top.namespace != xsltNamespace {
+                    throw XsltError("xsl:import: \(target) is no xsl:stylesheet")
+                }
+            }
+
+            _ = try readModule(imported, target)
+        }
+
+        precedence += 1
+        let own = precedence
+        for (element, base) in tops {
+            try topLevel(element, base, own, least)
+        }
+
+        reading.removeLast()
+        return own
+    }
+
+    // The top-level elements of the module, those of what it includes in
+    // their place, and its imports, which come first (§2.6.2).
+    fn gather(_ root: XmlElement, _ uri: String, _ tops: inout (XmlElement, String)[>..], _ imports: inout (XmlElement, String)[>..]) throws(XsltError) {
+        if root.namespace != xsltNamespace || root.localName != "stylesheet" && root.localName != "transform" {
+            throw XsltError("\(uri): \(root.name) is no xsl:stylesheet")
+        }
+
+        if root.attribute("version") == none {
+            throw XsltError("\(root.name): a stylesheet has a version")
+        }
+
+        for element in root.elements {
+            if element.namespace == xsltNamespace && element.localName == "import" {
+                imports.append((element, uri))
+            } else if element.namespace == xsltNamespace && element.localName == "include" {
+                let href = try attributeValue(element, "href")
+                let target = xsltResolve(href, uri)
+                if reading.contains(target) {
+                    throw XsltError("xsl:include: \(target) includes itself")
+                }
+
+                guard let included = resolver(target) else {
+                    throw XsltError("xsl:include: \(target) cannot be read")
+                }
+
+                guard let top = xsltRootElement(included) else {
+                    throw XsltError("xsl:include: \(target) has no element")
+                }
+
+                sheet.modules[target] = included
+                reading.append(target)
+                if top.namespace != xsltNamespace {
+                    // A literal result element as the stylesheet included.
+                    tops.append((top, target))
+                } else {
+                    try gather(top, target, &tops, &imports)
+                }
+
+                reading.removeLast()
+            } else {
+                tops.append((element, uri))
+            }
+        }
+    }
+
+    fn topLevel(_ element: XmlElement, _ base: String, _ precedence: Int, _ least: Int) throws(XsltError) {
+        if element.namespace != xsltNamespace {
+            if element.namespace.isEmpty {
+                throw XsltError("\(element.name): a top-level element is in a namespace")
+            }
+
+            if element.parent?.namespace != xsltNamespace {
+                // An included module that is a literal result element.
+                let template = XsltTemplate()
+                template.precedence = precedence
+                template.importMin = least
+                template.position = templates.count
+                templates.append(template)
+                template.pattern = try pattern("/", element, "the stylesheet")
+                template.body = [try instruction(element, base, false)]
+                addRules(template)
+            }
+
+            return
+        }
+
+        let forwards = xsltForwards(element)
+        match element.localName {
+            case "template" => {
+                let template = XsltTemplate()
+                template.precedence = precedence
+                template.importMin = least
+                template.position = templates.count
+                templates.append(template)
+                let scope = xsltScope(element)
+                if let name = element.attribute("name") {
+                    guard let expanded = xsltExpand(name, scope) else {
+                        throw XsltError("xsl:template: no namespace for \(name)")
+                    }
+
+                    template.name = expanded
+                    if let other = sheet.named[expanded] {
+                        if other.precedence == precedence {
+                            throw XsltError("xsl:template: two templates are named \(name)")
+                        }
+
+                        if other.precedence < precedence {
+                            sheet.named[expanded] = template
+                        }
+                    } else {
+                        sheet.named[expanded] = template
+                    }
+                }
+
+                if let mode = element.attribute("mode") {
+                    template.mode = xsltExpand(mode, scope) ?? mode
+                }
+
+                if let priority = element.attribute("priority") {
+                    let value = xpathNumber(priority)
+                    if value.isNaN {
+                        throw XsltError("xsl:template: the priority \(priority) is no number")
+                    }
+
+                    template.priority = value
+                }
+
+                if let matching = element.attribute("match") {
+                    template.pattern = try pattern(matching, element, "xsl:template")
+                } else if template.name == none {
+                    throw XsltError("xsl:template: a template has a match or a name")
+                } else if template.mode != none {
+                    throw XsltError("xsl:template: a template with a mode has a match")
+                }
+
+                template.body = try body(element, base, false)
+                addRules(template)
+            }
+            case "variable", "param" => {
+                let made = try instruction(element, base, false)
+                if let other = sheet.globals[made.text] {
+                    if other.precedence == precedence {
+                        throw XsltError("xsl:\(element.localName): two top-level variables are named \(made.text)")
+                    }
+
+                    if other.precedence > precedence {
+                        return
+                    }
+                } else {
+                    sheet.globalOrder.append(made.text)
+                }
+
+                sheet.globals[made.text] = XsltGlobal(instruction: made, precedence: precedence)
+            }
+            case "key" => {
+                let scope = xsltScope(element)
+                let name = try attributeValue(element, "name")
+                guard let expanded = xsltExpand(name, scope) else {
+                    throw XsltError("xsl:key: no namespace for \(name)")
+                }
+
+                let matching = try pattern(try attributeValue(element, "match"), element, "xsl:key")
+                let use = try expression(try attributeValue(element, "use"), element, "xsl:key")
+                var all = sheet.keys[expanded] ?? []
+                all.append(XsltKeyDefinition(pattern: matching, use: use))
+                sheet.keys[expanded] = all
+            }
+            case "decimal-format" => {
+                var format = XsltDecimalFormat()
+                var name = ""
+                if let given = element.attribute("name") {
+                    name = xsltExpand(given, xsltScope(element)) ?? given
+                }
+
+                for attribute in element.attributes {
+                    let value = attribute.value
+                    match attribute.name {
+                        case "decimal-separator"  => format.decimalSeparator = value
+                        case "grouping-separator" => format.groupingSeparator = value
+                        case "infinity"           => format.infinity = value
+                        case "minus-sign"         => format.minusSign = value
+                        case "NaN"                => format.nan = value
+                        case "percent"            => format.percent = value
+                        case "per-mille"          => format.perMille = value
+                        case "zero-digit"         => format.zeroDigit = value
+                        case "digit"              => format.digit = value
+                        case "pattern-separator"  => format.patternSeparator = value
+                        default                   => { }
+                    }
+                }
+
+                sheet.decimalFormats[name] = format
+            }
+            case "output" => {
+                try output(element, precedence)
+            }
+            case "strip-space", "preserve-space" => {
+                let scope = xsltScope(element)
+                let strip = element.localName == "strip-space"
+                for name in (try attributeValue(element, "elements")).splitWhitespace() {
+                    let text = String(name)
+                    if text == "*" {
+                        sheet.spaceRules.append(XsltSpaceRule(namespace: none, local: none, strip: strip, precedence: precedence, priority: -0.5))
+                    } else if text.hasSuffix(":*") {
+                        let lead = xmlSlice(text, 0, text.utf8Count - 2)
+                        guard let namespace = scope[lead] else {
+                            throw XsltError("xsl:\(element.localName): no namespace for \(text)")
+                        }
+
+                        sheet.spaceRules.append(XsltSpaceRule(namespace: namespace, local: none, strip: strip, precedence: precedence, priority: -0.25))
+                    } else {
+                        let colon = xmlColon(text)
+                        var namespace = ""
+                        if colon > 0 {
+                            guard let bound = scope[xmlSlice(text, 0, colon)] else {
+                                throw XsltError("xsl:\(element.localName): no namespace for \(text)")
+                            }
+
+                            namespace = bound
+                        }
+
+                        sheet.spaceRules.append(XsltSpaceRule(namespace: namespace, local: xmlLocalName(text), strip: strip, precedence: precedence, priority: 0))
+                    }
+                }
+            }
+            case "attribute-set" => {
+                let scope = xsltScope(element)
+                let name = try attributeValue(element, "name")
+                guard let expanded = xsltExpand(name, scope) else {
+                    throw XsltError("xsl:attribute-set: no namespace for \(name)")
+                }
+
+                var set = sheet.attributeSets[expanded] ?? XsltAttributeSet()
+                set.uses.append(try attributeSets(element.attribute("use-attribute-sets"), scope))
+                var attributes: XsltInstruction[>..] = []
+                for child in element.elements {
+                    if child.namespace != xsltNamespace || child.localName != "attribute" {
+                        throw XsltError("xsl:attribute-set: \(child.name) in an attribute set")
+                    }
+
+                    attributes.append(try instruction(child, base, false))
+                }
+
+                set.attributes.append(attributes)
+
+                sheet.attributeSets[expanded] = set
+            }
+            case "namespace-alias" => {
+                let scope = xsltScope(element)
+                let from = try attributeValue(element, "stylesheet-prefix")
+                let to = try attributeValue(element, "result-prefix")
+                let fromKey = from == "#default" ? "" : from
+                let toKey = to == "#default" ? "" : to
+                guard let fromNamespace = fromKey.isEmpty ? scope[""] ?? "" : scope[fromKey] else {
+                    throw XsltError("xsl:namespace-alias: no namespace for \(from)")
+                }
+
+                guard let toNamespace = toKey.isEmpty ? scope[""] ?? "" : scope[toKey] else {
+                    throw XsltError("xsl:namespace-alias: no namespace for \(to)")
+                }
+
+                sheet.aliases[fromNamespace] = (toKey, toNamespace)
+            }
+            default => {
+                if !forwards {
+                    throw XsltError("xsl:\(element.localName): no such top-level element")
+                }
+            }
+        }
+    }
+
+    fn output(_ element: XmlElement, _ precedence: Int) throws(XsltError) {
+        let scope = xsltScope(element)
+        for attribute in element.attributes {
+            if attribute.isNamespaceDeclaration || !attribute.namespace.isEmpty {
+                continue
+            }
+
+            let name = attribute.name
+            let value = xmlTrimmed(attribute.value)
+            if name == "cdata-section-elements" {
+                for each in value.splitWhitespace() {
+                    let text = String(each)
+                    let colon = xmlColon(text)
+                    var expanded = text
+                    if colon > 0 {
+                        expanded = xsltExpand(text, scope) ?? text
+                    } else if let space = scope[""] {
+                        if !space.isEmpty {
+                            expanded = "{\(space)}\(text)"
+                        }
+                    }
+
+                    sheet.output.cdataSectionElements.append(expanded)
+                }
+
+                continue
+            }
+
+            if let set = sheet.outputPrecedence[name] {
+                if set > precedence {
+                    continue
+                }
+            }
+
+            sheet.outputPrecedence[name] = precedence
+            match name {
+                case "method" => {
+                    if value != "xml" && value != "html" && value != "text" && xmlColon(value) <= 0 {
+                        throw XsltError("xsl:output: no output method \(value)")
+                    }
+
+                    sheet.output.method = value
+                }
+                case "version"              => sheet.output.version = value
+                case "encoding"             => sheet.output.encoding = value
+                case "omit-xml-declaration" => sheet.output.omitXmlDeclaration = value == "yes"
+                case "standalone"           => sheet.output.standalone = value
+                case "doctype-public"       => sheet.output.doctypePublic = value
+                case "doctype-system"       => sheet.output.doctypeSystem = value
+                case "indent"               => sheet.output.indent = value == "yes"
+                case "media-type"           => sheet.output.mediaType = value
+                default                     => { }
+            }
+        }
+    }
+
+    fn addRules(_ template: XsltTemplate) {
+        guard let matching = template.pattern else {
+            return
+        }
+
+        for i in 0..<matching.alternatives.count {
+            sheet.rules.append(XsltRule(template: template, pattern: matching.alternatives[i], priority: template.priority ?? matching.priorities[i], index: matching.ids[i]))
+        }
+    }
+
+    // ---- Bodies ----------------------------------------------------------
+
+    // The instructions of the element's children.
+    fn body(_ element: XmlElement, _ base: String, _ preserve: Bool) throws(XsltError) -> XsltInstruction[>..] {
+        var keep = preserve
+        if let space = element.attribute("space", namespace: xmlNamespaceXml) {
+            keep = space == "preserve"
+        }
+
+        var all: XsltInstruction[>..] = []
+        for child in element.children {
+            match child {
+                case .Element(let inner) => all.append(try instruction(inner, base, keep))
+                case .Text(let text) => {
+                    if keep || !xsltIsSpace(text) {
+                        let made = XsltInstruction(.Text, "text")
+                        made.text = text
+                        all.append(made)
+                    }
+                }
+                case .CData(let text) => {
+                    let made = XsltInstruction(.Text, "text")
+                    made.text = text
+                    all.append(made)
+                }
+                default => { }
+            }
+        }
+
+        // Adjacent texts as one.
+        var merged: XsltInstruction[>..] = []
+        for each in all {
+            if each.kind == .Text && !each.flag && !merged.isEmpty && merged[merged.count - 1].kind == .Text && !merged[merged.count - 1].flag {
+                merged[merged.count - 1].text += each.text
+            } else {
+                merged.append(each)
+            }
+        }
+
+        return merged
+    }
+
+    fn instruction(_ element: XmlElement, _ base: String, _ preserve: Bool) throws(XsltError) -> XsltInstruction {
+        if element.namespace != xsltNamespace {
+            return try literal(element, base, preserve)
+        }
+
+        let name = element.localName
+        let at = "xsl:\(name)"
+        let scope = xsltScope(element)
+        let forwards = xsltForwards(element)
+        var made = XsltInstruction(.Unknown, at)
+        made.scope = scope
+        made.base = base
+        match name {
+            case "apply-templates" => {
+                made = XsltInstruction(.ApplyTemplates, at)
+                if let select = element.attribute("select") {
+                    made.select = try expression(select, element, at)
+                }
+
+                if let mode = element.attribute("mode") {
+                    made.mode = xsltExpand(mode, scope) ?? mode
+                }
+
+                for child in element.elements {
+                    if child.namespace == xsltNamespace && child.localName == "sort" {
+                        made.sorts.append(try sort(child))
+                    } else if child.namespace == xsltNamespace && child.localName == "with-param" {
+                        made.params.append(try parameter(child, base, preserve))
+                    } else if !forwards {
+                        throw XsltError("\(at): \(child.name) in xsl:apply-templates")
+                    }
+                }
+            }
+            case "call-template" => {
+                made = XsltInstruction(.CallTemplate, at)
+                let called = try attributeValue(element, "name")
+                guard let expanded = xsltExpand(called, scope) else {
+                    throw XsltError("\(at): no namespace for \(called)")
+                }
+
+                made.text = expanded
+                for child in element.elements {
+                    if child.namespace == xsltNamespace && child.localName == "with-param" {
+                        made.params.append(try parameter(child, base, preserve))
+                    } else if !forwards {
+                        throw XsltError("\(at): \(child.name) in xsl:call-template")
+                    }
+                }
+            }
+            case "apply-imports" => {
+                made = XsltInstruction(.ApplyImports, at)
+            }
+            case "for-each" => {
+                made = XsltInstruction(.ForEach, at)
+                made.select = try expression(try attributeValue(element, "select"), element, at)
+                var rest: XsltInstruction[>..] = []
+                var sorting = true
+                for each in try body(element, base, preserve) {
+                    if each.at == "xsl:sort" {
+                        if !sorting {
+                            throw XsltError("\(at): an xsl:sort after the body begins")
+                        }
+                    } else {
+                        sorting = false
+                        rest.append(each)
+                    }
+                }
+
+                for child in element.elements {
+                    if child.namespace == xsltNamespace && child.localName == "sort" {
+                        made.sorts.append(try sort(child))
+                    }
+                }
+
+                made.children = rest
+            }
+            case "sort" => {
+                // Read by its xsl:for-each or xsl:apply-templates.
+                made = XsltInstruction(.Fallback, at)
+            }
+            case "value-of" => {
+                made = XsltInstruction(.ValueOf, at)
+                made.select = try expression(try attributeValue(element, "select"), element, at)
+                made.flag = element.attribute("disable-output-escaping") == "yes"
+            }
+            case "copy-of" => {
+                made = XsltInstruction(.CopyOf, at)
+                made.select = try expression(try attributeValue(element, "select"), element, at)
+            }
+            case "copy" => {
+                made = XsltInstruction(.Copy, at)
+                made.attributeSets = try attributeSets(element.attribute("use-attribute-sets"), scope)
+                made.children = try body(element, base, preserve)
+            }
+            case "element" => {
+                made = XsltInstruction(.Element, at)
+                made.name = try avt(try attributeValue(element, "name"), element, at)
+                if let namespace = element.attribute("namespace") {
+                    made.namespace = try avt(namespace, element, at)
+                }
+
+                made.attributeSets = try attributeSets(element.attribute("use-attribute-sets"), scope)
+                made.children = try body(element, base, preserve)
+            }
+            case "attribute" => {
+                made = XsltInstruction(.Attribute, at)
+                made.name = try avt(try attributeValue(element, "name"), element, at)
+                if let namespace = element.attribute("namespace") {
+                    made.namespace = try avt(namespace, element, at)
+                }
+
+                made.children = try body(element, base, preserve)
+            }
+            case "comment" => {
+                made = XsltInstruction(.Comment, at)
+                made.children = try body(element, base, preserve)
+            }
+            case "processing-instruction" => {
+                made = XsltInstruction(.ProcessingInstruction, at)
+                made.name = try avt(try attributeValue(element, "name"), element, at)
+                made.children = try body(element, base, preserve)
+            }
+            case "text" => {
+                made = XsltInstruction(.Text, at)
+                for child in element.children {
+                    match child {
+                        case .Text(let text)  => made.text += text
+                        case .CData(let text) => made.text += text
+                        case .Element(let inner) => {
+                            throw XsltError("\(at): \(inner.name) in xsl:text")
+                        }
+                        default => { }
+                    }
+                }
+
+                made.flag = element.attribute("disable-output-escaping") == "yes"
+            }
+            case "if" => {
+                made = XsltInstruction(.If, at)
+                made.select = try expression(try attributeValue(element, "test"), element, at)
+                made.children = try body(element, base, preserve)
+            }
+            case "choose" => {
+                made = XsltInstruction(.Choose, at)
+                var otherwise = false
+                for child in element.elements {
+                    if child.namespace != xsltNamespace || child.localName != "when" && child.localName != "otherwise" {
+                        throw XsltError("\(at): \(child.name) in xsl:choose")
+                    }
+
+                    if otherwise {
+                        throw XsltError("\(at): xsl:\(child.localName) after xsl:otherwise")
+                    }
+
+                    let branch = XsltInstruction(child.localName == "when" ? .When : .Otherwise, "xsl:\(child.localName)")
+                    branch.scope = xsltScope(child)
+                    if child.localName == "when" {
+                        branch.select = try expression(try attributeValue(child, "test"), child, "xsl:when")
+                    } else {
+                        otherwise = true
+                    }
+
+                    branch.children = try body(child, base, preserve)
+                    made.children.append(branch)
+                }
+
+                for child in element.children {
+                    match child {
+                        case .Text(let text) => {
+                            if !xsltIsSpace(text) {
+                                throw XsltError("\(at): text in xsl:choose")
+                            }
+                        }
+                        default => { }
+                    }
+                }
+
+                if made.children.isEmpty {
+                    throw XsltError("\(at): an xsl:choose has an xsl:when")
+                }
+            }
+            case "variable", "param", "with-param" => {
+                made = try parameter(element, base, preserve)
+            }
+            case "number" => {
+                made = XsltInstruction(.Number, at)
+                var numbering = XsltNumbering(level: element.attribute("level") ?? "single", count: none, from: none, value: none, format: try avt(element.attribute("format") ?? "1", element, at), groupingSeparator: none, groupingSize: none)
+                if numbering.level != "single" && numbering.level != "multiple" && numbering.level != "any" {
+                    throw XsltError("\(at): no level \(numbering.level)")
+                }
+
+                if let count = element.attribute("count") {
+                    numbering.count = try pattern(count, element, at)
+                }
+
+                if let from = element.attribute("from") {
+                    numbering.from = try pattern(from, element, at)
+                }
+
+                if let value = element.attribute("value") {
+                    numbering.value = try expression(value, element, at)
+                }
+
+                if let separator = element.attribute("grouping-separator") {
+                    numbering.groupingSeparator = try avt(separator, element, at)
+                }
+
+                if let size = element.attribute("grouping-size") {
+                    numbering.groupingSize = try avt(size, element, at)
+                }
+
+                made.number = numbering
+            }
+            case "message" => {
+                made = XsltInstruction(.Message, at)
+                made.flag = element.attribute("terminate") == "yes"
+                made.children = try body(element, base, preserve)
+            }
+            case "fallback" => {
+                made = XsltInstruction(.Fallback, at)
+                made.children = try body(element, base, preserve)
+            }
+            default => {
+                if !forwards {
+                    throw XsltError("\(at): no such instruction")
+                }
+
+                made = XsltInstruction(.Unknown, at)
+                for child in element.elements {
+                    if child.namespace == xsltNamespace && child.localName == "fallback" {
+                        made.children.append(try instruction(child, base, preserve))
+                    }
+                }
+            }
+        }
+
+        made.scope = scope
+        made.base = base
+        return made
+    }
+
+    // An xsl:variable, xsl:param or xsl:with-param: its name, and its value
+    // a select or a template.
+    fn parameter(_ element: XmlElement, _ base: String, _ preserve: Bool) throws(XsltError) -> XsltInstruction {
+        let at = "xsl:\(element.localName)"
+        let made = XsltInstruction(element.localName == "param" ? .Param : .Variable, at)
+        let scope = xsltScope(element)
+        let name = try attributeValue(element, "name")
+        guard let expanded = xsltExpand(name, scope) else {
+            throw XsltError("\(at): no namespace for \(name)")
+        }
+
+        made.text = name
+        if let select = element.attribute("select") {
+            made.select = try expression(select, element, at)
+            if !element.children.isEmpty && !xsltIsSpace(element.text) || !element.elements.isEmpty {
+                throw XsltError("\(at): \(name) has a select and content")
+            }
+        } else {
+            made.children = try body(element, base, preserve)
+        }
+
+        made.uri = expanded
+        made.scope = scope
+        made.base = base
+        return made
+    }
+
+    fn sort(_ element: XmlElement) throws(XsltError) -> XsltSort {
+        var made = XsltSort(select: try expression(element.attribute("select") ?? ".", element, "xsl:sort"), lang: none, dataType: none, order: none, caseOrder: none)
+        if let lang = element.attribute("lang") {
+            made.lang = try avt(lang, element, "xsl:sort")
+        }
+
+        if let type = element.attribute("data-type") {
+            made.dataType = try avt(type, element, "xsl:sort")
+        }
+
+        if let order = element.attribute("order") {
+            made.order = try avt(order, element, "xsl:sort")
+        }
+
+        if let caseOrder = element.attribute("case-order") {
+            made.caseOrder = try avt(caseOrder, element, "xsl:sort")
+        }
+
+        return made
+    }
+
+    // A literal result element (§7.1.1).
+    fn literal(_ element: XmlElement, _ base: String, _ preserve: Bool) throws(XsltError) -> XsltInstruction {
+        let made = XsltInstruction(.Literal, element.name)
+        let scope = xsltScope(element)
+        made.scope = scope
+        made.base = base
+        made.text = element.name
+        made.uri = element.namespace
+        let excluded = try xsltExcluded(element)
+        let extensions = try xsltExtensions(element)
+        if extensions.contains(element.namespace) {
+            let unknown = XsltInstruction(.Unknown, element.name)
+            unknown.scope = scope
+            unknown.base = base
+            for child in element.elements {
+                if child.namespace == xsltNamespace && child.localName == "fallback" {
+                    unknown.children.append(try instruction(child, base, preserve))
+                }
+            }
+
+            return unknown
+        }
+
+        for (lead, namespace) in xsltScopeList(element) {
+            if namespace != xsltNamespace && namespace != xmlNamespaceXml && !excluded.contains(namespace) && !extensions.contains(namespace) {
+                made.namespaces.append((lead, namespace))
+            }
+        }
+
+        for attribute in element.attributes {
+            if attribute.isNamespaceDeclaration {
+                continue
+            }
+
+            if attribute.namespace == xsltNamespace {
+                if attribute.localName == "use-attribute-sets" {
+                    made.attributeSets = try attributeSets(attribute.value, scope)
+                }
+
+                continue
+            }
+
+            made.attributes.append(XsltLiteralAttribute(name: attribute.name, namespace: attribute.namespace, value: try avt(attribute.value, element, element.name)))
+        }
+
+        made.children = try body(element, base, preserve)
+        return made
+    }
+
+    fn attributeSets(_ names: String?, _ scope: [String: String]) throws(XsltError) -> String[>..] {
+        var all: String[>..] = []
+        guard let names = names else {
+            return all
+        }
+
+        for name in names.splitWhitespace() {
+            let text = String(name)
+            guard let expanded = xsltExpand(text, scope) else {
+                throw XsltError("no namespace for the attribute set \(text)")
+            }
+
+            all.append(expanded)
+        }
+
+        return all
+    }
+
+    // ---- Expressions and patterns ----------------------------------------
+
+    fn expression(_ text: String, _ element: XmlElement, _ at: String) throws(XsltError) -> XPathExpression {
+        do {
+            return try XPathParser(text, xsltScope(element), xslt: true).parse()
+        } catch {
+            throw XsltError("\(at): \(text): \(error.description())")
+        }
+    }
+
+    // An attribute value template (§7.6.2): text, `{{` and `}}` for braces,
+    // and expressions in braces.
+    fn avt(_ text: String, _ element: XmlElement, _ at: String) throws(XsltError) -> XsltAvt {
+        var parts: XsltAvtPart[>..] = []
+        var bytes: U8[>..] = []
+        bytes.append(utf8: text)
+        var literal: U8[>..] = []
+        var i = 0
+        while i < bytes.count {
+            let b = bytes[i]
+            if b == 0x7B {
+                if i + 1 < bytes.count && bytes[i + 1] == 0x7B {
+                    literal.append(b)
+                    i += 2
+                    continue
+                }
+
+                var end = i + 1
+                var quote: U8 = 0
+                while end < bytes.count && (quote != 0 || bytes[end] != 0x7D) {
+                    if quote != 0 {
+                        if bytes[end] == quote {
+                            quote = 0
+                        }
+                    } else if bytes[end] == 0x22 || bytes[end] == 0x27 {
+                        quote = bytes[end]
+                    }
+
+                    end += 1
+                }
+
+                if end >= bytes.count {
+                    throw XsltError("\(at): \(text): a { with no }")
+                }
+
+                if !literal.isEmpty {
+                    parts.append(.Literal(xmlString(literal)))
+                    literal = []
+                }
+
+                parts.append(.Expression(try expression(xmlString(bytes[i + 1..<end]), element, at)))
+                i = end + 1
+            } else if b == 0x7D {
+                if i + 1 < bytes.count && bytes[i + 1] == 0x7D {
+                    literal.append(b)
+                    i += 2
+                    continue
+                }
+
+                throw XsltError("\(at): \(text): a } with no {")
+            } else {
+                literal.append(b)
+                i += 1
+            }
+        }
+
+        if !literal.isEmpty || parts.isEmpty {
+            parts.append(.Literal(xmlString(literal)))
+        }
+
+        return XsltAvt(parts: parts)
+    }
+
+    // A pattern (§5.2): a union of location path patterns, each kept as the
+    // path from the root that selects the nodes it matches.
+    fn pattern(_ text: String, _ element: XmlElement, _ at: String) throws(XsltError) -> XsltPattern {
+        let parsed = try expression(text, element, at)
+        var alternatives: XPathExpression[>..] = []
+        xsltAlternatives(parsed, &alternatives)
+        var made = XsltPattern(alternatives: [], priorities: [], ids: [])
+        for alternative in alternatives {
+            match alternative {
+                case .Path(let start, let absolute, let steps, let offset) => {
+                    for step in steps {
+                        if step.axis != xpathChild && step.axis != xpathAttribute && step.axis != xpathDescendantOrSelf && step.axis != xpathDescendant {
+                            throw XsltError("\(at): \(text): a pattern's steps are child or attribute steps")
+                        }
+                    }
+
+                    if let start = start {
+                        if !xsltIsIdOrKey(start) {
+                            throw XsltError("\(at): \(text): a pattern begins with /, id() or key()")
+                        }
+
+                        made.alternatives.append(alternative)
+                        made.priorities.append(0.5)
+                    } else if absolute {
+                        made.alternatives.append(alternative)
+                        made.priorities.append(0.5)
+                    } else {
+                        var all: XPathStep[>..] = [XPathStep(axis: xpathDescendantOrSelf, test: .Node, predicates: [])]
+                        all.append(contentsOf: steps)
+                        made.alternatives.append(.Path(start: none, absolute: true, steps: all, offset: offset))
+                        made.priorities.append(xsltDefaultPriority(steps))
+                    }
+                }
+                case .Function(_, _, _) => {
+                    if !xsltIsIdOrKey(alternative) {
+                        throw XsltError("\(at): \(text): no pattern")
+                    }
+
+                    made.alternatives.append(alternative)
+                    made.priorities.append(0.5)
+                }
+                default => {
+                    throw XsltError("\(at): \(text): no pattern")
+                }
+            }
+
+            made.ids.append(patterns)
+            patterns += 1
+        }
+
+        return made
+    }
+
+    fn attributeValue(_ element: XmlElement, _ name: String) throws(XsltError) -> String {
+        guard let value = element.attribute(name) else {
+            throw XsltError("\(element.name): no \(name) attribute")
+        }
+
+        return value
+    }
+}
+
+// The alternatives of a pattern's union.
+fn xsltAlternatives(_ expression: XPathExpression, _ all: inout XPathExpression[>..]) {
+    match expression {
+        case .Union(let left, let right, _) => {
+            xsltAlternatives(left, &all)
+            xsltAlternatives(right, &all)
+        }
+        default => all.append(expression)
+    }
+}
+
+fn xsltIsIdOrKey(_ expression: XPathExpression) -> Bool {
+    match expression {
+        case .Function(let index, let arguments, _) => {
+            let name = xpathFunctions[index]
+            if name != "id" && name != "key" {
+                return false
+            }
+
+            for argument in arguments {
+                match argument {
+                    case .Literal(_)     => { }
+                    case .Variable(_, _) => { }
+                    default              => return false
+                }
+            }
+
+            return true
+        }
+        default => return false
+    }
+}
+
+// The default priority of a pattern of those steps (§5.5).
+fn xsltDefaultPriority(_ steps: XPathStep[>..]) -> F64 {
+    if steps.count != 1 || !steps[0].predicates.isEmpty {
+        return 0.5
+    }
+
+    match steps[0].test {
+        case .Name(let namespace, let local) => {
+            if local != none {
+                return 0
+            }
+
+            return namespace == none ? -0.5 : -0.25
+        }
+        case .ProcessingInstruction(let target) => return target == none ? -0.5 : 0
+        default                                 => return -0.5
+    }
+}
+
+// The first element of the document.
+fn xsltRootElement(_ document: XmlDocument) -> XmlElement? {
+    for child in document.children {
+        if let element = child.element {
+            return element
+        }
+    }
+
+    return none
+}
+
+// Whether the text is all XML white space.
+fn xsltIsSpace(_ text: String) -> Bool {
+    for b in text.utf8 {
+        if !xmlIsSpace(b) {
+            return false
+        }
+    }
+
+    return true
+}
+
+// The prefixes in scope at the element and their namespaces, nearest
+// first, `xml` among them.
+fn xsltScopeList(_ element: XmlElement) -> (String, String)[>..] {
+    var all: (String, String)[>..] = []
+    var seen: String[>..] = []
+    var each: XmlElement? = element
+    while let at = each {
+        for (name, namespace) in at.bindings() {
+            if !seen.contains(name) {
+                seen.append(name)
+                if !namespace.isEmpty {
+                    all.append((name, namespace))
+                }
+            }
+        }
+
+        each = at.parent
+    }
+
+    return all
+}
+
+fn xsltScope(_ element: XmlElement) -> [String: String] {
+    var scope: [String: String] = ["xml": xmlNamespaceXml]
+    for (name, namespace) in xsltScopeList(element) {
+        scope[name] = namespace
+    }
+
+    return scope
+}
+
+// Whether the element is in forwards-compatible mode (§2.5): its nearest
+// version says other than 1.0.
+fn xsltForwards(_ element: XmlElement) -> Bool {
+    var each: XmlElement? = element
+    while let at = each {
+        let version = at.namespace == xsltNamespace ? at.attribute("version") : at.attribute("version", namespace: xsltNamespace)
+        if let version = version {
+            return version != "1.0"
+        }
+
+        each = at.parent
+    }
+
+    return false
+}
+
+// The namespaces of the prefixes named by an attribute of the element and
+// its ancestors: exclude-result-prefixes, or extension-element-prefixes.
+fn xsltPrefixed(_ element: XmlElement, _ attribute: String) throws(XsltError) -> String[>..] {
+    var all: String[>..] = []
+    var each: XmlElement? = element
+    while let at = each {
+        let names = at.namespace == xsltNamespace ? at.attribute(attribute) : at.attribute(attribute, namespace: xsltNamespace)
+        if let names = names {
+            let scope = xsltScope(at)
+            for name in names.splitWhitespace() {
+                let text = String(name)
+                let key = text == "#default" ? "" : text
+                guard let namespace = scope[key] else {
+                    if key.isEmpty {
+                        continue
+                    }
+
+                    throw XsltError("\(at.name): no namespace for the prefix \(text) of \(attribute)")
+                }
+
+                all.append(namespace)
+            }
+        }
+
+        each = at.parent
+    }
+
+    return all
+}
+
+fn xsltExcluded(_ element: XmlElement) throws(XsltError) -> String[>..] {
+    return try xsltPrefixed(element, "exclude-result-prefixes")
+}
+
+fn xsltExtensions(_ element: XmlElement) throws(XsltError) -> String[>..] {
+    return try xsltPrefixed(element, "extension-element-prefixes")
+}

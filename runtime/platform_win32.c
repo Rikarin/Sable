@@ -1744,6 +1744,32 @@ static int host_resolve(const char *host, int family, PlatformAddress **addresse
     return n;
 }
 
+static int host_name_of(const PlatformAddress *address, char **name, int *code) {
+    *name = NULL;
+    *code = NET_ERROR_OTHER;
+    if (!sockets_start()) {
+        return -1;
+    }
+
+    struct sockaddr_storage to;
+    int length = address->family == NET_IPV4 || address->family == NET_IPV6 ? socket_address(address, &to) : 0;
+    if (length == 0) {
+        return -1;
+    }
+
+    wchar_t host[1025];
+    int error = GetNameInfoW((const struct sockaddr *)&to, length, host, 1025, NULL, 0, NI_NAMEREQD);
+    if (error != 0) {
+        error = WSAGetLastError();
+        *code = error == WSAHOST_NOT_FOUND || error == WSANO_DATA ? NET_ERROR_NOT_FOUND : error == WSATRY_AGAIN ? NET_ERROR_TRY_LATER : NET_ERROR_OTHER;
+        return -1;
+    }
+
+    *name = from_wide(host);
+    *code = 0;
+    return (int)strlen(*name);
+}
+
 static uint32_t interface_index(const char *name) {
     return if_nametoindex(name);
 }

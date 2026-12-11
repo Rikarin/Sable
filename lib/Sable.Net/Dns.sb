@@ -78,26 +78,86 @@ public struct Dns {
     }
 
     static fn found(_ lookup: Int, _ host: String, within limit: Duration?) async throws(IoError) -> IpAddress[>..] {
+        let count = try await Dns.settled(lookup, host, within: limit)
+        var addresses: IpAddress[>..] = []
+        for i in 0..<count {
+            Runtime.takeLookupAddress(lookup, i)
+            // The system gives one for each kind of socket, some have.
+            if let address = SocketAddress.ofLastCall() {
+                if !addresses.contains(address.ip) {
+                    addresses.append(address.ip)
+                }
+            }
+        }
+
+        if addresses.isEmpty {
+            throw .HostNotFound(host: host)
+        }
+
+        return addresses
+    }
+
+    /// The name the system has for the address (reverse DNS: a PTR
+    /// record, or the hosts file's), waiting until it is known: .NET's
+    /// `Dns.GetHostEntry(IPAddress)`. HostNotFound when it has none;
+    /// TimedOut and cancellation as `resolve` has them, the lookup left to
+    /// end on its thread. Unsupported on WASI.
+    ///
+    /// ```sable
+    /// fn name() async -> String? {
+    ///     return try? await Dns.hostName(of: IpAddress(127, 0, 0, 1))
+    /// }
+    /// ```
+    public static async fn hostName(of address: IpAddress, timeout: Duration? = none) throws(IoError) -> String {
+        let text = "\(address)"
+        let at = SocketAddress(address, port: 0)
+        let lookup = resolveName(at.familyNumber, at.highBits, at.lowBits, at.scopeNumber)
+        if lookup == 0 {
+            throw socketError(text)
+        }
+
+        defer {
+            Runtime.endLookup(lookup)
+        }
+
+        var timer: Task<Bool>? = none
+        if let limit = timeout {
+            let event = Runtime.lookupEvent(lookup)
+            timer = Task.spawn {
+                do {
+                    try await Task.sleep(nanoseconds: limit.totalNanoseconds)
+                    Runtime.closeSocket(event)
+                } catch { }
+
+                return true
+            }
+        }
+
+        defer {
+            timer?.cancel()
+        }
+
+        if try await Dns.settled(lookup, text, within: timeout) == 0 {
+            throw .HostNotFound(host: text)
+        }
+
+        var bytes = U8[>..](repeating: 0, count: 1025)
+        let room = bytes.count
+        let count = bytes.withMutablePointer { start in resolvedName(lookup, start.address, room) }
+        if count <= 0 || count > room {
+            throw .HostNotFound(host: text)
+        }
+
+        return String.fromUtf8Lossy(bytes[0..<count])
+    }
+
+    /// How many the lookup found, once it is done: its failure thrown.
+    static fn settled(_ lookup: Int, _ host: String, within limit: Duration?) async throws(IoError) -> Int {
         let start = Instant.now()
         while true {
             let count = Runtime.lookupCount(lookup)
             if Runtime.socketStatus() == 0 {
-                var addresses: IpAddress[>..] = []
-                for i in 0..<count {
-                    Runtime.takeLookupAddress(lookup, i)
-                    // The system gives one for each kind of socket, some have.
-                    if let address = SocketAddress.ofLastCall() {
-                        if !addresses.contains(address.ip) {
-                            addresses.append(address.ip)
-                        }
-                    }
-                }
-
-                if addresses.isEmpty {
-                    throw .HostNotFound(host: host)
-                }
-
-                return addresses
+                return count
             }
 
             if Runtime.socketStatus() == 2 {
@@ -149,3 +209,12 @@ public struct Dns {
         return ascii
     }
 }
+
+// runtime/net.c's sable_net_resolve_name and sable_net_resolved_name:
+// runtime calls of integers alone (#751), the name's buffer's address
+// among them, which the interpreter does not have.
+@builtin("net_resolve_name")
+fn resolveName(_ family: Int, _ high: Int, _ low: Int, _ scope: Int) -> Int
+
+@builtin("net_resolved_name")
+fn resolvedName(_ lookup: Int, _ address: Int, _ capacity: Int) -> Int

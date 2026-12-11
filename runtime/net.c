@@ -669,6 +669,9 @@ typedef struct Lookup {
     PlatformAddress *addresses;
     int count;          // or -1, and why
     int failure;
+    bool reverse;       // the name of 'address' looked for, into 'name'
+    PlatformAddress address;
+    char *name;
     char host[];
 } Lookup;
 
@@ -679,6 +682,7 @@ static int lookups_running;
 static void lookup_release(Lookup *lookup) {
     if (__atomic_sub_fetch(&lookup->references, 1, __ATOMIC_ACQ_REL) == 0) {
         free(lookup->addresses);
+        free(lookup->name);
         free(lookup);
     }
 }
@@ -703,10 +707,18 @@ static void lookup_main(void *argument) {
         spin_unlock(&lookups_lock);
         if (!dropped) {
             PlatformAddress *addresses = NULL;
+            char *name = NULL;
             int failure = 0;
-            int count = host_resolve(lookup->host, lookup->family, &addresses, &failure);
+            int count = 0;
+            if (lookup->reverse) {
+                count = host_name_of(&lookup->address, &name, &failure) < 0 ? -1 : 1;
+            } else {
+                count = host_resolve(lookup->host, lookup->family, &addresses, &failure);
+            }
+
             spin_lock(&lookups_lock);
             lookup->addresses = addresses;
+            lookup->name = name;
             lookup->count = count;
             lookup->failure = failure;
             lookup->done = true;
@@ -745,16 +757,9 @@ static void lookups_without_thread(void) {
 }
 #endif
 
-// The host's addresses looked for, of the family (0: any): the lookup, to
-// be ended once with net_resolve_end; or 0.
-int64_t sable_net_resolve(const SableString *host, int64_t family) {
-    Lookup *lookup = calloc(1, sizeof *lookup + (size_t)host->length + 1);
-    if (lookup == NULL) {
-        sable_trap("out of memory");
-    }
-
-    memcpy(lookup->host, host->bytes, (size_t)host->length);
-    lookup->family = (int)family;
+// The lookup queued, and a thread started for it if fewer than the most
+// run: the lookup, to be ended once with net_resolve_end; or 0.
+static int64_t lookup_start(Lookup *lookup) {
     lookup->references = 2;
     lookup->event = io_event_open(false);
     if (lookup->event == 0) {
@@ -790,6 +795,52 @@ int64_t sable_net_resolve(const SableString *host, int64_t family) {
 
     net_last_status = NET_DONE;
     return (int64_t)(intptr_t)lookup;
+}
+
+// The host's addresses looked for, of the family (0: any).
+int64_t sable_net_resolve(const SableString *host, int64_t family) {
+    Lookup *lookup = calloc(1, sizeof *lookup + (size_t)host->length + 1);
+    if (lookup == NULL) {
+        sable_trap("out of memory");
+    }
+
+    memcpy(lookup->host, host->bytes, (size_t)host->length);
+    lookup->family = (int)family;
+    return lookup_start(lookup);
+}
+
+// The name of an IP address looked for (reverse DNS): a lookup as
+// net_resolve's, which finds one name or none. Integers alone, so that the
+// library calls it by '@extern' until the release that builds the compiler
+// knows it (#751).
+int64_t sable_net_resolve_name(int64_t family, int64_t high, int64_t low, int64_t scope) {
+    Lookup *lookup = calloc(1, sizeof *lookup + 1);
+    if (lookup == NULL) {
+        sable_trap("out of memory");
+    }
+
+    lookup->reverse = true;
+    lookup->address.family = (int)family;
+    lookup->address.high = (uint64_t)high;
+    lookup->address.low = (uint64_t)low;
+    lookup->address.scope = (uint32_t)scope;
+    return lookup_start(lookup);
+}
+
+// The name a lookup of net_resolve_name found, as many of its bytes as fit
+// written at 'address': how many it has, or 0 for none.
+int64_t sable_net_resolved_name(int64_t handle, int64_t address, int64_t capacity) {
+    Lookup *lookup = (Lookup *)(intptr_t)handle;
+    spin_lock(&lookups_lock);
+    const char *name = lookup->done ? lookup->name : NULL;
+    spin_unlock(&lookups_lock);
+    if (name == NULL) {
+        return 0;
+    }
+
+    int64_t count = (int64_t)strlen(name);
+    memcpy((void *)(intptr_t)address, name, (size_t)(count < capacity ? count : capacity));
+    return count;
 }
 
 // What to wait for, for it to be done.

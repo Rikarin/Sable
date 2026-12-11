@@ -492,6 +492,12 @@ static int unix_datagram_send(const char *name, size_t name_length, const void *
 // a NET_ERROR_ in 'code'. It may wait, for as long as the system does.
 static int host_resolve(const char *host, int family, PlatformAddress **addresses, int *code);
 
+// The name the system has for an IP address (reverse DNS, its hosts file
+// first), in memory the caller frees, with no zero byte after it: its
+// length, or -1 with a NET_ERROR_ in 'code', NET_ERROR_NOT_FOUND where the
+// address has no name. It may wait, for as long as the system does.
+static int host_name_of(const PlatformAddress *address, char **name, int *code);
+
 enum {
     NET_INTERFACE_UP = 1,
     NET_INTERFACE_RUNNING = 2,

@@ -3142,6 +3142,33 @@ static int host_resolve(const char *host, int family, PlatformAddress **addresse
     return n;
 }
 
+static int host_name_of(const PlatformAddress *address, char **name, int *code) {
+    *name = NULL;
+    *code = NET_ERROR_OTHER;
+    struct sockaddr_storage to;
+    socklen_t length = address->family == NET_IPV4 || address->family == NET_IPV6 ? socket_address(address, &to) : 0;
+    if (length == 0) {
+        return -1;
+    }
+
+    char host[1025];
+    int error = getnameinfo((struct sockaddr *)&to, length, host, sizeof host, NULL, 0, NI_NAMEREQD);
+    if (error != 0) {
+        *code = error == EAI_NONAME ? NET_ERROR_NOT_FOUND : error == EAI_AGAIN ? NET_ERROR_TRY_LATER : NET_ERROR_OTHER;
+        return -1;
+    }
+
+    size_t count = strlen(host);
+    *name = malloc(count + 1);
+    if (*name == NULL) {
+        sable_trap("out of memory");
+    }
+
+    memcpy(*name, host, count + 1);
+    *code = 0;
+    return (int)count;
+}
+
 static uint32_t interface_index(const char *name) {
     return if_nametoindex(name);
 }

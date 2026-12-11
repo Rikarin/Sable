@@ -1,0 +1,86 @@
+module Sable.Crypto.Jose
+
+import Sable.Crypto
+import Sable.Serialize
+
+/// A COSE_Encrypt (RFC 9052 §5.1): content encrypted under a content key,
+/// by AES-GCM, AES-CCM or ChaCha20-Poly1305, and recipients that have
+/// that key, in CBOR. It is read tagged (96) or not, and written tagged;
+/// `decrypt` opens it.
+///
+/// ```sable
+/// let alice = CoseKey(.Symmetric(SymmetricKey.random(byteCount: 16)), keyId: [1])
+/// let bob = CoseKey(.Symmetric(SymmetricKey.random(byteCount: 32)), keyId: [2])
+/// let content = try! CoseEncrypt.encrypt([1, 2, 3], for: [(alice, .A128Kw), (bob, .A256Kw)], algorithm: .A128Gcm)
+/// let read = try! CoseEncrypt.parse(content.bytes)
+/// assert(try! read.decrypt(with: bob, algorithms: [.A128Gcm, .A256Kw]) == [1, 2, 3])
+/// ```
+public struct CoseEncrypt {
+    /// The header that is authenticated.
+    public let protectedHeader: CoseHeader
+
+    /// The header that is not, with the IV.
+    public let unprotectedHeader: CoseHeader
+
+    /// The content encrypted, and its tag after it.
+    public let ciphertext: U8[>..]
+
+    /// The recipients, in order.
+    public let recipients: CoseRecipient[>..]
+
+    let message: CoseMessage
+
+    /// The COSE_Encrypt of the CBOR.
+    public static fn parse(_ bytes: U8[>..]) throws(JoseError) -> CoseEncrypt {
+        let what = "a COSE_Encrypt"
+        let message = try CoseMessage(bytes, tag: 96, count: 4, what)
+        guard case .Bytes(let ciphertext) = message.rest[0] else {
+            throw .Malformed(reason: "the ciphertext of a COSE_Encrypt is not bytes, or is detached")
+        }
+
+        return CoseEncrypt(protectedHeader: message.protectedHeader, unprotectedHeader: message.unprotectedHeader, ciphertext: ciphertext, recipients: try CoseRecipient.all(message.rest[1], what), message: message)
+    }
+
+    /// The plaintext encrypted by the algorithm, which goes in the
+    /// protected header, the rest of which is given, for each key by its
+    /// recipient's algorithm: "direct" of one key alone, else a random
+    /// content key wrapped for each. The IV is random unless the
+    /// unprotected header has one, or a Partial IV for the key's Base IV;
+    /// external data is authenticated too if given.
+    public static fn encrypt(_ plaintext: U8[:], for keys: (CoseKey, CoseAlgorithm)[:], algorithm: CoseAlgorithm, protectedHeader: CoseHeader = CoseHeader(), unprotectedHeader: CoseHeader = CoseHeader(), externalData: U8[:] = []) throws(JoseError) -> CoseEncrypt {
+        if !algorithm.encrypts {
+            throw .Unsupported(reason: "COSE algorithm \(algorithm.identifier) does not encrypt")
+        }
+
+        let (content, recipients) = try CoseRecipient.contentKey(for: keys, algorithm)
+        var header = protectedHeader
+        header[1] = .integer(algorithm.identifier)
+        let baseIv = keys.isEmpty ? none : keys[0].0.baseIv
+        let (unprotected, encrypted) = try CoseMessage.encrypt(plaintext, content, baseIv: baseIv, algorithm, header, unprotectedHeader, CoseMessage.structure("Encrypt", header.encoded, externalData, []), "a COSE_Encrypt")
+        return try parse(CoseMessage.write(tag: 96, header.encoded, unprotected, [.Bytes(value: encrypted), .Array(items: recipients.map({ $0.value }))]))
+    }
+
+    /// The message's CBOR, tagged.
+    public var bytes: U8[>..] => CoseMessage.write(tag: 96, message.encodedProtected, unprotectedHeader, [.Bytes(value: ciphertext), .Array(items: recipients.map({ $0.value }))])
+
+    /// The plaintext, decrypted by an algorithm of those allowed with the
+    /// content key of the first recipient the key is for (of its id, if
+    /// both say one) by an algorithm of those allowed, with the external
+    /// data it was encrypted with.
+    public fn decrypt(with key: CoseKey, algorithms: CoseAlgorithm[:], externalData: U8[:] = []) throws(JoseError) -> U8[>..] {
+        let what = "a COSE_Encrypt"
+        let algorithm = try message.algorithm(what)
+        if !algorithms.contains(algorithm) {
+            throw .AlgorithmNotAllowed(algorithm: "\(algorithm.identifier)")
+        }
+
+        if !algorithm.encrypts {
+            throw .Unsupported(reason: "COSE algorithm \(algorithm.identifier) does not encrypt")
+        }
+
+        let additional = CoseMessage.structure("Encrypt", message.signedProtected, externalData, [])
+        return try CoseRecipient.open(recipients, with: key, algorithms: algorithms, for: algorithm, what) { (content) throws(JoseError) in
+            return try message.decrypt(ciphertext, content, baseIv: key.baseIv, algorithm, additional, what)
+        }
+    }
+}

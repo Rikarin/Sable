@@ -5,8 +5,9 @@ import Sable.Serialize
 
 /// A COSE_Encrypt0 (RFC 9052 §5.2): content encrypted under a secret key
 /// both sides have, by AES-GCM, AES-CCM or ChaCha20-Poly1305, in CBOR; its
-/// IV is in the unprotected header. It is read tagged (16) or not, and
-/// written tagged; `decrypt` opens it. A Partial IV is not taken.
+/// IV is in the unprotected header, or a Partial IV joined to the key's
+/// Base IV. It is read tagged (16) or not, and written tagged; `decrypt`
+/// opens it.
 ///
 /// ```sable
 /// let key = CoseKey(.Symmetric(SymmetricKey.random(byteCount: 16)))
@@ -38,28 +39,14 @@ public struct CoseEncrypt0 {
 
     /// The plaintext encrypted with the key by the algorithm, which goes in
     /// the protected header, the rest of which is given; with a random IV
-    /// unless the unprotected header has one; with external data
-    /// authenticated too if given.
+    /// unless the unprotected header has one, or a Partial IV for the key's
+    /// Base IV; with external data authenticated too if given.
     public static fn encrypt(_ plaintext: U8[:], with key: CoseKey, algorithm: CoseAlgorithm, protectedHeader: CoseHeader = CoseHeader(), unprotectedHeader: CoseHeader = CoseHeader(), externalData: U8[:] = []) throws(JoseError) -> CoseEncrypt0 {
         try CoseMessage.check(key, algorithm)
-        let cipher = try algorithm.cipher(try CoseMessage.secret(key, algorithm))
+        let secret = try CoseMessage.secret(key, algorithm)
         var header = protectedHeader
         header[1] = .integer(algorithm.identifier)
-        var unprotected = unprotectedHeader
-        if unprotected.iv == none {
-            unprotected[5] = .Bytes(value: SecureRandom.bytes(cipher.nonceByteCount))
-        }
-
-        let additional = CoseMessage.structure("Encrypt0", header.encoded, externalData, [])
-        var content: U8[>..]
-        do {
-            let box = try cipher.seal(plaintext, nonce: unprotected.iv!, associatedData: additional)
-            content = box.ciphertext
-            content.append(contentsOf: box.tag)
-        } catch {
-            throw .Unsupported(reason: error.description())
-        }
-
+        let (unprotected, content) = try CoseMessage.encrypt(plaintext, secret, baseIv: key.baseIv, algorithm, header, unprotectedHeader, CoseMessage.structure("Encrypt0", header.encoded, externalData, []), "a COSE_Encrypt0")
         return try parse(CoseMessage.write(tag: 16, header.encoded, unprotected, [.Bytes(value: content)]))
     }
 
@@ -74,26 +61,8 @@ public struct CoseEncrypt0 {
             throw .AlgorithmNotAllowed(algorithm: "\(algorithm.identifier)")
         }
 
-        if algorithm.isMac || algorithm.signing != none {
-            throw .Unsupported(reason: "COSE algorithm \(algorithm.identifier) does not encrypt")
-        }
-
         try CoseMessage.check(key, algorithm)
-        let cipher = try algorithm.cipher(try CoseMessage.secret(key, algorithm))
-        if protectedHeader[6] != none || unprotectedHeader[6] != none {
-            throw .Unsupported(reason: "a COSE_Encrypt0 of a Partial IV")
-        }
-
-        guard let iv = protectedHeader.iv ?? unprotectedHeader.iv, iv.count == cipher.nonceByteCount, ciphertext.count >= cipher.tagByteCount else {
-            throw .DecryptionFailed
-        }
-
-        let split = ciphertext.count - cipher.tagByteCount
-        let additional = CoseMessage.structure("Encrypt0", message.signedProtected, externalData, [])
-        guard let plaintext = try? cipher.open(SealedBox(nonce: iv, ciphertext: ciphertext[..<split].toArray(), tag: ciphertext[split...].toArray()), associatedData: additional) else {
-            throw .DecryptionFailed
-        }
-
-        return plaintext
+        let secret = try CoseMessage.secret(key, algorithm)
+        return try message.decrypt(ciphertext, secret, baseIv: key.baseIv, algorithm, CoseMessage.structure("Encrypt0", message.signedProtected, externalData, []), "a COSE_Encrypt0")
     }
 }

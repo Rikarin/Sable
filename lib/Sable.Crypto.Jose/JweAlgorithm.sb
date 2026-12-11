@@ -4,20 +4,34 @@ import Sable.Crypto
 import Sable.Serialize
 
 /// How a JWE's content key is had, 'alg' (RFC 7518 §4, RFC 8037 §3.2):
-/// the key itself ("dir"), wrapped with AES key wrap or AES-GCM, agreed
-/// with ECDH-ES (P-256, P-384, P-521, X25519) and used or wrapped with,
-/// or wrapped with a key derived from a password (PBES2).
-///
-/// RSA1_5, RSA-OAEP and RSA-OAEP-256 are not among them: the library has
-/// no RSA encryption yet (#588).
+/// encrypted with an RSA key, the key itself ("dir"), wrapped with AES key
+/// wrap or AES-GCM, agreed with ECDH-ES (P-256, P-384, P-521, X25519) and
+/// used or wrapped with, or wrapped with a key derived from a password
+/// (PBES2).
 ///
 /// ```sable
 /// assert(JweAlgorithm.named("ECDH-ES+A128KW") == .EcdhEsA128Kw)
 /// assert(JweAlgorithm.Direct.name == "dir")
-/// assert(JweAlgorithm.named("RSA-OAEP") == none)
+/// assert(JweAlgorithm.named("RSA-OAEP-256") == .RsaOaep256)
+/// assert(JweAlgorithm.named("RSA-OAEP-1024") == none)
 /// ```
 @derive(Equatable, Hashable, Debug, CaseIterable)
 public enum JweAlgorithm: Sendable {
+    /// "RSA1_5": RSAES-PKCS1-v1_5, for what needs it. Whoever decrypts by
+    /// it must not tell those who send JWEs whether the key decrypted
+    /// (Bleichenbacher's attack): a padding that is wrong is taken for a
+    /// random content key (RFC 7516 §11.5), which the content then does not
+    /// open, as it would not with another key.
+    Rsa1_5
+
+    /// "RSA-OAEP": RSAES-OAEP of SHA-1, which is sound though SHA-1's
+    /// collisions are not: OAEP does not rest on them. "RSA-OAEP-256" and
+    /// the others are of SHA-2.
+    RsaOaep
+    RsaOaep256
+    RsaOaep384
+    RsaOaep512
+
     /// "dir": the key is the content key.
     Direct
     A128Kw
@@ -38,6 +52,11 @@ public enum JweAlgorithm: Sendable {
 
     /// Its name in a header.
     public var name: String => match self {
+        case .Rsa1_5           => "RSA1_5"
+        case .RsaOaep          => "RSA-OAEP"
+        case .RsaOaep256       => "RSA-OAEP-256"
+        case .RsaOaep384       => "RSA-OAEP-384"
+        case .RsaOaep512       => "RSA-OAEP-512"
         case .Direct           => "dir"
         case .A128Kw           => "A128KW"
         case .A192Kw           => "A192KW"
@@ -82,10 +101,34 @@ public enum JweAlgorithm: Sendable {
 
     var isPbes2: Bool => self == .Pbes2Hs256A128Kw || self == .Pbes2Hs384A192Kw || self == .Pbes2Hs512A256Kw
 
+    /// The RSA padding, of the RSA algorithms.
+    var rsaPadding: RsaEncryptionPadding? => match self {
+        case .Rsa1_5     => .Pkcs1
+        case .RsaOaep    => .Oaep(.Sha1)
+        case .RsaOaep256 => .Oaep(.Sha256)
+        case .RsaOaep384 => .Oaep(.Sha384)
+        case .RsaOaep512 => .Oaep(.Sha512)
+        default          => none
+    }
+
     /// A content key for the encryption, the key encrypted, and the header
     /// members that say how; of the header given, 'apu', 'apv', 'p2c'.
     fn wrap(for key: JsonWebKey, encryption: JweEncryption, header: JoseHeader) throws(JoseError) -> (SymmetricKey, U8[>..], Member[>..]) {
         try key.check(algorithm: keyAlgorithm(key, encryption), use: "enc", operations: ["encrypt", "wrapKey", "deriveKey"])
+        if let padding = rsaPadding {
+            guard let theirs = JweAlgorithm.rsaPublicKey(key) else {
+                throw unsuitable(key)
+            }
+
+            try checkRsa(theirs)
+            let content = SymmetricKey.random(byteCount: encryption.keyByteCount)
+            do {
+                return (content, try theirs.encrypt(content.bytes(), padding: padding), [])
+            } catch {
+                throw .UnsuitableKey(reason: error.description())
+            }
+        }
+
         if isEcdh {
             guard let theirs = key.publicKey else {
                 throw unsuitable(key)
@@ -143,6 +186,34 @@ public enum JweAlgorithm: Sendable {
     /// The content key, of the key encrypted, as the header says it was.
     fn unwrap(_ encrypted: U8[:], with key: JsonWebKey, encryption: JweEncryption, header: JoseHeader) throws(JoseError) -> SymmetricKey {
         try key.check(algorithm: keyAlgorithm(key, encryption), use: "enc", operations: ["decrypt", "unwrapKey", "deriveKey"])
+        if let padding = rsaPadding {
+            guard case .Private(.Rsa(let mine)) = key.material else {
+                throw unsuitable(key)
+            }
+
+            try checkRsa(mine.publicKey)
+            // Of RSA1_5, a content key that is not one is a random one
+            // (RFC 7516 §11.5): the content does not open by it, as by
+            // another key's, and nothing says which it was.
+            let random = SymmetricKey.random(byteCount: encryption.keyByteCount)
+            var content: SymmetricKey? = none
+            if let bytes = try? mine.decrypt(encrypted, padding: padding) {
+                if bytes.count == encryption.keyByteCount {
+                    content = SymmetricKey(bytes)
+                }
+            }
+
+            if let content {
+                return content
+            }
+
+            if self == .Rsa1_5 {
+                return random
+            }
+
+            throw .DecryptionFailed
+        }
+
         if isEcdh {
             guard case .Private(let mine) = key.material else {
                 throw unsuitable(key)
@@ -214,6 +285,23 @@ public enum JweAlgorithm: Sendable {
     /// encryption's will do (RFC 7520 §5.6 has one).
     fn keyAlgorithm(_ key: JsonWebKey, _ encryption: JweEncryption) -> String {
         return self == .Direct && key.algorithm == encryption.name ? encryption.name : name
+    }
+
+    /// RFC 7518 §4.2, §4.3: 2048 bits, at least.
+    fn checkRsa(_ key: RsaPublicKey) throws(JoseError) {
+        if key.bitCount < 2048 {
+            throw .UnsuitableKey(reason: "an RSA key of \(key.bitCount) bits for \(name), which takes 2048 at least")
+        }
+    }
+
+    static fn rsaPublicKey(_ key: JsonWebKey) -> RsaPublicKey? {
+        if let theirs = key.publicKey {
+            if case .Rsa(let own) = theirs {
+                return own
+            }
+        }
+
+        return none
     }
 
     fn checkLength(_ secret: SymmetricKey) throws(JoseError) {

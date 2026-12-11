@@ -1814,12 +1814,15 @@ Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     PEM, DER (SPKI, PKCS #8, PKCS #1, SEC 1) and JWK
 Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
                     thumbprints), JsonWebSignature (RFC 7515, every form),
-                    JsonWebEncryption (RFC 7516: dir, AES and AES-GCM key
-                    wrap, ECDH-ES, PBES2; AES-GCM and AES-CBC-HMAC; not
-                    yet RSA), JsonWebToken, JwtClaims and JwtValidator
-                    (RFC 7519, RFC 8725's checks); CoseKey, CoseSign1,
-                    CoseMac0 and CoseEncrypt0 (RFC 9052, RFC 9053: ECDSA,
-                    EdDSA, RSA, HMAC, AES-GCM, AES-CCM, ChaCha20-Poly1305)
+                    JsonWebEncryption (RFC 7516: RSA1_5, RSA-OAEP, dir,
+                    AES and AES-GCM key wrap, ECDH-ES, PBES2; AES-GCM and
+                    AES-CBC-HMAC), JsonWebToken, JwtClaims and
+                    JwtValidator (RFC 7519, RFC 8725's checks); CoseKey,
+                    CoseSign1, CoseSign, CoseMac0, CoseMac, CoseEncrypt0
+                    and CoseEncrypt (RFC 9052, RFC 9053, RFC 8230: ECDSA,
+                    EdDSA, RSA, HMAC, AES-MAC, AES-GCM, AES-CCM,
+                    ChaCha20-Poly1305; recipients direct, by AES key wrap
+                    or RSA-OAEP; Partial IVs)
 Sable.Crypto.X509   Certificate, CertificateVerifier (RFC 5280 paths, name
                     constraints, host names, revocation lists), TrustStore
                     (the system's), CertificateBuilder, CertificateRequest

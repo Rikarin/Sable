@@ -2,13 +2,14 @@ module Sable.Crypto.Jose
 
 import Sable.Crypto
 
-/// A COSE algorithm (RFC 9053, RFC 8812's RSA ones): how a COSE_Sign1 is
-/// signed, a COSE_Mac0 authenticated or a COSE_Encrypt0 encrypted; each
-/// has the number IANA gives it.
+/// A COSE algorithm (RFC 9053, RFC 8812's RSA ones): how a message is
+/// signed, authenticated or encrypted, or how a recipient has the content
+/// key; each has the number IANA gives it.
 ///
 /// ```sable
 /// assert(CoseAlgorithm.Es256.identifier == -7)
 /// assert(CoseAlgorithm.numbered(-257) == .Rs256)
+/// assert(CoseAlgorithm.numbered(-6) == .Direct)
 /// assert(CoseAlgorithm.numbered(-999) == none)
 /// ```
 @derive(Equatable, Hashable, Debug, CaseIterable)
@@ -38,6 +39,12 @@ public enum CoseAlgorithm: Sendable {
     Hmac256
     Hmac384
     Hmac512
+
+    /// AES-MAC (CBC-MAC) of a key of 16 bytes, its last 8 bytes.
+    AesMac128_64
+    AesMac256_64
+    AesMac128_128
+    AesMac256_128
     A128Gcm
     A192Gcm
     A256Gcm
@@ -52,6 +59,20 @@ public enum CoseAlgorithm: Sendable {
     AesCcm64_128_128
     AesCcm64_128_256
     ChaCha20Poly1305
+
+    /// A recipient's: the key is the content key ("direct").
+    Direct
+
+    /// A recipient's: the content key wrapped with AES key wrap.
+    A128Kw
+    A192Kw
+    A256Kw
+
+    /// A recipient's: the content key encrypted with an RSA key by
+    /// RSAES-OAEP of SHA-1 (RFC 8230).
+    RsaOaep
+    RsaOaep256
+    RsaOaep512
 
     /// Its number in a header.
     public var identifier: Int => match self {
@@ -69,6 +90,10 @@ public enum CoseAlgorithm: Sendable {
         case .Hmac256            => 5
         case .Hmac384            => 6
         case .Hmac512            => 7
+        case .AesMac128_64       => 14
+        case .AesMac256_64       => 15
+        case .AesMac128_128      => 25
+        case .AesMac256_128      => 26
         case .A128Gcm            => 1
         case .A192Gcm            => 2
         case .A256Gcm            => 3
@@ -81,6 +106,13 @@ public enum CoseAlgorithm: Sendable {
         case .AesCcm64_128_128   => 32
         case .AesCcm64_128_256   => 33
         case .ChaCha20Poly1305   => 24
+        case .Direct             => -6
+        case .A128Kw             => -3
+        case .A192Kw             => -4
+        case .A256Kw             => -5
+        case .RsaOaep            => -40
+        case .RsaOaep256         => -41
+        case .RsaOaep512         => -42
     }
 
     /// The algorithm of that number, if the library has it.
@@ -109,10 +141,53 @@ public enum CoseAlgorithm: Sendable {
         default     => none
     }
 
-    var isMac: Bool => self == .Hmac256Truncated64 || self == .Hmac256 || self == .Hmac384 || self == .Hmac512
+    var isAesMac: Bool => self == .AesMac128_64 || self == .AesMac256_64 || self == .AesMac128_128 || self == .AesMac256_128
+
+    var isMac: Bool => self == .Hmac256Truncated64 || self == .Hmac256 || self == .Hmac384 || self == .Hmac512 || isAesMac
+
+    /// Whether it is a recipient's: "direct", a key wrap or RSA.
+    var isRecipient: Bool => self == .Direct || self == .A128Kw || self == .A192Kw || self == .A256Kw || rsaPadding != none
+
+    /// The RSA padding, of the RSA recipients'.
+    var rsaPadding: RsaEncryptionPadding? => match self {
+        case .RsaOaep    => .Oaep(.Sha1)
+        case .RsaOaep256 => .Oaep(.Sha256)
+        case .RsaOaep512 => .Oaep(.Sha512)
+        default          => none
+    }
+
+    /// Whether it encrypts content.
+    var encrypts: Bool => !isMac && !isRecipient && signing == none
+
+    /// How many bytes its key has: of a cipher, an AES-MAC or a key wrap.
+    var keyByteCount: Int => match self {
+        case .A128Gcm | .AesCcm16_64_128 | .AesCcm64_64_128 | .AesCcm16_128_128 | .AesCcm64_128_128 | .AesMac128_64 | .AesMac128_128 | .A128Kw => 16
+        case .A192Gcm | .A192Kw                                                                                                                => 24
+        case .Hmac384                                                                                                                          => 48
+        case .Hmac512                                                                                                                          => 64
+        default                                                                                                                                => 32
+    }
 
     /// The code of the bytes under the key, of those that authenticate.
-    fn mac(_ bytes: U8[:], key: SymmetricKey) -> U8[>..] {
+    /// AES-MAC (RFC 9053 §3.2) is CBC-MAC: of the bytes padded with zeros to
+    /// whole blocks, the last block, or its first half.
+    fn mac(_ bytes: U8[:], key: SymmetricKey) throws(JoseError) -> U8[>..] {
+        if isAesMac {
+            try checkKey(key)
+            var padded = bytes.toArray()
+            while padded.isEmpty || padded.count % 16 != 0 {
+                padded.append(0)
+            }
+
+            do {
+                let chained = try Hazmat.AesCbc(key: key).encrypt(padded, iv: U8[>..](repeating: 0, count: 16), padding: .None)
+                let tagCount = self == .AesMac128_64 || self == .AesMac256_64 ? 8 : 16
+                return chained[(chained.count - 16)..<(chained.count - 16 + tagCount)].toArray()
+            } catch {
+                throw .Unsupported(reason: error.description())
+            }
+        }
+
         return match self {
             case .Hmac384            => Hmac<Sha384>.authenticationCode(for: bytes, using: key).bytes
             case .Hmac512            => Hmac<Sha512>.authenticationCode(for: bytes, using: key).bytes
@@ -121,18 +196,20 @@ public enum CoseAlgorithm: Sendable {
         }
     }
 
+    /// Throws unless the key is as long as the algorithm takes.
+    fn checkKey(_ key: SymmetricKey) throws(JoseError) {
+        if key.byteCount != keyByteCount {
+            throw .UnsuitableKey(reason: "a key of \(key.byteCount) bytes for COSE algorithm \(identifier), which takes \(keyByteCount)")
+        }
+    }
+
     /// The cipher of those that encrypt, under the key.
     fn cipher(_ key: SymmetricKey) throws(JoseError) -> any AuthenticatedCipher {
-        let wanted = match self {
-            case .A128Gcm | .AesCcm16_64_128 | .AesCcm64_64_128 | .AesCcm16_128_128 | .AesCcm64_128_128 => 16
-            case .A192Gcm                                                                               => 24
-            default                                                                                     => 32
+        if !encrypts {
+            throw .Unsupported(reason: "COSE algorithm \(identifier) does not encrypt")
         }
 
-        if key.byteCount != wanted {
-            throw .UnsuitableKey(reason: "a key of \(key.byteCount) bytes for COSE algorithm \(identifier), which takes \(wanted)")
-        }
-
+        try checkKey(key)
         do {
             return match self {
                 case .A128Gcm | .A192Gcm | .A256Gcm        => try AesGcm(key: key)

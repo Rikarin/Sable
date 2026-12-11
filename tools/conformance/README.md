@@ -198,8 +198,9 @@ profile it is of: `rfc5280`, `crl`, `pathlen` and `pathological` by
 the commits it names; `write` makes of every case the library can run
 `tests/lib/Sable.Crypto.Jose/Cookbook.sb` and `CoseExamples.sb`, which are in the
 repository and which `sable test tests/lib/Sable.Crypto.Jose` checks, and prints
-what it left out and why (RSA encryption, COSE messages of several signers or
-recipients, Ed448, AES-MAC, Partial IVs). `--check` writes nothing and fails if
+what it left out and why (Ed448, ES512 of a P-256 key, COSE recipients that
+agree on a key or have recipients of their own, a critical header label).
+`--check` writes nothing and fails if
 either file is not what it would write.
 
 ## pkcs12: OpenSSL's PKCS #12, encrypted PKCS #8 and CMS files

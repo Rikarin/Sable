@@ -1,0 +1,252 @@
+module CoseRecipientTests
+
+// COSE_Sign, COSE_Mac and COSE_Encrypt (Sable.Crypto.Jose): several
+// signers and recipients, each kind of recipient, AES-MAC, Partial IVs,
+// and what must be refused. The Working Group's examples of them are in
+// CoseTests. Run with
+//     tools/stdlib-coverage.sh Sable.Crypto.Jose
+
+import Sable.Crypto
+import Sable.Crypto.Jose
+import Sable.Serialize
+import Sable.Testing
+import Sable.Text
+
+let all: CoseAlgorithm[] = CoseAlgorithm.cases()
+
+fn secret(_ count: Int, _ id: U8) -> CoseKey {
+    return CoseKey(.Symmetric(.random(byteCount: count)), keyId: [id])
+}
+
+/// A message's bytes, its array's item at that place given another value.
+fn changed(_ bytes: U8[>..], at index: Int, to value: CborValue) -> U8[>..] {
+    guard case .Tagged(let tag, .Array(var items)) = try! CborValue.parse(bytes) else {
+        preconditionFailure("not a tagged array")
+    }
+
+    items[index] = value
+    return try! CborValue.Tagged(tag: tag, value: .Array(items: items)).bytes()
+}
+
+@test
+fn everySignerVerifies() throws {
+    let rsa = CoseKey(.Private(RsaPrivateKey.generate(bits: 2048).anyKey), keyId: [3])
+    let keys: (CoseKey, CoseAlgorithm)[>..] = [
+        (CoseKey(.Private(Ed25519PrivateKey.generate().anyKey), keyId: [1]), .EdDsa),
+        (CoseKey(.Private(EcdsaPrivateKey<P384>.generate().anyKey), keyId: [2]), .Es384),
+        (rsa, .Ps256),
+    ]
+    let signed = try CoseSign.sign([1, 2, 3], with: keys, protectedHeader: CoseHeader(entries: [CborEntry(key: .integer(3), value: .integer(0))]), externalData: [9])
+    let read = try CoseSign.parse(signed.bytes)
+    expect(read.bytes == signed.bytes && read.payload! == [1, 2, 3] && read.signatures.count == 3)
+    expect(read.signatures[2].keyId! == [3] && read.signatures[2].protectedHeader.algorithm == .Ps256)
+    for (key, algorithm) in keys {
+        try read.verify(with: key.publicKey!, algorithms: [algorithm], externalData: [9])
+        expectThrows(JoseError.InvalidSignature) { try read.verify(with: key.publicKey!, algorithms: [algorithm]) }
+        expectThrows(JoseError.AlgorithmNotAllowed(algorithm: "\(algorithm.identifier)")) { try read.verify(with: key.publicKey!, algorithms: [.Es512], externalData: [9]) }
+    }
+
+    // A key of no signer's id; one of none, tried on each.
+    let stranger = CoseKey(.Private(Ed25519PrivateKey.generate().anyKey), keyId: [7])
+    expectThrows(JoseError.UnsuitableKey(reason: "a COSE_Sign has no signature of the key's id")) { try read.verify(with: stranger, algorithms: all, externalData: [9]) }
+    expectThrows(JoseError.InvalidSignature) { try read.verify(with: CoseKey(stranger.material), algorithms: all, externalData: [9]) }
+
+    let detached = try CoseSign.sign([4], with: [keys[0]], detached: true)
+    expect(detached.payload == none)
+    try detached.verify(with: keys[0].0, algorithms: [.EdDsa], detachedPayload: [4])
+    expectThrows(saying: "a COSE_Sign whose payload is detached, and not given") { try detached.verify(with: keys[0].0, algorithms: [.EdDsa]) }
+    expectThrows(saying: "a COSE_Sign whose payload is given though it is not detached") { try read.verify(with: keys[0].0, algorithms: [.EdDsa], detachedPayload: [4]) }
+    expectThrows(saying: "a COSE_Sign without signatures") { _ = try CoseSign.sign([1], with: []) }
+    expectThrows(saying: "COSE algorithm 5 does not sign") { _ = try CoseSign.sign([1], with: [(secret(32, 1), .Hmac256)]) }
+    var bound = keys[0].0
+    bound.algorithm = .EdDsa
+    expectThrows(saying: "a key for COSE algorithm -8, not -7") { _ = try CoseSign.sign([1], with: [(bound, .Es256)]) }
+}
+
+@test
+fn everyRecipientHasTheContentKey() throws {
+    let rsa = CoseKey(.Private(RsaPrivateKey.generate(bits: 2048).anyKey), keyId: [4])
+    let keys: (CoseKey, CoseAlgorithm)[>..] = [
+        (secret(16, 1), .A128Kw), (secret(24, 2), .A192Kw), (secret(32, 3), .A256Kw),
+        (rsa.publicKey!, .RsaOaep), (rsa.publicKey!, .RsaOaep256), (rsa.publicKey!, .RsaOaep512),
+    ]
+    for content in [CoseAlgorithm.A128Gcm, .A256Gcm, .AesCcm16_64_128, .ChaCha20Poly1305] {
+        let encrypted = try CoseEncrypt.encrypt([1, 2], for: keys, algorithm: content, externalData: [5])
+        let read = try CoseEncrypt.parse(encrypted.bytes)
+        expect(read.bytes == encrypted.bytes && read.recipients.count == 6)
+        for (key, way) in keys {
+            let own = key.publicKey == none ? key : rsa
+            expect(try read.decrypt(with: own, algorithms: [content, way], externalData: [5]) == [1, 2], "\(way)")
+            expectThrows(JoseError.DecryptionFailed) { _ = try read.decrypt(with: own, algorithms: [content, way]) }
+        }
+
+        expectThrows(JoseError.AlgorithmNotAllowed(algorithm: "-3")) { _ = try read.decrypt(with: keys[0].0, algorithms: [content], externalData: [5]) }
+    }
+
+    for content in [CoseAlgorithm.Hmac256, .Hmac384, .Hmac512, .Hmac256Truncated64, .AesMac128_64, .AesMac256_64, .AesMac128_128, .AesMac256_128] {
+        let made = try CoseMac.authenticate([1, 2], for: keys, algorithm: content, externalData: [5])
+        let read = try CoseMac.parse(made.bytes)
+        expect(read.bytes == made.bytes && read.payload! == [1, 2])
+        for (key, way) in keys {
+            let own = key.publicKey == none ? key : rsa
+            try read.verify(with: own, algorithms: [content, way], externalData: [5])
+            expectThrows(JoseError.InvalidSignature) { try read.verify(with: own, algorithms: [content, way]) }
+        }
+    }
+}
+
+@test
+fn aDirectKeyIsTheContentKey() throws {
+    let key = secret(16, 1)
+    let encrypted = try CoseEncrypt.encrypt([1], for: [(key, .Direct)], algorithm: .A128Gcm)
+    expect(encrypted.recipients[0].encryptedKey.isEmpty && encrypted.recipients[0].unprotectedHeader.algorithm == .Direct)
+    expect(try encrypted.decrypt(with: key, algorithms: [.A128Gcm, .Direct]) == [1])
+    expectThrows(JoseError.DecryptionFailed) { _ = try encrypted.decrypt(with: secret(16, 1), algorithms: [.A128Gcm, .Direct]) }
+    expectThrows(JoseError.UnsuitableKey(reason: "a COSE_Encrypt has no recipient of the key's id")) { _ = try encrypted.decrypt(with: secret(16, 2), algorithms: all) }
+
+    // A key may say it is for the content's algorithm, or for "direct".
+    var bound = key
+    bound.algorithm = .A128Gcm
+    expect(try encrypted.decrypt(with: bound, algorithms: all) == [1])
+    bound.algorithm = .Direct
+    expect(try encrypted.decrypt(with: bound, algorithms: all) == [1])
+    bound.algorithm = .A256Gcm
+    expectThrows(saying: "a key for COSE algorithm 3, not -6") { _ = try encrypted.decrypt(with: bound, algorithms: all) }
+
+    let mac = try CoseMac.authenticate([1], for: [(secret(32, 1), .Direct)], algorithm: .Hmac256, detached: true)
+    expectThrows(saying: "a COSE_Mac whose payload is detached, and not given") { try mac.verify(with: secret(32, 1), algorithms: all) }
+    expectThrows(JoseError.InvalidSignature) { try mac.verify(with: secret(32, 1), algorithms: all, detachedPayload: [1]) }
+    let attached = try CoseMac.authenticate([1], for: [(key, .Direct)], algorithm: .AesMac128_64)
+    expect(attached.tag.count == 8)
+    expectThrows(saying: "a COSE_Mac whose payload is given though it is not detached") { try attached.verify(with: key, algorithms: all, detachedPayload: [1]) }
+}
+
+@test
+fn recipientsThatCannotBeAreRefused() throws {
+    let key = secret(16, 1)
+    expectThrows(saying: "a COSE recipient by 'direct' among others") { _ = try CoseEncrypt.encrypt([1], for: [(key, .A128Kw), (secret(16, 2), .Direct)], algorithm: .A128Gcm) }
+    expectThrows(saying: "a COSE message without recipients") { _ = try CoseEncrypt.encrypt([1], for: [], algorithm: .A128Gcm) }
+    expectThrows(saying: "COSE algorithm 1 is not a recipient's") { _ = try CoseEncrypt.encrypt([1], for: [(key, .A128Gcm)], algorithm: .A128Gcm) }
+    expectThrows(saying: "COSE algorithm -3 does not encrypt") { _ = try CoseEncrypt.encrypt([1], for: [(key, .A128Kw)], algorithm: .A128Kw) }
+    expectThrows(saying: "COSE algorithm 1 does not authenticate") { _ = try CoseMac.authenticate([1], for: [(key, .A128Kw)], algorithm: .A128Gcm) }
+    expectThrows(saying: "a key of 16 bytes for COSE algorithm -5, which takes 32") { _ = try CoseEncrypt.encrypt([1], for: [(key, .A256Kw)], algorithm: .A128Gcm) }
+    expectThrows(saying: "COSE algorithm -40 takes an RSA key") { _ = try CoseEncrypt.encrypt([1], for: [(key, .RsaOaep)], algorithm: .A128Gcm) }
+    expectThrows(saying: "COSE algorithm -3 takes a secret key") {
+        _ = try CoseEncrypt.encrypt([1], for: [(CoseKey(.Private(Ed25519PrivateKey.generate().anyKey)), .A128Kw)], algorithm: .A128Gcm)
+    }
+
+    // RFC 8230 §6.1: 2048 bits, at least. The library makes no smaller
+    // key, but one may be read.
+    var modulus: U8[>..] = [0xC1]
+    modulus.append(contentsOf: U8[>..](repeating: 0x35, count: 126))
+    modulus.append(0x01)
+    let small = CoseKey(.Public(PublicKey.Rsa(try RsaPublicKey(modulus: modulus, exponent: 65537))))
+    expectThrows(saying: "an RSA key of 1024 bits for COSE algorithm -41, which takes 2048 at least") { _ = try CoseEncrypt.encrypt([1], for: [(small, .RsaOaep256)], algorithm: .A128Gcm) }
+
+    // Of the wrapped key and the key that opens it.
+    let wrapped = try CoseEncrypt.encrypt([1], for: [(key, .A128Kw)], algorithm: .A128Gcm)
+    expectThrows(saying: "a key of 32 bytes for COSE algorithm -3, which takes 16") { _ = try wrapped.decrypt(with: secret(32, 1), algorithms: all) }
+    expectThrows(JoseError.DecryptionFailed) { _ = try wrapped.decrypt(with: secret(16, 1), algorithms: all) }
+    expectThrows(saying: "COSE algorithm -40 takes an RSA private key") {
+        _ = try CoseEncrypt.parse(changed(wrapped.bytes, at: 3, to: .Array(items: [.Array(items: [.Bytes(value: []), .Map(entries: [CborEntry(key: .integer(1), value: .integer(-40))]), .Bytes(value: [1])])]))).decrypt(with: key, algorithms: all)
+    }
+
+    let rsa = CoseKey(.Private(RsaPrivateKey.generate(bits: 2048).anyKey))
+    let toRsa = try CoseEncrypt.encrypt([1], for: [(rsa.publicKey!, .RsaOaep256)], algorithm: .A128Gcm)
+    expectThrows(JoseError.DecryptionFailed) { _ = try toRsa.decrypt(with: CoseKey(.Private(RsaPrivateKey.generate(bits: 2048).anyKey)), algorithms: all) }
+}
+
+@test(arguments: [
+    // A recipient of "direct" with a key; one of an algorithm that is no
+    // recipient's.
+    ([CborValue.Bytes(value: []), .Map(entries: [CborEntry(key: .integer(1), value: .integer(-6))]), .Bytes(value: [1])], "a COSE recipient by 'direct' with an encrypted key"),
+    ([CborValue.Bytes(value: []), .Map(entries: [CborEntry(key: .integer(1), value: .integer(1))]), .Bytes(value: [])], "COSE algorithm 1 is not a recipient's"),
+])
+fn recipientsSayingWhatTheyCannotAreRefused(_ items: CborValue[>..], _ reason: String) throws {
+    let key = secret(16, 1)
+    let encrypted = try CoseEncrypt.encrypt([1], for: [(key, .Direct)], algorithm: .A128Gcm)
+    let bytes = changed(encrypted.bytes, at: 3, to: .Array(items: [.Array(items: items)]))
+    expectThrows(saying: reason) { _ = try CoseEncrypt.parse(bytes).decrypt(with: CoseKey(key.material), algorithms: all) }
+}
+
+@test
+fn malformedMessagesOfSeveralAreRefused() throws {
+    let key = secret(16, 1)
+    let encrypted = try CoseEncrypt.encrypt([1], for: [(key, .Direct)], algorithm: .A128Gcm)
+    expectThrows(saying: "the recipients of a COSE_Encrypt is not an array of one or more") { _ = try CoseEncrypt.parse(changed(encrypted.bytes, at: 3, to: .Array(items: []))) }
+    expectThrows(saying: "a COSE recipient is not an array of 3") { _ = try CoseEncrypt.parse(changed(encrypted.bytes, at: 3, to: .Array(items: [.integer(1)]))) }
+    expectThrows(saying: "a COSE recipient of recipients") {
+        _ = try CoseEncrypt.parse(changed(encrypted.bytes, at: 3, to: .Array(items: [.Array(items: [.Bytes(value: []), .Map(entries: []), .Bytes(value: []), .Array(items: [])])])))
+    }
+
+    expectThrows(saying: "the protected header of a COSE recipient is not bytes") { _ = try CoseEncrypt.parse(changed(encrypted.bytes, at: 3, to: .Array(items: [.Array(items: [.integer(1), .Map(entries: []), .Bytes(value: [])])]))) }
+    expectThrows(saying: "the encrypted key of a COSE recipient is not bytes") { _ = try CoseEncrypt.parse(changed(encrypted.bytes, at: 3, to: .Array(items: [.Array(items: [.Bytes(value: []), .Map(entries: []), .Null])]))) }
+    expectThrows(saying: "the ciphertext of a COSE_Encrypt is not bytes, or is detached") { _ = try CoseEncrypt.parse(changed(encrypted.bytes, at: 2, to: .Null)) }
+    expectThrows(saying: "COSE algorithm 5 does not encrypt") {
+        _ = try CoseEncrypt.parse(changed(encrypted.bytes, at: 0, to: .Bytes(value: try CborValue.Map(entries: [CborEntry(key: .integer(1), value: .integer(5))]).bytes()))).decrypt(with: key, algorithms: all)
+    }
+
+    expectThrows(JoseError.AlgorithmNotAllowed(algorithm: "1")) { _ = try encrypted.decrypt(with: key, algorithms: [.Direct]) }
+
+    let mac = try CoseMac.authenticate([1], for: [(secret(32, 1), .Direct)], algorithm: .Hmac256)
+    expectThrows(saying: "the tag of a COSE_Mac is not bytes") { _ = try CoseMac.parse(changed(mac.bytes, at: 3, to: .Null)) }
+    expectThrows(JoseError.AlgorithmNotAllowed(algorithm: "5")) { try mac.verify(with: secret(32, 1), algorithms: [.Direct]) }
+    expectThrows(saying: "COSE algorithm 1 does not authenticate") {
+        try CoseMac.parse(changed(mac.bytes, at: 0, to: .Bytes(value: try CborValue.Map(entries: [CborEntry(key: .integer(1), value: .integer(1))]).bytes()))).verify(with: key, algorithms: all)
+    }
+
+    let signed = try CoseSign.sign([1], with: [(CoseKey(.Private(Ed25519PrivateKey.generate().anyKey)), .EdDsa)])
+    expectThrows(saying: "the signatures of a COSE_Sign is not an array of one or more") { _ = try CoseSign.parse(changed(signed.bytes, at: 3, to: .Bytes(value: []))) }
+    expectThrows(saying: "the signature of a COSE_Signature is not bytes") { _ = try CoseSign.parse(changed(signed.bytes, at: 3, to: .Array(items: [.Array(items: [.Bytes(value: []), .Map(entries: []), .Null])]))) }
+    let unsigned = try CoseSign.parse(changed(signed.bytes, at: 3, to: .Array(items: [.Array(items: [.Bytes(value: []), .Map(entries: [CborEntry(key: .integer(1), value: .integer(5))]), .Bytes(value: [])])])))
+    expectThrows(saying: "COSE algorithm 5 does not sign") { try unsigned.verify(with: secret(32, 1), algorithms: all) }
+}
+
+// RFC 9052 §3.1: a Partial IV, joined to the key's Base IV, is the IV.
+@test
+fn aPartialIvIsJoinedToTheBaseIv() throws {
+    var key = secret(16, 1)
+    key.baseIv = [0x89, 0xF5, 0x2F, 0x65, 0xA1, 0xC5, 0x80, 0x93, 0, 0, 0, 0, 0]
+    expect(try CoseKey.parse(key.bytes) == key)
+    var unprotected = CoseHeader()
+    unprotected[6] = .Bytes(value: [0x61, 0xA7])
+    let encrypted = try CoseEncrypt0.encrypt([1, 2], with: key, algorithm: .AesCcm16_64_128, unprotectedHeader: unprotected)
+    expect(encrypted.unprotectedHeader.iv == none)
+    expect(try encrypted.decrypt(with: key, algorithms: all) == [1, 2])
+    // The full IV given instead opens it too.
+    var full = CoseHeader(iv: [0x89, 0xF5, 0x2F, 0x65, 0xA1, 0xC5, 0x80, 0x93, 0, 0, 0, 0x61, 0xA7])
+    let plain = CoseKey(key.material)
+    let same = try CoseEncrypt0.parse(try CborValue.Tagged(tag: 16, value: .Array(items: [.Bytes(value: try CborValue.Map(entries: encrypted.protectedHeader.entries).bytes()), .Map(entries: full.entries), .Bytes(value: encrypted.ciphertext)])).bytes())
+    expect(try same.decrypt(with: plain, algorithms: all) == [1, 2])
+
+    expectThrows(saying: "a COSE_Encrypt0 of a Partial IV, and a key without a Base IV") { _ = try encrypted.decrypt(with: plain, algorithms: all) }
+    full[6] = .Bytes(value: [1])
+    expectThrows(saying: "a COSE_Encrypt0 has both an IV and a Partial IV") { _ = try CoseEncrypt0.encrypt([1], with: key, algorithm: .AesCcm16_64_128, unprotectedHeader: full) }
+    var long = CoseHeader()
+    long[6] = .Bytes(value: U8[>..](repeating: 1, count: 14))
+    expectThrows(saying: "the Partial IV of a COSE_Encrypt0 is longer than the Base IV") { _ = try CoseEncrypt0.encrypt([1], with: key, algorithm: .AesCcm16_64_128, unprotectedHeader: long) }
+    var wrong = CoseHeader()
+    wrong[6] = .integer(1)
+    expectThrows(saying: "the Partial IV of a COSE_Encrypt0 is not bytes") { _ = try CoseEncrypt0.encrypt([1], with: key, algorithm: .AesCcm16_64_128, unprotectedHeader: wrong) }
+
+    // A COSE_Encrypt's Partial IV is joined to its key's Base IV alike.
+    let several = try CoseEncrypt.encrypt([3], for: [(key, .Direct)], algorithm: .AesCcm16_64_128, unprotectedHeader: unprotected)
+    expect(try several.decrypt(with: key, algorithms: all) == [3])
+    expectThrows(saying: "a COSE_Key whose 'Base IV' is not bytes") { _ = try CoseKey.parse(try CborValue.Map(entries: [CborEntry(key: .integer(1), value: .integer(4)), CborEntry(key: .integer(5), value: .integer(1))]).bytes()) }
+}
+
+// RFC 9053 §3.2: AES-MAC is CBC-MAC of the key, whose length is the
+// algorithm's.
+@test
+fn anAesMacTakesAKeyOfItsLength() throws {
+    for (algorithm, count, tag) in [(CoseAlgorithm.AesMac128_64, 16, 8), (.AesMac256_64, 32, 8), (.AesMac128_128, 16, 16), (.AesMac256_128, 32, 16)] {
+        let key = CoseKey(.Symmetric(.random(byteCount: count)))
+        let made = try CoseMac0.authenticate([1, 2, 3], with: key, algorithm: algorithm)
+        expect(made.tag.count == tag && CoseAlgorithm.numbered(algorithm.identifier) == algorithm)
+        try CoseMac0.parse(made.bytes).verify(with: key, algorithms: [algorithm])
+        let other = count == 16 ? 32 : 16
+        expectThrows(saying: "a key of \(other) bytes for COSE algorithm \(algorithm.identifier), which takes \(count)") {
+            _ = try CoseMac0.authenticate([1], with: CoseKey(.Symmetric(.random(byteCount: other))), algorithm: algorithm)
+        }
+    }
+}

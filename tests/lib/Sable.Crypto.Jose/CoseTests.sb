@@ -1,8 +1,7 @@
 module CoseTests
 
-// CoseSign1, CoseMac0 and CoseEncrypt0 (Sable.Crypto.Jose): the COSE
-// Working Group's examples, every algorithm round trip, and what must be
-// refused. Run with
+// COSE's messages (Sable.Crypto.Jose): the COSE Working Group's
+// examples, every algorithm round trip, and what must be refused. Run with
 //     tools/stdlib-coverage.sh Sable.Crypto.Jose
 
 import CoseExamples
@@ -18,11 +17,34 @@ fn hex(_ text: String) -> U8[>..] {
 
 let everyAlgorithm: CoseAlgorithm[] = CoseAlgorithm.cases()
 
-/// The example's message checked with its key: its plaintext, or why not.
-fn opened(_ one: CoseCase) throws(JoseError) -> U8[>..] {
-    let key = CoseKey(try JsonWebKey.parse(one.key).material)
+/// The example's message checked with one of its keys, of its id if it
+/// says one: its plaintext, or why not.
+fn opened(_ one: CoseCase, _ text: String) throws(JoseError) -> U8[>..] {
+    let jwk = try JsonWebKey.parse(text)
+    let key = CoseKey(jwk.material, keyId: jwk.keyId.map({ $0.utf8.toArray() }), baseIv: one.baseIv.isEmpty ? none : hex(one.baseIv))
     let bytes = hex(one.cbor)
     let external = hex(one.external)
+    if one.kind == "sign" {
+        let message = try CoseSign.parse(bytes)
+        try message.verify(with: key, algorithms: everyAlgorithm, externalData: external)
+        try message.verify(with: key.publicKey!, algorithms: everyAlgorithm, externalData: external)
+        expect(bytes[0] != 0xD8 || message.bytes == bytes, one.name)
+        return message.payload!
+    }
+
+    if one.kind == "mac" {
+        let message = try CoseMac.parse(bytes)
+        try message.verify(with: key, algorithms: everyAlgorithm, externalData: external)
+        expect(bytes[0] != 0xD8 || message.bytes == bytes, one.name)
+        return message.payload!
+    }
+
+    if one.kind == "enveloped" {
+        let message = try CoseEncrypt.parse(bytes)
+        expect(bytes[0] != 0xD8 || message.bytes == bytes, one.name)
+        return try message.decrypt(with: key, algorithms: everyAlgorithm, externalData: external)
+    }
+
     if one.kind == "sign0" {
         let message = try CoseSign1.parse(bytes)
         try message.verify(with: key, algorithms: everyAlgorithm, externalData: external)
@@ -44,10 +66,12 @@ fn opened(_ one: CoseCase) throws(JoseError) -> U8[>..] {
 
 @test(arguments: coseCases)
 fn theWorkingGroupsExamplesVerifyOrFail(_ one: CoseCase) {
-    if one.fails {
-        expect((try? opened(one)) == none)
-    } else {
-        expect(try! opened(one) == one.plaintext.utf8.toArray())
+    for key in one.keys {
+        if one.fails {
+            expect((try? opened(one, key)) == none, one.name)
+        } else {
+            expect(try! opened(one, key) == hex(one.plaintext), one.name)
+        }
     }
 }
 
@@ -78,8 +102,8 @@ fn everyAlgorithmRoundTrips() throws {
     }
 
     for algorithm in everyAlgorithm {
-        if algorithm.identifier > 0 && algorithm.identifier < 4 || algorithm.identifier >= 10 {
-            let length = algorithm == .A128Gcm || algorithm.identifier >= 10 && algorithm.identifier != 24 && (algorithm.identifier % 2 == 0) ? 16 : algorithm == .A192Gcm ? 24 : 32
+        if algorithm.identifier > 0 && algorithm.identifier < 4 || algorithm.identifier >= 10 && algorithm.identifier <= 13 || algorithm.identifier >= 30 || algorithm == .ChaCha20Poly1305 {
+            let length = algorithm == .A128Gcm || algorithm.identifier >= 10 && algorithm != .ChaCha20Poly1305 && (algorithm.identifier % 2 == 0) ? 16 : algorithm == .A192Gcm ? 24 : 32
             let key = CoseKey(.Symmetric(.random(byteCount: length)))
             let encrypted = try CoseEncrypt0.encrypt([7, 8], with: key, algorithm: algorithm, externalData: [1])
             expect(try CoseEncrypt0.parse(encrypted.bytes).decrypt(with: key, algorithms: [algorithm], externalData: [1]) == [7, 8], "\(algorithm)")
@@ -176,7 +200,7 @@ fn aMessageWithoutAKnownAlgorithmIsRefused() throws {
     expectThrows(saying: "the tag of a COSE_Mac0 is not bytes") { _ = try CoseMac0.parse(hex("8440A04001")) }
     expectThrows(saying: "the ciphertext of a COSE_Encrypt0 is not bytes, or is detached") { _ = try CoseEncrypt0.parse(hex("8340A0F6")) }
     let partial = try CoseEncrypt0.parse(hex("8343A10101A1064161" + "50" + "00112233445566778899AABBCCDDEEFF"))
-    expectThrows(saying: "a COSE_Encrypt0 of a Partial IV") { _ = try partial.decrypt(with: CoseKey(.Symmetric(.random(byteCount: 16))), algorithms: everyAlgorithm) }
+    expectThrows(saying: "a COSE_Encrypt0 of a Partial IV, and a key without a Base IV") { _ = try partial.decrypt(with: CoseKey(.Symmetric(.random(byteCount: 16))), algorithms: everyAlgorithm) }
 }
 
 @test

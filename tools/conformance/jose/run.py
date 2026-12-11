@@ -14,12 +14,15 @@ CoseExamples.sb, which the module's tests (`sable test
 tests/lib/Sable.Crypto.Jose`) check every case of; with --check it writes
 nothing and exits with 1 if either differs from what it would write.
 
-Left out, and counted: RFC 7520 §5.1 and §5.2 (RSA1_5, RSA-OAEP: the library
-has no RSA encryption yet, #588) and §5.13's RSA1_5 recipient; COSE
-examples of an algorithm or message the library does not have (COSE_Sign,
-COSE_Mac, COSE_Encrypt with recipients, Ed448, AES-MAC, HKDF, key wrap),
-of a Partial IV, and ecdsa-sig-04 (ES512 of a P-256 key, which RFC 9053
-does not allow).
+Every example of RFC 7520 is written. Left out, and counted: COSE
+examples of an algorithm the library does not have (Ed448), signatures of
+ES512 by a P-256 key (ecdsa-04, ecdsa-sig-04: RFC 9053 does not allow it),
+and recipients that agree on a key (ECDH-ES, ECDH-SS, HKDF) or have
+recipients of their own (RFC 8152's appendix B): an example whose every
+recipient is such is left out, one with others is written with those.
+Not read at all: the directories of what the library does not have —
+countersignatures (countersign, countersign1), ECDH and HKDF recipients
+(ecdh-*, hkdf-*, X25519-tests), hash-based signatures (hashsig).
 """
 
 import base64
@@ -37,14 +40,17 @@ COSE = ("cose-wg/Examples", "53c9d634333bb4f529d78f5980fffa2667ee2c12")
 TESTS = pathlib.Path(__file__).resolve().parents[3] / "tests" / "lib" / "Sable.Crypto.Jose"
 
 COSE_DIRECTORIES = [
-    "sign1-tests", "mac0-tests", "encrypted-tests", "ecdsa-examples", "eddsa-examples", "hmac-examples", "aes-gcm-examples",
-    "aes-ccm-examples", "chacha-poly-examples", "RFC8152",
+    "sign1-tests", "mac0-tests", "encrypted-tests", "sign-tests", "mac-tests", "enveloped-tests", "ecdsa-examples",
+    "eddsa-examples", "rsa-pss-examples", "hmac-examples", "cbc-mac-examples", "aes-gcm-examples", "aes-ccm-examples",
+    "chacha-poly-examples", "aes-wrap-examples", "rsa-oaep-examples", "x509-examples", "CWT", "RFC8152",
 ]
-COSE_ALGORITHMS = {
-    "ES256", "ES384", "ES512", "EdDSA", "HS256", "HS384", "HS512", "HS256/64", "A128GCM", "A192GCM", "A256GCM", "ChaCha-Poly1305",
-    "AES-CCM-16-128/64", "AES-CCM-16-256/64", "AES-CCM-64-128/64", "AES-CCM-64-256/64", "AES-CCM-16-128/128",
-    "AES-CCM-16-256/128", "AES-CCM-64-128/128", "AES-CCM-64-256/128",
+COSE_SIGNING = {"ES256", "ES384", "ES512", "EdDSA", "RSA-PSS-256", "RSA-PSS-384", "RSA-PSS-512"}
+COSE_CONTENT = {
+    "HS256", "HS384", "HS512", "HS256/64", "AES-MAC-128/64", "AES-MAC-256/64", "AES-MAC-128/128", "AES-MAC-256/128", "A128GCM",
+    "A192GCM", "A256GCM", "ChaCha-Poly1305", "AES-CCM-16-128/64", "AES-CCM-16-256/64", "AES-CCM-64-128/64",
+    "AES-CCM-64-256/64", "AES-CCM-16-128/128", "AES-CCM-16-256/128", "AES-CCM-64-128/128", "AES-CCM-64-256/128",
 }
+COSE_RECIPIENTS = {"direct", "A128KW", "A192KW", "A256KW", "RSA-OAEP", "RSA-OAEP-256", "RSA-OAEP-512"}
 
 
 def fetch(data):
@@ -145,8 +151,6 @@ def cookbook(root, left):
     out += [
         "\n    public fn debugDescription() -> String => section",
         "}\n",
-        "// RSA1_5 (§5.1) and RSA-OAEP (§5.2) are left out: the library has no RSA",
-        "// encryption. §5.13 has one recipient of RSA1_5 among its three.",
         "public let encrypted: EncryptedCase[>..] = [",
     ]
     files = sorted(glob.glob(os.path.join(root, "jwe", "*.json")), key=lambda f: int(os.path.basename(f).split(".")[0].split("_")[1]))
@@ -156,16 +160,10 @@ def cookbook(root, left):
         if section == "ecdh-es":
             section = "RFC 8037 A.6"
         given = document["input"]
-        if given["alg"] in ("RSA1_5", "RSA-OAEP"):
-            left.append(f"RFC 7520 {section}: {given['alg']}")
-            continue
         if "pwd" in given:
             keys = [{"kty": "oct", "k": b64u(given["pwd"].encode("utf-8"))}]
         else:
             keys = given["key"] if isinstance(given["key"], list) else [given["key"]]
-            if any(k["kty"] == "RSA" for k in keys):
-                left.append(f"RFC 7520 {section}: its RSA recipient")
-            keys = [k for k in keys if k["kty"] != "RSA"]
         result = document["output"]
         optional = outputs(result)
         out.append(
@@ -177,23 +175,51 @@ def cookbook(root, left):
     return "\n".join(out) + "\n"
 
 
+def alg(layer):
+    return layer.get("alg") or layer.get("protected", {}).get("alg") or layer.get("unprotected", {}).get("alg")
+
+
+def jwk(key):
+    """The example's key as a JWK: its members in hexadecimal in Base64url,
+    COSE's names of them made JOSE's."""
+    made = {}
+    for label, value in key.items():
+        if label.endswith("_hex"):
+            label, value = label[:-4], b64u(bytes.fromhex(value))
+        made[{"dP": "dp", "dQ": "dq"}.get(label, label)] = value
+    if made.get("kty") == "EC2":
+        made["kty"] = "EC"
+    return made
+
+
+def named(key, layer):
+    """The key, of the id the layer's header gives it, if any."""
+    kid = layer.get("protected", {}).get("kid") or layer.get("unprotected", {}).get("kid")
+    key.pop("kid", None)
+    if kid:
+        key["kid"] = kid
+    return key
+
+
 def cose(root, left):
     out = [
         "module CoseExamples", "",
         "// The COSE Working Group's examples (the cose-wg/Examples repository) of",
-        "// COSE_Sign1, COSE_Mac0 and COSE_Encrypt0 by the algorithms the library has,",
-        "// RFC 8152's (RFC 9052's) appendix C among them: those that must verify,",
-        "// and those changed so that they must not. A secret key is the CEK the",
-        "// example gives, as RFC 8152 C.4.1's JWK is not Base64url. A Partial IV,",
-        "// Ed448 and ES512 of P-256 (ecdsa-sig-04) are left out.",
+        "// every message, by the algorithms and recipients the library has, RFC",
+        "// 8152's (RFC 9052's) appendix C among them: those that must verify, and",
+        "// those changed so that they must not. A key of a recipient \"direct\" is",
+        "// the CEK the example gives, as RFC 8152 C.4.1's JWK is not Base64url; a",
+        "// Base IV, the IV the example gives without its Partial IV.",
         "// tools/conformance/jose/run.py writes this file.", "",
-        "/// An example: what kind of message, the key, the external data, the CBOR",
-        "/// in hexadecimal, and whether it is one that must fail.",
+        "/// An example: what kind of message, the keys that open it (a signer's",
+        "/// or a recipient's each), and in hexadecimal the Base IV, the external",
+        "/// data, the CBOR and the plaintext; and whether it is one that must",
+        "/// fail.",
         "public struct CoseCase: Debug {",
     ]
     for name, kind in [
-        ("name", "String"), ("kind", "String"), ("key", "String"), ("external", "String"), ("cbor", "String"), ("plaintext", "String"),
-        ("fails", "Bool"),
+        ("name", "String"), ("kind", "String"), ("keys", "String[>..]"), ("baseIv", "String"), ("external", "String"),
+        ("cbor", "String"), ("plaintext", "String"), ("fails", "Bool"),
     ]:
         out.append(f"    public let {name}: {kind}")
     out += ["", "    public fn debugDescription() -> String => name", "}", "", "public let coseCases: CoseCase[>..] = ["]
@@ -202,31 +228,53 @@ def cose(root, left):
             document = load(file)
             given = document["input"]
             name = directory + "/" + os.path.basename(file)[:-5]
-            kind = next((k for k in ("sign0", "mac0", "encrypted") if k in given), None)
+            kind = next((k for k in ("sign0", "mac0", "encrypted", "sign", "mac", "enveloped") if k in given), None)
             if kind is None:
-                left.append(f"{name}: a COSE_Sign, COSE_Mac or COSE_Encrypt")
+                left.append(f"{name}: no message")
                 continue
             message = given[kind]
-            algorithm = message.get("alg") or message.get("protected", {}).get("alg") or message.get("unprotected", {}).get("alg")
-            if algorithm not in COSE_ALGORITHMS:
-                left.append(f"{name}: {algorithm}")
+            if "crit" in message.get("protected", {}):
+                left.append(f"{name}: a critical header label the library does not understand")
                 continue
-            if "partialIV_hex" in message.get("unprotected", {}):
-                left.append(f"{name}: a Partial IV")
+            external = message.get("external", "")
+            keys = []
+            if kind == "sign0" or kind == "sign":
+                for signer in [message] if kind == "sign0" else message["signers"]:
+                    algorithm, key = alg(signer), named(jwk(signer["key"]), signer)
+                    external = external or signer.get("external", "")
+                    if algorithm not in COSE_SIGNING:
+                        left.append(f"{name}: a signer of {algorithm}")
+                    elif key.get("crv") == "Ed448" or algorithm == "ES512" and key.get("crv") != "P-521":
+                        left.append(f"{name}: a signer of {algorithm} of {key.get('crv')}")
+                    else:
+                        keys.append(key)
+            else:
+                algorithm = alg(message)
+                if algorithm not in COSE_CONTENT:
+                    left.append(f"{name}: {algorithm}")
+                    continue
+                secrets = document.get("intermediates", {})
+                for recipient in message["recipients"]:
+                    way, key = alg(recipient), named(jwk(recipient["key"]), recipient) if "key" in recipient else {}
+                    if way not in COSE_RECIPIENTS or "recipients" in recipient:
+                        left.append(f"{name}: a recipient of {way}" + (" with recipients" if "recipients" in recipient else ""))
+                        continue
+                    if way == "direct" and secrets.get("CEK_hex"):
+                        key["k"] = b64u(bytes.fromhex(secrets["CEK_hex"]))
+                    keys.append(key)
+            if not keys:
                 continue
-            key = dict(message["key"] if kind == "sign0" else message["recipients"][0]["key"])
-            for label in list(key):
-                if label.endswith("_hex"):
-                    key[label[:-4]] = b64u(bytes.fromhex(key.pop(label)))
-            if key.get("crv") == "Ed448" or algorithm == "ES512" and key.get("crv") != "P-521":
-                left.append(f"{name}: {algorithm} of {key.get('crv')}")
-                continue
-            secret = document.get("intermediates", {}).get("CEK_hex")
-            if secret and key.get("kty") == "oct":
-                key["k"] = b64u(bytes.fromhex(secret))
+            plaintext = given.get("plaintext_hex") or given["plaintext"].encode("utf-8").hex()
+            base = ""
+            partial = message.get("unprotected", {}).get("partialIV_hex")
+            if partial:
+                full = bytes.fromhex(message.get("unsent", {})["IV_hex"])
+                padded = bytes(len(full) - len(bytes.fromhex(partial))) + bytes.fromhex(partial)
+                base = bytes(a ^ b for a, b in zip(full, padded)).hex().upper()
             out.append(
-                f'    CoseCase(name: "{name}", kind: "{kind}", key: {raw(compact(key))}, external: "{message.get("external", "")}", '
-                f'cbor: "{document["output"]["cbor"]}", plaintext: "{given["plaintext"]}", fails: {str(bool(document.get("fail"))).lower()}),'
+                f'    CoseCase(name: "{name}", kind: "{kind}", keys: [{", ".join(raw(compact(k)) for k in keys)}], baseIv: "{base}", '
+                f'external: "{external}", cbor: "{document["output"]["cbor"]}", plaintext: "{plaintext}", '
+                f'fails: {str(bool(document.get("fail"))).lower()}),'
             )
     out.append("]")
     return "\n".join(out) + "\n"

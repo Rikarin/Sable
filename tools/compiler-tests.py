@@ -2185,8 +2185,20 @@ def default_sable():
     return sable_executable.sable("Debug", missing_ok=True)
 
 
+def same_temporary_directory():
+    """The temporary directory the runner makes its cases' in, the one the
+    programs it runs use too: Python passes over a TMPDIR, TEMP or TMP that
+    names no directory, where a `sable` it runs would fail to make one
+    (#840)."""
+    temp = tempfile.gettempdir()
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        if name in os.environ and not os.path.isdir(os.environ[name]):
+            os.environ[name] = temp
+
+
 def main(argv):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    same_temporary_directory()
     sable, jobs, filters, bless, keep, verbose, paths = default_sable(), os.cpu_count() or 4, [], False, False, False, []
     times, record, shard, nightly, listing, weighing = False, None, None, None, False, None
     i = 0

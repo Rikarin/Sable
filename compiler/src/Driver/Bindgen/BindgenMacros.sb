@@ -422,7 +422,9 @@ extension Bindgen {
     /// string: each is put in a declaration of its own, its type the
     /// macro's, and in an enum, the halves of its bits; one that is no
     /// constant has no value, and one that is no expression is not there.
-    static fn probe(_ names: String[>..], _ unit: String, _ given: String[>..]) -> [String: Probed] {
+    /// A probe that cannot run is an error: none would leave the binding
+    /// without the constants and layouts it is asked for (#840).
+    static fn probe(_ names: String[>..], _ unit: String, _ given: String[>..]) throws(BindgenError) -> [String: Probed] {
         var probed: [String: Probed] = [:]
         var candidates: String[>..] = []
         var seen = Set<String>()
@@ -436,10 +438,7 @@ extension Bindgen {
             return probed
         }
 
-        guard let directory = try? Temp.directory(startingWith: "sable-bindgen-") else {
-            return probed
-        }
-
+        let directory = try Bindgen.temporaryDirectory("for clang to work out the macros' values and the layouts in")
         defer {
             _ = try? directory.remove()
         }
@@ -454,16 +453,19 @@ extension Bindgen {
             probe.append("__sable_probe_\(i)_f = __builtin_isinf_sign(\(floating)) * 2 + __builtin_isnan(\(floating)) };\n")
         }
 
-        let file = Path.join("\(directory.path)", "probe.c")
+        let file = directory.path.appending("probe.c")
         if (try? File.write(file, probe.build())) == none {
-            return probed
+            throw BindgenError("could not write '\(file)'")
         }
 
         // Errors are expected: they are the macros that are no constants.
         var arguments = given
-        arguments.append(contentsOf: ["-Xclang", "-ast-dump=json", "-Xclang", "-ast-dump-filter=__sable_probe_", "-fsyntax-only", "-ferror-limit=0", "-Wno-everything", file])
-        guard let (output, _, _) = try? Bindgen.clang(arguments) else {
-            return probed
+        arguments.append(contentsOf: ["-Xclang", "-ast-dump=json", "-Xclang", "-ast-dump-filter=__sable_probe_", "-fsyntax-only", "-ferror-limit=0", "-Wno-everything", "\(file)"])
+        let (output, errors, exitCode) = try Bindgen.clang(arguments)
+
+        // But not one that stops clang reading the probe at all, or a crash.
+        if exitCode != 0 && (exitCode != 1 || errors.contains("fatal error")) {
+            throw BindgenError("clang could not read the probe of the macros' values and the layouts:\n\(errors.trimmedEnd())")
         }
 
         var declarations: [String: ClangNode] = [:]

@@ -177,7 +177,7 @@ public final class SilGen {
     var onDemand: ((SourceFile) -> Bool)? = none
 
     /// The functions of 'onDemand''s files not reached yet, by name.
-    var deferred: Dictionary<String, (symbol: FunctionSymbol, syntax: SyntaxNode, model: SemanticModel, type: FunctionType)> = [:]
+    var deferred: Dictionary<String, (source: FunctionSource, type: FunctionType)> = [:]
 
     /// For compile-time evaluation's generator, the files the lowering that
     /// asked for it does not check ('bodyModel').
@@ -1034,7 +1034,7 @@ public final class SilGen {
 
             for name in reached {
                 if let function = deferred.remove(name) {
-                    lowerBody(function.symbol, function.syntax, function.model, name, function.type, .empty)
+                    lowerBody(function.source.symbol, function.source.syntax, function.source.model, name, function.type, .empty)
                 }
             }
 
@@ -1055,8 +1055,11 @@ public final class SilGen {
             return uncheckedFiles?(tree) == true
         }
 
+        // A whole program's lowering lowers a library's file on demand
+        // (onDemand) only where it reaches its functions, whose bodies
+        // then read it (#703).
         guard let owner = unit else {
-            return false
+            return onDemand?(tree) == true
         }
 
         return !owner.owns(tree)
@@ -1501,15 +1504,19 @@ public final class SilGen {
                 continue
             }
 
-            let syntax = source.syntax
+            // One lowered when something reaches it, if ever: a library's
+            // declared from its interface has its file read only then (its
+            // syntax is only where a failure of its signature, which a
+            // library found to check has none of, would be reported).
+            let isEntry = entry.map({ $0 === symbol }) ?? false
+            let later = (onDemand.map({ $0(model.tree) }) ?? false) && !isEntry && symbol.exportName == none && !SilGen.dispatchesFrom(symbol)
+            let syntax = later ? source.syntaxOr(compilation.syntaxTrees[0].root) : source.syntax
 
             guard let type = signatureOf(symbol, syntax, .empty) else {
                 continue
             }
 
-            var isEntry = false
-            if let start = entry, start === symbol {
-                isEntry = true
+            if isEntry {
                 silModule.entryPoint = name
                 silModule.outlivesMain = outlivesMain
             }
@@ -1519,9 +1526,8 @@ public final class SilGen {
                 silModule.exports[name] = export
             }
 
-            // Lowered when something reaches it, if ever.
-            if let demanded = onDemand, demanded(model.tree), !isEntry, symbol.exportName == none, !SilGen.dispatchesFrom(symbol) {
-                deferred[name] = (symbol: symbol, syntax: syntax, model: model, type: type)
+            if later {
+                deferred[name] = (source: source, type: type)
                 continue
             }
 

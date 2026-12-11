@@ -263,8 +263,14 @@ struct Pipeline {
         // Checked and lowered whole with the program, and all well: the
         // library checks cleanly. Made again as a compile that knew it is,
         // before any pass; the warnings, written already, only returned.
+        // Its symbols are kept, for the compiles after it to take the
+        // library's declarations from (Library.keptSymbols).
         if let whole = check {
             whole.passed()
+            if !whole.always {
+                Library.keepSymbols(program, whole.library, options, whole.constants)
+            }
+
             return Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, reportingWarnings ? false : warning, collected, timings: timings, eachPassTo: eachPassTo, madeAgain: true)
         }
 
@@ -349,10 +355,19 @@ struct Pipeline {
     ) -> (SilModule?, String[>..], String[>..], LibraryCheck?) {
         var started = BuildTimings.start(timings)
         var files = program
-        files.append(contentsOf: Library.forProgram(program, options))
+        let libraryFiles = Library.forProgram(program, options)
+        files.append(contentsOf: libraryFiles)
         BuildTimings.end(timings, "library source", started)
         started = BuildTimings.start(timings)
-        let compilation = Compilation.create(files, options)
+        // The library's declarations from its symbols where a compile that
+        // checked it kept them (Library.keptSymbols): its files are then
+        // parsed only where their bodies are bound or lowered (#703).
+        var kept: LibrarySymbols[>..] = []
+        if !library, let symbols = Library.keptSymbols(program, libraryFiles, options) {
+            kept.append(symbols)
+        }
+
+        var compilation = Compilation.create(files, options, libraries: kept)
         BuildTimings.end(timings, "bind: declare", started)
         if debug {
             Pipeline.embedded = Pipeline.embeddedSources(files, program)
@@ -366,7 +381,17 @@ struct Pipeline {
         // diagnostic binds them (GetAllDiagnosticsByFile). A library C links
         // starts from its exports, and is lowered whole.
         started = BuildTimings.start(timings)
-        let check = library ? none : LibraryCheck.checkFor(compilation, program)
+        var check = library ? none : LibraryCheck.checkFor(compilation, program)
+        // A program that reaches into the library, or a compile that checks
+        // it whole, binds its bodies: declared from its source, as ever.
+        if !kept.isEmpty && compilation.isAgainstInterface && (check == none || (!madeAgain && check?.skipped == none)) {
+            started = BuildTimings.start(timings)
+            compilation = .create(files, options)
+            check = LibraryCheck.checkFor(compilation, program)
+            BuildTimings.end(timings, "bind: declare", started)
+            started = BuildTimings.start(timings)
+        }
+
         let standard = madeAgain ? check?.files : check?.skipped
         let checkedWhole = check != none && standard == none
         let checked = standard.map({ skipped in
@@ -404,6 +429,20 @@ struct Pipeline {
         let denying = denyReflection && !checkedWhole
         let (silModule, diagnostics) = library ? SilGen.lowerLibraryByFile(compilation, denyReflection: denying) : SilGen.lowerByFile(compilation, denyReflection: denying, onDemand: standard)
         BuildTimings.end(timings, "sil", started)
+        // The library's files read, of the compile that is not made again.
+        if checkedWhole, let whole = check {
+            whole.constants = SilGen.constantValues(compilation)
+        } else if let measured = timings {
+            var parsed = 0
+            for tree in libraryFiles {
+                if tree.isParsed {
+                    parsed += 1
+                }
+            }
+
+            measured.count("library files parsed", by: parsed)
+        }
+
         return (silModule, Pipeline.formatted(diagnostics, program), warnings, checkedWhole ? check : none)
     }
 

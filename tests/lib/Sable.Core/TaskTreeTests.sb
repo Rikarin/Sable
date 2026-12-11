@@ -174,9 +174,9 @@ fn limitsEndOneWayOrTheOther() async {
     var early = 0
     var late = 0
     for i in 0..<200 {
-        let limited = await Task.limited(nanoseconds: 1 + i * 500) {
+        let limited = await Task.limited(nanoseconds: 1 + i * 500) { () -> Int? in
             try? await Task.sleep(nanoseconds: 50_000)
-            return i
+            return Task.isCancelled ? none : i
         }
 
         if let value = limited {
@@ -193,25 +193,69 @@ fn limitsEndOneWayOrTheOther() async {
 @test
 fn aLimitOfNothingStillWaitsForTheBody() async {
     let ended = Atomic(false)
-    let value = await Task.limited(nanoseconds: 0) {
+    let value = await Task.limited(nanoseconds: 0) { () -> Int? in
         while !Task.isCancelled {
             await Task.yield()
         }
 
         ended.store(true)
-        return 1
+        return none
     }
 
     expect(value == none)
     expect(ended.load())
 }
 
+/// The body takes a value and is held at a gate that is never opened, so
+/// the limit fires while it holds the value: it is cancelled, the gate's
+/// receive ends, and what it took is handed over, not dropped (#846).
+@test
+fn aValueTakenAsTheLimitFiresIsHandedOver() async {
+    let values: Channel<Int> = Channel()
+    let gate: Channel<Int> = Channel()
+    let cancelled = Atomic(false)
+    values.trySend(42)
+    let kept = await Task.limited(nanoseconds: 1) { () -> Int? in
+        guard let taken = await values.receive() else {
+            return none
+        }
+
+        _ = await gate.receive()
+        cancelled.store(Task.isCancelled)
+        return taken
+    }
+
+    expect(cancelled.load())
+    expect(kept == 42)
+    expect(values.tryReceive() == none)
+}
+
+/// A receive cancelled at the limit with nothing taken gives none, and what
+/// is sent later is still there.
+@test
+fn aReceiveCutOffWithNothingGivesNone() async {
+    let values: Channel<Int> = Channel()
+    let got = await Task.limited(nanoseconds: 1) { await values.receive() }
+    expect(got == none)
+    values.trySend(5)
+    expect(values.tryReceive() == 5)
+}
+
+/// A body that ends in time gives its value, optional or not.
+@test
+fn aBodyInTimeGivesItsValue() async {
+    expect(await Task.limited(nanoseconds: 60_000_000_000) { () -> Int? in 6 * 7 } == 42)
+    let values: Channel<Int> = Channel()
+    values.trySend(9)
+    expect(await Task.limited(nanoseconds: 60_000_000_000) { await values.receive() } == 9)
+}
+
 @test
 fn limitsNestAndFollowEachOther() async {
-    let total = await Task.limited(nanoseconds: 60_000_000_000) {
+    let total = await Task.limited(nanoseconds: 60_000_000_000) { () -> Int? in
         var sum = 0
         for i in 0..<50 {
-            sum += await Task.limited(nanoseconds: 60_000_000_000) { i } ?? -1000
+            sum += await Task.limited(nanoseconds: 60_000_000_000) { () -> Int? in i } ?? -1000
         }
 
         return sum
@@ -223,7 +267,7 @@ fn limitsNestAndFollowEachOther() async {
 @test
 fn aCancelledWaitWithALimitGivesWhatTheBodyGave() async {
     let outer = Task.spawn {
-        return await Task.limited(nanoseconds: 60_000_000_000) {
+        return await Task.limited(nanoseconds: 60_000_000_000) { () -> Bool? in
             try? await Task.sleep(nanoseconds: 60_000_000_000)
             return Task.isCancelled
         }

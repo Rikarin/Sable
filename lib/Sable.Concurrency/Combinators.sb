@@ -15,8 +15,10 @@ union Raced<T> {
 
 /// The body's value if it finishes within the duration; else it is
 /// cancelled, and TimeoutError thrown once it has stopped — it is a child,
-/// so the wait for it to notice is part of the call, as Swift's is. What
-/// the body throws, this throws.
+/// so the wait for it to notice is part of the call, as Swift's is. A body
+/// that still gives a value once cancelled, as one that took it just as the
+/// time ran out does, gives it: nothing it took is lost. What the body
+/// throws, this throws, but for an error it throws once the time is up.
 ///
 /// The overload that takes a clock shows the timeout itself, on a
 /// `TestClock`.
@@ -27,12 +29,22 @@ union Raced<T> {
 /// ```
 public fn withTimeout<T: Sendable>(_ duration: Duration, _ body: @Sendable async () throws -> T) async throws -> T {
     // On this clock the runtime's own timer does: the body alone is a task.
-    let limited = await Task.limited(nanoseconds: duration.totalNanoseconds) { await outcome(of: body) }
+    // The body gives whether it was cancelled as it ended: by the limit,
+    // when this task is not.
+    let limited = await Task.limited(nanoseconds: duration.totalNanoseconds) { () -> (Outcome<T, any Error>, Bool)? in
+        let ended = await outcome(of: body)
+        return (ended, Task.isCancelled)
+    }
+
     guard let ended = limited else {
         throw TimeoutError(duration)
     }
 
-    return try ended.get()
+    if ended.1, !Task.isCancelled, case .Err(_) = ended.0 {
+        throw TimeoutError(duration)
+    }
+
+    return try ended.0.get()
 }
 
 fn outcome<T>(of body: async () throws -> T) async -> Outcome<T, any Error> {

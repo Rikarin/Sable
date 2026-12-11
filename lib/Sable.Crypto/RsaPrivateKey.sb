@@ -25,11 +25,18 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
     // number: d as long as the modulus, the others as long as a prime.
     let memory: SecretMemory
 
+    // The blinding pair, b^e and b⁻¹ as Montgomery numbers, kept for the
+    // next computation to use squared: whether it is there (0 not yet, 1
+    // there, 2 taken by a computation), how many times it has been used,
+    // and the two numbers.
+    let blinding: SecretMemory
+
     init(publicKey: RsaPublicKey, p: MontgomeryModulus, q: MontgomeryModulus, memory: SecretMemory) {
         self.publicKey = publicKey
         self.p = p
         self.q = q
         self.memory = memory
+        blinding = SecretMemory(count: 16 + 16 * publicKey.number.count)
     }
 
     /// The key of its numbers, as PKCS #1 and JWK list them, each with the
@@ -137,24 +144,34 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
 
     /// The message's signature, as long as the modulus.
     public fn sign(_ message: U8[:], padding: RsaSignaturePadding) -> U8[>..] {
-        return self.sign(digest: padding.hash.digest(of: message).bytes, padding: padding)
+        var digest: U8[..64] = []
+        while digest.count < padding.hash.digestByteCount {
+            digest.append(0)
+        }
+
+        hashed(message, [], by: padding.hash, into: &digest)
+        return self.sign(digest: digest, padding: padding)
     }
 
     /// The signature of a message's digest, by the padding's function, or a
     /// trap if the modulus has no room for the padding: not for a modulus of
     /// 1024 bits or more, but with a longer digest or salt.
     public fn sign(digest value: U8[:], padding: RsaSignaturePadding) -> U8[>..] {
+        // Encoded in the signature's own bytes, and raised to the exponent
+        // there.
+        var made = U8[>..](repeating: 0, count: publicKey.modulus.count)
         let encoded = match padding {
-            case .Pkcs1(let hash)                                          => RsaEncoding.pkcs1(value, hash, count: publicKey.modulus.count)
-            case .Pss(let hash)                                            => self.pss(value, hash, hash, hash.digestByteCount)
-            case .PssParameters(let hash, let maskHash, let saltByteCount) => self.pss(value, hash, maskHash, saltByteCount)
+            case .Pkcs1(let hash)                                          => RsaEncoding.pkcs1(value, hash, into: &made)
+            case .Pss(let hash)                                            => self.pss(value, hash, hash, hash.digestByteCount, into: &made)
+            case .PssParameters(let hash, let maskHash, let saltByteCount) => self.pss(value, hash, maskHash, saltByteCount, into: &made)
         }
 
-        guard let number = encoded else {
+        if !encoded {
             preconditionFailure("an RSA key of \(publicKey.bitCount) bits has no room for the padding, or the digest is not of its function")
         }
 
-        return self.power(number)
+        self.power(&made)
+        return made
     }
 
     /// The message the public key encrypted, by the padding it was
@@ -186,67 +203,87 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
             throw .InvalidParameter(reason: "a ciphertext of \(ciphertext.count) bytes that is not a number under the modulus of an RSA key of \(publicKey.bitCount) bits")
         }
 
-        var encoded = self.power(ciphertext)
-        var message: U8[>..]? = none
+        // The encoded message in the frame, zeroed after: what is allocated
+        // is the message alone.
+        var encoded: U8[..2048] = []
+        var at = 0
+        while at < ciphertext.count {
+            encoded.append(ciphertext[at])
+            at += 1
+        }
+
+        self.power(&encoded)
+        var start: Int? = none
         if let (hash, maskHash, label) = padding.parameters {
-            message = RsaEncoding.unOaep(encoded, hash, maskHash: maskHash, label: label)
+            start = RsaEncoding.unOaep(&encoded, hash, maskHash: maskHash, label: label)
         } else {
-            message = RsaEncoding.unPkcs1(encoded)
+            start = RsaEncoding.unPkcs1(encoded)
+        }
+
+        var made: U8[>..] = []
+        if let at = start {
+            made = encoded[at...].toArray()
         }
 
         encoded.zeroSecurely()
-        guard let made = message else {
+        if start == none {
             throw .InvalidPadding
         }
 
         return made
     }
 
-    fn pss(_ digest: U8[:], _ hash: HashAlgorithm, _ maskHash: HashAlgorithm, _ saltByteCount: Int) -> U8[>..]? {
-        if saltByteCount < 0 || saltByteCount > publicKey.modulus.count {
-            return none
-        }
-
-        return RsaEncoding.pss(digest, hash, maskHash: maskHash, salt: SecureRandom.bytes(saltByteCount), bits: publicKey.bitCount - 1)
+    /// EMSA-PSS of a digest written into the bytes of a number as long as
+    /// the modulus, whose bits are one fewer: a byte of zeros first where
+    /// they take a byte fewer.
+    fn pss(_ digest: U8[:], _ hash: HashAlgorithm, _ maskHash: HashAlgorithm, _ saltByteCount: Int, into made: inout U8[:]) -> Bool {
+        let bits = publicKey.bitCount - 1
+        return RsaEncoding.pss(digest, hash, maskHash: maskHash, saltByteCount: saltByteCount, bits: bits, into: &made[made.count - (bits + 7) / 8...])
     }
 
-    /// The number those bytes are, to the private exponent.
-    fn power(_ bytes: U8[:]) -> U8[>..] {
+    /// The number those bytes are, as many as the modulus has and under
+    /// it, to the private exponent, written over them.
+    fn power(_ bytes: inout U8[:]) {
         let n = publicKey.number.count
-        let x = SecretMemory(count: 16 * n)
-        var made: U8[>..] = []
+        let work = WorkMemory(count: 16 * n + self.workBytes)
+        defer {
+            work.done()
+        }
+
         unsafe {
-            Wide.fromBigEndian(x.address, bytes, n)
-            if !self.power(x.address + 8 * n, x.address) {
+            let x = work.address
+            Wide.fromBigEndian(x, bytes, n)
+            if !self.power(x + 8 * n, x, work: x + 16 * n) {
                 fatalError("an RSA signature that its own key does not check: the processor erred, or the key's memory was changed")
             }
 
-            Wide.appendBigEndian(to: &made, x.address + 8 * n, count: publicKey.modulus.count)
+            Wide.storeBigEndian(x + 8 * n, into: &bytes)
         }
-
-        return made
     }
 
     /// Whether a random number comes back from the two exponents.
     fn works() -> Bool {
         let number = publicKey.number
-        let x = SecretMemory(count: 16 * number.count + number.powerScratchBytes)
+        let x = SecretMemory(count: 16 * number.count + self.workBytes)
         unsafe {
             Native.random(x.address, 8 * number.count)
             number.enter(x.address, x.address, scratch: x.address + 16 * number.count)
-            return self.power(x.address + 8 * number.count, x.address)
+            return self.power(x.address + 8 * number.count, x.address, work: x.address + 16 * number.count)
         }
     }
 
+    /// How many bytes 'power' works in.
+    var workBytes: Int => 24 * publicKey.number.count + 8 * (2 * p.count + 2) + 48 * p.count + publicKey.number.powerScratchBytes
+
     /// r = x to the private exponent modulo the modulus, x under it, and
-    /// whether it is: whether r to the public one is x.
-    unsafe fn power(_ r: Int, _ x: Int) -> Bool {
+    /// whether it is: whether r to the public one is x. The work is in
+    /// 'workBytes' at an address.
+    unsafe fn power(_ r: Int, _ x: Int, work: Int) -> Bool {
         let number = publicKey.number
         let n = number.count
         let half = p.count
         let halfBytes = 8 * half
-        let work = SecretMemory(count: 8 * n * 3 + 8 * (2 * half + 2) + 6 * halfBytes + number.powerScratchBytes)
-        let blind = work.address
+        let blind = work
         let unblind = blind + 8 * n
         let blinded = unblind + 8 * n
         let product = blinded + 8 * n
@@ -257,11 +294,30 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
         let h = m2InP + halfBytes
         let scratch = h + halfBytes
 
-        // x·b^e, b a random number, whose inverse takes b away at the end.
-        Native.random(blind, 8 * n)
-        number.enter(blind, blind, scratch: scratch)
-        number.invert(unblind, blind, scratch: scratch)
-        number.power(blind, blind, publicExponent: publicKey.exponent, scratch: scratch)
+        // x·b^e, b a random number, whose inverse takes b away at the end:
+        // the key's pair, whose squares are kept for the next; a new one
+        // after it has been used 32 times, or while another computation has
+        // it (OpenSSL's BN_BLINDING, which saves an inverse each time).
+        let kept = blinding.address
+        let held = Int.atomicExchange(kept, 2, MemoryOrdering.AcquireRelease.code)
+        let uses = held == 1 ? load64(kept + 8) : 32
+        if uses < 32 {
+            Wide.copy(blind, kept + 16, n)
+            Wide.copy(unblind, kept + 16 + 8 * n, n)
+        } else {
+            Native.random(blind, 8 * n)
+            number.enter(blind, blind, scratch: scratch)
+            number.invert(unblind, blind, scratch: scratch)
+            number.power(blind, blind, publicExponent: publicKey.exponent, scratch: scratch)
+        }
+
+        if held != 2 {
+            store64(uses < 32 ? uses + 1 : 1, kept + 8)
+            number.multiply(kept + 16, blind, blind, scratch: scratch)
+            number.multiply(kept + 16 + 8 * n, unblind, unblind, scratch: scratch)
+            Int.atomicStore(kept, 1, MemoryOrdering.Release.code)
+        }
+
         number.multiply(blinded, x, blind, scratch: scratch)
 
         // To each exponent modulo its prime.

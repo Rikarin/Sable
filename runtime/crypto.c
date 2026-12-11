@@ -76,6 +76,7 @@ enum {
     CRYPTO_VAES_WIDE = 1024,   // and on four
     CRYPTO_VECTORS = 2048,     // what ChaCha20 and Poly1305 need, which every one has
     CRYPTO_AVX2 = 4096,
+    CRYPTO_ADX = 8192,         // MULX, ADCX and ADOX, for Montgomery multiplication
 };
 
 #if defined(SABLE_CRYPTO_ARM64) || defined(SABLE_CRYPTO_X64)
@@ -333,6 +334,7 @@ static int crypto_features(void) {
     }
 
     features |= vectors && (b >> 29 & 1) ? CRYPTO_SHA1 | CRYPTO_SHA256 : 0;
+    features |= (b >> 8 & 1) && (b >> 19 & 1) ? CRYPTO_ADX : 0;   // BMI2 and ADX
     bool wide = (processor_known() & PROCESSOR_AVX512) != 0;
     if (processor_has_avx2()) {
         features |= CRYPTO_SHA512 | CRYPTO_KECCAK | CRYPTO_AVX2;
@@ -617,6 +619,149 @@ SABLE_TARGET_AVX512 static void keccak_blocks_wide(uint64_t *state, const uint8_
     }
 }
 
+// ---- Montgomery multiplication, by MULX, ADCX and ADOX -------------------------
+
+// The limbs of the most limbs a modulus has here (16384 bits).
+#define SABLE_MONTGOMERY_LIMBS 256
+
+// t[0, n) += a[0, n)·d, and the limb carried out of it. Each product's low
+// half is added to the high half of the one before by ADCX, which carries
+// through CF, and to t by ADOX, which carries through OF: two chains that
+// do not wait for each other. Four limbs a turn, then one; LEA, MOV and
+// JRCXZ leave both flags.
+__attribute__((target("bmi2,adx"))) static uint64_t addmul_adx(uint64_t *t, const uint64_t *a, uint64_t d, int64_t n) {
+    uint64_t carry, low, high, zero;
+    int64_t left = n >> 2;
+    int64_t rest = n & 3;
+    __asm__ __volatile__(
+        "xorl %k[carry], %k[carry]\n\t"
+        "jrcxz 2f\n\t"
+        "1:\n\t"
+        "mulxq 0(%[a]), %[low], %[high]\n\t"
+        "adcxq %[carry], %[low]\n\t"
+        "adoxq 0(%[t]), %[low]\n\t"
+        "movq %[low], 0(%[t])\n\t"
+        "mulxq 8(%[a]), %[low], %[carry]\n\t"
+        "adcxq %[high], %[low]\n\t"
+        "adoxq 8(%[t]), %[low]\n\t"
+        "movq %[low], 8(%[t])\n\t"
+        "mulxq 16(%[a]), %[low], %[high]\n\t"
+        "adcxq %[carry], %[low]\n\t"
+        "adoxq 16(%[t]), %[low]\n\t"
+        "movq %[low], 16(%[t])\n\t"
+        "mulxq 24(%[a]), %[low], %[carry]\n\t"
+        "adcxq %[high], %[low]\n\t"
+        "adoxq 24(%[t]), %[low]\n\t"
+        "movq %[low], 24(%[t])\n\t"
+        "leaq 32(%[a]), %[a]\n\t"
+        "leaq 32(%[t]), %[t]\n\t"
+        "leaq -1(%[left]), %[left]\n\t"
+        "jrcxz 2f\n\t"
+        "jmp 1b\n\t"
+        "2:\n\t"
+        "movq %[rest], %[left]\n\t"
+        "jrcxz 4f\n\t"
+        "3:\n\t"
+        "mulxq 0(%[a]), %[low], %[high]\n\t"
+        "adcxq %[carry], %[low]\n\t"
+        "adoxq 0(%[t]), %[low]\n\t"
+        "movq %[low], 0(%[t])\n\t"
+        "movq %[high], %[carry]\n\t"
+        "leaq 8(%[a]), %[a]\n\t"
+        "leaq 8(%[t]), %[t]\n\t"
+        "leaq -1(%[left]), %[left]\n\t"
+        "jrcxz 4f\n\t"
+        "jmp 3b\n\t"
+        "4:\n\t"
+        "movl $0, %k[zero]\n\t"
+        "adcxq %[zero], %[carry]\n\t"
+        "adoxq %[zero], %[carry]\n\t"
+        : [carry] "=&r"(carry), [low] "=&r"(low), [high] "=&r"(high), [zero] "=&r"(zero), [t] "+r"(t), [a] "+r"(a), [left] "+c"(left)
+        : "d"(d), [rest] "r"(rest)
+        : "cc", "memory");
+    return carry;
+}
+
+// r = u - m, unless u, of n limbs with a limb 'over' it of 0 or 1, is under
+// m; u is under 2m and lies apart from r.
+static void montgomery_finish(uint64_t *r, const uint64_t *u, uint64_t over, const uint64_t *m, int64_t n) {
+    uint64_t borrow = 0;
+    for (int64_t i = 0; i < n; i++) {
+        unsigned __int128 difference = (unsigned __int128)u[i] - m[i] - borrow;
+        r[i] = (uint64_t)difference;
+        borrow = (uint64_t)(difference >> 64) & 1;
+    }
+
+    uint64_t keep = 0 - (borrow & (1 ^ over));
+    __asm__("" : "+r"(keep));
+    for (int64_t i = 0; i < n; i++) {
+        r[i] = (u[i] & keep) | (r[i] & ~keep);
+    }
+}
+
+// r = a·b/R modulo m, all of n limbs and a and b under m, R being 2^(64n);
+// 'factor' is -m⁻¹ modulo 2^64. A limb of b at a time, a·b[i] added and
+// then the multiple of m that makes the lowest limb zero, in a window of
+// t, 2n + 2 limbs of scratch, that moves up a limb each time instead of
+// shifting it. r may lie where a or b does: it is written last.
+__attribute__((target("bmi2,adx"))) static void montgomery_adx(uint64_t *r, const uint64_t *a, const uint64_t *b, const uint64_t *m, uint64_t factor, uint64_t *t, int64_t n) {
+    for (int64_t i = 0; i < 2 * n + 2; i++) {
+        t[i] = 0;
+    }
+
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t *window = t + i;
+        unsigned __int128 sum = (unsigned __int128)window[n] + addmul_adx(window, a, b[i], n);
+        window[n] = (uint64_t)sum;
+        window[n + 1] += (uint64_t)(sum >> 64);
+        sum = (unsigned __int128)window[n] + addmul_adx(window, m, window[0] * factor, n);
+        window[n] = (uint64_t)sum;
+        window[n + 1] += (uint64_t)(sum >> 64);
+    }
+
+    montgomery_finish(r, t + n, t[2 * n], m, n);
+}
+
+// r = a·a/R modulo m, as 'montgomery_adx' has it: the square whole first,
+// each product of two limbs that are not the same one worked out once and
+// doubled, and then reduced a limb at a time, what each carries out of its
+// window added at the next one's top.
+__attribute__((target("bmi2,adx"))) static void montgomery_square_adx(uint64_t *r, const uint64_t *a, const uint64_t *m, uint64_t factor, uint64_t *t, int64_t n) {
+    for (int64_t i = 0; i < 2 * n; i++) {
+        t[i] = 0;
+    }
+
+    for (int64_t i = 0; i + 1 < n; i++) {
+        t[i + n] = addmul_adx(t + 2 * i + 1, a + i + 1, a[i], n - i - 1);
+    }
+
+    uint64_t shifted = 0;
+    for (int64_t i = 0; i < 2 * n; i++) {
+        uint64_t limb = t[i];
+        t[i] = limb << 1 | shifted;
+        shifted = limb >> 63;
+    }
+
+    uint64_t carry = 0;
+    for (int64_t i = 0; i < n; i++) {
+        unsigned __int128 square = (unsigned __int128)a[i] * a[i];
+        unsigned __int128 sum = (unsigned __int128)t[2 * i] + (uint64_t)square + carry;
+        t[2 * i] = (uint64_t)sum;
+        sum = (unsigned __int128)t[2 * i + 1] + (uint64_t)(square >> 64) + (uint64_t)(sum >> 64);
+        t[2 * i + 1] = (uint64_t)sum;
+        carry = (uint64_t)(sum >> 64);
+    }
+
+    carry = 0;
+    for (int64_t i = 0; i < n; i++) {
+        unsigned __int128 sum = (unsigned __int128)t[i + n] + addmul_adx(t + i, m, t[i] * factor, n) + carry;
+        t[i + n] = (uint64_t)sum;
+        carry = (uint64_t)(sum >> 64);
+    }
+
+    montgomery_finish(r, t + n, carry, m, n);
+}
+
 #endif
 
 // ---- Choosing ------------------------------------------------------------------
@@ -707,6 +852,36 @@ bool sable_crypto_blocks(int64_t kind, void *state, const SableArray *buffer, in
 // The blocks at an address.
 bool sable_crypto_blocks_raw(int64_t kind, void *state, const void *data, int64_t count) {
     return crypto_blocks(kind, state, data, count);
+}
+
+// ---- Montgomery multiplication ---------------------------------------------------
+
+// r = a·b/R modulo the modulus m, as MontgomeryModulus's 'multiply' has it, by
+// the processor's own instructions: addresses of n limbs each, n up to 256,
+// 'factor' -m⁻¹ modulo 2^64, and 2n + 2 limbs of scratch, which are left as
+// they are (their owner zeroes them); a square where a and b are one. False,
+// with nothing done, where there is no kernel for it here, and
+// Sable.Crypto's portable code is to be run. The time depends on n alone.
+bool sable_crypto_montgomery(int64_t r, int64_t a, int64_t b, int64_t m, int64_t factor, int64_t scratch, int64_t n) {
+#if defined(SABLE_CRYPTO_X64)
+    if (n >= 1 && n <= SABLE_MONTGOMERY_LIMBS && (crypto_available() & CRYPTO_ADX)) {
+        if (a == b) {
+            montgomery_square_adx((uint64_t *)(intptr_t)r, (const uint64_t *)(intptr_t)a, (const uint64_t *)(intptr_t)m, (uint64_t)factor, (uint64_t *)(intptr_t)scratch, n);
+        } else {
+            montgomery_adx((uint64_t *)(intptr_t)r, (const uint64_t *)(intptr_t)a, (const uint64_t *)(intptr_t)b, (const uint64_t *)(intptr_t)m, (uint64_t)factor, (uint64_t *)(intptr_t)scratch, n);
+        }
+        return true;
+    }
+#else
+    (void)r;
+    (void)a;
+    (void)b;
+    (void)m;
+    (void)factor;
+    (void)scratch;
+    (void)n;
+#endif
+    return false;
 }
 
 // ---- Zeroing --------------------------------------------------------------------

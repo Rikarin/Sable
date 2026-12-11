@@ -2,88 +2,163 @@ module Sable.Crypto
 
 /// RFC 8017's encodings: of a digest, for signatures, where neither a digest
 /// nor a signature is secret; and of a message, for encryption, where the
-/// message is, and is read back in a time that does not depend on it.
+/// message is, and is read back in a time that does not depend on it. Each
+/// is written into the bytes of the number it becomes, as many as the
+/// modulus has, with what it works on in the frame: nothing is allocated but
+/// a message decrypted.
 struct RsaEncoding {
-    /// EMSA-PKCS1-v1_5 in so many bytes; none if there is no room. The
-    /// prefixes are DER's of the algorithm and the digest's length.
-    static fn pkcs1(_ digest: U8[:], _ hash: HashAlgorithm, count: Int) -> U8[>..]? {
-        let digestInfo: U8[>..] = match hash {
-            case .Sha1     => [0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2B, 0x0E, 0x03, 0x02, 0x1A, 0x05, 0x00, 0x04, 0x14]
-            case .Sha256   => nistPrefix(1, 32)
-            case .Sha384   => nistPrefix(2, 48)
-            case .Sha512   => nistPrefix(3, 64)
-            case .Sha3_256 => nistPrefix(8, 32)
-            case .Sha3_384 => nistPrefix(9, 48)
-            case .Sha3_512 => nistPrefix(10, 64)
+    /// The most bytes a modulus has (16384 bits), which the frame holds a
+    /// number of.
+    static var largest: Int => 2048
+
+    /// EMSA-PKCS1-v1_5 of a digest, written into all of 'made'; false if
+    /// there is no room, or the digest is not of the function. The prefix is
+    /// DER's of the algorithm and the digest's length.
+    static fn pkcs1(_ digest: U8[:], _ hash: HashAlgorithm, into made: inout U8[:]) -> Bool {
+        let count = made.count
+        let digestCount = hash.digestByteCount
+        let info: U8[:] = hash == .Sha1 ? sha1DigestInfo : nistDigestInfo
+        let used = info.count + digestCount
+        if digest.count != digestCount || count < used + 11 {
+            return false
         }
 
-        let used = digestInfo.count + digest.count
-        if digest.count != hash.digestByteCount || count < used + 11 {
-            return none
-        }
-
-        var made: U8[>..] = [0, 1]
-        made.append(repeating: 0xFF, count: count - used - 3)
-        made.append(0)
-        made.append(contentsOf: digestInfo)
-        made.append(contentsOf: digest)
-        return made
-    }
-
-    /// Of a hash whose identifier is 2.16.840.1.101.3.4.2 and a number.
-    static fn nistPrefix(_ number: U8, _ digestCount: U8) -> U8[>..] {
-        return [0x30, 17 + digestCount, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, number, 0x05, 0x00, 0x04, digestCount]
-    }
-
-    /// MGF1: so many bytes from a seed.
-    /// The seed may be secret: what it is copied to is zeroed.
-    static fn mask(_ seed: U8[:], count: Int, _ hash: HashAlgorithm) -> U8[>..] {
-        var made: U8[>..] = []
-        made.reserveCapacity(count + hash.digestByteCount)
-        var input: U8[>..] = []
-        input.reserveCapacity(seed.count + 4)
-        input.append(contentsOf: seed)
-        input.append(repeating: 0, count: 4)
-        var counter: U32 = 0
-        while made.count < count {
-            input.writeU32(counter, at: seed.count, endian: .Big)
-            made.append(contentsOf: hash.digest(of: input).bytes)
-            counter += 1
-        }
-
-        input.zeroSecurely()
-        made.removeLast(made.count - count)
-        return made
-    }
-
-    /// EMSA-PSS in so many bits; none if there is no room.
-    static fn pss(_ digest: U8[:], _ hash: HashAlgorithm, maskHash: HashAlgorithm, salt: U8[:], bits: Int) -> U8[>..]? {
-        let count = (bits + 7) / 8
-        let hashCount = hash.digestByteCount
-        if digest.count != hashCount || count < hashCount + salt.count + 2 {
-            return none
-        }
-
-        let h = hash.digest(of: salted(digest, salt)).bytes
-        let dbCount = count - hashCount - 1
-        var made = U8[>..](repeating: 0, count: dbCount - salt.count - 1)
-        made.append(1)
-        made.append(contentsOf: salt)
-        let mask = mask(h, count: dbCount, maskHash)
-        var i = 0
-        while i < dbCount {
-            made[i] = made[i] ^ mask[i]
+        made[0] = 0
+        made[1] = 1
+        var i = 2
+        while i < count - used - 1 {
+            made[i] = 0xFF
             i += 1
         }
 
+        made[i] = 0
+        i += 1
+        var j = 0
+        while j < info.count {
+            made[i + j] = info[j]
+            j += 1
+        }
+
+        if hash != .Sha1 {
+            made[i + 1] = 17 + U8(digestCount)
+            made[i + 14] = nistNumber(hash)
+            made[i + 18] = U8(digestCount)
+        }
+
+        i += info.count
+        j = 0
+        while j < digestCount {
+            made[i + j] = digest[j]
+            j += 1
+        }
+
+        return true
+    }
+
+    /// The last number of a hash's identifier of 2.16.840.1.101.3.4.2.
+    static fn nistNumber(_ hash: HashAlgorithm) -> U8 {
+        return match hash {
+            case .Sha1     => 0
+            case .Sha256   => 1
+            case .Sha384   => 2
+            case .Sha512   => 3
+            case .Sha3_256 => 8
+            case .Sha3_384 => 9
+            case .Sha3_512 => 10
+        }
+    }
+
+    /// MGF1 of a seed, as many bytes as 'target' has from 'start' on, each
+    /// put into it by exclusive or. The seed may be secret: the bytes the
+    /// mask is made in are zeroed.
+    static fn mask(_ seed: U8[:], _ hash: HashAlgorithm, into target: inout U8[:], from start: Int = 0, count: Int = -1) {
+        let end = count < 0 ? target.count : start + count
+        let hashCount = hash.digestByteCount
+        var counter: U8[4] = [0, 0, 0, 0]
+        var block: U8[..64] = []
+        while block.count < hashCount {
+            block.append(0)
+        }
+
+        var done = start
+        var round: U32 = 0
+        while done < end {
+            counter[0] = (round >> 24) unchecked as U8
+            counter[1] = (round >> 16) unchecked as U8
+            counter[2] = (round >> 8) unchecked as U8
+            counter[3] = round unchecked as U8
+            hashed(seed, counter, by: hash, into: &block)
+            var i = 0
+            while i < hashCount && done < end {
+                target[done] = target[done] ^ block[i]
+                done += 1
+                i += 1
+            }
+
+            round += 1
+        }
+
+        block.zeroSecurely()
+    }
+
+    /// EMSA-PSS of a digest, with a random salt of so many bytes, written
+    /// into all of 'made', whose bits are so many; false if there is no room.
+    static fn pss(_ digest: U8[:], _ hash: HashAlgorithm, maskHash: HashAlgorithm, saltByteCount: Int, bits: Int, into made: inout U8[:]) -> Bool {
+        let count = made.count
+        let hashCount = hash.digestByteCount
+        if digest.count != hashCount || saltByteCount < 0 || count < hashCount + saltByteCount + 2 || count != (bits + 7) / 8 {
+            return false
+        }
+
+        // Zeros, 1 and the salt; then H, the digest of eight zeros, the
+        // message's digest and the salt; then 0xBC.
+        let dbCount = count - hashCount - 1
+        let salt = dbCount - saltByteCount
+        var i = 0
+        while i < salt - 1 {
+            made[i] = 0
+            i += 1
+        }
+
+        made[salt - 1] = 1
+        SecureRandom.fill(&made[salt..<dbCount])
+        var h: U8[..64] = []
+        while h.count < hashCount {
+            h.append(0)
+        }
+
+        hashed(RsaEncoding.salted(digest), made[salt..<dbCount], by: hash, into: &h)
+        RsaEncoding.mask(h, maskHash, into: &made, count: dbCount)
         made[0] = made[0] & (0xFF >> U8(8 * count - bits))
-        made.append(contentsOf: h)
-        made.append(0xBC)
+        i = 0
+        while i < hashCount {
+            made[dbCount + i] = h[i]
+            i += 1
+        }
+
+        made[count - 1] = 0xBC
+        return true
+    }
+
+    /// Eight zeros and a digest, which PSS hashes before the salt.
+    static fn salted(_ digest: U8[:]) -> U8[..72] {
+        var made: U8[..72] = []
+        while made.count < 8 {
+            made.append(0)
+        }
+
+        var at = 0
+        while at < digest.count {
+            made.append(digest[at])
+            at += 1
+        }
+
         return made
     }
 
-    /// Whether the bytes are EMSA-PSS of the digest.
-    static fn isPss(_ encoded: U8[:], _ digest: U8[:], _ hash: HashAlgorithm, maskHash: HashAlgorithm, saltByteCount: Int, bits: Int) -> Bool {
+    /// Whether the bytes are EMSA-PSS of the digest, as many as so many
+    /// bits take. They are changed: the mask is taken off them.
+    static fn isPss(_ encoded: inout U8[:], _ digest: U8[:], _ hash: HashAlgorithm, maskHash: HashAlgorithm, saltByteCount: Int, bits: Int) -> Bool {
         let count = (bits + 7) / 8
         let hashCount = hash.digestByteCount
         if saltByteCount < 0 || digest.count != hashCount || encoded.count != count || count < hashCount + saltByteCount + 2 {
@@ -96,82 +171,98 @@ struct RsaEncoding {
             return false
         }
 
-        let h = encoded[dbCount..<dbCount + hashCount]
-        var db = mask(h, count: dbCount, maskHash)
-        var i = 0
-        while i < dbCount {
-            db[i] = db[i] ^ encoded[i]
-            i += 1
+        var h: U8[..64] = []
+        var at = dbCount
+        while at < dbCount + hashCount {
+            h.append(encoded[at])
+            at += 1
         }
 
-        db[0] = db[0] & top
+        RsaEncoding.mask(h, maskHash, into: &encoded, count: dbCount)
+        encoded[0] = encoded[0] & top
         let zeros = dbCount - saltByteCount - 1
-        i = 0
+        var i = 0
         while i < zeros {
-            if db[i] != 0 {
+            if encoded[i] != 0 {
                 return false
             }
 
             i += 1
         }
 
-        if db[zeros] != 1 {
+        if encoded[zeros] != 1 {
             return false
         }
 
-        return hash.digest(of: salted(digest, db[zeros + 1...])).bytes == h
+        var expected: U8[..64] = []
+        while expected.count < hashCount {
+            expected.append(0)
+        }
+
+        hashed(RsaEncoding.salted(digest), encoded[zeros + 1..<dbCount], by: hash, into: &expected)
+        i = 0
+        while i < hashCount {
+            if expected[i] != h[i] {
+                return false
+            }
+
+            i += 1
+        }
+
+        return true
     }
 
-    /// What PSS hashes of a digest: eight zeros, it and the salt.
-    static fn salted(_ digest: U8[:], _ salt: U8[:]) -> U8[>..] {
-        var message = U8[>..](repeating: 0, count: 8)
-        message.append(contentsOf: digest)
-        message.append(contentsOf: salt)
-        return message
-    }
-
-    /// EME-OAEP of a message in so many bytes, its seed random; none if
-    /// there is no room.
-    static fn oaep(_ message: U8[:], _ hash: HashAlgorithm, maskHash: HashAlgorithm, label: U8[:], count: Int) -> U8[>..]? {
+    /// EME-OAEP of a message, its seed random, written into all of 'made';
+    /// false if there is no room.
+    static fn oaep(_ message: U8[:], _ hash: HashAlgorithm, maskHash: HashAlgorithm, label: U8[:], into made: inout U8[:]) -> Bool {
+        let count = made.count
         let hashCount = hash.digestByteCount
         if message.count > count - 2 * hashCount - 2 {
-            return none
+            return false
         }
 
         // 0, the seed masked, and lHash, zeros, 1 and the message masked.
         let dbCount = count - hashCount - 1
-        var made: U8[>..] = []
-        made.reserveCapacity(count)
-        made.append(0)
-        made.append(contentsOf: SecureRandom.bytes(hashCount))
-        made.append(contentsOf: hash.digest(of: label).bytes)
-        made.append(repeating: 0, count: dbCount - hashCount - message.count - 1)
-        made.append(1)
-        made.append(contentsOf: message)
-        var dbMask = mask(made[1..<1 + hashCount], count: dbCount, maskHash)
-        var i = 0
-        while i < dbCount {
-            made[1 + hashCount + i] = made[1 + hashCount + i] ^ dbMask[i]
+        made[0] = 0
+        var seed: U8[..64] = []
+        while seed.count < hashCount {
+            seed.append(0)
+        }
+
+        SecureRandom.fill(&seed)
+        hashed(label, [], by: hash, into: &made[1 + hashCount..<1 + 2 * hashCount])
+        var i = 1 + 2 * hashCount
+        let one = count - message.count - 1
+        while i < one {
+            made[i] = 0
             i += 1
         }
 
-        var seedMask = mask(made[1 + hashCount...], count: hashCount, maskHash)
+        made[one] = 1
+        i = 0
+        while i < message.count {
+            made[one + 1 + i] = message[i]
+            i += 1
+        }
+
+        RsaEncoding.mask(seed, maskHash, into: &made, from: 1 + hashCount)
+        RsaEncoding.mask(made[1 + hashCount...], maskHash, into: &seed)
         i = 0
         while i < hashCount {
-            made[1 + i] = made[1 + i] ^ seedMask[i]
+            made[1 + i] = seed[i]
             i += 1
         }
 
-        dbMask.zeroSecurely()
-        seedMask.zeroSecurely()
-        return made
+        seed.zeroSecurely()
+        return true
     }
 
-    /// The message of EME-OAEP's bytes, as many as the modulus has; none if
-    /// they are not one. Whatever is wrong, every byte is read and the work
+    /// Where the message of EME-OAEP's bytes, as many as the modulus has,
+    /// starts in them; none if they are not one. Whatever is wrong, every byte is read and the work
     /// is the same: the time depends on the count alone, and on the
-    /// message's length if there is one.
-    static fn unOaep(_ encoded: U8[:], _ hash: HashAlgorithm, maskHash: HashAlgorithm, label: U8[:]) -> U8[>..]? {
+    /// message's length if there is one. The bytes are changed: the masks
+    /// are taken off them.
+    static fn unOaep(_ encoded: inout U8[:], _ hash: HashAlgorithm, maskHash: HashAlgorithm, label: U8[:]) -> Int? {
         let count = encoded.count
         let hashCount = hash.digestByteCount
         if count < 2 * hashCount + 2 {
@@ -179,27 +270,30 @@ struct RsaEncoding {
         }
 
         let dbCount = count - hashCount - 1
-        var seed = mask(encoded[1 + hashCount...], count: hashCount, maskHash)
-        var i = 0
-        while i < hashCount {
-            seed[i] = seed[i] ^ encoded[1 + i]
-            i += 1
+        var seed: U8[..64] = []
+        var at = 1
+        while at < 1 + hashCount {
+            seed.append(encoded[at])
+            at += 1
         }
 
-        var db = mask(seed, count: dbCount, maskHash)
-        i = 0
-        while i < dbCount {
-            db[i] = db[i] ^ encoded[1 + hashCount + i]
-            i += 1
-        }
+        RsaEncoding.mask(encoded[1 + hashCount...], maskHash, into: &seed)
+        RsaEncoding.mask(seed, maskHash, into: &encoded, from: 1 + hashCount)
+        seed.zeroSecurely()
 
         // The first byte is 0, lHash is the label's, and after it are zeros
         // and a 1, found without a branch.
-        let labelHash = hash.digest(of: label).bytes
+        var labelHash: U8[..64] = []
+        while labelHash.count < hashCount {
+            labelHash.append(0)
+        }
+
+        hashed(label, [], by: hash, into: &labelHash)
+        let db = 1 + hashCount
         var difference = U64(encoded[0])
-        i = 0
+        var i = 0
         while i < hashCount {
-            difference = difference | U64(db[i] ^ labelHash[i])
+            difference = difference | U64(encoded[db + i] ^ labelHash[i])
             i += 1
         }
 
@@ -207,8 +301,8 @@ struct RsaEncoding {
         var looking = ~U64(0)
         var one: U64 = 0
         while i < dbCount {
-            let isOne = maskIfZero(U64(db[i] ^ 1))
-            let isZero = maskIfZero(U64(db[i]))
+            let isOne = maskIfZero(U64(encoded[db + i] ^ 1))
+            let isZero = maskIfZero(U64(encoded[db + i]))
             one = one | (looking & isOne & U64(i))
             bad = bad | (looking & ~isOne & ~isZero)
             looking = looking & ~isOne
@@ -216,48 +310,48 @@ struct RsaEncoding {
         }
 
         bad = Native.barrier(bad | looking)
-        seed.zeroSecurely()
         if bad != 0 {
-            db.zeroSecurely()
             return none
         }
 
-        let message = db[(one unchecked as Int) + 1...].toArray()
-        db.zeroSecurely()
-        return message
+        return db + (one unchecked as Int) + 1
     }
 
-    /// EME-PKCS1-v1_5 of a message in so many bytes: 0, 2, random bytes
-    /// none of them 0, 0 and the message; none if there is no room.
-    static fn pkcs1(_ message: U8[:], count: Int) -> U8[>..]? {
+    /// EME-PKCS1-v1_5 of a message, written into all of 'made': 0, 2, random
+    /// bytes none of them 0, 0 and the message; false if there is no room.
+    static fn pkcs1(_ message: U8[:], into made: inout U8[:]) -> Bool {
+        let count = made.count
         if message.count > count - 11 {
-            return none
+            return false
         }
 
-        var made: U8[>..] = []
-        made.reserveCapacity(count)
-        made.append(0)
-        made.append(2)
-        var padding = SecureRandom.bytes(count - message.count - 3)
-        var i = 0
-        while i < padding.count {
-            while padding[i] == 0 {
-                padding[i] = SecureRandom.bytes(1)[0]
+        made[0] = 0
+        made[1] = 2
+        let zero = count - message.count - 1
+        SecureRandom.fill(&made[2..<zero])
+        var i = 2
+        while i < zero {
+            while made[i] == 0 {
+                SecureRandom.fill(&made[i..<i + 1])
             }
 
             i += 1
         }
 
-        made.append(contentsOf: padding)
-        made.append(0)
-        made.append(contentsOf: message)
-        return made
+        made[zero] = 0
+        i = 0
+        while i < message.count {
+            made[zero + 1 + i] = message[i]
+            i += 1
+        }
+
+        return true
     }
 
-    /// The message of EME-PKCS1-v1_5's bytes, as many as the modulus has;
-    /// none if they are not one. As for OAEP, the time depends on the count
+    /// Where the message of EME-PKCS1-v1_5's bytes, as many as the modulus
+    /// has, starts in them; none if they are not one. As for OAEP, the time depends on the count
     /// alone, and on the message's length if there is one.
-    static fn unPkcs1(_ encoded: U8[:]) -> U8[>..]? {
+    static fn unPkcs1(_ encoded: U8[:]) -> Int? {
         var bad = ~maskIfZero(U64(encoded[0]) | U64(encoded[1] ^ 2))
         var looking = ~U64(0)
         var zero: U64 = 0
@@ -275,6 +369,14 @@ struct RsaEncoding {
             return none
         }
 
-        return encoded[(zero unchecked as Int) + 1...].toArray()
+        return (zero unchecked as Int) + 1
     }
 }
+
+/// DigestInfo's DER before a SHA-1 digest.
+let sha1DigestInfo: U8[>..] = [0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2B, 0x0E, 0x03, 0x02, 0x1A, 0x05, 0x00, 0x04, 0x14]
+
+/// DigestInfo's DER before a digest of a hash whose identifier is
+/// 2.16.840.1.101.3.4.2 and a number: the lengths and the number are put
+/// in where the zeros at 1, 14 and 18 are.
+let nistDigestInfo: U8[>..] = [0x30, 0, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0, 0x05, 0x00, 0x04, 0]

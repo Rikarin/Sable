@@ -1,9 +1,12 @@
 module Sable.Crypto
 
-/// Zeroed memory for a computation of the curves' arithmetic to work in: the
-/// next bytes of the thread's own stack of it, given back zeroed as the
-/// computation ends, or memory of their own where they do not fit. A key
-/// exchange or a signature takes no memory from the system for its work.
+/// Zeroed memory for a computation of the public-key arithmetic to work in:
+/// the next bytes of the thread's own stack of it, given back zeroed as the
+/// computation ends; where they do not fit, the thread's larger room (RSA's),
+/// which grows to the most asked of it and is used by one computation at a
+/// time; and memory of their own while that is in use. A key exchange, a
+/// signature or a decryption takes no memory from the system for its work,
+/// but the first of its size on a thread.
 ///
 /// Each is given back by 'done', in the order opposite to that in which they
 /// were taken (a `defer` right after): what is taken inside a computation is
@@ -13,8 +16,8 @@ struct WorkMemory {
     /// Where the bytes are.
     let address: Int
 
-    /// How many were taken from the stack, rounded to 16; none for memory
-    /// of their own.
+    /// How many were taken from the stack, rounded to 16; as many below zero
+    /// from the larger room; none for memory of their own.
     let taken: Int
 
     // Memory of their own, held so that it lives as long as this does; not
@@ -34,6 +37,25 @@ struct WorkMemory {
                 store64((used + rounded) unchecked as U64, stack)
                 return
             }
+
+            let room = largeRoom()
+            if load64(room &+ 16) == 0 {
+                if (load64(room &+ 8) unchecked as Int) < rounded {
+                    let old = load64(room) unchecked as Int
+                    if old != 0 {
+                        NativeMemory.deallocate(RawPtr<U8>(address: old))
+                    }
+
+                    store64(NativeMemory.allocate(byteCount: rounded, alignment: 16, zeroed: true).address unchecked as U64, room)
+                    store64(rounded unchecked as U64, room &+ 8)
+                }
+
+                store64(1, room &+ 16)
+                address = load64(room) unchecked as Int
+                taken = 0 - rounded
+                own = none
+                return
+            }
         }
 
         let memory = SecretMemory(count: count)
@@ -42,14 +64,20 @@ struct WorkMemory {
         own = memory
     }
 
-    /// The bytes zeroed and given back to the stack; memory of their own is
-    /// zeroed as it is freed.
+    /// The bytes zeroed and given back to the stack or the larger room;
+    /// memory of their own is zeroed as it is freed.
     fn done() {
         if taken == 0 {
             return
         }
 
         unsafe {
+            if taken < 0 {
+                Native.zero(address, 0 - taken)
+                store64(0, largeRoom() &+ 16)
+                return
+            }
+
             let stack = threadRoom(workStackKey, workStackBytes)
             Native.zero(address, taken)
             store64(((load64(stack) unchecked as Int) - taken) unchecked as U64, stack)
@@ -66,3 +94,35 @@ let workStackHeader = 16
 
 /// The key of each thread's stack of work memory.
 let workStackKey: Int = Runtime.threadLocalKey()
+
+/// The key of each thread's larger room.
+let largeWorkKey: Int = Runtime.threadLocalKey()
+
+/// The thread's larger room, made the first time it is asked for: the
+/// address of its memory, how many bytes that has (both 0 until it has
+/// any), and whether it is in use. The memory is zeroed and freed with it
+/// as the thread ends.
+fn largeRoom() -> Int {
+    let found = Runtime.threadLocalFind(largeWorkKey)
+    return found != 0 ? found : madeLargeRoom()
+}
+
+@inline(never)
+fn madeLargeRoom() -> Int {
+    unsafe {
+        let room = NativeMemory.allocate(byteCount: 32, alignment: 16, zeroed: true)
+        Runtime.setThreadLocal(largeWorkKey, room.address) {
+            unsafe {
+                let memory = load64(room.address) unchecked as Int
+                if memory != 0 {
+                    Native.zero(memory, load64(room.address &+ 8) unchecked as Int)
+                    NativeMemory.deallocate(RawPtr<U8>(address: memory))
+                }
+
+                NativeMemory.deallocate(room)
+            }
+        }
+
+        return room.address
+    }
+}

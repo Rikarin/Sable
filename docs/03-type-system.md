@@ -356,6 +356,12 @@ Narrowing is tracked per-binding in a flow lattice over the union's case set,
 and is invalidated on assignment to the binding or on a call that could mutate
 it (for `var` captured by reference).
 
+Narrowing adds what can be done with a binding and never takes anything away:
+inside `if c != none` (or after `guard c != none`, or in the body of
+`while c != none`), `c` is still the optional it is declared wherever an
+optional is asked for, so `c!`, `c?.radius ?? 0`, `c?[i]`, `c?()`, `c == none`
+and the optional's own members (`c.map { … }`) all work as they do outside.
+
 ---
 
 ## 3.6 Effects

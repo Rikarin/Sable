@@ -559,3 +559,88 @@ fn opensslsClientTalksTls12ToTheServer(_ group: String, _ cipher: String, _ kind
     expect(await server.value == "full ")
     try? directory.remove()
 }
+
+/// Whether the openssl program speaks X25519MLKEM768 in TLS, as OpenSSL
+/// does from 3.5.
+fn hasHybrid() async -> Bool {
+    if !(await hasOpenssl()) {
+        return false
+    }
+
+    let groups = try? await Command("openssl").arguments(["list", "-tls-groups"]).output()
+    return groups?.succeeded == true && groups!.output.contains("X25519MLKEM768")
+}
+
+/// The library's client, which offers X25519MLKEM768 first and X25519 after
+/// it, against `s_server` of the groups given: the hybrid where it takes
+/// it, X25519 with no HelloRetryRequest where it does not.
+@test(arguments: [("X25519MLKEM768", TlsGroup.X25519MlKem768), ("X25519MLKEM768:X25519", TlsGroup.X25519MlKem768), ("X25519:P-256", TlsGroup.X25519)])
+fn theClientTalksHybridToOpensslsServer(_ groups: String, _ group: TlsGroup) async throws {
+    try skip(if: !(await hasHybrid()), "no OpenSSL openssl program of X25519MLKEM768 (OpenSSL 3.5 or later)")
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let directory = try written(pki)
+    guard let (child, start, port) = try await sServer(directory, 1, ["-groups", groups]) else {
+        expect(false, "s_server said no port")
+        return
+    }
+
+    var lines = start
+    var options = pki.clientOptions()
+    options.groups = [.X25519MlKem768, .X25519, .P256]
+    let tcp = try await TcpStream.connect(host: "127.0.0.1", port: port)
+    let tls = try await TlsStream.connect(tcp, host: "localhost", options: options)
+    expect(tls.version == .Tls13 && tls.group == group)
+    expect((try await reversed(tls)).contains("olleh"))
+    try await tls.close()
+    tcp.close()
+    await drain(&lines)
+    expect(await ended(child) != none)
+    try? directory.remove()
+}
+
+/// Accepts one connection, answers "pong" to the "ping" that comes, and
+/// closes; the group of its key exchange.
+fn pongGroup(_ listener: TcpListener, _ options: TlsServerOptions) async -> String {
+    do {
+        let tcp = try await listener.accept()
+        let tls = try await TlsStream.accept(tcp, options: options)
+        var got: U8[>..] = []
+        while !String.fromUtf8Lossy(got).contains("ping") {
+            let bytes = try await tls.read(upTo: 1024)
+            if bytes.isEmpty {
+                break
+            }
+
+            got.append(contentsOf: bytes)
+        }
+
+        try await tls.write("pong\n".utf8Bytes())
+        try await tls.close()
+        _ = try? await tls.read(upTo: 1024)
+        tcp.close()
+        return tls.group == .X25519MlKem768 ? "X25519MLKEM768" : "another group"
+    } catch {
+        return "\(error)"
+    }
+}
+
+/// `s_client` of X25519MLKEM768 against the library's server of its
+/// default groups, which prefer it: of that group alone, of it and X25519,
+/// and of OpenSSL's defaults, which send its share and X25519's, as
+/// browsers do.
+@test(arguments: [["-groups", "X25519MLKEM768"], ["-groups", "X25519MLKEM768:X25519"], []])
+fn opensslsClientTalksHybridToTheServer(_ groups: String[>..]) async throws {
+    try skip(if: !(await hasHybrid()), "no OpenSSL openssl program of X25519MLKEM768 (OpenSSL 3.5 or later)")
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let directory = try written(pki)
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let serving = pki.serverOptions()
+    let server = Task.spawn { await pongGroup(listener, serving) }
+    let (output, well) = try await sClient(directory, listener.port, groups)
+    expect(well && output.contains("pong"), output)
+    // OpenSSL names the group it negotiated ("Negotiated TLS1.3 group").
+    let said = output.split(separator: '\n').contains { line in line.contains("group") && line.contains("X25519MLKEM768") }
+    expect(said, output)
+    expect(await server.value == "X25519MLKEM768")
+    try? directory.remove()
+}

@@ -8,6 +8,7 @@ module Tls12Tests
 //     tools/stdlib-coverage.sh Sable.Net.Tls
 
 import Rfc8448
+import Sable.Concurrency
 import Sable.Crypto
 import Sable.Crypto.X509
 import Sable.IO
@@ -466,4 +467,66 @@ fn streamsOfTls12OverTcpEchoInEachSuite(_ suite: TlsCipherSuite, _ kind: String)
     let heard = await server.value
     expect(heard == "TLS 1.2 \(suite)", heard)
     tcp.close()
+}
+
+/// Connections of TLS 1.2 one after another, as benchmarks/library/tls12
+/// makes them: ECDSA's AES-128-GCM, the client's default groups, a byte
+/// each way read with read(into:), the server closing and the client
+/// reading to the end. Bounded, so that a hang fails.
+@test
+fn connectionsOfTls12OneAfterAnotherEachEndAtTheClose() async throws {
+    let pki = TestPki(key: key("p256"))
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    var options = pki.serverOptions()
+    options.cipherSuites = [.EcdheEcdsaAes128GcmSha256]
+    options.maximumVersion = .Tls12
+    let serving = options
+    var asking = pki.clientOptions()
+    asking.maximumVersion = .Tls12
+    let client = asking
+    let port = listener.port
+    let heard = try await withTimeout(.seconds(60)) { () async throws -> String in
+        let server = Task.spawn { () async -> String in
+            var said = ""
+            var buffer = U8[>..](repeating: 0, count: 16)
+            for _ in 0..<3 {
+                do {
+                    let tcp = try await listener.accept()
+                    let tls = try await TlsStream.accept(tcp, options: serving)
+                    let read = try await tls.read(into: &buffer[0...])
+                    try await tls.write("\(read)".utf8Bytes())
+                    try await tls.close()
+                    tcp.close()
+                    said += "\(tls.group) "
+                } catch {
+                    return said + "\(error)"
+                }
+            }
+
+            return said
+        }
+
+        var answers = ""
+        var buffer = U8[>..](repeating: 0, count: 16)
+        for _ in 0..<3 {
+            let tcp = try await TcpStream.connect(host: "127.0.0.1", port: port)
+            let tls = try await TlsStream.connect(tcp, host: "localhost", options: client)
+            try await tls.write([1])
+            while true {
+                let read = try await tls.read(into: &buffer[0...])
+                if read == 0 {
+                    break
+                }
+
+                answers += String.fromUtf8Lossy(buffer[0..<read])
+            }
+
+            tcp.close()
+        }
+
+        return answers + " " + (await server.value)
+    }
+
+    listener.close()
+    expect(heard == "111 X25519 X25519 X25519 ", heard)
 }

@@ -75,6 +75,10 @@ public struct TlsClientConnection: Sendable {
     /// The version the server chose; none before its ServerHello.
     public private(set) var version: TlsVersion? = none
 
+    /// The group of the key exchange the server chose; none before its
+    /// ServerHello, or TLS 1.2's ServerKeyExchange.
+    public private(set) var group: TlsGroup? = none
+
     /// Whether the hello offers TLS 1.3, and TLS 1.2: each in the options'
     /// range, of a suite they have, and TLS 1.2 not over QUIC.
     let offersTls13: Bool
@@ -137,7 +141,7 @@ public struct TlsClientConnection: Sendable {
     }
 
     init(host: String, options: TlsClientOptions, quic: TlsQuic?) {
-        let shares: TlsKeyShare[>..] = [.generate(TlsClientConnection.groups(options)[0])]
+        let shares = TlsClientConnection.firstShares(options, quic: quic != none)
         let time = options.time ?? UtcDateTime.now()
         let session = TlsClientConnection.offers(.Tls13, options, quic: quic != none) ? options.sessionCache?.take(host: host, at: time) : none
         var early = false
@@ -502,6 +506,8 @@ public struct TlsClientConnection: Sendable {
         guard let shared = secret else {
             throw .Failed(.illegalParameter, reason: "a key share of group \(group), which was not offered")
         }
+
+        self.group = TlsGroup.of(code: group)
 
         var preSharedKey: SymmetricKey? = none
         if tookSession {
@@ -894,6 +900,26 @@ public struct TlsClientConnection: Sendable {
         0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
     ]
 
+    /// The key shares of the first ClientHello: of the first group offered,
+    /// and of X25519 too where that one is X25519MLKEM768 and X25519 is
+    /// offered, as browsers send them, for a server that has no hybrid to
+    /// take it without a HelloRetryRequest. None where TLS 1.3 is not
+    /// offered: TLS 1.2's key is made once the ServerKeyExchange names
+    /// its group.
+    static fn firstShares(_ options: TlsClientOptions, quic: Bool) -> TlsKeyShare[>..] {
+        if !TlsClientConnection.offers(.Tls13, options, quic: quic) {
+            return []
+        }
+
+        let groups = TlsClientConnection.groups(options)
+        var shares: TlsKeyShare[>..] = [.generate(groups[0])]
+        if groups[0].isHybrid && groups.contains(.X25519) {
+            shares.append(.generate(.X25519))
+        }
+
+        return shares
+    }
+
     /// The groups the options offer: X25519 alone where they name none.
     static fn groups(_ options: TlsClientOptions) -> TlsGroup[>..] => options.groups.isEmpty ? [.X25519] : options.groups
 
@@ -943,14 +969,21 @@ public struct TlsClientConnection: Sendable {
             appendExtension(&extensions, 0, list)
         }
 
+        // A hybrid is of TLS 1.3 alone, not named where only TLS 1.2 is
+        // offered.
         var groups: U8[>..] = []
         for group in TlsClientConnection.groups(options) {
-            appendNumber(&groups, group.code, 2)
+            if tls13 || !group.isHybrid {
+                appendNumber(&groups, group.code, 2)
+            }
         }
 
-        var groupList: U8[>..] = []
-        appendVector(&groupList, groups, 2)
-        appendExtension(&extensions, 10, groupList)
+        if !groups.isEmpty {
+            var groupList: U8[>..] = []
+            appendVector(&groupList, groups, 2)
+            appendExtension(&extensions, 10, groupList)
+        }
+
         if tls12 {
             // ec_point_formats: uncompressed points alone (RFC 8422 §5.1.2).
             appendExtension(&extensions, 11, [1, 0])

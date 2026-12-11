@@ -31,8 +31,15 @@ struct Resuming {
         time = .fromUnix(1_800_000_000)
     }
 
-    fn client(early: Bool = true, later: Duration = Duration.seconds(0)) -> QuicClientOptions {
+    /// A client of X25519 alone sends its whole ClientHello in its first
+    /// datagram, which X25519MLKEM768's share of 1216 bytes, the default,
+    /// takes two for.
+    fn client(early: Bool = true, later: Duration = Duration.seconds(0), x25519Alone: Bool = false) -> QuicClientOptions {
         var options = identity.clientOptions()
+        if x25519Alone {
+            options.tls.groups = [.X25519]
+        }
+
         options.tls.sessionCache = sessions
         options.tls.earlyData = early
         options.tls.time = time.adding(later)
@@ -80,7 +87,7 @@ fn earlyDataIsReadBeforeTheHandshakeIsOver() throws {
     require(resuming.ticket())
 
     var offered = false
-    var pair = QuicPair(clientOptions: resuming.client(), serverOptions: resuming.server(), prepare: { client in
+    var pair = QuicPair(clientOptions: resuming.client(x25519Alone: true), serverOptions: resuming.server(), prepare: { client in
         offered = client.canSendEarlyData
         sendEarly(&client, pattern(500))
     })
@@ -100,7 +107,7 @@ fn earlyDataReplayedIsRefused() throws {
     let resuming = Resuming()
     require(resuming.ticket())
 
-    var client = QuicEngine(host: "localhost", address: serverAddress, options: resuming.client(), now: .origin)
+    var client = QuicEngine(host: "localhost", address: serverAddress, options: resuming.client(x25519Alone: true), now: .origin)
     sendEarly(&client, [1, 2, 3])
     let first = require(client.poll(now: Instant.origin))
     var taken = require(QuicEngine.accepting(first, from: clientAddress, options: resuming.server(), now: Instant.origin))
@@ -243,4 +250,26 @@ fn overLoopbackAResumedConnectionSendsEarlyData() async throws {
 
     expect(await server.value == [false, true])
     listener.close()
+}
+
+/// X25519MLKEM768's ClientHello, the default, takes two datagrams: the early
+/// data after it is taken all the same.
+@test
+fn earlyDataIsTakenAfterAClientHelloOfTwoDatagrams() throws {
+    let resuming = Resuming()
+    require(resuming.ticket())
+
+    var pair = QuicPair(clientOptions: resuming.client(), serverOptions: resuming.server(), prepare: { client in
+        sendEarly(&client, pattern(500))
+    })
+
+    var read: U8[>..]? = none
+    expect(pair.run { pair in
+        read = read ?? readFirst(&pair.server)
+        return pair.client.isEstablished && pair.server.isEstablished
+    })
+
+    read = read ?? readFirst(&pair.server)
+    expect(read == pattern(500))
+    expect(pair.client.isEarlyDataAccepted && pair.server.isEarlyDataAccepted && pair.client.isResumed)
 }

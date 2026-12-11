@@ -45,6 +45,12 @@ public final class Binder {
     var locals: NameScope[>..] = []
     var bound: Dictionary<SyntaxNode, BoundNode> = [:]
 
+    /// The expressions bound since the statement began, against the
+    /// compilation's step budget (docs/03 §3.5), and whether the statement
+    /// has said it ran out (S3038, once per statement).
+    var steps: Int = 0
+    var budgetSpent: Bool = false
+
     /// The declaration whose body is being bound (set through 'enter', which
     /// brings its same-type requirements into force).
     var containingSymbol: Symbol
@@ -471,6 +477,8 @@ public final class Binder {
 
     /// Binds an expression-bodied function, as if it returned its value.
     public fn bindExpressionBody(_ function: FunctionSymbol, _ expression: ExpressionSyntax) -> BoundBlock {
+        steps = 0
+        budgetSpent = false
         let savedSymbol = containingSymbol
         let savedReturn = returnType
         let savedEffects = saveEffects()
@@ -510,6 +518,8 @@ public final class Binder {
 
     /// Binds a stored member's initialiser against its declared type.
     public fn bindInitializer(_ value: ExpressionSyntax, _ expected: TypeSymbol) -> BoundExpression {
+        steps = 0
+        budgetSpent = false
         pushScope()
         var result = bindExpression(value, expectedType: expected.isError ? none : expected)
         if !expected.isError {
@@ -643,6 +653,8 @@ public final class Binder {
     /// An attribute of the program's own, bound as a call to its type's
     /// initialiser (Binder.BindAttribute).
     public fn bindAttribute(_ attribute: AttributeSyntax, _ type: NamedTypeSymbol) -> BoundExpression {
+        steps = 0
+        budgetSpent = false
         pushScope()
         var syntaxes: ExpressionSyntax[>..] = []
         var labels: String?[>..] = []
@@ -876,6 +888,15 @@ public final class Binder {
 
     public fn bindStatement(_ statement: StatementSyntax) -> BoundStatement {
         captureScope(statement.node)
+
+        // The budget is per statement, so a long body costs nothing extra and
+        // the diagnostic points at the one expression that ran out.
+        steps = 0
+        budgetSpent = false
+        return bindStatementCore(statement)
+    }
+
+    fn bindStatementCore(_ statement: StatementSyntax) -> BoundStatement {
         let node = statement.node
         if let block = BlockSyntax.cast(node) {
             return bindBlock(block)
@@ -1300,6 +1321,19 @@ public final class Binder {
 
     public fn bindExpression(_ expression: ExpressionSyntax, expectedType: TypeSymbol? = none) -> BoundExpression {
         captureScope(expression.node)
+
+        // Past the budget the rest of the statement is an error, said once
+        // where it is not suppressed: an argument bound as a question is
+        // bound again where it belongs, and reports there.
+        steps += 1
+        if steps > compilation.stepBudget {
+            if !budgetSpent && !diagnosticBag.isSuppressed {
+                budgetSpent = true
+                error(.ERR_ExpressionTooComplex, expression.node.span, "this expression is too complex to type-check in one piece: split it up, or annotate a binding inside it")
+            }
+
+            return BoundError(expression.node)
+        }
 
         // An argument marked '&' or 'out' is written by the call: a
         // subscript chosen for it, or for what it is a part of, must store.

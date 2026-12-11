@@ -1043,6 +1043,10 @@ extension FunctionLowering {
         jump(SwitchEnumInst(value, [(caseIndex: someCase, target: present)], absent))
 
         current = present
+        // The payload's temporary is a scope's of its own, which ends once
+        // the member is reached: it is destroyed then, not as the function
+        // ends (#839).
+        scopes.append([])
         var reachedThrough: BoundExpression
         if changesInPlace {
             destroy(value)
@@ -1055,13 +1059,16 @@ extension FunctionLowering {
             reachedThrough = BoundLocalAccess(receiver.syntax, temporary, narrowed: unwrappedType)
         }
 
-        if let reached = expression(through(reachedThrough)) {
+        if let reached = expression(through(reachedThrough)), current != none {
             // A member that gives Void makes a Void?, whose 'Some' carries nothing.
             let resultSome = resultType.caseIndex("Some")
-            branch(after, [flatten ? owned(reached)
-                : emit(EnumInst(resultType, resultSome, resultType.cases[resultSome].payload == none ? none : owned(reached)))])
+            let made = flatten ? owned(reached)
+                : emit(EnumInst(resultType, resultSome, resultType.cases[resultSome].payload == none ? none : owned(reached)))
+            runDefers(scopes.count - 1)
+            branch(after, [made])
         }
 
+        scopes.removeLast()
         current = absent
         destroy(value)
         branch(after, [emit(EnumInst(resultType, resultType.caseIndex("None"), none))])
@@ -1122,6 +1129,9 @@ extension FunctionLowering {
         jump(SwitchEnumInst(value, [(caseIndex: someCase, target: present)], absent))
 
         current = present
+        // The payload's temporary ends with the store, as optionalChain's
+        // does (#839).
+        scopes.append([])
         var through: BoundExpression
         if writesBack {
             // A value is changed where it is, in the optional's payload.
@@ -1136,6 +1146,7 @@ extension FunctionLowering {
         }
 
         guard let reached = unchained(assignment.target, root, through) else {
+            scopes.removeLast()
             return missing(assignment, "this store through '?.'")
         }
 
@@ -1153,6 +1164,7 @@ extension FunctionLowering {
         let stored = resultType == none ? self.assignment(store) : assignmentValue(store)
         standIns = outer
         guard let made = stored else {
+            scopes.removeLast()
             return none
         }
 
@@ -1160,11 +1172,16 @@ extension FunctionLowering {
             // What the chain flattens into, or a chain further on, gives
             // the optional already.
             let flattens = sub(reached.type).equals(sub(assignment.type))
-            branch(after, [flattens ? owned(made) : emit(EnumInst(wrapped, wrapped.caseIndex("Some"), owned(made)))])
+            let given = flattens ? owned(made) : emit(EnumInst(wrapped, wrapped.caseIndex("Some"), owned(made)))
+            runDefers(scopes.count - 1)
+            branch(after, [given])
         } else {
             destroy(made)
+            runDefers(scopes.count - 1)
             branch(after)
         }
+
+        scopes.removeLast()
 
         current = absent
         destroy(value)

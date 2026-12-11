@@ -207,11 +207,12 @@ let owned = move buffer   // forces a move of a copyable type; 'buffer' is dead 
 Useful to suppress a retain when you know the source is dead, and to express
 transfer in APIs.
 
-`move s.field`, of a local struct (with no deinit) or a stored field inside
-one, takes that field out where the local holds it: the field is dead until
-written again, and so is the whole local, while its other fields stay usable
-and go with it. A `match move e` whose arm binds a case's whole payload, with
-no guard, takes the payload: neither copies.
+`move s.field`, of a local struct or a `consuming` parameter's (with no
+deinit), or a stored field inside one, takes that field out where the local
+holds it: the field is dead until written again, and so is the whole local,
+while its other fields stay usable and go with it. A `match move e` whose arm
+binds a case's whole payload, with no guard, takes the payload: neither
+copies.
 
 ### `consuming`, `inout` and `T&` parameters
 

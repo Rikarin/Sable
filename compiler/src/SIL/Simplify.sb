@@ -37,7 +37,8 @@ import Sable.Collections
 /// from a struct or tuple made in the function is the value it was made
 /// from. A 'cond_br' on a literal becomes a 'br', and a 'switch_enum' of an
 /// enum made in the function a 'br' to its case — when the case takes no
-/// payload, or a trivial one; a 'cond_fail' on a literal false goes. An
+/// payload, a trivial one, one the switch takes, or one it borrows from an
+/// enum nothing else uses but to destroy; a 'cond_fail' on a literal false goes. An
 /// instruction is deleted when nothing uses it and it has no effect: it
 /// neither traps, writes nor owns anything.
 ///
@@ -504,7 +505,7 @@ public final class Simplify: SilPass {
                     replacement = BranchInst(conditional.whenTrue, conditional.trueArguments)
                 }
             } else if let switchEnum = block.terminator as? SwitchEnumInst, let made = switchEnum.value as? EnumInst {
-                replacement = Simplify.decided(switchEnum, made)
+                replacement = Simplify.decided(switchEnum, made) ?? Simplify.lent(function, switchEnum, made)
             }
 
             guard let branch = replacement else {
@@ -560,6 +561,52 @@ public final class Simplify: SilPass {
         }
 
         return none
+    }
+
+    /// A switch that borrows the payload of an enum the function made, and
+    /// otherwise only destroys it — 'if let text = value as? String' of a
+    /// 'value' known to be one (#835) — as a branch lending the payload
+    /// itself: the enum is never made, and what destroyed it destroys the
+    /// payload. A copy of the payload for the binding is then a copy of a
+    /// value destroyed after it, which the ARC passes forward or borrow.
+    static fn lent(_ function: SilFunction, _ switchEnum: SwitchEnumInst, _ made: EnumInst) -> BranchInst? {
+        guard !switchEnum.takes, let payload = made.payload, !payload.type.isTrivial else {
+            return none
+        }
+
+        var found: SilBlock? = none
+        for c in switchEnum.cases {
+            if c.caseIndex == made.caseIndex {
+                found = c.target
+                break
+            }
+        }
+
+        guard let target = found, target.arguments.count == 1 && target.arguments[0].isGuaranteed else {
+            return none
+        }
+
+        var destroys: DestroyValueInst[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if instruction === switchEnum || !SilEdit.holds(instruction.operands, made) {
+                    continue
+                }
+
+                guard let destroy = instruction as? DestroyValueInst, !destroy.uncounted && !destroy.reuse else {
+                    return none
+                }
+
+                destroys.append(destroy)
+            }
+        }
+
+        for destroy in destroys {
+            destroy.setOperand(0, payload)
+        }
+
+        SilEdit.remove(made.block!, made)
+        return BranchInst(target, [payload])
     }
 
     // ---- Blocks --------------------------------------------------------------

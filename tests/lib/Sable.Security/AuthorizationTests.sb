@@ -260,3 +260,70 @@ fn aDecisionIsComparedByItsCase() {
     expect(AuthorizationDecision.Deny(reason: "a") != .Deny(reason: "b"))
     expect(AuthorizationDecision.Abstain != .Allow)
 }
+
+@test
+async fn aNestedPolicyGivesTheReasonsOfTheMembersThatDenied() throws {
+    let authorizer = authorizer()
+    let locked = Order(owner: "bob", locked: true)
+    // (admin or may edit it) and not banned, and authenticated by a scheme.
+    let policy = Policy.all([
+        Policy.role("admin").or(.requirement("edit")),
+        Policy.not(.claim("banned")),
+        Policy.scheme("Test", "Bearer")])
+    expect(try await authorizer.check(admin(), policy, resource: locked).allowed)
+    let banned = Principal.authenticated("bob", claims: [Claim("banned", "yes")])
+    let denied = try await authorizer.check(banned, policy, resource: locked)
+    assertEqual(denied.reasons, ["not in role admin", "requirement edit: the order is locked", "must not be claim banned"])
+    // Its own order, unlocked, and not banned: only the scheme is wrong.
+    let elsewhere = Principal(Identity(scheme: "Cookies", claims: [Claim(.name, "bob")]))
+    let byCookie = try await authorizer.check(elsewhere, policy, resource: Order(owner: "bob", locked: false))
+    assertEqual(byCookie.reasons, ["not authenticated by scheme Test or Bearer"])
+    assertEqual(policy.description, "(role admin or requirement edit) and (not claim banned) and scheme Test or Bearer")
+}
+
+// A handler that awaits other work before it decides, and asks who the
+// current principal is as it does.
+struct CallerOwnsOrder: ResourceHandler {
+    var requirement: String => "own"
+
+    async fn decide(_ principal: Principal, _ order: Order) throws -> AuthorizationDecision {
+        await Task.yield()
+        let current = await Task.spawn { Principal.current.name }.value
+        if current != principal.name {
+            return .Deny(reason: "asked of \(principal.name ?? "-") as \(current ?? "-")")
+        }
+
+        return principal.name == order.owner ? .Allow : .Deny(reason: "\(principal.name ?? "-") does not own it")
+    }
+}
+
+@test
+async fn checksOfTheCurrentPrincipalRunAtOnceEachAsItsCaller() throws {
+    let authorizer = Authorizer()
+    authorizer.add(CallerOwnsOrder())
+    let order = Order(owner: "bob", locked: false)
+    let results = await withTaskGroup(of: (String, String[>..]).self) { group in
+        for name in ["ada", "bob", "eve"] {
+            group.spawn {
+                await Principal.authenticated(name).with {
+                    let result = (try? await authorizer.check(Policy.requirement("own"), resource: order)) ?? .denied("threw")
+                    return (name, result.reasons)
+                }
+            }
+        }
+
+        var all: [String: String[>..]] = [:]
+        for await (name, reasons) in group {
+            all[name] = reasons
+        }
+
+        return all
+    }
+
+    assertEqual(results["bob"], [])
+    assertEqual(results["ada"], ["requirement own: ada does not own it"])
+    assertEqual(results["eve"], ["requirement own: eve does not own it"])
+    // Where none is current, the check is of no one.
+    let anonymous = try await authorizer.check(Policy.requirement("own"), resource: order)
+    assertEqual(anonymous.reasons, ["requirement own: - does not own it"])
+}

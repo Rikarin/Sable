@@ -1,0 +1,389 @@
+module ProviderTokenTests
+
+// JWTs of Microsoft Entra ID, Auth0 and Keycloak, signed, verified by
+// Sable.Crypto.Jose's JwtValidator and mapped by ClaimMapping to the
+// principal each is of, tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Security
+//
+// No token is fetched: each is made here, its header and its claims of the
+// shape the provider documents (names, nesting, which are lists and which
+// are text), with made-up values, and signed RS256 — what all three sign
+// with by default — with RFC 7520 §3.4's RSA key, a published test key, as
+// if it were the provider's. The clock is a TestClock.
+//
+// Microsoft Entra ID (v2.0 tokens):
+//     https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference
+//     https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference
+//     https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens
+// Auth0:
+//     https://auth0.com/docs/secure/tokens/id-tokens/id-token-structure
+//     https://auth0.com/docs/secure/tokens/access-tokens/access-token-profiles
+//     https://auth0.com/docs/secure/tokens/json-web-tokens/create-custom-claims
+//     https://auth0.com/docs/get-started/apis/enable-role-based-access-control-for-apis
+// Keycloak (Server Administration Guide, "Client scopes": the 'roles'
+// scope's "realm roles" and "client roles" mappers, which add
+// 'realm_access' and 'resource_access' to the access token only; and
+// "Securing applications", OpenID Connect):
+//     https://www.keycloak.org/docs/latest/server_admin/index.html
+//     https://www.keycloak.org/securing-apps/oidc-layers
+
+import Sable.Concurrency
+import Sable.Crypto.Jose
+import Sable.Security
+import Sable.Serialize
+import Sable.Testing
+import Sable.Time
+
+// RFC 7520 §3.4: the RSA key of the JOSE cookbook.
+let signingKeyJson = #"{"kty":"RSA","kid":"bilbo.baggins@hobbiton.example","use":"sig","n":"n4EPtAOCc9AlkeQHPzHStgAbgs7bTZLwUBZdR8_KuKPEHLd4rHVTeT-O-XV2jRojdNhxJWTDvNd7nqQ0VEiZQHz_AJmSCpMaJMRBSFKrKb2wqVwGU_NsYOYL-QtiWN2lbzcEe6XC0dApr5ydQLrHqkHHig3RBordaZ6Aj-oBHqFEHYpPe7Tpe-OfVfHd1E6cS6M1FZcD1NNLYD5lFHpPI9bTwJlsde3uhGqC0ZCuEHg8lhzwOHrtIQbS0FVbb9k3-tVTU4fg_3L_vniUFAKwuCLqKnS2BYwdq_mzSnbLY7h_qixoR7jig3__kRhuaxwUkRz5iaiQkqgc5gHdrNP5zw","e":"AQAB","d":"bWUC9B-EFRIo8kpGfh0ZuyGPvMNKvYWNtB_ikiH9k20eT-O1q_I78eiZkpXxXQ0UTEs2LsNRS-8uJbvQ-A1irkwMSMkK1J3XTGgdrhCku9gRldY7sNA_AKZGh-Q661_42rINLRCe8W-nZ34ui_qOfkLnK9QWDDqpaIsA-bMwWWSDFu2MUBYwkHTMEzLYGqOe04noqeq1hExBTHBOBdkMXiuFhUq1BU6l-DqEiWxqg82sXt2h-LMnT3046AOYJoRioz75tSUQfGCshWTBnP5uDjd18kKhyv07lhfSJdrPdM5Plyl21hsFf4L_mHCuoFau7gdsPfHPxxjVOcOpBrQzwQ","p":"3Slxg_DwTXJcb6095RoXygQCAZ5RnAvZlno1yhHtnUex_fp7AZ_9nRaO7HX_-SFfGQeutao2TDjDAWU4Vupk8rw9JR0AzZ0N2fvuIAmr_WCsmGpeNqQnev1T7IyEsnh8UMt-n5CafhkikzhEsrmndH6LxOrvRJlsPp6Zv8bUq0k","q":"uKE2dh-cTf6ERF4k4e_jy78GfPYUIaUyoSSJuBzp3Cubk3OCqs6grT8bR_cu0Dm1MZwWmtdqDyI95HrUeq3MP15vMMON8lHTeZu2lmKvwqW7anV5UzhM1iZ7z4yMkuUwFWoBvyY898EXvRD-hdqRxHlSqAZ192zB3pVFJ0s7pFc","dp":"B8PVvXkvJrj2L-GYQ7v3y9r6Kw5g9SahXBwsWUzp19TVlgI-YV85q1NIb1rxQtD-IsXXR3-TanevuRPRt5OBOdiMGQp8pbt26gljYfKU_E9xn-RULHz0-ed9E9gXLKD4VGngpz-PfQ_q29pk5xWHoJp009Qf1HvChixRX59ehik","dq":"CLDmDGduhylc9o7r84rEUVn7pzQ6PF83Y-iBZx5NT-TpnOZKF1pErAMVeKzFEl41DlHHqqBLSM0W1sOFbwTxYWZDm6sI6og5iTbwQGIC3gnJKbi_7k_vJgGHwHxgPaX2PnvP-zyEkDERuf-ry4c_Z11Cq9AqC2yeL6kdKT1cYF8","qi":"3PiqvXQN0zwMeE-sBvZgi289XP9XCQF3VWqPzMKnIgQp7_Tugo6-NZBKCQsMf3HaEGBjTVJs_jcK8-TRXvaKe-7ZMaQj8VfBdYkssbu0NKDDhjJ-GtiseaDVWt7dcH0cfwxgFUHpQh7FoCrjFJ6h6ZEpMF6xmujs4qMpPz8aaI4"}"#
+
+fn signingKey() -> JsonWebKey => try! JsonWebKey.parse(signingKeyJson)
+
+/// The token of the header and the claims, as the provider would sign it.
+fn issue(_ header: String, _ claims: String) -> String {
+    return try! JsonWebToken.sign(try! JwtClaims.parse(json: claims), with: signingKey(), algorithm: .Rs256, header: try! JoseHeader.parse(json: header))
+}
+
+/// A validator as a resource server of the provider's has: RS256 only, the
+/// provider's public key (its JWKS), its issuer and the audience.
+fn validator(issuer: String, audience: String) -> JwtValidator {
+    var validator = JwtValidator(algorithms: [.Rs256], keys: JsonWebKeySet([signingKey().publicJwk!]))
+    validator.issuers = [issuer]
+    validator.audiences = [audience]
+    return validator
+}
+
+/// Every token here is issued at 1700000000 and read a minute later.
+fn clock() -> TestClock<UtcDateTime> => TestClock(at: .fromUnix(1700000060))
+
+/// The principal of the token, if the validator trusts it.
+fn principal(_ token: String, _ validator: JwtValidator, _ mapping: ClaimMapping) throws(JoseError) -> Principal {
+    let read = try validator.validate(token, clock: clock())
+    return Principal(mapping.identity(from: object(read.claims.members), scheme: "Bearer")!)
+}
+
+/// Claims as an issuer's token gives them.
+struct ClaimsOf {
+    let issuer: String
+
+    fn claim(_ type: ClaimType, _ value: String, _ valueType: ClaimValueType = .string) -> Claim {
+        return Claim(type, value, valueType: valueType, issuer: issuer)
+    }
+}
+
+// ---- Microsoft Entra ID -------------------------------------------------------
+
+let entraTenant = "9122040d-6c67-4c5b-b112-36a304b66dad"
+let entraIssuer = "https://login.microsoftonline.com/9122040d-6c67-4c5b-b112-36a304b66dad/v2.0"
+let entraClient = "6cb04018-a3f5-46a7-b995-940c78f5aef3"
+let entraHeader = #"{"typ":"JWT","alg":"RS256","kid":"bilbo.baggins@hobbiton.example"}"#
+
+// An ID token (v2.0) of a user with an app role assigned.
+let entraIdToken = """
+{
+  "aud": "6cb04018-a3f5-46a7-b995-940c78f5aef3",
+  "iss": "https://login.microsoftonline.com/9122040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+  "iat": 1700000000,
+  "nbf": 1700000000,
+  "exp": 1700003600,
+  "name": "Ada Lovelace",
+  "oid": "00000000-0000-0000-66f3-3332eca7ea81",
+  "preferred_username": "ada@contoso.example",
+  "roles": ["Orders.Admin"],
+  "sub": "AAAAAAAAAAAAAAAAAAAAAIkzqFVrSaSaFHy782bbtaQ",
+  "tid": "9122040d-6c67-4c5b-b112-36a304b66dad",
+  "ver": "2.0"
+}
+"""
+
+// An access token (v2.0) for the program's API: delegated scopes in 'scp',
+// app roles in 'roles', group object ids in 'groups', directory roles in
+// 'wids'.
+let entraAccessToken = """
+{
+  "aud": "api://orders.contoso.example",
+  "iss": "https://login.microsoftonline.com/9122040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+  "iat": 1700000000,
+  "nbf": 1700000000,
+  "exp": 1700004800,
+  "aio": "AWQAm/8VAAAAhRzZ",
+  "azp": "6cb04018-a3f5-46a7-b995-940c78f5aef3",
+  "azpacr": "0",
+  "groups": ["2d4c1b4e-0000-4000-8000-000000000001", "2d4c1b4e-0000-4000-8000-000000000002"],
+  "idtyp": "user",
+  "name": "Ada Lovelace",
+  "oid": "00000000-0000-0000-66f3-3332eca7ea81",
+  "preferred_username": "ada@contoso.example",
+  "rh": "0.AXEAv4j5cvGGr0GRqy180BHbR",
+  "roles": ["Orders.Write", "Orders.Read"],
+  "scp": "Orders.ReadWrite User.Read",
+  "sub": "HKZpfaHyWadeOouYlitjrI-KffTm222X5rrV3xDqfKQ",
+  "tid": "9122040d-6c67-4c5b-b112-36a304b66dad",
+  "uti": "fqiBqXLPj0eQa82S-IYFAA",
+  "ver": "2.0",
+  "wids": ["b79fbf4d-3ef9-4689-8143-76b194e85509"]
+}
+"""
+
+@test
+fn anEntraIdIdTokenIsItsUsersPrincipal() throws {
+    let token = issue(entraHeader, entraIdToken)
+    let user = try principal(token, validator(issuer: entraIssuer, audience: entraClient), .standard)
+    let by = ClaimsOf(issuer: entraIssuer)
+    let expected = Principal(Identity(scheme: "Bearer", claims: [
+        by.claim(.audience, entraClient),
+        by.claim(.issuer, entraIssuer),
+        by.claim(.issuedAt, "1700000000", .integer),
+        by.claim(.notBefore, "1700000000", .integer),
+        by.claim(.expiration, "1700003600", .integer),
+        by.claim(.name, "Ada Lovelace"),
+        by.claim(.objectId, "00000000-0000-0000-66f3-3332eca7ea81"),
+        by.claim(.preferredUsername, "ada@contoso.example"),
+        by.claim(.role, "Orders.Admin"),
+        by.claim(.subject, "AAAAAAAAAAAAAAAAAAAAAIkzqFVrSaSaFHy782bbtaQ"),
+        by.claim(.tenantId, entraTenant),
+        by.claim(ClaimType("ver"), "2.0")]))
+    assertEqual(user, expected)
+    expect(user.isAuthenticated && user.name == "Ada Lovelace" && user.isInRole("Orders.Admin"))
+}
+
+@test
+fn anEntraIdAccessTokenIsItsUsersPrincipal() throws {
+    let token = issue(entraHeader, entraAccessToken)
+    let user = try principal(token, validator(issuer: entraIssuer, audience: "api://orders.contoso.example"), .standard)
+    assertEqual(user.name, "Ada Lovelace")
+    assertEqual(user.first(.subject)?.value, "HKZpfaHyWadeOouYlitjrI-KffTm222X5rrV3xDqfKQ")
+    assertEqual(user.first(.objectId)?.value, "00000000-0000-0000-66f3-3332eca7ea81")
+    assertEqual(user.first(.tenantId)?.value, entraTenant)
+    assertEqual(user.identity!.roles, ["Orders.Write", "Orders.Read"])
+    assertEqual(user.all(.scope).map { $0.value }, ["Orders.ReadWrite", "User.Read"])
+    assertEqual(user.all(.groups).map { $0.value }, ["2d4c1b4e-0000-4000-8000-000000000001", "2d4c1b4e-0000-4000-8000-000000000002"])
+    assertEqual(user.all("wids").map { $0.value }, ["b79fbf4d-3ef9-4689-8143-76b194e85509"])
+    assertEqual(user.first(.authorizedParty)?.value, entraClient)
+    expect(user.claims.allSatisfy { $0.issuer == entraIssuer })
+    // The names Entra ID gives lists are none of the principal's own.
+    expect(!user.hasClaim("roles") && !user.hasClaim("scp"))
+    // What the API asks of a caller: a delegated scope and an app role.
+    let policy = Policy.authenticated.requireClaim(.scope, "Orders.ReadWrite").requireRole("Orders.Write").requireClaim(.tenantId, entraTenant)
+    expect(policy.allows(user))
+    assertEqual(Authorizer().evaluate(user, Policy.role("Orders.Delete")).reasons, ["not in role Orders.Delete"])
+}
+
+// ---- Auth0 -----------------------------------------------------------------
+
+let auth0Issuer = "https://shop.eu.auth0.com/"
+let auth0Client = "YwXgAKpLs5QXpd1Hn0aFp3vBcAqA6d1a"
+let auth0Api = "https://api.shop.example"
+let auth0Namespace = "https://shop.example/"
+let auth0Header = #"{"alg":"RS256","typ":"JWT","kid":"bilbo.baggins@hobbiton.example"}"#
+
+// An ID token, with the program's roles added by an Action under its
+// namespace.
+let auth0IdToken = """
+{
+  "https://shop.example/roles": ["editor"],
+  "nickname": "ada",
+  "name": "Ada Lovelace",
+  "email": "ada@shop.example",
+  "email_verified": true,
+  "iss": "https://shop.eu.auth0.com/",
+  "aud": "YwXgAKpLs5QXpd1Hn0aFp3vBcAqA6d1a",
+  "iat": 1700000000,
+  "exp": 1700036000,
+  "sub": "auth0|5f7c8ec7c33c6c004bbafe82",
+  "sid": "Hu5ZDSo7rrlUkRQeyBYvDpXcGfvTJr8q"
+}
+"""
+
+// An access token for the API (the "Auth0" token profile), with RBAC's
+// "Add Permissions in the Access Token" on: the user's permissions in
+// 'permissions', the scopes granted in 'scope', and a namespaced claim.
+let auth0AccessToken = """
+{
+  "https://shop.example/roles": ["editor", "support"],
+  "https://shop.example/plan": {"tier": "gold", "seats": 5},
+  "iss": "https://shop.eu.auth0.com/",
+  "sub": "auth0|5f7c8ec7c33c6c004bbafe82",
+  "aud": ["https://api.shop.example", "https://shop.eu.auth0.com/userinfo"],
+  "iat": 1700000000,
+  "exp": 1700086400,
+  "azp": "YwXgAKpLs5QXpd1Hn0aFp3vBcAqA6d1a",
+  "scope": "openid profile email read:orders",
+  "permissions": ["read:orders", "write:orders"]
+}
+"""
+
+@test
+fn anAuth0IdTokenIsItsUsersPrincipal() throws {
+    let token = issue(auth0Header, auth0IdToken)
+    let user = try principal(token, validator(issuer: auth0Issuer, audience: auth0Client), .auth0(namespace: auth0Namespace))
+    let by = ClaimsOf(issuer: auth0Issuer)
+    let expected = Principal(Identity(scheme: "Bearer", claims: [
+        by.claim(.role, "editor"),
+        by.claim(.nickname, "ada"),
+        by.claim(.name, "Ada Lovelace"),
+        by.claim(.email, "ada@shop.example"),
+        by.claim(.emailVerified, "true", .boolean),
+        by.claim(.issuer, auth0Issuer),
+        by.claim(.audience, auth0Client),
+        by.claim(.issuedAt, "1700000000", .integer),
+        by.claim(.expiration, "1700036000", .integer),
+        by.claim(.subject, "auth0|5f7c8ec7c33c6c004bbafe82"),
+        by.claim(.sessionId, "Hu5ZDSo7rrlUkRQeyBYvDpXcGfvTJr8q")]))
+    assertEqual(user, expected)
+    expect(user.name == "Ada Lovelace" && user.isInRole("editor"))
+}
+
+@test
+fn anAuth0AccessTokenIsItsUsersPrincipal() throws {
+    let token = issue(auth0Header, auth0AccessToken)
+    let user = try principal(token, validator(issuer: auth0Issuer, audience: auth0Api), .auth0(namespace: auth0Namespace))
+    assertEqual(user.first(.subject)?.value, "auth0|5f7c8ec7c33c6c004bbafe82")
+    assertEqual(user.identity!.roles, ["editor", "support"])
+    assertEqual(user.all(.scope).map { $0.value }, ["openid", "profile", "email", "read:orders"])
+    assertEqual(user.all("permissions").map { $0.value }, ["read:orders", "write:orders"])
+    assertEqual(user.all(.audience).map { $0.value }, [auth0Api, "https://shop.eu.auth0.com/userinfo"])
+    assertEqual(user.first("plan")?.valueType, ClaimValueType.json)
+    assertEqual(user.first("plan")?.value, #"{"tier":"gold","seats":5}"#)
+    // Auth0 gives an access token no name: the principal is authenticated,
+    // and nameless.
+    expect(user.isAuthenticated && user.name == none)
+    let writes = Policy.authenticated.requireClaim("permissions", "write:orders")
+    expect(writes.allows(user))
+    assertEqual(Authorizer().evaluate(user, Policy.claim("permissions", "delete:orders")).reasons, ["no claim permissions of delete:orders"])
+}
+
+// ---- Keycloak --------------------------------------------------------------
+
+let keycloakIssuer = "http://localhost:8080/realms/shop"
+let keycloakHeader = #"{"alg":"RS256","typ":"JWT","kid":"bilbo.baggins@hobbiton.example"}"#
+
+// An ID token: Keycloak's has 'typ' "ID", and no roles unless a mapper
+// adds them.
+let keycloakIdToken = """
+{
+  "exp": 1700000300,
+  "iat": 1700000000,
+  "auth_time": 1699999990,
+  "jti": "5c0d3b7e-1f2a-4b3c-8d4e-5f6a7b8c9d0e",
+  "iss": "http://localhost:8080/realms/shop",
+  "aud": "orders",
+  "sub": "f1b2a3c4-d5e6-4f70-8a9b-0c1d2e3f4a5b",
+  "typ": "ID",
+  "azp": "orders",
+  "sid": "0b6a7c1e-2f3d-4e5f-8a9b-1c2d3e4f5a6b",
+  "acr": "1",
+  "email_verified": true,
+  "name": "Ada Lovelace",
+  "preferred_username": "ada",
+  "given_name": "Ada",
+  "family_name": "Lovelace",
+  "email": "ada@shop.example"
+}
+"""
+
+// An access token: the realm's roles in 'realm_access.roles', each client's
+// in 'resource_access.<client>.roles'.
+let keycloakAccessToken = """
+{
+  "exp": 1700000300,
+  "iat": 1700000000,
+  "auth_time": 1699999990,
+  "jti": "8a5f2a3c-6a8e-4a43-9f61-1b3c3a9e5d10",
+  "iss": "http://localhost:8080/realms/shop",
+  "aud": ["orders", "account"],
+  "sub": "f1b2a3c4-d5e6-4f70-8a9b-0c1d2e3f4a5b",
+  "typ": "Bearer",
+  "azp": "orders",
+  "sid": "0b6a7c1e-2f3d-4e5f-8a9b-1c2d3e4f5a6b",
+  "acr": "1",
+  "allowed-origins": ["http://localhost:3000"],
+  "realm_access": {"roles": ["offline_access", "uma_authorization", "default-roles-shop", "customer"]},
+  "resource_access": {"orders": {"roles": ["writer"]}, "account": {"roles": ["manage-account", "view-profile"]}},
+  "scope": "openid email profile",
+  "email_verified": true,
+  "name": "Ada Lovelace",
+  "preferred_username": "ada",
+  "given_name": "Ada",
+  "family_name": "Lovelace",
+  "email": "ada@shop.example"
+}
+"""
+
+@test
+fn aKeycloakIdTokenIsItsUsersPrincipal() throws {
+    let token = issue(keycloakHeader, keycloakIdToken)
+    let user = try principal(token, validator(issuer: keycloakIssuer, audience: "orders"), .keycloak(client: "orders"))
+    let by = ClaimsOf(issuer: keycloakIssuer)
+    let expected = Principal(Identity(scheme: "Bearer", claims: [
+        by.claim(.expiration, "1700000300", .integer),
+        by.claim(.issuedAt, "1700000000", .integer),
+        by.claim(.authenticationTime, "1699999990", .integer),
+        by.claim(.tokenId, "5c0d3b7e-1f2a-4b3c-8d4e-5f6a7b8c9d0e"),
+        by.claim(.issuer, keycloakIssuer),
+        by.claim(.audience, "orders"),
+        by.claim(.subject, "f1b2a3c4-d5e6-4f70-8a9b-0c1d2e3f4a5b"),
+        by.claim(ClaimType("typ"), "ID"),
+        by.claim(.authorizedParty, "orders"),
+        by.claim(.sessionId, "0b6a7c1e-2f3d-4e5f-8a9b-1c2d3e4f5a6b"),
+        by.claim(ClaimType("acr"), "1"),
+        by.claim(.emailVerified, "true", .boolean),
+        by.claim(.name, "Ada Lovelace"),
+        by.claim(.preferredUsername, "ada"),
+        by.claim(.givenName, "Ada"),
+        by.claim(.familyName, "Lovelace"),
+        by.claim(.email, "ada@shop.example")], nameType: .preferredUsername))
+    assertEqual(user, expected)
+    expect(user.name == "ada" && user.identity!.roles.isEmpty)
+}
+
+@test
+fn aKeycloakAccessTokenIsItsUsersPrincipal() throws {
+    let token = issue(keycloakHeader, keycloakAccessToken)
+    let check = validator(issuer: keycloakIssuer, audience: "orders")
+    let user = try principal(token, check, .keycloak(client: "orders"))
+    assertEqual(user.name, "ada")
+    assertEqual(user.identity!.roles, ["offline_access", "uma_authorization", "default-roles-shop", "customer", "writer"])
+    // Another client's roles are not the user's here.
+    expect(!user.isInRole("manage-account"))
+    assertEqual(user.all(.scope).map { $0.value }, ["openid", "email", "profile"])
+    assertEqual(user.all(.audience).map { $0.value }, ["orders", "account"])
+    assertEqual(user.first("realm_access")?.valueType, ClaimValueType.json)
+    expect(user.claims.allSatisfy { $0.issuer == keycloakIssuer })
+    // The realm's roles alone, where no client is named.
+    let realmOnly = try principal(token, check, .keycloak())
+    expect(realmOnly.isInRole("customer") && !realmOnly.isInRole("writer"))
+    let policy = Policy.authenticated.requireRole("customer").requireRole("writer")
+    expect(policy.allows(user))
+    assertEqual(Authorizer().evaluate(realmOnly, policy).reasons, ["not in role writer"])
+}
+
+// ---- What is not trusted makes no principal -------------------------------------
+
+@test
+fn aTokenTheValidatorRefusesMakesNoPrincipal() async throws {
+    let token = issue(keycloakHeader, keycloakAccessToken)
+    let check = validator(issuer: keycloakIssuer, audience: "orders")
+    // Its payload changed: the signature is not of it.
+    let parts = token.split(separator: '.')
+    let forged = issue(keycloakHeader, keycloakAccessToken.replacing("\"customer\"", with: "\"admin\""))
+    let tampered = parts[0] + "." + forged.split(separator: '.')[1] + "." + parts[2]
+    expectThrows(JoseError.InvalidSignature) { _ = try principal(tampered, check, .keycloak()) }
+    // Another provider's token, or one for another API.
+    expectThrows(JoseError.InvalidClaim(name: "iss", reason: "is '\(entraIssuer)', which is not an issuer trusted")) {
+        _ = try principal(issue(entraHeader, entraAccessToken), check, .keycloak())
+    }
+
+    var other = validator(issuer: keycloakIssuer, audience: "billing")
+    expectThrows(JoseError.InvalidClaim(name: "aud", reason: "names none of the audiences accepted")) { _ = try principal(token, other, .keycloak()) }
+    // Signed by a key the resource server does not have.
+    other = validator(issuer: keycloakIssuer, audience: "orders")
+    other.keys = JsonWebKeySet([])
+    _ = expectThrows(JoseError.self) { _ = try principal(token, other, .keycloak()) }
+    // Expired, by the test clock: its 'exp' and a minute of skew past.
+    let late = clock()
+    await late.advance(by: .seconds(301))
+    expectThrows(JoseError.Expired) {
+        _ = try check.validate(token, clock: late)
+    }
+}

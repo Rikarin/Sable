@@ -282,3 +282,70 @@ async fn theCurrentPrincipalFlowsThroughADataflowPipeline() {
     anonymous.complete()
     expect(try! await anonymous.receive() == false)
 }
+
+@test
+async fn eachPipelineAuthorizesAsTheCallerThatMadeIt() {
+    // Two callers each make a pipeline, at once: lines split into orders,
+    // each checked as the caller, put in batches, and given to a log and a
+    // counter. Every block, however parallel, works as the principal of
+    // the code that made it.
+    let authorizer = Authorizer()
+    let mayWrite = Policy.authenticated.requireRole("writer")
+    let logs = await withTaskGroup(of: String[>..].self) { group in
+        for (name, role) in [("ada", "writer"), ("bob", "reader")] {
+            group.spawn {
+                let log = Mutex<String[>..]>([])
+                let strangers = Mutex<Int>(0)
+                let (split, sink, count) = Principal.authenticated(name, roles: [role]).with {
+                    let split = TransformManyBlock<String, String>(parallelism: 2) { line in line.split(separator: ' ') }
+                    let check = TransformBlock<String, String>(parallelism: 2) { order in
+                        let allowed = authorizer.evaluate(mayWrite).allowed
+                        return "\(order) \(allowed ? "written" : "refused") by \(Principal.current.name ?? "-")"
+                    }
+
+                    let batch = BatchBlock<String>(size: 2)
+                    let fanOut = BroadcastBlock<String[>..]>()
+                    let sink = ActionBlock<String[>..]> { lines in
+                        log.withLock { $0.append(contentsOf: lines) }
+                    }
+
+                    let count = ActionBlock<String[>..]> { _ in
+                        if Principal.current.name != name {
+                            strangers.withLock { $0 += 1 }
+                        }
+                    }
+
+                    split.link(to: check, propagateCompletion: true)
+                    check.link(to: batch, propagateCompletion: true)
+                    batch.link(to: fanOut, propagateCompletion: true)
+                    fanOut.link(to: sink, propagateCompletion: true)
+                    fanOut.link(to: count, propagateCompletion: true)
+                    return (split, sink, count)
+                }
+
+                for line in ["o1 o2", "o3"] {
+                    _ = await split.send(line)
+                }
+
+                split.complete()
+                try! await sink.completion()
+                try! await count.completion()
+                var lines = log.withLock { $0 }
+                lines.append("\(name): \(strangers.withLock { $0 }) strangers")
+                return lines
+            }
+        }
+
+        var all: String[>..] = []
+        for await lines in group {
+            all.append(contentsOf: lines)
+        }
+
+        return all
+    }
+
+    assertEqual(logs.sorted(), [
+        "ada: 0 strangers", "bob: 0 strangers",
+        "o1 refused by bob", "o1 written by ada", "o2 refused by bob", "o2 written by ada",
+        "o3 refused by bob", "o3 written by ada"])
+}

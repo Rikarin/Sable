@@ -180,8 +180,29 @@ extension SilGen {
                 let generic = unspecialised[name]
                 if isAbstract {
                     abstractStub(symbol, name, next.type)
-                } else if let local = localGenerics[symbol] {
-                    lowerLocalFunction(symbol, local.body, name, next.type, local.source, next.substitution, localGenericClosures[name])
+                } else if let scope = localGenericScopes[name], let local = scope[symbol] {
+                    // The local generic functions are those of the instance
+                    // around it that asked for this one; its calls'
+                    // instances are asked for by this one, which is how one
+                    // of an endless series is seen, and served by it
+                    // compiled once (#831).
+                    enterLocalGenerics(scope)
+                    loweringInstance = name
+                    if let compiledOnce = generic {
+                        let opaqueCount = enterOpaque(compiledOnce.shape)
+                        let context = enterAssociatedContext(symbol)
+                        lowerLocalFunction(symbol, local.body, name, next.type, local.source, next.substitution, local.closure)
+                        if let made = silModule.find(name) {
+                            associatedRecipes(made, symbol, compiledOnce.shape)
+                        }
+
+                        leaveAssociatedContext(context)
+                        leaveOpaque(opaqueCount)
+                    } else {
+                        lowerLocalFunction(symbol, local.body, name, next.type, local.source, next.substitution, local.closure)
+                    }
+
+                    loweringInstance = none
                 } else if let declared = declarationsBySymbol[symbol] {
                     loweringInstance = name
 
@@ -758,14 +779,9 @@ extension SilGen {
             all.append(contentsOf: owner.typeParameters)
         }
 
-        all.append(contentsOf: symbol.typeParameters)
-        all.append(contentsOf: SilGen.opaqueParametersOf(symbol))
+        all.append(contentsOf: symbol.ownTypeParameters)
         return all
     }
-
-    /// The type parameter standing for each distinct 'some P' a function's
-    /// parameters have (FunctionSymbol.opaqueTypeParameters).
-    static fn opaqueParametersOf(_ symbol: FunctionSymbol) -> TypeParameterSymbol[>..] => symbol.opaqueTypeParameters
 
     /// A type with these type arguments in force, a 'some P' parameter's
     /// type among them. A 'some P' result or local is what it hides: code is
@@ -823,7 +839,7 @@ extension SilGen {
             own.append(argument(parameter))
         }
 
-        for parameter in SilGen.opaqueParametersOf(symbol) {
+        for parameter in symbol.opaqueTypeParameters {
             own.append(argument(parameter))
         }
 
@@ -914,7 +930,7 @@ extension SilGen {
         }
 
         // A generic local function that captures takes its context last.
-        if let local = localGenerics[symbol], let closure = local.closure, let context = closure.context {
+        if let context = localGenerics[symbol]?.closure?.context {
             var parameters = type.parameters
             parameters.append(context)
             var owned = type.owned
@@ -923,7 +939,10 @@ extension SilGen {
             }
 
             type = FunctionType(parameters, type.result, thrown: type.thrown, owned: owned)
-            localGenericClosures[name] = closure
+        }
+
+        if localGenerics[symbol] != none {
+            localGenericScopes[name] = localGenerics
         }
 
         instances[name] = type

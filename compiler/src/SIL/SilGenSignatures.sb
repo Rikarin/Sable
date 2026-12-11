@@ -66,7 +66,7 @@ extension SilGen {
     /// its own type parameters.
     fn signatureShape(_ symbol: FunctionSymbol) -> (shape: GenericShape?, refused: String?) {
         let all = SilGen.typeParametersOf(symbol)
-        guard !all.isEmpty, declarationsBySymbol[symbol] != none else {
+        guard !all.isEmpty, declarationsBySymbol[symbol] != none || localGenerics[symbol] != none else {
             return (shape: none, refused: none)
         }
 
@@ -83,9 +83,7 @@ extension SilGen {
         }
 
         var refusal: String? = none
-        if localGenerics[symbol] != none {
-            refusal = "a local generic function"
-        } else if symbol.isPolymorphic {
+        if symbol.isPolymorphic {
             refusal = "polymorphic recursion"
         } else if symbol.functionKind != .Ordinary && !SilGen.isOwnOperator(symbol) && !isGetter(symbol) && !isSetter(symbol) && !isSubscriptAccessor(symbol)
             && !SilGen.isValueInitializer(symbol) && !isClassInitializer(symbol) && !SilGen.isClassDeinit(symbol) {
@@ -563,14 +561,18 @@ extension SilGen {
     static fn quoted(_ node: BoundNode) -> String => node.syntax.text.trimmed().replacing("\r\n", with: " ").replacing("\n", with: " ").replacing("\r", with: " ")
 
     fn bodyAllows(_ symbol: FunctionSymbol, _ shape: GenericShape) -> Bool {
-        let declaration = declarationsBySymbol[symbol]!
         if SilGen.isAbstractMethod(symbol) {
             describes[symbol] = false
             debugDescribes[symbol] = false
             return true
         }
 
-        guard let body = bodyOf(symbol, declaration.syntax, declaration.model) else {
+        var found: BoundBlock? = localGenerics[symbol]?.body
+        if found == none, let declaration = declarationsBySymbol[symbol] {
+            found = bodyOf(symbol, declaration.syntax, declaration.model)
+        }
+
+        guard let body = found else {
             return false
         }
 
@@ -652,9 +654,10 @@ extension SilGen {
             return (name: name, type: existing)
         }
 
+        let substitution = compiledOnceSubstitution(symbol)
         let mark = enterOpaque(shape)
         let context = enterAssociatedContext(symbol)
-        let made = signatureOf(symbol, at, SilGen.opaqueParametersAsThemselves(symbol))
+        let made = signatureOf(symbol, at, substitution)
         leaveAssociatedContext(context)
         leaveOpaque(mark)
         guard let signature = made else {
@@ -703,12 +706,26 @@ extension SilGen {
 
         var parameters = signature.parameters
         parameters.append(contentsOf: hidden)
+
+        // A generic local function that captures takes its context last,
+        // after the hidden parameters, as its instances do.
+        if let localContext = localGenerics[symbol]?.closure?.context {
+            parameters.append(localContext)
+            if !owned.isEmpty {
+                owned.append(false)
+            }
+        }
+
+        if localGenerics[symbol] != none {
+            localGenericScopes[name] = localGenerics
+        }
+
         let type = FunctionType(parameters, result, thrown: thrown, owned: owned, isAsync: signature.isAsync)
         instances[name] = type
-        instanceOrigins[name] = (symbol: symbol, substitution: SilGen.opaqueParametersAsThemselves(symbol), requester: loweringInstance)
+        instanceOrigins[name] = (symbol: symbol, substitution: substitution, requester: loweringInstance)
         unspecialised[name] = (symbol: symbol, shape: shape)
 
-        pending.enqueue((symbol: symbol, name: name, type: type, substitution: SilGen.opaqueParametersAsThemselves(symbol)))
+        pending.enqueue((symbol: symbol, name: name, type: type, substitution: substitution))
         if isClassInitializer(symbol), let madeClass = SilGen.owner(symbol), !madeClass.typeParameters.isEmpty {
             genericDeinitThunk(madeClass.originalDefinition, at)
         }

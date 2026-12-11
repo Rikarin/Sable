@@ -593,7 +593,9 @@ its `$generic` instance, given the metadata of the type it built, made at
 run time, as a call that opens a `Type` does (#650). So `type(of:)` there
 says `[[[Int]]]`, and a parameter that holds the type parameter (`T[]`), or
 a generic type's method that calls itself on `Nest<Nest<T>>`, is served
-too. S7003 is left for a function that cannot be compiled once at all (the
+too, as is a local function (its `<T>` or its `some P` parameters), whose
+code compiled once has the types around it as the instance of the function
+around it that declared it has them (#831). S7003 is left for a function that cannot be compiled once at all (the
 list below).
 
 A slice of them (`T[:]`) is a view of such a buffer, laid out as any

@@ -1,0 +1,246 @@
+module PostQuantumKeyFormatTests
+
+// ML-KEM's, ML-DSA's and SLH-DSA's keys in PKCS #8 and SubjectPublicKeyInfo
+// (Sable.Crypto; RFC 9935, RFC 9881 and RFC 9909): keys of the seeds
+// 00 01 02 …, written as OpenSSL 3.5.5 writes them (its forms by their
+// SHA-256 hashes), read in each form, and what is refused.
+
+import CryptoSupport
+import Sable.Crypto
+import Sable.Serialize.Asn1
+import Sable.Testing
+import Sable.Text
+
+fn sha256(_ bytes: U8[:]) -> String {
+    return Hex.encode(Sha256.hash(bytes).bytes)
+}
+
+/// What the body writes, in DER.
+fn der(_ body: (AsnWriter) throws(AsnError) -> Void) -> U8[>..] {
+    let writer = AsnWriter(rules: .Der)
+    try! body(writer)
+    return try! writer.bytes()
+}
+
+/// The bytes 0, 1, 2 … of the count.
+fn counting(_ count: Int) -> U8[>..] {
+    return (0..<count).map { U8($0) }
+}
+
+/// A PrivateKeyInfo of the algorithm whose identifier is
+/// 2.16.840.1.101.3.4.<arc>.<last>, of the private key's content given.
+fn info(_ arc: U8, _ last: U8, _ content: U8[:]) -> U8[>..] {
+    return der { writer in
+        try writer.beginSequence()
+        try writer.writeInt(0)
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, U128(arc), U128(last)]))
+        try writer.endSequence()
+        try writer.writeOctetString(content)
+        try writer.endSequence()
+    }
+}
+
+/// ML-KEM's or ML-DSA's private key of both its forms, as OpenSSL writes
+/// it by default.
+fn both(_ seed: U8[:], _ expanded: U8[:]) -> U8[>..] {
+    return der { writer in
+        try writer.beginSequence()
+        try writer.writeOctetString(seed)
+        try writer.writeOctetString(expanded)
+        try writer.endSequence()
+    }
+}
+
+/// What OpenSSL wrote of the key of the seed 00 01 …: the SHA-256 of its
+/// SubjectPublicKeyInfo, of its PrivateKeyInfo expanded, and of the one of
+/// both forms.
+struct Written: Sendable {
+    let name: String
+    let spki: String
+    let expanded: String
+    let both: String
+}
+
+let mlDsaWritten: Written[>..] = [
+    Written(name: "ML-DSA-44", spki: "837832708c5236d951581f1fddf2b79991b3424a0486d16da1ddad0fd69701be", expanded: "35cb529103b3a9ed502fecb438a671ff11bb05fb4afa99301d06240883a74106", both: "e355e29f28e537fcf3aff28354016415146d7f801a57136c241bb6e9addfaa30"),
+    Written(name: "ML-DSA-65", spki: "b8b62131bfbe84433efb2273d7f5b87f7a22854a2cfd366fc2aead86d837c52d", expanded: "fae10810e47ed4b41851065b40bb60547e816ebf31b0738b4ed4af57337706ec", both: "5259463f8ec68e21b8c179a7e49dba184fd24280080bd5bb78af94d7a2a0ac81"),
+    Written(name: "ML-DSA-87", spki: "07e57c4f14dbad1267f621ec3777b4e2e6c4fbc4c22fbb87510ff8e0b3c6a642", expanded: "8e2e40f141d1d6788d074de4124a744ee3106697ae6c01faccf855510079ecb3", both: "c71913419ea426e99da06330e3b06b2ab47448f1aff520479358e3cb71f5c1d6"),
+]
+
+let mlKemWritten: Written[>..] = [
+    Written(name: "ML-KEM-512", spki: "0e3c8b89b54202d2545f7aba2e2aaa3cffa7b6191919ad738fab35b4f313cf71", expanded: "38be7feecbbe6e6e466a0d7b5bb53e09040c3678e22fb2c0772c701c2372c858", both: "8426d7497a2ff1a4854b7d1ece4e8f976c721f314c3f653189f8e4b2a2bc5b0d"),
+    Written(name: "ML-KEM-768", spki: "c23e23dd3d485a9256cda09358a4a286e00b373db10761eadf99f710649ca31c", expanded: "994f7473b34fad03c2b36a500af9002dad15afa50473cef5ea217325c7156f9e", both: "95738d2a0b7252a16b1474b9fb4e0c8ddaa6fe70db7903ade4a385909ee0d165"),
+    Written(name: "ML-KEM-1024", spki: "d2b7480ae006a14b37c1e8a8e45ea39022e32a9b1a7b90d594c84d869c6ac420", expanded: "9cded660a340a6e7fdb93a4984e1e67764ade8e59be4db48b6921aeee5e6c795", both: "91004b1817d798dd3972439b8332a3a1b862f89c4e98b4ca2accd4f21afb9abb"),
+]
+
+fn checkMlDsa<P: MlDsaParameters>(_ type: P.Type, _ last: U8, _ written: Written) {
+    let seed = counting(32)
+    let key = try! MlDsaPrivateKey<P>(seed: seed)
+    // The seed's form, [0] IMPLICIT OCTET STRING, as OpenSSL writes it too.
+    var seedForm: U8[>..] = [0x80, 32]
+    seedForm.append(contentsOf: seed)
+    expect(key.pkcs8() == info(3, last, seedForm), written.name)
+    expect(sha256(key.publicKey.spki) == written.spki, written.name)
+    let expanded = try! MlDsaPrivateKey<P>(expanded: key.expanded())
+    expect(sha256(expanded.pkcs8()) == written.expanded, written.name)
+    let bothForms = info(3, last, both(seed, key.expanded()))
+    expect(sha256(bothForms) == written.both, written.name)
+    for form in [key.pkcs8(), expanded.pkcs8(), bothForms] {
+        let read = try! MlDsaPrivateKey<P>.parse(pkcs8: form)
+        expect(read == key && read.publicKey == key.publicKey, written.name)
+    }
+
+    expect(try! MlDsaPublicKey<P>.parse(spki: key.publicKey.spki) == key.publicKey)
+    expect(try! MlDsaPrivateKey<P>.parse(pem: key.pem()).seed() == seed)
+    expect(try! MlDsaPublicKey<P>.parse(pem: key.publicKey.pem) == key.publicKey)
+}
+
+fn checkMlKem<P: MlKemParameters>(_ type: P.Type, _ last: U8, _ written: Written) {
+    let seed = counting(64)
+    let key = try! MlKemPrivateKey<P>(seed: seed)
+    var seedForm: U8[>..] = [0x80, 64]
+    seedForm.append(contentsOf: seed)
+    expect(key.pkcs8() == info(4, last, seedForm), written.name)
+    expect(sha256(key.publicKey.spki) == written.spki, written.name)
+    let expanded = try! MlKemPrivateKey<P>(expanded: key.expanded())
+    expect(sha256(expanded.pkcs8()) == written.expanded, written.name)
+    let bothForms = info(4, last, both(seed, key.expanded()))
+    expect(sha256(bothForms) == written.both, written.name)
+    for form in [key.pkcs8(), expanded.pkcs8(), bothForms] {
+        let read = try! MlKemPrivateKey<P>.parse(pkcs8: form)
+        expect(read == key && read.publicKey == key.publicKey, written.name)
+    }
+
+    expect(try! MlKemPublicKey<P>.parse(spki: key.publicKey.spki) == key.publicKey)
+    expect(try! MlKemPrivateKey<P>.parse(pem: key.pem()).seed() == seed)
+    expect(try! MlKemPublicKey<P>.parse(pem: key.publicKey.pem) == key.publicKey)
+}
+
+@test(arguments: [0, 1, 2])
+fn mlDsaKeysAreWrittenAndReadAsOpensslDoes(_ index: Int) {
+    let written = mlDsaWritten[index]
+    match index {
+        case 0  => checkMlDsa(MlDsa44.self, 17, written)
+        case 1  => checkMlDsa(MlDsa65.self, 18, written)
+        default => checkMlDsa(MlDsa87.self, 19, written)
+    }
+}
+
+@test(arguments: [0, 1, 2])
+fn mlKemKeysAreWrittenAndReadAsOpensslDoes(_ index: Int) {
+    let written = mlKemWritten[index]
+    match index {
+        case 0  => checkMlKem(MlKem512.self, 1, written)
+        case 1  => checkMlKem(MlKem768.self, 2, written)
+        default => checkMlKem(MlKem1024.self, 3, written)
+    }
+}
+
+/// SLH-DSA's keys of the seeds 00 … 2f (`openssl genpkey -pkeyopt
+/// hexseed:…`): their PrivateKeyInfo and SubjectPublicKeyInfo by their
+/// SHA-256.
+@test
+fn slhDsaKeysAreWrittenAndReadAsOpensslDoes() {
+    let seeds = counting(48)
+    let sha2 = try! SlhDsaPrivateKey<SlhDsaSha2_128f>(secretSeed: seeds[..<16], prfSeed: seeds[16..<32], publicSeed: seeds[32...])
+    expect(sha256(sha2.pkcs8()) == "9dae8a3e12aa745cc8e831e3e8d2131a2e3efe17ca55d5452685b95b28e47782")
+    expect(sha256(sha2.publicKey.spki) == "137c57cadd50e09267705d5ff95abfb54c5cb51384132d633ca4aa16c1976eeb")
+    let shake = try! SlhDsaPrivateKey<SlhDsaShake128s>(secretSeed: seeds[..<16], prfSeed: seeds[16..<32], publicSeed: seeds[32...])
+    expect(sha256(shake.pkcs8()) == "742028e76c86ed7628785262457f73b93a24c13a063ad44b1be358bcae72449e")
+    expect(sha256(shake.publicKey.spki) == "3c73429f1efd3930710a53f7e9a89cef8882acd37c1dea86d817394cedfe753d")
+    expect(try! SlhDsaPrivateKey<SlhDsaSha2_128f>.parse(pkcs8: sha2.pkcs8()) == sha2)
+    expect(try! SlhDsaPublicKey<SlhDsaShake128s>.parse(spki: shake.publicKey.spki) == shake.publicKey)
+    expect(try! SlhDsaPrivateKey<SlhDsaShake128s>.parse(pem: shake.pem()) == shake)
+    expect(try! SlhDsaPublicKey<SlhDsaSha2_128f>.parse(pem: sha2.publicKey.pem) == sha2.publicKey)
+}
+
+/// Every parameter set's identifier is its own: no key is read as another
+/// set's.
+@test
+fn aKeyOfAnotherSetIsRefused() {
+    let dsa = MlDsaPrivateKey<MlDsa44>.generate()
+    expect((try? MlDsaPrivateKey<MlDsa65>.parse(pkcs8: dsa.pkcs8())) == none)
+    expect((try? MlDsaPublicKey<MlDsa87>.parse(spki: dsa.publicKey.spki)) == none)
+    expect((try? MlKemPublicKey<MlKem512>.parse(spki: dsa.publicKey.spki)) == none)
+    let kem = MlKemPrivateKey<MlKem1024>.generate()
+    expect((try? MlKemPrivateKey<MlKem768>.parse(pkcs8: kem.pkcs8())) == none)
+    expect((try? MlDsaPrivateKey<MlDsa44>.parse(pkcs8: kem.pkcs8())) == none)
+    let slh = SlhDsaPrivateKey<SlhDsaSha2_128f>.generate()
+    expect((try? SlhDsaPrivateKey<SlhDsaShake128f>.parse(pkcs8: slh.pkcs8())) == none)
+    expect((try? SlhDsaPublicKey<SlhDsaSha2_128s>.parse(spki: slh.publicKey.spki)) == none)
+    expect((try? MlDsaPrivateKey<MlDsa44>.parse(pem: kem.publicKey.pem)) == none)
+}
+
+/// A private key of both forms whose expanded key is not its seed's.
+@test
+fn bothFormsThatDifferAreRefused() {
+    let key = MlDsaPrivateKey<MlDsa44>.generate()
+    let other = MlDsaPrivateKey<MlDsa44>.generate()
+    let error = expectThrows(CryptoError.self) { _ = try MlDsaPrivateKey<MlDsa44>.parse(pkcs8: info(3, 17, both(key.seed()!, other.expanded()))) }
+    expect(error?.description().contains("differ") == true, "\(error:?)")
+    let kem = MlKemPrivateKey<MlKem512>.generate()
+    let otherKem = MlKemPrivateKey<MlKem512>.generate()
+    expect((try? MlKemPrivateKey<MlKem512>.parse(pkcs8: info(4, 1, both(kem.seed()!, otherKem.expanded())))) == none)
+}
+
+/// What is no key of the forms: parameters, a seed of another length, more
+/// after the key, another version, a public key not the key's own.
+@test
+fn malformedKeysAreRefused() {
+    let key = MlDsaPrivateKey<MlDsa44>.generate()
+    let withParameters = der { writer in
+        try writer.beginSequence()
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 3, 17]))
+        try writer.writeNull()
+        try writer.endSequence()
+        try writer.writeBitString(AsnBitString(bytes: key.publicKey.bytes))
+        try writer.endSequence()
+    }
+
+    expect((try? MlDsaPublicKey<MlDsa44>.parse(spki: withParameters)) == none)
+    var shortSeed: U8[>..] = [0x80, 31]
+    shortSeed.append(contentsOf: key.seed()![..<31])
+    expect((try? MlDsaPrivateKey<MlDsa44>.parse(pkcs8: info(3, 17, shortSeed))) == none)
+    var trailing: U8[>..] = [0x80, 32]
+    trailing.append(contentsOf: key.seed()!)
+    trailing.append(contentsOf: [5, 0])
+    expect((try? MlDsaPrivateKey<MlDsa44>.parse(pkcs8: info(3, 17, trailing))) == none)
+    var versioned = key.pkcs8()
+    versioned[6] = 2
+    expect((try? MlDsaPrivateKey<MlDsa44>.parse(pkcs8: versioned)) == none)
+    expect((try? MlKemPublicKey<MlKem512>.parse(spki: [0x30, 0])) == none)
+    expect((try? SlhDsaPrivateKey<SlhDsaSha2_128f>.parse(pkcs8: info(3, 21, [1, 2, 3]))) == none)
+}
+
+/// A OneAsymmetricKey (version 1) may state the public key, which must be
+/// the private key's own.
+@test
+fn aStatedPublicKeyMustBeTheKeys() {
+    let key = MlKemPrivateKey<MlKem512>.generate()
+    let other = MlKemPrivateKey<MlKem512>.generate()
+    let dsa = MlDsaPrivateKey<MlDsa44>.generate()
+    let slh = SlhDsaPrivateKey<SlhDsaSha2_128f>.generate()
+    let stated = { (last: U8, arc: U8, content: U8[>..], publicKey: U8[>..]) -> U8[>..] in
+        der { writer in
+            try writer.beginSequence()
+            try writer.writeInt(1)
+            try writer.beginSequence()
+            try writer.writeObjectIdentifier(ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, U128(arc), U128(last)]))
+            try writer.endSequence()
+            try writer.writeOctetString(content)
+            try writer.writeBitString(AsnBitString(bytes: publicKey), tag: .context(1))
+            try writer.endSequence()
+        }
+    }
+
+    var seedForm: U8[>..] = [0x80, 64]
+    seedForm.append(contentsOf: key.seed()!)
+    expect(try! MlKemPrivateKey<MlKem512>.parse(pkcs8: stated(1, 4, seedForm, key.publicKey.bytes)) == key)
+    expect((try? MlKemPrivateKey<MlKem512>.parse(pkcs8: stated(1, 4, seedForm, other.publicKey.bytes))) == none)
+    var dsaSeed: U8[>..] = [0x80, 32]
+    dsaSeed.append(contentsOf: dsa.seed()!)
+    expect((try? MlDsaPrivateKey<MlDsa44>.parse(pkcs8: stated(17, 3, dsaSeed, other.publicKey.bytes))) == none)
+    expect((try? SlhDsaPrivateKey<SlhDsaSha2_128f>.parse(pkcs8: stated(21, 3, slh.bytes(), other.publicKey.bytes[..<32].toArray()))) == none)
+}

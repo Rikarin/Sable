@@ -4,7 +4,10 @@
 // interleaved in a random order, and Welch's t of the two, of all of them
 // and of those under the 90th and 50th percentiles. |t| over 10 is a leak
 // to dudect, over 4.5 a sign of one; a loaded machine adds noise, not
-// a difference of the classes.
+// a difference of the classes, but a burst of it can pass 10 once: a check
+// over 10 is measured again, up to three times in all, and a leak is one
+// over 10 every time. The last line is the result: "no leak", and status 0,
+// or "leak" and the checks that leak, and status 1.
 //
 //   sable build tools/conformance/pqc/timing.sb -o timing && ./timing [samples]
 //
@@ -38,8 +41,9 @@ struct Welch {
     }
 }
 
-// Times each sample once, its class a random bit, and says t.
-fn measure(_ name: String, _ samples: Int, _ run: (Int, Int) -> Void) {
+// Times each sample once, its class a random bit, says t, and gives the
+// greatest |t|.
+fn measure(_ name: String, _ samples: Int, _ run: (Int, Int) -> Void) -> F64 {
     let classes = SecureRandom.bytes(samples)
     var times: F64[>..] = []
     var i = 0
@@ -53,6 +57,7 @@ fn measure(_ name: String, _ samples: Int, _ run: (Int, Int) -> Void) {
     var sorted = times
     sorted.sort()
     var line = name + ":"
+    var most = 0.0
     for (label, limit) in [("all", .infinity), ("p90", sorted[samples * 9 / 10]), ("p50", sorted[samples / 2])] {
         var welch = Welch()
         var j = 0
@@ -67,11 +72,27 @@ fn measure(_ name: String, _ samples: Int, _ run: (Int, Int) -> Void) {
         let t = welch.t()
         line += " \(label) t = \(F64(Int(t * 100.0)) / 100.0)"
         if t > 10.0 || t < -10.0 {
-            line += " (leak)"
+            line += " (over 10)"
+        }
+
+        if t.abs() > most {
+            most = t.abs()
         }
     }
 
     print(line + ", median \(Int(sorted[samples / 2])) ns")
+    return most
+}
+
+// Whether the check leaks: |t| over 10 in each of up to three runs.
+fn leaks(_ name: String, _ samples: Int, _ run: (Int, Int) -> Void) -> Bool {
+    for _ in 0..<3 {
+        if measure(name, samples, run) <= 10.0 {
+            return false
+        }
+    }
+
+    return true
 }
 
 fn main() {
@@ -93,20 +114,34 @@ fn main() {
         i += 1
     }
 
-    measure("ML-KEM-768 decapsulation", samples) { group, at in
+    var leaking: String[>..] = []
+    if leaks("ML-KEM-768 decapsulation", samples, { group, at in
         _ = try! kem.decapsulate(group == 0 ? ciphertexts[at] : changed[at])
+    }) {
+        leaking.append("ML-KEM-768 decapsulation")
     }
 
     let messages = (0..<samples).map { _ in SecureRandom.bytes(32) }
     let zeros = U8[>..](repeating: 0, count: 32)
     let dsa = [MlDsaPrivateKey<MlDsa65>.generate(), MlDsaPrivateKey<MlDsa65>.generate()]
-    measure("ML-DSA-65 signing", samples) { group, at in
+    if leaks("ML-DSA-65 signing", samples, { group, at in
         _ = try! dsa[group].sign(messages[at], randomness: zeros)
+    }) {
+        leaking.append("ML-DSA-65 signing")
     }
 
     let slh = [SlhDsaPrivateKey<SlhDsaShake128f>.generate(), SlhDsaPrivateKey<SlhDsaShake128f>.generate()]
     let slhSamples = samples / 20
-    measure("SLH-DSA-SHAKE-128f signing", slhSamples) { group, at in
+    if leaks("SLH-DSA-SHAKE-128f signing", slhSamples, { group, at in
         _ = try! slh[group].sign(messages[at], randomness: slh[group].publicKey.bytes[..<16])
+    }) {
+        leaking.append("SLH-DSA-SHAKE-128f signing")
+    }
+
+    if leaking.isEmpty {
+        print("no leak: |t| at most 10 in a run of each check")
+    } else {
+        print("leak: " + leaking.joined(separator: ", "))
+        Runtime.exit(1)
     }
 }

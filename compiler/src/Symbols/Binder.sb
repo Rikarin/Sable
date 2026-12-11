@@ -1062,13 +1062,6 @@ public final class Binder {
             }
         }
 
-        // 'let f = someFunction' names the function rather than calling it.
-        if let group = initializer as? BoundFunctionGroup, let initSyntax = declarator.initializer {
-            let named = materialize(group, none)
-            bound[initSyntax.value.node] = named
-            initializer = named
-        }
-
         var type: TypeSymbol = ErrorTypeSymbol.instance
         if let declared = declaredType {
             type = declared
@@ -1224,7 +1217,7 @@ public final class Binder {
         // A closure whose result is not written: the first value returned
         // says what it is.
         if inferringReturn {
-            let inferred = asValue(bindExpression(returned))
+            let inferred = bindExpression(returned)
             returnType = inferred.type
             inferringReturn = false
             let result = BoundReturn(node, inferred)
@@ -1360,8 +1353,34 @@ public final class Binder {
             result = BoundError(expression.node)
         }
 
+        // A function named as a value is a group until something says which
+        // function and what type. A call says it by its arguments, and the
+        // parameter an argument is for by its type; anywhere else it is a
+        // value where it is written, of the type the place wants, if it
+        // wants one ('fallback + 1', '[inc, dec]', 'over as (Int) -> Int').
+        // An operator, a member or a test of it then finds a function value
+        // and says what is wrong with one there (#814).
+        if let group = result as? BoundFunctionGroup, !Binder.choosesLater(expression) {
+            result = materialize(group, expectedType)
+        }
+
         bound[expression.node] = result
         return result
+    }
+
+    /// Whether a function named here is chosen by what it is part of rather
+    /// than where it is written: the callee of a call, an argument (by its
+    /// parameter), what parentheses or labels, 'f(_:with:)', enclose.
+    static fn choosesLater(_ expression: ExpressionSyntax) -> Bool {
+        guard let parent = Compilation.syntaxParent(expression.node) else {
+            return false
+        }
+
+        if ArgumentSyntax.cast(parent) != none || ParenthesizedExpressionSyntax.cast(parent) != none || LabeledReferenceExpressionSyntax.cast(parent) != none {
+            return true
+        }
+
+        return Binder.isCallee(expression)
     }
 
     fn bindExpressionCore(_ expression: ExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
@@ -1602,25 +1621,13 @@ public final class Binder {
         var formats: BoundFormatSpec?[>..] = []
         for content in syntax.contents {
             if let hole = InterpolationSyntax.cast(content.node) {
-                let part = asValue(bindExpression(hole.expression))
+                let part = bindExpression(hole.expression)
                 parts.append(part)
                 formats.append(hole.formatToken == none ? none : bindFormatSpec(hole, part))
             }
         }
 
         return BoundInterpolatedString(syntax.node, core.string, parts, formats)
-    }
-
-    /// An expression used where nothing says what type it should be: a
-    /// named function is materialised as a value.
-    fn asValue(_ expression: BoundExpression) -> BoundExpression {
-        guard let group = expression as? BoundFunctionGroup else {
-            return expression
-        }
-
-        let value = materialize(group, none)
-        record(group.syntax, value)
-        return value
     }
 
     // -----------------------------------------------------------------------
@@ -1761,7 +1768,8 @@ public final class Binder {
 
         guard let kind = conversion else {
             if !expression.hasError && !target.isError {
-                error(.ERR_TypeMismatch, syntax.span, Binder.describeMismatch(target, expression.type))
+                let hint = Binder.expand(target) is FunctionTypeSymbol ? "" : Binder.namedFunctionHint([expression])
+                error(.ERR_TypeMismatch, syntax.span, Binder.describeMismatch(target, expression.type) + hint)
             }
 
             return BoundError(syntax, [expression])

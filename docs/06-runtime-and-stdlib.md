@@ -1331,9 +1331,10 @@ Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
                     DriveKind), Directory (create, list, lazy entries,
                     walk with attributes to skip, glob, copy, remove,
                     recursively too),
-                    Glob, Temp (files and directories removed as they are
+                    Glob, FileMatcher (include and exclude globs; .NET's
+                    FileSystemGlobbing), Temp (files and directories removed as they are
                     let go), FileSystem (DiskFileSystem, InMemoryFileSystem
-                    for tests), FileWatcher (below; renames, filters),
+                    for tests, CompositeFileSystem of layers), FileWatcher (below; renames, filters),
                     PathLike (a String or a
                     FilePath), FilePath (platform bytes, POSIX and Windows rules:
                     drives, UNC, verbatim; components, lexical

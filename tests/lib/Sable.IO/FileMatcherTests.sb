@@ -1,0 +1,121 @@
+module FileMatcherTests
+
+// FileMatcher (include and exclude globs) and CompositeFileSystem, over
+// file systems in memory and the disk.
+
+import Sable.IO
+import Sable.Testing
+
+import IoSupport
+
+@test(arguments: [
+    ("src/main.sb", true),
+    ("src/a/b/x.sb", true),
+    ("main.sb", true),
+    ("src/notes.md", false),
+    ("tests/a.sb", false),
+    ("src/generated/x.sb", false),
+    ("src/x.g.sb", false),
+])
+fn aPathIsTakenByAnIncludeAndNoExclude(_ path: String, _ taken: Bool) throws {
+    let matcher = try FileMatcher(include: ["**/*.sb"], exclude: ["tests/**", "**/generated", "**/*.g.sb"])
+    expect(matcher.matches(path) == taken)
+}
+
+@test
+fn noIncludeTakesNothing() throws {
+    let matcher = try FileMatcher(include: [], exclude: ["*.tmp"])
+    expect(!matcher.matches("a.txt") && matcher.includes.isEmpty && matcher.excludes.count == 1)
+}
+
+@test
+fn globsMayBeAddedAndIgnoreCase() throws {
+    var matcher = FileMatcher()
+    try matcher.include("*.MD", caseSensitive: false)
+    try matcher.exclude("DRAFT*", caseSensitive: false)
+    expect(matcher.matches("readme.md") && !matcher.matches("draft.md"))
+    expectThrows(IoError.self) { try matcher.include("[a") }
+    expectThrows(IoError.self) { try FileMatcher(include: [], exclude: ["{a"]) }
+}
+
+@test
+fn filesAreFoundInAFileSystem() throws {
+    let files = InMemoryFileSystem([
+        "app/src/main.sb": "",
+        "app/src/a/b.sb": "",
+        "app/src/notes.md": "",
+        "app/tests/t.sb": "",
+        "app/bin/out.sb": "",
+        "app/z.sb": "",
+    ])
+    let matcher = try FileMatcher(include: ["**/*.sb"], exclude: ["tests/**", "bin"])
+    expect(try matcher.files(in: files, "app") == ["src/a/b.sb", "src/main.sb", "z.sb"])
+    let top = try FileMatcher(include: ["src/*.sb"])
+    expect(try top.files(in: files, "app") == ["src/main.sb"])
+    expectThrows(IoError.self) { try top.files(in: files, "none") }
+}
+
+@test
+fn filesAreFoundOnTheDisk(temp: TemporaryFiles) throws {
+    let root = temp.path
+    try Directory.create(root.appending("src/a"), recursive: true)
+    try File.write(root.appending("src/a/x.sb"), "")
+    try File.write(root.appending("src/y.txt"), "")
+    let matcher = try FileMatcher(include: ["src/**/*.sb"])
+    expect(try matcher.files(in: DiskFileSystem(), root) == ["src/a/x.sb"])
+}
+
+@test
+fn aCompositeReadsTheFirstLayerThatHasAPath() throws {
+    let top = InMemoryFileSystem(["www/index.html": "mine", "www/only.txt": "top"])
+    let bottom = InMemoryFileSystem(["www/index.html": "theme's", "www/site.css": "body {}", "www/img/logo.svg": "<svg/>"])
+    let files = CompositeFileSystem([top, bottom])
+    expect(files.layers.count == 2)
+    let erased: any FileSystem = files
+    expect(try erased.list("www").count == 4 && try erased.read("www/only.txt") == "top")
+    expect(try files.read("www/index.html") == "mine" && try files.read("www/site.css") == "body {}")
+    expect(try files.list("www") == ["img", "index.html", "only.txt", "site.css"])
+    expect(files.directoryExists("www/img") && files.exists("www/img/logo.svg") && !files.exists("www/none"))
+    expect(try files.metadata("www/only.txt").size == 3)
+    expectThrows(IoError.self) { try files.list("none") }
+    expectThrows(IoError.self) { try files.read("www/none") }
+    let matcher = try FileMatcher(include: ["**/*.svg", "*.css"])
+    expect(try matcher.files(in: files, "www") == ["img/logo.svg", "site.css"])
+}
+
+@test
+fn aCompositeWritesToTheFirstLayer() throws {
+    let top = InMemoryFileSystem(["www/a.txt": "a"])
+    let bottom = InMemoryFileSystem(["www/b.txt": "b", "www/c.txt": "c", "www/d.txt": "d"])
+    let files = CompositeFileSystem([top, bottom])
+    try files.write("www/new.txt", "n")
+    expect(try top.read("www/new.txt") == "n" && !bottom.exists("www/new.txt"))
+    try files.append("www/b.txt", "+")
+    expect(try top.read("www/b.txt") == "b+" && try bottom.read("www/b.txt") == "b")
+    try files.append("www/a.txt", "+")
+    expect(try top.read("www/a.txt") == "a+")
+    try files.rename(from: "www/c.txt", to: "www/c2.txt")
+    expect(try top.read("www/c2.txt") == "c" && try files.read("www/c.txt") == "c")
+    try files.copy(from: "www/d.txt", to: "www/d2.txt")
+    expect(try top.read("www/d2.txt") == "d")
+    expectThrows(saying: "something is at 'www/b.txt' already") { try files.copy(from: "www/d.txt", to: "www/b.txt", overwrite: false) }
+    try files.createDirectory("www/sub")
+    expect(top.directoryExists("www/sub"))
+    try files.removeDirectory("www/sub")
+    try files.removeFile("www/new.txt")
+    expect(!files.exists("www/new.txt"))
+    try files.rename(from: "www/a.txt", to: "www/a2.txt")
+    expect(try top.read("www/a2.txt") == "a+")
+}
+
+@test
+fn aCompositeOfOneLayerIsThatLayer() throws {
+    let only = InMemoryFileSystem()
+    let files = CompositeFileSystem([only])
+    try files.createDirectory("d", recursive: true)
+    try files.append("d/x.txt", "x")
+    try files.rename(from: "d/x.txt", to: "d/y.txt", overwrite: false)
+    expect(try only.read("d/y.txt") == "x")
+    try files.removeDirectory("d", recursive: true)
+    expect(!only.directoryExists("d"))
+}

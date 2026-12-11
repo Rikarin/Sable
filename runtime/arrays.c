@@ -992,11 +992,40 @@ void sable_array_append_raw(SableArray **slot, const SableMetadata *type, const 
     array->count += count;
 }
 
-// 'count' copies of the element at 'value' added at the end at once: the
-// array made the only reference to its buffer, grown as appending them one
-// at a time grows it. A trivial element is copied as bytes — by memset when
-// its bytes are all one, as a byte's always are, else by doubling memcpy —
-// and any other by its copy witness, once for each.
+// 'count' copies of the element at 'value' written to the storage at
+// 'start', which holds none yet. A trivial element is copied as bytes — by
+// memset when its bytes are all one, as a byte's always are, else by
+// doubling memcpy — and any other by its copy witness, once for each.
+static void fill_copies(const SableMetadata *type, char *start, const void *value, int64_t count) {
+    int64_t size = type->element_size;
+    if (type->copy_element != NULL) {
+        for (int64_t i = 0; i < count; i++) {
+            element_copy(type, start + i * size, value);
+        }
+    } else if (size > 0) {
+        const unsigned char *bytes = value;
+        bool same = true;
+        for (int64_t i = 1; i < size && same; i++) {
+            same = bytes[i] == bytes[0];
+        }
+
+        if (same) {
+            memset(start, bytes[0], (size_t)(count * size));
+        } else {
+            memcpy(start, value, (size_t)size);
+            int64_t done = 1;
+            while (done < count) {
+                int64_t run = done < count - done ? done : count - done;
+                memcpy(start + done * size, start, (size_t)(run * size));
+                done += run;
+            }
+        }
+    }
+}
+
+// 'count' copies of the element at 'value' added at the end at once
+// (fill_copies): the array made the only reference to its buffer, grown as
+// appending them one at a time grows it.
 void sable_array_append_repeating(SableArray **slot, const SableMetadata *type, const void *value, int64_t count) {
     if (count < 0) {
         trap_here("cannot append a negative number of elements");
@@ -1016,30 +1045,9 @@ void sable_array_append_repeating(SableArray **slot, const SableMetadata *type, 
     SableArray *array = with_room(slot, type, count);
 
     char *start = array->elements + array->count * size;
+    fill_copies(type, start, value, count);
     if (type->copy_element != NULL) {
-        for (int64_t i = 0; i < count; i++) {
-            element_copy(type, start + i * size, value);
-        }
-
         share_stored(array, type, start, 1);
-    } else if (size > 0) {
-        const unsigned char *bytes = value;
-        bool same = true;
-        for (int64_t i = 1; i < size && same; i++) {
-            same = bytes[i] == bytes[0];
-        }
-
-        if (same) {
-            memset(start, bytes[0], (size_t)(count * size));
-        } else {
-            memcpy(start, value, (size_t)size);
-            int64_t done = 1;
-            while (done < count) {
-                int64_t run = done < count - done ? done : count - done;
-                memcpy(start + done * size, start, (size_t)(run * size));
-                done += run;
-            }
-        }
     }
 
     array->count += count;
@@ -1479,6 +1487,42 @@ void sable_inline_truncate(char *elements, int64_t *count, const SableMetadata *
     }
 
     *count = keep;
+}
+
+// Room made at the end of a bounded inline array of 'capacity' for 'added'
+// more elements, its count, at '*count', raised: a negative number, or more
+// than there is room for, traps before anything changes. Where they go.
+static char *inline_room(char *elements, int64_t *count, int64_t capacity, const SableMetadata *type, int64_t added) {
+    if (added < 0) {
+        trap_here("cannot append a negative number of elements");
+    }
+
+    if (added > capacity - *count) {
+        trap_here("inline array is full");
+    }
+
+    char *at = elements + *count * type->element_size;
+    *count += added;
+    return at;
+}
+
+// The slice 'buffer'/'start'/'scount' appended to a bounded inline array of
+// 'capacity' whose count is at '*count', each element copied as an
+// assignment copies it; past the capacity traps. Compiled code copies
+// elements that are only their bits itself.
+void sable_inline_append_all(char *elements, int64_t *count, int64_t capacity, const SableMetadata *type, const SableArray *buffer, int64_t start,
+                             int64_t scount) {
+    char *at = inline_room(elements, count, capacity, type, scount);
+    if (scount > 0) {
+        elements_copy(type, at, buffer->elements + start * type->element_size, scount);
+    }
+}
+
+// 'added' copies of the element at 'value' appended to a bounded inline
+// array of 'capacity' whose count is at '*count' (fill_copies); a negative
+// number, or one past the capacity, traps.
+void sable_inline_append_repeating(char *elements, int64_t *count, int64_t capacity, const SableMetadata *type, const void *value, int64_t added) {
+    fill_copies(type, inline_room(elements, count, capacity, type, added), value, added);
 }
 
 // The slice 'buffer'/'start'/'scount' stored over elements [from, to) of an

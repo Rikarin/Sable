@@ -46,6 +46,26 @@ extension FunctionEmitter {
         return count
     }
 
+    /// Whether an element is its bits alone, laid out as LLVM lays out its
+    /// type: copied by copying them, with nothing to retain.
+    static fn fixedBits(_ element: SilType) -> Bool => !LlvmEmitter.held(element) && element.isTrivial
+
+    /// Room made at the end of a bounded inline array for so many more
+    /// elements, not negative, its count raised: past its bound traps, as
+    /// an append does. Where they go: the count before.
+    fn fixedRoom(_ array: String, _ type: FixedArrayType, _ added: String) -> String {
+        let count = fixedCount(array, type)
+        let room = fresh()
+        let full = fresh()
+        let grown = fresh()
+        line("\(room) = sub nsw i64 \(type.count), \(count)")
+        line("\(full) = icmp sgt i64 \(added), \(room)")
+        trapIf(full, "inline array is full")
+        line("\(grown) = add nuw nsw i64 \(count), \(added)")
+        line("store i64 \(grown), ptr \(array), align 8")
+        return count
+    }
+
     /// An element's address, its index checked against the count unless
     /// proved in range.
     fn fixedElement(_ array: String, _ type: FixedArrayType, _ index: String, _ check: Bool) -> String {
@@ -375,6 +395,69 @@ extension FunctionEmitter {
                 let grown = fresh()
                 line("\(grown) = add nuw nsw i64 \(count), 1")
                 line("store i64 \(grown), ptr \(array), align 8")
+                return true
+            }
+
+            // A slice's elements after the last, within the bound: those that
+            // are only their bits in one memcpy, here; the rest copied, each
+            // as an assignment copies it, by the runtime.
+            case "array_append_all" => {
+                let source = builtin.operands[1].type as! SliceType
+                let (buffer, start, added) = (slicePart(operands[1], source, 0), slicePart(operands[1], source, 1), slicePart(operands[1], source, 2))
+                if !FunctionEmitter.fixedBits(type.element) {
+                    siteForRuntime()
+                    line("call void @sable_inline_append_all(ptr \(fixedElements(array, type)), ptr \(array), i64 \(type.count), ptr \(elementsMetadata(type.element)), "
+                        + "ptr \(buffer), i64 \(start), i64 \(added))")
+                    return true
+                }
+
+                let count = fixedRoom(array, type, added)
+                let copy = newLabel("append")
+                let done = newLabel("appended")
+                let nonEmpty = fresh()
+                line("\(nonEmpty) = icmp ne i64 \(added), 0")
+                line("br i1 \(nonEmpty), label %\(copy), label %\(done)")
+                continueAt(copy)
+                let elementsField = fresh()
+                let first = fresh()
+                let from = fresh()
+                let to = fresh()
+                let bytes = fresh()
+                line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(buffer), i32 0, i32 3")
+                line("\(first) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
+                line("\(from) = getelementptr inbounds \(LlvmEmitter.partType(type.element)), ptr \(first), i64 \(start)")
+                line("\(to) = getelementptr inbounds \(LlvmEmitter.partType(type.element)), ptr \(fixedElements(array, type)), i64 \(count)")
+                line("\(bytes) = mul nuw nsw i64 \(added), \(LlvmEmitter.sizeOf(LlvmEmitter.partType(type.element)))")
+                line("call void @llvm.memcpy.p0.p0.i64(ptr \(to), ptr \(from), i64 \(bytes), i1 false)")
+                line("br label %\(done)")
+                continueAt(done)
+                return true
+            }
+
+            // So many copies of the value after the last, within the bound:
+            // a byte's one memset, here; any other's the runtime's.
+            case "array_append_repeating" => {
+                if LlvmEmitter.held(type.element) || LlvmEmitter.type(type.element) != "i8" {
+                    var value = operands[1]
+                    if !LlvmEmitter.held(type.element) {
+                        value = fresh()
+                        entryAllocas.append("  \(value) = alloca \(LlvmEmitter.type(type.element)), align 16\n")
+                        line("store \(LlvmEmitter.type(type.element)) \(operands[1]), ptr \(value)")
+                    }
+
+                    siteForRuntime()
+                    line("call void @sable_inline_append_repeating(ptr \(fixedElements(array, type)), ptr \(array), i64 \(type.count), ptr \(elementsMetadata(type.element)), "
+                        + "ptr \(value), i64 \(operands[2]))")
+                    return true
+                }
+
+                let negative = fresh()
+                line("\(negative) = icmp slt i64 \(operands[2]), 0")
+                trapIf(negative, "cannot append a negative number of elements")
+                let count = fixedRoom(array, type, operands[2])
+                let to = fresh()
+                line("\(to) = getelementptr inbounds i8, ptr \(fixedElements(array, type)), i64 \(count)")
+                line("call void @llvm.memset.p0.i64(ptr \(to), i8 \(operands[1]), i64 \(operands[2]), i1 false)")
                 return true
             }
 

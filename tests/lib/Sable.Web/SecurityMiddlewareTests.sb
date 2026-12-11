@@ -5,7 +5,7 @@ module SecurityMiddlewareTests
 // with '@test': run with
 //     tools/stdlib-coverage.sh Sable.Web
 
-import Sable.Crypto
+import Sable.Crypto.DataProtection
 import Sable.Net
 import Sable.Net.Http
 import Sable.Testing
@@ -225,8 +225,8 @@ fn formApp(_ antiforgery: Antiforgery) -> WebApplication {
     let app = WebApplication()
     app.use(AntiforgeryMiddleware(antiforgery))
     app.get("/form") { (context: RequestContext) in
-        let tokens = antiforgery.tokens(for: context)
-        _ = antiforgery.tokens(for: context)
+        let tokens = try antiforgery.tokens(for: context)
+        _ = try antiforgery.tokens(for: context)
         return tokens.requestToken
     }
 
@@ -239,7 +239,7 @@ fn formApp(_ antiforgery: Antiforgery) -> WebApplication {
 
 @test
 fn formPostsNeedTheirPagesToken() async throws {
-    let antiforgery = Antiforgery(key: .random(byteCount: 32))
+    let antiforgery = Antiforgery(protector: DataProtector(purpose: "test"))
     let app = formApp(antiforgery)
     let page = await send(app, .get, "/form")
     let setCookie = page.headers["Set-Cookie"]!
@@ -259,10 +259,17 @@ fn formPostsNeedTheirPagesToken() async throws {
     expect((await send(app, .post, "/strict", [HttpField("Content-Type", "application/json")], body: "{}")).status == .badRequest)
     expect((await send(app, .post, "/strict", [HttpField("Cookie", cookie), HttpField("RequestVerificationToken", token)])).status == .ok)
     expect((await send(app, .post, "/api", [form], body: "a=1")).status == .ok)
-    // The page asked again with its cookie keeps it.
+    // The page asked again with its cookie keeps it, and its new token is
+    // as good.
     let again = await send(app, .get, "/form", [HttpField("Cookie", cookie)])
-    expect(again.headers["Set-Cookie"] == none && try await again.body.text() == token)
-    // Another key's token is not this one's.
+    let newToken = try await again.body.text()
+    expect(again.headers["Set-Cookie"] == none && newToken != token)
+    expect((await send(app, .post, "/strict", [HttpField("Cookie", cookie), HttpField("RequestVerificationToken", newToken)])).status == .ok)
+    // A token of another cookie's is not this one's.
+    let otherPage = await send(app, .get, "/form")
+    let otherCookie = otherPage.headers["Set-Cookie"]!.split(';')[0].toString()
+    expect((await send(app, .post, "/strict", [HttpField("Cookie", otherCookie), HttpField("RequestVerificationToken", token)])).status == .badRequest)
+    // Another key ring's token is not this one's.
     let other = formApp(Antiforgery())
     expect((await send(other, .post, "/strict", [HttpField("Cookie", cookie), HttpField("RequestVerificationToken", token)])).status == .badRequest)
 }
@@ -271,7 +278,7 @@ fn formPostsNeedTheirPagesToken() async throws {
 fn antiforgeryCookiesAreSecureOverHttps() async throws {
     let antiforgery = Antiforgery()
     let context = RequestContext(HttpServerRequest(.get, "/").replacing(scheme: "https"))
-    let tokens = antiforgery.tokens(for: context)
+    let tokens = try antiforgery.tokens(for: context)
     expect(context.responseHeaders["Set-Cookie"]!.contains("; Secure") && tokens.formFieldName == "__RequestVerificationToken")
     expect(tokens.headerName == "RequestVerificationToken" && antiforgery.cookie.name == ".Sable.Antiforgery")
     let broken = RequestContext(HttpServerRequest(.post, "/", headers: HttpHeaders([

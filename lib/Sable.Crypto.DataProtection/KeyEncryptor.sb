@@ -1,0 +1,156 @@
+module Sable.Crypto.DataProtection
+
+import Sable.Crypto
+import Sable.IO
+
+/// What encrypts a ring's keys before they are stored, and decrypts them as
+/// they are read: ASP.NET Core's `IXmlEncryptor` and `IXmlDecryptor` in one.
+/// `SecretKeyEncryptor` encrypts under a key, `PasswordKeyEncryptor` under a
+/// password; a key kept by another service — the system's store, a vault —
+/// is a type of the program's.
+///
+/// A stored key says the `name` of what encrypted it, and the ring opens it
+/// with the encryptor of that name it is given
+/// (`KeyRingOptions.keyEncryptor`, then `keyDecryptors`), trying each of
+/// the name in turn. The associated data is the key's id: an encrypted
+/// secret moved into another key's document does not decrypt.
+///
+/// ```sable
+/// let encryptor = SecretKeyEncryptor(key: SymmetricKey.random(byteCount: 32))
+/// let secret = SymmetricKey.random(byteCount: 32)
+/// let encrypted = try! encryptor.encrypt(secret, associatedData: [1])
+/// assert(try! encryptor.decrypt(encrypted, associatedData: [1]) == secret)
+/// assert((try? encryptor.decrypt(encrypted, associatedData: [2])) == none)
+/// ```
+public protocol KeyEncryptor: Sendable {
+    /// What the documents it encrypts say they are encrypted with: one name
+    /// for one way of encrypting, whatever its key.
+    var name: String { get }
+
+    /// The key's secret encrypted, bound to the associated data.
+    fn encrypt(_ secret: SymmetricKey, associatedData: U8[:]) throws(CryptoError) -> U8[>..]
+
+    /// The secret of what `encrypt` made with the associated data, or
+    /// `.AuthenticationFailed` when it is not this encryptor's or was
+    /// changed.
+    fn decrypt(_ encrypted: U8[:], associatedData: U8[:]) throws(CryptoError) -> SymmetricKey
+}
+
+/// Keys encrypted at rest by AES-GCM under a key of 16, 24 or 32 bytes
+/// that is kept elsewhere than the key ring: in the program's
+/// configuration, a secret store, a file of its own.
+///
+/// ```sable
+/// let files = InMemoryFileSystem()
+/// var options = KeyRingOptions()
+/// options.keyEncryptor = SecretKeyEncryptor(key: SymmetricKey.random(byteCount: 32))
+/// let ring = KeyRing(repository: DirectoryKeyRepository("keys", files: files), options: options)
+/// let key = try! ring.defaultKey()
+/// assert(try! files.read("keys/key-\(key.id).json").contains("\"encryptor\""))
+/// ```
+public struct SecretKeyEncryptor: KeyEncryptor {
+    let key: SymmetricKey
+
+    /// The encryptor of the key, of 16, 24 or 32 bytes.
+    public init(key: SymmetricKey) {
+        precondition(key.byteCount == 16 || key.byteCount == 24 || key.byteCount == 32, "an AES key has 16, 24 or 32 bytes, not \(key.byteCount)")
+        self.key = key
+    }
+
+    public var name: String => "aes-gcm"
+
+    /// The nonce, the ciphertext and the tag.
+    public fn encrypt(_ secret: SymmetricKey, associatedData: U8[:]) throws(CryptoError) -> U8[>..] {
+        return try sealSecret(secret, under: key, associatedData: associatedData, header: [])
+    }
+
+    public fn decrypt(_ encrypted: U8[:], associatedData: U8[:]) throws(CryptoError) -> SymmetricKey {
+        return try openSecret(encrypted, under: key, associatedData: associatedData)
+    }
+}
+
+/// Keys encrypted at rest by AES-GCM under a key derived from a password by
+/// Argon2id, with a salt of each key's own: for a ring whose processes are
+/// given a password, and no key. The parameters are stored with each key,
+/// so that a ring of other parameters still reads it.
+///
+/// ```sable
+/// let encryptor = PasswordKeyEncryptor(password: "correct horse", argon2: try! Argon2id(memoryKiB: 64, iterations: 1, parallelism: 1))
+/// let secret = SymmetricKey.random(byteCount: 32)
+/// let encrypted = try! encryptor.encrypt(secret, associatedData: [])
+/// assert(try! encryptor.decrypt(encrypted, associatedData: []) == secret)
+/// let wrong = PasswordKeyEncryptor(password: "battery staple", argon2: try! Argon2id(memoryKiB: 64, iterations: 1, parallelism: 1))
+/// assert((try? wrong.decrypt(encrypted, associatedData: [])) == none)
+/// ```
+public struct PasswordKeyEncryptor: KeyEncryptor {
+    let password: SymmetricKey
+    let argon2: Argon2id
+
+    /// The encryptor of the password, its key derived by the Argon2id
+    /// given: by default RFC 9106's second choice, 64 MiB and three passes.
+    /// A stored key's parameters are read back up to 1 GiB of memory.
+    public init(password: String, argon2: Argon2id = PasswordKeyEncryptor.defaultArgon2) {
+        var bytes = password.utf8Bytes()
+        self.password = SymmetricKey(bytes)
+        secureZero(&bytes)
+        self.argon2 = argon2
+    }
+
+    /// RFC 9106's parameters for when 2 GiB are too many.
+    public static var defaultArgon2: Argon2id => try! Argon2id()
+
+    public var name: String => "password-argon2id"
+
+    /// The Argon2id parameters, the salt, the nonce, the ciphertext and the
+    /// tag.
+    public fn encrypt(_ secret: SymmetricKey, associatedData: U8[:]) throws(CryptoError) -> U8[>..] {
+        let salt = SecureRandom.bytes(16)
+        let key = try argon2.deriveKey(from: password, salt: salt, byteCount: 32)
+        var header = U8[>..](repeating: 0, count: 12)
+        header.writeU32(U32(argon2.memoryKiB), at: 0, endian: .Big)
+        header.writeU32(U32(argon2.iterations), at: 4, endian: .Big)
+        header.writeU32(U32(argon2.parallelism), at: 8, endian: .Big)
+        header.append(contentsOf: salt)
+        return try sealSecret(secret, under: key, associatedData: associatedData, header: header)
+    }
+
+    public fn decrypt(_ encrypted: U8[:], associatedData: U8[:]) throws(CryptoError) -> SymmetricKey {
+        if encrypted.count < 28 {
+            throw .AuthenticationFailed
+        }
+
+        let stored = try Argon2id(
+            memoryKiB: Int(encrypted.readU32(at: 0, endian: .Big)), iterations: Int(encrypted.readU32(at: 4, endian: .Big)), parallelism: Int(encrypted.readU32(at: 8, endian: .Big)),
+            maximumMemory: 1 << 30
+        )
+        let key = try stored.deriveKey(from: password, salt: encrypted[12..<28], byteCount: 32)
+        return try openSecret(encrypted[28...], under: key, associatedData: associatedData)
+    }
+}
+
+/// The header, then the secret sealed by AES-GCM under the key: its nonce,
+/// ciphertext and tag.
+fn sealSecret(_ secret: SymmetricKey, under key: SymmetricKey, associatedData: U8[:], header: U8[:]) throws(CryptoError) -> U8[>..] {
+    let cipher = try AesGcm(key: key)
+    var bytes = secret.bytes()
+    let box = try cipher.seal(bytes, associatedData: associatedData)
+    secureZero(&bytes)
+    var result = header.toArray()
+    result.append(contentsOf: box.nonce)
+    result.append(contentsOf: box.ciphertext)
+    result.append(contentsOf: box.tag)
+    return result
+}
+
+/// The secret of what `sealSecret` sealed, after its header.
+fn openSecret(_ box: U8[:], under key: SymmetricKey, associatedData: U8[:]) throws(CryptoError) -> SymmetricKey {
+    if box.count < 28 {
+        throw .AuthenticationFailed
+    }
+
+    let cipher = try AesGcm(key: key)
+    var bytes = try cipher.open(box[12..<box.count - 16], nonce: box[0..<12], tag: box[box.count - 16...], associatedData: associatedData)
+    let secret = SymmetricKey(bytes)
+    secureZero(&bytes)
+    return secret
+}

@@ -1,0 +1,100 @@
+module Sable.Crypto.DataProtection
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Text
+import Sable.Time
+
+/// A protector whose payloads unprotect until an instant, and are
+/// `.Expired` after, by the key ring's clock: for a link that resets a
+/// password, an invitation, a token of an hour. ASP.NET Core's
+/// `ITimeLimitedDataProtector`. Made by `DataProtector.timeLimited()`, of
+/// the purposes below the protector's, so that a payload of one is not the
+/// other's.
+///
+/// The expiration is protected with the plaintext, to the millisecond.
+///
+/// ```sable
+/// let clock = TestClock(at: UtcDateTime.unixEpoch)
+/// let protector = DataProtector(purpose: "Reset", keyRing: KeyRing(clock: clock)).timeLimited()
+/// let token = try! protector.protect("ana", lifetime: .hours(1))
+/// assert(try! protector.unprotect(token) == "ana")
+/// await clock.advance(by: .hours(2))
+/// assert((try? protector.unprotect(token)) == none)
+/// ```
+public struct TimeLimitedDataProtector: Sendable {
+    /// The protector it protects with.
+    public let protector: DataProtector
+
+    init(_ protector: DataProtector) {
+        self.protector = protector
+    }
+
+    /// The protector of a purpose below this one's, time-limited too.
+    public fn protector(purpose: String) -> TimeLimitedDataProtector {
+        return TimeLimitedDataProtector(protector.protector(purpose: purpose))
+    }
+
+    /// The plaintext protected until so long from now.
+    public fn protect(_ plaintext: U8[:], lifetime: Duration) throws(DataProtectionError) -> U8[>..] {
+        return try protect(plaintext, expiration: protector.keyRing.now().adding(lifetime))
+    }
+
+    /// The plaintext protected until the instant.
+    public fn protect(_ plaintext: U8[:], expiration: UtcDateTime) throws(DataProtectionError) -> U8[>..] {
+        var stamped = U8[>..](repeating: 0, count: 8)
+        stamped.writeU64(expiration.unixMilliseconds unchecked as U64, at: 0, endian: .Big)
+        stamped.append(contentsOf: plaintext)
+        defer {
+            secureZero(&stamped)
+        }
+
+        return try protector.protect(stamped)
+    }
+
+    /// The plaintext of a payload whose time has not run out.
+    public fn unprotect(_ payload: U8[:]) throws(DataProtectionError) -> U8[>..] {
+        var stamped = try protector.unprotect(payload)
+        defer {
+            secureZero(&stamped)
+        }
+
+        if stamped.count < 8 {
+            throw .InvalidPayload(reason: "a time-limited payload has its expiration")
+        }
+
+        let expiration = UtcDateTime.fromUnixMilliseconds(Int(stamped.readI64(at: 0, endian: .Big)))
+        if protector.keyRing.now() >= expiration {
+            throw .Expired(expiration)
+        }
+
+        return stamped[8...].toArray()
+    }
+
+    /// The text protected until so long from now, as URL-safe Base64
+    /// without padding.
+    public fn protect(_ text: String, lifetime: Duration) throws(DataProtectionError) -> String {
+        return Base64.encode(try protect(text.utf8Bytes(), lifetime: lifetime), alphabet: .UrlSafe, padding: false)
+    }
+
+    /// The text protected until the instant, as URL-safe Base64 without
+    /// padding.
+    public fn protect(_ text: String, expiration: UtcDateTime) throws(DataProtectionError) -> String {
+        return Base64.encode(try protect(text.utf8Bytes(), expiration: expiration), alphabet: .UrlSafe, padding: false)
+    }
+
+    /// The text of what `protect(_: String, …)` made, if its time has not
+    /// run out.
+    public fn unprotect(_ text: String) throws(DataProtectionError) -> String {
+        guard let payload = try? Base64.decode(text, alphabet: .UrlSafe, padding: .Either) else {
+            throw .InvalidPayload(reason: "the text is not URL-safe Base64")
+        }
+
+        let plaintext = try unprotect(payload)
+        guard let decoded = try? String.fromUtf8(plaintext) else {
+            throw .InvalidPayload(reason: "the payload is not of text")
+        }
+
+        return decoded
+    }
+}

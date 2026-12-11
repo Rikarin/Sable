@@ -1,0 +1,455 @@
+module Sable.Crypto.DataProtection
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.IO
+import Sable.Serialize
+import Sable.Text
+import Sable.Time
+
+/// The keys `DataProtector`s protect under, kept in a `KeyRepository`:
+/// ASP.NET Core's key manager and key ring. Each payload names its key, so
+/// that a key that is no longer the default still unprotects what it
+/// protected, and a key is retired by letting it expire, or revoked when it
+/// may have leaked.
+///
+/// The ring makes its keys as they are needed
+/// (`KeyRingOptions.automaticKeyGeneration`): one active now where it has
+/// none, and the default's successor, active from when the default expires,
+/// once that is within `renewalWindow`. It reads its repository when first
+/// used, again after `refreshInterval`, and whenever a payload names a key
+/// it does not have, so that the processes sharing one see each other's
+/// keys and revocations.
+///
+/// Its time is its clock's: a `TestClock(at: UtcDateTime…)` in a test.
+/// Without a repository it keeps its keys in memory, and they are gone with
+/// it.
+///
+/// ```sable
+/// let clock = TestClock(at: UtcDateTime.unixEpoch)
+/// let ring = KeyRing(clock: clock)
+/// let protector = DataProtector(purpose: "example", keyRing: ring)
+/// let old = try! protector.protect([1, 2, 3])
+/// let first = try! ring.defaultKey()
+/// await clock.advance(by: .days(91))
+/// // A new key is the default; the old one still unprotects.
+/// assert(try! ring.defaultKey().id != first.id)
+/// assert(try! protector.unprotect(old) == [1, 2, 3])
+/// try! ring.revoke(first.id)
+/// assert((try? protector.unprotect(old)) == none)
+/// ```
+@immutable
+public final class KeyRing: Sendable {
+    /// Where its keys are kept.
+    public let repository: any KeyRepository
+
+    /// How it makes and reads them.
+    public let options: KeyRingOptions
+
+    let clock: KeyRingClock
+    let state: Mutex<KeyRingState>
+
+    /// The ring of the repository, by the system's time. Without a
+    /// repository it keeps its keys in memory.
+    public convenience init(repository: any KeyRepository = DirectoryKeyRepository("keys", files: InMemoryFileSystem()), options: KeyRingOptions = KeyRingOptions()) {
+        self.init(repository: repository, options: options, clock: SystemClock())
+    }
+
+    /// The ring of the repository, by the clock's time.
+    public init<C: Clock>(repository: any KeyRepository = DirectoryKeyRepository("keys", files: InMemoryFileSystem()), options: KeyRingOptions = KeyRingOptions(), clock: C) where C.Instant == UtcDateTime {
+        self.repository = repository
+        self.options = options
+        self.clock = KeyRingClock { clock.now() }
+        state = Mutex(KeyRingState())
+    }
+
+    /// The instant it is, by its clock.
+    public fn now() -> UtcDateTime {
+        return clock.now()
+    }
+
+    /// Every key of the ring, revoked or not, by their activation.
+    public fn keys() throws(DataProtectionError) -> DataProtectionKey[>..] {
+        let now = clock.now()
+        return try state.withLock { (state: inout KeyRingState) throws(DataProtectionError) in
+            if state.isStale(at: now) {
+                try self.reload(&state, at: now)
+            }
+
+            var all = state.keys
+            all.sort { a, b in a.activation < b.activation || a.activation == b.activation && a.creation < b.creation }
+            return all
+        }
+    }
+
+    /// The key new payloads are protected under now: of those active, the
+    /// one activated last. A key is made first where the options say.
+    public fn defaultKey() throws(DataProtectionError) -> DataProtectionKey {
+        let now = clock.now()
+        return try state.withLock { (state: inout KeyRingState) throws(DataProtectionError) in
+            if state.isStale(at: now) {
+                try self.reload(&state, at: now)
+            }
+
+            if self.options.automaticKeyGeneration && self.needsKey(state.keys, at: now) {
+                // Another process may have made it meanwhile.
+                if state.loaded != now {
+                    try self.reload(&state, at: now)
+                }
+
+                if self.needsKey(state.keys, at: now) {
+                    let current = KeyRing.defaultOf(state.keys, at: now)
+                    let activation = current?.expiration ?? now
+                    _ = try self.create(&state, activation: activation, expiration: activation.adding(self.options.keyLifetime), at: now)
+                }
+            }
+
+            guard let found = KeyRing.defaultOf(state.keys, at: now) else {
+                throw .KeyStorage(reason: "the key ring has no key active at \(now)")
+            }
+
+            return found
+        }
+    }
+
+    /// A new key, active from the activation (now unless given) to the
+    /// expiration (the key lifetime after it unless given), stored.
+    ///
+    /// ```sable
+    /// let clock = TestClock(at: UtcDateTime.unixEpoch)
+    /// let ring = KeyRing(clock: clock)
+    /// let first = try! ring.defaultKey()
+    /// await clock.advance(by: .seconds(1))
+    /// let second = try! ring.createKey()
+    /// assert(try! ring.defaultKey().id == second.id && first.id != second.id)
+    /// ```
+    public fn createKey(activation: UtcDateTime? = none, expiration: UtcDateTime? = none) throws(DataProtectionError) -> DataProtectionKey {
+        let now = clock.now()
+        let from = activation ?? now
+        let until = expiration ?? from.adding(options.keyLifetime)
+        if until <= from {
+            throw .KeyStorage(reason: "a key expires after it is activated: \(from) is not before \(until)")
+        }
+
+        return try state.withLock { (state: inout KeyRingState) throws(DataProtectionError) in
+            if state.isStale(at: now) {
+                try self.reload(&state, at: now)
+            }
+
+            return try self.create(&state, activation: from, expiration: until, at: now)
+        }
+    }
+
+    /// Revokes the key: it no longer protects nor unprotects, here and,
+    /// once they read the repository again, in the other processes that
+    /// share it. A new default is made as it is needed.
+    public fn revoke(_ id: UUID, reason: String = "") throws(DataProtectionError) {
+        var document = Dictionary<String, String>()
+        document["key"] = id.toString()
+        try revoke(document, name: "revocation-\(id)", reason: reason)
+    }
+
+    /// Revokes every key made before the instant, as `revoke` does one.
+    ///
+    /// ```sable
+    /// let clock = TestClock(at: UtcDateTime.unixEpoch)
+    /// let ring = KeyRing(clock: clock)
+    /// let first = try! ring.defaultKey()
+    /// await clock.advance(by: .seconds(1))
+    /// try! ring.revokeAll(createdBefore: clock.now())
+    /// assert(try! ring.keys()[0].isRevoked && try! ring.defaultKey().id != first.id)
+    /// ```
+    public fn revokeAll(createdBefore instant: UtcDateTime, reason: String = "") throws(DataProtectionError) {
+        var document = Dictionary<String, String>()
+        document["createdBefore"] = instant.toString()
+        try revoke(document, name: "revocation-\(UUID.random())", reason: reason)
+    }
+
+    fn revoke(_ document: Dictionary<String, String>, name: String, reason: String) throws(DataProtectionError) {
+        let now = clock.now()
+        var revocation = document
+        revocation["kind"] = "revocation"
+        revocation["revoked"] = now.toString()
+        revocation["reason"] = reason
+        try state.withLock { (state: inout KeyRingState) throws(DataProtectionError) in
+            try self.store(revocation, name: name)
+            state.apply(revocation)
+        }
+    }
+
+    /// The key of the id a payload names, to unprotect it with: read from
+    /// the repository again where the ring does not have it.
+    fn unprotecting(_ id: UUID) throws(DataProtectionError) -> SymmetricKey {
+        let now = clock.now()
+        let key = try state.withLock { (state: inout KeyRingState) throws(DataProtectionError) in
+            if state.isStale(at: now) || state.find(id) == none {
+                try self.reload(&state, at: now)
+            }
+
+            guard let found = state.find(id) else {
+                throw .KeyNotFound(id)
+            }
+
+            return found
+        }
+
+        if key.isRevoked {
+            throw .KeyRevoked(id)
+        }
+
+        guard let secret = key.secret else {
+            throw .KeyStorage(reason: key.unreadable ?? "the key \(id) has no secret")
+        }
+
+        return secret
+    }
+
+    /// Whether the ring needs a key now: none is active, or the default
+    /// expires within the renewal window and no other follows it.
+    fn needsKey(_ keys: DataProtectionKey[:], at now: UtcDateTime) -> Bool {
+        guard let current = KeyRing.defaultOf(keys, at: now) else {
+            return true
+        }
+
+        if current.expiration.durationSince(now) > options.renewalWindow {
+            return false
+        }
+
+        for key in keys {
+            if !key.isRevoked && key.secret != none && key.activation <= current.expiration && key.expiration > current.expiration {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Of the keys active at the instant, the one activated last, or made
+    /// last of those activated at once (the greater id of those made at
+    /// once), so that every process of a repository chooses the same.
+    static fn defaultOf(_ keys: DataProtectionKey[:], at now: UtcDateTime) -> DataProtectionKey? {
+        var best: DataProtectionKey? = none
+        for key in keys {
+            if !key.isActive(at: now) {
+                continue
+            }
+
+            if let chosen = best {
+                let earlier = key.activation < chosen.activation || key.activation == chosen.activation && key.creation < chosen.creation
+                if earlier || key.activation == chosen.activation && key.creation == chosen.creation && key.id < chosen.id {
+                    continue
+                }
+            }
+
+            best = key
+        }
+
+        return best
+    }
+
+    /// A new key made, stored, and put in the state.
+    fn create(_ state: inout KeyRingState, activation: UtcDateTime, expiration: UtcDateTime, at now: UtcDateTime) throws(DataProtectionError) -> DataProtectionKey {
+        let id = UUID.random()
+        let secret = SymmetricKey.random(byteCount: 32)
+        var document = Dictionary<String, String>()
+        document["kind"] = "key"
+        document["id"] = id.toString()
+        document["creation"] = now.toString()
+        document["activation"] = activation.toString()
+        document["expiration"] = expiration.toString()
+        if let encryptor = options.keyEncryptor {
+            do {
+                document["encryptedSecret"] = Base64.encode(try encryptor.encrypt(secret, associatedData: id.toString().utf8Bytes()))
+            } catch {
+                throw .Crypto(error)
+            }
+
+            document["encryptor"] = encryptor.name
+        } else {
+            var bytes = secret.bytes()
+            document["secret"] = Base64.encode(bytes)
+            secureZero(&bytes)
+        }
+
+        try store(document, name: "key-\(id)")
+        var key = DataProtectionKey(id: id, creation: now, activation: activation, expiration: expiration, secret: secret)
+        key.isRevoked = state.isRevoked(key)
+        state.keys.append(key)
+        return key
+    }
+
+    fn store(_ document: Dictionary<String, String>, name: String) throws(DataProtectionError) {
+        var bytes: U8[>..] = []
+        do {
+            bytes = try Json.encodeBytes(document)
+        } catch {
+            throw .KeyStorage(reason: "a document of the key ring could not be written: \(error.description())")
+        }
+
+        defer {
+            secureZero(&bytes)
+        }
+
+        do {
+            try repository.store(bytes, name: name)
+        } catch {
+            throw .KeyStorage(reason: "the key ring could not store '\(name)': \(error)")
+        }
+    }
+
+    /// The repository's documents read into the state: its keys, decrypted
+    /// where they were encrypted, and its revocations applied. A document
+    /// that is not one of a key or a revocation is passed over.
+    fn reload(_ state: inout KeyRingState, at now: UtcDateTime) throws(DataProtectionError) {
+        var documents: U8[>..][>..] = []
+        do {
+            documents = try repository.documents()
+        } catch {
+            throw .KeyStorage(reason: "the key ring could not be read: \(error)")
+        }
+
+        var keys: DataProtectionKey[>..] = []
+        var revocations: Dictionary<String, String>[>..] = []
+        for bytes in documents {
+            guard let document = try? Json.decode(Dictionary<String, String>.self, fromBytes: bytes) else {
+                continue
+            }
+
+            if document["kind"] == "revocation" {
+                revocations.append(document)
+            } else if document["kind"] == "key" {
+                if let key = readKey(document) {
+                    keys.append(key)
+                }
+            }
+        }
+
+        state.keys = keys
+        state.revokedIds = []
+        state.revokedBefore = none
+        for revocation in revocations {
+            state.apply(revocation)
+        }
+
+        state.loaded = now
+        state.refresh = now.adding(options.refreshInterval)
+    }
+
+    /// The key of a document, its secret decrypted where it can be; none
+    /// where the document is not one of a key.
+    fn readKey(_ document: Dictionary<String, String>) -> DataProtectionKey? {
+        guard let id = try? UUID.parse(document["id"] ?? "") else {
+            return none
+        }
+
+        guard let creation = try? UtcDateTime.parse(document["creation"] ?? ""),
+            let activation = try? UtcDateTime.parse(document["activation"] ?? ""),
+            let expiration = try? UtcDateTime.parse(document["expiration"] ?? "") else {
+            return none
+        }
+
+        if let plain = document["secret"] {
+            guard var bytes = try? Base64.decode(plain) else {
+                return none
+            }
+
+            let secret = SymmetricKey(bytes)
+            secureZero(&bytes)
+            return DataProtectionKey(id: id, creation: creation, activation: activation, expiration: expiration, secret: secret)
+        }
+
+        guard let name = document["encryptor"], let text = document["encryptedSecret"], let encrypted = try? Base64.decode(text) else {
+            return none
+        }
+
+        var candidates: (any KeyEncryptor)[>..] = []
+        if let encryptor = options.keyEncryptor {
+            candidates.append(encryptor)
+        }
+
+        candidates.append(contentsOf: options.keyDecryptors)
+        for candidate in candidates {
+            if candidate.name == name {
+                if let secret = try? candidate.decrypt(encrypted, associatedData: id.toString().utf8Bytes()) {
+                    return DataProtectionKey(id: id, creation: creation, activation: activation, expiration: expiration, secret: secret)
+                }
+            }
+        }
+
+        let unreadable = "the key \(id) is encrypted with '\(name)', and no key encryptor given decrypts it"
+        return DataProtectionKey(id: id, creation: creation, activation: activation, expiration: expiration, secret: none, unreadable: unreadable)
+    }
+}
+
+/// A clock's time, kept as an object's so that a ring is Sendable.
+@immutable
+final class KeyRingClock {
+    let now: () -> UtcDateTime
+
+    init(_ now: @escaping @Sendable () -> UtcDateTime) {
+        self.now = now
+    }
+}
+
+/// What a ring has read of its repository.
+struct KeyRingState {
+    var keys: DataProtectionKey[>..] = []
+
+    /// When the repository was last read, and when it is to be again; none
+    /// before it first is.
+    var loaded: UtcDateTime? = none
+    var refresh: UtcDateTime? = none
+
+    /// The keys revoked by id, and the instant those made before are.
+    var revokedIds: UUID[>..] = []
+    var revokedBefore: UtcDateTime? = none
+
+    fn isStale(at now: UtcDateTime) -> Bool {
+        guard let due = refresh else {
+            return true
+        }
+
+        return now >= due
+    }
+
+    fn find(_ id: UUID) -> DataProtectionKey? {
+        for key in keys {
+            if key.id == id {
+                return key
+            }
+        }
+
+        return none
+    }
+
+    /// The revocation taken in: the key it names, or every one made before
+    /// the instant it gives, marked revoked, now and as they are made.
+    mutating fn apply(_ revocation: Dictionary<String, String>) {
+        if let id = try? UUID.parse(revocation["key"] ?? "") {
+            revokedIds.append(id)
+        }
+
+        if let instant = try? UtcDateTime.parse(revocation["createdBefore"] ?? "") {
+            if revokedBefore == none || revokedBefore! < instant {
+                revokedBefore = instant
+            }
+        }
+
+        var i = 0
+        while i < keys.count {
+            keys[i].isRevoked = isRevoked(keys[i])
+            i += 1
+        }
+    }
+
+    /// Whether a revocation taken in names the key.
+    fn isRevoked(_ key: DataProtectionKey) -> Bool {
+        if let instant = revokedBefore {
+            if key.creation < instant {
+                return true
+            }
+        }
+
+        return revokedIds.contains(key.id)
+    }
+}

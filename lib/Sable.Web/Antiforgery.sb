@@ -1,6 +1,7 @@
 module Sable.Web
 
 import Sable.Crypto
+import Sable.Crypto.DataProtection
 import Sable.Net.Http
 import Sable.Text
 import Sable.Time
@@ -81,20 +82,21 @@ public struct AntiforgeryTokenSet: Sendable {
 }
 
 /// Tokens against cross-site request forgery, by the double-submit
-/// pattern signed: ASP.NET Core's `IAntiforgery`. A cookie holds a random
-/// token; a page holds the HMAC of it under the application's key, and
-/// sends it back with each unsafe request, which a page of another site
-/// cannot read to send.
+/// pattern protected: ASP.NET Core's `IAntiforgery`. A cookie holds a
+/// random token; a page holds it protected by the application's
+/// `DataProtector`, and sends it back with each unsafe request, which a
+/// page of another site cannot read to send.
 ///
 /// Secure defaults: the cookie is `HttpOnly`, `SameSite=Strict`, and
-/// `Secure` over HTTPS; the key is the application's own (random per
-/// process unless given, so give one where several processes answer);
+/// `Secure` over HTTPS; the protector is of the purpose
+/// "Sable.Antiforgery" over a key ring of the process's own unless given,
+/// so give one over a shared `KeyRing` where several processes answer;
 /// tokens are compared in constant time.
 ///
 /// ```sable
 /// let antiforgery = Antiforgery()
 /// let page = RequestContext(HttpServerRequest(.get, "/form"))
-/// let tokens = antiforgery.tokens(for: page)
+/// let tokens = try! antiforgery.tokens(for: page)
 /// let cookie = page.responseHeaders["Set-Cookie"]!.split(';')[0].toString()
 /// let post = RequestContext(HttpServerRequest(.post, "/form", headers: HttpHeaders([HttpField("Cookie", cookie), HttpField(tokens.headerName, tokens.requestToken)])))
 /// assert(try! await antiforgery.isValid(post))
@@ -103,16 +105,17 @@ public struct AntiforgeryTokenSet: Sendable {
 /// ```
 @immutable
 public final class Antiforgery: Sendable {
-    let key: SymmetricKey
+    /// What protects the request tokens.
+    public let protector: DataProtector
     public let cookie: CookieOptions
     public let formFieldName: String
     public let headerName: String
 
     public init(
-        key: SymmetricKey = SymmetricKey.random(byteCount: 32), cookie: CookieOptions = Antiforgery.defaultCookie, formFieldName: String = "__RequestVerificationToken",
-        headerName: String = "RequestVerificationToken"
+        protector: DataProtector = DataProtector(purpose: "Sable.Antiforgery"), cookie: CookieOptions = Antiforgery.defaultCookie,
+        formFieldName: String = "__RequestVerificationToken", headerName: String = "RequestVerificationToken"
     ) {
-        self.key = key
+        self.protector = protector
         self.cookie = cookie
         self.formFieldName = formFieldName
         self.headerName = headerName
@@ -128,8 +131,9 @@ public final class Antiforgery: Sendable {
     }
 
     /// The tokens of the request's page: the cookie's token is the
-    /// request's own, or a new one set on the response.
-    public fn tokens(for context: RequestContext) -> AntiforgeryTokenSet {
+    /// request's own, or a new one set on the response. Throws where the
+    /// protector's key ring cannot be read or written.
+    public fn tokens(for context: RequestContext) throws(DataProtectionError) -> AntiforgeryTokenSet {
         // A page that asks twice gets the same cookie.
         var cookieToken = context.item("Sable.Web.AntiforgeryCookie", as: String.self) ?? context.cookie(cookie.name) ?? ""
         if !Antiforgery.isWellFormed(cookieToken) {
@@ -138,13 +142,7 @@ public final class Antiforgery: Sendable {
             context.setItem("Sable.Web.AntiforgeryCookie", cookieToken)
         }
 
-        return AntiforgeryTokenSet(requestToken: requestToken(cookieToken), formFieldName: formFieldName, headerName: headerName)
-    }
-
-    /// The request token of a cookie's.
-    fn requestToken(_ cookieToken: String) -> String {
-        let code = Hmac<Sha256>.authenticationCode(for: ("Sable.Antiforgery\n" + cookieToken).utf8Bytes(), using: key)
-        return Base64.encode(code.bytes, alphabet: .UrlSafe, padding: false)
+        return AntiforgeryTokenSet(requestToken: try protector.protect(cookieToken), formFieldName: formFieldName, headerName: headerName)
     }
 
     static fn isWellFormed(_ token: String) -> Bool {
@@ -178,7 +176,11 @@ public final class Antiforgery: Sendable {
             return false
         }
 
-        return constantTimeEquals(token.utf8Bytes(), requestToken(cookieToken).utf8Bytes())
+        guard let unprotected = try? protector.unprotect(token) else {
+            return false
+        }
+
+        return constantTimeEquals(unprotected.utf8Bytes(), cookieToken.utf8Bytes())
     }
 }
 

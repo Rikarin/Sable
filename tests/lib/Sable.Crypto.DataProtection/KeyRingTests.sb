@@ -1,0 +1,268 @@
+module KeyRingTests
+
+// KeyRing and DirectoryKeyRepository (Sable.Crypto.DataProtection):
+// rotation, revocation, persistence and refresh, on a TestClock. Run with
+//     tools/stdlib-coverage.sh Sable.Crypto.DataProtection
+
+import DataProtectionSupport
+import Sable.Crypto.DataProtection
+import Sable.IO
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+@test
+fn aRingMakesItsFirstKeyAsItIsFirstUsed() throws {
+    let clock = testClock()
+    let files = InMemoryFileSystem()
+    let ring = KeyRing(repository: DirectoryKeyRepository("keys", files: files), clock: clock)
+    expect(!files.directoryExists("keys"), "nothing is written before it is used")
+    let key = try ring.defaultKey()
+    assertEqual(key.creation, start())
+    assertEqual(key.activation, start())
+    assertEqual(key.expiration, start().adding(.days(90)))
+    expect(key.isActive(at: start()) && !key.isActive(at: key.expiration) && !key.isActive(at: start().adding(.seconds(-1))))
+    assertEqual(try files.list("keys"), ["key-\(key.id).json"])
+    assertEqual(try ring.defaultKey().id, key.id, "the same key until it is near its expiration")
+    assertEqual(try ring.keys().count, 1)
+    assertEqual(ring.now(), start())
+}
+
+@test
+fn oldPayloadsUnprotectAfterRotationAndNewOnesTakeTheNewKey() async throws {
+    let clock = testClock()
+    let ring = KeyRing(clock: clock)
+    let protector = DataProtector(purpose: "test", keyRing: ring)
+    let old = try protector.protect([1, 2, 3])
+    await clock.advance(by: .days(100))
+    let new = try protector.protect([4, 5, 6])
+    expect(keyId(old) != keyId(new), "a new key protects after the first expired")
+    assertEqual(keyId(new), try ring.defaultKey().id)
+    expect(try protector.unprotect(old) == [1, 2, 3])
+    expect(try protector.unprotect(new) == [4, 5, 6])
+    let keys = try ring.keys()
+    assertEqual(keys.count, 2)
+    assertEqual(keys[0].id, keyId(old))
+    assertEqual(keys[1].activation, start().adding(.days(100)))
+}
+
+@test
+fn theSuccessorIsMadeWithinTheRenewalWindowAndActiveFromTheExpiration() async throws {
+    let clock = testClock()
+    let ring = KeyRing(clock: clock)
+    let first = try ring.defaultKey()
+    await clock.advance(by: .days(87))
+    assertEqual(try ring.defaultKey().id, first.id)
+    assertEqual(try ring.keys().count, 1, "three days before the expiration, none yet")
+    await clock.advance(by: .days(2))
+    assertEqual(try ring.defaultKey().id, first.id, "the default until it expires")
+    let keys = try ring.keys()
+    assertEqual(keys.count, 2)
+    assertEqual(keys[1].activation, first.expiration)
+    assertEqual(keys[1].expiration, first.expiration.adding(.days(90)))
+    expect(!keys[1].isActive(at: clock.now()))
+    await clock.advance(by: .days(1))
+    assertEqual(try ring.defaultKey().id, keys[1].id)
+    assertEqual(try ring.keys().count, 2, "no third key")
+}
+
+@test
+fn optionsSetTheLifetimeAndTheWindow() async throws {
+    let clock = testClock()
+    var options = KeyRingOptions()
+    options.keyLifetime = .days(7)
+    options.renewalWindow = .days(1)
+    let ring = KeyRing(options: options, clock: clock)
+    let first = try ring.defaultKey()
+    assertEqual(first.expiration, start().adding(.days(7)))
+    await clock.advance(by: .days(5))
+    assertEqual(try ring.keys().count, 1)
+    _ = try ring.defaultKey()
+    assertEqual(try ring.keys().count, 1)
+    await clock.advance(by: .days(1))
+    _ = try ring.defaultKey()
+    assertEqual(try ring.keys().count, 2)
+}
+
+@test
+fn withoutAutomaticGenerationKeysAreMadeByHand() async throws {
+    let clock = testClock()
+    var options = KeyRingOptions()
+    options.automaticKeyGeneration = false
+    let ring = KeyRing(options: options, clock: clock)
+    expectThrows(DataProtectionError.KeyStorage(reason: "the key ring has no key active at 2026-01-01T00:00:00Z")) { _ = try ring.defaultKey() }
+    let later = try ring.createKey(activation: start().adding(.hours(1)), expiration: start().adding(.hours(2)))
+    expectThrows(DataProtectionError.self) { _ = try DataProtector(purpose: "test", keyRing: ring).protect([1]) }
+    await clock.advance(by: .hours(1))
+    assertEqual(try ring.defaultKey().id, later.id)
+    await clock.advance(by: .hours(1))
+    expectThrows(DataProtectionError.self) { _ = try ring.defaultKey() }
+}
+
+@test
+fn aKeyExpiresAfterItIsActivated() {
+    let ring = KeyRing(clock: testClock())
+    expectThrows(DataProtectionError.KeyStorage(reason: "a key expires after it is activated: 2026-01-01T00:00:00Z is not before 2026-01-01T00:00:00Z")) {
+        _ = try ring.createKey(expiration: start())
+    }
+}
+
+@test
+fn aKeyMadeLaterIsTheDefault() async throws {
+    let clock = testClock()
+    let ring = KeyRing(clock: clock)
+    let protector = DataProtector(purpose: "test", keyRing: ring)
+    let old = try protector.protect([1])
+    await clock.advance(by: .seconds(1))
+    let made = try ring.createKey()
+    assertEqual(keyId(try protector.protect([2])), made.id)
+    expect(try protector.unprotect(old) == [1])
+}
+
+@test
+fn aRevokedKeyNeitherProtectsNorUnprotects() async throws {
+    let clock = testClock()
+    let ring = KeyRing(clock: clock)
+    let protector = DataProtector(purpose: "test", keyRing: ring)
+    let old = try protector.protect([1])
+    try ring.revoke(keyId(old), reason: "it leaked")
+    expectThrows(DataProtectionError.KeyRevoked(keyId(old))) { _ = try protector.unprotect(old) }
+    let new = try protector.protect([2])
+    expect(keyId(new) != keyId(old))
+    expect(try protector.unprotect(new) == [2])
+    let keys = try ring.keys()
+    expect(keys.count == 2 && keys[0].isRevoked != keys[1].isRevoked)
+    expect(!keys[0].isActive(at: clock.now()) || !keys[1].isActive(at: clock.now()))
+}
+
+@test
+fn revokingAllRevokesThoseMadeBefore() async throws {
+    let clock = testClock()
+    let ring = KeyRing(clock: clock)
+    let protector = DataProtector(purpose: "test", keyRing: ring)
+    let first = try protector.protect([1])
+    await clock.advance(by: .seconds(10))
+    let second = try ring.createKey()
+    await clock.advance(by: .seconds(10))
+    try ring.revokeAll(createdBefore: start().adding(.seconds(5)))
+    expectThrows(DataProtectionError.KeyRevoked(keyId(first))) { _ = try protector.unprotect(first) }
+    assertEqual(keyId(try protector.protect([2])), second.id)
+    try ring.revokeAll(createdBefore: clock.now())
+    let third = try protector.protect([3])
+    expect(keyId(third) != second.id)
+    expect(try protector.unprotect(third) == [3])
+}
+
+@test
+fn keysPrintTheirIdsAndDatesAlone() async throws {
+    let clock = testClock()
+    let ring = KeyRing(clock: clock)
+    let key = try ring.defaultKey()
+    assertEqual(key.debugDescription(), "DataProtectionKey(\(key.id), 2026-01-01T00:00:00Z to 2026-04-01T00:00:00Z)")
+    try ring.revoke(key.id)
+    assertEqual(try ring.keys()[0].debugDescription(), "DataProtectionKey(\(key.id), 2026-01-01T00:00:00Z to 2026-04-01T00:00:00Z, revoked)")
+}
+
+@test
+fn aRingOnDiskIsReadByAnother(temp: TemporaryKeys) throws {
+    let clock = testClock()
+    let directory = temp.path.appending("keys")
+    let first = DataProtector(purpose: "test", keyRing: KeyRing(repository: DirectoryKeyRepository(directory), clock: clock))
+    let payload = try first.protect("kept")
+    let names = try Directory.list(directory)
+    assertEqual(names, ["key-\(keyId(try Base64.decode(payload, alphabet: .UrlSafe))).json"])
+    let second = DataProtector(purpose: "test", keyRing: KeyRing(repository: DirectoryKeyRepository(directory), clock: clock))
+    assertEqual(try second.unprotect(payload), "kept")
+    try first.keyRing.revoke(try first.keyRing.defaultKey().id)
+    assertEqual(try Directory.list(directory).count, 2)
+    let third = DataProtector(purpose: "test", keyRing: KeyRing(repository: DirectoryKeyRepository(directory), clock: clock))
+    expectThrows(DataProtectionError.self) { _ = try third.unprotect(payload) }
+}
+
+@test
+fn ringsSharingARepositorySeeEachOthersKeysAndRevocations() async throws {
+    let clock = testClock()
+    let files = InMemoryFileSystem()
+    let a = KeyRing(repository: DirectoryKeyRepository("shared", files: files), clock: clock)
+    let b = KeyRing(repository: DirectoryKeyRepository("shared", files: files), clock: clock)
+    let protectorB = DataProtector(purpose: "test", keyRing: b)
+    _ = try protectorB.protect([0])
+    // A key b does not have yet: it reads the repository for it.
+    await clock.advance(by: .seconds(1))
+    let made = try a.createKey()
+    let payload = try DataProtector(purpose: "test", keyRing: a).protect([1])
+    assertEqual(keyId(payload), made.id)
+    expect(try protectorB.unprotect(payload) == [1])
+    // A revocation is seen once the repository is read again.
+    try a.revoke(made.id)
+    expect(try protectorB.unprotect(payload) == [1], "b has not read it yet")
+    await clock.advance(by: .hours(24))
+    expectThrows(DataProtectionError.KeyRevoked(made.id)) { _ = try protectorB.unprotect(payload) }
+}
+
+@test
+fn twoRingsMakeOneSuccessorBetweenThem() async throws {
+    let clock = testClock()
+    let files = InMemoryFileSystem()
+    let a = KeyRing(repository: DirectoryKeyRepository("shared", files: files), clock: clock)
+    let b = KeyRing(repository: DirectoryKeyRepository("shared", files: files), clock: clock)
+    let first = try a.defaultKey()
+    assertEqual(try b.defaultKey().id, first.id)
+    await clock.advance(by: .days(89))
+    _ = try a.defaultKey()
+    _ = try b.defaultKey()
+    assertEqual(try files.list("shared").count, 2, "b read a's successor before making its own")
+}
+
+@test
+fn documentsThatAreNotTheRingsArePassedOver() throws {
+    let files = InMemoryFileSystem()
+    try files.createDirectory("keys")
+    try files.write("keys/notes.txt", "not a document")
+    try files.write("keys/junk.json", "not json")
+    try files.write("keys/other.json", "{\"kind\":\"something\"}")
+    try files.write("keys/key-a.json", "{\"kind\":\"key\",\"id\":\"no\"}")
+    try files.write("keys/key-b.json", "{\"kind\":\"key\",\"id\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"creation\":\"x\"}")
+    let c = "\"creation\":\"2026-01-01T00:00:00Z\",\"activation\":\"2026-01-01T00:00:00Z\",\"expiration\":\"2027-01-01T00:00:00Z\""
+    try files.write("keys/key-c.json", "{\"kind\":\"key\",\"id\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c9\",\(c),\"secret\":\"!!\"}")
+    try files.write("keys/key-d.json", "{\"kind\":\"key\",\"id\":\"6ba7b810-9dad-11d1-80b4-00c04fd430ca\",\(c)}")
+    let ring = KeyRing(repository: DirectoryKeyRepository("keys", files: files), clock: testClock())
+    assertEqual(try ring.keys().count, 0)
+    let protector = DataProtector(purpose: "test", keyRing: ring)
+    expect(try protector.unprotect(try protector.protect([1])) == [1])
+    assertEqual(try ring.keys().count, 1)
+}
+
+@test
+fn aKeyStoredByHandIsRead() throws {
+    let files = InMemoryFileSystem()
+    try files.createDirectory("keys")
+    let secret = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+    let dates = "\"creation\":\"2026-01-01T00:00:00Z\",\"activation\":\"2026-01-01T00:00:00Z\",\"expiration\":\"2027-01-01T00:00:00Z\""
+    try files.write("keys/key-e.json", "{\"kind\":\"key\",\"id\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\(dates),\"secret\":\"\(secret)\"}")
+    let ring = KeyRing(repository: DirectoryKeyRepository("keys", files: files), clock: testClock())
+    assertEqual(try ring.defaultKey().id.toString(), "6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+    assertEqual(try ring.keys().count, 1)
+}
+
+@test
+fn aRepositoryThatFailsIsAKeyStorageError() {
+    let unread = KeyRing(repository: BrokenRepository(reads: false), clock: testClock())
+    expectThrows(DataProtectionError.self) { _ = try unread.defaultKey() }
+    if let error = expectThrows(DataProtectionError.self, "unread", { _ = try unread.keys() }) {
+        expect(error.description().hasPrefix("the key ring could not be read: "), error.description())
+    }
+
+    let unwritten = KeyRing(repository: BrokenRepository(reads: true), clock: testClock())
+    if let error = expectThrows(DataProtectionError.self, "unwritten", { _ = try unwritten.defaultKey() }) {
+        expect(error.description().hasPrefix("the key ring could not store 'key-"), error.description())
+    }
+
+    expectThrows(DataProtectionError.self) { try unwritten.revoke(.random()) }
+}
+
+@test
+fn aRingOfTheSystemClockProtects() throws {
+    let protector = DataProtector(purpose: "test", keyRing: KeyRing())
+    expect(try protector.unprotect(try protector.protect([1])) == [1])
+}

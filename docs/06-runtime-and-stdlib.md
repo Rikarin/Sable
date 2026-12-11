@@ -1804,6 +1804,13 @@ Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
 Sable.Crypto.X509   Certificate, CertificateVerifier (RFC 5280 paths, name
                     constraints, host names, revocation lists), TrustStore
                     (the system's), CertificateBuilder, CertificateRequest
+Sable.Crypto.DataProtection
+                    DataProtector (purpose-scoped AES-GCM payloads naming
+                    their key, purposes in a hierarchy),
+                    TimeLimitedDataProtector; KeyRing (rotation, revocation,
+                    refresh), KeyRepository (DirectoryKeyRepository, on
+                    disk or an InMemoryFileSystem), KeyEncryptor
+                    (SecretKeyEncryptor, PasswordKeyEncryptor)
 Sable.Security      Claim, ClaimType (OIDC names, .NET's URIs), Identity
                     (scheme, name and role types, acting party), Principal
                     (identities; current per task: Principal.with),
@@ -4438,7 +4445,7 @@ on another (`HttpServerRequest.replacing`, `context.request`).
 | `HttpLoggingMiddleware` | `UseHttpLogging` | fields not listed logged as "[Redacted]", `Authorization`, `Cookie`, `Set-Cookie` always; no query, no bodies |
 | `HeaderPropagationMiddleware` | `UseHeaderPropagation` | only the fields named go on to the clients a request calls (`HeaderPropagationHandler`) |
 | `ExceptionHandlerMiddleware`, `DeveloperExceptionPageMiddleware`, `StatusCodePagesMiddleware` | `UseExceptionHandler`, `UseDeveloperExceptionPage`, `UseStatusCodePages` | a 500 that says nothing of the error; the developer page (development only) hides `Authorization` and `Cookie`; empty errors get a problem's details |
-| `AntiforgeryMiddleware` (`Antiforgery`) | `UseAntiforgery` | form posts (and `text/plain`, which a cross-site form can send) need the page's token: an HMAC of an `HttpOnly`, `SameSite=Strict` cookie's random token, compared in constant time |
+| `AntiforgeryMiddleware` (`Antiforgery`) | `UseAntiforgery` | form posts (and `text/plain`, which a cross-site form can send) need the page's token: an `HttpOnly`, `SameSite=Strict` cookie's random token protected by a `DataProtector`, compared in constant time |
 | `SessionMiddleware` (`Session`) | `UseSession` | `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS; 20 idle minutes; an unknown identifier never taken up; `renew()` on sign-in; no cookie until something is set; any `DistributedCache` as the store |
 | `mapHealthChecks` (Sable.Hosting's `HealthChecks` and `ClosureHealthCheck`, `DistributedCacheHealthCheck`) | `MapHealthChecks` | text of the status by default (the JSON report, `detailed`, says more than a stranger should know); 503 when unhealthy; `no-store`; each check within its timeout |
 
@@ -4771,6 +4778,39 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   asked for (runtime/trust.c), so no program links with them. Elsewhere, and in
   the interpreter, the distribution's bundle is read. SSL_CERT_FILE and
   SSL_CERT_DIR, where they are set, are read instead on every system.
+
+### Data protection
+
+`Sable.Crypto.DataProtection` is ASP.NET Core's data protection: what a
+program encrypts to read back itself — a cookie, a token in a link, a value a
+client keeps. A `DataProtector` is of purposes, the application's and each
+part's below it, and a payload unprotects only by a protector of the same
+purposes over the same `KeyRing`.
+
+- **A payload** is `'S' 'D' 'P' 1`, the key's id, a random salt of 16 bytes,
+  a nonce of 12, the ciphertext and a tag of 16: AES-256-GCM under a key
+  derived by HKDF-SHA256 from the ring's key, the salt and a SHA-256 of the
+  purposes (each length-prefixed), the first 36 bytes its associated data.
+  A key of its own for each payload keeps a key's nonces from ever meeting.
+- **The ring** makes its keys as needed: one active now where none is, and
+  the default's successor once the default is within `renewalWindow` (two
+  days) of its expiration, active from that expiration, so that every
+  process has read it before it protects anything. A key lives 90 days; it
+  unprotects for as long as it is in the ring and not revoked. Revocations
+  (`revoke`, `revokeAll(createdBefore:)`) are documents too. The ring reads
+  its repository again after `refreshInterval` (a day) and whenever a
+  payload names a key it does not have. Its time is a `Clock`'s, a
+  `TestClock` in tests.
+- **Storage** is a `KeyRepository` of named documents (JSON):
+  `DirectoryKeyRepository` writes each to a file of its own under another
+  name and renames it, on disk or in an `InMemoryFileSystem`. Other stores —
+  a database, a vault — are the program's to write; the library has none.
+- **At rest** a key is stored as it is unless the options give a
+  `KeyEncryptor`: `SecretKeyEncryptor` (AES-GCM under a key kept elsewhere)
+  or `PasswordKeyEncryptor` (under a key Argon2id derives from a password,
+  its parameters stored). The key's id is the associated data. Old
+  encryptors go in `keyDecryptors`; a key none decrypts is never a default.
+- `Sable.Web`'s `Antiforgery` protects its request tokens with one.
 
 ### Calling C
 

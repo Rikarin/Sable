@@ -1,0 +1,169 @@
+module Sable.Crypto.DataProtection
+
+import Sable.Crypto
+import Sable.Text
+import Sable.Time
+
+/// Encrypts data that comes back to the program — a cookie, a token in a
+/// link, a value kept by a client — so that only it can read it, and see
+/// that nobody changed it: ASP.NET Core's `IDataProtector`, Rails'
+/// `MessageEncryptor`.
+///
+/// A protector is for one purpose, and a payload it protects unprotects
+/// only by a protector of the same purposes, over the same key ring: what
+/// one part of the program protects is of no use to another. Purposes are a
+/// hierarchy, the application's, then each part's below it
+/// (`protector(purpose:)`).
+///
+/// Each payload is sealed by AES-256-GCM under a key of its own, derived by
+/// HKDF-SHA256 from the ring's default key, a random salt and the purposes;
+/// it names the ring's key, so that it unprotects after that key is no
+/// longer the default (`KeyRing`). It is 64 bytes longer than its
+/// plaintext:
+///
+/// ```text
+/// 'S' 'D' 'P' 1 | key id (16) | salt (16) | nonce (12) | ciphertext | tag (16)
+/// ```
+///
+/// Its first 36 bytes are the cipher's associated data.
+///
+/// ```sable
+/// let protector = DataProtector(purpose: "MyApp").protector(purpose: "Cookies")
+/// let payload = try! protector.protect("user=7")
+/// assert(try! protector.unprotect(payload) == "user=7")
+/// let other = DataProtector(purpose: "MyApp", keyRing: protector.keyRing).protector(purpose: "Tokens")
+/// assert((try? other.unprotect(payload)) == none)
+/// ```
+public struct DataProtector: Sendable {
+    /// The keys it protects under.
+    public let keyRing: KeyRing
+
+    /// Its purposes, the application's first.
+    public let purposes: String[>..]
+
+    /// HKDF's info for its payloads' keys: the format's name and a digest
+    /// of the purposes.
+    let info: U8[>..]
+
+    /// The protector of the purpose, over the key ring: one of its own in
+    /// memory unless given.
+    public init(purpose: String, keyRing: KeyRing = KeyRing()) {
+        self.init(purposes: [purpose], keyRing: keyRing)
+    }
+
+    init(purposes: String[>..], keyRing: KeyRing) {
+        self.keyRing = keyRing
+        self.purposes = purposes
+        var digest = Sha256()
+        for purpose in purposes {
+            let bytes = purpose.utf8Bytes()
+            var length = U8[>..](repeating: 0, count: 4)
+            length.writeU32(U32(bytes.count), at: 0, endian: .Big)
+            digest.update(length)
+            digest.update(bytes)
+        }
+
+        var info = "Sable.DataProtection.v1".utf8Bytes()
+        info.append(0)
+        info.append(contentsOf: digest.finalize().bytes)
+        self.info = info
+    }
+
+    /// The protector of a purpose below this one's.
+    ///
+    /// ```sable
+    /// let app = DataProtector(purpose: "MyApp")
+    /// assert(app.protector(purpose: "Cookies").purposes == ["MyApp", "Cookies"])
+    /// ```
+    public fn protector(purpose: String) -> DataProtector {
+        var below = purposes
+        below.append(purpose)
+        return DataProtector(purposes: below, keyRing: keyRing)
+    }
+
+    /// The protector whose payloads say until when they unprotect.
+    public fn timeLimited() -> TimeLimitedDataProtector {
+        return TimeLimitedDataProtector(self.protector(purpose: "Sable.DataProtection.TimeLimited"))
+    }
+
+    /// The plaintext protected under the ring's default key.
+    public fn protect(_ plaintext: U8[:]) throws(DataProtectionError) -> U8[>..] {
+        let key = try keyRing.defaultKey()
+        var payload = U8[>..](repeating: 0, count: 64 + plaintext.count)
+        payload[0] = 0x53
+        payload[1] = 0x44
+        payload[2] = 0x50
+        payload[3] = 0x01
+        let id = key.id.bytes
+        var i = 0
+        while i < 16 {
+            payload[4 + i] = id[i]
+            i += 1
+        }
+
+        // The salt and the nonce.
+        SecureRandom.fill(&payload[20..<48])
+        let header = payload[0..<48].toArray()
+        let end = 48 + plaintext.count
+        var tag = U8[>..](repeating: 0, count: 16)
+        do {
+            let cipher = try AesGcm(key: try Hkdf<Sha256>.deriveKey(from: key.secret!, salt: header[20..<36], info: info, byteCount: 32))
+            try cipher.seal(plaintext, into: &payload[48..<end], nonce: header[36..<48], associatedData: header[0..<36], tag: &tag)
+        } catch {
+            throw .Crypto(error)
+        }
+
+        i = 0
+        while i < 16 {
+            payload[end + i] = tag[i]
+            i += 1
+        }
+
+        return payload
+    }
+
+    /// The plaintext of a payload protected by a protector of these
+    /// purposes over this ring, with a key it has and that is not revoked.
+    public fn unprotect(_ payload: U8[:]) throws(DataProtectionError) -> U8[>..] {
+        if payload.count < 64 {
+            throw .InvalidPayload(reason: "a protected payload has at least 64 bytes, not \(payload.count)")
+        }
+
+        if payload[0] != 0x53 || payload[1] != 0x44 || payload[2] != 0x50 || payload[3] != 0x01 {
+            throw .InvalidPayload(reason: "the payload is not of this format, or of another version of it")
+        }
+
+        let id = UUID.fromBytes(payload[4..<20])!
+        let secret = try keyRing.unprotecting(id)
+        let count = payload.count - 64
+        var plaintext = U8[>..](repeating: 0, count: count)
+        do {
+            let cipher = try AesGcm(key: try Hkdf<Sha256>.deriveKey(from: secret, salt: payload[20..<36], info: info, byteCount: 32))
+            try cipher.open(payload[48..<48 + count], into: &plaintext, nonce: payload[36..<48], associatedData: payload[0..<36], tag: payload[48 + count...])
+        } catch {
+            throw .Crypto(error)
+        }
+
+        return plaintext
+    }
+
+    /// The text protected, as URL-safe Base64 without padding: what a
+    /// cookie or a link may carry.
+    public fn protect(_ text: String) throws(DataProtectionError) -> String {
+        return Base64.encode(try protect(text.utf8Bytes()), alphabet: .UrlSafe, padding: false)
+    }
+
+    /// The text of what `protect(_: String)` made.
+    public fn unprotect(_ text: String) throws(DataProtectionError) -> String {
+        guard let payload = try? Base64.decode(text, alphabet: .UrlSafe, padding: .Either) else {
+            throw .InvalidPayload(reason: "the text is not URL-safe Base64")
+        }
+
+        let plaintext = try unprotect(payload)
+        guard let decoded = try? String.fromUtf8(plaintext) else {
+            throw .InvalidPayload(reason: "the payload is not of text")
+        }
+
+        return decoded
+    }
+}

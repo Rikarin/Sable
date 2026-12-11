@@ -1,0 +1,92 @@
+module Sable.Crypto.DataProtection
+
+import Sable.Concurrency
+import Sable.IO
+
+/// Where a `KeyRing` keeps its keys and revocations, each a document of
+/// bytes that the ring writes and reads: ASP.NET Core's `IXmlRepository`.
+/// `DirectoryKeyRepository` keeps them as files of a directory, on disk or
+/// in an `InMemoryFileSystem`; a store of another kind is a type of the
+/// program's that keeps documents by name.
+///
+/// A repository is shared by every process that is to read the others'
+/// payloads: each ring reads the documents again from time to time
+/// (`KeyRingOptions.refreshInterval`), and whenever a payload names a key
+/// it does not have.
+///
+/// ```sable
+/// struct Documents: KeyRepository {
+///     let stored = Mutex<U8[>..][>..]>([])
+///     fn documents() throws -> U8[>..][>..] {
+///         return stored.withLock { $0 }
+///     }
+///     fn store(_ document: U8[:], name: String) throws {
+///         stored.withLock { $0.append(document.toArray()) }
+///     }
+/// }
+/// let documents = Documents()
+/// let protector = DataProtector(purpose: "example", keyRing: KeyRing(repository: documents))
+/// _ = try! protector.protect([1])
+/// assert(try! documents.documents().count == 1)
+/// ```
+public protocol KeyRepository: Sendable {
+    /// Every document stored, in any order.
+    fn documents() throws -> U8[>..][>..]
+
+    /// Keeps the document, which no other has the name of: a name of
+    /// letters, digits and '-'.
+    fn store(_ document: U8[:], name: String) throws
+}
+
+/// A key repository of a directory's files, one a document, named
+/// `<name>.json`: what several processes of one machine, or of a shared
+/// volume, share. The directory is made as the first document is stored.
+/// Each file is written whole under another name and then renamed, so that
+/// a ring that reads meanwhile sees all of it or nothing.
+///
+/// Keys are kept as they are, readable by whoever reads the files, unless
+/// the ring encrypts them (`KeyRingOptions.keyEncryptor`): give the
+/// directory to the program's user alone either way.
+///
+/// ```sable
+/// let files = InMemoryFileSystem()
+/// let ring = KeyRing(repository: DirectoryKeyRepository("keys", files: files))
+/// let key = try! ring.defaultKey()
+/// assert(files.exists("keys/key-\(key.id).json"))
+/// ```
+public struct DirectoryKeyRepository: KeyRepository {
+    /// The directory the files are in.
+    public let directory: FilePath
+
+    /// The file system it is of.
+    public let files: any FileSystem
+
+    /// The repository of the directory, on disk unless another file system
+    /// is given.
+    public init(_ directory: some PathLike, files: any FileSystem = DiskFileSystem()) {
+        self.directory = directory.filePath
+        self.files = files
+    }
+
+    public fn documents() throws -> U8[>..][>..] {
+        var found: U8[>..][>..] = []
+        if !files.directoryExists(directory) {
+            return found
+        }
+
+        for name in try files.list(directory) {
+            if name.hasSuffix(".json") {
+                found.append(try files.readBytes(directory.appending(name)))
+            }
+        }
+
+        return found
+    }
+
+    public fn store(_ document: U8[:], name: String) throws {
+        try files.createDirectory(directory, recursive: true)
+        let partial = directory.appending(name + ".partial")
+        try files.writeBytes(partial, document)
+        try files.rename(from: partial, to: directory.appending(name + ".json"), overwrite: true)
+    }
+}

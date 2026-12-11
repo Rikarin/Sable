@@ -107,7 +107,9 @@ A generator runs over two kinds of package:
 The standard library's modules have generators too, in
 `lib/<Module>/generators/`, embedded in the compiler (`LibraryGenerators`).
 They run for every package with a file that imports the module, and their
-attributes are known in the files that do: Sable.Diagnostics' `@events`
+attributes are known in the files that do: Sable.CommandLine's
+`@commandLine` (and `@option`, `@flag` and `@argument` on its fields),
+Sable.Diagnostics' `@events`
 (and `@event` on its methods), Sable.DependencyInjection's
 `@injectable` and `@container`, Sable.Localization's `@localizable` (which
 reads the package's inputs, §8.3), Sable.Syntax's `@syntax`,

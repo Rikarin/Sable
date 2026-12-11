@@ -1699,10 +1699,11 @@ let runtime = #embed(directory: "../../runtime", matching: "*.c")
 What is embedded is string literals: the binder turns `#embed` into them, so
 SIL, the interface and IR see constants, a library's interface carries them
 in its SIL, and nothing is read at run time. A build is keyed by what each
-file embeds as well as by its text (`EmbeddedFiles.Fingerprint`). Not yet:
-bytes rather than text (no file the compiler carries needs them), and
-`#embed` in a file of the standard library itself, which is no file on disk
-inside the compiler (S3690).
+file embeds as well as by its text (`EmbeddedFiles.Fingerprint`). A
+program's bytes rather than text are `#embed("logo.png", bytes: true)` (#608;
+no file the compiler carries needs them). Not yet: `#embed` in a file of the
+standard library itself, which is no file on disk inside the compiler
+(S3690).
 
 ## The baseline
 

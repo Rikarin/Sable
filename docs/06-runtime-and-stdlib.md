@@ -1359,7 +1359,7 @@ Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
                     Glob, FileMatcher (include and exclude globs; .NET's
                     FileSystemGlobbing), Temp (files and directories removed as they are
                     let go), FileSystem (DiskFileSystem, InMemoryFileSystem
-                    for tests, CompositeFileSystem of layers), FileWatcher (below; renames, filters),
+                    for tests and of what a program embeds, CompositeFileSystem of layers), FileWatcher (below; renames, filters),
                     PathLike (a String or a
                     FilePath), FilePath (platform bytes, POSIX and Windows rules:
                     drives, UNC, verbatim; components, lexical
@@ -1711,7 +1711,11 @@ Sable.Hosting       ApplicationBuilder and Host (services started in order,
 Sable.CommandLine   ArgumentParser (options, flags, arguments by position,
                     subcommands; environment fallbacks, defaults, choices,
                     response files; help, usage, --version; errors that
-                    suggest what was meant), ParsedArguments, ArgumentToken;
+                    suggest what was meant; aliases, hidden ones, actions
+                    and run, styled help; completion scripts for bash, zsh,
+                    fish and PowerShell), ParsedArguments, ArgumentToken;
+                    ParsableCommand, which @commandLine derives from a
+                    struct's fields;
                     ProgressBar, ProgressGroup, ProgressTarget (bars redrawn
                     in place on a terminal, nothing elsewhere)
 Sable.Configuration ConfigurationBuilder and Configuration (providers layered,
@@ -3286,6 +3290,19 @@ imports nothing and reads its zones through `Sable.Core`'s `Runtime`.
 - **The interpreter** makes the same calls on POSIX, through the C library;
   on Windows it makes .NET's, whose recursive removal follows no reparse
   point but is by path.
+- **File providers.** .NET's `IFileProvider` is `FileSystem`: its physical
+  provider `DiskFileSystem`, its embedded one an `InMemoryFileSystem` made
+  of what the program carries (`InMemoryFileSystem(embedded:
+  #embed(directory: "wwwroot", bytes: true))`, spec/SYNTAX.md §21.1), its
+  composite `CompositeFileSystem`, and FileSystemGlobbing's `Matcher`
+  `FileMatcher`. A provider's root is its user's: `StaticFileMiddleware`
+  and `StaticAssets` take one, so `DiskFileSystem` has none of its own. A
+  provider's change tokens (`Watch(filter)`) are not on `FileSystem`
+  (#608): the disk's changes are `FileWatcher`'s, which configuration's
+  reload already uses, and memory and what is embedded do not change but
+  by the program's own writes; a cache's entry that goes with a change
+  takes a `CancellationToken` (`CacheEntryOptions.expiresWhen`), which a
+  watcher's events cancel.
 
 ### Processes and signals
 
@@ -3892,6 +3909,13 @@ provider.withScope { scope in
 - **Keys.** A service is known by its `Type` and, for a keyed one, a string.
   It is kept as an `any Any` and given as the type asked for, so one that only
   the running program knows is a service like any other: `resolve(type)`.
+  Keys of any `Equatable` type, and .NET's `KeyedService.AnyKey` (one
+  registration answering every key), are not done (#608): Sable has no
+  literal protocols, so a key of a type of its own would make every
+  `key: "hot"` written today a `key: AnyKey("hot")`, and an enum's key is
+  its `rawValue` or its description, a string all the same; a registration
+  for any key would need the key asked for given to its closure, which the
+  provider's entries, made once per key, do not have.
 - **Open generics.** `addScoped(open: Repository.self, SqlRepository.self)`
   takes two `GenericType`s (§6.2). Asked for `any Repository<Order>`, the
   provider reads the type arguments from its metadata, makes
@@ -4522,9 +4546,30 @@ the usage and a pointer to `--help` to the standard error with 2.
   while drawn is erased, and one left on standard error by an exit, a panic
   or Ctrl-C is erased by the runtime as it undoes raw mode
   (`Console.statusLines`).
-- **Not yet.** A declarative form (a generator over a struct's fields, as
-  the issue sketches with `@derive(CommandLine)`), shell completion
-  scripts, and styling the help when it is written to a terminal.
+- **Completions.** `completionScript(for:)` writes a bash, zsh, fish or
+  PowerShell script (`CompletionShell`, `Parsable` for a `completions
+  <shell>` argument) that completes each level's subcommands, options,
+  choices and file names; what is hidden is not completed.
+- **Commands.** An option, a flag or a subcommand has `aliases`; one
+  `isHidden` (`hidden()`) is taken but neither shown, completed nor
+  suggested. `action(_:)` is what a command does, and `run()` parses and
+  does the action of the command given, or its nearest parent's, giving
+  the status. Help written by `parseOrExit` or `run` to a terminal is
+  styled as clap's (headings bold and underlined, names bold).
+- **Derived.** `@commandLine` on a struct (a library generator, docs/08,
+  so the library's interface is kept: what it writes is source in the
+  program) writes its conformance to `ParsableCommand`: `parser()`, an
+  option, a flag or an argument for each stored field, named in kebab
+  case, and `init(parsed:)`, which reads them back, so `Serve.parse(args)`
+  is a `Serve`. A field's type says what it is: a `Bool` a flag, an
+  optional one that may be missing, an array one that repeats, one with a
+  value where it is declared keeps it, any other is required; `@option`,
+  `@flag` (on an `Int`, counted) and `@argument` take `ArgumentParser`'s
+  own arguments and `name:`. `subcommands: [Check.self]` adds each one's
+  parser; what was parsed is read into the subcommand's type with its own
+  `init(parsed:)`. swift-argument-parser's `@derive`-like spelling,
+  `@derive(CommandLine)`, is not used: `@derive` is the compiler's
+  (§6.5), and a generator is how the library derives code of its own.
 
 ### Configuration
 

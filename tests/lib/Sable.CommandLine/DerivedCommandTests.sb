@@ -1,0 +1,96 @@
+module DerivedCommandTests
+
+// Commands '@commandLine' derives from a struct's fields (Sable.CommandLine's
+// ParsableCommand): options, flags and arguments by type, their defaults,
+// what '@option', '@flag' and '@argument' say, and subcommands.
+
+import Sable.CommandLine
+import Sable.Testing
+
+@commandLine(about: "Serves a site.", version: "1.2")
+struct Serve {
+    @option(short: 'p', help: "The port", environment: "SERVE_PORT")
+    var port = 8080
+
+    var host: String?
+
+    @flag(short: 'v', help: "Say more")
+    var verbose: Int = 0
+
+    var dryRun: Bool
+
+    @option(name: "root", aliases: ["base"])
+    var siteRoot: String
+
+    var tag: String[>..]
+
+    @argument(help: "What to serve")
+    var paths: String[>..]
+}
+
+@commandLine(name: "tool", subcommands: [Check.self, Serve.self])
+struct Tool {
+    var quiet = false
+}
+
+@commandLine(name: "check")
+struct Check {
+    var strict = false
+
+    @argument
+    var file: String?
+}
+
+@test
+fn eachFieldIsReadByItsType() throws {
+    let serve = try Serve.parse(["-vv", "--host", "example", "--dry-run", "--base", "www", "--tag", "a", "--tag", "b", "one", "two"])
+    expect(serve.port == 8080 && serve.host == "example" && serve.verbose == 2)
+    expect(serve.dryRun && serve.siteRoot == "www")
+    expect(serve.tag == ["a", "b"] && serve.paths == ["one", "two"])
+}
+
+@test
+fn whatIsNotGivenKeepsItsDefaultOrIsMissing() throws {
+    let serve = try Serve.parse(["--root", "www"])
+    expect(serve.port == 8080 && serve.host == none && serve.verbose == 0 && !serve.dryRun)
+    expect(serve.tag.isEmpty && serve.paths.isEmpty)
+    expect(try Serve.parse(["--root", "www"], environment: ["SERVE_PORT": "9000"]).port == 9000)
+    expect(try Serve.parse(["-p", "1", "--root", "www"]).port == 1)
+    expect(Serve.parseOrExit(["--root", "www", "-p", "2"], environment: [:]).port == 2)
+}
+
+@test
+fn parseOrExitEndsTheProgramOnAValueNotRead() {
+    let failed = expectExit(2) {
+        _ = Serve.parseOrExit(["--root", "www", "--port", "many"], environment: [:])
+    }
+    expect(failed?.errors.hasPrefix("error: 'many' is not a value of 'port'") ?? false)
+}
+
+@test
+fn aRequiredOptionAndABadValueAreErrors() {
+    expectThrows(ArgumentParseError.self) { _ = try Serve.parse([]) }
+    expectThrows(ArgumentParseError.self) { _ = try Serve.parse(["--root", "www", "--port", "many"]) }
+}
+
+@test
+fn theHelpIsTheParsers() {
+    let help = Serve.parser().help()
+    expect(help.contains("Serves a site."))
+    expect(help.contains("--port"))
+    expect(help.contains("--dry-run"))
+    expect(help.contains("--root"))
+    expect(Serve.parser().name == "serve")
+    expect(Tool.parser().help().contains("check"))
+    expectThrows(ArgumentParseError.self) { _ = try Serve.parse(["--version"]) }
+}
+
+@test
+fn aSubcommandIsReadIntoItsOwnType() throws {
+    let parsed = try Tool.parser().parse(["--quiet", "check", "--strict", "site.toml"])
+    expect(parsed.subcommand == "check")
+    let check = try Check(parsed: parsed)
+    expect(check.strict && check.file == "site.toml")
+    expect(try Tool(parsed: parsed).quiet)
+    expect(try Tool.parser().parse(["serve", "--root", "www"]).subcommand == "serve")
+}

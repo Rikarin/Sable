@@ -1458,11 +1458,12 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     WebSocket (RFC 6455), client and server, with
                     permessage-deflate (RFC 7692), fragments, a keep-alive
                     of pings on a Clock, its messages an AsyncSequence and
-                    over a stream of HTTP/2 (RFC 8441), and a client's
-                    over HTTP/3's too (RFC 9220); ServerSentEvent and
-                    ServerSentEventReader (HTML's text/event-stream, as an
-                    EventSource reads it). Not yet: QPACK's dynamic table,
-                    HTTP/3 server push, a server's WebSocket over HTTP/3
+                    over a stream of HTTP/2 (RFC 8441) or HTTP/3 (RFC
+                    9220); ServerSentEvent and ServerSentEventReader
+                    (HTML's text/event-stream, as an EventSource reads
+                    it); fields' typed values and DigestAuthHandler
+                    ("Typed fields", below). Not yet: QPACK's dynamic
+                    table, HTTP/3 server push
 Sable.Net.Grpc      gRPC's client over HTTP/2: GrpcChannel (an address
                     and its connections, or any HttpHandler, as a
                     FakeHttpHandler in tests), GrpcCall (unary, a server's
@@ -4184,13 +4185,89 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
   `HttpError` (`Timeout`, `Cancelled`, or `Rejected` with the strategy's
   error). `ResiliencePipeline<HttpResponse>.standardHttp` is
   `AddStandardResilienceHandler`'s pipeline, retrying 408, 429, 5xx and
-  errors and waiting as `Retry-After` says, in seconds. `RetryHandler`
+  errors and waiting as `Retry-After` says (`RetryAfter`: seconds, or an
+  HTTP date after the response's `Date`). `RetryHandler`
   (Sable.Net.Http) stays for the core library's own use, which cannot
   import an extension.
 - **What is not here**: strategies of the program's own, an action of its
-  own for each hedged attempt, `Retry-After` as an HTTP date, and
-  registering pipelines by key in a container (a named HTTP client has its
-  own: `addResilience`, `addStandardResilience`).
+  own for each hedged attempt, and registering pipelines by key in a
+  container (a named HTTP client has its own: `addResilience`,
+  `addStandardResilience`).
+
+### Typed fields, and what networking leaves out
+
+`Sable.Net.Http` reads and writes the fields whose values have a grammar
+of their own as values of a type, each `Parsable` and `Formattable`, and
+`HttpHeaders` has them as properties (none for a field missing or not of
+its type, a field set to none removed): `MediaType` (`mediaType`, and
+`accept`'s ranges, weighed and matched as RFC 9110 §12.5.1 has it),
+`CacheControl` (RFC 9111 §5.2, RFC 8246, RFC 5861), `EntityTag` and
+`EntityTagCondition` (`eTag`, `ifMatch`, `ifNoneMatch`), `HttpRange`,
+`ByteRange` and `ContentRange` (`range`, `contentRange`),
+`ContentDisposition` (RFC 6266 and RFC 7578, `filename*` of RFC 8187),
+`AuthenticationHeader` (`authorization`, and `wwwAuthenticate`'s
+challenges, a comma between two parameters told from one before another
+scheme), `RetryAfter`, and `HttpDate` (IMF-fixdate, and RFC 850's and
+asctime's read). They share one lexer of tokens, quoted strings and
+parameters (`HeaderParameter`). Sable.Web's negotiation, static files,
+downloads and multipart forms, the server's `Date`, Basic and Bearer
+credentials and Sable.Resilience's `Retry-After` are read and written
+through them; no module parses these fields by itself.
+
+`DigestAuthHandler` answers a Digest challenge (RFC 7616): SHA-256 before
+MD5, each with or without `-sess`, `userhash`, `username*` for a user that
+is not ASCII, the nonce kept and counted for later requests and answered
+again when it is stale. A request of HTTP/1.1 that has
+`Expect: 100-continue` and a body sends its head alone and the body once
+`100 Continue` comes or `expect100ContinueTimeout` (a second) has passed;
+a final status first is the answer, the body not sent and the connection
+not kept. Both ends of a TLS connection export keying material
+(`exportKeyingMaterial`: RFC 8446 §7.5, RFC 5705 for TLS 1.2), the same
+bytes as OpenSSL's; `Dns.hostName(of:)` is reverse DNS.
+
+What #604 asked for that is not here, and why:
+
+- **The system's proxy settings** on Windows and macOS. A program takes
+  `http_proxy`, `https_proxy`, `all_proxy` and `no_proxy`, or an
+  `HttpProxy` it is given. The systems' own settings are mostly a proxy
+  auto-config script (WPAD, a `.pac` URL), which is JavaScript: running
+  one needs an engine the library does not have, and taking the static
+  settings alone would route the same machine's requests one way here
+  and another in the browser. Not yet.
+- **`Expect: 100-continue` over HTTP/2 and HTTP/3.** The body is sent at
+  once, as RFC 9110 lets a client: a stream refused early is reset, and
+  costs no connection.
+- **Digest's SHA-512/256 and `auth-int`.** Sable.Crypto has no SHA-512/256
+  (SHA-512 of other initial values), and `auth-int` hashes the whole body
+  before it is sent, which a streamed body cannot have; a challenge of
+  either alone is given back as the 401 it is. Few servers offer them
+  without SHA-256 or MD5 beside.
+- **OCSP stapling.** Sable.Crypto.X509 has no OCSP (X.509, below):
+  revocation is by the lists a verifier is given. A stapled response
+  that is not checked is worth nothing, and checking one is reading
+  OCSP's responses and their signers' certificates. Not yet: with OCSP.
+- **A datagram's destination and interface** (`IP_PKTINFO`, .NET's
+  `ReceiveMessageFrom`) and sending from a chosen source address. It is
+  recvmsg's and sendmsg's control data on each system (`IP_PKTINFO` and
+  `IPV6_PKTINFO` on Linux, `IP_RECVDSTADDR` on macOS, WSARecvMsg and
+  WSASendMsg on Windows) through the receive and send paths that ECN and
+  GSO already take, and a server bound to a wildcard address meanwhile
+  binds a socket to each of its addresses instead. Not yet.
+- **A lookup that stops when cancelled.** The system's resolver cannot
+  be told to stop: `getaddrinfo` runs on a thread of the runtime's, and a
+  task that is cancelled or out of time returns at once, the thread left
+  to end by itself (32 at most). Stopping one needs each system's own
+  asynchronous resolver (glibc's `getaddrinfo_a`, which musl has not;
+  `GetAddrInfoExW` and `GetAddrInfoExCancel` on Windows;
+  `DNSServiceGetAddrInfo` on macOS), three paths for what the caller
+  already does not wait for. Not yet.
+- **An interface's gateways, DNS servers and statistics.** They are each
+  system's routing table and resolver configuration (a netlink route dump
+  and resolv.conf on Linux, the routing sysctl and SystemConfiguration on
+  macOS, `GetAdaptersAddresses` on Windows), and the DNS servers of
+  systemd-resolved, macOS and Windows are per interface while resolv.conf's
+  are not: `NetworkStatistics` has the machine's TCP and UDP counters, and
+  no interface's. Not yet.
 
 ### HTTP client factory
 

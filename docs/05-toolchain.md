@@ -165,6 +165,10 @@ A name, or part of one, selects tests (`--exact` all of it; a function's name
 is then all its cases). `--filter` takes an expression: `tag:`, `name:` and
 `file:` terms — a bare word is a name's — put together with `&`, `|`, `!` and
 parentheses, `*` standing for any text: `--filter 'tag:fast & !name:*Slow*'`.
+Given more than once, `--filter` selects the tests any of its expressions
+selects, as `|` between them would (`--filter tag:fast --filter parse` is
+`--filter '(tag:fast) | (parse)'`), as several names do; a test the
+expressions select must still have one of the names given, if any.
 
 `--junit <path>` and `--trx <path>` write the results as JUnit's XML and as
 Visual Studio's TRX, for a CI to show; `--json <path>` as JSON, an object a line
@@ -1478,7 +1482,7 @@ affected, and the library modules affected that declare `@test`s; with
 `--doc`, the doc examples of the library modules affected too. A package's
 snapshot cases run first, as `sable test` runs them, those selected alone,
 and without its harness when nothing else of it is selected. A package's are run in its harness, under a
-`--filter` of their files' names (put together with one given); a program,
+`--filter` of their files' names (put together with those given); a program,
 or a module of a package of many, by its directory. Nothing else is built.
 A harness all of whose tests are selected runs with no filter of files;
 otherwise the filter names the files selected or, shorter, excludes those

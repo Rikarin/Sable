@@ -1007,3 +1007,86 @@ fn main() {
 //=== an-existential-is-written-out-as-the-value-it-holds-optimised
 //@ source: an-existential-is-written-out-as-the-value-it-holds
 //@ run: run -O2
+//=== a-protocol-extension-method-the-body-of-which-is-not-compiled-once-is-called-on-an-opened-value
+// A member of a protocol's extension whose body cannot be compiled once
+// ('Self.rules(&r)' of a 'Rules<Self>'), called on an 'any Validatable':
+// the instance for the type the value is, chosen by its metadata — where
+// the existential is made (specialised) and in a function compiled once
+// that casts its value to it. A requirement taking 'inout Self' is called
+// through its table from code compiled once (#TBD).
+module Test
+struct Rules<T> {
+    var count: Int = 0
+    fn validate(_ value: T) -> Int => count
+}
+
+protocol Validatable {
+    static fn rules(_ r: inout Rules<Self>)
+    static fn touch(_ value: inout Self)
+}
+
+extension Validatable {
+    async fn validate(_ label: String, _ extra: Int = 1) -> String {
+        var r = Rules<Self>()
+        Self.rules(&r)
+        return "\(label) \(r.validate(self) + extra)"
+    }
+
+    fn touched() -> Self {
+        var copy = self
+        Self.touch(&copy)
+        return copy
+    }
+}
+
+protocol Named {
+    fn name() -> String
+}
+
+struct Name: Validatable, Named {
+    var text: String
+    static fn rules(_ r: inout Rules<Name>) { r.count = 10 }
+    static fn touch(_ value: inout Name) { value.text += "!" }
+    fn name() -> String => text
+}
+
+struct Age: Validatable, Named {
+    var years: Int
+    static fn rules(_ r: inout Rules<Age>) { r.count = 18 }
+    static fn touch(_ value: inout Age) { value.years += 1 }
+    fn name() -> String => "age \(years)"
+}
+
+struct Plain: Named {
+    fn name() -> String => "plain"
+}
+
+// Compiled once: called with an opened existential.
+fn check<T: Named>(_ value: T) async -> String {
+    if let v = value as? any Validatable {
+        return await v.validate(value.name())
+    }
+
+    return "\(value.name()) not validatable"
+}
+
+fn touchedName<T: Named & Validatable>(_ value: T) -> String => value.touched().name()
+
+@main
+async fn main() {
+    let direct: any Validatable = Age(years: 3)
+    print(await direct.validate("direct", 2))
+    let held: (any Named)[] = [Name(text: "a"), Age(years: 40), Plain()]
+    for each in held {
+        print(await check(each))
+    }
+
+    let touchable: (any Named & Validatable)[] = [Name(text: "b"), Age(years: 7)]
+    for each in touchable {
+        print(touchedName(each))
+    }
+}
+//=== a-protocol-extension-method-the-body-of-which-is-not-compiled-once-is-called-on-an-opened-value-in-sil
+//@ source: a-protocol-extension-method-the-body-of-which-is-not-compiled-once-is-called-on-an-opened-value
+//@ run: dump sil
+//@ view: grep ^sil @Test\.(check|touchedName|Validatable\.\w+)\$generic :

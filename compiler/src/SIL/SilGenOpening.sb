@@ -1231,3 +1231,135 @@ extension FunctionLowering {
         return result
     }
 }
+
+extension FunctionLowering {
+    /// A member of a protocol's extension called on a value of a type an
+    /// opened existential or Type made known by its metadata alone, whose
+    /// body cannot be compiled once ('Self.rules(&r)' of a 'Rules<Self>'):
+    /// the instance for each type of the program that conforms, called
+    /// with the value copied out as that type, the one its metadata is
+    /// chosen as the program runs; a trap for a type none is made for (an
+    /// instance of a generic type). Its arguments are evaluated once, before
+    /// it. None, with nothing emitted, for a call it cannot serve: one that
+    /// changes the value, or whose arguments or result are of the type.
+    static var dispatchedConformers: Int => 64
+
+    fn conformerDispatch(_ call: BoundCall, _ callee: FunctionSymbol, _ bound: TypeSubstitution) -> (value: SilValue?)? {
+        guard let owner = SilGen.ownerOf(callee), owner.typeKind == .Protocol, callee.containingSymbol is ExtensionSymbol, !callee.isMutating, !callee.isStatic,
+            SilGen.hasSelf(callee), let selfParameter = owner.originalDefinition.selfTypeParameter, let receiver = call.receiver,
+            let opened = bound.lookup(selfParameter) as? TypeParameterSymbol, let metadata = genericMetadata[opened] else {
+            return none
+        }
+
+        // Only Self is the opened type: what else the callee is generic
+        // over, its arguments and its result are known here.
+        for parameter in bound.parameters where parameter !== selfParameter {
+            if let given = bound.lookup(parameter), SilGen.mentions(given, [opened]) {
+                return none
+            }
+        }
+
+        if SilGen.mentions(call.type, [opened]) || call.arguments.contains(where: { SilGen.mentions($0.type, [opened]) }) {
+            return none
+        }
+
+        for parameter in callee.parameters {
+            if parameter.modifier != .None && parameter.modifier != .In || parameter.isVariadic || parameter.isByReference {
+                return none
+            }
+        }
+
+        // An instance for each, made for this call: not for a protocol
+        // half the program conforms to.
+        let conformers = generator.conformingTypes(owner.originalDefinition)
+        if conformers.isEmpty || conformers.count > FunctionLowering.dispatchedConformers {
+            return none
+        }
+
+        guard let resultType = lowerType(call.type) else {
+            return none
+        }
+
+        guard let selfValue = borrow(receiver) else {
+            return (value: none)
+        }
+
+        // The arguments, evaluated once, read by each call as values
+        // evaluated already (a copy each), let go after it.
+        var reads: BoundExpression[>..] = []
+        var values: SilValue[>..] = []
+        for i in 0..<call.arguments.count {
+            guard let value = expression(call.arguments[i]) else {
+                return (value: none)
+            }
+
+            let read = BoundParameterAccess(call.arguments[i].syntax, ParameterSymbol.synthetic("$\(i)", symbol, call.arguments[i].type))
+            let kept = owned(value)
+            evaluated[read] = kept
+            reads.append(read)
+            values.append(kept)
+        }
+
+        defer {
+            for read in reads {
+                evaluated.remove(read)
+            }
+        }
+
+        let returnsValue = resultType != .unit
+        let after = function.addBlock()
+        var joined: SilValue = UnitValue.instance
+        if returnsValue {
+            joined = after.addArgument(resultType)
+        }
+
+        for conformer in conformers {
+            guard let lowered = lowerType(conformer) else {
+                continue
+            }
+
+            let one = function.addBlock()
+            let next = function.addBlock()
+            let same = emit(BuiltinInst("metadata_equal", .bool, [metadata, emit(MetadataInst(generator.metadataType(conformer, lowered)))]))
+            jump(CondBranchInst(same, one, [], next, []))
+
+            current = one
+            let copy = emit(BuiltinInst("opaque_copy_as", lowered, [selfValue]))
+            let selfAs = BoundParameterAccess(receiver.syntax, ParameterSymbol.synthetic("self", symbol, conformer))
+            evaluated[selfAs] = copy
+            var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            for parameter in bound.parameters {
+                if parameter === selfParameter {
+                    map[parameter] = conformer
+                } else if let known = bound.lookup(parameter) {
+                    map[parameter] = known
+                }
+            }
+
+            let made = BoundCall(call.syntax, selfAs, callee, reads, type: call.type)
+            made.substitution = SilGen.withAssociatedTypes(callee, TypeSubstitution(map))
+            let value = expression(made)
+            evaluated.remove(selfAs)
+            if current != none {
+                var results: SilValue[>..] = []
+                if returnsValue, let result = value {
+                    results.append(owned(result))
+                }
+
+                destroy(copy)
+                branch(after, results)
+            }
+
+            current = next
+        }
+
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "no instance of '\(callee.name)' is made for the type the value is"))
+        jump(UnreachableInst())
+        current = after
+        for value in values {
+            destroy(value)
+        }
+
+        return (value: joined)
+    }
+}

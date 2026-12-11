@@ -15,9 +15,11 @@ import Sable.Time
 /// challenge it made. `UserManager` makes the challenges and keeps the
 /// passkeys; this is the ceremonies' checks alone.
 ///
-/// Attestation of the formats "none" and "packed" (self, and of a
-/// certificate chain, checked against `attestationRoots` where they are
-/// given) is checked; another format is refused. Credential keys of ES256,
+/// Attestation of the formats "none", "packed" (self, or of a certificate
+/// chain), "fido-u2f", "apple" and "android-key" is checked, each chain
+/// against `attestationRoots` where they are given; another format ("tpm")
+/// is refused. An Android key's origin and purpose are taken from its
+/// software and secure hardware lists alike. Credential keys of ES256,
 /// ES384, ES512, EdDSA (Ed25519), RS256 and PS256.
 ///
 /// ```sable
@@ -110,7 +112,7 @@ public struct RelyingParty: Sendable {
 
         var signed = authenticatorData
         signed.append(contentsOf: Sha256.hash(registration.clientDataJson).bytes)
-        try checkAttestation(format, statement, signed, key, credential.aaguid, time)
+        try checkAttestation(format, statement, signed, key, credential, time)
         return Passkey {
             credentialId: credential.id,
             publicKey: credential.publicKey,
@@ -216,7 +218,7 @@ public struct RelyingParty: Sendable {
 
     // The attestation statement of the format, of the signed data (the
     // authenticator's data and the client's data's hash).
-    fn checkAttestation(_ format: String, _ statement: CborValue, _ signed: U8[:], _ key: CoseKey, _ aaguid: U8[:], _ time: UtcDateTime) throws(IdentityError) {
+    fn checkAttestation(_ format: String, _ statement: CborValue, _ signed: U8[:], _ key: CoseKey, _ credential: AttestedCredential, _ time: UtcDateTime) throws(IdentityError) {
         if format == "none" {
             if case .Map(let entries) = statement {
                 if entries.isEmpty && attestationRoots == none {
@@ -227,10 +229,22 @@ public struct RelyingParty: Sendable {
             throw rejected(attestationRoots == none ? "an attestation of none that says something" : "the credential has no attestation")
         }
 
-        if format != "packed" {
+        if format == "packed" {
+            try checkPacked(statement, signed, key, credential.aaguid, time)
+        } else if format == "fido-u2f" {
+            try checkFidoU2f(statement, signed, key, credential, time)
+        } else if format == "apple" {
+            try checkApple(statement, signed, key, time)
+        } else if format == "android-key" {
+            try checkAndroidKey(statement, signed, key, time)
+        } else {
             throw rejected("the attestation format '\(format)' is not one checked")
         }
+    }
 
+    // §8.2: a signature of the signed data by the credential's own key (self
+    // attestation), or by an attestation certificate's.
+    fn checkPacked(_ statement: CborValue, _ signed: U8[:], _ key: CoseKey, _ aaguid: U8[:], _ time: UtcDateTime) throws(IdentityError) {
         guard let algorithm = statement["alg"]?.int else {
             throw rejected("a packed attestation has no algorithm")
         }
@@ -239,7 +253,7 @@ public struct RelyingParty: Sendable {
             throw rejected("a packed attestation has no signature")
         }
 
-        guard let chain = statement["x5c"] else {
+        if statement["x5c"] == none {
             // Self attestation: the credential's own key signs.
             if attestationRoots != none {
                 throw rejected("the credential's attestation is its own")
@@ -252,38 +266,13 @@ public struct RelyingParty: Sendable {
             return
         }
 
-        var certificates: Certificate[>..] = []
-        if case .Array(let items) = chain {
-            for item in items {
-                guard let der = cborBytes(item) else {
-                    throw rejected("a packed attestation's certificate is not bytes")
-                }
-
-                do {
-                    certificates.append(try Certificate.parse(der: der))
-                } catch {
-                    throw rejected("a packed attestation's certificate is not one")
-                }
-            }
-        }
-
-        if certificates.isEmpty {
-            throw rejected("a packed attestation has no certificate")
-        }
-
+        let certificates = try attestationCertificates("packed", statement)
         let leaf = certificates[0]
         guard let scheme = signatureAlgorithm(algorithm) else {
             throw rejected("a packed attestation of the COSE algorithm \(algorithm)")
         }
 
-        var leafKey: PublicKey? = none
-        do {
-            leafKey = try leaf.publicKey()
-        } catch {
-            throw rejected("the attestation certificate's key is not one known")
-        }
-
-        if !scheme.isValid(signature, for: signed, key: leafKey!) {
+        if !scheme.isValid(signature, for: signed, key: try certificateKey(leaf)) {
             throw rejected("the packed attestation's signature is not its certificate's")
         }
 
@@ -299,9 +288,164 @@ public struct RelyingParty: Sendable {
             }
         }
 
+        try checkChain(certificates, time)
+    }
+
+    // §8.6: a U2F authenticator's signature, by its one certificate's P-256
+    // key, of a byte 0, the relying party id's hash, the client's data's
+    // hash, the credential's id and its P-256 key, uncompressed.
+    fn checkFidoU2f(_ statement: CborValue, _ signed: U8[:], _ key: CoseKey, _ credential: AttestedCredential, _ time: UtcDateTime) throws(IdentityError) {
+        guard let signature = cborBytes(statement["sig"]) else {
+            throw rejected("a fido-u2f attestation has no signature")
+        }
+
+        let certificates = try attestationCertificates("fido-u2f", statement)
+        if certificates.count != 1 {
+            throw rejected("a fido-u2f attestation has \(certificates.count) certificates, not one")
+        }
+
+        let attesting = try certificateKey(certificates[0])
+        var point: U8[>..] = []
+        if case .P256(let own) = key.key {
+            point = own.bytes
+        }
+
+        var attestingIsP256 = false
+        if case .P256(_) = attesting {
+            attestingIsP256 = true
+        }
+
+        if !attestingIsP256 || point.isEmpty || key.algorithm != -7 {
+            throw rejected("a fido-u2f attestation of a key that is not P-256")
+        }
+
+        var data: U8[>..] = [0]
+        data.append(contentsOf: signed[0..<32])
+        data.append(contentsOf: signed[signed.count - 32...])
+        data.append(contentsOf: credential.id)
+        data.append(contentsOf: point)
+        if !SignatureAlgorithm.Ecdsa(.Sha256).isValid(signature, for: data, key: attesting) {
+            throw rejected("the fido-u2f attestation's signature is not its certificate's")
+        }
+
+        try checkChain(certificates, time)
+    }
+
+    // §8.8: Apple's anonymous attestation, of no signature: the leaf
+    // certificate's key is the credential's, and its extension holds the
+    // nonce, the hash of the signed data.
+    fn checkApple(_ statement: CborValue, _ signed: U8[:], _ key: CoseKey, _ time: UtcDateTime) throws(IdentityError) {
+        let certificates = try attestationCertificates("apple", statement)
+        let leaf = certificates[0]
+        guard let named = leaf.extension(appleNonceExtension) else {
+            throw rejected("the apple attestation certificate has no nonce")
+        }
+
+        // SEQUENCE { [1] EXPLICIT OCTET STRING }
+        var nonce: U8[>..] = []
+        do {
+            var reader = AsnReader(named.value, rules: .Der)
+            var sequence = try reader.readSequence()
+            var tagged = try sequence.readExplicit(.context(1))
+            nonce = try tagged.readOctetString().toArray()
+            try tagged.finish()
+            try sequence.finish()
+            try reader.finish()
+        } catch {
+            throw rejected("the apple attestation certificate's nonce is not one")
+        }
+
+        if !constantTimeEquals(nonce, Sha256.hash(signed).bytes) {
+            throw rejected("the apple attestation certificate is of another nonce")
+        }
+
+        if try certificateKey(leaf) != key.key {
+            throw rejected("the apple attestation certificate is of another key")
+        }
+
+        try checkChain(certificates, time)
+    }
+
+    // §8.4: a signature of the signed data by the leaf certificate's key,
+    // which is the credential's; the certificate's key description is of
+    // the client's data's hash, of a key the Keystore made, to sign, and
+    // not of every application.
+    fn checkAndroidKey(_ statement: CborValue, _ signed: U8[:], _ key: CoseKey, _ time: UtcDateTime) throws(IdentityError) {
+        guard let algorithm = statement["alg"]?.int else {
+            throw rejected("an android-key attestation has no algorithm")
+        }
+
+        guard let signature = cborBytes(statement["sig"]) else {
+            throw rejected("an android-key attestation has no signature")
+        }
+
+        let certificates = try attestationCertificates("android-key", statement)
+        let leaf = certificates[0]
+        let leafKey = try certificateKey(leaf)
+        guard let scheme = signatureAlgorithm(algorithm) else {
+            throw rejected("an android-key attestation of the COSE algorithm \(algorithm)")
+        }
+
+        if !scheme.isValid(signature, for: signed, key: leafKey) {
+            throw rejected("the android-key attestation's signature is not its certificate's")
+        }
+
+        if leafKey != key.key {
+            throw rejected("the android-key attestation certificate is of another key")
+        }
+
+        guard let described = leaf.extension(androidKeyExtension) else {
+            throw rejected("the android-key attestation certificate has no key description")
+        }
+
+        let description = try AndroidKeyDescription.parse(described.value)
+        if !constantTimeEquals(description.challenge, signed[signed.count - 32...]) {
+            throw rejected("the android-key attestation is of another challenge")
+        }
+
+        if description.allApplications {
+            throw rejected("the android-key attestation is of a key of every application")
+        }
+
+        if !description.generated || !description.signs {
+            throw rejected("the android-key attestation is not of a key the Keystore made to sign")
+        }
+
+        try checkChain(certificates, time)
+    }
+
+    // The certificates of a statement's x5c, the leaf first: one at least.
+    fn attestationCertificates(_ format: String, _ statement: CborValue) throws(IdentityError) -> Certificate[>..] {
+        let named = (format == "apple" || format == "android-key" ? "an " : "a ") + format
+        var certificates: Certificate[>..] = []
+        if let chain = statement["x5c"] {
+            if case .Array(let items) = chain {
+                for item in items {
+                    guard let der = cborBytes(item) else {
+                        throw rejected("\(named) attestation's certificate is not bytes")
+                    }
+
+                    do {
+                        certificates.append(try Certificate.parse(der: der))
+                    } catch {
+                        throw rejected("\(named) attestation's certificate is not one")
+                    }
+                }
+            }
+        }
+
+        if certificates.isEmpty {
+            throw rejected("\(named) attestation has no certificate")
+        }
+
+        return certificates
+    }
+
+    // The leaf and the rest chain to one of the roots, where they are given.
+    fn checkChain(_ certificates: Certificate[>..], _ time: UtcDateTime) throws(IdentityError) {
         if let roots = attestationRoots {
             do {
-                _ = try CertificateVerifier(roots: roots).verify(leaf, intermediates: certificates[1...], purpose: none, at: time)
+                _ = try CertificateVerifier(roots: roots).verify(certificates[0], intermediates: certificates[1...], purpose: none, at: time)
             } catch {
                 throw rejected("the attestation certificate does not chain to a root trusted: \(error.description())")
             }
@@ -337,6 +481,84 @@ public enum UserVerification: Sendable {
 // The FIDO extension of an attestation certificate that names the
 // authenticator's AAGUID: id-fido-gen-ce-aaguid.
 let aaguidExtension: ObjectIdentifier = ObjectIdentifier([1, 3, 6, 1, 4, 1, 45724, 1, 1, 4])
+
+// Apple's anonymous attestation certificate's nonce.
+let appleNonceExtension: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113635, 100, 8, 2])
+
+// An Android Keystore attestation certificate's key description.
+let androidKeyExtension: ObjectIdentifier = ObjectIdentifier([1, 3, 6, 1, 4, 1, 11129, 2, 1, 17])
+
+// The key of an attestation certificate.
+fn certificateKey(_ certificate: Certificate) throws(IdentityError) -> PublicKey {
+    do {
+        return try certificate.publicKey()
+    } catch {
+        throw rejected("the attestation certificate's key is not one known")
+    }
+}
+
+// What WebAuthn asks of an Android Keystore key description (§8.4.1): its
+// attestation challenge, and of its authorization lists, software's and
+// the secure hardware's together, whether the key is of every application,
+// was made by the Keystore (KM_ORIGIN_GENERATED) and is to sign
+// (KM_PURPOSE_SIGN).
+struct AndroidKeyDescription {
+    let challenge: U8[>..]
+    var allApplications: Bool
+    var generated: Bool
+    var signs: Bool
+
+    static fn parse(_ der: U8[:]) throws(IdentityError) -> AndroidKeyDescription {
+        do {
+            var reader = AsnReader(der, rules: .Der)
+            var sequence = try reader.readSequence()
+            _ = try sequence.readInt()
+            _ = try sequence.readEnumerated()
+            _ = try sequence.readInt()
+            _ = try sequence.readEnumerated()
+            var described = AndroidKeyDescription { challenge: try sequence.readOctetString().toArray(), allApplications: false, generated: false, signs: false }
+            _ = try sequence.readOctetString()
+            for _ in 0..<2 {
+                var list = try sequence.readSequence()
+                try described.read(&list)
+            }
+
+            return described
+        } catch {
+            throw rejected("the android-key attestation certificate's key description is not one")
+        }
+    }
+
+    // The entries of an authorization list WebAuthn asks about; the others
+    // are passed over.
+    mutating fn read(_ list: inout AsnReader) throws(AsnError) {
+        while !list.isAtEnd {
+            let tag = try list.peekTag()
+            if tag.tagClass == .ContextSpecific && tag.number == 1 {
+                var explicit = try list.readExplicit(.context(1))
+                var purposes = try explicit.readSetOf()
+                while !purposes.isAtEnd {
+                    let purpose = try purposes.readInt()
+                    if purpose == 2 {
+                        signs = true
+                    }
+                }
+            } else if tag.tagClass == .ContextSpecific && tag.number == 702 {
+                var explicit = try list.readExplicit(.context(702))
+                let origin = try explicit.readInt()
+                if origin == 0 {
+                    generated = true
+                }
+            } else {
+                if tag.tagClass == .ContextSpecific && tag.number == 600 {
+                    allApplications = true
+                }
+
+                _ = try list.readEncoded()
+            }
+        }
+    }
+}
 
 fn rejected(_ reason: String) -> IdentityError {
     return .PasskeyRejected(reason: reason)

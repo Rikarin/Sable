@@ -1,0 +1,371 @@
+module SocksProxyTests
+
+// HttpClientHandler through a SOCKS proxy (RFC 1928, RFC 1929, SOCKS4a),
+// against a SOCKS server of the test's own on loopback, which, once a
+// client's CONNECT is granted, is itself the server at the tunnel's end.
+// Tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Net.Http
+
+import HttpSupport
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Net.Tls
+import Sable.Testing
+import Sable.Text
+
+/// What the SOCKS server was asked: the version, the destination as it
+/// was sent ("name:port", or the address), and the user and password.
+struct Asked: Sendable {
+    var version: Int = 0
+    var destination: String = ""
+    var user: String = ""
+    var password: String = ""
+}
+
+/// What the test's SOCKS server does with a client.
+struct SocksBehaviour: Sendable {
+    /// The user and password it demands; none takes a client without.
+    var credentials: (String, String)? = none
+
+    /// The reply code it answers CONNECT with: 0 grants it.
+    var reply: Int = 0
+
+    /// TLS over the tunnel, its end's.
+    var tls: TlsServerOptions? = none
+
+    init(credentials: (String, String)? = none, reply: Int = 0, tls: TlsServerOptions? = none) {
+        self.credentials = credentials
+        self.reply = reply
+        self.tls = tls
+    }
+}
+
+/// Exactly so many bytes; none at the end.
+fn readExactly(_ tcp: TcpStream, _ count: Int) async -> U8[>..]? {
+    var bytes: U8[>..] = []
+    while bytes.count < count {
+        guard let got = try? await tcp.read(upTo: count - bytes.count) else {
+            return none
+        }
+
+        if got.isEmpty {
+            return none
+        }
+
+        bytes.append(contentsOf: got)
+    }
+
+    return bytes
+}
+
+/// The destination of a SOCKS5 request: of the address type, its bytes and
+/// port read.
+fn readDestination(_ tcp: TcpStream, _ type: U8) async -> String? {
+    var host = ""
+    if type == 1 {
+        guard let address = await readExactly(tcp, 4) else {
+            return none
+        }
+
+        host = "\(IpAddress.fromBytes(address)!)"
+    } else if type == 4 {
+        guard let address = await readExactly(tcp, 16) else {
+            return none
+        }
+
+        host = "[\(IpAddress.fromBytes(address)!)]"
+    } else {
+        guard let length = await readExactly(tcp, 1), let name = await readExactly(tcp, Int(length[0])) else {
+            return none
+        }
+
+        host = String.fromUtf8Lossy(name)
+    }
+
+    guard let port = await readExactly(tcp, 2) else {
+        return none
+    }
+
+    return "\(host):\(Int(port[0]) << 8 | Int(port[1]))"
+}
+
+/// A NUL-ended string of SOCKS4.
+fn readZeroEnded(_ tcp: TcpStream) async -> String? {
+    var bytes: U8[>..] = []
+    while true {
+        guard let one = await readExactly(tcp, 1) else {
+            return none
+        }
+
+        if one[0] == 0 {
+            return String.fromUtf8Lossy(bytes)
+        }
+
+        bytes.append(one[0])
+    }
+}
+
+/// The SOCKS handshake of a client answered as the behaviour says: what it
+/// asked, and whether the tunnel was granted.
+fn handshake(_ tcp: TcpStream, _ behaviour: SocksBehaviour) async -> (Asked, Bool) {
+    var asked = Asked()
+    guard let version = await readExactly(tcp, 1) else {
+        return (asked, false)
+    }
+
+    asked.version = Int(version[0])
+    if version[0] == 4 {
+        guard let head = await readExactly(tcp, 7), let user = await readZeroEnded(tcp) else {
+            return (asked, false)
+        }
+
+        asked.user = user
+        let port = Int(head[1]) << 8 | Int(head[2])
+        if head[3] == 0 && head[4] == 0 && head[5] == 0 && head[6] != 0 {
+            guard let name = await readZeroEnded(tcp) else {
+                return (asked, false)
+            }
+
+            asked.destination = "\(name):\(port)"
+        } else {
+            asked.destination = "\(IpAddress(head[3], head[4], head[5], head[6])):\(port)"
+        }
+
+        let granted = behaviour.reply == 0
+        try? await tcp.write([0, granted ? 0x5A : 0x5B, 0, 0, 0, 0, 0, 0])
+        return (asked, granted)
+    }
+
+    guard let count = await readExactly(tcp, 1), let methods = await readExactly(tcp, Int(count[0])) else {
+        return (asked, false)
+    }
+
+    if let (user, password) = behaviour.credentials {
+        if !methods.contains(2) {
+            try? await tcp.write([5, 0xFF])
+            return (asked, false)
+        }
+
+        try? await tcp.write([5, 2])
+        guard let header = await readExactly(tcp, 2), let name = await readExactly(tcp, Int(header[1])) else {
+            return (asked, false)
+        }
+
+        guard let length = await readExactly(tcp, 1), let secret = await readExactly(tcp, Int(length[0])) else {
+            return (asked, false)
+        }
+
+        asked.user = String.fromUtf8Lossy(name)
+        asked.password = String.fromUtf8Lossy(secret)
+        let accepted = asked.user == user && asked.password == password
+        try? await tcp.write([1, accepted ? 0 : 1])
+        if !accepted {
+            return (asked, false)
+        }
+    } else {
+        try? await tcp.write([5, 0])
+    }
+
+    guard let request = await readExactly(tcp, 4), let destination = await readDestination(tcp, request[3]) else {
+        return (asked, false)
+    }
+
+    asked.destination = destination
+    try? await tcp.write([5, U8(behaviour.reply), 0, 1, 127, 0, 0, 1, 0, 0])
+    return (asked, behaviour.reply == 0)
+}
+
+/// A SOCKS server that takes so many clients, and serves HTTP at the end of
+/// each tunnel it grants, answering by the closure; what each client asked.
+fn socksServer(_ listener: TcpListener, _ behaviour: SocksBehaviour, clients: Int = 1, _ answer: @escaping @Sendable (Received) -> Reply) async -> Asked[>..] {
+    var all: Asked[>..] = []
+    for number in 0..<clients {
+        guard let tcp = try? await listener.accept() else {
+            break
+        }
+
+        let (asked, granted) = await handshake(tcp, behaviour)
+        all.append(asked)
+        if !granted {
+            tcp.close()
+            continue
+        }
+
+        if let options = behaviour.tls {
+            guard let secured = try? await TlsStream.accept(tcp, options: options) else {
+                tcp.close()
+                continue
+            }
+
+            unsafe {
+                _ = await serveConnection(secured, secured, number, Log(), answer, { tcp.close() })
+            }
+        } else {
+            _ = await serveConnection(tcp, tcp, number, Log(), answer, { tcp.close() })
+        }
+    }
+
+    return all
+}
+
+fn through(_ proxy: String, tls: TlsClientOptions? = none) -> HttpClientHandler {
+    return directHandler { options in
+        options.proxy = HttpProxy(try! Url.parse(proxy))
+        if let given = tls {
+            options.tls = given
+        }
+    }
+}
+
+@test(arguments: ["socks5h", "socks5", "socks4a", "socks4"])
+fn anHttpRequestGoesThroughATunnelOfTheProxy(_ scheme: String) async throws {
+    let proxy = listen()
+    let server = Task.spawn {
+        await socksServer(proxy, SocksBehaviour()) { request in Reply(.ok, text: "\(request.head.target) \(request.head.headers["Host"] ?? "")") }
+    }
+
+    // A name the proxy resolves where the scheme says so; an address the
+    // client gives it otherwise, as this one's is.
+    let host = scheme.hasSuffix("h") || scheme == "socks4a" ? "origin.test" : "10.1.2.3"
+    let connections = through("\(scheme)://127.0.0.1:\(proxy.port)")
+    let client = HttpClient(connections)
+    expect(try await client.getText("http://\(host):8080/path?q=1") == "/path?q=1 \(host):8080")
+    connections.closeConnections()
+    proxy.close()
+    let asked = await server.value
+    require(asked.count == 1)
+    expect(asked[0].version == (scheme.hasPrefix("socks5") ? 5 : 4))
+    expect(asked[0].destination == "\(host):8080")
+}
+
+@test
+fn anHttpsRequestHasTlsOverTheTunnel() async throws {
+    let pki = TestPki(host: "secure.test")
+    let proxy = listen()
+    let behaviour = SocksBehaviour(tls: pki.serverOptions(["http/1.1"]))
+    let server = Task.spawn {
+        await socksServer(proxy, behaviour) { request in Reply(.ok, text: "secret") }
+    }
+
+    let connections = through("socks5h://127.0.0.1:\(proxy.port)", tls: pki.clientOptions())
+    let client = HttpClient(connections)
+    let response = try await client.get("https://secure.test/x")
+    expect(response.version == .Http11 && try await response.body.text() == "secret")
+    connections.closeConnections()
+    proxy.close()
+    expect((await server.value)[0].destination == "secure.test:443")
+}
+
+@test
+fn theProxysUserAndPasswordAreSent() async throws {
+    let proxy = listen()
+    let behaviour = SocksBehaviour(credentials: ("ada", "pa ss"))
+    let server = Task.spawn {
+        await socksServer(proxy, behaviour, clients: 2) { request in Reply(.ok, text: "in") }
+    }
+
+    let connections = through("socks5h://ada:pa%20ss@127.0.0.1:\(proxy.port)")
+    expect(try await HttpClient(connections).getText("http://origin.test/") == "in")
+    connections.closeConnections()
+    let wrong = through("socks5h://ada:nope@127.0.0.1:\(proxy.port)")
+    await expectThrows(saying: "the proxy failed: it refused the user and password") { _ = try await HttpClient(wrong).get("http://origin.test/") }
+    proxy.close()
+    let asked = await server.value
+    expect(asked[0].user == "ada" && asked[0].password == "pa ss" && asked[1].password == "nope")
+}
+
+@test
+fn aProxyThatWantsCredentialsNoneWereGivenForRefuses() async throws {
+    let proxy = listen()
+    let behaviour = SocksBehaviour(credentials: ("ada", "secret"))
+    let server = Task.spawn {
+        await socksServer(proxy, behaviour) { request in Reply(.ok, text: "in") }
+    }
+
+    let connections = through("socks5h://127.0.0.1:\(proxy.port)")
+    await expectThrows(saying: "the proxy failed: it takes none of the ways offered to authenticate") { _ = try await HttpClient(connections).get("http://origin.test/") }
+    proxy.close()
+    _ = await server.value
+}
+
+@test(arguments: [("socks5h", 5, "the proxy failed: it could not connect: host unreachable (4)"), ("socks4a", 1, "the proxy failed: it refused the connection (91)")])
+fn aConnectTheProxyRefusesFails(_ scheme: String, _ reply: Int, _ message: String) async throws {
+    let proxy = listen()
+    let behaviour = SocksBehaviour(reply: scheme == "socks5h" ? 4 : 1)
+    let server = Task.spawn {
+        await socksServer(proxy, behaviour) { request in Reply(.ok, text: "in") }
+    }
+
+    let connections = through("\(scheme)://127.0.0.1:\(proxy.port)")
+    await expectThrows(saying: message) { _ = try await HttpClient(connections).get("http://origin.test/") }
+    proxy.close()
+    _ = await server.value
+}
+
+@test
+fn socksProxiesAreKnownByTheirScheme() throws {
+    expect(HttpProxy(try Url.parse("socks5h://proxy:1080")).isSocks)
+    expect(HttpProxy(try Url.parse("SOCKS4A://proxy")).isSocks)
+    expect(!HttpProxy(try Url.parse("http://proxy:3128")).isSocks)
+}
+
+@test
+fn anIpv6AddressIsSentAsOne() async throws {
+    let proxy = listen()
+    let server = Task.spawn {
+        await socksServer(proxy, SocksBehaviour()) { request in Reply(.ok, text: "six") }
+    }
+
+    let connections = through("socks5h://127.0.0.1:\(proxy.port)")
+    expect(try await HttpClient(connections).getText("http://[2001:db8::1]:81/") == "six")
+    connections.closeConnections()
+    proxy.close()
+    expect((await server.value)[0].destination == "[2001:db8::1]:81")
+}
+
+@test
+fn socks4ReachesNoIpv6Address() async throws {
+    let proxy = listen()
+    let server = Task.spawn {
+        if let tcp = try? await proxy.accept() {
+            tcp.close()
+        }
+    }
+
+    let connections = through("socks4://127.0.0.1:\(proxy.port)")
+    await expectThrows(saying: "the request cannot be sent: SOCKS4 reaches no IPv6 address") { _ = try await HttpClient(connections).get("http://[2001:db8::1]/") }
+    proxy.close()
+    await server.value
+}
+
+@test
+fn aProxyThatIsNotSocks5Fails() async throws {
+    let proxy = listen()
+    let server = Task.spawn {
+        if let tcp = try? await proxy.accept() {
+            _ = await readExactly(tcp, 3)
+            try? await tcp.write("HTTP/1.1 400 Bad Request\r\n\r\n".utf8Bytes())
+            tcp.close()
+        }
+    }
+
+    let connections = through("socks5h://127.0.0.1:\(proxy.port)")
+    await expectThrows(saying: "the proxy failed: it does not speak SOCKS5") { _ = try await HttpClient(connections).get("http://origin.test/") }
+    proxy.close()
+    await server.value
+}
+
+@test(arguments: [(1, "general failure"), (2, "not allowed by its rules"), (3, "network unreachable"), (5, "connection refused"), (6, "TTL expired"), (7, "command not supported"), (8, "address type not supported"), (9, "an unknown reply")])
+fn eachReplyCodeSaysWhy(_ code: Int, _ why: String) async throws {
+    let proxy = listen()
+    let server = Task.spawn {
+        await socksServer(proxy, SocksBehaviour(reply: code)) { request in Reply(.ok, text: "in") }
+    }
+
+    let connections = through("socks5://127.0.0.1:\(proxy.port)")
+    await expectThrows(saying: "the proxy failed: it could not connect: \(why) (\(code))") { _ = try await HttpClient(connections).get("http://10.0.0.1/") }
+    proxy.close()
+    _ = await server.value
+}

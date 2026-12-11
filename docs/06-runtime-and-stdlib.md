@@ -1270,7 +1270,10 @@ Sable.Globalization Locale (BCP 47; current, invariant), numbers, money,
 Sable.Math          the elementary functions (sin, exp, pow, gamma, …),
                     generic over ElementaryFunctions; Complex<T> with
                     them all (Kahan's branch cuts, signed zeros, one point
-                    at infinity); integer math; interpolation
+                    at infinity); FourierTransform<T> (a plan for complex
+                    FFTs of any count, mixed radix, forward and inverse;
+                    Opus's and Vorbis's MDCTs go by it); integer math;
+                    interpolation
                     (saturate, inverseLerp, remap, smoothStep,
                     smootherStep; lerp is the floats' method), wrap,
                     pingPong, wrapAngle, deltaAngle, moveTowards, and

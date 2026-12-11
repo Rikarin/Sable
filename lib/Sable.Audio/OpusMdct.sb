@@ -4,19 +4,21 @@ import Sable.Math
 
 // CELT's inverse MDCT (RFC 6716 §4.3.7; clt_mdct_backward in its reference
 // implementation): a pre-rotation, an inverse complex FFT of a quarter of
-// the MDCT's size, a post-rotation and the windowed overlap of the halves,
-// for MDCTs of 1920 samples and of that halved 1 to 3 times. The FFT is
-// mixed-radix (2, 3, 4 and 5), decimating in time, and does not scale.
+// the MDCT's size (Sable.Math's FourierTransform, unscaled), a
+// post-rotation and the windowed overlap of the halves, for MDCTs of 1920
+// samples and of that halved 1 to 3 times.
 struct OpusMdct {
     // cos(2πi/1920), i from 0 to 480.
     var trig: F32[>..]
 
-    // e^(2πit/480), interleaved real and imaginary.
-    var twiddles: F32[>..]
+    // The FFTs of 480 points and of that halved 1 to 3 times.
+    let plans: FourierTransform<F32>[>..]
 
-    // Work of 960 floats each: the FFT's input and output.
-    var f: F32[>..]
-    var f2: F32[>..]
+    // The FFT's input and output, of 480 points; and the de-shuffled
+    // output, 960 floats.
+    var f2: Complex<F32>[>..]
+    var f: Complex<F32>[>..]
+    var shuffled: F32[>..]
 
     init() {
         trig = F32[>..](repeating: 0, count: 481)
@@ -24,79 +26,10 @@ struct OpusMdct {
             trig[i] = F32(F64.cos(2 * F64.pi * F64(i) / 1920))
         }
 
-        twiddles = F32[>..](repeating: 0, count: 960)
-        for t in 0..<480 {
-            let phase = 2 * F64.pi * F64(t) / 480
-            twiddles[2 * t] = F32(F64.cos(phase))
-            twiddles[2 * t + 1] = F32(F64.sin(phase))
-        }
-
-        f = F32[>..](repeating: 0, count: 960)
-        f2 = F32[>..](repeating: 0, count: 960)
-    }
-
-    // The radix of the FFT's first stage for `n` points: fours first, then
-    // a two, a three and a five.
-    @inline(always)
-    static fn radix(_ n: Int) -> Int {
-        if n % 4 == 0 {
-            return 4
-        } else if n % 2 == 0 {
-            return 2
-        } else if n % 3 == 0 {
-            return 3
-        }
-
-        return 5
-    }
-
-    // f[outAt..] = the inverse DFT of the n points of f2 from inAt, every
-    // inStride'th: by p DFTs of n/p points, then p-point DFTs across them.
-    mutating fn inverseFft(_ inAt: Int, _ inStride: Int, _ outAt: Int, _ n: Int) {
-        if n == 1 {
-            f[2 * outAt] = f2[2 * inAt]
-            f[2 * outAt + 1] = f2[2 * inAt + 1]
-            return
-        }
-
-        let p = OpusMdct.radix(n)
-        let m = n / p
-        for r in 0..<p {
-            inverseFft(inAt + r * inStride, inStride * p, outAt + r * m, m)
-        }
-
-        // A twiddle of e^(2πi e/n) is the table's (e·480/n)'th.
-        let unit = 480 / n
-        var re: F32[5] = [0, 0, 0, 0, 0]
-        var im: F32[5] = [0, 0, 0, 0, 0]
-        for k in 0..<m {
-            for r in 0..<p {
-                let at = 2 * (outAt + r * m + k)
-                let t = 2 * ((r * k * unit) % 480)
-                let wr = twiddles[t]
-                let wi = twiddles[t + 1]
-                let xr = f[at]
-                let xi = f[at + 1]
-                re[r] = xr * wr - xi * wi
-                im[r] = xr * wi + xi * wr
-            }
-
-            for q in 0..<p {
-                var sr: F32 = 0
-                var si: F32 = 0
-                for r in 0..<p {
-                    let t = 2 * ((r * q * m * unit) % 480)
-                    let wr = twiddles[t]
-                    let wi = twiddles[t + 1]
-                    sr += re[r] * wr - im[r] * wi
-                    si += re[r] * wi + im[r] * wr
-                }
-
-                let at = 2 * (outAt + k + q * m)
-                f[at] = sr
-                f[at + 1] = si
-            }
-        }
+        plans = [FourierTransform(count: 480), FourierTransform(count: 240), FourierTransform(count: 120), FourierTransform(count: 60)]
+        f2 = Complex<F32>[>..](repeating: .zero, count: 480)
+        f = Complex<F32>[>..](repeating: .zero, count: 480)
+        shuffled = F32[>..](repeating: 0, count: 960)
     }
 
     // The MDCT of 1920 >> shift samples whose coefficients are every
@@ -118,34 +51,29 @@ struct OpusMdct {
             let ts = trig[(n4 - i) << shift]
             let yr = -(b * tc) + a * ts
             let yi = -(b * ts) - a * tc
-            f2[2 * i] = yr - yi * sine
-            f2[2 * i + 1] = yi + yr * sine
+            f2[i] = Complex(yr - yi * sine, yi + yr * sine)
             xp1 += 2 * stride
             xp2 -= 2 * stride
         }
 
-        inverseFft(0, 1, 0, n4)
+        plans[shift].inverse(f2[0..<n4], into: &f, scaled: false)
 
         // Post-rotate.
         for i in 0..<n4 {
-            let re = f[2 * i]
-            let im = f[2 * i + 1]
+            let re = f[i].real
+            let im = f[i].imaginary
             let tc = trig[i << shift]
             let ts = trig[(n4 - i) << shift]
             let yr = re * tc - im * ts
             let yi = im * tc + re * ts
-            f[2 * i] = yr - yi * sine
-            f[2 * i + 1] = yi + yr * sine
+            f[i] = Complex(yr - yi * sine, yi + yr * sine)
         }
 
-        // De-shuffle the middle of the window.
-        var fp1 = 0
-        var fp2 = n2 - 1
+        // De-shuffle the middle of the window: the real parts from the
+        // first, negated, and the imaginary parts from the last.
         for i in 0..<n4 {
-            f2[2 * i] = -f[fp1]
-            f2[2 * i + 1] = f[fp2]
-            fp1 += 2
-            fp2 -= 2
+            shuffled[2 * i] = -f[i].real
+            shuffled[2 * i + 1] = f[n4 - 1 - i].imaginary
         }
 
         let o = outAt - ((n2 - overlap) >> 1)
@@ -158,13 +86,13 @@ struct OpusMdct {
         var wp1 = 0
         var wp2 = overlap - 1
         for _ in 0..<(n4 - half) {
-            output[xp] = f2[from]
+            output[xp] = shuffled[from]
             xp -= 1
             from -= 1
         }
 
         for _ in (n4 - half)..<n4 {
-            let x1 = f2[from]
+            let x1 = shuffled[from]
             from -= 1
             output[yp] = output[yp] + -(window[wp1] * x1)
             yp += 1
@@ -180,13 +108,13 @@ struct OpusMdct {
         wp1 = 0
         wp2 = overlap - 1
         for _ in 0..<(n4 - half) {
-            output[xp] = f2[from]
+            output[xp] = shuffled[from]
             xp += 1
             from += 1
         }
 
         for _ in (n4 - half)..<n4 {
-            let x2 = f2[from]
+            let x2 = shuffled[from]
             from += 1
             output[yp] = window[wp1] * x2
             yp -= 1

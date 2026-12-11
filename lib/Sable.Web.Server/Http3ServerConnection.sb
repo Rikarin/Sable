@@ -146,6 +146,8 @@ final class Http3ServerConnection: ServerConnection {
             let stream = try await quic.openStream(bidirectional: false)
             var settings = Http3Settings()
             settings.maxFieldSectionSize = limits.maxRequestHeadSize
+            // Extended CONNECT, a WebSocket's (RFC 9220).
+            settings.enableConnectProtocol = true
             var bytes: U8[>..] = []
             QuicVarint.append(Http3Frame.controlStream, to: &bytes)
             bytes.append(contentsOf: settings.frame().encoded())
@@ -435,13 +437,24 @@ final class Http3ServerConnection: ServerConnection {
             declared = try? Int.parse(text)
         }
 
-        let bodyState = BodyState(limit: limits.maxRequestBodySize)
+        // A tunnel's bytes (an extended CONNECT's: a WebSocket's) are no
+        // body of a size, and come when they come.
+        let tunnel = request.connectProtocol != none
+        let bodyState = BodyState(limit: tunnel ? none : limits.maxRequestBodySize, rate: tunnel ? none : limits.minRequestBodyDataRate)
         bodyState.declared = declared
         let timer = self.timer
-        let rate = limits.minRequestBodyDataRate
+        let rate = bodyState.rate
         let source = Http3RequestStream(reader)
-        let body = RequestBodyReader(HttpBody(stream: source, length: declared), bodyState, progress: { count, end in timer.bodyRead(count, ended: end) })
-        body.beforeFirst = { timer.bodyStarted(rate: rate) }
+        let body = RequestBodyReader(HttpBody(stream: source, length: declared), bodyState, progress: { count, end in
+            if !tunnel {
+                timer.bodyRead(count, ended: end)
+            }
+        })
+
+        if !tunnel {
+            body.beforeFirst = { timer.bodyStarted(rate: rate) }
+        }
+
         let outer = HttpBody(stream: body, length: declared, contentType: request.headers["content-type"])
         body.outer = outer
         source.trailersTo = outer
@@ -449,6 +462,7 @@ final class Http3ServerConnection: ServerConnection {
         let served = HttpServerRequest(
             request.method, target: request.path, headers: request.headers, body: outer, bodyState: bodyState, version: .Http3, scheme: request.scheme,
             authority: request.authority, connection: info, aborted: aborted.token)
+        served.connectProtocol = request.connectProtocol
         // Promises go on the stream until the response begins, one at a
         // time.
         let promising = AsyncMutex()
@@ -475,7 +489,7 @@ final class Http3ServerConnection: ServerConnection {
                 response.body.close()
                 stream.abortWrite(errorCode: Http3ErrorCode.messageError.code)
             } else {
-                try await respond(stream, response, head: request.method == .head)
+                try await respond(stream, response, head: request.method == .head, tunnel: tunnel)
             }
         } catch {
             response.body.close()
@@ -645,8 +659,9 @@ final class Http3ServerConnection: ServerConnection {
     }
 
     /// The response written on the stream: its header section, its body a
-    /// DATA frame at a time, and its trailer section.
-    fn respond(_ stream: QuicStream, _ response: HttpResponse, head: Bool) async throws(IoError) {
+    /// DATA frame at a time, and its trailer section; a tunnel's each read
+    /// sent as it comes.
+    fn respond(_ stream: QuicStream, _ response: HttpResponse, head: Bool, tunnel: Bool = false) async throws(IoError) {
         let body = response.body
         var headers = response.headers
         server.addServerFields(&headers, altSvc: none)
@@ -680,6 +695,12 @@ final class Http3ServerConnection: ServerConnection {
         if noBody {
             body.close()
         } else {
+            if tunnel {
+                // The head now: the client speaks first, once it has it.
+                try await stream.write(bytes)
+                bytes = []
+            }
+
             while true {
                 let step = try await body.read(upTo: 65536)
                 if step.isEmpty {
@@ -688,7 +709,7 @@ final class Http3ServerConnection: ServerConnection {
 
                 Http3Frame.appendHead(&bytes, Http3Frame.data, step.count)
                 bytes.append(contentsOf: step)
-                if bytes.count >= 65536 {
+                if bytes.count >= 65536 || tunnel {
                     try await stream.write(bytes)
                     bytes = []
                 }

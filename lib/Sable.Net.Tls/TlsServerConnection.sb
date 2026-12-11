@@ -51,6 +51,12 @@ public struct TlsServerConnection: Sendable {
     var records = TlsRecords()
     var clientApplicationSecret: SymmetricKey? = none
 
+    /// What keying material is exported of, once the handshake is over:
+    /// TLS 1.3's exporter master secret, or TLS 1.2's master secret and
+    /// both randoms.
+    var exporterSecret: SymmetricKey? = none
+    var exporterRandoms: U8[>..] = []
+
     /// The key schedule at its master secret, once the server's flight is
     /// sent.
     var schedule: TlsKeySchedule? = none
@@ -193,6 +199,21 @@ public struct TlsServerConnection: Sendable {
 
     /// Whether the client has finished writing.
     public var isPeerClosed: Bool => records.isPeerClosed
+
+    /// Keying material both ends derive alike, as the client's
+    /// `exportKeyingMaterial` does. Closed before the handshake is over.
+    ///
+    /// ```sable
+    /// let server = TlsServerConnection(options: TlsServerOptions(certificateChain: [], privateKey: .Ed25519(Ed25519PrivateKey.generate())))
+    /// assert((try? server.exportKeyingMaterial(label: "EXPORTER-Channel-Binding", byteCount: 32)) == none)
+    /// ```
+    public fn exportKeyingMaterial(label: String, context: U8[:]? = none, byteCount: Int) throws(TlsError) -> U8[>..] {
+        if !records.isConnected {
+            throw .Closed
+        }
+
+        return try TlsKeySchedule.exported(cipherSuite, secret: exporterSecret, randoms: exporterRandoms, label: label, context: context, byteCount: byteCount)
+    }
 
     /// Whether this end has finished writing.
     public var isClosedForWriting: Bool => records.isClosedForWriting
@@ -766,6 +787,7 @@ public struct TlsServerConnection: Sendable {
         let finishedHash = transcriptHash()
         schedule.advance()
         clientApplicationSecret = schedule.deriveSecret("c ap traffic", transcriptHash: finishedHash)
+        exporterSecret = schedule.deriveSecret("exp master", transcriptHash: finishedHash)
         records.useOwnKey(schedule.deriveSecret("s ap traffic", transcriptHash: finishedHash))
         self.schedule = schedule
         return true

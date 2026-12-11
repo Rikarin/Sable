@@ -1,0 +1,152 @@
+module TlsExporterTests
+
+// Exporting keying material (RFC 8446 §7.5, RFC 5705): both ends of a
+// connection driven by hand derive the same bytes, of TLS 1.3 and 1.2, over
+// TCP on loopback, and the same as OpenSSL's `s_client -keymatexport`
+// where an openssl program is found. Run with
+//     tools/stdlib-coverage.sh Sable.Net.Tls
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.IO
+import Sable.Net
+import Sable.Net.Tls
+import Sable.Process
+import Sable.Testing
+import Sable.Text
+import TlsSupport
+
+/// A client and a server of the PKI's, their handshake done, of TLS 1.2
+/// alone where asked.
+fn connected(_ pki: TestPki, tls12: Bool) throws(TlsError) -> (TlsClientConnection, TlsServerConnection) {
+    var options = pki.clientOptions()
+    if tls12 {
+        options.maximumVersion = .Tls12
+    }
+
+    var client = TlsClientConnection(host: "localhost", options: options)
+    var server = TlsServerConnection(options: pki.serverOptions())
+    try exchange(&client, &server)
+    return (client, server)
+}
+
+@test(arguments: [false, true])
+fn bothEndsExportTheSameMaterial(_ tls12: Bool) throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let (client, server) = try connected(pki, tls12: tls12)
+    require(client.isHandshakeComplete && server.isHandshakeComplete)
+    expect(client.version == (tls12 ? .Tls12 : .Tls13))
+    let mine = try client.exportKeyingMaterial(label: "EXPORTER-Channel-Binding", byteCount: 32)
+    let theirs = try server.exportKeyingMaterial(label: "EXPORTER-Channel-Binding", byteCount: 32)
+    expect(mine.count == 32 && mine == theirs)
+    let longer = try server.exportKeyingMaterial(label: "EXPORTER-Channel-Binding", byteCount: 100)
+    expect(longer.count == 100)
+    expect(try client.exportKeyingMaterial(label: "EXPORTER-Other", byteCount: 32) != mine)
+    let withContext = try client.exportKeyingMaterial(label: "EXPORTER-Channel-Binding", context: [1, 2, 3], byteCount: 32)
+    expect(withContext != mine && withContext == (try server.exportKeyingMaterial(label: "EXPORTER-Channel-Binding", context: [1, 2, 3], byteCount: 32)))
+    // TLS 1.3 hashes the context, so none is an empty one; TLS 1.2 tells them apart.
+    let empty = try client.exportKeyingMaterial(label: "EXPORTER-Channel-Binding", context: [], byteCount: 32)
+    expect((empty == mine) == !tls12)
+}
+
+@test
+fn anotherConnectionExportsOtherMaterial() throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let (first, _) = try connected(pki, tls12: false)
+    let (second, _) = try connected(pki, tls12: false)
+    expect(try first.exportKeyingMaterial(label: "EXPORTER-x", byteCount: 16) != (try second.exportKeyingMaterial(label: "EXPORTER-x", byteCount: 16)))
+}
+
+@test
+fn nothingIsExportedBeforeTheHandshakeEnds() {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let client = TlsClientConnection(host: "localhost", options: pki.clientOptions())
+    let server = TlsServerConnection(options: pki.serverOptions())
+    let clientError = expectThrows(TlsError.self) { _ = try client.exportKeyingMaterial(label: "EXPORTER-x", byteCount: 16) }
+    expect(clientError?.description() == TlsError.Closed.description())
+    let serverError = expectThrows(TlsError.self) { _ = try server.exportKeyingMaterial(label: "EXPORTER-x", byteCount: 16) }
+    expect(serverError?.description() == TlsError.Closed.description())
+}
+
+@test
+fn aContextTooLongForTls12IsRefused() throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let (client, _) = try connected(pki, tls12: true)
+    let context = U8[>..](repeating: 0, count: 65536)
+    do {
+        _ = try client.exportKeyingMaterial(label: "EXPORTER-x", context: context, byteCount: 16)
+        expect(false, "a context of 65536 bytes taken")
+    } catch {
+        expect(error.alert == .internalError, error.description())
+    }
+}
+
+/// Accepts one connection and gives what it exports of the label.
+fn exportOnce(_ listener: TcpListener, _ options: TlsServerOptions, _ label: String) async throws -> U8[>..] {
+    let tcp = try await listener.accept()
+    let tls = try await TlsStream.accept(tcp, options: options)
+    let material = try tls.exportKeyingMaterial(label: label, byteCount: 20)
+    _ = try? await tls.read(upTo: 1024)
+    try? await tls.close()
+    tcp.close()
+    return material
+}
+
+@test
+fn streamsOverTcpExportTheSameMaterial() async throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let options = pki.serverOptions()
+    let server = Task.spawn { try? await exportOnce(listener, options, "EXPORTER-Sable") }
+    let tcp = try await TcpStream.connect(host: "127.0.0.1", port: listener.port)
+    let tls = try await TlsStream.connect(tcp, host: "localhost", options: pki.clientOptions())
+    let mine = try tls.exportKeyingMaterial(label: "EXPORTER-Sable", byteCount: 20)
+    try await tls.close()
+    let theirs = await server.value
+    expect(theirs == mine)
+    tcp.close()
+}
+
+/// Whether the openssl program is OpenSSL's, which `-keymatexport` is.
+fn hasOpenssl() async -> Bool {
+    do {
+        let version = try await Command("openssl").argument("version").output()
+        return version.succeeded && version.output.hasPrefix("OpenSSL ")
+    } catch {
+        return false
+    }
+}
+
+@test(arguments: ["-tls1_3", "-tls1_2"])
+fn opensslsClientExportsWhatTheServerDoes(_ version: String) async throws {
+    try skip(if: !(await hasOpenssl()), "no OpenSSL openssl program")
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let directory = try Temp.directory()
+    try File.write(directory.path.appending("ca.pem"), pki.root.pem)
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let options = pki.serverOptions()
+    let server = Task.spawn { try? await exportOnce(listener, options, "EXPORTER-Sable") }
+    // 1797292800 is 2026-12-15T00:00:00Z, when the certificates are good.
+    let child = try Command("openssl")
+        .arguments(["s_client", "-connect", "127.0.0.1:\(listener.port)", "-CAfile", "ca.pem", "-verify_return_error", "-attime", "1797292800", "-servername", "localhost", version, "-keymatexport", "EXPORTER-Sable", "-keymatexportlen", "20"])
+        .workingDirectory(directory.path.string!)
+        .stdin(.Null)
+        .stdout(.Piped)
+        .stderr(.Null)
+        .spawn()
+    let output = try await child.stdout!.readText()
+    _ = try? await withTimeout(.seconds(30)) { try await child.wait() }
+    child.kill()
+    let theirs = await server.value
+    require(theirs != none)
+    var printed: String? = none
+    for line in output.split("\n") {
+        let text = line.trimmed().toString()
+        if text.hasPrefix("Keying material: ") {
+            printed = String.fromUtf8Lossy(text.utf8Bytes()[17...])
+        }
+    }
+
+    expect(printed == Hex.encode(theirs!, uppercase: true), output)
+    try? directory.remove()
+}

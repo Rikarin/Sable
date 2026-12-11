@@ -98,4 +98,38 @@ extension TlsKeySchedule {
     static fn finishedData(_ suite: TlsCipherSuite, master: SymmetricKey, client: Bool, transcriptHash: U8[:]) -> U8[>..] {
         return TlsKeySchedule.prf(suite, master, client ? "client finished" : "server finished", seed: transcriptHash, byteCount: 12)
     }
+
+    /// Keying material exported from a connection: TLS 1.3's exporter
+    /// (RFC 8446 §7.5) of its exporter master secret where there are no
+    /// randoms, else TLS 1.2's (RFC 5705) of the master secret and the
+    /// randoms, the client's and the server's. Closed before the handshake
+    /// is over.
+    static fn exported(_ suite: TlsCipherSuite?, secret: SymmetricKey?, randoms: U8[:], label: String, context: U8[:]?, byteCount: Int) throws(TlsError) -> U8[>..] {
+        guard let suite = suite, let secret = secret else {
+            throw .Closed
+        }
+
+        if randoms.isEmpty {
+            // Derive-Secret(secret, label, ""), then expanded for
+            // "exporter" and the context's hash: none and empty alike.
+            let empty = suite.hashAlgorithm.digest(of: []).bytes
+            let labelled = TlsKeySchedule.expandLabel(suite, secret, label, context: empty, byteCount: suite.hashAlgorithm.digestByteCount)
+            let hash = suite.hashAlgorithm.digest(of: context ?? []).bytes
+            return TlsKeySchedule.expandLabel(suite, labelled, "exporter", context: hash, byteCount: byteCount).bytes()
+        }
+
+        var seed: U8[>..] = []
+        seed.append(contentsOf: randoms)
+        if let given = context {
+            if given.count > 0xFFFF {
+                throw .Failed(.internalError, reason: "an exporter's context of more than 65535 bytes")
+            }
+
+            seed.append(U8(given.count >> 8))
+            seed.append(U8(given.count & 0xFF))
+            seed.append(contentsOf: given)
+        }
+
+        return TlsKeySchedule.prf(suite, secret, label, seed: seed, byteCount: byteCount)
+    }
 }

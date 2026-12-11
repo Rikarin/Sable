@@ -383,11 +383,18 @@ its associated types (`next() -> Element?`, `index(after: Index) ->
 Index`) is passed by the address of its caller's storage. A requirement
 whose error is of an associated type, `throws(Failure)`, writes the error
 where its caller says and throws that address: the witness of a conformer
-whose `Failure` is `Never` never writes it. A requirement that convention
-cannot pass yet (generic itself, an initialiser, async with a value of
-`Self` or an associated type other than `self`, or `Self` inside another
-type than an optional or a tuple) has an empty entry, and a call of it
-through an existential is not lowered (S7000). Each witness
+whose `Failure` is `Never` never writes it. A requirement generic over
+parameters of its own (`get(_ key: some Named)`, `find<K: Named>`) takes
+each one's metadata after its parameters, as a generic function compiled
+once does, and its witness is the conformer's member compiled once; code
+compiled once calls one on an existential it holds as other code does,
+opening the existential and passing the metadata it has (#813). Where the
+member cannot be compiled once, the entry traps, and a value of the type
+put in an existential of the protocol is an error at the type's declaration
+(S7005). A requirement that convention cannot pass yet (an initialiser,
+async with a value of `Self` or an associated type other than `self`, or
+`Self` inside another type than an optional or a tuple) has an empty entry,
+and a call of it through an existential is not lowered (S7000). Each witness
 (`$generic$witness$T$P$i$name`) is the requirement lowered as if its body
 called itself on the conforming type, so it is met as code that knows the
 type meets it: the type's member — through its vtable for a class a

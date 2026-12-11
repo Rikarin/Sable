@@ -214,6 +214,88 @@ extension SilGen {
         return none
     }
 
+    /// The methods of a table, and of the tables of what it refines, whose
+    /// witness traps ('trapWitness'): generic over parameters of their own,
+    /// met by a member that cannot be compiled once. (A static one or an
+    /// initialiser is reached through a metatype, not a value boxed.)
+    fn trappingWitnesses(_ table: SilWitnessTable, _ protocolType: NamedTypeSymbol) -> String[>..] {
+        var found: String[>..] = []
+        let requirements = genericRequirements(protocolType)
+        var i = 0
+        while i < table.entries.count && i < requirements.count {
+            if let witness = table.entries[i].function, witness.hasPrefix("$generic$witness$trap$"), let member = requirements[i].member as? FunctionSymbol, !member.isStatic,
+                member.functionKind != .Initializer {
+                found.append("'\(requirements[i].member.name)' of '\(protocolType.originalDefinition.toDisplayString())'")
+            }
+
+            i += 1
+        }
+
+        let refines = SilGen.bases(protocolType.originalDefinition)
+        var j = 0
+        for refined in refines {
+            if j >= table.bases.count {
+                break
+            }
+
+            let name = table.bases[j]
+            j += 1
+            let instance = TypeSubstitution.forType(protocolType).apply(refined) as! NamedTypeSymbol
+            if let baseTable = silModule.findWitnessTable(table.conformer, name) {
+                for each in trappingWitnesses(baseTable, instance) {
+                    if !found.contains(each) {
+                        found.append(each)
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// A type put in an existential whose table has a witness that traps
+    /// (#813): an error at the conformance (S7005), once, rather than a
+    /// trap when the requirement is called through the existential. A
+    /// table being made is reported once it is filled.
+    public fn reportTrappingWitnesses(_ table: SilWitnessTable, _ concrete: TypeSymbol, _ protocolType: NamedTypeSymbol, _ at: SyntaxNode) {
+        let key = SilModule.witnessKey(table.conformer, table.protocolName)
+        if reportedTraps.contains(key) {
+            return
+        }
+
+        if filling.contains(key) {
+            whenFilled(table, {
+                self.reportTrappingWitnesses(table, concrete, protocolType, at)
+            })
+            return
+        }
+
+        let traps = trappingWitnesses(table, protocolType)
+        if traps.isEmpty {
+            _ = reportedTraps.insert(key)
+            return
+        }
+
+        let message = "'\(concrete.toDisplayString())' cannot be used as 'any \(protocolType.toDisplayString())': \(traps.joined(separator: ", ")) is copied for each type, and cannot be compiled once as a call through an existential needs"
+        let held = diagnosticBag.suppressedErrors
+        if let named = concrete as? NamedTypeSymbol, let location = named.originalDefinition.location {
+            var anchor: SyntaxNode? = none
+            if !named.originalDefinition.declarations.isEmpty {
+                anchor = named.originalDefinition.declarations[0]
+            }
+
+            addAnchored(.error(.ERR_WitnessNotCompiledOnce, location, message), anchor)
+        } else {
+            diagnosticBag.error(.ERR_WitnessNotCompiledOnce, at.span, message)
+        }
+
+        // Held back where lowering only tries something: said again where
+        // it is lowered for good.
+        if diagnosticBag.suppressedErrors == held {
+            _ = reportedTraps.insert(key)
+        }
+    }
+
     /// A requirement a call through an existential can reach: an instance
     /// member whose entry takes the value and nothing else of Self's or an
     /// associated type's, and gives none back.

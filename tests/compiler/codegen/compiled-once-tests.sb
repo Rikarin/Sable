@@ -687,6 +687,223 @@ fn main() {
     print("\(bump(&two, 2)) \(two.count())")
     all.append(two)
 }
+//=== a-generic-requirement-forwarded-to-an-existential-is-compiled-once
+// (#813) A witness reached through an existential is compiled once, and a
+// conformer whose generic member calls the same requirement on an 'any
+// Store' it holds is one: the existential opened there, given the metadata
+// of the member's own 'some Named' or K. Explicit type parameters, a result
+// of one, a mutating requirement on a field, an error, and a class.
+module Test
+
+protocol Named {
+    fn name() -> String
+}
+
+struct Plain: Named {
+    fn name() -> String => "plain"
+}
+
+final class Tag: Named {
+    let text: String
+    init(_ text: String) { self.text = text }
+    fn name() -> String => "tag " + text
+}
+
+protocol Store {
+    fn get(_ key: some Named) -> String
+    fn find<K: Named>(_ key: K, _ n: Int) -> String
+    fn pick<K: Named>(_ a: K, _ b: K, first: Bool) -> K
+    mutating fn put(_ key: some Named)
+    fn load(_ key: some Named) throws(Missing) -> String
+}
+
+struct Missing: Error {
+    let what: String
+}
+
+struct Leaf: Store {
+    var log: String[>..] = []
+    fn get(_ key: some Named) -> String => "leaf:" + key.name()
+    fn find<K: Named>(_ key: K, _ n: Int) -> String => "leaf \(n):" + key.name()
+    fn pick<K: Named>(_ a: K, _ b: K, first: Bool) -> K => first ? a : b
+    mutating fn put(_ key: some Named) {
+        log.append(key.name())
+    }
+
+    fn load(_ key: some Named) throws(Missing) -> String {
+        if log.contains(key.name()) {
+            return "loaded " + key.name()
+        }
+
+        throw Missing(what: key.name())
+    }
+}
+
+struct Layered: Store {
+    var layers: (any Store)[>..]
+    var top: any Store
+    fn get(_ key: some Named) -> String => layers[0].get(key)
+    fn find<K: Named>(_ key: K, _ n: Int) -> String => layers[layers.count - 1].find(key, n + 1)
+    fn pick<K: Named>(_ a: K, _ b: K, first: Bool) -> K => layers[0].pick(a, b, first: !first)
+    mutating fn put(_ key: some Named) {
+        top.put(key)
+    }
+
+    fn load(_ key: some Named) throws(Missing) -> String {
+        for layer in layers {
+            do {
+                return try layer.load(key)
+            } catch {
+            }
+        }
+
+        return try top.load(key)
+    }
+}
+
+class Shelf: Store {
+    var inner: any Store
+    init(_ inner: any Store) { self.inner = inner }
+    fn get(_ key: some Named) -> String => "shelf(" + inner.get(key) + ")"
+    fn find<K: Named>(_ key: K, _ n: Int) -> String => "shelf(" + inner.find(key, n) + ")"
+    fn pick<K: Named>(_ a: K, _ b: K, first: Bool) -> K => inner.pick(a, b, first: first)
+    fn put(_ key: some Named) {
+        inner.put(key)
+    }
+
+    fn load(_ key: some Named) throws(Missing) -> String => try inner.load(key)
+}
+
+fn read(_ store: any Store) -> String => store.get(Plain())
+
+@main
+fn main() {
+    print(read(Leaf()))
+    print(read(Layered(layers: [Leaf()], top: Leaf())))
+    let stores: (any Store)[>..] = [Leaf(), Layered(layers: [Leaf(), Shelf(Leaf())], top: Leaf()), Shelf(Layered(layers: [Leaf()], top: Leaf()))]
+    for store in stores {
+        print(store.get(Tag("t")))
+        print(store.find(Plain(), 1))
+        print(store.pick(Tag("a"), Tag("b"), first: true).name())
+    }
+
+    var layered: any Store = Layered(layers: [], top: Leaf())
+    layered.put(Plain())
+    layered.put(Tag("x"))
+    if let shown = layered as? Layered, let leaf = shown.top as? Leaf {
+        print(leaf.log)
+    }
+
+    for key in ["plain", "x", "z"] {
+        do {
+            print(try layered.load(Tag(key)))
+        } catch {
+            print("missing \(error.what)")
+        }
+    }
+
+    let shelf = Shelf(Leaf())
+    var shelved: any Store = shelf
+    shelved.put(Tag("y"))
+    if let leaf = shelf.inner as? Leaf {
+        print(leaf.log)
+    }
+}
+//=== layered-files-forward-generic-members-to-their-layers
+// (#813) As a composite file system does: a class whose throwing members,
+// generic over the path's type, find the layer to call through an optional
+// existential ('??'), 'try?' a layer, and forward two type parameters.
+module Test
+
+struct Failure: Error {
+    let path: String
+}
+
+protocol PathLike {
+    var text: String { get }
+}
+
+struct Path: PathLike {
+    let text: String
+}
+
+extension String: PathLike {
+    var text: String => self
+}
+
+protocol Files {
+    fn read(_ path: some PathLike) throws(Failure) -> String
+    fn has(_ path: some PathLike) throws(Failure) -> Bool
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target) throws(Failure)
+}
+
+final class Memory: Files {
+    var files: [String: String]
+    init(_ files: [String: String]) { self.files = files }
+    fn read(_ path: some PathLike) throws(Failure) -> String {
+        guard let found = files[path.text] else {
+            throw Failure(path: path.text)
+        }
+
+        return found
+    }
+
+    fn has(_ path: some PathLike) throws(Failure) -> Bool {
+        if files[path.text] == none {
+            throw Failure(path: path.text)
+        }
+
+        return true
+    }
+
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target) throws(Failure) {
+        guard let found = files.remove(source.text) else {
+            throw Failure(path: source.text)
+        }
+
+        files[target.text] = found
+    }
+}
+
+final class Composite: Files {
+    let layers: (any Files)[>..]
+    init(_ layers: (any Files)[>..]) { self.layers = layers }
+
+    fn holder(_ path: some PathLike) -> (any Files)? {
+        for layer in layers {
+            if (try? layer.has(path)) != none {
+                return layer
+            }
+        }
+
+        return none
+    }
+
+    fn read(_ path: some PathLike) throws(Failure) -> String => try (holder(path) ?? layers[0]).read(path)
+
+    fn has(_ path: some PathLike) throws(Failure) -> Bool => try (holder(path) ?? layers[0]).has(path)
+
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target) throws(Failure) {
+        try layers[0].rename(from: source, to: target)
+    }
+}
+
+@main
+fn main() {
+    let top = Memory(["a": "top a"])
+    let files: any Files = Composite([top, Memory(["a": "low a", "b": "low b"])])
+    for name in ["a", "b", "c"] {
+        do {
+            print(try files.read(Path(text: name)))
+        } catch {
+            print("no \(error.path)")
+        }
+    }
+
+    try! files.rename(from: "a", to: Path(text: "z"))
+    print(try! files.read("z"))
+    print(try! files.read("a"))
+}
 //=== any-any-holds-a-value-of-any-type
 module Test
 

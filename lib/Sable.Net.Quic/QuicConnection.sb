@@ -395,18 +395,21 @@ public final class QuicConnection {
     /// the peer's logs: its streams end, and the peer is told. Returns once
     /// the close is sent.
     public fn close(errorCode: Int, reason: String = "") async {
-        let wasOpen = shared.withLock { state in
+        // The waiter is counted under the lock that closes the engine: once
+        // the lock is let go, the connection's task may send the close, wait
+        // out the closing period and end, waking those counted by then.
+        let waiter = shared.withLock { (state: inout QuicShared) -> Oneshot<Bool>? in
             if state.engine.isClosing {
-                return false
+                return none
             }
 
             state.engine.close(errorCode: errorCode, reason: reason, now: .now())
-            return true
+            let waiter = Oneshot<Bool>()
+            state.waiters.append(waiter)
+            return waiter
         }
 
-        if wasOpen {
-            let waiter = Oneshot<Bool>()
-            shared.withLock { $0.waiters.append(waiter) }
+        if let waiter {
             kick()
             _ = await waiter.receive()
         }

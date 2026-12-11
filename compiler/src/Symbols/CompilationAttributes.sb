@@ -38,6 +38,9 @@ struct AttributeTargets {
     static let unit: Int = 1 << 21
     static let local: Int = 1 << 22
 
+    /// A union case's payload, written on its type: 'Validated(@Sendable (Int) -> Bool)'.
+    static let casePayload: Int = 1 << 23
+
     static let type: Int = structure | classType | actorType | proto | unionType | enumeration
     static let callable: Int = function | initializer | deinitializer | subscripts | operatorDeclaration | accessor
     static let anything: Int = ~nothing
@@ -50,7 +53,7 @@ extension Compilation {
     /// Every attribute there is, with where it may go and how that place is
     /// described (the C#'s KnownAttributes).
     static fn knownAttribute(_ name: String) -> (Int, String)? {
-        let declarations = AttributeTargets.anything & ~AttributeTargets.unit & ~AttributeTargets.local
+        let declarations = AttributeTargets.anything & ~AttributeTargets.unit & ~AttributeTargets.local & ~AttributeTargets.casePayload
         return match name {
             case "inline"        => (AttributeTargets.callable, "a function")
             case "inlinable"     => (AttributeTargets.callable, "a function")
@@ -63,7 +66,7 @@ extension Compilation {
             case "immortal"      => (AttributeTargets.field, "a 'static let'")
             case "flags"         => (AttributeTargets.enumeration, "an enum")
             case "escaping"      => (AttributeTargets.parameter, "a closure parameter")
-            case "Sendable"      => (AttributeTargets.parameter, "a closure parameter")
+            case "Sendable"      => (AttributeTargets.parameter | AttributeTargets.casePayload, "a closure parameter or a union case's closure payload")
             case "autoclosure"   => (AttributeTargets.parameter, "a parameter")
             case "polymorphic"   => (AttributeTargets.callable, "a generic function")
             case "deprecated"    => (declarations, "a declaration")
@@ -226,6 +229,11 @@ extension Compilation {
                     let tuple = Compilation.syntaxParent(parent), TupleTypeSyntax.cast(tuple) != none,
                     let function = Compilation.syntaxParent(tuple), FunctionTypeSyntax.cast(function) != none {
                     return (AttributeTargets.parameter, "a function type's parameter")
+                }
+
+                // 'Validated(@Sendable (Int) -> Bool)': a union case's payload.
+                if UnionCaseFieldSyntax.cast(parent) != none {
+                    return (AttributeTargets.casePayload, "a union case's payload")
                 }
             }
 
@@ -432,6 +440,10 @@ extension Compilation {
                 typeBinder.deferLate([unowned self] { self.checkEscaping(attribute, name) })
             }
 
+            if name == "Sendable" && target == AttributeTargets.casePayload {
+                typeBinder.deferLate([unowned self] { self.checkSendablePayload(attribute) })
+            }
+
             if name == "autoclosure" && onParameter {
                 typeBinder.deferLate([unowned self] { self.checkAutoclosure(attribute) })
             }
@@ -497,6 +509,44 @@ extension Compilation {
                 attribute.node.span,
                 "'@\(name)' applies to a closure parameter, and '\(parameter.name)' is of type '\(type.toDisplayString())'"
             )
+        }
+    }
+
+    /// '@Sendable' on a union case's payload says the closure it carries may
+    /// run in a task (SYNTAX.md §19), so that the union may be Sendable; on a
+    /// payload of any other type it says nothing.
+    fn checkSendablePayload(_ attribute: AttributeSyntax) {
+        guard let written = Compilation.syntaxParent(attribute.node), let field = Compilation.syntaxParent(written) else {
+            return
+        }
+
+        var owner = field.parent
+        while let at = owner, getDeclaredSymbol(at) == none {
+            owner = at.parent
+        }
+
+        guard let at = owner, let unionType = getDeclaredSymbol(at) as? NamedTypeSymbol else {
+            return
+        }
+
+        for member in unionType.members {
+            guard let unionCase = member as? UnionCaseSymbol else {
+                continue
+            }
+
+            for payload in unionCase.payload where payload.declaringSyntax.contains(where: { $0 == field }) {
+                let type = payload.type
+                let held = (type as? OptionalTypeSymbol)?.underlyingType ?? type
+                if !type.isError && !(held is FunctionTypeSymbol) {
+                    reportDeclaration(
+                        .ERR_AttributeDoesNotApply,
+                        attribute.node.span,
+                        "'@Sendable' applies to a closure, and this payload of '\(unionCase.name)' is of type '\(type.toDisplayString())'"
+                    )
+                }
+
+                return
+            }
         }
     }
 

@@ -835,6 +835,18 @@ conformances, exactly like structs, but no stored properties (S3144): a
 union's value is a case and its payload, and there is nowhere beside them to
 keep a field.
 
+A closure a payload carries may be `@Sendable`, as a parameter's may (§19):
+the closure given is checked where the union is made, as one passed to such
+a parameter is, so the union may be Sendable, and a `let` the case's pattern
+binds it to may be captured by a task or passed on as `@Sendable`.
+
+```sable
+public union Trust: Sendable {
+    Any
+    Validated(check: @Sendable (String) -> Bool)
+}
+```
+
 ---
 
 ## 10. Enums
@@ -2502,7 +2514,7 @@ left out when its value is an `#embed`, as for any literal.
 | `@flags` | enum | Bitset semantics |
 | `@escaping` | type of a param of function type, or of a function type's parameter | Closure may outlive the call (§17): part of the function type. Written on the type, `f: @escaping () -> Int`; before the parameter it is S1014 |
 | `@autoclosure` | type of a param of type `() -> T` | The argument, written as a `T`, is the body of a closure the callee calls when it wants the value (§5, S3515) |
-| `@Sendable` | type of a param of function type | Closure runs as a task: its captures are Sendable (§19) |
+| `@Sendable` | type of a param of function type, or of a union case's closure payload | Closure runs as a task: its captures are Sendable (§9, §19) |
 | `@polymorphic` | generic fn | Single boxed instantiation |
 | `@deprecated("use X")` | any | Warning at use site |
 | `@available(macos, linux)`, `@available(macos: "14", *)` | any | Platform and version gate: a use in a build for another platform is S3096, and one from code built for an older version, unchecked by `#available`, S3668 (§22.1) |

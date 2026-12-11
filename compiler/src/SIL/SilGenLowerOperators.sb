@@ -824,6 +824,9 @@ extension FunctionLowering {
                 _ = mark(body, decision, index)
             }
 
+            // What the arm binds is a scope's of its own, which ends with
+            // the arm, not with the block around the match (#841).
+            scopes.append([])
             _ = hold(subject)
             let taken = takenPayload(arm, matched.subject, subject)
             if arm.isDefault {
@@ -856,23 +859,36 @@ extension FunctionLowering {
                     if producesValue {
                         jump(UnreachableInst())
                     } else {
+                        runDefers(scopes.count - 1)
                         branch(after)
                     }
                 }
             } else if let value = arm.body as? BoundExpression {
-                if let armValue = expression(value), current != none {
+                if let armValue = armResult(value, scopes.count - 1), current != none {
                     if !producesValue {
                         destroy(armValue)
+                        runDefers(scopes.count - 1)
                         branch(after)
                     } else if let lowered = resultType, !(armValue is UnitValue), armValue.type == lowered {
-                        branch(after, [armValue])
+                        let given = owned(armValue)
+                        runDefers(scopes.count - 1)
+                        branch(after, [given])
                     } else {
                         jump(UnreachableInst())
                     }
                 }
             }
 
+            // An arm that failed after it bound something (in its guard, or
+            // a later part of its pattern) ends what it bound on the way to
+            // the next.
+            let bound = scopes.removeLast()
             current = nextArm
+            if FunctionLowering.bindsBeforeFailing(arm) {
+                scopes.append(bound)
+                runDefers(scopes.count - 1)
+                scopes.removeLast()
+            }
         }
 
         jump(UnreachableInst())
@@ -888,6 +904,91 @@ extension FunctionLowering {
         }
 
         return UnitValue.instance
+    }
+
+    /// An arm's value: a local that ends with the arm (one of the scopes
+    /// from 'depth' on holds it), named alone, is taken out of its slot
+    /// rather than copied and then destroyed (#841).
+    fn armResult(_ value: BoundExpression, _ depth: Int) -> SilValue? {
+        if let access = value as? BoundLocalAccess, let slot = movedSlot(access), !slot.elementType.isTrivial, !views.contains(access.local), asyncLets[access.local] == none,
+            endsFrom(slot, depth) {
+            return emit(LoadInst(slot, .Take))
+        }
+
+        return expression(value)
+    }
+
+    /// True when one of the scopes from 'depth' on destroys the slot.
+    fn endsFrom(_ slot: AllocStackInst, _ depth: Int) -> Bool {
+        var i = depth < 0 ? scopes.count : depth
+        while i < scopes.count {
+            for cleanup in scopes[i] {
+                if case .Slot(let held) = cleanup, held === slot {
+                    return true
+                }
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+
+    /// True when an arm can bind something and then fail: it has a guard,
+    /// or a pattern that tests more once it has bound.
+    static fn bindsBeforeFailing(_ arm: BoundMatchArm) -> Bool {
+        if arm.isDefault {
+            return false
+        }
+
+        if arm.guardExpression != none {
+            return true
+        }
+
+        return arm.patterns.contains(where: { FunctionLowering.bindsThenTests($0) })
+    }
+
+    /// A pattern that can bind something and then fail.
+    static fn bindsThenTests(_ pattern: BoundPattern) -> Bool {
+        if pattern is BoundBindingPattern || pattern is BoundTypeTestPattern {
+            return false
+        }
+
+        if let somePattern = pattern as? BoundSomePattern {
+            return FunctionLowering.bindsThenTests(somePattern.payload)
+        }
+
+        if let unionCase = pattern as? BoundUnionCasePattern, unionCase.payload.count == 1 && unionCase.unionCase.payload.count == 1 {
+            return FunctionLowering.bindsThenTests(unionCase.payload[0])
+        }
+
+        // The case is tested before any part is bound, and parts that
+        // match anything do not fail: '.Node(let l, let v, let r)'.
+        if let unionCase = pattern as? BoundUnionCasePattern, unionCase.payload.allSatisfy({ $0.isIrrefutable }) {
+            return false
+        }
+
+        if pattern.isIrrefutable {
+            return false
+        }
+
+        if let either = pattern as? BoundOrPattern {
+            return FunctionLowering.bindsThenTests(either.left) || FunctionLowering.bindsThenTests(either.right)
+        }
+
+        return FunctionLowering.binds(pattern)
+    }
+
+    static fn binds(_ node: BoundNode) -> Bool {
+        if node is BoundBindingPattern {
+            return true
+        }
+
+        if let test = node as? BoundTypeTestPattern, test.local != none {
+            return true
+        }
+
+        return node.children.contains(where: { FunctionLowering.binds($0) })
     }
 
     /// The binding an arm takes the payload of a moved subject into,
@@ -946,8 +1047,8 @@ extension FunctionLowering {
             result = after.addArgument(resultType)
         }
 
-        fn arm(_ body: BoundStatement) {
-            valueArm(body, after, resultType, producesValue)
+        fn arm(_ body: BoundStatement, _ depth: Int) {
+            valueArm(body, after, resultType, producesValue, depth)
         }
 
         fn branches(_ branch: BoundIf) {
@@ -958,16 +1059,35 @@ extension FunctionLowering {
                 decision = decide(written.ifKeyword.span.start, "if", ["true", "false"])
             }
 
+            // What the condition binds ends with the branch it chose, as
+            // an 'if' statement's does (#841).
+            scopes.append([])
+            let depth = scopes.count - 1
             condition(branch.condition, mark(consequence, decision, 0), mark(alternative, decision, 1))
 
             current = consequence
-            arm(branch.consequence)
+            arm(branch.consequence, depth)
 
+            // What a condition bound before a later part of it failed
+            // ('if let a = x, let b = y'); a lone 'if let' binds nothing
+            // that fails.
+            let bound = scopes.removeLast()
             current = alternative
+            var lone = false
+            if let binding = branch.condition as? BoundConditionBinding, binding.local != none {
+                lone = true
+            }
+
+            if !bound.isEmpty && !lone && current != none {
+                scopes.append(bound)
+                runDefers(scopes.count - 1)
+                scopes.removeLast()
+            }
+
             if let elseIf = branch.alternative as? BoundIf {
                 branches(elseIf)
             } else if let otherwise = branch.alternative {
-                arm(otherwise)
+                arm(otherwise, scopes.count)
             }
         }
 
@@ -1005,12 +1125,15 @@ extension FunctionLowering {
 
     /// A block that gives a value, an 'if''s branch or an 'unsafe' block:
     /// its statements, then its last line, the value, branched to 'after'.
-    fn valueArm(_ body: BoundStatement, _ after: SilBlock, _ resultType: SilType, _ producesValue: Bool) {
+    /// The scopes from 'depth' on (its own, and what the branch's condition
+    /// bound) end as it is left.
+    fn valueArm(_ body: BoundStatement, _ after: SilBlock, _ resultType: SilType, _ producesValue: Bool, _ depth: Int = -1) {
         guard current != none, let block = body as? BoundBlock else {
             return
         }
 
         scopes.append([])
+        let ends = depth < 0 ? scopes.count - 1 : depth
         for statement in block.statements {
             if current == none {
                 break
@@ -1021,15 +1144,17 @@ extension FunctionLowering {
                 continue
             }
 
-            guard let value = expression(last.expression), current != none else {
+            guard let value = armResult(last.expression, ends), current != none else {
                 break
             }
 
-            runDefers(scopes.count - 1)
             if producesValue && !(value is UnitValue) && value.type == resultType {
-                branch(after, [value])
+                let given = owned(value)
+                runDefers(ends)
+                branch(after, [given])
             } else {
                 destroy(value)
+                runDefers(ends)
                 if producesValue {
                     jump(UnreachableInst())
                 } else {
@@ -1041,7 +1166,7 @@ extension FunctionLowering {
         // A branch that ends some other way leaves: by 'return' or
         // 'throw', where it has run its defers already.
         if current != none {
-            runDefers(scopes.count - 1)
+            runDefers(ends)
             jump(UnreachableInst())
         }
 

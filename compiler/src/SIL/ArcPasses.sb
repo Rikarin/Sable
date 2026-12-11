@@ -1025,6 +1025,11 @@ public final class ForwardCopies: SilPass {
                         break
                     }
 
+                    if let load = instruction as? LoadInst, load.kind == .Take, load.address is AllocStackInst, ForwardCopies.tryStoredThenTaken(block, i, load, uses) {
+                        changed = true
+                        break
+                    }
+
                     if let read = instruction as? BuiltinInst, read.name == "array_get", !read.type.isTrivial {
                         if ForwardCopies.tryBorrowedElement(block, i, read, uses) || ForwardCopies.tryBorrowedElementAcrossSwitch(function, block, i, read, uses)
                             || ForwardCopies.tryElementOfHeldArray(function, block, i, read, uses) {
@@ -1751,6 +1756,48 @@ public final class ForwardCopies: SilPass {
         }
 
         return false
+    }
+
+    /// A slot that only passes a value on: stored, then taken in the same
+    /// block with nothing between, then at most destroyed — empty — and
+    /// freed. The take is the value stored, and the slot is not used. A
+    /// 'match' arm's binding the arm gives as its value is this
+    /// ('case .Array(let items) => items', #841): the copy stored is then
+    /// the one the binding the match initialises is stored with, which
+    /// BorrowLets can borrow.
+    static fn tryStoredThenTaken(_ block: SilBlock, _ index: Int, _ load: LoadInst, _ uses: Uses) -> Bool {
+        let slot = load.address as! AllocStackInst
+        if slot.unmanaged || index == 0 {
+            return false
+        }
+
+        guard let store = block.instructions[index - 1] as? StoreInst, store.address === slot, !(store.value === slot) else {
+            return false
+        }
+
+        var destroys: DestroyAddrInst[>..] = []
+        for user in uses.of(slot) {
+            if user === store || user === load || user is DeallocStackInst {
+                continue
+            }
+
+            // Only an end of the emptied slot, after the take in its block.
+            guard let destroy = user as? DestroyAddrInst, !destroy.uncounted, SilEdit.same(destroy.block, block), SilEdit.indexOf(block.instructions, destroy) > index else {
+                return false
+            }
+
+            destroys.append(destroy)
+        }
+
+        let value = store.value
+        Uses.replace(block.function, load, value)
+        for destroy in destroys {
+            SilEdit.remove(block, destroy)
+        }
+
+        SilEdit.remove(block, load)
+        SilEdit.remove(block, store)
+        return true
     }
 
     /// A local's last use, a call's 'consuming' argument: the value is moved

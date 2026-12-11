@@ -1260,48 +1260,59 @@ extension FunctionLowering {
     /// with the value copied out as that type, the one its metadata is
     /// chosen as the program runs; a trap for a type none is made for (an
     /// instance of a generic type). Its arguments are evaluated once, before
-    /// it. None, with nothing emitted, for a call it cannot serve: one that
-    /// changes the value, or whose arguments or result are of the type.
+    /// it. For a call it cannot serve (one that changes the value, or whose
+    /// arguments or result are of the type), nothing is emitted and
+    /// 'refused' says why.
     static var dispatchedConformers: Int => 64
 
-    fn conformerDispatch(_ call: BoundCall, _ callee: FunctionSymbol, _ bound: TypeSubstitution) -> (value: SilValue?)? {
-        guard let owner = SilGen.ownerOf(callee), owner.typeKind == .Protocol, callee.containingSymbol is ExtensionSymbol, !callee.isMutating, !callee.isStatic,
-            SilGen.hasSelf(callee), let selfParameter = owner.originalDefinition.selfTypeParameter, let receiver = call.receiver,
-            let opened = bound.lookup(selfParameter) as? TypeParameterSymbol, let metadata = genericMetadata[opened] else {
-            return none
+    fn conformerDispatch(_ call: BoundCall, _ callee: FunctionSymbol, _ bound: TypeSubstitution) -> (value: SilValue?, refused: String?) {
+        guard let owner = SilGen.ownerOf(callee), owner.typeKind == .Protocol, callee.containingSymbol is ExtensionSymbol, SilGen.hasSelf(callee),
+            let selfParameter = owner.originalDefinition.selfTypeParameter, let receiver = call.receiver, let opened = bound.lookup(selfParameter) as? TypeParameterSymbol,
+            let metadata = genericMetadata[opened] else {
+            return (value: none, refused: "it is not a member of a protocol's extension called on a value of the type")
+        }
+
+        if callee.isMutating || callee.isStatic {
+            return (value: none, refused: "a \(callee.isStatic ? "static" : "mutating") member is not chosen by its value's type")
         }
 
         // Only Self is the opened type: what else the callee is generic
         // over, its arguments and its result are known here.
         for parameter in bound.parameters where parameter !== selfParameter {
             if let given = bound.lookup(parameter), SilGen.mentions(given, [opened]) {
-                return none
+                return (value: none, refused: "its type parameter '\(parameter.name)' is given the type known only at run time")
             }
         }
 
-        if SilGen.mentions(call.type, [opened]) || call.arguments.contains(where: { SilGen.mentions($0.type, [opened]) }) {
-            return none
+        if SilGen.mentions(call.type, [opened]) {
+            return (value: none, refused: "its result is of the type known only at run time")
+        }
+
+        if call.arguments.contains(where: { SilGen.mentions($0.type, [opened]) }) {
+            return (value: none, refused: "an argument is of the type known only at run time")
         }
 
         for parameter in callee.parameters {
             if parameter.modifier != .None && parameter.modifier != .In || parameter.isVariadic || parameter.isByReference {
-                return none
+                return (value: none, refused: "its parameter '\(parameter.name)' is not taken by value")
             }
         }
 
         // An instance for each, made for this call: not for a protocol
-        // half the program conforms to.
+        // half the program conforms to. Where none conforms, no value
+        // reaches the call (a library's code the program does not use): the
+        // trap alone.
         let conformers = generator.conformingTypes(owner.originalDefinition)
-        if conformers.isEmpty || conformers.count > FunctionLowering.dispatchedConformers {
-            return none
+        if conformers.count > FunctionLowering.dispatchedConformers {
+            return (value: none, refused: "\(conformers.count) types conform to '\(owner.name)', more than the \(FunctionLowering.dispatchedConformers) a call is chosen among")
         }
 
         guard let resultType = lowerType(call.type) else {
-            return none
+            return (value: none, refused: "its result's type is not lowered")
         }
 
         guard let selfValue = borrow(receiver) else {
-            return (value: none)
+            return (value: none, refused: none)
         }
 
         // The arguments, evaluated once, read by each call as values
@@ -1310,7 +1321,7 @@ extension FunctionLowering {
         var values: SilValue[>..] = []
         for i in 0..<call.arguments.count {
             guard let value = expression(call.arguments[i]) else {
-                return (value: none)
+                return (value: none, refused: none)
             }
 
             let read = BoundParameterAccess(call.arguments[i].syntax, ParameterSymbol.synthetic("$\(i)", symbol, call.arguments[i].type))
@@ -1380,6 +1391,6 @@ extension FunctionLowering {
             destroy(value)
         }
 
-        return (value: joined)
+        return (value: joined, refused: none)
     }
 }

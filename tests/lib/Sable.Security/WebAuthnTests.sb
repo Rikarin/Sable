@@ -1,0 +1,535 @@
+module WebAuthnTests
+
+// RelyingParty, Passkey and UserManager's passkeys (Sable.Security), tested
+// with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Security
+//
+// The registrations and assertions are W3C's test vectors (WebAuthnVectors.sb,
+// written by tools/conformance/webauthn/vectors.py); the manager's ceremonies
+// are of a P-256 key made here, signing as an authenticator would.
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Security
+import Sable.Serialize
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+let start: UtcDateTime = UtcDateTime.of(year: 2026, month: 12, day: 11, hour: 9, minute: 0, second: 0)!
+
+fn site() -> RelyingParty => RelyingParty(id: "example.org", name: "Example")
+
+fn vector(_ name: String) -> WebAuthnVector {
+    for vector in webAuthnVectors {
+        if vector.name == name {
+            return vector
+        }
+    }
+
+    fatalError("no vector \(name)")
+}
+
+fn hex(_ text: String) -> U8[>..] => try! Hex.decode(text)
+
+fn registration(_ v: WebAuthnVector) -> PasskeyRegistration {
+    return PasskeyRegistration(clientDataJson: hex(v.registrationClientData), attestationObject: hex(v.attestationObject), transports: ["internal"])
+}
+
+fn assertion(_ v: WebAuthnVector) -> PasskeyAssertion {
+    return PasskeyAssertion(credentialId: hex(v.credentialId), clientDataJson: hex(v.assertionClientData), authenticatorData: hex(v.authenticatorData), signature: hex(v.signature))
+}
+
+fn rejection(_ body: () throws(IdentityError) -> Void) -> String {
+    do {
+        try body()
+    } catch {
+        if case .PasskeyRejected(let reason) = error {
+            return reason
+        }
+
+        return error.description()
+    }
+
+    return "accepted"
+}
+
+// ---- W3C's test vectors -----------------------------------------------------------------
+
+@test(arguments: [
+    ("none-es256", -7, "none"),
+    ("packed-self-es256", -7, "packed"),
+    ("none-es256-long-credential-id", -7, "none"),
+    ("packed-es256", -7, "packed"),
+    ("packed-es384", -35, "packed"),
+    ("packed-es512", -36, "packed"),
+    ("packed-rs256", -257, "packed"),
+    ("packed-eddsa", -8, "packed"),
+])
+fn aVectorRegistersAndSignsIn(_ name: String, _ algorithm: Int, _ format: String) throws {
+    let v = vector(name)
+    var party = site()
+    party.algorithms = [-8, -7, -35, -36, -257]
+    let passkey = try party.verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start)
+    assertEqual(passkey.credentialId, hex(v.credentialId))
+    assertEqual(passkey.algorithm, algorithm)
+    assertEqual(passkey.attestationFormat, format)
+    assertEqual(passkey.transports, ["internal"])
+    assertEqual(passkey.createdAt, start)
+    let later = start.adding(Duration.minutes(1))
+    let used = try party.verifyAssertion(assertion(v), of: passkey, challenge: hex(v.assertionChallenge), at: later)
+    assertEqual(used.lastUsedAt, later)
+    // Not of another challenge, nor of a registration's.
+    expect(rejection { _ = try party.verifyAssertion(assertion(v), of: passkey, challenge: hex(v.registrationChallenge), at: later) } == "the client's data is of another challenge")
+    expect(rejection { _ = try party.verifyRegistration(registration(v), challenge: hex(v.assertionChallenge), at: start) } == "the client's data is of another challenge")
+}
+
+@test
+fn anAttestationChainsToTheRootsWhereTheyAreGiven() throws {
+    let root = try Certificate.parse(der: hex(attestationRoot))
+    var party = site()
+    party.attestationRoots = TrustStore([root])
+    party.algorithms = [-7, -35, -36, -257, -8]
+    for name in ["packed-es256", "packed-es384", "packed-es512", "packed-rs256", "packed-eddsa"] {
+        let v = vector(name)
+        expect(rejection { _ = try party.verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start) } == "accepted", "\(name)")
+    }
+
+    // No attestation, or the credential's own, is none to trust.
+    let unattested = vector("none-es256")
+    assertEqual(rejection { _ = try party.verifyRegistration(registration(unattested), challenge: hex(unattested.registrationChallenge), at: start) }, "the credential has no attestation")
+    let own = vector("packed-self-es256")
+    assertEqual(rejection { _ = try party.verifyRegistration(registration(own), challenge: hex(own.registrationChallenge), at: start) }, "the credential's attestation is its own")
+    // Nor is a root of another's.
+    party.attestationRoots = TrustStore([])
+    let packed = vector("packed-es256")
+    expect(rejection { _ = try party.verifyRegistration(registration(packed), challenge: hex(packed.registrationChallenge), at: start) }.hasPrefix("the attestation certificate does not chain to a root trusted"))
+}
+
+@test(arguments: [
+    ("tpm-es256", "the attestation format 'tpm' is not one checked"),
+    ("android-key-es256", "the attestation format 'android-key' is not one checked"),
+    ("apple-es256", "the attestation format 'apple' is not one checked"),
+    ("fido-u2f-es256", "the attestation format 'fido-u2f' is not one checked"),
+])
+fn anAttestationOfAnotherFormatIsRefused(_ name: String, _ reason: String) {
+    let v = vector(name)
+    assertEqual(rejection { _ = try site().verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start) }, reason)
+}
+
+@test
+fn anEd448KeyIsRefused() {
+    let v = vector("packed-ed448")
+    let reason = rejection { _ = try site().verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start) }
+    expect(reason.hasPrefix("a credential's key of the COSE algorithm") || reason.hasPrefix("an OKP key"), reason)
+}
+
+@test
+fn aCeremonyInAFrameOfAnotherOriginIsRefusedUnlessTaken() throws {
+    for name in ["none-es256-crossOrigin", "none-es256-topOrigin"] {
+        let v = vector(name)
+        assertEqual(rejection { _ = try site().verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start) }, "the ceremony was in a frame of another origin")
+        var framed = site()
+        framed.allowCrossOrigin = true
+        let passkey = try framed.verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start)
+        _ = try framed.verifyAssertion(assertion(v), of: passkey, challenge: hex(v.assertionChallenge), at: start)
+    }
+}
+
+@test
+fn aCeremonyOfAnotherSiteOrOriginIsRefused() {
+    let v = vector("none-es256")
+    let other = RelyingParty(id: "example.com", name: "Other", origins: ["https://example.org"])
+    assertEqual(rejection { _ = try other.verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start) }, "the authenticator data is of another relying party")
+    let elsewhere = RelyingParty(id: "example.org", name: "Example", origins: ["https://login.example.org"])
+    assertEqual(rejection { _ = try elsewhere.verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start) }, "the origin https://example.org is not the relying party's")
+    var strict = site()
+    strict.algorithms = [-8]
+    assertEqual(rejection { _ = try strict.verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start) }, "a credential's key of the COSE algorithm -7, not one asked for")
+}
+
+@test
+fn anAssertionThatIsNotTheCredentialsIsRefused() throws {
+    let v = vector("none-es256")
+    let party = site()
+    let passkey = try party.verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start)
+    let good = assertion(v)
+    var signature = good.signature
+    signature[10] ^= 1
+    let forged = PasskeyAssertion(credentialId: good.credentialId, clientDataJson: good.clientDataJson, authenticatorData: good.authenticatorData, signature: signature)
+    assertEqual(rejection { _ = try party.verifyAssertion(forged, of: passkey, challenge: hex(v.assertionChallenge), at: start) }, "the assertion's signature is not the credential's")
+    let other = PasskeyAssertion(credentialId: [1, 2, 3], clientDataJson: good.clientDataJson, authenticatorData: good.authenticatorData, signature: good.signature)
+    assertEqual(rejection { _ = try party.verifyAssertion(other, of: passkey, challenge: hex(v.assertionChallenge), at: start) }, "the assertion is of another credential")
+    // A count that did not go up.
+    var counted = passkey
+    counted.signCount = 5
+    assertEqual(rejection { _ = try party.verifyAssertion(good, of: counted, challenge: hex(v.assertionChallenge), at: start) }, "the signature count did not go up: the authenticator may have been cloned")
+    // A registration's client data is no assertion's.
+    let swapped = PasskeyAssertion(credentialId: good.credentialId, clientDataJson: hex(v.registrationClientData), authenticatorData: good.authenticatorData, signature: good.signature)
+    assertEqual(rejection { _ = try party.verifyAssertion(swapped, of: passkey, challenge: hex(v.registrationChallenge), at: start) }, "the client's data is not of a webauthn.get")
+}
+
+@test
+fn userVerificationIsCheckedWhereRequired() throws {
+    // The vector's registration (flags 0x59) and assertion (0x19) are of a
+    // user present, not verified.
+    let v = vector("none-es256")
+    var party = site()
+    party.userVerification = .Required
+    assertEqual(rejection { _ = try party.verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start) }, "the user was not verified")
+    let passkey = try site().verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start)
+    expect(!passkey.isUserVerified && passkey.isBackupEligible && passkey.isBackedUp)
+    assertEqual(rejection { _ = try party.verifyAssertion(assertion(v), of: passkey, challenge: hex(v.assertionChallenge), at: start) }, "the user was not verified")
+    // Nor may a credential become one that may be backed up, or stop being one.
+    let good = assertion(v)
+    var data = good.authenticatorData
+    data[32] = 0x01
+    let changed = PasskeyAssertion(credentialId: good.credentialId, clientDataJson: good.clientDataJson, authenticatorData: data, signature: good.signature)
+    assertEqual(rejection { _ = try site().verifyAssertion(changed, of: passkey, challenge: hex(v.assertionChallenge), at: start) }, "the authenticator says otherwise than it did of whether the credential may be backed up")
+}
+
+// ---- What is malformed --------------------------------------------------------------------
+
+// An attestation object of the format, the authenticator data and the
+// statement, written as CBOR.
+fn attestationObject(_ format: String, _ data: U8[>..], _ statement: CborValue = .Map(entries: [])) -> U8[>..] {
+    return try! CborValue.Map(entries: [
+        CborEntry { key: .Text(value: "fmt"), value: .Text(value: format) },
+        CborEntry { key: .Text(value: "attStmt"), value: statement },
+        CborEntry { key: .Text(value: "authData"), value: .Bytes(value: data) },
+    ]).bytes()
+}
+
+fn clientData(_ type: String, _ challenge: U8[:], origin: String = "https://example.org") -> U8[>..] {
+    return "{\"type\":\"\(type)\",\"challenge\":\"\(Base64.encode(challenge, alphabet: .UrlSafe, padding: false))\",\"origin\":\"\(origin)\"}".utf8Bytes()
+}
+
+@test(arguments: [
+    ([0x18], "the attestation object is not CBOR"),
+    ([0xA0], "the attestation object has no format"),
+])
+fn anAttestationObjectThatIsNotOneIsRefused(_ object: U8[>..], _ reason: String) {
+    let registration = PasskeyRegistration(clientDataJson: clientData("webauthn.create", [7]), attestationObject: object)
+    assertEqual(rejection { _ = try site().verifyRegistration(registration, challenge: [7], at: start) }, reason)
+}
+
+@test
+fn authenticatorDataThatIsNotOneIsRefused() {
+    let unattested = vector("none-es256")
+    let good = try! CborValue.parse(hex(unattested.attestationObject))
+    guard case .Bytes(let data) = good["authData"]! else {
+        fail("no authenticator data")
+        return
+    }
+
+    let check = { (object: U8[>..]) -> String in
+        rejection { _ = try site().verifyRegistration(PasskeyRegistration(clientDataJson: hex(unattested.registrationClientData), attestationObject: object), challenge: hex(unattested.registrationChallenge), at: start) }
+    }
+
+    assertEqual(check(attestationObject("none", data[0..<30].toArray())), "the authenticator data has 30 bytes, under 37")
+    assertEqual(check(attestationObject("none", data[0..<60].toArray())), "the authenticator data ends in its credential")
+    var extra = data
+    extra.append(0)
+    assertEqual(check(attestationObject("none", extra)), "the authenticator data has bytes after what it says it has")
+    var noCredential = data[0..<37].toArray()
+    noCredential[32] = 0x01
+    assertEqual(check(attestationObject("none", noCredential)), "the authenticator data has no credential")
+    var absent = data
+    absent[32] = absent[32] & 0xFE
+    assertEqual(check(attestationObject("none", absent)), "the user was not present")
+    var extensions = data
+    extensions[32] = extensions[32] | 0x80
+    assertEqual(check(attestationObject("none", extensions)), "the authenticator data says it has extensions and has none")
+    extensions.append(contentsOf: [0xA0])
+    assertEqual(check(attestationObject("none", extensions)), "accepted")
+    assertEqual(check(attestationObject("none", data, .Map(entries: [CborEntry { key: .Text(value: "x"), value: .Null }]))), "an attestation of none that says something")
+    assertEqual(check(attestationObject("packed", data)), "a packed attestation has no algorithm")
+    assertEqual(check(attestationObject("packed", data, .Map(entries: [CborEntry { key: .Text(value: "alg"), value: .integer(-7) }]))), "a packed attestation has no signature")
+    assertEqual(check(attestationObject("packed", data, .Map(entries: [CborEntry { key: .Text(value: "alg"), value: .integer(-7) }, CborEntry { key: .Text(value: "sig"), value: .Bytes(value: [1]) }]))), "the self attestation's signature is not the credential's")
+    let chain = CborEntry { key: .Text(value: "x5c"), value: .Array(items: [.Bytes(value: [1, 2])]) }
+    assertEqual(check(attestationObject("packed", data, .Map(entries: [CborEntry { key: .Text(value: "alg"), value: .integer(-7) }, CborEntry { key: .Text(value: "sig"), value: .Bytes(value: [1]) }, chain]))), "a packed attestation's certificate is not one")
+    let empty = CborEntry { key: .Text(value: "x5c"), value: .Array(items: []) }
+    assertEqual(check(attestationObject("packed", data, .Map(entries: [CborEntry { key: .Text(value: "alg"), value: .integer(-7) }, CborEntry { key: .Text(value: "sig"), value: .Bytes(value: [1]) }, empty]))), "a packed attestation has no certificate")
+    assertEqual(check(try! CborValue.Map(entries: [CborEntry { key: .Text(value: "fmt"), value: .Text(value: "none") }]).bytes()), "the attestation object has no authenticator data")
+    assertEqual(check(try! CborValue.Map(entries: [CborEntry { key: .Text(value: "fmt"), value: .Text(value: "none") }, CborEntry { key: .Text(value: "authData"), value: .Bytes(value: data) }]).bytes()), "the attestation object has no statement")
+}
+
+@test(arguments: [
+    ("{\"type\":\"webauthn.create\"", "the client's data is not JSON"),
+    ("{\"type\":\"webauthn.create\",\"challenge\":\"Bw\"}", "the client's data has no origin"),
+    ("{\"type\":\"webauthn.get\",\"challenge\":\"Bw\",\"origin\":\"https://example.org\"}", "the client's data is not of a webauthn.create"),
+])
+fn clientDataThatIsNotOneIsRefused(_ json: String, _ reason: String) {
+    let registration = PasskeyRegistration(clientDataJson: json.utf8Bytes(), attestationObject: [0xA0])
+    assertEqual(rejection { _ = try site().verifyRegistration(registration, challenge: [7], at: start) }, reason)
+}
+
+// The COSE_Key of the map's entries, as CBOR.
+fn coseKey(_ entries: (Int, CborValue)[>..]) -> U8[>..] {
+    var made: CborEntry[>..] = []
+    for (key, value) in entries {
+        made.append(CborEntry { key: .integer(key), value: value })
+    }
+
+    return try! CborValue.Map(entries: made).bytes()
+}
+
+// Authenticator data of example.org with a credential of the key.
+fn attestedData(_ key: U8[>..], flags: U8 = 0x45, count: U32 = 0) -> U8[>..] {
+    var data = Sha256.hash(utf8: "example.org").bytes
+    data.append(flags)
+    var counter = U8[>..](repeating: 0, count: 4)
+    counter.writeU32(count, at: 0, endian: .Big)
+    data.append(contentsOf: counter)
+    data.append(contentsOf: U8[>..](repeating: 0xAA, count: 16))
+    data.append(contentsOf: [0, 2, 9, 9])
+    data.append(contentsOf: key)
+    return data
+}
+
+@test
+fn aCredentialsKeyThatIsNotOneIsRefused() {
+    let p256 = EcdsaPrivateKey<P256>.generate().publicKey.bytes
+    let x: CborValue = .Bytes(value: p256[1..<33].toArray())
+    let y: CborValue = .Bytes(value: p256[33...].toArray())
+    var party = site()
+    party.algorithms = [-7, -8, -257, -35, -9]
+    let cases: (U8[>..], String)[>..] = [
+        ([0x18], "the authenticator data's CBOR is not well formed"),
+        (coseKey([(3, .integer(-7))]), "the credential's key has no type"),
+        (coseKey([(1, .integer(2))]), "the credential's key has no algorithm"),
+        (coseKey([(1, .integer(2)), (3, .integer(-9))]), "a credential's key of the COSE algorithm -9"),
+        (coseKey([(1, .integer(2)), (3, .integer(-7)), (-1, .integer(1)), (-3, y)]), "an EC2 key has no x"),
+        (coseKey([(1, .integer(2)), (3, .integer(-7)), (-1, .integer(1)), (-2, x)]), "an EC2 key has no y (a compressed point is not taken)"),
+        (coseKey([(1, .integer(2)), (3, .integer(-7)), (-1, .integer(2)), (-2, x), (-3, y)]), "an EC2 key of the curve 2 for the algorithm -7"),
+        (coseKey([(1, .integer(2)), (3, .integer(-7)), (-1, .integer(1)), (-2, x), (-3, .Bytes(value: U8[>..](repeating: 1, count: 32)))]), "the credential's key is not one: a public key that is no point of P256"),
+        (coseKey([(1, .integer(1)), (3, .integer(-8)), (-1, .integer(6))]), "an OKP key has no x"),
+        (coseKey([(1, .integer(1)), (3, .integer(-8)), (-1, .integer(7)), (-2, x)]), "an OKP key that is not Ed25519 for EdDSA"),
+        (coseKey([(1, .integer(3)), (3, .integer(-257))]), "an RSA key has no modulus"),
+        (coseKey([(1, .integer(3)), (3, .integer(-257)), (-1, x)]), "an RSA key has no exponent"),
+        (coseKey([(1, .integer(3)), (3, .integer(-257)), (-1, x), (-2, .Bytes(value: []))]), "an RSA key of an exponent or algorithm not taken"),
+        (coseKey([(1, .integer(4)), (3, .integer(-7))]), "a credential's key of the COSE type 4"),
+    ]
+    for (key, reason) in cases {
+        let registration = PasskeyRegistration(clientDataJson: clientData("webauthn.create", [7]), attestationObject: attestationObject("none", attestedData(key)))
+        let got = rejection { _ = try party.verifyRegistration(registration, challenge: [7], at: start) }
+        expect(got.hasPrefix(reason), "\(got) is not \(reason)")
+    }
+}
+
+// ---- The JSON a browser and a page pass ------------------------------------------------------
+
+@test
+fn aCredentialsJsonIsRead() throws {
+    let registration = try PasskeyRegistration.parse(json: "{\"id\":\"AQI\",\"rawId\":\"AQI\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"e30\",\"attestationObject\":\"oA\"}}")
+    assertEqual(registration.transports, [])
+    let assertion = try PasskeyAssertion.parse(json: "{\"id\":\"AQI\",\"rawId\":\"AQI\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"e30\",\"authenticatorData\":\"AA\",\"signature\":\"AQ\",\"userHandle\":null}}")
+    assertEqual(assertion.userHandle, none)
+    assertEqual(assertion.signature, [1])
+    let listed = try PasskeyRegistration.parse(json: "{\"response\":{\"clientDataJSON\":\"e30\",\"attestationObject\":\"oA\",\"transports\":[\"usb\",1,\"nfc\"]}}")
+    assertEqual(listed.transports, ["usb", "nfc"])
+    let handled = try PasskeyAssertion.parse(json: "{\"rawId\":\"AQI\",\"response\":{\"clientDataJSON\":\"e30\",\"authenticatorData\":\"AA\",\"signature\":\"AQ\",\"userHandle\":\"dTE\"}}")
+    assertEqual(handled.userHandle, "u1".utf8Bytes())
+    let unhandled = try PasskeyAssertion.parse(json: "{\"rawId\":\"AQI\",\"response\":{\"clientDataJSON\":\"e30\",\"authenticatorData\":\"AA\",\"signature\":\"AQ\"}}")
+    assertEqual(unhandled.userHandle, none)
+    expect(rejection { _ = try PasskeyAssertion.parse(json: "{\"response\":{\"clientDataJSON\":\"e30\",\"authenticatorData\":\"AA\",\"signature\":\"AQ\"}}") } == "the credential has no rawId")
+    expect(rejection { _ = try PasskeyRegistration.parse(json: "not json") } == "the credential is not JSON")
+    expect(rejection { _ = try PasskeyRegistration.parse(json: "{}") } == "the credential has no response")
+    expect(rejection { _ = try PasskeyRegistration.parse(json: "{\"response\":{}}") } == "the credential has no clientDataJSON")
+    expect(rejection { _ = try PasskeyRegistration.parse(json: "{\"response\":{\"clientDataJSON\":\"!!\"}}") } == "the credential's clientDataJSON is not Base64Url")
+}
+
+// ---- The manager's ceremonies -----------------------------------------------------------------
+
+// An authenticator of one P-256 credential, signing as a browser would ask.
+struct Authenticator {
+    let key: EcdsaPrivateKey<P256> = EcdsaPrivateKey<P256>.generate()
+    let id: U8[>..] = SecureRandom.bytes(16)
+    var count: U32 = 0
+    var origin: String = "https://example.org"
+
+    fn coseKey() -> U8[>..] {
+        let point = key.publicKey.bytes
+        return WebAuthnTests.coseKey([(1, .integer(2)), (3, .integer(-7)), (-1, .integer(1)), (-2, .Bytes(value: point[1..<33].toArray())), (-3, .Bytes(value: point[33...].toArray()))])
+    }
+
+    // The client's data of the options' challenge.
+    fn client(_ type: String, _ challenge: U8[:]) -> U8[>..] => clientData(type, challenge, origin: origin)
+
+    fn register(_ options: PasskeyCreationOptions) -> PasskeyRegistration {
+        var data = Sha256.hash(utf8: "example.org").bytes
+        data.append(0x45)
+        data.append(contentsOf: [0, 0, 0, 0])
+        data.append(contentsOf: U8[>..](repeating: 0, count: 16))
+        data.append(contentsOf: [0, U8(id.count)])
+        data.append(contentsOf: id)
+        data.append(contentsOf: coseKey())
+        return PasskeyRegistration(clientDataJson: client("webauthn.create", options.challenge), attestationObject: attestationObject("none", data), transports: ["internal"])
+    }
+
+    mutating fn assert(_ options: PasskeyRequestOptions, handle: U8[>..]? = none) -> PasskeyAssertion {
+        count += 1
+        var data = Sha256.hash(utf8: "example.org").bytes
+        data.append(0x05)
+        var counter = U8[>..](repeating: 0, count: 4)
+        counter.writeU32(count, at: 0, endian: .Big)
+        data.append(contentsOf: counter)
+        let client = self.client("webauthn.get", options.challenge)
+        var signed = data
+        signed.append(contentsOf: Sha256.hash(client).bytes)
+        return PasskeyAssertion(credentialId: id, clientDataJson: client, authenticatorData: data, signature: key.sign(signed).der, userHandle: handle)
+    }
+}
+
+fn manager(_ clock: TestClock<UtcDateTime>, store: MemoryUserStore = MemoryUserStore()) -> UserManager {
+    return UserManager(store: store, hasher: PasswordHasher.pbkdf2Sha256(iterations: 100), options: IdentityOptions(relyingParty: site()), clock: clock)
+}
+
+@test
+async fn aUserRegistersAPasskeyAndSignsInWithIt() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    let ada = try await users.create(userName: "ada")
+    var authenticator = Authenticator()
+    let creation = users.passkeyCreationOptions(for: ada)
+    let registered = try await users.addPasskey(ada, authenticator.register(creation), name: "Laptop")
+    assertEqual(registered.passkeys.count, 1)
+    assertEqual(registered.passkeys[0].name, "Laptop")
+    expect(registered.securityStamp != ada.securityStamp)
+    assertEqual(registered.passkey(authenticator.id)?.attestationFormat, "none")
+    // By a discoverable credential: no user given.
+    await clock.advance(by: Duration.seconds(10))
+    let request = users.passkeyRequestOptions()
+    let result = try await users.signIn(passkey: authenticator.assert(request, handle: ada.id.utf8Bytes()))
+    expect(result.succeeded)
+    assertEqual(result.principal?.first(.subject)?.value, ada.id)
+    let after = try await users.findById(ada.id)!
+    assertEqual(after.passkeys[0].signCount, 1)
+    assertEqual(after.passkeys[0].lastUsedAt, start.adding(Duration.seconds(10)))
+    // By the user's own passkeys.
+    let own = users.passkeyRequestOptions(for: after)
+    assertEqual(own.allowCredentials, [authenticator.id])
+    expect(try await users.signIn(passkey: authenticator.assert(own)).succeeded)
+}
+
+@test
+async fn aPasskeySkipsTheSecondFactorButNotALockout() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    var ada = try await users.create(userName: "ada", password: "correct horse")
+    var authenticator = Authenticator()
+    ada = try await users.addPasskey(ada, authenticator.register(users.passkeyCreationOptions(for: ada)))
+    ada.twoFactorEnabled = true
+    ada = try await users.update(ada)
+    expect(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())).succeeded)
+    ada = try await users.setLockoutEnd(try await users.findById(ada.id)!, start.adding(Duration.hours(1)))
+    assertEqual(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())), .LockedOut(until: start.adding(Duration.hours(1))))
+}
+
+@test
+async fn aRegistrationOfAChallengeNotTheUsersIsRefused() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    let ada = try await users.create(userName: "ada")
+    let bob = try await users.create(userName: "bob")
+    let authenticator = Authenticator()
+    // Made for another user.
+    await expectThrows(IdentityError.PasskeyRejected(reason: "the registration is not of a challenge made for the user, or that is still good")) {
+        _ = try await users.addPasskey(ada, authenticator.register(users.passkeyCreationOptions(for: bob)))
+    }
+
+    // Made by another manager.
+    let other = manager(clock)
+    await expectThrows(IdentityError.PasskeyRejected(reason: "the registration is not of a challenge made for the user, or that is still good")) {
+        _ = try await users.addPasskey(ada, authenticator.register(other.passkeyCreationOptions(for: ada)))
+    }
+
+    // Expired.
+    let options = users.passkeyCreationOptions(for: ada)
+    await clock.advance(by: Duration.minutes(6))
+    await expectThrows(IdentityError.PasskeyRejected(reason: "the registration is not of a challenge made for the user, or that is still good")) {
+        _ = try await users.addPasskey(ada, authenticator.register(options))
+    }
+
+    // Of a client data with no challenge.
+    let bare = PasskeyRegistration(clientDataJson: "{}".utf8Bytes(), attestationObject: [0xA0])
+    await expectThrows(IdentityError.PasskeyRejected(reason: "the registration is not of a challenge made for the user, or that is still good")) {
+        _ = try await users.addPasskey(ada, bare)
+    }
+
+    // From another origin: the relying party refuses it.
+    var phished = Authenticator()
+    phished.origin = "https://example.org.evil.test"
+    await expectThrows(IdentityError.PasskeyRejected(reason: "the origin https://example.org.evil.test is not the relying party's")) {
+        _ = try await users.addPasskey(ada, phished.register(users.passkeyCreationOptions(for: ada)))
+    }
+}
+
+@test
+async fn aPasskeyIsAnotherUsersOnlyOnce() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    let ada = try await users.create(userName: "ada")
+    let bob = try await users.create(userName: "bob")
+    let authenticator = Authenticator()
+    let registered = try await users.addPasskey(ada, authenticator.register(users.passkeyCreationOptions(for: ada)))
+    await expectThrows(IdentityError.DuplicatePasskey) { _ = try await users.addPasskey(bob, authenticator.register(users.passkeyCreationOptions(for: bob))) }
+    let creation = users.passkeyCreationOptions(for: registered)
+    assertEqual(creation.excludeCredentials, [authenticator.id])
+    expect(creation.json.contains("\"excludeCredentials\":[{\"type\":\"public-key\",\"id\":\"\(Base64.encode(authenticator.id, alphabet: .UrlSafe, padding: false))\"}]"))
+    // The store refuses it too, however it is given.
+    var copied = bob
+    copied.passkeys = registered.passkeys
+    await expectThrows(IdentityError.DuplicatePasskey) { _ = try await users.update(copied) }
+}
+
+@test
+async fn aPasskeySignInThatIsNotOneFails() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    let ada = try await users.create(userName: "ada")
+    var authenticator = Authenticator()
+    let registered = try await users.addPasskey(ada, authenticator.register(users.passkeyCreationOptions(for: ada)))
+    // Of a registration's challenge, an expired one, another user's handle,
+    // and a credential no one has.
+    assertEqual(try await users.signIn(passkey: authenticator.assert(PasskeyRequestOptions(challenge: users.passkeyCreationOptions(for: registered).challenge, relyingParty: site(), allowCredentials: []))), .Failed)
+    let request = users.passkeyRequestOptions()
+    await clock.advance(by: Duration.minutes(6))
+    assertEqual(try await users.signIn(passkey: authenticator.assert(request)), .Failed)
+    assertEqual(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions(), handle: "someone else".utf8Bytes())), .Failed)
+    var stranger = Authenticator()
+    assertEqual(try await users.signIn(passkey: stranger.assert(users.passkeyRequestOptions())), .Failed)
+    // A replay: the count did not go up.
+    let replayed = authenticator.assert(users.passkeyRequestOptions())
+    expect(try await users.signIn(passkey: replayed).succeeded)
+    assertEqual(try await users.signIn(passkey: replayed), .Failed)
+    // None of it counted to a lockout.
+    assertEqual(try await users.findById(ada.id)!.accessFailedCount, 0)
+}
+
+@test
+async fn aPasskeyIsRemoved() throws {
+    let users = manager(TestClock(at: start))
+    let ada = try await users.create(userName: "ada")
+    var authenticator = Authenticator()
+    let registered = try await users.addPasskey(ada, authenticator.register(users.passkeyCreationOptions(for: ada)))
+    let removed = try await users.removePasskey(registered, credentialId: authenticator.id)
+    expect(removed.passkeys.isEmpty && removed.securityStamp != registered.securityStamp)
+    assertEqual(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())), .Failed)
+}
+
+@test
+fn theOptionsAreWebAuthnsJson() throws {
+    var party = site()
+    party.userVerification = .Required
+    let creation = PasskeyCreationOptions(challenge: [1, 2, 3], relyingParty: party, userHandle: [4], userName: "ada", displayName: "Ada", excludeCredentials: [])
+    let value = try parse(creation.json)
+    assertEqual(render(value), creation.json)
+    assertEqual(creation.json, "{\"rp\":{\"id\":\"example.org\",\"name\":\"Example\"},\"user\":{\"id\":\"BA\",\"name\":\"ada\",\"displayName\":\"Ada\"},\"challenge\":\"AQID\",\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-8},{\"type\":\"public-key\",\"alg\":-7},{\"type\":\"public-key\",\"alg\":-257}],\"timeout\":300000,\"excludeCredentials\":[],\"authenticatorSelection\":{\"residentKey\":\"preferred\",\"userVerification\":\"required\"},\"attestation\":\"none\"}")
+    let request = PasskeyRequestOptions(challenge: [1, 2, 3], relyingParty: party, allowCredentials: [[9]])
+    assertEqual(request.json, "{\"challenge\":\"AQID\",\"timeout\":300000,\"rpId\":\"example.org\",\"allowCredentials\":[{\"type\":\"public-key\",\"id\":\"CQ\"}],\"userVerification\":\"required\"}")
+    party.attestationRoots = TrustStore([])
+    expect(PasskeyCreationOptions(challenge: [], relyingParty: party, userHandle: [], userName: "", displayName: "", excludeCredentials: []).json.hasSuffix("\"attestation\":\"direct\"}"))
+    assertEqual(UserVerification.Discouraged.name, "discouraged")
+}

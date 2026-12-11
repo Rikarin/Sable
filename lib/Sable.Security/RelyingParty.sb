@@ -1,0 +1,562 @@
+module Sable.Security
+
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Serialize
+import Sable.Serialize.Asn1
+import Sable.Text
+import Sable.Time
+
+/// The site passkeys are registered with and sign in to, a WebAuthn
+/// Relying Party: its id (a domain), its name, the origins its pages are
+/// served from, and what it asks of an authenticator. It checks what a
+/// browser gives back from `navigator.credentials.create()` and `get()`,
+/// as W3C's Web Authentication Level 3 (§7.1 and §7.2) has it, against a
+/// challenge it made. `UserManager` makes the challenges and keeps the
+/// passkeys; this is the ceremonies' checks alone.
+///
+/// Attestation of the formats "none" and "packed" (self, and of a
+/// certificate chain, checked against `attestationRoots` where they are
+/// given) is checked; another format is refused. Credential keys of ES256,
+/// ES384, ES512, EdDSA (Ed25519), RS256 and PS256.
+///
+/// ```sable
+/// let site = RelyingParty(id: "example.org", name: "Example")
+/// assert(site.origins == ["https://example.org"])
+/// assert(site.userVerification == .Preferred && site.algorithms == [-8, -7, -257])
+/// ```
+public struct RelyingParty: Sendable {
+    /// Its id: the domain its passkeys are scoped to.
+    public let id: String
+
+    /// The name an authenticator shows.
+    public let name: String
+
+    /// The origins a ceremony's page may be of.
+    public var origins: String[>..]
+
+    /// Whether the user must be verified (a PIN, a fingerprint).
+    public var userVerification: UserVerification = .Preferred
+
+    /// Whether a ceremony in a frame of another origin is taken.
+    public var allowCrossOrigin: Bool = false
+
+    /// The roots an attestation's certificates must chain to; none, to take
+    /// any attestation, and none at all. Where given, a passkey of no
+    /// attestation, or of self attestation, is refused.
+    public var attestationRoots: TrustStore? = none
+
+    /// The COSE algorithms a credential's key may be of, preferred first.
+    public var algorithms: Int[>..] = [-8, -7, -257]
+
+    /// How long a ceremony may take.
+    public var timeout: Duration = Duration.minutes(5)
+
+    /// A relying party of the id and name, whose pages are served from the
+    /// origins: `https://` and the id, unless told.
+    public init(id: String, name: String, origins: String[>..]? = none) {
+        self.id = id
+        self.name = name
+        self.origins = origins ?? ["https://" + id]
+    }
+
+    /// The passkey a registration makes, if it is one of the challenge:
+    /// the client's data of a `webauthn.create` of the challenge from one
+    /// of the origins, the authenticator's data of this relying party, of
+    /// a user present (and verified, if required), of a key of one of the
+    /// algorithms, and an attestation of a format that is checked. Throws
+    /// `PasskeyRejected`, saying why, if not.
+    ///
+    /// ```sable
+    /// let site = RelyingParty(id: "example.org", name: "Example")
+    /// let registration = PasskeyRegistration(clientDataJson: [], attestationObject: [])
+    /// do {
+    ///     _ = try site.verifyRegistration(registration, challenge: [1, 2, 3], at: UtcDateTime.unixEpoch)
+    /// } catch {
+    ///     assert(error == .PasskeyRejected(reason: "the client's data is not JSON"))
+    /// }
+    /// ```
+    public fn verifyRegistration(_ registration: PasskeyRegistration, challenge: U8[:], at time: UtcDateTime) throws(IdentityError) -> Passkey {
+        try checkClientData(registration.clientDataJson, "webauthn.create", challenge)
+        var object = CborValue.Null
+        do {
+            object = try CborValue.parse(registration.attestationObject, maximumDepth: 16)
+        } catch {
+            throw rejected("the attestation object is not CBOR")
+        }
+
+        guard let format = cborText(object["fmt"]) else {
+            throw rejected("the attestation object has no format")
+        }
+
+        guard let authenticatorData = cborBytes(object["authData"]) else {
+            throw rejected("the attestation object has no authenticator data")
+        }
+
+        guard let statement = object["attStmt"] else {
+            throw rejected("the attestation object has no statement")
+        }
+
+        let data = try AuthenticatorData.parse(authenticatorData)
+        try check(data)
+        guard let credential = data.credential else {
+            throw rejected("the authenticator data has no credential")
+        }
+
+        let key = try CoseKey.parse(credential.publicKey)
+        if !algorithms.contains(key.algorithm) {
+            throw rejected("a credential's key of the COSE algorithm \(key.algorithm), not one asked for")
+        }
+
+        var signed = authenticatorData
+        signed.append(contentsOf: Sha256.hash(registration.clientDataJson).bytes)
+        try checkAttestation(format, statement, signed, key, credential.aaguid, time)
+        return Passkey {
+            credentialId: credential.id,
+            publicKey: credential.publicKey,
+            algorithm: key.algorithm,
+            signCount: data.signCount,
+            aaguid: credential.aaguid,
+            transports: registration.transports,
+            isBackupEligible: (data.flags & 0x08) != 0,
+            isBackedUp: (data.flags & 0x10) != 0,
+            isUserVerified: (data.flags & 0x04) != 0,
+            attestationFormat: format,
+            createdAt: time,
+            lastUsedAt: none,
+            name: none,
+        }
+    }
+
+    /// The passkey, after an assertion of it: if the assertion is of its
+    /// credential, the client's data of a `webauthn.get` of the challenge
+    /// from one of the origins, the authenticator's data of this relying
+    /// party and of a user present (and verified, if required), signed by
+    /// its key; and of a signature count past the passkey's, where either
+    /// counts (a count that did not go up says the authenticator was
+    /// cloned). Gives the passkey of the new count, backup state and time
+    /// of use. Throws `PasskeyRejected` if not.
+    public fn verifyAssertion(_ assertion: PasskeyAssertion, of passkey: Passkey, challenge: U8[:], at time: UtcDateTime) throws(IdentityError) -> Passkey {
+        if !constantTimeEquals(assertion.credentialId, passkey.credentialId) {
+            throw rejected("the assertion is of another credential")
+        }
+
+        try checkClientData(assertion.clientDataJson, "webauthn.get", challenge)
+        let data = try AuthenticatorData.parse(assertion.authenticatorData)
+        try check(data)
+        if (data.flags & 0x08) != 0 && !passkey.isBackupEligible || (data.flags & 0x08) == 0 && passkey.isBackupEligible {
+            throw rejected("the authenticator says otherwise than it did of whether the credential may be backed up")
+        }
+
+        let key = try CoseKey.parse(passkey.publicKey)
+        var signed = assertion.authenticatorData
+        signed.append(contentsOf: Sha256.hash(assertion.clientDataJson).bytes)
+        if !key.isValid(assertion.signature, for: signed) {
+            throw rejected("the assertion's signature is not the credential's")
+        }
+
+        if (data.signCount != 0 || passkey.signCount != 0) && data.signCount <= passkey.signCount {
+            throw rejected("the signature count did not go up: the authenticator may have been cloned")
+        }
+
+        var used = passkey
+        used.signCount = data.signCount
+        used.isBackedUp = (data.flags & 0x10) != 0
+        used.isUserVerified = (data.flags & 0x04) != 0
+        used.lastUsedAt = time
+        return used
+    }
+
+    // The client's data: of the type and the challenge, from one of the
+    // origins, and of no other origin's frame unless that is taken.
+    fn checkClientData(_ json: U8[:], _ type: String, _ challenge: U8[:]) throws(IdentityError) {
+        var value = JsonValue.Null
+        do {
+            value = try parse(bytes: json)
+        } catch {
+            throw rejected("the client's data is not JSON")
+        }
+
+        if field(value, "type").flatMap({ asText($0) }) != type {
+            throw rejected("the client's data is not of a \(type)")
+        }
+
+        if field(value, "challenge").flatMap({ asText($0) }) != Base64.encode(challenge, alphabet: .UrlSafe, padding: false) {
+            throw rejected("the client's data is of another challenge")
+        }
+
+        guard let origin = field(value, "origin").flatMap({ asText($0) }) else {
+            throw rejected("the client's data has no origin")
+        }
+
+        if !origins.contains(origin) {
+            throw rejected("the origin \(origin) is not the relying party's")
+        }
+
+        if field(value, "crossOrigin").flatMap({ asBool($0) }) == true && !allowCrossOrigin {
+            throw rejected("the ceremony was in a frame of another origin")
+        }
+    }
+
+    // The authenticator's data: of this relying party's id, of a user
+    // present, and verified if that is required.
+    fn check(_ data: AuthenticatorData) throws(IdentityError) {
+        if !constantTimeEquals(data.rpIdHash, Sha256.hash(utf8: id).bytes) {
+            throw rejected("the authenticator data is of another relying party")
+        }
+
+        if (data.flags & 0x01) == 0 {
+            throw rejected("the user was not present")
+        }
+
+        if userVerification == .Required && (data.flags & 0x04) == 0 {
+            throw rejected("the user was not verified")
+        }
+    }
+
+    // The attestation statement of the format, of the signed data (the
+    // authenticator's data and the client's data's hash).
+    fn checkAttestation(_ format: String, _ statement: CborValue, _ signed: U8[:], _ key: CoseKey, _ aaguid: U8[:], _ time: UtcDateTime) throws(IdentityError) {
+        if format == "none" {
+            if case .Map(let entries) = statement {
+                if entries.isEmpty && attestationRoots == none {
+                    return
+                }
+            }
+
+            throw rejected(attestationRoots == none ? "an attestation of none that says something" : "the credential has no attestation")
+        }
+
+        if format != "packed" {
+            throw rejected("the attestation format '\(format)' is not one checked")
+        }
+
+        guard let algorithm = statement["alg"]?.int else {
+            throw rejected("a packed attestation has no algorithm")
+        }
+
+        guard let signature = cborBytes(statement["sig"]) else {
+            throw rejected("a packed attestation has no signature")
+        }
+
+        guard let chain = statement["x5c"] else {
+            // Self attestation: the credential's own key signs.
+            if attestationRoots != none {
+                throw rejected("the credential's attestation is its own")
+            }
+
+            if algorithm != key.algorithm || !key.isValid(signature, for: signed) {
+                throw rejected("the self attestation's signature is not the credential's")
+            }
+
+            return
+        }
+
+        var certificates: Certificate[>..] = []
+        if case .Array(let items) = chain {
+            for item in items {
+                guard let der = cborBytes(item) else {
+                    throw rejected("a packed attestation's certificate is not bytes")
+                }
+
+                do {
+                    certificates.append(try Certificate.parse(der: der))
+                } catch {
+                    throw rejected("a packed attestation's certificate is not one")
+                }
+            }
+        }
+
+        if certificates.isEmpty {
+            throw rejected("a packed attestation has no certificate")
+        }
+
+        let leaf = certificates[0]
+        guard let scheme = signatureAlgorithm(algorithm) else {
+            throw rejected("a packed attestation of the COSE algorithm \(algorithm)")
+        }
+
+        var leafKey: PublicKey? = none
+        do {
+            leafKey = try leaf.publicKey()
+        } catch {
+            throw rejected("the attestation certificate's key is not one known")
+        }
+
+        if !scheme.isValid(signature, for: signed, key: leafKey!) {
+            throw rejected("the packed attestation's signature is not its certificate's")
+        }
+
+        // §8.2.1: version 3, no authority, and of the authenticator's AAGUID
+        // where it says one.
+        if leaf.version != 3 || leaf.basicConstraints?.isAuthority == true {
+            throw rejected("the attestation certificate is not an authenticator's")
+        }
+
+        if let named = leaf.extension(aaguidExtension) {
+            if named.value.count != 18 || named.value[0] != 0x04 || named.value[1] != 0x10 || named.value[2...] != aaguid {
+                throw rejected("the attestation certificate is of another authenticator")
+            }
+        }
+
+        if let roots = attestationRoots {
+            do {
+                _ = try CertificateVerifier(roots: roots).verify(leaf, intermediates: certificates[1...], purpose: none, at: time)
+            } catch {
+                throw rejected("the attestation certificate does not chain to a root trusted: \(error.description())")
+            }
+        }
+    }
+}
+
+/// Whether a ceremony must verify the user (a PIN, a fingerprint), as
+/// WebAuthn's `UserVerificationRequirement` has it.
+@derive(Equatable, Debug)
+public enum UserVerification: Sendable {
+    /// Verified, or the ceremony fails.
+    Required
+
+    /// Verified where the authenticator can.
+    Preferred
+
+    /// Not asked for.
+    Discouraged
+
+    /// The name WebAuthn's JSON gives it.
+    ///
+    /// ```sable
+    /// assert(UserVerification.Required.name == "required")
+    /// ```
+    public var name: String => match self {
+        case .Required    => "required"
+        case .Preferred   => "preferred"
+        case .Discouraged => "discouraged"
+    }
+}
+
+// The FIDO extension of an attestation certificate that names the
+// authenticator's AAGUID: id-fido-gen-ce-aaguid.
+let aaguidExtension: ObjectIdentifier = ObjectIdentifier([1, 3, 6, 1, 4, 1, 45724, 1, 1, 4])
+
+fn rejected(_ reason: String) -> IdentityError {
+    return .PasskeyRejected(reason: reason)
+}
+
+fn cborText(_ value: CborValue?) -> String? {
+    if let value = value {
+        if case .Text(let text) = value {
+            return text
+        }
+    }
+
+    return none
+}
+
+fn cborBytes(_ value: CborValue?) -> U8[>..]? {
+    if let value = value {
+        if case .Bytes(let bytes) = value {
+            return bytes
+        }
+    }
+
+    return none
+}
+
+// WebAuthn's authenticator data (§6.1): the relying party id's hash, the
+// flags, the signature count, and the credential, where one is attested.
+struct AuthenticatorData {
+    let rpIdHash: U8[>..]
+    let flags: U8
+    let signCount: Int
+    let credential: AttestedCredential?
+
+    static fn parse(_ bytes: U8[>..]) throws(IdentityError) -> AuthenticatorData {
+        if bytes.count < 37 {
+            throw rejected("the authenticator data has \(bytes.count) bytes, under 37")
+        }
+
+        let flags = bytes[32]
+        var at = 37
+        var credential: AttestedCredential? = none
+        if (flags & 0x40) != 0 {
+            if bytes.count < at + 18 {
+                throw rejected("the authenticator data ends in its credential")
+            }
+
+            let idCount = Int(bytes.readU16(at: at + 16, endian: .Big))
+            let keyAt = at + 18 + idCount
+            if idCount > 1023 || bytes.count <= keyAt {
+                throw rejected("the authenticator data ends in its credential")
+            }
+
+            let keyCount = try cborItemCount(bytes[keyAt...].toArray())
+            credential = AttestedCredential { aaguid: bytes[at..<at + 16].toArray(), id: bytes[at + 18..<keyAt].toArray(), publicKey: bytes[keyAt..<keyAt + keyCount].toArray() }
+            at = keyAt + keyCount
+        }
+
+        if (flags & 0x80) != 0 {
+            if at >= bytes.count {
+                throw rejected("the authenticator data says it has extensions and has none")
+            }
+
+            at += try cborItemCount(bytes[at...].toArray())
+        }
+
+        if at != bytes.count {
+            throw rejected("the authenticator data has bytes after what it says it has")
+        }
+
+        return AuthenticatorData { rpIdHash: bytes[0..<32].toArray(), flags: flags, signCount: Int(bytes.readU32(at: 33, endian: .Big)), credential: credential }
+    }
+}
+
+struct AttestedCredential {
+    let aaguid: U8[>..]
+    let id: U8[>..]
+
+    // The key, a COSE_Key in CBOR.
+    let publicKey: U8[>..]
+}
+
+// How many bytes the CBOR item the bytes begin with takes.
+fn cborItemCount(_ bytes: U8[>..]) throws(IdentityError) -> Int {
+    var reader = CborReader(bytes, maximumDepth: 16)
+    do {
+        _ = try reader.next()
+        while reader.depth > 0 {
+            _ = try reader.next()
+        }
+    } catch {
+        throw rejected("the authenticator data's CBOR is not well formed")
+    }
+
+    return reader.position
+}
+
+// The signature algorithm of a COSE algorithm (RFC 9053, RFC 8812).
+fn signatureAlgorithm(_ cose: Int) -> SignatureAlgorithm? {
+    return match cose {
+        case -7   => .Ecdsa(.Sha256)
+        case -35  => .Ecdsa(.Sha384)
+        case -36  => .Ecdsa(.Sha512)
+        case -8   => .Ed25519
+        case -257 => .RsaPkcs1(.Sha256)
+        case -258 => .RsaPkcs1(.Sha384)
+        case -259 => .RsaPkcs1(.Sha512)
+        case -37  => .RsaPss(.Sha256, maskHash: .Sha256, saltByteCount: 32)
+        case _    => none
+    }
+}
+
+// A credential's key as a COSE_Key (RFC 9052 §7): its algorithm and the key,
+// of a curve and type that algorithm is of.
+struct CoseKey {
+    let algorithm: Int
+    let key: PublicKey
+    let scheme: SignatureAlgorithm
+
+    static fn parse(_ encoded: U8[>..]) throws(IdentityError) -> CoseKey {
+        var value = CborValue.Null
+        do {
+            value = try CborValue.parse(encoded, maximumDepth: 4)
+        } catch {
+            throw rejected("the credential's key is not CBOR")
+        }
+
+        guard let type = entry(value, 1)?.int else {
+            throw rejected("the credential's key has no type")
+        }
+
+        guard let algorithm = entry(value, 3)?.int else {
+            throw rejected("the credential's key has no algorithm")
+        }
+
+        guard let scheme = signatureAlgorithm(algorithm) else {
+            throw rejected("a credential's key of the COSE algorithm \(algorithm)")
+        }
+
+        var key: PublicKey? = none
+        if type == 2 {
+            // EC2: a curve, x and y.
+            let curve = entry(value, -1)?.int ?? 0
+            let expected = algorithm == -7 ? 1 : algorithm == -35 ? 2 : algorithm == -36 ? 3 : -1
+            guard let x = cborBytes(entry(value, -2)) else {
+                throw rejected("an EC2 key has no x")
+            }
+
+            guard let y = cborBytes(entry(value, -3)) else {
+                throw rejected("an EC2 key has no y (a compressed point is not taken)")
+            }
+
+            if curve != expected {
+                throw rejected("an EC2 key of the curve \(curve) for the algorithm \(algorithm)")
+            }
+
+            var point: U8[>..] = [4]
+            point.append(contentsOf: x)
+            point.append(contentsOf: y)
+            key = try made { () throws(CryptoError) in try PublicKey(curve: curve == 1 ? .P256 : curve == 2 ? .P384 : .P521, point: point) }
+        } else if type == 1 {
+            // OKP: Ed25519 alone.
+            guard let x = cborBytes(entry(value, -2)) else {
+                throw rejected("an OKP key has no x")
+            }
+
+            if entry(value, -1)?.int != 6 || algorithm != -8 {
+                throw rejected("an OKP key that is not Ed25519 for EdDSA")
+            }
+
+            key = try made { () throws(CryptoError) in .Ed25519(try Ed25519PublicKey(x)) }
+        } else if type == 3 {
+            // RSA: a modulus and an exponent.
+            guard let modulus = cborBytes(entry(value, -1)) else {
+                throw rejected("an RSA key has no modulus")
+            }
+
+            guard let exponent = cborBytes(entry(value, -2)) else {
+                throw rejected("an RSA key has no exponent")
+            }
+
+            if exponent.isEmpty || exponent.count > 8 || algorithm != -257 && algorithm != -258 && algorithm != -259 && algorithm != -37 {
+                throw rejected("an RSA key of an exponent or algorithm not taken")
+            }
+
+            var e: U64 = 0
+            for byte in exponent {
+                e = e << 8 | U64(byte)
+            }
+
+            key = try made { () throws(CryptoError) in .Rsa(try RsaPublicKey(modulus: modulus, exponent: e)) }
+        } else {
+            throw rejected("a credential's key of the COSE type \(type)")
+        }
+
+        return CoseKey { algorithm: algorithm, key: key!, scheme: scheme }
+    }
+
+    fn isValid(_ signature: U8[:], for message: U8[:]) -> Bool {
+        return scheme.isValid(signature, for: message, key: key)
+    }
+}
+
+// The key the body makes, or why it is not one.
+fn made(_ body: () throws(CryptoError) -> PublicKey) throws(IdentityError) -> PublicKey {
+    do {
+        return try body()
+    } catch {
+        throw rejected("the credential's key is not one: \(error.description())")
+    }
+}
+
+// The value of a CBOR map's entry of the integer key.
+fn entry(_ map: CborValue, _ key: Int) -> CborValue? {
+    if case .Map(let entries) = map {
+        for item in entries {
+            if item.key.int == key {
+                return item.value
+            }
+        }
+    }
+
+    return none
+}

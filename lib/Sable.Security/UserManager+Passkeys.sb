@@ -1,0 +1,211 @@
+module Sable.Security
+
+import Sable.Crypto
+import Sable.Serialize
+import Sable.Text
+import Sable.Time
+
+extension UserManager {
+    /// What a page passes to `navigator.credentials.create()` to register
+    /// a passkey for the user, with a new challenge of them, good for the
+    /// relying party's timeout and until their security stamp changes; the
+    /// user's passkeys excluded. Traps where the options have no relying
+    /// party.
+    ///
+    /// The challenge is the manager's own: the time, a random nonce and a
+    /// code of them under the manager's key, so that nothing need be kept
+    /// between the two halves of a ceremony. A challenge is good until it
+    /// expires, not once: an assertion's signature count, where the
+    /// authenticator counts, is what keeps it from being replayed.
+    ///
+    /// ```sable
+    /// let site = RelyingParty(id: "example.org", name: "Example")
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000), options: IdentityOptions(relyingParty: site))
+    /// let ada = try! await users.create(userName: "ada")
+    /// let options = users.passkeyCreationOptions(for: ada)
+    /// assert(options.challenge.count == 40 && options.json.hasPrefix("{\"rp\":{\"id\":\"example.org\",\"name\":\"Example\"},"))
+    /// ```
+    public fn passkeyCreationOptions(for user: User) -> PasskeyCreationOptions {
+        let site = relyingPartyOrTrap()
+        var excluded: U8[>..][>..] = []
+        for passkey in user.passkeys {
+            excluded.append(passkey.credentialId)
+        }
+
+        return PasskeyCreationOptions {
+            challenge: newPasskeyChallenge(creationPurpose(user)),
+            relyingParty: site,
+            userHandle: user.id.utf8Bytes(),
+            userName: user.userName,
+            displayName: user.userName,
+            excludeCredentials: excluded,
+        }
+    }
+
+    /// The user with the passkey the registration makes, named so if a
+    /// name is given; a new security stamp. Throws `PasskeyRejected` for a
+    /// registration of a challenge not of `passkeyCreationOptions(for:)`
+    /// for the user, or one the relying party refuses, and
+    /// `DuplicatePasskey` for a credential registered already.
+    public fn addPasskey(_ user: User, _ registration: PasskeyRegistration, name: String? = none) async throws(IdentityError) -> User {
+        let site = relyingPartyOrTrap()
+        guard let challenge = passkeyChallenge(registration.clientDataJson, creationPurpose(user)) else {
+            throw rejected("the registration is not of a challenge made for the user, or that is still good")
+        }
+
+        var passkey = try site.verifyRegistration(registration, challenge: challenge, at: now)
+        passkey.name = name
+        if try await store.findByPasskey(passkey.credentialId) != none {
+            throw .DuplicatePasskey
+        }
+
+        var changed = user
+        changed.passkeys.append(passkey)
+        changed.securityStamp = newStamp()
+        return try await save(changed)
+    }
+
+    /// The user without the passkey of the credential id; a new security
+    /// stamp.
+    public fn removePasskey(_ user: User, credentialId: U8[:]) async throws(IdentityError) -> User {
+        var changed = user
+        changed.passkeys = []
+        for passkey in user.passkeys {
+            if passkey.credentialId != credentialId {
+                changed.passkeys.append(passkey)
+            }
+        }
+
+        changed.securityStamp = newStamp()
+        return try await save(changed)
+    }
+
+    /// What a page passes to `navigator.credentials.get()` to sign in by a
+    /// passkey: the user's passkeys allowed, or, for no user, any the
+    /// authenticator finds itself (a discoverable credential's). A new
+    /// challenge, good for the relying party's timeout. Traps where the
+    /// options have no relying party.
+    ///
+    /// ```sable
+    /// let site = RelyingParty(id: "example.org", name: "Example")
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000), options: IdentityOptions(relyingParty: site))
+    /// let options = users.passkeyRequestOptions()
+    /// assert(options.allowCredentials.isEmpty && options.json.contains("\"rpId\":\"example.org\""))
+    /// ```
+    public fn passkeyRequestOptions(for user: User? = none) -> PasskeyRequestOptions {
+        let site = relyingPartyOrTrap()
+        var allowed: U8[>..][>..] = []
+        if let user = user {
+            for passkey in user.passkeys {
+                allowed.append(passkey.credentialId)
+            }
+        }
+
+        return PasskeyRequestOptions { challenge: newPasskeyChallenge("PasskeyAssertion"), relyingParty: site, allowCredentials: allowed }
+    }
+
+    /// The user of the passkey signed in by the assertion: `Success`, with
+    /// the passkey's count and time of use saved, and no second factor
+    /// asked for, a passkey being two; `LockedOut` and `NotAllowed` as for
+    /// a password; `Failed` for an assertion of a challenge not of
+    /// `passkeyRequestOptions`, of a credential no user has, of another
+    /// user's handle, or one the relying party refuses. A failure does not
+    /// count to a lockout: anyone can send one of a credential's id.
+    public fn signIn(passkey assertion: PasskeyAssertion) async throws(IdentityError) -> SignInResult {
+        let site = relyingPartyOrTrap()
+        guard let challenge = passkeyChallenge(assertion.clientDataJson, "PasskeyAssertion") else {
+            return .Failed
+        }
+
+        guard let user = try await store.findByPasskey(assertion.credentialId) else {
+            return .Failed
+        }
+
+        if let handle = assertion.userHandle {
+            if !constantTimeEquals(handle, user.id.utf8Bytes()) {
+                return .Failed
+            }
+        }
+
+        if let refused = refusal(user) {
+            return refused
+        }
+
+        var used: Passkey? = none
+        do {
+            used = try site.verifyAssertion(assertion, of: user.passkey(assertion.credentialId)!, challenge: challenge, at: now)
+        } catch {
+            return .Failed
+        }
+
+        var changed = user
+        for i in 0..<changed.passkeys.count {
+            if changed.passkeys[i].credentialId == assertion.credentialId {
+                changed.passkeys[i] = used!
+            }
+        }
+
+        return try await succeeded(try await save(changed))
+    }
+
+    fn relyingPartyOrTrap() -> RelyingParty {
+        guard let site = options.relyingParty else {
+            preconditionFailure("passkeys need IdentityOptions.relyingParty")
+        }
+
+        return site
+    }
+
+    // A registration's challenge is of the user, as they are now.
+    fn creationPurpose(_ user: User) -> String {
+        return "PasskeyCreation:" + user.id + ":" + user.securityStamp
+    }
+
+    // A challenge of the purpose: the time (8 bytes), a nonce (16) and the
+    // first 16 bytes of an HMAC of them.
+    fn newPasskeyChallenge(_ purpose: String) -> U8[>..] {
+        var challenge = U8[>..](repeating: 0, count: 8)
+        challenge.writeU64(U64(now.secondsSinceEpoch), at: 0, endian: .Big)
+        challenge.append(contentsOf: SecureRandom.bytes(16))
+        challenge.append(contentsOf: challengeCode(challenge, purpose))
+        return challenge
+    }
+
+    // The challenge of the client's data, if it is one of the manager's of
+    // the purpose, not expired.
+    fn passkeyChallenge(_ clientDataJson: U8[:], _ purpose: String) -> U8[>..]? {
+        var challenge: U8[>..] = []
+        do {
+            let value = try parse(bytes: clientDataJson)
+            guard let encoded = field(value, "challenge").flatMap({ asText($0) }) else {
+                return none
+            }
+
+            challenge = try Base64.decode(encoded, alphabet: .UrlSafe, padding: .Forbidden)
+        } catch {
+            return none
+        }
+
+        if challenge.count != 40 {
+            return none
+        }
+
+        let issued = Int(challenge.readU64(at: 0, endian: .Big) & 0x7FFF_FFFF_FFFF_FFFF)
+        let age = now.secondsSinceEpoch - issued
+        if age < 0 || age > options.relyingParty!.timeout.totalSeconds {
+            return none
+        }
+
+        return constantTimeEquals(challenge[24...], challengeCode(challenge[0..<24], purpose)) ? challenge : none
+    }
+
+    fn challengeCode(_ head: U8[:], _ purpose: String) -> U8[>..] {
+        var mac = Hmac<Sha256>(key: tokenKey)
+        var length = U8[>..](repeating: 0, count: 4)
+        length.writeU32(U32(purpose.utf8Count), at: 0, endian: .Big)
+        mac.update(length)
+        mac.update(utf8: purpose)
+        mac.update(head)
+        return mac.finalize().bytes[0..<16].toArray()
+    }
+}

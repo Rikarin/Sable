@@ -54,6 +54,7 @@ python3 -I tools/conformance/otel/run.py path/to/otelcol-contrib [--bless]
 python3 -I tools/conformance/clef/run.py clef path/to/clef | seq http://127.0.0.1:5341
 python3 -I tools/conformance/sparse/fetch.py data/suitesparse
 python3 -I tools/conformance/sparse/run.py data/suitesparse
+python3 -I tools/conformance/webauthn/vectors.py data/webauthn-3.html
 ```
 
 A script builds the Sable program beside it (`answer.sb`, `stream.sb`), which
@@ -76,6 +77,16 @@ workflow runs both every night.
 No data to download: `geometry/reference.cs` prints what .NET's System.Numerics
 makes of some inputs, as the table that `tests/lib/Sable.Math.Geometry/DotNetTests.sb`
 compares with, which is in the repository. Its head says how to make it again.
+
+## webauthn: Web Authentication's test vectors
+
+`data/webauthn-3.html`: W3C's Web Authentication Level 3,
+https://www.w3.org/TR/webauthn-3/, whose §16 has a registration and an
+authentication of each example (none, packed of each algorithm, self, cross
+origin, a long credential id, TPM, Android Key, Apple and FIDO U2F).
+`webauthn/vectors.py` writes them to `tests/lib/Sable.Security/WebAuthnVectors.sb`,
+which is in the repository, and which `WebAuthnTests` checks: no program here
+answers. The FIDO Alliance's conformance tool is not run.
 
 ## crypto: NIST's CAVP and ACVP, and Wycheproof
 

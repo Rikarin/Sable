@@ -39,8 +39,10 @@ extension FunctionLowering {
     /// Whether a cast is 'name as? any Named' or 'number as? Name' of a
     /// value whose type is known and told by it alone — what an optional's
     /// cast asks of what it holds ('held as? any Named', 'held' a 'Name?'):
-    /// whether the type conforms, or is the one asked for, is known now. Not
-    /// a number's to another number's, which converts.
+    /// whether the type conforms, or is the one asked for, is known now (a
+    /// number's to another number's too: 'as?' never converts one). Not a
+    /// number's or a character's to a character or an enum, nor a
+    /// character's to a number: those convert.
     fn isKnownErasure(_ conversion: BoundConversion) -> Bool {
         let wanted = castTo(conversion)
         if let existential = wanted as? ExistentialTypeSymbol {
@@ -60,11 +62,13 @@ extension FunctionLowering {
             return false
         }
 
-        if !(wanted is ExistentialTypeSymbol) && (core.isNumeric(known) || known.equals(core.char)) && (core.isNumeric(wanted) || wanted.equals(core.char) || wanted.typeKind == .Enum) {
+        let convertible = (core.isNumeric(known) || known.equals(core.char)) && (wanted.equals(core.char) || wanted.typeKind == .Enum)
+        if !(wanted is ExistentialTypeSymbol) && (convertible || known.equals(core.char) && core.isNumeric(wanted)) {
             return false
         }
 
-        return known.typeKind != .Class && known.typeKind != .Actor && StructuralUnionTypeSymbol.of(known) == none
+        // An object is never a plain type's value ('box as? Name').
+        return (known.typeKind != .Class && known.typeKind != .Actor || FunctionLowering.isPlain(wanted)) && StructuralUnionTypeSymbol.of(known) == none
     }
 
     /// Whether two types are one in this instance. An instance is made
@@ -157,8 +161,13 @@ extension FunctionLowering {
 
     /// 'x is Dog': whether the object is of the class, or a subclass of it.
     fn typeTest(_ test: BoundTypeTest) -> SilValue? {
-        // 'x is Named' of a value only its metadata knows: its dynamic type asked.
+        // 'x is Named' of a value only its metadata knows: its dynamic type
+        // asked, or of an optional, what it holds, as 'as?' asks it.
         if isOpaqueHere(test.operand.type), let operandMetadata = metadataOf(sub(test.operand.type)), let wantedType = lowerType(castTarget(test.testedType)) {
+            if !(sub(test.testedType) is OptionalTypeSymbol) {
+                return opaqueTest(test, operandMetadata, wantedType)
+            }
+
             guard let opaqueValue = borrow(test.operand) else {
                 return none
             }
@@ -188,6 +197,23 @@ extension FunctionLowering {
         // whether it is that one, known now. (The operand is still evaluated,
         // for what it does.)
         if isKnownHere(test.operand.type) && !(castTarget(test.testedType) is ExistentialTypeSymbol) {
+            guard let evaluated = expression(test.operand) else {
+                return none
+            }
+
+            destroy(evaluated)
+            return emit(IntegerLiteralInst(.bool, isSameHere(test.operand.type, test.testedType) ? 1 : 0))
+        }
+
+        // 'held is Name' of what a 'T?' holds, T this instance's known type,
+        // and 'box is Int' of an object: where the value's type or the one
+        // asked for is told by its values alone, whether it is that one,
+        // known now, as 'held as? Name' knows it.
+        let plainHere = sub(test.operand.type)
+        let askedHere = castTarget(test.testedType)
+        if !(askedHere is ExistentialTypeSymbol) && !(askedHere is OptionalTypeSymbol) && StructuralUnionTypeSymbol.of(askedHere) == none
+            && !isOpaqueHere(test.operand.type) && !isOpaqueHere(askedHere) && plainHere is NamedTypeSymbol && StructuralUnionTypeSymbol.of(plainHere) == none
+            && (FunctionLowering.isPlain(plainHere) || FunctionLowering.isPlain(askedHere)) {
             guard let evaluated = expression(test.operand) else {
                 return none
             }
@@ -255,6 +281,50 @@ extension FunctionLowering {
         let isA = emit(BuiltinInst("class_is:\(target.name)", .bool, [value]))
         end(value)
         return isA
+    }
+
+    /// 'x is Named', 'x is Name' of a value only its metadata knows: of an
+    /// optional, at any depth, whether what it holds is one, none not, as
+    /// 'x as? Named' asks; of any other, whether its dynamic type is one.
+    fn opaqueTest(_ test: BoundTypeTest, _ metadata: SilValue, _ wanted: SilType) -> SilValue? {
+        guard let value = borrow(test.operand), let opaque = value.type as? OpaqueType else {
+            return missing(test, "'is \(test.testedType.toDisplayString())' on '\(test.operand.type.toDisplayString())'")
+        }
+
+        let held = function.addBlock()
+        let plain = function.addBlock()
+        let after = function.addBlock()
+        let answer = after.addArgument(.bool)
+        let kind = emit(BuiltinInst("metadata_kind", .int, [metadata]))
+        let optional = emit(BuiltinInst("cmp_eq_Int", .bool, [kind, emit(IntegerLiteralInst(.int, MetadataKind.Optional.value))]))
+        jump(CondBranchInst(optional, held, [], plain, []))
+
+        current = held
+        generator.erasesAny()
+        let buffer = emit(BuiltinInst("opaque_alloc", .address(opaque), [metadata]))
+        _ = emit(StoreInst(owned(value), buffer, .Init))
+        guard let found = unwrapped(castTarget(test.testedType), test.syntax, buffer, metadata) else {
+            return missing(test, "'is \(test.testedType.toDisplayString())' on '\(test.operand.type.toDisplayString())'")
+        }
+
+        let present = function.addBlock()
+        _ = FunctionLowering.payload(present, found.optional.cases[found.optional.caseIndex("Some")].payload)
+        let absent = function.addBlock()
+        jump(SwitchEnumInst(found.result, [(caseIndex: found.optional.caseIndex("Some"), target: present)], absent))
+        current = present
+        destroy(found.result)
+        branch(after, emit(IntegerLiteralInst(.bool, 1)))
+        current = absent
+        destroy(found.result)
+        branch(after, emit(IntegerLiteralInst(.bool, 0)))
+
+        current = plain
+        let dynamicType = emit(BuiltinInst("opaque_type", .metadata, [value, metadata]))
+        branch(after, emit(BuiltinInst("metadata_is_subtype", .bool, [dynamicType, emit(MetadataInst(wanted))])))
+
+        current = after
+        end(value)
+        return answer
     }
 
     /// 'n as? Status': the case an integer is, or none where no case is it,

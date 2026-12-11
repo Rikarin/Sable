@@ -410,9 +410,100 @@ extension FunctionLowering {
                 branch(matched)
                 return
             }
+
+            // ... and on a type parameter's value whose type this instance
+            // knows: of an optional, what it holds, at any depth, none not, as
+            // 'as?' asks it; of a type its values alone tell, whether it is
+            // the one asked for, or conforms, known now; of an object, whether
+            // its class conforms, or is no plain type asked for.
+            let known = sub(test.inputType)
+            if !(known is TypeParameterSymbol) && !(known is ExistentialTypeSymbol) && !isOpaqueHere(test.inputType) {
+                if let optional = known as? OptionalTypeSymbol, !(sub(test.testedType) is OptionalTypeSymbol), let optionalType = value.type as? EnumType,
+                    optionalType.caseIndex("Some") >= 0 {
+                    let index = optionalType.caseIndex("Some")
+                    let target = function.addBlock()
+                    let payload = FunctionLowering.payload(target, optionalType.cases[index].payload)
+                    jump(SwitchEnumInst(value, [(caseIndex: index, target: target)], failed))
+                    current = target
+                    pattern(BoundTypeTestPattern(test.syntax, optional.underlyingType, test.testedType, test.local), payload, matched, failed)
+                    return
+                }
+
+                if isSettledHere(known, castTarget(test.testedType)) {
+                    knownTypeTest(test, known, value, matched, failed)
+                    return
+                }
+            }
         }
 
         fail(node.syntax, "the pattern '\(FunctionLowering.describe(node.syntax))'")
+    }
+
+    /// Whether a value of the known type is one of the type asked for is
+    /// known now: a type its values alone tell, or asked for one; or an
+    /// object whose class conforms to the existential asked for.
+    fn isSettledHere(_ known: TypeSymbol, _ asked: TypeSymbol) -> Bool {
+        guard known is NamedTypeSymbol && StructuralUnionTypeSymbol.of(known) == none && !(asked is OptionalTypeSymbol) && StructuralUnionTypeSymbol.of(asked) == none
+            && !isOpaqueHere(asked) else {
+            return false
+        }
+
+        if FunctionLowering.isPlain(known) || FunctionLowering.isPlain(asked) {
+            return true
+        }
+
+        guard let existential = asked as? ExistentialTypeSymbol else {
+            return false
+        }
+
+        return existential.metatypeOf == none && Conversions.satisfies(known, existential.constraint)
+    }
+
+    /// 'let v as any Named', 'let n as Name' on a value of a known type its
+    /// values alone tell: matched where the type conforms, or is the one
+    /// asked for, which is known now; the binding a copy of the value, or of
+    /// it as the existential.
+    fn knownTypeTest(_ test: BoundTypeTestPattern, _ known: TypeSymbol, _ value: SilValue, _ matched: SilBlock, _ failed: SilBlock) {
+        let wanted = castTarget(test.testedType)
+        if let asked = wanted as? ExistentialTypeSymbol {
+            guard asked.metatypeOf == none && Conversions.satisfies(known, asked.constraint) else {
+                branch(failed)
+                return
+            }
+
+            guard let local = test.local else {
+                branch(matched)
+                return
+            }
+
+            guard let layout = lowerType(asked) as? StructType else {
+                fail(test.syntax, "the pattern '\(FunctionLowering.describe(test.syntax))'")
+                return
+            }
+
+            let boxedValue = emit(AllocRefInst(generator.existentialBox(value.type)))
+            _ = emit(StoreInst(value.type.isTrivial ? value : emit(CopyValueInst(value)), emit(RefElementAddrInst(boxedValue, 0)), .Assign))
+            let held = emit(CopyValueInst(emit(UpcastInst(boxedValue, generator.existentialBoxRoot()))))
+            _ = emit(DestroyValueInst(boxedValue))
+            guard let made = existential(layout, known, value.type, held, test) else {
+                return
+            }
+
+            bindLocal(local, made, test.syntax)
+            branch(matched)
+            return
+        }
+
+        guard isSameHere(test.inputType, test.testedType) else {
+            branch(failed)
+            return
+        }
+
+        if let local = test.local {
+            bindLocal(local, value.type.isTrivial ? value : emit(CopyValueInst(value)), test.syntax)
+        }
+
+        branch(matched)
     }
 
     /// The type parameters unspecialised code is given the metadata of: the

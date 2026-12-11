@@ -190,6 +190,8 @@ async (A) -> C      // async function type
 (inout A) -> ()     // takes the caller's A, to change in place; '()' is Void
 A | B | C           // structural union
 some P              // opaque type conforming to P
+                    // (a parameter's: a type parameter of its own, each
+                    // 'some' parameter another; docs/03 §3.2)
 any P               // existential box conforming to P
 any Any             // a value of any type; 'any Any.Type' is a 'Type'
 any P.Type          // a type that conforms to P

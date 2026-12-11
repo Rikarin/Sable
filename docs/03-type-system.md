@@ -70,6 +70,21 @@ The caller monomorphises against the real type, so this costs nothing — it is 
 abstraction barrier, not an indirection. Two calls to the same function return
 the same concrete type; the compiler knows it, the programmer does not.
 
+As a parameter's type, `some P` is the other way round: the caller picks the
+type, and the parameter is an anonymous type parameter. Each `some` parameter
+is a type parameter of its own, so
+
+```sable
+fn both(_ a: some Named, _ b: some Named) -> String
+```
+
+is `fn both<A: Named, B: Named>(_ a: A, _ b: B) -> String`: `a` and `b` may
+be of different types, and in the body they are two types. A function that
+wants one type for both names it: `fn both<T: Named>(_ a: T, _ b: T)`. Only a
+parameter's whole type can be `some P`: one inside it (`() -> some P`,
+`(some P) -> Int`, `(some P)[]`, `some P...`) or in a closure's parameter is
+no type a call could choose, and is an error (S3115).
+
 ### `any P` — existentials
 
 ```

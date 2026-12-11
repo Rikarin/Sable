@@ -10,6 +10,7 @@ import Sable.Net
 import Sable.Net.Http
 import Sable.Serialize
 import Sable.Testing
+import Sable.Validation
 import Sable.Web
 import Sable.Web.Server
 
@@ -119,4 +120,97 @@ fn everyVerbHasItsRoutesOfEachArity() async throws {
         let response = await app.handle(HttpServerRequest(method, "/" + name))
         expect(try await response.body.text() == name, name)
     }
+}
+
+struct Tenant: BindingName {
+    static var name: String => "X-Tenant"
+}
+
+struct Theme: BindingName {
+    static var name: String => "theme"
+}
+
+@test
+fn aHeaderIsBoundByItsName() async throws {
+    let app = WebApplication()
+    app.get("/") { (tenant: FromHeader<Tenant, Int>, query: Query) in "\(tenant.value) \(query["x"] ?? "")" }
+    let given = await app.handle(HttpServerRequest(.get, "/?x=y", headers: HttpHeaders([HttpField("x-tenant", "7")])))
+    expect(try await given.body.text() == "7 y")
+    let missing = await app.handle(HttpServerRequest(.get, "/"))
+    expect(missing.status == .badRequest)
+    expect(try await missing.body.json(ProblemDetails.self).detail == "the request has no header 'X-Tenant'")
+    let wrong = await app.handle(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("X-Tenant", "seven")])))
+    expect(try await wrong.body.json(ProblemDetails.self).detail == "the header 'X-Tenant' is not valid: seven")
+}
+
+@test
+fn anOptionalHeaderOrCookieMayBeLeftOut() async throws {
+    let app = WebApplication()
+    app.get("/") { (tenant: FromHeader<Tenant, Int>?, theme: FromCookie<Theme, String>?) in "\(tenant?.value ?? 0) \(theme?.value ?? "light")" }
+    expect(try await (await app.handle(HttpServerRequest(.get, "/"))).body.text() == "0 light")
+    let given = HttpHeaders([HttpField("X-Tenant", "3"), HttpField("Cookie", "a=1; theme=dark")])
+    expect(try await (await app.handle(HttpServerRequest(.get, "/", headers: given))).body.text() == "3 dark")
+    // One there and not of the type still fails.
+    let wrong = await app.handle(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("X-Tenant", "x")])))
+    expect(wrong.status == .badRequest)
+}
+
+@test
+fn aCookieIsBoundByItsName() async throws {
+    let context = RequestContext(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Cookie", "theme=7")])))
+    struct Count: BindingName {
+        static var name: String => "theme"
+    }
+
+    expect(try await FromCookie<Count, Int>.extract(from: context).value == 7)
+    let bare = RequestContext(HttpServerRequest(.get, "/"))
+    await expectThrows(BindingError.Missing("cookie 'theme'")) { _ = try await FromCookie<Theme, String>.extract(from: bare) }
+    let wrong = RequestContext(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Cookie", "theme=x")])))
+    await expectThrows(BindingError.Invalid("cookie 'theme'", "x")) { _ = try await FromCookie<Count, Int>.extract(from: wrong) }
+}
+
+@derive(Serializable, Validatable)
+struct Signup {
+    @notEmpty
+    var name: String
+
+    @range(18...150)
+    var age: Int
+}
+
+/// A parameter that binds itself and has rules of its own.
+@derive(Validatable)
+struct PageSize: FromRequest {
+    @range(1...100)
+    var size: Int
+
+    static fn extract(from context: RequestContext) async throws -> PageSize {
+        if let given = try context.query("size", as: Int.self) {
+            return PageSize(size: given)
+        }
+
+        return PageSize(size: 10)
+    }
+}
+
+@test
+fn aBodyThatBreaksItsRulesIsAnsweredWithTheirProblem() async throws {
+    let app = WebApplication()
+    app.post("/signup") { (body: JsonBody<Signup>) in "welcome \(body.value.name)" }
+    let good = await app.handle(HttpServerRequest(.post, "/signup", headers: HttpHeaders([HttpField("Content-Type", "application/json")]), body: HttpBody(text: "{\"name\":\"ada\",\"age\":36}")))
+    expect(try await good.body.text() == "welcome ada")
+    let bad = await app.handle(HttpServerRequest(.post, "/signup", headers: HttpHeaders([HttpField("Content-Type", "application/json")]), body: HttpBody(text: "{\"name\":\"\",\"age\":7}")))
+    expect(bad.status == .badRequest && bad.contentType == "application/problem+json")
+    let problem = try await bad.body.json(ProblemDetails.self)
+    expect(problem.errors["name"] != none && problem.errors["age"] != none && problem.instance == "/signup")
+}
+
+@test
+fn anyParameterWithRulesIsChecked() async throws {
+    let app = WebApplication()
+    app.get("/items") { (page: PageSize) in "\(page.size)" }
+    expect(try await (await app.handle(HttpServerRequest(.get, "/items?size=20"))).body.text() == "20")
+    let bad = await app.handle(HttpServerRequest(.get, "/items?size=500"))
+    expect(bad.status == .badRequest)
+    expect(try await bad.body.json(ProblemDetails.self).errors["size"] != none)
 }

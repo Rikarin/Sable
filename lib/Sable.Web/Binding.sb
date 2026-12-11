@@ -4,6 +4,7 @@ import Sable.Concurrency
 import Sable.Net
 import Sable.Net.Http
 import Sable.Serialize
+import Sable.Validation
 import Sable.Web.Server
 
 // A handler's parameters are bound from the request by their types, as
@@ -27,6 +28,154 @@ import Sable.Web.Server
 /// ```
 public protocol FromRequest {
     static fn extract(from context: RequestContext) async throws -> Self
+
+    /// The value bound, checked before the handler is called: by its
+    /// type's rules where it has them (`Validatable`), a value that breaks
+    /// them throwing `ValidationError`, which answers the request 400 with
+    /// the rules' problem, as a controller's action is answered.
+    fn checked() async throws -> Self
+}
+
+extension FromRequest {
+    public fn checked() async throws -> Self {
+        return try await validated(self)
+    }
+}
+
+extension Optional: FromRequest where Wrapped: FromRequest {
+    /// The value, or none where the request has none (`Missing`): a
+    /// parameter the request may leave out. A value there and not valid
+    /// still fails.
+    ///
+    /// ```sable
+    /// struct Tenant: BindingName {
+    ///     static var name: String => "X-Tenant"
+    /// }
+    ///
+    /// let context = RequestContext(HttpServerRequest(.get, "/"))
+    /// let tenant = try! await Optional<FromHeader<Tenant, String>>.extract(from: context)
+    /// assert(tenant?.value == none)
+    /// ```
+    /// The value checked, if there is one.
+    public fn checked() async throws -> Wrapped? {
+        if let value = self {
+            return try await value.checked()
+        }
+
+        return none
+    }
+
+    public static fn extract(from context: RequestContext) async throws -> Wrapped? {
+        do {
+            return try await Wrapped.extract(from: context)
+        } catch {
+            if let binding = error as? BindingError {
+                if case .Missing(_) = binding {
+                    return none
+                }
+            }
+
+            throw error
+        }
+    }
+}
+
+/// The value, checked by its type's rules where it has them
+/// (`Validatable`): one that breaks them throws `ValidationError`.
+fn validated<A>(_ argument: A) async throws -> A {
+    if let checked = argument as? any Validatable {
+        let result = await checked.validate(ValidationOptions())
+        if result.hasErrors {
+            throw ValidationError(result)
+        }
+    }
+
+    return argument
+}
+
+/// A name a parameter is bound by, as a type: the header field's of a
+/// `FromHeader`, the cookie's of a `FromCookie`.
+///
+/// ```sable
+/// struct Tenant: BindingName {
+///     static var name: String => "X-Tenant"
+/// }
+///
+/// assert(Tenant.name == "X-Tenant")
+/// ```
+public protocol BindingName {
+    static var name: String { get }
+}
+
+/// The value of the request's header field of the name, as the type:
+/// ASP.NET Core's `[FromHeader]`. `Missing` where the request has none
+/// (a parameter of `FromHeader<N, T>?` is none instead), `Invalid` where
+/// it is not of the type.
+///
+/// ```sable
+/// struct Tenant: BindingName {
+///     static var name: String => "X-Tenant"
+/// }
+///
+/// let app = WebApplication()
+/// app.get("/") { (tenant: FromHeader<Tenant, Int>) in "tenant \(tenant.value)" }
+/// let response = await app.handle(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("X-Tenant", "7")])))
+/// assert(try! await response.body.text() == "tenant 7")
+/// assert((await app.handle(HttpServerRequest(.get, "/"))).status == .badRequest)
+/// ```
+public struct FromHeader<N: BindingName, T: Parsable>: FromRequest {
+    public let value: T
+
+    public init(_ value: T) {
+        self.value = value
+    }
+
+    public static fn extract(from context: RequestContext) async throws -> FromHeader<N, T> {
+        guard let text = context.header(N.name) else {
+            throw BindingError.Missing("header '\(N.name)'")
+        }
+
+        guard let value = try? T.parse(text) else {
+            throw BindingError.Invalid("header '\(N.name)'", text)
+        }
+
+        return FromHeader(value)
+    }
+}
+
+/// The value of the request's cookie of the name, as the type. `Missing`
+/// where the request has none (a parameter of `FromCookie<N, T>?` is none
+/// instead), `Invalid` where it is not of the type.
+///
+/// ```sable
+/// struct Theme: BindingName {
+///     static var name: String => "theme"
+/// }
+///
+/// let app = WebApplication()
+/// app.get("/") { (theme: FromCookie<Theme, String>?) in theme?.value ?? "light" }
+/// let response = await app.handle(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Cookie", "theme=dark")])))
+/// assert(try! await response.body.text() == "dark")
+/// assert(try! await (await app.handle(HttpServerRequest(.get, "/"))).body.text() == "light")
+/// ```
+public struct FromCookie<N: BindingName, T: Parsable>: FromRequest {
+    public let value: T
+
+    public init(_ value: T) {
+        self.value = value
+    }
+
+    public static fn extract(from context: RequestContext) async throws -> FromCookie<N, T> {
+        guard let text = context.cookie(N.name) else {
+            throw BindingError.Missing("cookie '\(N.name)'")
+        }
+
+        guard let value = try? T.parse(text) else {
+            throw BindingError.Invalid("cookie '\(N.name)'", text)
+        }
+
+        return FromCookie(value)
+    }
 }
 
 extension RequestContext: FromRequest {
@@ -165,9 +314,10 @@ public struct Query: FromRequest {
 }
 
 extension JsonBody: FromRequest {
-    /// The body, JSON of the type.
+    /// The body, JSON of the type, checked by the type's rules where it has
+    /// them (`Validatable`): a value that breaks them fails the request 400.
     public static fn extract(from context: RequestContext) async throws -> JsonBody<T> {
-        return JsonBody(try await context.json(T.self))
+        return JsonBody(try await validated(try await context.json(T.self)))
     }
 }
 

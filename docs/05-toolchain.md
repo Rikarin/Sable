@@ -1963,8 +1963,9 @@ program's `Point` reads neither `CodePoint` nor `FloatingPoint` (#479).
 The library is declared from its source, as before, whenever that could differ
 or is not worth it: a program that brings a file of the library or declares
 in one of its modules, or extends one of its types (whose members then come in
-another order); a first build, which compiles the library; an optimised
-build of a single file and a fallback to compiling whole; `sable check`,
+another order); a first build, which compiles the library; a compile of a
+single file (an optimised build, `sable dump sil`, a fallback to compiling
+whole) until a compile of it has checked the library whole (below); `sable check`,
 `sable test`'s harness, the documentation, and the language server, whose
 hovers and navigation read the library's files all the time. A library with
 something the symbols do not hold — a generator function (one that
@@ -1973,6 +1974,28 @@ an attribute of its own — has none; `LibrarySymbolsTests`
 (`compiler/tests/Driver`) fails when the standard library gains one. What a
 source generator wrote is not among these: it is source like any other, and
 its declarations are in the symbols of the library it was written for.
+
+**A single file's compile** (#703) has no build cache entry of the library
+to take symbols from. The compile that first checks the library whole with
+a program (Pipeline, LibraryCheck) keeps them instead, written from the
+library declared alone with the constants that compile computed, beside the
+record that the library checks: `$SABLE_HOME/cache/library-symbols/<identity>/`,
+named as that record is, by the library's files, the target and the profile
+(`Library.keepSymbols`). The compile made again after it, and every later
+compile of a program whose library is those files, which reaches into none
+of it (`Compilation.reachesIntoLibrary`) and brings none of its files, takes
+the library's declarations from them (`Library.keptSymbols`), as do the
+generators' describer (`GeneratorRequests`) and a program that reaches into
+the library only until it does (its compilation is then declared from
+source, and checks the library whole, as before). Lowering on demand lists
+the functions of a file lowered on demand from the symbols too
+(`SilGen.takesInterface`), and reads the file only when it lowers one of
+them: a program sorting and joining an array reads 25 of Sable.Core's files
+rather than 277, and `examples/09-todo-api.sb` 960 of its library's 1,605.
+`--timings` says how many it read (`library files parsed`), of the compile
+not made again. What it compiles is the same, to the byte
+(`build-cache-tests.sb`, `cli-tests.sb`'s
+`a-build-is-the-same-whatever-the-cache-held`).
 
 **A dependency's declarations from its interface** (#471). A registry, git
 or path dependency's entry has its symbols too, `<package>.symbols` beside its

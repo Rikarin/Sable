@@ -1,0 +1,643 @@
+module OpenApiTests
+
+// Sable.Web's OpenAPI documents: what endpoints, groups, controllers and
+// their handlers' types say of their operations, the documents served, and
+// the round trip from a server to its document to the client
+// '@openApiClient' writes from it. Run with
+//     tools/stdlib-coverage.sh Sable.Web
+
+import Sable.Concurrency
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Testing
+import Sable.Validation
+import Sable.Web
+import Sable.Web.Server
+
+@derive(Serializable, Equatable, Debug)
+struct Pet: Sendable {
+    var id: Int
+    var name: String
+    var tag: String?
+}
+
+@derive(Serializable, Equatable, Debug)
+struct NewPet {
+    var name: String
+    var tag: String? = none
+}
+
+/// The pets a test's application keeps.
+@immutable
+final class PetStore {
+    let pets: Mutex<Pet[>..]> = Mutex([])
+
+    init() { }
+
+    fn add(_ pet: NewPet) -> Pet {
+        return pets.withLock { all in
+            let made = Pet(id: all.count + 1, name: pet.name, tag: pet.tag)
+            all.append(made)
+            return made
+        }
+    }
+
+    fn find(_ id: Int) -> Pet? {
+        return pets.withLock { all in
+            all.first(where: { $0.id == id })
+        }
+    }
+
+    fn remove(_ id: Int) -> Bool {
+        return pets.withLock { all in
+            guard let index = all.firstIndex(where: { $0.id == id }) else {
+                return false
+            }
+
+            all.remove(at: index)
+            return true
+        }
+    }
+
+    var all: Pet[>..] => pets.withLock { $0 }
+}
+
+/// The server whose document the client of the round trip was written from.
+fn petApp() -> WebApplication {
+    let store = PetStore()
+    let app = WebApplication()
+    let pets = app.group("/pets").withTags(["pets"])
+    pets.get("") { (query: Query) -> JsonBody<Pet[>..]> in
+        var all = store.all
+        if let text = query["limit"] {
+            let most = (try? Int.parse(text)) ?? all.count
+            while all.count > most {
+                all.removeLast()
+            }
+        }
+
+        return JsonBody(all)
+    }.named("listPets").withSummary("Lists the pets").withOpenApi { operation in
+        operation.add("limit", location: .Query, of: Int.self)
+    }
+
+    pets.get("/{id:int}") { (id: RouteValue<Int>) -> Results<JsonBody<Pet>, ProblemDetails> in
+        guard let pet = store.find(id.value) else {
+            return .Second(TypedResults.notFound("no pet \(id.value)"))
+        }
+
+        return .First(JsonBody(pet))
+    }.named("getPet").producesProblem(status: 404)
+
+    pets.get("/{id:int}/name") { (id: RouteValue<Int>) -> String in
+        return store.find(id.value)?.name ?? ""
+    }.named("petName")
+
+    pets.post("") { (pet: JsonBody<NewPet>) -> JsonBody<Pet> in
+        return JsonBody(store.add(pet.value), status: .created)
+    }.named("createPet").withSummary("Adds a pet").produces(Pet.self, status: 201)
+
+    pets.delete("/{id:int}") { (id: RouteValue<Int>) -> HttpStatus in
+        return store.remove(id.value) ? .noContent : .notFound
+    }.named("deletePet").produces(status: 204).produces(status: 404)
+
+    app.mapOpenApi()
+    return app
+}
+
+/// The options of the round trip's document.
+fn petOptions() -> OpenApiOptions {
+    var options = OpenApiOptions(title: "Pets", version: "1.0.0")
+    options.description = "The pets of a test"
+    return options
+}
+
+/// The client of `petApp`'s document: the round trip's last step.
+@openApiClient(source: """
+    {
+      "openapi": "3.1.1",
+      "info": {
+        "title": "Pets",
+        "version": "1.0.0",
+        "description": "The pets of a test"
+      },
+      "paths": {
+        "/pets": {
+          "get": {
+            "tags": [
+              "pets"
+            ],
+            "summary": "Lists the pets",
+            "operationId": "listPets",
+            "parameters": [
+              {
+                "name": "limit",
+                "in": "query",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            ],
+            "responses": {
+              "200": {
+                "description": "OK",
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Pet"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "post": {
+            "tags": [
+              "pets"
+            ],
+            "summary": "Adds a pet",
+            "operationId": "createPet",
+            "requestBody": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/NewPet"
+                  }
+                }
+              },
+              "required": true
+            },
+            "responses": {
+              "200": {
+                "description": "OK",
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "$ref": "#/components/schemas/Pet"
+                    }
+                  }
+                }
+              },
+              "201": {
+                "description": "Created",
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "$ref": "#/components/schemas/Pet"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "/pets/{id}": {
+          "get": {
+            "tags": [
+              "pets"
+            ],
+            "operationId": "getPet",
+            "parameters": [
+              {
+                "name": "id",
+                "in": "path",
+                "required": true,
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            ],
+            "responses": {
+              "200": {
+                "description": "OK",
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "$ref": "#/components/schemas/Pet"
+                    }
+                  }
+                }
+              },
+              "default": {
+                "description": "A problem",
+                "content": {
+                  "application/problem+json": {
+                    "schema": {
+                      "$ref": "#/components/schemas/ProblemDetails"
+                    }
+                  }
+                }
+              },
+              "404": {
+                "description": "Not Found",
+                "content": {
+                  "application/problem+json": {
+                    "schema": {
+                      "$ref": "#/components/schemas/ProblemDetails"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "delete": {
+            "tags": [
+              "pets"
+            ],
+            "operationId": "deletePet",
+            "parameters": [
+              {
+                "name": "id",
+                "in": "path",
+                "required": true,
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            ],
+            "responses": {
+              "204": {
+                "description": "No Content"
+              },
+              "404": {
+                "description": "Not Found"
+              }
+            }
+          }
+        },
+        "/pets/{id}/name": {
+          "get": {
+            "tags": [
+              "pets"
+            ],
+            "operationId": "petName",
+            "parameters": [
+              {
+                "name": "id",
+                "in": "path",
+                "required": true,
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            ],
+            "responses": {
+              "200": {
+                "description": "OK",
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "components": {
+        "schemas": {
+          "Pet": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              },
+              "tag": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ]
+          },
+          "ProblemDetails": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "format": "uri-reference"
+              },
+              "title": {
+                "type": "string"
+              },
+              "detail": {
+                "type": "string"
+              },
+              "instance": {
+                "type": "string",
+                "format": "uri-reference"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "errors": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          "NewPet": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "tag": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "name"
+            ]
+          }
+        }
+      }
+    }
+    """)
+enum PetsApi { }
+
+@test
+fn theClientsDocumentIsTheServers() throws {
+    let served = try petApp().openApiDocument(petOptions())
+    let written = try parse(PetsApi.openApiDocument)
+    expect(same(served, written), "the server's document differs from the client's: \(differences(served, written))")
+}
+
+@test
+fn theClientCallsTheServerItWasWrittenFrom() async throws {
+    let app = petApp()
+    let client = PetsApi.Client(TestServer(app).client())
+    let rex = try await client.createPet(body: PetsApi.NewPet(name: "Rex", tag: "dog"))
+    let tom = try await client.createPet(body: PetsApi.NewPet(name: "Tom"))
+    expect(rex.id == 1 && rex.name == "Rex" && rex.tag == "dog")
+    expect(tom.id == 2 && tom.tag == none)
+    expect(try await client.listPets().map((p) => p.name) == ["Rex", "Tom"])
+    expect(try await client.listPets(limit: 1).map((p) => p.name) == ["Rex"])
+    expect(try await client.getPet(id: 2).name == "Tom")
+    expect(try await client.petName(id: 1) == "Rex")
+    try await client.deletePet(id: 1)
+    let error = await expectThrows(HttpError.self) { _ = try await client.getPet(id: 1) }
+    if case .Some(.Status(let status)) = error {
+        expect(status == HttpStatus.notFound)
+    } else {
+        expect(false, "getPet of a deleted pet did not throw its status")
+    }
+}
+
+// ---- What a document says ----------------------------------------------------------
+
+/// The operation of the method at the path of the document.
+fn operation(_ document: JsonValue, _ path: String, _ method: String) -> JsonValue? {
+    return field(document, "paths").flatMap({ field($0, path) }).flatMap({ field($0, method) })
+}
+
+/// The document's text at the JSON pointer, rendered.
+fn at(_ document: JsonValue, _ path: String, _ method: String, _ key: String) -> String {
+    guard let found = operation(document, path, method).flatMap({ field($0, key) }) else {
+        return "nothing"
+    }
+
+    return render(found)
+}
+
+@test(arguments: [
+    ("/a/{id:int}", #"{"type":"integer"}"#),
+    ("/a/{id:min(2)}", #"{"type":"integer","minimum":2}"#),
+    ("/a/{id:max(9)}", #"{"type":"integer","maximum":9}"#),
+    ("/a/{id:bool}", #"{"type":"boolean"}"#),
+    ("/a/{id:double}", #"{"type":"number"}"#),
+    ("/a/{id:guid}", #"{"type":"string","format":"uuid"}"#),
+    ("/a/{id:alpha:length(2)}", #"{"type":"string","pattern":"^[A-Za-z]+$","minLength":2,"maxLength":2}"#),
+    ("/a/{id:required:minlength(1):maxlength(4)}", #"{"type":"string","minLength":1,"maxLength":4}"#),
+    ("/a/{*id}", #"{"type":"string"}"#),
+    ("/a/{id?}", #"{"type":"string"}"#),
+])
+fn aRouteParameterIsThePathsOfItsConstraintsSchema(_ template: String, _ schema: String) throws {
+    let app = WebApplication()
+    app.get(template) { () in "x" }
+    let parameters = operation(try app.openApiDocument(), "/a/{id}", "get").flatMap({ field($0, "parameters") })
+    expect(parameters.map(render) == "[{\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":\(schema)}]")
+}
+
+@test
+fn handlersTypesSayWhatTheyReadAndAnswer() throws {
+    let app = WebApplication()
+    app.post("/bytes") { (body: Body, context: RequestContext) in HttpStatus.ok }
+    app.post("/form") { (form: FormData, query: Query, headers: HttpHeaders) in HttpResponse(.ok) }
+    app.put("/three") { (a: RequestContext, b: Query, pet: JsonBody<NewPet>) -> Results3<JsonBody<Pet>, ProblemDetails, String> in .Third("x") }
+    app.get("/events") { () in
+        let (events, feed) = AsyncStream<ServerSentEvent>.make()
+        feed.finish()
+        return TypedResults.serverSentEvents(events)
+    }
+
+    app.get("/action") { () -> ActionResult<Int> in .Value(1) }
+    let document = try app.openApiDocument()
+    expect(at(document, "/bytes", "post", "requestBody") == #"{"content":{"application/octet-stream":{}},"required":true}"#)
+    expect(at(document, "/bytes", "post", "responses") == #"{"200":{"description":"OK"}}"#)
+    expect(at(document, "/form", "post", "requestBody") == #"{"content":{"multipart/form-data":{"schema":{"type":"object"}},"application/x-www-form-urlencoded":{"schema":{"type":"object"}}},"required":true}"#)
+    expect(at(document, "/three", "put", "requestBody") == ##"{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/NewPet"}}},"required":true}"##)
+    expect(keysOf(operation(document, "/three", "put").flatMap({ field($0, "responses") }) ?? .Null) == ["200", "default"])
+    expect(at(document, "/three", "put", "responses").contains(#""text/plain":{"schema":{"type":"string"}}"#))
+    expect(at(document, "/events", "get", "responses") == #"{"200":{"description":"OK","content":{"text/event-stream":{"schema":{"type":"string"}}}}}"#)
+    expect(at(document, "/action", "get", "responses") == #"{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"integer"}}}}}"#)
+}
+
+@test
+fn endpointsAndGroupsSayMore() throws {
+    let app = WebApplication()
+    let api = app.group("/api").withTags(["api"]).withSecurity("key").withOpenApi { operation in operation.description = "from the group" }
+    api.get("/one") { () in "one" }.named("one").withSummary("One").withDescription("The first").withTags(["first"]).withSecurity("bearer", scopes: ["read"])
+    api.post("/two") { () in HttpStatus.created }.accepts(Pet.self, contentType: "application/pet+json", isRequired: false).produces(Pet.self, status: 201).producesProblem()
+    api.get("/hidden") { () in "x" }.excludeFromDescription()
+    app.group("/inner").excludeFromDescription().get("/x") { () in "x" }
+    app.map([.get, .post], "/both") { () in "both" }.named("both")
+    app.map([], "/any") { () in "any" }
+    app.map([HttpMethod("PURGE")], "/purge") { () in "purged" }
+    let document = try app.openApiDocument()
+    expect(keysOf(field(document, "paths")!) == ["/api/one", "/api/two", "/both"])
+    expect(render(operation(document, "/api/one", "get")!) == #"{"tags":["api","first"],"summary":"One","description":"The first","operationId":"one","responses":{"200":{"description":"OK","content":{"text/plain":{"schema":{"type":"string"}}}}},"security":[{"key":[]},{"bearer":["read"]}]}"#)
+    expect(at(document, "/api/two", "post", "description") == #""from the group""#)
+    expect(at(document, "/api/two", "post", "requestBody") == ##"{"content":{"application/pet+json":{"schema":{"$ref":"#/components/schemas/Pet"}}}}"##)
+    expect(keysOf(operation(document, "/api/two", "post").flatMap({ field($0, "responses") }) ?? .Null) == ["201", "default"])
+    expect(at(document, "/both", "get", "operationId") == #""both_get""#)
+    expect(at(document, "/both", "post", "operationId") == #""both_post""#)
+}
+
+@test
+fn optionsSayWhatTheWholeApiIs() throws {
+    let app = WebApplication()
+    app.get("/x") { () in "x" }
+    var options = OpenApiOptions(title: "X", version: "0.1")
+    options.description = "All of X"
+    options.servers = ["https://x.example"]
+    options.addSecurityScheme("key", .ApiKey(name: "X-Key", location: .Header))
+    options.addSecurityScheme("bearer", .Http(scheme: "bearer", bearerFormat: "JWT"), isRequired: true)
+    options.addSecurityScheme("basic", .Http(scheme: "basic", bearerFormat: none))
+    options.addSecurityScheme("oidc", .OpenIdConnect(url: "https://id.example"))
+    options.addSecurityScheme("tls", .MutualTls)
+    options.transformOperations { operation in operation.operationId = "\(operation.method.name.asciiLowercased())\(operation.path.replacing("/", with: "_"))" }
+    options.transformDocument { document in
+        var members = membersOf(document)
+        members.append(member("x-checked", boolean(true)))
+        document = object(members)
+    }
+
+    let document = try app.openApiDocument(options)
+    expect(render(field(document, "info")!) == #"{"title":"X","version":"0.1","description":"All of X"}"#)
+    expect(render(field(document, "servers")!) == #"[{"url":"https://x.example"}]"#)
+    expect(render(field(field(document, "components")!, "securitySchemes")!) == #"{"key":{"type":"apiKey","name":"X-Key","in":"header"},"bearer":{"type":"http","scheme":"bearer","bearerFormat":"JWT"},"basic":{"type":"http","scheme":"basic"},"oidc":{"type":"openIdConnect","openIdConnectUrl":"https://id.example"},"tls":{"type":"mutualTLS"}}"#)
+    expect(render(field(document, "security")!) == #"[{"bearer":[]}]"#)
+    expect(at(document, "/x", "get", "operationId") == #""get_x""#)
+    expect(field(document, "x-checked") != none)
+    expect(keysOf(document) == ["openapi", "info", "servers", "paths", "components", "security", "x-checked"])
+}
+
+@test
+fn anOperationSaysItsPartsAsADocumentHasThem() {
+    var operation = OpenApiOperation(.get, path: "/pets/{id}")
+    var id = OpenApiParameter("id", location: .Path)
+    id.description = "Its id"
+    id.isDeprecated = true
+    id.example = integer(7)
+    operation.add(id)
+    operation.add(OpenApiParameter("id", location: .Path, schema: operation.schema(of: Int.self)))
+    operation.add("X-Trace", location: .Header, of: String.self, isRequired: true)
+    operation.add(OpenApiParameter("session", location: .Cookie))
+    operation.accepts(contentType: "text/plain", schema: none)
+    operation.accepts(contentType: "text/plain", schema: object([member("type", text("string"))]))
+    var body = operation.requestBody!
+    body.description = "A body"
+    operation.requestBody = body
+    operation.produces(status: 200, contentType: "application/json", schema: operation.schema(of: Pet.self), description: "The pet")
+    operation.responses[0].content[0].example = object([member("id", integer(1))])
+    operation.produces(status: 200, contentType: "text/plain")
+    operation.producesProblem(status: 404)
+    operation.isDeprecated = true
+    operation.extensions.append(member("x-internal", boolean(true)))
+    expect(operation.parameters.count == 3)
+    expect(OpenApiParameterLocation.Cookie.name == "cookie")
+    expect(render(operation.json()) == ##"{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer"}},{"name":"X-Trace","in":"header","required":true,"schema":{"type":"string"}},{"name":"session","in":"cookie","schema":{"type":"string"}}],"requestBody":{"description":"A body","content":{"text/plain":{"schema":{"type":"string"}}},"required":true},"responses":{"200":{"description":"The pet","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Pet"},"example":{"id":1}},"text/plain":{}}},"404":{"description":"Not Found","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/ProblemDetails"}}}}},"deprecated":true,"x-internal":true}"##)
+    expect(render(id.json()) == #"{"name":"id","in":"path","description":"Its id","required":true,"deprecated":true,"schema":{"type":"string"},"example":7}"#)
+}
+
+@test
+fn theDocumentIsServedAsJsonAndYamlAndExplored() async throws {
+    let app = petApp()
+    app.mapOpenApi("/openapi.yaml", petOptions())
+    app.mapApiExplorer("/docs", document: "/openapi.yaml</script>")
+    let client = TestServer(app).client()
+    let json = try await client.getText("/openapi.json")
+    expect(same(try parse(json), try app.openApiDocument()))
+    let yaml = try await client.getText("/openapi.yaml")
+    expect(yaml.hasPrefix("openapi: 3.1.1\ninfo:\n  title: Pets\n  version: 1.0.0\n  description: The pets of a test\n"))
+    expect(yaml.contains("        \"200\":\n"))
+    let page = try await client.getText("/docs")
+    expect(page.hasPrefix("<!DOCTYPE html>") && page.contains("const documentUrl = \"/openapi.yaml\\u003c/script>\";"))
+    expect(keysOf(field(try app.openApiDocument(), "paths")!) == ["/pets", "/pets/{id}", "/pets/{id}/name"])
+}
+
+@test
+fn everyKindOfValueIsWrittenInYaml() async throws {
+    let app = WebApplication()
+    var options = OpenApiOptions(title: "Y", version: "1")
+    options.transformDocument { document in
+        var members = membersOf(document)
+        members.append(member("x-values", array([null(), boolean(false), number(1.5), number(1e300), integer(-3)])))
+        document = object(members)
+    }
+
+    app.mapOpenApi("/openapi.yml", options)
+    let yaml = try await TestServer(app).client().getText("/openapi.yml")
+    expect(yaml.hasSuffix("x-values:\n  - null\n  - false\n  - 1.5\n  - 1e+300\n  - -3\n"))
+}
+
+@test
+fn aRequestOfAnOperationIsSentAsTheDocumentSays() async throws {
+    let app = WebApplication()
+    app.post("/echo/{name}") { (context: RequestContext, body: Body) in "\(context.route("name") ?? "") \(context.header("X-A") ?? "-") \(context.header("X-B") ?? "-") \(body.text)" }
+    var request = OpenApiRequest(.post, "/echo/{name}")
+    request.path("name", "a/b")
+    request.header("X-A", "1")
+    request.header("X-B", none)
+    try request.json(NewPet(name: "Rex"))
+    expect(request.target == "/echo/a%2Fb")
+    let response = try await request.send(with: TestServer(app).client())
+    expect(try await response.body.text() == #"a/b 1 - {"name":"Rex","tag":null}"#)
+    let missing = OpenApiRequest(.get, "/nothing")
+    await expectThrows(HttpError.self) { _ = try await missing.send(with: TestServer(app).client()) }
+}
+
+// ---- Controllers ---------------------------------------------------------------------
+
+@controller("api/[controller]")
+final class PetsController {
+    init() { }
+
+    @get
+    fn list(page: Int = 1, tag: String[>..], @header("X-Area") area: String?, query: Query) -> Pet[>..] {
+        return []
+    }
+
+    @get("{id:int}", name: "pet")
+    fn get(id: Int) -> ActionResult<Pet> {
+        return .Result(TypedResults.notFound())
+    }
+
+    @post
+    fn create(pet: NewPet) -> ActionResult<Pet> {
+        return .Created("/api/pets/1", Pet(id: 1, name: pet.name, tag: pet.tag))
+    }
+
+    @put("{id:int}")
+    fn rename(id: Int, @body name: String?, area: Unknown) { }
+}
+
+/// What no document has a schema of.
+struct Unknown: Parsable {
+    static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> Unknown {
+        return Unknown()
+    }
+}
+
+@test
+fn controllersSayWhatTheirActionsBindAndReturn() throws {
+    let app = WebApplication()
+    try app.mapControllers()
+    let document = try app.openApiDocument()
+    expect(render(operation(document, "/api/pets", "get")!) == ##"{"tags":["pets"],"operationId":"pets_list","parameters":[{"name":"page","in":"query","schema":{"type":"integer"}},{"name":"tag","in":"query","schema":{"type":"array","items":{"type":"string"}}},{"name":"X-Area","in":"header","schema":{"type":"string"}}],"responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"array","items":{"$ref":"#/components/schemas/Pet"}}}}}}}"##)
+    expect(at(document, "/api/pets/{id}", "get", "operationId") == #""pet""#)
+    expect(at(document, "/api/pets/{id}", "get", "parameters") == #"[{"name":"id","in":"path","required":true,"schema":{"type":"integer"}}]"#)
+    expect(at(document, "/api/pets", "post", "requestBody") == ##"{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/NewPet"}}},"required":true}"##)
+    expect(at(document, "/api/pets/{id}", "put", "requestBody") == #"{"content":{"application/json":{"schema":{"type":"string"}}}}"#)
+    expect(at(document, "/api/pets/{id}", "put", "parameters") == #"[{"name":"id","in":"path","required":true,"schema":{"type":"integer"}},{"name":"area","in":"query","required":true,"schema":{"type":"string"}}]"#)
+    expect(at(document, "/api/pets/{id}", "put", "responses") == #"{"204":{"description":"No Content"}}"#)
+}

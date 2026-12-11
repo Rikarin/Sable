@@ -1,0 +1,145 @@
+module Sable.Web
+
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Web.Server
+
+extension WebApplication {
+    /// The endpoint of the pattern that answers GET with a page that
+    /// explores the OpenAPI document at the URL (`mapOpenApi`'s): each
+    /// operation, its parameters and body, and a form that sends it and
+    /// shows the response. The page is the library's own, of no other
+    /// script, and is left out of the document: Swagger UI's and Scalar's
+    /// place.
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// app.mapOpenApi()
+    /// app.mapApiExplorer("/docs")
+    /// let page = await app.handle(HttpServerRequest(.get, "/docs"))
+    /// assert(page.contentType == "text/html; charset=utf-8")
+    /// assert(try! await page.body.text().contains(#"const documentUrl = "/openapi.json";"#))
+    /// ```
+    @discardable
+    public fn mapApiExplorer(_ pattern: String = "/docs", document: String = "/openapi.json") -> Endpoint {
+        let page = ApiExplorer.page(document)
+        return get(pattern) { () in
+            return HttpResponse(.ok, body: HttpBody(text: page, contentType: "text/html; charset=utf-8"))
+        }.excludeFromDescription()
+    }
+}
+
+/// The page `mapApiExplorer` serves.
+struct ApiExplorer {
+    /// The page, exploring the document at the URL.
+    static fn page(_ documentUrl: String) -> String {
+        // The URL as a JavaScript string, no '<' to end the script.
+        let url = quote(documentUrl, true).replacing("<", with: "\\u003c")
+        return ApiExplorer.head + "const documentUrl = \(url);\n" + ApiExplorer.script
+    }
+
+    static let head = """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>API explorer</title>
+        <style>
+        body { font: 15px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 60rem; padding: 0 1rem; color: #222; }
+        h1 { margin-bottom: 0; } .about { color: #555; }
+        details { border: 1px solid #ccc; border-radius: 6px; margin: .5rem 0; padding: .25rem .75rem; }
+        summary { cursor: pointer; font-family: ui-monospace, monospace; }
+        .verb { display: inline-block; min-width: 4.5rem; font-weight: bold; text-transform: uppercase; }
+        label { display: block; margin: .25rem 0; } input, textarea { font: inherit; width: 100%; box-sizing: border-box; }
+        textarea { font-family: ui-monospace, monospace; min-height: 6rem; }
+        pre { background: #f5f5f5; padding: .5rem; overflow: auto; white-space: pre-wrap; }
+        </style>
+        </head>
+        <body>
+        <h1 id="title">API explorer</h1>
+        <p class="about" id="about"></p>
+        <div id="operations"></div>
+        <script>
+
+        """
+
+    static let script = """
+        const verbs = ["get", "put", "post", "delete", "options", "head", "patch", "trace"];
+        function element(name, text, className) {
+            const made = document.createElement(name);
+            if (text !== undefined) made.textContent = text;
+            if (className) made.className = className;
+            return made;
+        }
+        function operationOf(path, verb, operation) {
+            const box = element("details");
+            const summary = element("summary");
+            summary.append(element("span", verb, "verb"), path + (operation.summary ? " — " + operation.summary : ""));
+            box.append(summary);
+            if (operation.description) box.append(element("p", operation.description));
+            const inputs = [];
+            for (const parameter of operation.parameters || []) {
+                const label = element("label", parameter.name + " (" + parameter.in + (parameter.required ? ", required" : "") + ")");
+                const input = element("input");
+                label.append(input);
+                box.append(label);
+                inputs.push([parameter, input]);
+            }
+            let body = null;
+            const content = operation.requestBody && operation.requestBody.content;
+            const mediaType = content ? Object.keys(content)[0] : null;
+            if (mediaType) {
+                const label = element("label", "body (" + mediaType + ")");
+                body = element("textarea");
+                body.value = mediaType.endsWith("json") ? "{}" : "";
+                label.append(body);
+                box.append(label);
+            }
+            const send = element("button", "Send");
+            const answer = element("pre");
+            send.onclick = async () => {
+                let target = path;
+                const query = new URLSearchParams();
+                const headers = {};
+                for (const [parameter, input] of inputs) {
+                    if (input.value === "") continue;
+                    if (parameter.in === "path") target = target.replace("{" + parameter.name + "}", encodeURIComponent(input.value));
+                    else if (parameter.in === "query") query.append(parameter.name, input.value);
+                    else if (parameter.in === "header") headers[parameter.name] = input.value;
+                }
+                const search = query.toString();
+                const init = { method: verb.toUpperCase(), headers };
+                if (body) { init.body = body.value; headers["Content-Type"] = mediaType; }
+                answer.textContent = "…";
+                try {
+                    const response = await fetch(base + target + (search ? "?" + search : ""), init);
+                    answer.textContent = response.status + " " + response.statusText + String.fromCharCode(10, 10) + await response.text();
+                } catch (error) {
+                    answer.textContent = String(error);
+                }
+            };
+            box.append(send, answer);
+            return box;
+        }
+        let base = "";
+        fetch(documentUrl).then((response) => response.json()).then((api) => {
+            const info = api.info || {};
+            document.getElementById("title").textContent = (info.title || "API") + " " + (info.version || "");
+            document.getElementById("about").textContent = info.description || "";
+            if (api.servers && api.servers.length > 0 && api.servers[0].url.startsWith("http")) { base = api.servers[0].url; if (base.endsWith("/")) base = base.slice(0, -1); }
+            const list = document.getElementById("operations");
+            for (const [path, item] of Object.entries(api.paths || {})) {
+                for (const verb of verbs) {
+                    if (item[verb]) list.append(operationOf(path, verb, item[verb]));
+                }
+            }
+        }).catch((error) => {
+            document.getElementById("about").textContent = "The document could not be read: " + error;
+        });
+        </script>
+        </body>
+        </html>
+
+        """
+}

@@ -112,7 +112,9 @@ attributes are known in the files that do: Sable.Diagnostics' `@events`
 `@injectable` and `@container`, Sable.Localization's `@localizable` (which
 reads the package's inputs, §8.3), Sable.Syntax's `@syntax`,
 Sable.Testing's `@mockable`, and Sable.Web's `@controller` (and the verbs,
-binding sources, filters and versions on its methods and their parameters).
+binding sources, filters and versions on its methods and their parameters)
+and `@openApiClient` (a typed client of an OpenAPI document, which may be
+one of the package's inputs).
 
 So writing `@json` in your package takes one thing: depending on the package
 whose generator answers to `json`. A transitive dependency's generators do not

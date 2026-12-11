@@ -176,6 +176,7 @@ fn controller(_ declaration: Declaration, _ output: inout Output) -> String? {
         }
 
         settings.write(over: common ?? Settings(), "action\(count)", body)
+        describe(method, routeParameters(route), takesValidation, "action\(count)", body, &output)
         body.appendLine("        actions.append(action\(count))")
     }
 
@@ -643,4 +644,97 @@ fn optionalValue(_ read: String, _ parameter: Parameter, _ what: String) -> Stri
     }
 
     return "try actionContext.require(\(read), \(quoted(what)))"
+}
+
+// Whether what the type writes has a schema: it is `Serializable`, or an
+// optional, array or dictionary of such.
+fn isSerializable(_ type: TypeRef) -> Bool {
+    if type.conforms(to: "Serializable") {
+        return true
+    }
+
+    if (type.kind == "optional" || type.kind == "array") && type.arguments.count == 1 {
+        return isSerializable(type.arguments[0])
+    }
+
+    return type.kind == "dictionary" && type.arguments.count == 2 && isSerializable(type.arguments[1])
+}
+
+// What the action says of its operation in OpenAPI documents: each
+// parameter bound from the route, the query or a header, of its type's
+// schema; its body; what the types it extracts read; the responses of what
+// it returns; and 400 if its arguments are validated and it does not take
+// what validating them found.
+fn describe(_ method: Member, _ routeNames: String[>..], _ takesValidation: Bool, _ action: String, _ body: TextBuilder, _ output: inout Output) {
+    var lines: String[>..] = []
+    var validated = false
+    for parameter in method.parameters {
+        guard let found = source(of: parameter, routeNames, &output) else {
+            continue
+        }
+
+        let (source, named) = found
+        let type = parameter.resolved
+        let isOptional = type.kind == "optional"
+        let inner = isOptional ? type.arguments[0] : type
+        let innerText = isOptional ? unwrapped(parameter.type) : parameter.type
+        let isRequired = !isOptional && !parameter.hasDefault && type.kind != "array"
+        var location = ""
+        match source {
+            case .Route => {
+                location = ".Path"
+            }
+            case .Query => {
+                location = ".Query"
+            }
+            case .Header => {
+                location = ".Header"
+            }
+            case .Body => {
+                if isSerializable(inner) {
+                    lines.append("operation.accepts(\(grouped(innerText)).self, isRequired: \(!isOptional))")
+                }
+            }
+            case .Extract => {
+                lines.append("\(grouped(parameter.type)).describeRequest(&operation)")
+            }
+            default => { }
+        }
+
+        if !location.isEmpty {
+            if isSerializable(inner) {
+                lines.append("operation.add(\(quoted(named)), location: \(location), of: \(grouped(innerText)).self, isRequired: \(isRequired))")
+            } else {
+                lines.append("operation.add(OpenApiParameter(\(quoted(named)), location: \(location), isRequired: \(isRequired)))")
+            }
+        }
+
+        if inner.conforms(to: "Validatable") {
+            validated = true
+        }
+    }
+
+    let returned = method.returned ?? TypeRef { kind: "tuple", name: "", moduleName: "", text: "Void" }
+    if returned.text == "Void" || returned.text == "()" || returned.text.isEmpty {
+        lines.append("operation.produces(status: 204)")
+    } else if returned.conforms(to: "WebResult") {
+        lines.append("\(grouped(returned.text)).describeResponses(&operation)")
+    } else if isSerializable(returned) {
+        lines.append("operation.produces(\(grouped(returned.text)).self)")
+    }
+
+    if validated && !takesValidation {
+        lines.append("operation.producesProblem(status: 400)")
+    }
+
+    if lines.isEmpty {
+        return
+    }
+
+    body.appendLine("        \(action).withOpenApi { operation in")
+    for line in lines {
+        body.appendLine("            \(line)")
+    }
+
+    body.appendLine("        }")
 }

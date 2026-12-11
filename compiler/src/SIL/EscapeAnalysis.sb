@@ -263,6 +263,13 @@ public final class PromoteToStack: SilPass {
             return true
         }
 
+        // A range of it lent for a call, or it moved into a view for
+        // one: the callee may put another slice in the view's place,
+        // and what comes back may be a copy of the heap's (#816).
+        if let lent = h as? BuiltinInst, PromoteToStack.lendsRange(lent) || PromoteToStack.movesView(lent) {
+            return true
+        }
+
         if h is StructInst || h is TupleInst || h is StructExtractInst || h is StructTakeInst || h is TupleExtractInst || h is StructElementAddrInst || h is TupleElementAddrInst {
             return true
         }
@@ -1216,8 +1223,10 @@ public final class PromoteToStack: SilPass {
             // Given back ('slice_return_range'), it is the place's again or
             // its elements are copied over the range and it is let go: the
             // place keeps nothing of it, and the place itself is changed
-            // where it is.
-            if builtin.name == "slice_lend_range" && followViews && builtin.operands[0] === value && !PromoteToStack.heldPast(builtin, value, 1) {
+            // where it is. A range of an array's place ('array_lend_range',
+            // 'array_return_range') is the same: an array made in the frame
+            // stays there when nothing keeps the range lent past the call.
+            if (PromoteToStack.lendsRange(builtin) || PromoteToStack.movesView(builtin)) && followViews && builtin.operands[0] === value && !PromoteToStack.heldPast(builtin, value, 1) {
                 pending.append(user)
                 return false
             }
@@ -1234,7 +1243,7 @@ public final class PromoteToStack: SilPass {
                 return false
             }
 
-            if builtin.name == "slice_return_range" && PromoteToStack.givesBackOnly(builtin, value) {
+            if (builtin.name == "slice_return_range" || builtin.name == "array_return_range") && PromoteToStack.givesBackOnly(builtin, value) {
                 return false
             }
         }
@@ -1433,8 +1442,18 @@ public final class PromoteToStack: SilPass {
         return slot
     }
 
+    /// A range of a place lent for a call: a view of what the place holds.
+    static fn lendsRange(_ builtin: BuiltinInst) -> Bool => builtin.name == "slice_lend_range" || builtin.name == "array_lend_range"
+
+    /// An array moved into a view of the whole of it for a call
+    /// ('slice_of_take', '&xs' as an inout slice), or the view moved back
+    /// ('array_of_slice_take': the same buffer, or a copy of what the
+    /// callee put in its place): it is held as it was.
+    static fn movesView(_ builtin: BuiltinInst) -> Bool => builtin.name == "slice_of_take" || builtin.name == "array_of_slice_take"
+
     /// Whether the value is only the place a range is given back to
-    /// ('slice_return_range'), or only the slice given back to it.
+    /// ('slice_return_range', 'array_return_range'), or only the slice
+    /// given back to it.
     static fn givesBackOnly(_ builtin: BuiltinInst, _ value: SilValue) -> Bool {
         let last = builtin.operands.count - 1
         var k = 1

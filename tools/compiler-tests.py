@@ -2091,8 +2091,13 @@ def write_expected(test, several, sections, order):
 
 def diff(expected, actual):
     import difflib
-    lines = difflib.unified_diff(expected.splitlines(), actual.splitlines(), "expected", "actual", lineterm="", n=2)
-    return "\n".join("    " + line for line in list(lines)[2:60])
+    lines = list(difflib.unified_diff(expected.splitlines(), actual.splitlines(), "expected", "actual", lineterm="", n=2))[2:]
+    if len(lines) > 58:
+        # Its end too: a hunk's '+' lines follow all its '-' lines, so a
+        # run cut short ('fatal error: out of memory' where a dump was)
+        # would show only the dump it did not make.
+        lines = lines[:40] + [f"... {len(lines) - 58} lines left out ..."] + lines[-18:]
+    return "\n".join("    " + line for line in lines)
 
 
 # ---------------------------------------------------------------------------

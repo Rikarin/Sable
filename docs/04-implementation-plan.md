@@ -1598,7 +1598,11 @@ extension, generic over its parameters and holding the array it extends;
 inside, `self` is that array, and looking a member up on an array matches it
 against each extension's array and substitutes what it finds, constraints
 checked (`Compilation.ArrayExtensions.cs`). So a member is an ordinary
-generic, monomorphised per element type. `lib/Sable.Core/Array.sb` declares
+generic, monomorphised per element type. An extension of `T[..]` is generic
+over the capacity too, a value parameter no one writes (`$capacity`), which
+matching gives from the array (`Int[..8]`'s 8, or a generic type's `N` of
+`T[..N]`): its members are compiled for each capacity, `self` the inline
+array where it is, by pointer, copied nowhere (#822). `lib/Sable.Core/Array.sb` declares
 `count`, `slice`, `append`, `removeLast` and `clear` as `@builtin`s —
 `mutating` ones pass the array where it is, and an array builtin's
 declaration is checked as if its element were `Int`, as the array builtins

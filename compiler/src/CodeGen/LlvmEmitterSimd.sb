@@ -532,30 +532,6 @@ extension FunctionEmitter {
         return numbers
     }
 
-    /// A comparison of two vectors of halves on wasm32, a lane at a time,
-    /// each lane as the scalar's 'floatCompare' compares it (#625): LLVM
-    /// 19's and 20's WebAssembly backend promotes a half to a float and
-    /// cannot promote a FREEZE of one, which it may push from the mask
-    /// down to the halves. wasm32 has no vector of halves, so LLVM would
-    /// take the vector apart a lane at a time anyway.
-    fn halfLanesCompared(_ predicate: String, _ vector: VectorType, _ a: String, _ b: String) -> String {
-        let t = LlvmEmitter.type(vector)
-        var built = "poison"
-        for i in 0..<vector.count {
-            let laneA = fresh()
-            let laneB = fresh()
-            let compared = fresh()
-            let next = fresh()
-            line("\(laneA) = extractelement \(t) \(a), i64 \(i)")
-            line("\(laneB) = extractelement \(t) \(b), i64 \(i)")
-            floatCompare(compared, predicate, "half", laneA, laneB)
-            line("\(next) = insertelement <\(vector.count) x i1> \(built), i1 \(compared), i64 \(i)")
-            built = next
-        }
-
-        return built
-    }
-
     /// The most negative integer of a width, as text.
     static fn smallest(_ bits: Int) -> String => bits == 64 ? "\(Int.min)" : "\(-(1 << (bits - 1)))"
 
@@ -563,15 +539,18 @@ extension FunctionEmitter {
     /// the whole vector. A BF16's are computed in wider floats and rounded
     /// back, as the scalar's are: an F32 for the arithmetic, a double for the
     /// IEEE operations, so that each rounds as the interpreter's lane does.
+    /// So are an F16's on wasm32, whose lanes are their bits too
+    /// (LlvmEmitter.halfBits).
     fn laneWise(_ op: String, _ vector: VectorType, _ operands: String[>..]) -> String {
         let element = vector.element
         let t = LlvmEmitter.type(vector)
-        if element == .bf16 {
+        let half = element == .f16 && LlvmEmitter.halfBits
+        if element == .bf16 || half {
             let arithmetic = op == "add" || op == "sub" || op == "mul" || op == "div" || op == "rem" || op == "neg" || op == "abs" || op == "min" || op == "max" || op.hasPrefix("cmp_")
             let wide = VectorType(arithmetic ? .f32 : .f64, vector.count)
             var widened: String[>..] = []
             for o in operands {
-                widened.append(arithmetic ? bf16LanesToFloat(vector.count, o) : bf16LanesToDouble(vector.count, o))
+                widened.append(half ? halfLanesWidened(wide, o) : arithmetic ? bf16LanesToFloat(vector.count, o) : bf16LanesToDouble(vector.count, o))
             }
 
             let computed = laneWise(op, wide, widened)
@@ -579,7 +558,7 @@ extension FunctionEmitter {
                 return computed
             }
 
-            return arithmetic ? floatLanesToBf16(vector.count, computed) : doubleLanesToBf16(vector.count, computed)
+            return half ? halfLanesNarrowed(wide, computed) : arithmetic ? floatLanesToBf16(vector.count, computed) : doubleLanesToBf16(vector.count, computed)
         }
 
         let result = fresh()
@@ -611,10 +590,6 @@ extension FunctionEmitter {
                 case "le" => "ole"
                 case "gt" => "ogt"
                 default   => "oge"
-            }
-
-            if element == .f16 && emitter.arch == "wasm32" {
-                return halfLanesCompared(predicate, vector, operands[0], operands[1])
             }
 
             line("\(result) = fcmp \(predicate) \(t) \(operands[0]), \(operands[1])")
@@ -796,7 +771,9 @@ extension FunctionEmitter {
         var value = given
         let a = from.element
         let b = to.element
-        if a == b || LlvmEmitter.type(a) == LlvmEmitter.type(b) {
+        // An integer kept as it is; a BF16's lanes, an i16 each, are not an
+        // I16's, nor an F16's on wasm32.
+        if a == b || !SilType.isFloat(a) && !SilType.isFloat(b) && LlvmEmitter.type(a) == LlvmEmitter.type(b) {
             return value
         }
 
@@ -808,6 +785,15 @@ extension FunctionEmitter {
 
         if b == .bf16 {
             return doubleLanesToBf16(to.count, a == .f64 ? value : convertLanes(from, wide, value))
+        }
+
+        // An F16 on wasm32 the same way, a lane at a time.
+        if LlvmEmitter.halfBits && a == .f16 {
+            return convertLanes(wide, to, halfLanesWidened(wide, value))
+        }
+
+        if LlvmEmitter.halfBits && b == .f16 {
+            return halfLanesNarrowed(wide, a == .f64 ? value : convertLanes(from, wide, value))
         }
 
         if b == .f16 && SilType.isInteger(a) {
@@ -847,6 +833,48 @@ extension FunctionEmitter {
         let toWidth = SilType.floatBits(b)!
         line("\(result) = \(toWidth > fromWidth ? "fpext" : "fptrunc") \(LlvmEmitter.type(from)) \(value) to \(LlvmEmitter.type(to))")
         return result
+    }
+
+    /// F16 lanes on wasm32, their bits (LlvmEmitter.halfBits), widened
+    /// exactly to the floats or doubles of 'wide', a lane at a time as the
+    /// scalar is: 'llvm.convert.from.fp16' has no vector form, and wasm32
+    /// no vector of halves.
+    fn halfLanesWidened(_ wide: VectorType, _ value: String) -> String {
+        let element = LlvmEmitter.type(wide.element)
+        var built = "poison"
+        for i in 0..<wide.count {
+            let lane = fresh()
+            let next = fresh()
+            line("\(lane) = extractelement <\(wide.count) x i16> \(value), i64 \(i)")
+            let widened = wide.element == .f64 ? halfToDouble(lane) : halfToFloat(lane)
+            line("\(next) = insertelement <\(wide.count) x \(element)> \(built), \(element) \(widened), i64 \(i)")
+            built = next
+        }
+
+        return built
+    }
+
+    /// The floats or doubles of 'wide' each rounded once to the nearest
+    /// F16's bits, as the scalar is.
+    fn halfLanesNarrowed(_ wide: VectorType, _ value: String) -> String {
+        let element = LlvmEmitter.type(wide.element)
+        var built = "poison"
+        for i in 0..<wide.count {
+            let lane = fresh()
+            let narrowed = fresh()
+            let next = fresh()
+            line("\(lane) = extractelement <\(wide.count) x \(element)> \(value), i64 \(i)")
+            if wide.element == .f64 {
+                doubleToHalf(lane, narrowed)
+            } else {
+                floatToHalf(lane, narrowed)
+            }
+
+            line("\(next) = insertelement <\(wide.count) x i16> \(built), i16 \(narrowed), i64 \(i)")
+            built = next
+        }
+
+        return built
     }
 
     // A BF16 lane is its bits, an i16, as a scalar BF16 is (LlvmEmitter's

@@ -381,9 +381,10 @@ print("\(x.minimum(2.0)) \(y.maximum(4.0))")
 //@ check: clean
 // #625: LLVM 19's and 20's WebAssembly backend (wasi-sdk 25's) cannot
 // promote a FREEZE of a half, which it makes of an fcmp's operands when
-// the comparison is the second of an '&&'. On wasm32 a half is compared
-// as the floats it widens to, through llvm.convert.from.fp16, which
-// InstCombine leaves (it folds an fpext pair back into the halves' fcmp).
+// the comparison is the second of an '&&'. On wasm32 an F16 is its bits,
+// an i16, compared as the floats llvm.convert.from.fp16 widens them to,
+// which InstCombine leaves (it folds an fpext pair back into the halves'
+// fcmp).
 module Main
 
 @inline(never)
@@ -456,16 +457,15 @@ fn main() {
 //=== halves-read-widened-and-tested-by-their-bits-on-wasm32
 //@ source: halves-read-widened-and-tested-by-their-bits
 //@ run: build {file} --emit llvm-ir --target wasm32-wasi
-//@ view: grep freeze (half|i16|<4 x (half|i16)>|\{ (half|i16), (half|i16) \})|= load (i16|<4 x i16>|\{ i16, i16 \}),|store \{ i16, i16 \}|= load \{ half, half \}, ptr %t\d+$|bitcast (i16|<4 x i16>) %|bitcast half %p|fpext half %p|call \w+ @llvm\.convert
+//@ view: grep -o freeze [^%]+|[ (<{]half[ ,)>}]|bitcast \S+ %p|call \w+ @llvm\.convert\.from\.fp16\.\w+\(i16 %p
 //@ check: clean
 // #625: LLVM 19's and 20's WebAssembly backend (wasi-sdk 25's) cannot
-// promote a FREEZE of a half. On wasm32 what raw memory holds is read and
-// frozen as its bits, an i16 for each half, and made halves again; an F16
-// widens through llvm.convert.from.fp16, which InstCombine leaves (an
-// fpext compared with a constant it folds into the half's fcmp); and an
-// F16's bits are llvm.convert.to.fp16 of its fpext, as that backend makes
-// the bitcast, which InstCombine would make an fcmp or an
-// llvm.is.fpclass of the half and the DAG push a freeze through.
+// promote a FREEZE of a half. On wasm32 an F16 is its bits, an i16: what
+// raw memory holds is frozen as those; an F16 widens through
+// llvm.convert.from.fp16, which InstCombine leaves (an fpext compared with
+// a constant it folds into the half's fcmp); and an F16's bits are the
+// value itself, no bitcast that InstCombine would make an fcmp or an
+// llvm.is.fpclass of a half.
 //=== halves-read-widened-and-tested-by-their-bits-elsewhere
 //@ source: halves-read-widened-and-tested-by-their-bits
 //@ run: build {file} --emit llvm-ir --target x86_64-unknown-linux-gnu
@@ -473,14 +473,15 @@ fn main() {
 //@ check: clean
 // Every other target freezes, widens and takes the bits of halves as they
 // are.
-//=== vectors-of-halves-are-compared-a-lane-at-a-time-on-wasm32
+//=== vectors-of-halves-are-compared-as-floats-on-wasm32
 //@ run: build {file} --emit llvm-ir --target wasm32-wasi
-//@ view: grep -o fcmp \w+ (float|half|<\d+ x half>)|call float @llvm\.convert\.from\.fp16\.f32\(|insertelement <2 x i1>
+//@ view: grep -o fcmp \w+ (float|half|<\d+ x (half|float)>)|call float @llvm\.convert\.from\.fp16\.f32\(|insertelement <2 x float>
 //@ check: clean
-// #625: a vector of halves is compared a lane at a time on wasm32, each
-// lane as a scalar half is (above): wasm32 has no vector of halves, and
-// LLVM 19's and 20's WebAssembly backend cannot promote a FREEZE of a half.
-// So is an F16's bounds check before it becomes an integer.
+// #625: a vector of F16s on wasm32 is a vector of their bits, widened a
+// lane at a time as a scalar is (above) and compared as floats: wasm32
+// has no vector of halves, and LLVM 19's and 20's WebAssembly backend
+// cannot promote a FREEZE of a half. So is an F16's bounds check before it
+// becomes an integer.
 module Main
 
 @inline(never)
@@ -497,8 +498,86 @@ fn main() {
     print("\(lanesSame(SIMD<F16, 2>([1, 2]), SIMD<F16, 2>([1, 2]))) \(whole(2.5))")
 }
 //=== vectors-of-halves-are-compared-as-vectors-elsewhere
-//@ source: vectors-of-halves-are-compared-a-lane-at-a-time-on-wasm32
+//@ source: vectors-of-halves-are-compared-as-floats-on-wasm32
 //@ run: build {file} --emit llvm-ir --target x86_64-unknown-linux-gnu
-//@ view: grep -o fcmp \w+ (float|half|<\d+ x half>)|call float @llvm\.convert\.from\.fp16\.f32\(|insertelement <2 x i1>
+//@ view: grep -o fcmp \w+ (float|half|<\d+ x (half|float)>)|call float @llvm\.convert\.from\.fp16\.f32\(|insertelement <2 x float>
 //@ check: clean
 // Every other target compares the vectors, and the bounds, as halves.
+//=== an-f16-is-its-bits-on-wasm32
+//@ agree: interpret
+// #625: F16 arithmetic, its intrinsics, its conversions, its text, and
+// vectors of them, run natively (below, their wasm32 IR, which has no
+// half: an F16 is carried as its bits there).
+module Main
+
+@inline(never)
+fn arithmetic(_ a: F16, _ b: F16) -> F16 {
+    return (a + b) * a / b - (-a) + a.truncatingRemainder(dividingBy: b)
+}
+
+@inline(never)
+fn functions(_ a: F16, _ b: F16) -> F16 {
+    return a.squareRoot() + a.fusedMultiplyAdd(b, 0.5) + a.floor() + a.remainder(dividingBy: b) + a.minimum(b) + a.nextUp + a.scaled(byPowerOfTwo: 3) + a.copySign(-b)
+}
+
+@inline(never)
+fn conversions(_ a: F16, _ i: Int, _ wide: I128, _ d: F64, _ f: F32) -> String {
+    return "\(Int(a)) \(F64(a)) \(F32(a)) \(F16(i)) \(F16(wide)) \(F16(d)) \(F16(f)) \(a.exponent) \(a unchecked as I8) \(a.bits)"
+}
+
+@inline(never)
+fn compared(_ a: F16, _ b: F16) -> String {
+    return "\(a < b) \(a == b && b >= a) \(a != b || a > b)"
+}
+
+@inline(never)
+fn lanes(_ a: SIMD<F16, 4>, _ b: SIMD<F16, 4>) -> String {
+    let sum = a + b * a - b / a
+    let root = sum.squareRoot()
+    let wide = SIMD<F32, 4>.converting(a)
+    let whole = SIMD<I32, 4>.converting(a)
+    let back = SIMD<F16, 4>.converting(whole)
+    return "\(sum.toArray()) \(root.toArray()) \(sum.reduceAdd()) \(sum.reduceMax()) \(wide.toArray()) \(whole.toArray()) \(back.toArray()) \(a.lanesLess(than: b).allTrue) \(a.min(b).toArray())"
+}
+
+fn main() {
+    print(arithmetic(1.5, 0.25))
+    print(functions(2.25, 0.75))
+    print(conversions(-2.75, 70000, -3, 0.1, 65519.0))
+    print(compared(1, 2))
+    print(compared(F16.nan, F16.nan))
+    print(lanes(SIMD<F16, 4>([1, 2, 0.5, -3]), SIMD<F16, 4>([2, 3, 4, 5])))
+}
+//=== an-f16-is-its-bits-on-wasm32-ir
+//@ source: an-f16-is-its-bits-on-wasm32
+//@ run: build {file} --emit llvm-ir --target wasm32-browser
+//@ view: grep -c [ (<{]half[ ,)>}]
+//@ check: clean
+// #625: LLVM 19's and 20's WebAssembly backend (wasi-sdk 25's) promotes a
+// half to a float, and cannot promote every operation LLVM makes of one
+// (a FREEZE: "Do not know how to promote this operator's result"). On
+// wasm32 an F16 is carried as its bits, an i16, and converted to a float
+// or a double for each operation (llvm.convert.from.fp16, .to.fp16), as a
+// BF16 is everywhere: the module has no half at all.
+//=== an-f16-is-converted-for-each-operation-on-wasm32
+//@ source: an-f16-is-its-bits-on-wasm32
+//@ run: build {file} --emit llvm-ir --target wasm32-browser
+//@ view: grep -o call \w+ @llvm\.convert\.\w+\.\w+|xor i16 %\w+, -32768|fcmp \w+ float
+//@ check: clean
+// The conversions an F16's operations go through on wasm32, its negation
+// a bit of it.
+//=== std-builds-with-no-half-on-wasm32
+//@ run: build {file} --emit llvm-ir --target wasm32-browser
+//@ view: grep -c [ (<{]half[ ,)>}]
+//@ check: clean
+// #625: std's Half2.==, which crashed wasi-sdk 25's LLVM 19, and the rest
+// of Sable.Math.Geometry's F16s: no half in wasm32's module.
+module Main
+
+import Sable.Math.Geometry
+
+fn main() {
+    let a = Half2(0.5, -2)
+    let b = Half2(0.5, 3)
+    print("\(a == b) \(a.x + b.y) \(a.vector)")
+}

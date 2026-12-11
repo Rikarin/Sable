@@ -112,6 +112,18 @@ public final class LlvmEmitter {
     static let layouts: Mutex<Dictionary<Int, AggregateLayout>> = Mutex([:])
     static let objectLayouts: Mutex<Dictionary<Int, AggregateLayout>> = Mutex([:])
 
+    /// Whether this thread's module carries an F16 as its bits, an i16,
+    /// converted to a float for each operation and back (#625): on wasm32,
+    /// whose backend in LLVM 19 and 20 (wasi-sdk 25's) promotes a half to
+    /// a float and cannot promote every operation LLVM makes of one (a
+    /// FREEZE, which an '&&' of comparisons, a frozen load or a bitcast
+    /// becomes: "Do not know how to promote this operator's result").
+    /// The module then has no half but at C's calls, which pass one as C
+    /// does. Set by emitModule, as TypeLayout.pointerBytes is.
+    static let halfBitsSet: ThreadLocal<Bool> = ThreadLocal { false }
+
+    static var halfBits: Bool => LlvmEmitter.halfBitsSet.value
+
     // Fields other parts added.
 }
 
@@ -333,6 +345,7 @@ extension LlvmEmitter {
         headerReadersMade = none
         flagLookersMade = none
         TypeLayout.pointerBytes = arch == "wasm32" ? 4 : 8
+        LlvmEmitter.halfBitsSet.value = arch == "wasm32"
         relative = !windows && arch != "wasm32"
         checkExclusivity = silModule.checkExclusivity
         debug?.begin(silModule)
@@ -853,7 +866,14 @@ extension LlvmEmitter {
         text.append("declare i64 @llvm.smax.i64(i64, i64)\n")
         text.append("declare i1 @llvm.expect.i1(i1, i1)\n")
 
-        for t in ["half", "float", "double"] {
+        // No half's on wasm32, where an F16 is its bits (halfBits).
+        if !LlvmEmitter.halfBits {
+            text.append("declare half @llvm.fabs.f16(half)\n")
+            text.append("declare half @llvm.minnum.f16(half, half)\n")
+            text.append("declare half @llvm.maxnum.f16(half, half)\n")
+        }
+
+        for t in LlvmEmitter.halfBits ? ["float", "double"] : ["half", "float", "double"] {
             let suffix = t == "half" ? "f16" : t == "float" ? "f32" : "f64"
             for op in ["sqrt", "floor", "ceil", "trunc", "round", "nearbyint"] {
                 text.append("declare \(t) @llvm.\(op).\(suffix)(\(t))\n")
@@ -1324,9 +1344,6 @@ extension LlvmEmitter {
         declare { i128, i1 } @llvm.uadd.with.overflow.i128(i128, i128)
         declare { i128, i1 } @llvm.usub.with.overflow.i128(i128, i128)
         declare { i128, i1 } @llvm.umul.with.overflow.i128(i128, i128)
-        declare half @llvm.fabs.f16(half)
-        declare half @llvm.minnum.f16(half, half)
-        declare half @llvm.maxnum.f16(half, half)
         declare void @sable_print_i128(i64, i64)
         declare void @sable_print_u128(i64, i64)
         declare void @sable_print_f16(float)

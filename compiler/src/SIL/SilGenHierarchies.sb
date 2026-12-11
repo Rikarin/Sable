@@ -103,6 +103,47 @@ extension SilGen {
         return true
     }
 
+    /// The slot of a method generic over a 'some P' of its own, which a
+    /// subclass may override (#819): the method compiled once, given each
+    /// one's metadata and tables, as every override in the slot is — a
+    /// call through the base cannot know which runs, nor so which copy to
+    /// make. S7006 at the method where it cannot be compiled once, or where
+    /// its class or the one that declares the slot is generic, whose
+    /// overrides would take their classes' metadata too, each its own.
+    fn overridableGeneric(_ method: FunctionSymbol) -> (name: String, type: FunctionType)? {
+        guard !method.declarations.isEmpty, let owner = SilGen.owner(method) else {
+            return none
+        }
+
+        let at = method.declarations[0]
+        let root = slotRoot(method)
+        var why = ""
+        let rootOwner = SilGen.owner(root)?.originalDefinition ?? owner.originalDefinition
+        if !owner.originalDefinition.typeParameters.isEmpty || !rootOwner.typeParameters.isEmpty {
+            let generic = owner.originalDefinition.typeParameters.isEmpty ? rootOwner : owner.originalDefinition
+            why = "'\(generic.name)' is generic, so each override would take its own class's type arguments too"
+        } else {
+            noteOpening()
+            if let shape = unspecialisedShape(method) {
+                return unspecialisedInstance(method, shape, at)
+            }
+
+            why = refusals[method] ?? "its body is copied for each type"
+        }
+
+        if !refusedSlots.insert(method) {
+            return none
+        }
+
+        diagnosticBag.error(
+            .ERR_OverridableGenericNotCompiledOnce,
+            at.span,
+            "'\(owner.originalDefinition.name).\(method.name)' is generic over a 'some' parameter, and a subclass may override it, so it must be compiled once "
+            + "for every type a call through '\(owner.originalDefinition.name)' passes, and it cannot be: \(why)"
+        )
+        return none
+    }
+
     fn virtualMembers(_ definition: NamedTypeSymbol) -> FunctionSymbol[>..] {
         var all: FunctionSymbol[>..] = []
         for member in definition.members {

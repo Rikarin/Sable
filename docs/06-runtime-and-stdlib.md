@@ -920,9 +920,14 @@ these it met (`2` also says each instance a unit makes).
   `Validator<V>`, `some Sequence<Int>`), and the members of a generic
   protocol: a table's entries take the protocol's arguments as they are, so
   there is one per instance.
-- *A method generic over its own parameters that a subclass may override*:
-  a vtable slot is one function, and what it would be asked for is not known
-  where the subclass is compiled.
+- *A method generic over type parameters it names* (`fn get<K: Named>`):
+  no subclass may override it (S3043), and its calls are made for each type.
+  One generic over a `some P` of its own may be overridden: a vtable slot
+  is one function, and a call through the base does not know which runs, so
+  the slot holds it compiled once, as every override in it, and every call
+  through the vtable — whatever types it knows — passes the argument's
+  metadata and tables (#819). One that cannot be compiled once, or of a
+  generic class in a hierarchy, is S7006 at the method.
 - *What is written per type by the compiler*: `Mirror` and `Reflect`,
   `Error`'s description by default (`"\(self)"`: it is the type's own
   describer), and a forwarder that only calls a requirement, which is

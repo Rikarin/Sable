@@ -820,7 +820,7 @@ extension Binder {
                     continue
                 }
 
-                let type = Binder.apply(candidate.functionType, inferred)
+                let type = Binder.ownFunctionType(candidate, inferred)
                 guard let kind = conversions.classify(type, wanted, false), Conversions.cost(kind) < cheapest else {
                     continue
                 }
@@ -834,11 +834,11 @@ extension Binder {
             chosen = only
 
             // Nothing says what a generic function's own type parameters are.
-            if !only.typeParameters.isEmpty {
+            if let first = only.ownTypeParameters.first {
                 error(
                     .ERR_CannotInferTypeArgument,
                     group.syntax.span,
-                    "cannot infer '\(only.typeParameters[0].name)' of '\(only.name)' taken as a value; say which function type is wanted, as in 'let f: (Int) -> Int = ...'"
+                    "cannot infer '\(first.name)' of '\(only.name)' taken as a value; say which function type is wanted, as in 'let f: (Int) -> Int = ...'"
                 )
                 return BoundError(group.syntax)
             }
@@ -880,7 +880,7 @@ extension Binder {
             return called
         }
 
-        let reference = BoundFunctionReference(group.syntax, Binder.apply(function.functionType, substitution), group.receiver, function)
+        let reference = BoundFunctionReference(group.syntax, Binder.ownFunctionType(function, substitution), group.receiver, function)
         reference.substitution = substitution
         return reference
     }
@@ -1099,26 +1099,51 @@ extension Binder {
     /// value of the function type wanted, added to what the group already
     /// knows (its receiver's type arguments); none when the type cannot
     /// settle them all, or settles one to a type its constraints refuse.
+    /// A 'some P' parameter's is settled as a declared one is: 'let f: (S)
+    /// -> String = one' for 'fn one(_ x: some P)' as for '<T: P>(_ x: T)'.
     fn inferFromFunctionType(_ candidate: FunctionSymbol, _ known: TypeSubstitution, _ wanted: FunctionTypeSymbol) -> TypeSubstitution? {
-        if candidate.typeParameters.isEmpty {
+        let own = candidate.ownTypeParameters
+        if own.isEmpty {
             return known
         }
 
+        // Each 'some P' parameter's type as the type parameter standing
+        // for it, so unifying settles it.
+        var itself: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for standing in candidate.opaqueTypeParameters {
+            itself[standing] = standing
+        }
+
+        let type = Binder.ownFunctionType(candidate, TypeSubstitution(itself))
         var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
-        if !TypeSubstitution.unify(Binder.apply(candidate.functionType, known), wanted, candidate.typeParameters, &map)
-            || candidate.typeParameters.contains(where: { map[$0] == none }) {
+        if !TypeSubstitution.unify(Binder.apply(type, known), wanted, own, &map) || own.contains(where: { map[$0] == none }) {
             return none
         }
 
         let inferred = Binder.combine(known, TypeSubstitution(map))
-        for typeParameter in candidate.typeParameters {
+        for typeParameter in own {
             let settled = map[typeParameter]!
-            if typeParameter.constraints.contains(where: { !Conversions.satisfies(settled, inferred.apply($0), conversions.equivalence) }) {
+            var constraints = typeParameter.constraints
+            if let opaque = typeParameter.opaqueParameter {
+                constraints = [opaque.constraint]
+            }
+
+            if constraints.contains(where: { !Conversions.satisfies(settled, inferred.apply($0), conversions.equivalence) }) {
                 return none
             }
         }
 
         return inferred
+    }
+
+    /// A function's type with these type arguments, each 'some P'
+    /// parameter's among them (FunctionSymbol.applyOwn).
+    static fn ownFunctionType(_ function: FunctionSymbol, _ substitution: TypeSubstitution) -> FunctionTypeSymbol {
+        if function.opaqueTypeParameters.isEmpty {
+            return Binder.apply(function.functionType, substitution)
+        }
+
+        return function.applyOwn(function.functionType, substitution) as! FunctionTypeSymbol
     }
 
     // -----------------------------------------------------------------------

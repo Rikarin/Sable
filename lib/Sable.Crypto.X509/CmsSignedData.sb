@@ -145,6 +145,24 @@ public struct CmsSignedData: Sendable {
         algorithm: SignatureAlgorithm? = none,
         signingTime: UtcDateTime? = UtcDateTime.now()
     ) throws(CertificateError) -> CmsSignedData {
+        return try .signed(content, key, certificate, chain, detached, algorithm, signingTime, CmsIdentifiers.data, true) { (_) throws(AsnError) in [] }
+    }
+
+    /// The content of a type signed, with more attributes, each an
+    /// Attribute in DER made knowing the content's hash; the certificates
+    /// written unless they are not wanted.
+    static fn signed(
+        _ content: U8[:],
+        _ key: PrivateKey,
+        _ certificate: Certificate,
+        _ chain: Certificate[:],
+        _ detached: Bool,
+        _ algorithm: SignatureAlgorithm?,
+        _ signingTime: UtcDateTime?,
+        _ contentType: ObjectIdentifier,
+        _ withCertificates: Bool,
+        _ more: (HashAlgorithm) throws(AsnError) -> U8[>..][>..]
+    ) throws(CertificateError) -> CmsSignedData {
         if try certificate.publicKey() != key.publicKey {
             throw .Invalid(reason: "a key that is not the certificate's")
         }
@@ -157,9 +175,10 @@ public struct CmsSignedData: Sendable {
 
         // What is written is of the library's own making, which no value
         // makes fail.
-        let attributes = try! CmsSignedData.attributes(hash.digest(of: content).bytes, signingTime)
+        let attributes = try! CmsSignedData.attributes(hash.digest(of: content).bytes, signingTime, contentType, try! more(hash))
         let signature = try chosen.sign(attributes, with: key)
-        return try! .read(try! CmsSignedData.write(content, detached, hash, certificate, chain, attributes, chosen, signature))
+        let written = try! CmsSignedData.write(content, detached, hash, contentType, certificate, withCertificates, chain, attributes, chosen, signature)
+        return try! .read(written)
     }
 
     /// The hash of a signature's digest: SHA-1 for one the library has not,
@@ -176,13 +195,17 @@ public struct CmsSignedData: Sendable {
 
     /// The signed attributes, as a SET, which is what is signed: the
     /// content's type, the time and the digest.
-    static fn attributes(_ digest: U8[:], _ signingTime: UtcDateTime?) throws(AsnError) -> U8[>..] {
+    static fn attributes(_ digest: U8[:], _ signingTime: UtcDateTime?, _ contentType: ObjectIdentifier, _ more: U8[>..][:]) throws(AsnError) -> U8[>..] {
         let writer = AsnWriter(rules: .Der)
         try writer.beginSetOf()
+        for each in more {
+            try writer.writeEncoded(each)
+        }
+
         try writer.beginSequence()
         try writer.writeObjectIdentifier(CmsIdentifiers.contentTypeAttribute)
         try writer.beginSetOf()
-        try writer.writeObjectIdentifier(CmsIdentifiers.data)
+        try writer.writeObjectIdentifier(contentType)
         try writer.endSetOf()
         try writer.endSequence()
         if let signingTime {
@@ -208,7 +231,9 @@ public struct CmsSignedData: Sendable {
         _ content: U8[:],
         _ detached: Bool,
         _ hash: HashAlgorithm,
+        _ contentType: ObjectIdentifier,
         _ certificate: Certificate,
+        _ withCertificates: Bool,
         _ chain: Certificate[:],
         _ attributes: U8[:],
         _ algorithm: SignatureAlgorithm,
@@ -224,7 +249,7 @@ public struct CmsSignedData: Sendable {
         try SignatureAlgorithm.writeHash(writer, hash)
         try writer.endSetOf()
         try writer.beginSequence()
-        try writer.writeObjectIdentifier(CmsIdentifiers.data)
+        try writer.writeObjectIdentifier(contentType)
         if !detached {
             try writer.beginExplicit(.context(0))
             try writer.writeOctetString(content)
@@ -232,13 +257,16 @@ public struct CmsSignedData: Sendable {
         }
 
         try writer.endSequence()
-        try writer.beginSetOf(tag: .context(0))
-        try writer.writeEncoded(certificate.der)
-        for each in chain {
-            try writer.writeEncoded(each.der)
+        if withCertificates {
+            try writer.beginSetOf(tag: .context(0))
+            try writer.writeEncoded(certificate.der)
+            for each in chain {
+                try writer.writeEncoded(each.der)
+            }
+
+            try writer.endSetOf()
         }
 
-        try writer.endSetOf()
         try writer.beginSetOf()
         try writer.beginSequence()
         try writer.writeInt(1)

@@ -208,13 +208,15 @@ agree on a key or have recipients of their own, a critical header label).
 `--check` writes nothing and fails if
 either file is not what it would write.
 
-## pkcs12: OpenSSL's PKCS #12, encrypted PKCS #8 and CMS files
+## pkcs12: OpenSSL's PKCS #12, encrypted PKCS #8, CMS and timestamp files
 
 Not a suite but the maker of the small files of `tests/lib/Sable.Crypto/pkcs8/`,
-`tests/lib/Sable.Crypto.X509/pkcs12/` and `tests/lib/Sable.Crypto.X509/cms/`:
-OpenSSL 3.4 or later (for PBMAC1, and `-legacy`'s provider for RC2) makes new
-keys, certificates and files of each kind into the directory, which are copied
-over those. The tests know only the password the script uses.
+`tests/lib/Sable.Crypto.X509/pkcs12/`, `tests/lib/Sable.Crypto.X509/cms/` and
+`tests/lib/Sable.Crypto.X509/timestamp/`: OpenSSL 3.4 or later (for PBMAC1,
+and `-legacy`'s provider for RC2) makes new keys, certificates and files of
+each kind into the directory, which are copied over those. The tests know only
+the password the script uses; `pkcs12/ec-bundle.pem` and `timestamp/` carry
+their own certificates, so either may be copied alone.
 
 ## compression: brotli's, zstd's, xz's, bzip2's and snappy's own, zlib, 7-Zip and snzip
 

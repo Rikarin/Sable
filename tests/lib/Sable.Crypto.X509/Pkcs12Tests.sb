@@ -94,6 +94,64 @@ fn openSslReadsTheLibrarysFiles() throws {
     expect(!refused.succeeded)
 }
 
+// What `openssl pkcs12` gives of a file (make.py's ec-bundle.pem, of a run
+// of its own): notes of the bags, the certificates, and the key encrypted.
+@test
+fn openSslsBundleIsRead() throws {
+    let bundle = try Pkcs12.parse(pem: text("ec-bundle.pem"), password: password)
+    let key = require(bundle.privateKey)
+    let certificate = require(bundle.certificate)
+    expect(try certificate.publicKey() == key.publicKey && "\(certificate.subject)" == "CN=Sable Test EC")
+    expect(bundle.chain.count == 1 && "\(bundle.chain[0].subject)" == "CN=Sable Test Root")
+    expect(bundle.friendlyName == none)
+    expectThrows(CertificateError.InvalidPassword) { _ = try Pkcs12.parse(pem: text("ec-bundle.pem"), password: "sable-ete") }
+    expectThrows(CertificateError.LimitExceeded(reason: "an encryption of 2048 iterations, more than the 10 allowed")) {
+        _ = try Pkcs12.parse(pem: text("ec-bundle.pem"), password: password, iterationLimit: 10)
+    }
+}
+
+@test
+fn bundlesAreWrittenAndRead() throws {
+    let rootKey = Ed25519PrivateKey.generate().anyKey
+    let root = try CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: rootKey)
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    let leaf = try CertificateBuilder(subject: DistinguishedName(commonName: "Leaf")).issued(to: key.publicKey, by: root, signingKey: rootKey)
+    let encryption = PasswordEncryption(keyByteCount: 16, iterations: 3)
+    for bundle in [
+        Pkcs12(privateKey: key, certificate: leaf, chain: [root]),
+        Pkcs12(privateKey: key, certificate: none),
+        Pkcs12(privateKey: none, certificate: none, chain: [root, leaf]),
+    ] {
+        expect(try Pkcs12.parse(pem: bundle.pem(password: password, encryption: encryption), password: password) == bundle)
+        expect(try Pkcs12.parse(pem: bundle.pem(password: none)) == bundle)
+    }
+
+    // The leaf found by its key wherever it is; a second key refused.
+    let reordered = root.pem + key.pem() + leaf.pem
+    expect(try Pkcs12.parse(pem: reordered) == Pkcs12(privateKey: key, certificate: leaf, chain: [root]))
+    expectThrows(CertificateError.Unsupported(reason: "a PEM bundle of more private keys than one")) {
+        _ = try Pkcs12.parse(pem: key.pem() + rootKey.pem())
+    }
+
+    expectThrows { _ = try Pkcs12.parse(pem: "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n") }
+}
+
+@test
+fn openSslReadsTheLibrarysBundles() throws {
+    let found = (try? Process.run("openssl", ["version"]))?.succeeded ?? false
+    try skip(if: !found, "no openssl to run")
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    let certificate = try CertificateBuilder(subject: DistinguishedName(commonName: "Sable")).selfSigned(with: key)
+    let directory = try Temp.directory()
+    let path = "\(directory.path)/bundle.pem"
+    let p12 = "\(directory.path)/bundle.p12"
+    try File.write(path, Pkcs12(privateKey: key, certificate: certificate).pem(password: "secret"))
+    let done = try Process.run("openssl", ["pkcs12", "-export", "-in", path, "-passin", "pass:secret", "-out", p12, "-passout", "pass:other"])
+    expect(done.succeeded)
+    let read = try Pkcs12.parse(der: try File.readBytes(p12), password: "other")
+    expect(read.privateKey == key && read.certificate == certificate)
+}
+
 @test
 fn whatIsNoFileIsRefused() throws {
     let key = Ed25519PrivateKey.generate().anyKey

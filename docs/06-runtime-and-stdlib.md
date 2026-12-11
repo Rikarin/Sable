@@ -1810,8 +1810,11 @@ Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     Hazmat.AesCbc, AesCtr, AesCfb and AesEcb;
                     SymmetricKey, SecureRandom, constantTimeEquals,
                     secureZero; Ed25519, ECDSA (P-256, P-384, P-521) and RSA
-                    (PSS, PKCS #1 v1.5) signatures, X25519 and ECDH, keys in
-                    PEM, DER (SPKI, PKCS #8, PKCS #1, SEC 1) and JWK
+                    (PSS, PKCS #1 v1.5) signatures, RSA encryption (OAEP,
+                    PKCS #1 v1.5), X25519 and ECDH, keys in PEM, DER (SPKI,
+                    PKCS #8, encrypted PKCS #8, PKCS #1, SEC 1) and JWK;
+                    PasswordEncryption (PBES2); SecretStore (the system's
+                    store of secrets)
 Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
                     thumbprints), JsonWebSignature (RFC 7515, every form),
                     JsonWebEncryption (RFC 7516: RSA1_5, RSA-OAEP, dir,
@@ -1825,7 +1828,10 @@ Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
                     or RSA-OAEP; Partial IVs)
 Sable.Crypto.X509   Certificate, CertificateVerifier (RFC 5280 paths, name
                     constraints, host names, revocation lists), TrustStore
-                    (the system's), CertificateBuilder, CertificateRequest
+                    (the system's stores), CertificateBuilder,
+                    CertificateRequest, Pkcs12 (and PEM bundles),
+                    CmsSignedData, CmsEnvelopedData, TimestampRequest and
+                    TimestampToken (RFC 3161)
 Sable.Crypto.DataProtection
                     DataProtector (purpose-scoped AES-GCM payloads naming
                     their key, purposes in a hierarchy),
@@ -4659,9 +4665,11 @@ by limbs: no table is indexed by a secret anywhere.
   `deterministic: true` is the RFC's.
 - **Key formats.** `PublicKey` and `PrivateKey` are keys of any algorithm, and
   `AsymmetricPublicKey`'s and `AsymmetricPrivateKey`'s conformers those of
-  one. DER is read by its own rules alone. Encrypted PKCS #8 is not read, nor
-  curves by their parameters, nor RSA keys of more than two primes or without
-  them.
+  one. DER is read by its own rules alone. Encrypted PKCS #8 is PBES2's
+  (PBKDF2 and AES) when written, and when read PBES2 with Triple DES and
+  PKCS #12's own schemes too, deciphered by `LegacyCiphers`, with a limit
+  on the iterations a file may ask for. Curves by their parameters are not
+  read, nor RSA keys of more than two primes or without them.
 - **Randomness** is one source, `sable_random_fill` of the runtime, for
   `SecureRandom`, `SystemRandomNumberGenerator` and UUIDs: arc4random_buf on
   Apple's systems, BCryptGenRandom, WASI's random_get, and on Linux a
@@ -4800,6 +4808,54 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   asked for (runtime/trust.c), so no program links with them. Elsewhere, and in
   the interpreter, the distribution's bundle is read. SSL_CERT_FILE and
   SSL_CERT_DIR, where they are set, are read instead on every system.
+- **The system's other stores** (`TrustStore.system(_:)`, read, never
+  changed): Personal, Intermediate, Root and Distrusted are Windows' MY, CA,
+  ROOT and Disallowed, and on macOS the keychains' identities, every
+  certificate of the keychains, the anchors, and what the trust settings
+  distrust
+  (runtime/keystore.c, the libraries loaded as trust.c loads them). On
+  Linux the roots alone, of the bundle: NSS's databases (cert9.db, which is
+  SQLite, of NSS's own records) are not read, as the library has no SQLite
+  and Firefox's and Chrome's stores are theirs, not the system's.
+- **PKCS #12** (`Pkcs12`) reads what OpenSSL, .NET, Java and Windows write —
+  PBES2, PKCS #12's own schemes of SHA-1 with Triple DES, RC2 or RC4, a MAC
+  of HMAC or PBMAC1, or none — with a limit on the iterations a file may ask
+  for, so that an untrusted file cannot make reading it last for ever, and
+  refuses a file of more keys than one. It writes PBES2 with AES and
+  HMAC-SHA-256 alone, as OpenSSL 3 does. A PEM bundle (a key, encrypted or
+  not, and certificates, as `openssl pkcs12` gives them) is read and
+  written by the same type.
+- **CMS** (`CmsSignedData`, `CmsEnvelopedData`, RFC 5652) signs with
+  signed attributes, attached or detached, and verifies by issuer and
+  serial or by key identifier; it encrypts AES-CBC content to RSA (OAEP or
+  PKCS #1 v1.5) and to NIST curves (ECDH, X9.63, AES key wrap), and
+  decrypts what `openssl cms` writes, a wrong PKCS #1 padding giving a
+  random key (RFC 3218).
+- **Timestamps** (RFC 3161): `TimestampRequest` is what is sent to an
+  authority, `TimestampToken` what it answers. `verify` asks that the token
+  be of the request's digest, nonce and policy (or of the message), that
+  its one signer's certificate be for timestamping alone with the purpose
+  critical, as OpenSSL asks too, and that the ESS signing certificate
+  attribute, of RFC 2634 or RFC 5816, name it; trusting the certificate is
+  the caller's, by `CertificateVerifier` at the token's time. `issue` makes
+  tokens as an authority, with an ESS attribute of SHA-256. Nothing is sent
+  over HTTP here: that is Sable.Net's, which this module does not import.
+- **Interop** is tested both ways: tools/conformance/pkcs12/make.py has
+  OpenSSL make the files of tests/lib, which the library reads, and the
+  tests have `openssl` read, decrypt and verify the library's where it is on
+  the PATH.
+- **Secrets** (`SecretStore` of Sable.Crypto) are Windows' Credential
+  Manager's, macOS's keychain's and, on Linux, the kernel's keyring of the
+  user, which keeps them while the user has a session; elsewhere
+  `CryptoError.Unavailable`. libsecret is not used: it is GLib's and needs
+  a D-Bus session with a Secret Service daemon running, which servers,
+  containers and CI do not have, while every Linux has the keyring. What
+  this gives up is a secret kept past a reboot on a Linux desktop.
+- **Keys held in hardware** (the Secure Enclave, a TPM through CNG,
+  PKCS #11) are not had. A `PrivateKey` is its numbers, which such keys
+  never give out: they need a key that signs by asking the device, which
+  this module's signers do not take yet, and each device's library is the
+  vendor's.
 
 ### Data protection
 

@@ -83,6 +83,98 @@ public struct Pkcs12: Sendable {
         return try! self.written(password, encryption)
     }
 
+    /// A bundle in PEM, as `openssl pkcs12` gives a file's contents and
+    /// servers keep a key with its certificates: a private key, encrypted
+    /// under the password ("ENCRYPTED PRIVATE KEY") or not, and
+    /// certificates. The key's certificate is the one of its public key;
+    /// the others are the chain, in their order. What is between the blocks
+    /// is passed over; a text of more private keys than one is refused.
+    ///
+    /// ```sable
+    /// let key = EcdsaPrivateKey<P256>.generate().anyKey
+    /// let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "Server")).selfSigned(with: key)
+    /// let bundle = Pkcs12(privateKey: key, certificate: certificate)
+    /// let pem = bundle.pem(password: "secret")
+    /// assert(pem.hasPrefix("-----BEGIN ENCRYPTED PRIVATE KEY-----"))
+    /// assert((try! Pkcs12.parse(pem: pem, password: "secret")) == bundle)
+    /// assert((try! Pkcs12.parse(pem: bundle.pem(password: none))) == bundle)
+    /// ```
+    public static fn parse(pem: String, password: String = "", iterationLimit: Int = 1_000_000) throws(CertificateError) -> Pkcs12 {
+        var found: PrivateKey? = none
+        var certificates: Certificate[>..] = []
+        for block in try PemText.blocks(pem) {
+            if block.label == "CERTIFICATE" {
+                certificates.append(try Certificate.parse(der: block.bytes))
+            } else if block.label == "ENCRYPTED PRIVATE KEY" || block.label == "PRIVATE KEY" || block.label == "RSA PRIVATE KEY" || block.label == "EC PRIVATE KEY" {
+                if found != none {
+                    throw .Unsupported(reason: "a PEM bundle of more private keys than one")
+                }
+
+                found = try Pkcs12.key(block, password, iterationLimit)
+            }
+        }
+
+        guard let key = found else {
+            return Pkcs12(privateKey: none, certificate: none, chain: certificates)
+        }
+
+        var mine: Certificate? = none
+        var chain: Certificate[>..] = []
+        for each in certificates {
+            var isMine = false
+            if mine == none {
+                if let own = try? each.publicKey() {
+                    isMine = own == key.publicKey
+                }
+            }
+
+            if isMine {
+                mine = each
+            } else {
+                chain.append(each)
+            }
+        }
+
+        return Pkcs12(privateKey: key, certificate: mine, chain: chain)
+    }
+
+    static fn key(_ block: PemBlock, _ password: String, _ iterationLimit: Int) throws(CertificateError) -> PrivateKey {
+        do {
+            return try PrivateKey.parse(pem: block.text, password: password, iterationLimit: iterationLimit)
+        } catch {
+            let failure: CertificateError = match error {
+                case .AuthenticationFailed      => .InvalidPassword
+                case .LimitExceeded(let reason) => .LimitExceeded(reason: reason)
+                case _                          => .Malformed(reason: "the private key of a PEM bundle: \(error.description())")
+            }
+
+            throw failure
+        }
+    }
+
+    /// The bundle in PEM: the key, encrypted under the password unless it
+    /// is none, then its certificate and the chain.
+    public fn pem(password: String?, encryption: PasswordEncryption = PasswordEncryption()) -> String {
+        var text = ""
+        if let privateKey {
+            if let password {
+                text += privateKey.pem(password: password, encryption: encryption)
+            } else {
+                text += privateKey.pem()
+            }
+        }
+
+        if let certificate {
+            text += certificate.pem
+        }
+
+        for each in chain {
+            text += each.pem
+        }
+
+        return text
+    }
+
     fn written(_ password: String, _ encryption: PasswordEncryption) throws(AsnError) -> U8[>..] {
         // OpenSSL's name for a key and its certificate: the certificate's
         // SHA-1 digest.

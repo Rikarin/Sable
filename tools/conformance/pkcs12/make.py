@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""The PKCS #12, encrypted PKCS #8 and CMS files of Sable.Crypto's and
-Sable.Crypto.X509's tests, made by OpenSSL 3 (3.4 or later, for PBMAC1):
+"""The PKCS #12, encrypted PKCS #8, CMS and RFC 3161 timestamp files of
+Sable.Crypto's and Sable.Crypto.X509's tests, made by OpenSSL 3 (3.4 or
+later, for PBMAC1):
 
     python3 -I tools/conformance/pkcs12/make.py <openssl> <directory>
 
 Each run makes new keys, so the files differ from those under tests/lib but
 for their kinds. The tests take tests/lib/Sable.Crypto/pkcs8/*,
-tests/lib/Sable.Crypto.X509/pkcs12/* and tests/lib/Sable.Crypto.X509/cms/*
-from the directory, and read them knowing only the passwords below.
+tests/lib/Sable.Crypto.X509/pkcs12/*, tests/lib/Sable.Crypto.X509/cms/* and
+tests/lib/Sable.Crypto.X509/timestamp/* from the directory, and read them knowing only the passwords below.
 """
 
 import os
@@ -32,7 +33,7 @@ def main():
 
     openssl = sys.argv[1]
     directory = pathlib.Path(sys.argv[2])
-    for part in ("pkcs8", "pkcs12", "cms"):
+    for part in ("pkcs8", "pkcs12", "cms", "timestamp"):
         (directory / part).mkdir(parents=True, exist_ok=True)
 
     (directory / "openssl.cnf").write_text("[req]\ndistinguished_name = name\n[name]\n")
@@ -81,6 +82,11 @@ def main():
 
     make("pkey", "-in", "ec.key", "-out", "pkcs12/ec.key")
     make("pkey", "-in", "rsa.key", "-out", "pkcs12/rsa.key")
+    # A bundle in PEM, as OpenSSL gives a file's contents: the key encrypted
+    # (PBES2), and the certificates, each with notes of its bag before it.
+    # (A file read twice gives its second line the second time.)
+    (directory / "password2.txt").write_bytes(PASSWORD.encode() + b"\n")
+    make("pkcs12", "-in", "pkcs12/ec-aes256.p12", "-passin", password, "-passout", "file:password2.txt", "-out", "pkcs12/ec-bundle.pem")
 
     # CMS: SignedData of each key, with the content and without, with and
     # without signed attributes, and EnvelopedData to each.
@@ -106,6 +112,33 @@ def main():
         ("enveloped-both-keyid", ["-aes256", "-keyid", "rsa.crt", "ec.crt"]),
     ):
         make(*encrypt, "-out", f"cms/{name}.der", *arguments)
+
+    # RFC 3161: a timestamping authority of RSA the root issues, whose
+    # purpose is critical, as the RFC asks, and OpenSSL's answers.
+    make("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "tsa.key", "-out", "tsa.csr", "-subj", "/CN=Sable Test TSA")
+    make("x509", "-req", "-in", "tsa.csr", "-CA", "root.crt", "-CAkey", "root.key", "-out", "tsa.crt", "-days", "7300", "-extfile", "-",
+         data=b"keyUsage=critical,digitalSignature\nextendedKeyUsage=critical,timeStamping\nsubjectKeyIdentifier=hash\n")
+    (directory / "serial.txt").write_text("01\n")
+    with open(directory / "openssl.cnf", "a") as configuration:
+        configuration.write(
+            "[tsa_full]\nserial = serial.txt\nsigner_cert = tsa.crt\nsigner_key = tsa.key\ncerts = root.crt\nsigner_digest = sha256\n"
+            "default_policy = 1.2.3.4.1\nother_policies = 1.2.3.4.5\ndigests = sha1, sha256, sha384, sha512\n"
+            "accuracy = secs:1, millisecs:500, microsecs:100\nclock_precision_digits = 3\nordering = yes\ntsa_name = yes\n"
+            "ess_cert_id_alg = sha256\n"
+            "[tsa_short]\nserial = serial.txt\nsigner_cert = tsa.crt\nsigner_key = tsa.key\nsigner_digest = sha384\n"
+            "default_policy = 1.2.3.4.1\nother_policies = 1.2.3.4.5\ndigests = sha256, sha512\ness_cert_id_alg = sha1\n")
+
+    query = ["ts", "-query", "-data", "cms/content.txt"]
+    make(*query, "-sha256", "-cert", "-out", "timestamp/request.tsq")
+    make(*query, "-sha512", "-no_nonce", "-tspolicy", "1.2.3.4.5", "-out", "timestamp/request-short.tsq")
+    make(*query, "-sha384", "-out", "timestamp/request-sha384.tsq")
+    reply = ["ts", "-reply", "-config", "openssl.cnf"]
+    make(*reply, "-section", "tsa_full", "-queryfile", "timestamp/request.tsq", "-out", "timestamp/reply.tsr")
+    make(*reply, "-section", "tsa_short", "-queryfile", "timestamp/request-short.tsq", "-token_out", "-out", "timestamp/token-short.der")
+    # A hash the authority does not take: an answer of refusal.
+    make(*reply, "-section", "tsa_short", "-queryfile", "timestamp/request-sha384.tsq", "-out", "timestamp/reply-refused.tsr")
+    for name in ("root.crt", "tsa.crt", "tsa.key"):
+        (directory / "timestamp" / name).write_bytes((directory / name).read_bytes())
 
 
 if __name__ == "__main__":

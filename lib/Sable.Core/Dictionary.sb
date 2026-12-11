@@ -179,14 +179,20 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
 
     /// The key's value, or none. Setting a value adds the key or changes its
     /// value; setting none removes it. Changing it in place — `d[k]! += 1`,
-    /// or `d[k] = (d[k] ?? 0) + 1`, which reads the same key — probes once:
-    /// the value is found, changed, and stored, added or removed.
+    /// `d[k]!.append(x)`, `d[k]?.append(x)`, or `d[k] = (d[k] ?? 0) + 1`,
+    /// which reads the same key — probes once: the value is found, changed
+    /// where it is, not copied, and stored, added or removed.
     ///
     /// ```sable
     /// var counts: [String: Int] = ["a": 1]
     /// counts["a"]! += 1
     /// counts["b"] = (counts["b"] ?? 0) + 1
     /// assert(counts["a"] == 2 && counts["b"] == 1)
+    ///
+    /// var groups: [String: Int[>..]] = ["odd": [1]]
+    /// groups["odd"]!.append(3)
+    /// groups["even"]?.append(2)
+    /// assert(groups["odd"]! == [1, 3] && groups["even"] == none)
     /// ```
     public subscript(key: Key) -> Value? {
         get {
@@ -226,22 +232,37 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
         modify {
             // One probe: the key's value, or the slot it would be added in;
             // then what the caller left is stored there, added, or removed.
+            // The value is taken out of its entry, which is a hole while the
+            // caller has it, so that the caller changes it alone: a copy
+            // would share its buffer with the entry's, and copy it again to
+            // change it (`d[k]!.append(x)`, #826).
             let hash = Dictionary.hashOf(key)
             let found = place(key, hash)
             var value: Value? = none
+            var stored: Key? = none
             if found >= 0 {
-                value = entries[found].value
+                let entry = entries.take(at: found)
+                stored = entry.key
+                value = entry.value
             }
 
             yield &value
-            if let changed = value {
-                if found >= 0 {
-                    entries[found].value = changed
-                } else {
-                    _ = add(-1 &- found, key, changed, hash)
+            match move value {
+                case .Some(let changed) => {
+                    match move stored {
+                        case .Some(let kept) => {
+                            entries[found] = DictionaryEntry { key: move kept, value: move changed }
+                        }
+                        case .None => {
+                            _ = add(-1 &- found, key, move changed, hash)
+                        }
+                    }
                 }
-            } else if found >= 0 {
-                _ = removeEntry(find(key, hash))
+                case .None => {
+                    if found >= 0 {
+                        _ = removeEntry(slotOf(found, hash))
+                    }
+                }
             }
         }
     }
@@ -739,6 +760,20 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
 
             at = (at &+ 1) & mask
         }
+    }
+
+    /// What `find` gives for the entry at the position, of the hash, found
+    /// by its position, not its key: the entry may be a hole, its value
+    /// taken out (the key's `modify`).
+    fn slotOf(_ index: Int, _ hash: Int) -> Int {
+        let mask = slotCount &- 1
+        let indexMask = mask >> 1
+        var at = hash & mask
+        while (Int(table.element(inBounds: at)) & indexMask) != index {
+            at = (at &+ 1) & mask
+        }
+
+        return (index << 32) | at
     }
 
     /// The position of the key's entry, or, when it has none, the empty

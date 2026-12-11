@@ -1275,10 +1275,16 @@ subscript with the same indices, each read again giving what it gave — a
 literal, a local or a parameter: `d[k] = (d[k] ?? 0) + 1` is one access, the
 reads of `d[k]` being the value yielded. What else that right side reads is
 read first: only literals, locals and parameters, and its calls only where
-the receiver is a local or an `inout` parameter, which they cannot reach.
-Anything else, and a mutating member or an `inout` argument, reads with `get`
-and stores with `set`. A call through it is a call given a closure; inlined,
-as `Dictionary`'s is, nothing of the closure is left.
+the receiver is a local or an `inout` parameter, which they cannot reach. A
+mutating member whose value is not used goes through it as well
+(`d[k]!.append(x)`, `d[k]?.append(x)`, `d[k]!.items.removeAll()`), the
+value changed where the `modify` keeps it: its arguments, read first, call
+nothing and read only literals, locals, parameters and their stored fields
+(`append(-i)`), and it neither throws nor waits; one the program declares,
+rather than the standard library's builtin, only where the receiver is a
+local or an `inout` parameter. Anything else, and an `inout` argument, reads
+with `get` and stores with `set`. A call through it is a call given a
+closure; inlined, as `Dictionary`'s is, nothing of the closure is left.
 
 ### Operators
 

@@ -771,6 +771,34 @@ void *sable_opaque_box(void *buffer, const SableTypeMetadata *type) {
     return boxed;
 }
 
+// 'value as? P' of a type parameter's value that is an optional, at any
+// depth: what it holds, boxed as sable_opaque_box boxes it, as a specialised
+// build casts what an optional holds; null where it holds none. The buffer is
+// taken, as sable_opaque_box takes it. An optional '()' is boxed as it is.
+void *sable_opaque_box_unwrapped(void *buffer, const SableTypeMetadata *type) {
+    while (type->kind == SABLE_KIND_OPTIONAL && type->argument_count == 1) {
+        const SableTypeMetadata *wrapped = type_argument(type, 0);
+        if (is_never(wrapped)) {
+            break;
+        }
+
+        int64_t some;
+        const SableTypeMetadata *optional = optional_made(wrapped, &some);
+        if (sable_enum_tag(buffer, optional) != some) {
+            free(buffer);
+            return NULL;
+        }
+
+        void *held = sable_opaque_alloc(wrapped);
+        wrapped->witnesses->initialize_with_take(held, sable_enum_payload(buffer, optional), wrapped);
+        free(buffer);
+        buffer = held;
+        type = wrapped;
+    }
+
+    return sable_opaque_box(buffer, type);
+}
+
 // 'e as? T' in code that knows T only by its metadata (#297): an existential
 // is asked of the caster the image made where the type was known, registered
 // as boxers are, or, with none, of the registry; any other type is the one
